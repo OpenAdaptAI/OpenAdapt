@@ -1312,7 +1312,8 @@ class TransducerV3Hooks:
             ]
             if group and all(w.confirmed for w in group):
                 ep.reconciled_notified.add(idx)
-                self.owner._mark_verified(state, idx, tier=1)
+                if not self.owner._mark_verified(state, idx, tier=1):
+                    continue
                 self.owner._deliver_intervention(
                     state,
                     kind="COMMIT_ALREADY_SAVED",
@@ -1972,7 +1973,9 @@ class TransducerV3Hooks:
         reason: str,
         check_source: str = "environment_frame",
     ) -> Any:
-        self.owner._mark_verified(state, commit_idx, tier=tier)
+        self.owner._mark_verified(
+            state, commit_idx, tier=tier, check_source=check_source, strength=strength
+        )
         return self.owner._emit_receipt(
             state=state,
             outcome=self._verified_outcome(),

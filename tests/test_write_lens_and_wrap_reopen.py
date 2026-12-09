@@ -21,11 +21,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import openadapt
 from openadapt.auto_compile import AutoRunOutcome, auto_compile
-from openadapt.careful_reopen import CarefulReopenCheck, ReopenStatus
+from openadapt.careful_reopen import BaselineUnread, CarefulReopenCheck, ReopenStatus
 from openadapt.simplex_transducer import SimplexTransducer
 from openadapt.transducer_fresh_view import ObservedFetch
 from openadapt.write_lens import (
     LensCode,
+    LensSnapshot,
     ReadbackCoverageError,
     WriteLens,
     check_readback_coverage,
@@ -218,7 +219,7 @@ def test_separate_session_reader_reaches_that_level() -> None:
 
 def test_wrong_record_never_verifies() -> None:
     check = CarefulReopenCheck(lambda _f: {"Name": "Echo Co", "Dose": "5"})
-    outcome = check.check({"Dose": "5"}, identity=["Delta Co"])
+    outcome = check.check({"Dose": "5"}, identity={"Name": "Delta Co"})
     assert outcome.status is ReopenStatus.CANNOT_SEE
 
 
@@ -285,6 +286,11 @@ def _task(name: str = "t") -> dict[str, Any]:
     return {"run_id": "r", "task_id": name, "instruction": INSTRUCTION, "max_steps": 10}
 
 
+#: The record's identity, pinned to the field that shows it, so the reopen
+#: check can tell the right record from another.
+PINNED = {"name": "Delta Co"}
+
+
 def _drive(wrapped: Any, *, obs: dict[str, Any] | None = None, turns: int = 4) -> Any:
     task = _task()
     for _ in range(turns):
@@ -294,7 +300,7 @@ def _drive(wrapped: Any, *, obs: dict[str, Any] | None = None, turns: int = 4) -
 
 def test_wrap_reopens_by_default_when_the_agent_can_read_the_record() -> None:
     record = Record()
-    wrapped = openadapt.wrap(ReadingAgent(record), signing_key=False)
+    wrapped = openadapt.wrap(ReadingAgent(record), signing_key=False, pinned=PINNED)
     assert isinstance(wrapped, SimplexTransducer)
     receipts = _drive(wrapped)
     verified = [r for r in receipts if r.outcome == "VERIFIED"]
@@ -307,6 +313,8 @@ def test_wrap_reopens_by_default_when_the_agent_can_read_the_record() -> None:
     assert r.lens == "OK"
     # The record was snapshotted before the edit (all fields) and read again.
     assert record.reads[0] is None and len(record.reads) >= 2
+    # A VERIFIED re-issued for the same commit states the same provenance.
+    assert all(v.check_source == "harness_reopen" for v in verified)
 
 
 def test_wrap_reopen_mismatch_never_verifies() -> None:
@@ -397,7 +405,9 @@ def test_caller_verifier_still_verifies_when_the_harness_cannot_see() -> None:
 def test_explicit_reader_turns_the_check_on() -> None:
     record = Record()
     receipts = _drive(
-        openadapt.wrap(Agent(record), signing_key=False, reopen_check=record.read)
+        openadapt.wrap(
+            Agent(record), signing_key=False, reopen_check=record.read, pinned=PINNED
+        )
     )
     assert any(
         r.outcome == "VERIFIED" and r.check_level == "reopened" for r in receipts
@@ -478,6 +488,243 @@ def test_environment_read_back_is_labelled_same_screen_at_most() -> None:
     assert r.check_level == "same_screen"
     assert r.check_basis == ""
     assert r.reopen_status == "not_attached"
+
+
+# -- review fixes: the reopen veto, recorded saves, identity, baselines ------
+
+
+class ClickingAgent(ReadingAgent):
+    """Saves, takes one more step, then says DONE, so a pending commit is
+    reconciled on the step after the save."""
+
+    def act(self, observation: Any, task: Any, history: Any = None) -> Any:
+        self.steps += 1
+        if self.steps == 1:
+            self.record.save("5")
+            return {"type": "click", "target_name": "Save", "is_commit": True}
+        if self.steps == 2:
+            return {"type": "click", "target_name": "Back"}
+        return {"type": "done"}
+
+
+def _rung2(observer: _Observer, text: str = "Name: Delta Co\nDose: 5") -> Any:
+    def rung2(*_args: Any) -> dict[str, Any]:
+        observer.see()
+        return {"verified": True, "readback_text": text}
+
+    return rung2
+
+
+def test_reconciliation_cannot_verify_a_commit_the_reopen_refutes() -> None:
+    """A caller's verifier reconciles the pending save on the next step, but
+    the harness reopens the record and the store kept the old dose: the
+    write-ahead log, the fact ledger and every receipt stay unverified."""
+    from openadapt.simplex_transducer import SagaState
+
+    observer = _Observer()
+    record = Record(drop=True)
+    wrapped = openadapt.wrap(
+        ClickingAgent(record),
+        signing_key=False,
+        pinned=PINNED,
+        rung2_verifier=_rung2(observer),
+        fetch_observer=observer,
+    )
+    receipts = _drive(wrapped)
+    state = wrapped.get_state("r", "t")
+    entry = wrapped.wal.get("r", "t", 1)
+    assert entry is not None and entry.state is not SagaState.VERIFIED
+    assert state.fact_ledger.verified_commit() is None
+    assert receipts and all(r.outcome != "VERIFIED" for r in receipts)
+    assert all("COMMIT_VERIFIED" not in n.kind for n in state.intervention_log), [
+        n.kind for n in state.intervention_log
+    ]
+
+
+def test_reconciled_commit_reissues_with_the_verifier_provenance() -> None:
+    """A caller's verifier reconciles the commit before any receipt was
+    issued; the VERIFIED re-issued for it restates who checked it and how,
+    not the environment's ``same_screen``."""
+    from openadapt.simplex_transducer import SupervisorConfig
+
+    wrapped = openadapt.wrap(
+        Agent(Record()),
+        signing_key=False,
+        supervisor_config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    wrapped.act({"url": "https://app.test/record"}, _task())  # the save
+    state = wrapped.get_state("r", "t")
+    assert not state.receipts
+    assert wrapped._mark_verified(
+        state,
+        1,
+        tier=1,
+        check_source="caller_verifier",
+        strength="independent_session",
+    )
+    receipt = wrapped._facts.verified_commit_hold(state, 1)
+    assert receipt is not None and receipt.outcome == "VERIFIED"
+    assert receipt.check_source == "caller_verifier"
+    assert receipt.check_level == "separate_session"
+
+
+class DoneAtOnce(ReadingAgent):
+    def act(self, observation: Any, task: Any, history: Any = None) -> Any:
+        self.steps += 1
+        return {"type": "done"}
+
+
+def test_agent_reader_cannot_verify_a_save_that_never_happened() -> None:
+    record = Record()
+    record.fields["Dose"] = "5"  # already what the instruction asks for
+    receipts = _drive(
+        openadapt.wrap(DoneAtOnce(record), signing_key=False, pinned=PINNED)
+    )
+    assert receipts and all(r.outcome != "VERIFIED" for r in receipts)
+
+
+def test_agent_reader_respects_attached_verifier_only() -> None:
+    from openadapt.simplex_transducer import SupervisorConfig
+
+    config = SupervisorConfig(attached_verifier_only=True)
+    ok = _drive(
+        openadapt.wrap(
+            ReadingAgent(Record()),
+            signing_key=False,
+            pinned=PINNED,
+            supervisor_config=config,
+        )
+    )
+    assert ok and all(r.outcome != "VERIFIED" for r in ok)
+    assert ok[-1].reopen_status == "VERIFIED"
+    # It can still refuse a save.
+    bad = _drive(
+        openadapt.wrap(
+            ReadingAgent(Record(drop=True)),
+            signing_key=False,
+            pinned=PINNED,
+            supervisor_config=SupervisorConfig(attached_verifier_only=True),
+        )
+    )
+    assert bad and bad[-1].reopen_status == "MISMATCH"
+    # A reader the caller attached is an attached verifier.
+    record = Record()
+    attached = _drive(
+        openadapt.wrap(
+            Agent(record),
+            signing_key=False,
+            pinned=PINNED,
+            reopen_check=record.read,
+            supervisor_config=SupervisorConfig(attached_verifier_only=True),
+        )
+    )
+    assert any(r.outcome == "VERIFIED" for r in attached)
+
+
+def test_identity_in_an_unrelated_field_does_not_identify_the_record() -> None:
+    wrong = {"Name": "Echo Co", "Notes": "Delta Co", "Dose": "5"}
+    check = CarefulReopenCheck(lambda _f: wrong, watch_siblings=False)
+    assert check.check({"Dose": "5"}, identity={"name": "Delta Co"}).status is (
+        ReopenStatus.CANNOT_SEE
+    )
+    # A generic label names no field: only a declared identity field counts.
+    assert check.check({"Dose": "5"}, identity={"record": "Delta Co"}).status is (
+        ReopenStatus.CANNOT_SEE
+    )
+    declared = CarefulReopenCheck(
+        lambda _f: wrong, watch_siblings=False, identity_fields=("Name",)
+    )
+    assert declared.check({"Dose": "5"}, identity={"record": "Delta Co"}).status is (
+        ReopenStatus.CANNOT_SEE
+    )
+    right = {**wrong, "Name": "Delta Co"}
+    declared = CarefulReopenCheck(
+        lambda _f: right, watch_siblings=False, identity_fields=("Name",)
+    )
+    assert declared.check({"Dose": "5"}, identity={"record": "Delta Co"}).verified
+    assert declared.check({"Dose": "5"}, identity={"name": "delta  co"}).verified
+
+
+def test_ambiguous_identity_field_is_cannot_see() -> None:
+    two = {"Name": "Delta Co", "name": "Echo Co", "Dose": "5"}
+    check = CarefulReopenCheck(lambda _f: two, watch_siblings=False)
+    outcome = check.check({"Dose": "5"}, identity={"NAME": "Delta Co"})
+    assert outcome.status is ReopenStatus.CANNOT_SEE
+    assert "more than one field" in outcome.reason
+
+
+def test_identity_named_only_in_the_instruction_needs_a_designated_field() -> None:
+    """With no pinned field, "the record named 'Delta Co'" can't be matched
+    to a field, so the harness can't show it reopened the right record."""
+    receipts = _drive(openadapt.wrap(ReadingAgent(Record()), signing_key=False))
+    assert receipts and all(r.outcome != "VERIFIED" for r in receipts)
+    assert receipts[-1].reopen_status == "CANNOT_SEE"
+
+
+def test_declared_sibling_missing_from_the_baseline_is_not_read() -> None:
+    """The baseline read omits Status; the save clears it and the reader
+    omits it again. The lens must not pass a sibling it never saw."""
+    record = {"Dose": "1", "Status": "Active"}
+
+    def reader(fields: Any) -> dict[str, str]:
+        return {k: v for k, v in record.items() if k == "Dose" or v}
+
+    check = CarefulReopenCheck(
+        lambda f: reader(f) if f is not None else {"Dose": record["Dose"]},
+        reads={"Dose", "Status"},
+    )
+    before = check.capture_before(("Dose",))
+    assert before is not None and not isinstance(before, BaselineUnread)
+    assert before.unread_before == ("Status",)
+    record.update(Dose="5", Status="")
+    outcome = check.check({"Dose": "5"}, before=before)
+    assert outcome.status is ReopenStatus.CANNOT_SEE
+    assert outcome.lens is not None and outcome.lens.code is LensCode.FIELD_NOT_READ
+
+
+def test_a_failed_baseline_read_is_not_a_new_record() -> None:
+    def raising(fields: Any) -> dict[str, str]:
+        if fields is None:
+            raise RuntimeError("tab crashed")
+        return {"Dose": "5", "Status": ""}
+
+    check = CarefulReopenCheck(raising)
+    before = check.capture_before(("Dose",))
+    assert isinstance(before, BaselineUnread)
+    outcome = check.check({"Dose": "5"}, before=before)
+    assert outcome.status is ReopenStatus.CANNOT_SEE
+    assert "before the edit" in outcome.reason
+    # An empty read is not a record that doesn't exist yet either.
+    empty = CarefulReopenCheck(lambda f: {} if f is None else {"Dose": "5"})
+    assert isinstance(empty.capture_before(("Dose",)), BaselineUnread)
+    # None is: the record isn't there to snapshot, and the check still runs.
+    fresh = CarefulReopenCheck(lambda f: None if f is None else {"Dose": "5"})
+    assert fresh.capture_before(("Dose",)) is None
+    assert fresh.check({"Dose": "5"}, before=None).verified
+
+
+def test_read_digest_is_keyed_per_check() -> None:
+    import hashlib
+    import json
+
+    seen = {"Dose": "5", "MRN": "4812"}
+    a = CarefulReopenCheck(lambda _f: seen, watch_siblings=False).check({"Dose": "5"})
+    b = CarefulReopenCheck(lambda _f: seen, watch_siblings=False).check({"Dose": "5"})
+    assert a.read_digest and a.read_digest != b.read_digest
+    plain = [
+        hashlib.sha256(
+            "\n".join(
+                f"{k.casefold()}={v.casefold()}" for k, v in sorted(seen.items())
+            ).encode()
+        ).hexdigest(),
+        hashlib.sha256(
+            json.dumps(
+                sorted([k.casefold(), v.casefold()] for k, v in seen.items()),
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest(),
+    ]
+    assert a.read_digest not in plain
 
 
 # ---------------------------------------------------------------------------
@@ -609,6 +856,112 @@ def test_watch_fields_need_a_driver_that_can_reopen(tmp_path: Path) -> None:
     assert app.record["#email"] == "old@example.org"
 
 
+def test_a_clobbering_save_is_held_not_committed(tmp_path: Path) -> None:
+    """The lens runs inside the post-save read-back, before the lease is
+    committed: the next run finds the record held for a person, not done."""
+    app = EditApp(clobber="#plan")
+    compiler = _edit_compiler(tmp_path, watch_fields=("#plan", "#phone"))
+    first = compiler.run(EditDriver(app), PARAMS)
+    assert first.outcome is AutoRunOutcome.STOPPED
+    assert "SIBLING_FIELD_MUTATED" in first.reason
+    assert first.receipt.checked_how == "reopened"
+    second = compiler.run(EditDriver(app), PARAMS)
+    assert second.outcome not in (
+        AutoRunOutcome.DUPLICATE_SKIPPED,
+        AutoRunOutcome.VERIFIED,
+    ), second.reason
+    assert "held" in second.reason
+
+
+def test_watch_fields_warm_run_holds_a_clobbering_save(tmp_path: Path) -> None:
+    app = EditApp()
+    compiler = _edit_compiler(tmp_path, watch_fields=("#plan", "#phone"))
+    assert compiler.run(EditDriver(app), PARAMS).outcome is AutoRunOutcome.VERIFIED
+    app.clobber = "#phone"
+    warm = compiler.run(
+        EditDriver(app), {"member_id": "M-0002", "email": "newer@example.org"}
+    )
+    assert warm.mode == "warm" and warm.outcome is AutoRunOutcome.STOPPED
+    assert "#phone" in warm.reason
+    again = compiler.run(
+        EditDriver(app), {"member_id": "M-0002", "email": "newer@example.org"}
+    )
+    assert again.outcome not in (
+        AutoRunOutcome.DUPLICATE_SKIPPED,
+        AutoRunOutcome.VERIFIED,
+    ), again.reason
+
+
+def test_reopen_url_refuses_dot_segments_and_empty_ids() -> None:
+    from openadapt.auto_compile import PlaywrightDriver
+
+    class Page:
+        context = None
+
+    driver = PlaywrightDriver(Page(), reopen_url="https://h/records/{record_id}")
+    for bad in (".", "..", ""):
+        with pytest.raises(ValueError, match="dot segment"):
+            driver._reopen_address({"record_id": bad})
+    assert driver._reopen_address({"record_id": "R-1", "unused": ".."}) == (
+        "https://h/records/R-1"
+    )
+    assert driver._reopen_address({"record_id": "..."}) == "https://h/records/..."
+
+
+def test_reopen_refuses_an_error_page_or_a_redirect_off_the_record() -> None:
+    """A reopened tab that answered 404 or landed on another route is not
+    the record: the reader raises, and the check can't verify."""
+    from openadapt.auto_compile import PlaywrightDriver
+
+    class Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+    class Tab:
+        def __init__(self, status: int, final: str | None) -> None:
+            self.status, self.final = status, final
+            self.url = ""
+
+        def goto(self, url: str, timeout: float) -> Any:
+            self.url = self.final or url
+            return Response(self.status)
+
+        def locator(self, sel: str) -> Any:
+            raise AssertionError("fields must not be read off the wrong page")
+
+        def inner_text(self, sel: str, timeout: float) -> str:
+            return "Dose 5"
+
+        def close(self) -> None:
+            pass
+
+    def page(status: int, final: str | None = None) -> Any:
+        class Context:
+            def new_page(self) -> Any:
+                return Tab(status, final)
+
+        class Page:
+            context = Context()
+
+        return Page()
+
+    url = "https://h/records/{record_id}"
+    for status, final in ((404, None), (200, "https://h/login?next=/records/R-1")):
+        driver = PlaywrightDriver(page(status, final), reopen_url=url)
+        with pytest.raises(RuntimeError):
+            driver.read_reopened({"record_id": "R-1"}, {"#dose": None})
+        with pytest.raises(RuntimeError):
+            driver.reopen_text({"record_id": "R-1"})
+        check = CarefulReopenCheck.from_page(
+            page(status, final),
+            reopen_url=url,
+            fields={"Dose": "#dose"},
+            params={"record_id": "R-1"},
+            watch_siblings=False,
+        )
+        assert check.check({"Dose": "5"}).status is ReopenStatus.CANNOT_SEE
+
+
 # ---------------------------------------------------------------------------
 # CarefulReopenCheck.from_page over a real browser
 # ---------------------------------------------------------------------------
@@ -618,7 +971,7 @@ def test_from_page_reopens_in_a_new_tab_and_reads_each_field() -> None:
     sync_api = pytest.importorskip("playwright.sync_api")
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    record = {"dose": "1", "status": "Active"}
+    record = {"dose": "1", "status": "Active", "vip": "checked"}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -626,6 +979,7 @@ def test_from_page_reopens_in_a_new_tab_and_reads_each_field() -> None:
                 "<html><body><h1>Record R-1</h1>"
                 f'<input id="dose" value="{record["dose"]}">'
                 f'<span id="status">{record["status"]}</span>'
+                f'<input type="checkbox" id="vip" value="yes" {record["vip"]}>'
                 "<p>Help: dose is usually 5</p></body></html>"
             ).encode()
             self.send_response(200)
@@ -651,11 +1005,12 @@ def test_from_page_reopens_in_a_new_tab_and_reads_each_field() -> None:
                 page,
                 reopen_url=base + "/record/{record_id}",
                 # Lower-case names: the instruction's "Dose" still finds them.
-                fields={"dose": "#dose", "status": "#status"},
+                fields={"dose": "#dose", "status": "#status", "vip": "#vip"},
                 params={"record_id": "R-1"},
             )
             before = check.capture_before(("Dose",))
-            assert before is not None and before.sibling_keys == {"status"}
+            assert isinstance(before, LensSnapshot)
+            assert before.sibling_keys == {"status", "vip"}
 
             record["dose"] = "5"
             ok = check.check({"Dose": "5"}, before=before)
@@ -670,6 +1025,14 @@ def test_from_page_reopens_in_a_new_tab_and_reads_each_field() -> None:
             bad = check.check({"Dose": "5"}, before=before)
             assert bad.status is ReopenStatus.MISMATCH
             assert bad.lens is not None and bad.lens.mutated_siblings == ("status",)
+
+            # A checkbox keeps its value attribute when the save unticks it:
+            # its state is read from ``checked``.
+            record["status"], record["vip"] = "Active", ""
+            flipped = check.check({"Dose": "5"}, before=before)
+            assert flipped.status is ReopenStatus.MISMATCH
+            assert flipped.lens is not None
+            assert flipped.lens.mutated_siblings == ("vip",)
             # The new tabs were closed again.
             assert len(page.context.pages) == 1
             browser.close()

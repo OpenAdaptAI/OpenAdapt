@@ -26,12 +26,22 @@ read). Only ``VERIFIED`` lets a receipt say ``VERIFIED``, at check level
 ``reopened`` (basis ``reopened_record``), or ``separate_session`` when the
 reader reads in a separately signed-in session. Nothing here names an
 application.
+
+The record's identity is checked field by field too: each identity value
+must be the whole value of its own field (the field its label names, or a
+field declared in ``identity_fields``). A value seen only in some other
+field, such as a note that mentions the name, says nothing about which
+record was reopened, and a missing or ambiguous identity field gives
+``CANNOT_SEE``.
 """
 
 from __future__ import annotations
 
 import enum
 import hashlib
+import hmac
+import json
+import secrets
 import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -46,6 +56,7 @@ from openadapt.write_lens import (
 )
 
 __all__ = [
+    "BaselineUnread",
     "CarefulReopenCheck",
     "ReopenOutcome",
     "ReopenStatus",
@@ -58,8 +69,42 @@ def _fold(text: object) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(text)).casefold().split())
 
 
-# What capture_before hands back when it could not snapshot: no sibling check.
+def _resolve(seen: Mapping[str, str], label: str) -> str | None:
+    """The key of ``seen`` that holds field ``label``: the exact name, else
+    the one name that folds like it. None when no name, or more than one
+    name with different values, folds like it."""
+    if label in seen:
+        return label
+    keys = [k for k in seen if _fold(k) == _fold(label)]
+    if not keys or len({_fold(seen[k]) for k in keys}) > 1:
+        return None
+    return keys[0]
+
+
+def _ambiguous(seen: Mapping[str, str], label: str) -> bool:
+    keys = [k for k in seen if _fold(k) == _fold(label)]
+    return len({_fold(seen[k]) for k in keys}) > 1
+
+
+# What capture_before hands back when there is nothing to snapshot (sibling
+# watching is off, or the record does not exist yet): no sibling check.
 NOT_CHECKED: None = None
+
+
+@dataclass(frozen=True)
+class BaselineUnread:
+    """capture_before could not read the record before the edit.
+
+    Unlike :data:`NOT_CHECKED` (no record yet), the record may exist and a
+    sibling the save changes can't be ruled out, so the check that follows
+    can't verify.
+    """
+
+    reason: str
+
+    @classmethod
+    def not_checked(cls, reason: str) -> BaselineUnread:
+        return cls(reason)
 
 
 class ReopenStatus(str, enum.Enum):
@@ -84,8 +129,9 @@ class ReopenOutcome:
     unread: tuple[str, ...] = ()
     lens: LensVerdict | None = None
     reason: str = ""
-    #: SHA-256 of the folded field values read, so a receipt can name what
-    #: was seen without holding it.
+    #: HMAC-SHA256 of the folded field values read, under a random key kept
+    #: by the check, so a receipt can name what was seen without holding it
+    #: and nobody can test guesses against it.
     read_digest: str = ""
 
     @property
@@ -109,7 +155,11 @@ class CarefulReopenCheck:
     ``separate_session`` says the reader reads in a separately signed-in
     session, which lifts the check level to ``separate_session``.
     ``watch_siblings`` (default True) snapshots every field before the edit
-    and refuses a save that changed a field it didn't mean to.
+    and refuses a save that changed a field it didn't mean to; with
+    ``reads`` declared, the snapshot must cover every declared field.
+    ``identity_fields`` names the fields that show which record is open
+    (for example ``("Name", "MRN")``); an identity value whose label names
+    no field read must be the whole value of one of them.
     """
 
     def __init__(
@@ -119,16 +169,19 @@ class CarefulReopenCheck:
         reads: Collection[str] | None = None,
         separate_session: bool = False,
         watch_siblings: bool = True,
+        identity_fields: Collection[str] = (),
     ) -> None:
         if not callable(reader):
             raise TypeError("reader must be callable")
-        if isinstance(reads, str):
-            raise TypeError("reads must be a collection of field names")
+        if isinstance(reads, str) or isinstance(identity_fields, str):
+            raise TypeError("pass collections of field names, not a string")
         self.reader = reader
         self.reads = None if reads is None else frozenset(str(r) for r in reads)
         self.separate_session = bool(separate_session)
         self.watch_siblings = bool(watch_siblings)
+        self.identity_fields = tuple(str(f) for f in identity_fields)
         self._lens = WriteLens()
+        self._digest_key = secrets.token_bytes(32)
 
     @classmethod
     def from_page(
@@ -140,6 +193,7 @@ class CarefulReopenCheck:
         params: Mapping[str, Any] | None = None,
         timeout_ms: float = 5000,
         watch_siblings: bool = True,
+        identity_fields: Collection[str] = (),
     ) -> CarefulReopenCheck:
         """A check that reopens the record in a new tab of ``page``'s browser.
 
@@ -169,28 +223,57 @@ class CarefulReopenCheck:
                 return dict(got.fields)
             return dict(got) if isinstance(got, Mapping) else None
 
-        return cls(reader, reads=selectors, watch_siblings=watch_siblings)
+        return cls(
+            reader,
+            reads=selectors,
+            watch_siblings=watch_siblings,
+            identity_fields=identity_fields,
+        )
 
     # -- snapshot -------------------------------------------------------------
-    def capture_before(self, intended: Collection[str] = ()) -> LensSnapshot | None:
+    def capture_before(
+        self, intended: Collection[str] = ()
+    ) -> LensSnapshot | BaselineUnread | None:
         """Snapshot every field the reader can see, before the edit.
 
-        Returns None (no sibling check) when sibling watching is off, the
-        reader can't reopen the record yet (a record not created yet), or
-        it raises.
+        Returns None (no sibling check) when sibling watching is off or the
+        reader answers None: the record can't be reopened because it does
+        not exist yet. A reader that raises, or returns something other
+        than a mapping of fields, gives :class:`BaselineUnread`, and so does
+        an empty read: the record may exist, so a changed sibling can't be
+        ruled out. With ``reads`` declared, a declared field missing from
+        the snapshot (other than one the edit writes) counts as not read.
         """
         if not self.watch_siblings:
-            return None
+            return NOT_CHECKED
         try:
             fields = self.reader(None)
-        except Exception:
+        except Exception as exc:
+            return BaselineUnread.not_checked(
+                f"the record could not be read before the edit: {type(exc).__name__}"
+            )
+        if fields is None:
             return NOT_CHECKED
         if not isinstance(fields, Mapping) or not fields:
-            return None
+            return BaselineUnread.not_checked(
+                "the record showed no fields before the edit"
+            )
         wanted = {_fold(i) for i in intended}
+        seen = {str(k): v for k, v in fields.items()}
+        folded = {_fold(k) for k in seen}
+        missing = (
+            ()
+            if self.reads is None
+            else tuple(
+                r
+                for r in self.reads
+                if _fold(r) not in folded and _fold(r) not in wanted
+            )
+        )
         return self._lens.capture_before(
-            {str(k): v for k, v in fields.items()},
-            intended_keys=tuple(str(k) for k in fields if _fold(k) in wanted),
+            seen,
+            intended_keys=tuple(k for k in seen if _fold(k) in wanted),
+            unread=missing,
         )
 
     # -- the check ------------------------------------------------------------
@@ -206,20 +289,31 @@ class CarefulReopenCheck:
         self,
         writes: Mapping[str, str],
         *,
-        identity: Sequence[str] = (),
-        before: LensSnapshot | None = None,
+        identity: Mapping[str, str] | None = None,
+        before: LensSnapshot | BaselineUnread | None = None,
     ) -> ReopenOutcome:
         """Reopen the record and compare it with ``writes``.
 
         ``writes`` maps each field the instruction asked to write to its
-        value. Each value in ``identity`` must be the whole value of some
-        field read, so a right value on the wrong record never verifies. ``before`` is the snapshot from
+        value. ``identity`` maps each identity label (a pinned key such as
+        ``name``, or a generic label such as ``record``) to the value the
+        reopened record must show in that field, or, when no field read
+        carries the label, in one of ``identity_fields``; so a right value
+        on the wrong record never verifies. ``before`` is the snapshot from
         :meth:`capture_before`.
         """
+        if isinstance(identity, str) or (
+            identity is not None and not isinstance(identity, Mapping)
+        ):
+            raise TypeError("identity must map each identity label to its value")
         wants = [_Want(str(k), str(v), "write") for k, v in writes.items()]
         if not wants:
             return self.not_checked(
                 "the instruction names no value to write, so a reopen can't show the save"
+            )
+        if isinstance(before, BaselineUnread):
+            return self.not_checked(
+                f"{before.reason}, so a changed field can't be ruled out"
             )
         if self.reads is not None:
             # Field names fold like values: an instruction's "Dose" is the
@@ -230,12 +324,14 @@ class CarefulReopenCheck:
             except ReadbackCoverageError:
                 missing = sorted(w.label for w in wants if _fold(w.label) not in reads)
                 return self.not_checked(str(ReadbackCoverageError(missing)))
+        ids = {str(k): str(v) for k, v in (identity or {}).items() if _fold(v)}
         names = [w.label for w in wants]
+        extra = [*ids, *self.identity_fields]
         if before is not None:
-            names += [k for k in sorted(before.sibling_keys) if k not in names]
+            extra += sorted(before.sibling_keys | set(before.unread_before))
+        names += [k for k in extra if k not in names]
         try:
-            # The pinned record's identity can sit in any field: read them all.
-            seen = self.reader(None if identity else tuple(names))
+            seen = self.reader(tuple(names))
         except Exception as exc:
             return self.not_checked(
                 f"the record could not be reopened: {type(exc).__name__}"
@@ -243,19 +339,14 @@ class CarefulReopenCheck:
         if not isinstance(seen, Mapping):
             return self.not_checked("the record could not be reopened")
         seen = {str(k): str(v) for k, v in seen.items()}
-        by_fold = {_fold(k): k for k in seen}
-        digest = hashlib.sha256(
-            "\n".join(f"{_fold(k)}={_fold(v)}" for k, v in sorted(seen.items())).encode(
-                "utf-8"
-            )
-        ).hexdigest()
+        digest = self._digest(seen)
 
         matched: list[str] = []
         mismatched: list[str] = []
         unread: list[str] = []
         resolved: dict[str, str] = {}
         for want in wants:
-            key = want.label if want.label in seen else by_fold.get(_fold(want.label))
+            key = _resolve(seen, want.label)
             if key is None:
                 unread.append(want.label)
                 continue
@@ -264,8 +355,7 @@ class CarefulReopenCheck:
                 matched.append(want.label)
             else:
                 mismatched.append(want.label)
-        values = {_fold(v) for v in seen.values()}
-        missing_identity = [i for i in identity if _fold(i) and _fold(i) not in values]
+        identity_problems = self._identity_problems(seen, ids)
 
         lens: LensVerdict | None = None
         if before is not None:
@@ -290,12 +380,11 @@ class CarefulReopenCheck:
                 "the reopened record " + "; ".join(parts),
                 digest,
             )
-        if unread or missing_identity or (lens is not None and not lens.ok):
+        if unread or identity_problems or (lens is not None and not lens.ok):
             parts = []
             if unread:
                 parts.append("not read: " + ", ".join(sorted(unread)))
-            if missing_identity:
-                parts.append("the reopened record doesn't show the pinned record")
+            parts.extend(identity_problems)
             if lens is not None and lens.unread_fields:
                 parts.append(
                     f"{len(lens.unread_fields)} field(s) seen before the edit "
@@ -327,14 +416,59 @@ class CarefulReopenCheck:
             digest,
         )
 
+    def _identity_problems(
+        self, seen: Mapping[str, str], identity: Mapping[str, str]
+    ) -> list[str]:
+        """Why the reopened record doesn't show it is the pinned record, one
+        reason per identity value; empty when every value is in its field."""
+        problems: list[str] = []
+        declared = [k for k in (_resolve(seen, f) for f in self.identity_fields) if k]
+        for label, value in identity.items():
+            if _ambiguous(seen, label):
+                problems.append(f"more than one field is labelled {label!r}")
+                continue
+            key = _resolve(seen, label)
+            if key is not None:
+                if _fold(seen[key]) != _fold(value):
+                    problems.append(
+                        f"the reopened record's {label!r} field shows another record"
+                    )
+                continue
+            if not declared:
+                problems.append(
+                    f"no field read shows the record's {label!r}, so the reopened "
+                    "record can't be shown to be the pinned one"
+                )
+            elif not any(_fold(seen[k]) == _fold(value) for k in declared):
+                problems.append(
+                    "the reopened record's identity fields show another record"
+                )
+        return problems
+
+    def _digest(self, seen: Mapping[str, str]) -> str:
+        canonical = json.dumps(
+            sorted([_fold(k), _fold(v)] for k, v in seen.items()),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hmac.new(
+            self._digest_key, canonical.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
     def not_checked(self, reason: str) -> ReopenOutcome:
         return ReopenOutcome(ReopenStatus.CANNOT_SEE, self.check_level, reason=reason)
 
 
 @dataclass
 class _EpisodeReopen:
-    """Per-episode state the transducer keeps for the reopen check."""
+    """Per-episode state the transducer keeps for the reopen check.
 
-    before: LensSnapshot | None = None
+    ``outcome`` is the latest check, run for commit ``commit_index`` at step
+    ``step``: a later commit, or a later step, runs the check again.
+    """
+
+    before: LensSnapshot | BaselineUnread | None = None
     captured: bool = False
     outcome: ReopenOutcome | None = None
+    commit_index: int = -1
+    step: int = -1

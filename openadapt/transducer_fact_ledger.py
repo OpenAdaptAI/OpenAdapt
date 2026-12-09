@@ -221,6 +221,12 @@ class VerifiedCommit:
     verified_step: int
     tier: int
     sequence: int
+    #: How the commit was checked (``openadapt_types.check_level`` name),
+    #: the basis the harness earned and who produced the evidence, so a
+    #: VERIFIED re-issued for it later states the same.
+    check_level: str = ""
+    check_source: str = ""
+    check_basis: str = ""
 
 
 @dataclass
@@ -338,9 +344,17 @@ class MonotoneFactLedger:
             return missing
 
     def record_commit_verified(
-        self, commit_index: int, step_index: int, *, tier: int
+        self,
+        commit_index: int,
+        step_index: int,
+        *,
+        tier: int,
+        check_level: str = "",
+        check_source: str = "",
+        check_basis: str = "",
     ) -> bool:
-        """Remember that ``commit_index`` was verified, if it is the latest change."""
+        """Remember that ``commit_index`` was verified, and how, if it is the
+        latest change."""
         idx = int(commit_index)
         with self._lock:
             if self._last_mutation_commit is not None and idx < (
@@ -349,12 +363,21 @@ class MonotoneFactLedger:
                 return False
             prior = self._verified_commit
             if prior is not None and prior.commit_index == idx and prior.tier > tier:
+                # The stronger check stands, with the provenance it came with.
                 tier = prior.tier
+                check_level, check_source, check_basis = (
+                    prior.check_level,
+                    prior.check_source,
+                    prior.check_basis,
+                )
             self._verified_commit = VerifiedCommit(
                 commit_index=idx,
                 verified_step=int(step_index),
                 tier=int(tier),
                 sequence=self._tick(),
+                check_level=str(check_level),
+                check_source=str(check_source),
+                check_basis=str(check_basis),
             )
             return True
 
@@ -979,12 +1002,15 @@ class FactLedgerHooks:
             if v3 is not None:
                 result = v3.flag_check(state, result, observation)
             if owner._admit_verifier_result(state, result):
-                owner._mark_verified(state, commit_idx, tier=tier)
+                owner._mark_verified(
+                    state, commit_idx, tier=tier, check_source="caller_verifier"
+                )
                 return self._emit_verified(
                     state,
                     commit_idx,
                     tier,
                     f"Step cap reached; verified by attached {label} check.",
+                    check_source="caller_verifier",
                 )
         return owner._emit_receipt(
             state=state,

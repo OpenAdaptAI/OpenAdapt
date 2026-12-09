@@ -64,12 +64,15 @@ class LensSnapshot:
 
     ``digests`` maps each field read before the edit, except the ones the
     edit meant to change, to the HMAC of its folded value. ``intended_keys``
-    are the fields the edit meant to change.
+    are the fields the edit meant to change. ``unread_before`` names fields
+    that should have been read before the edit and were not: a sibling with
+    no baseline can't be shown unchanged, so each counts as not read.
     """
 
     digests: Mapping[str, str]
     intended_keys: frozenset[str]
     _key: bytes = field(repr=False, compare=False)
+    unread_before: tuple[str, ...] = ()
 
     @property
     def sibling_keys(self) -> frozenset[str]:
@@ -151,11 +154,19 @@ class WriteLens:
     """Before/after comparison of one record around one edit."""
 
     def capture_before(
-        self, fields: Mapping[str, object], intended_keys: Collection[str]
+        self,
+        fields: Mapping[str, object],
+        intended_keys: Collection[str],
+        *,
+        unread: Collection[str] = (),
     ) -> LensSnapshot:
-        """Digest every field of ``fields`` that is not in ``intended_keys``."""
-        if isinstance(intended_keys, str):
-            raise TypeError("intended_keys must be a collection of field names")
+        """Digest every field of ``fields`` that is not in ``intended_keys``.
+
+        ``unread`` names fields that should have been read and were not;
+        :meth:`verify_after` reports each as not read.
+        """
+        if isinstance(intended_keys, str) or isinstance(unread, str):
+            raise TypeError("pass collections of field names, not a string")
         key = secrets.token_bytes(32)
         intended = frozenset(str(k) for k in intended_keys)
         snap = LensSnapshot({}, intended, key)
@@ -164,7 +175,8 @@ class WriteLens:
             for name, value in fields.items()
             if str(name) not in intended
         }
-        return LensSnapshot(digests, intended, key)
+        missing = tuple(sorted({str(k) for k in unread} - set(digests) - intended))
+        return LensSnapshot(digests, intended, key, missing)
 
     def verify_after(
         self,
@@ -199,6 +211,7 @@ class WriteLens:
             checked += 1
             if not hmac.compare_digest(before.digest(seen[name]), digest):
                 mutated.append(name)
+        unread.extend(n for n in before.unread_before if n not in writes)
         if mutated:
             code = LensCode.SIBLING_FIELD_MUTATED
         elif mismatched:

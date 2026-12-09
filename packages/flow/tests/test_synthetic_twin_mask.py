@@ -576,9 +576,7 @@ def test_honorifics_are_not_name_needles() -> None:
 def test_leak_audit_flags_text_painted_back_over_a_box(monkeypatch: Any) -> None:
     """A repainted box whose new text still holds a dossier token is a leak."""
     projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
-    monkeypatch.setattr(
-        projector, "mask_text", lambda text, force_fragments=False: (text, 1)
-    )
+    monkeypatch.setattr(projector, "mask_text", lambda text, **_kw: (text, 1))
     boxes = [OcrTextBox("LOVELACE, ADA", (10, 10, 200, 20))]
     _png, report = mask_screenshot_png(
         _screen_with_text([("LOVELACE, ADA", (10, 10, 200, 20))]), boxes, projector

@@ -172,6 +172,7 @@ import ipaddress
 import json
 import os
 import re
+import string
 import tempfile
 import time
 import unicodedata
@@ -490,11 +491,32 @@ _DISTINCT_JS = """els => els.map((e, i) => els.every(
 ))"""
 
 
+#: A field's own value. A checkbox or radio button keeps the same ``value``
+#: whether or not it is selected, so its state is read from ``checked``.
 _READ_FIELD_JS = """el => {
   const tag = el.tagName.toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return el.value;
+  if (tag === 'input') {
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (type === 'checkbox' || type === 'radio') return String(el.checked);
+    return el.value;
+  }
+  if (tag === 'textarea' || tag === 'select') return el.value;
   return el.innerText;
 }"""
+
+
+def _check_reopened_page(tab: Any, response: Any, url: str) -> None:
+    """Refuse a reopened page that is not the record asked for: an HTTP
+    error, or a redirect off the record's route (a sign-in page, a list)."""
+    status = getattr(response, "status", None)
+    if isinstance(status, int) and not 200 <= status < 400:
+        raise RuntimeError(f"the reopened record answered HTTP {status}")
+    final = getattr(tab, "url", None)
+    if isinstance(final, str) and final:
+        want = urllib.parse.urlsplit(url)
+        got = urllib.parse.urlsplit(final)
+        if (got.scheme, got.netloc, got.path) != (want.scheme, want.netloc, want.path):
+            raise RuntimeError("the reopened record redirected off its address")
 
 
 @dataclass(frozen=True)
@@ -603,6 +625,19 @@ class PlaywrightDriver:
             raise RuntimeError("this driver has no reopen_url or reopen_fn")
         if callable(self.reopen_url):
             return str(self.reopen_url(dict(params)))
+        used = {
+            name.split(".")[0].split("[")[0]
+            for _, name, _, _ in string.Formatter().parse(self.reopen_url)
+            if name
+        }
+        for name in used:
+            if name in params and str(params[name]) in ("", ".", ".."):
+                # Quoting leaves "." and ".." as they are, and the browser
+                # resolves them as path segments: /records/.. is the list,
+                # not a record.
+                raise ValueError(
+                    f"reopen_url parameter {name!r} is empty or a dot segment"
+                )
         quoted = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
         return self.reopen_url.format(**quoted)
 
@@ -673,7 +708,8 @@ class PlaywrightDriver:
             return dict(got) if isinstance(got, Mapping) else str(got)
         tab = self.page.context.new_page()
         try:
-            tab.goto(self._resolved_reopen_url(params), timeout=self.timeout_ms)
+            url = self._resolved_reopen_url(params)
+            _check_reopened_page(tab, tab.goto(url, timeout=self.timeout_ms), url)
             return str(tab.inner_text("body", timeout=self.timeout_ms))
         finally:
             tab.close()
@@ -694,7 +730,8 @@ class PlaywrightDriver:
             return self.reopen_text(params)
         tab = self.page.context.new_page()
         try:
-            tab.goto(self._resolved_reopen_url(params), timeout=self.timeout_ms)
+            url = self._resolved_reopen_url(params)
+            _check_reopened_page(tab, tab.goto(url, timeout=self.timeout_ms), url)
             places: dict[str, str] = {}
             for target, param in fields.items():
                 if self.reopen_fields is None:
@@ -1567,6 +1604,10 @@ class _ScreenCheck:
     reopened_floor: Mapping[str, int] = field(default_factory=dict)
     #: Each error-bearing line's count on the last reopened read.
     reopened_lines: dict[str, int] = field(default_factory=dict)
+    #: The watched-fields check (``AutoCompiler.watch_fields``): why the
+    #: save changed a field it didn't write, or "". Part of the read-back, so
+    #: a save that clobbered a sibling never settles as committed.
+    lens: Callable[[], str] | None = None
     passed: bool = False
     refuted: bool = False
     reason: str = "not run"
@@ -1749,6 +1790,14 @@ class _ScreenCheck:
         self.reason = f"{len(settled.held)}/{settled.total} checks held" + (
             f"; failed: {', '.join(problems)}" if problems else ""
         )
+        if self.passed and self.lens is not None:
+            why = self.lens()
+            if why:
+                # The written values landed, but the save changed a field it
+                # didn't write: refuted, and held for a person.
+                self.passed = False
+                self.refuted = True
+                self.reason += f"; {why}"
         # A screen that refutes the check doesn't show the record is absent:
         # the save may have landed wrong. Only PRESENT or UNKNOWN, so the settle
         # step can never call a refuted save safe to retry.
@@ -1930,10 +1979,12 @@ class AutoCompiler:
 
     ``watch_fields`` lists selectors of fields on the record that the run
     must leave as they were. Each is read on the reopened record before
-    anything is typed and again after the save (``openadapt.write_lens``); a
-    watched field the run didn't write that changed, or that can't be read
-    again, stops the run as refuted. A driver that can't reopen the record
-    can't watch fields, so the run stops before anything is typed.
+    anything is typed and again in the post-save read-back
+    (``openadapt.write_lens``), before the save is settled: a watched field
+    the run didn't write that changed, or that can't be read again, stops
+    the run as refuted and keeps the record held for a person instead of
+    marking it done. A driver that can't reopen the record can't watch
+    fields, so the run stops before anything is typed.
     """
 
     agent: Any
@@ -2281,6 +2332,7 @@ class AutoCompiler:
                 aliases=aliases,
                 baseline=before.value,
                 reopened_floor=_error_lines(before.value, self.error_markers)[0],
+                lens=self._lens_hook(reopen, lens_before, fields),
             )
             state["check"] = check
             state["commit_target"] = target
@@ -2368,11 +2420,6 @@ class AutoCompiler:
         if not self._confirmed(settled, check):
             return self._unconfirmed(
                 settled, check, "cold", item_key, params, agent_calls=calls["n"]
-            )
-        lens_why = self._lens_after(reopen, lens_before, check.expected)
-        if lens_why:
-            return self._lens_refuted(
-                settled, lens_why, "cold", item_key, params, agent_calls=calls["n"]
             )
         if recorder.rejected or isinstance(outcome, Errored):
             # The save landed and was checked, but the agent tried more after
@@ -2766,6 +2813,7 @@ class AutoCompiler:
             aliases={s.identity: s.param for s in steps if s.op == "fill" and s.param},
             baseline=before.value,
             reopened_floor=program.reopened_error_lines,
+            lens=self._lens_hook(reopen, lens_before, expected),
         )
         sent: dict[str, bool] = {}
 
@@ -2810,11 +2858,6 @@ class AutoCompiler:
             # A repaired selector that didn't verify is never kept.
             return self._unconfirmed(
                 settled, check, "warm", item_key, params, program=program
-            )
-        lens_why = self._lens_after(reopen, lens_before, expected)
-        if lens_why:
-            return self._lens_refuted(
-                settled, lens_why, "warm", item_key, params, program=program
             )
         used = program
         path: Path | None = self.program_path
@@ -3040,30 +3083,17 @@ class AutoCompiler:
             return ""
         return f"watched fields {verdict.code.value}: {verdict.reason}"
 
-    def _lens_refuted(
+    def _lens_hook(
         self,
-        settled: SettleResult,
-        why: str,
-        mode: str,
-        item_key: str,
-        params: Mapping[str, Any],
-        *,
-        agent_calls: int = 0,
-        program: CompiledProgram | None = None,
-    ) -> AutoRunResult:
-        return self._result(
-            AutoRunOutcome.STOPPED,
-            mode,
-            item_key=item_key,
-            reason=f"saved, but {why}; a person should check the record",
-            params=params,
-            agent_calls=agent_calls,
-            submits=settled.submits,
-            refuted=True,
-            checked_how="reopened",
-            settle=settled,
-            program=program,
-        )
+        reopen: Callable[[Mapping[str, str | None]], Any] | None,
+        before: LensSnapshot | None,
+        expected: Mapping[str, str],
+    ) -> Callable[[], str] | None:
+        """The watched-fields check the post-save read-back runs, or None
+        when no field is watched."""
+        if before is None or reopen is None:
+            return None
+        return lambda: self._lens_after(reopen, before, expected)
 
     # -- outcomes -----------------------------------------------------------
     @staticmethod

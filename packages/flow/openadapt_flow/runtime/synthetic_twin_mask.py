@@ -79,13 +79,39 @@ _PATTERN_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # Values no dossier listed, found by the label or title a screen puts next to
 # them. Each pattern masks only its ``v`` group, so the label stays readable.
 # A bare capitalized pair ("Save Changes") is never taken as a name: only a
-# label, a title or the ``LAST, First`` layout marks one.
-_NAME_WORD = r"[A-Z][A-Za-z'\-]+"
+# label, a title or the ``LAST, First`` layout marks one. Names are matched in
+# any script ``re`` can tell upper from lower case in (Latin, Greek,
+# Cyrillic), so ``Renée Çelik`` and ``Dr. Müller`` are names too.
+
+
+def _char_class(test: Any, limit: int = 0x0530) -> str:
+    """A regex class of every code point below ``limit`` passing ``test``."""
+    runs: list[tuple[int, int]] = []
+    for code in range(limit):
+        if test(chr(code)):
+            if runs and runs[-1][1] == code - 1:
+                runs[-1] = (runs[-1][0], code)
+            else:
+                runs.append((code, code))
+    return (
+        "["
+        + "".join(
+            re.escape(chr(a)) if a == b else f"{re.escape(chr(a))}-{re.escape(chr(b))}"
+            for a, b in runs
+        )
+        + "]"
+    )
+
+
+_UPPER = _char_class(str.isupper)
+_LOWER = _char_class(str.islower)
+_LETTER = r"[^\W\d_]"
+_NAME_WORD = rf"{_UPPER}(?:{_LETTER}|['\-])+"
 _LABELED_NAME_RE = re.compile(
     r"(?i:\b(?:patient|member|subscriber|insured|guarantor|beneficiary|client|"
     r"resident|employee|customer|full|contact)?\s*name|\bpatient|\bmember|"
     r"\bsubscriber|\binsured|\bguarantor)\s*[:#]\s*"
-    rf"(?P<v>{_NAME_WORD}(?:,\s*|\s+){_NAME_WORD}(?:\s+[A-Z]\.?(?!\w))?)"
+    rf"(?P<v>{_NAME_WORD}(?:,\s*|\s+){_NAME_WORD}(?:\s+{_UPPER}\.?(?!\w))?)"
 )
 _TITLED_NAME_RE = re.compile(
     rf"\b(?:Dr|Mr|Mrs|Ms|Mx)\.?\s+(?P<v>{_NAME_WORD}(?:\s+{_NAME_WORD})?)"
@@ -99,8 +125,8 @@ _UI_WORDS = (
     "Print|Export|Import|Open|View|Home|Settings|Apply|Reset|Clear|Word|Text"
 )
 _LAST_FIRST_RE = re.compile(
-    rf"\b(?P<v>(?!(?:{_UI_WORDS}),)[A-Z][A-Z'\-]{{2,}},\s?"
-    rf"(?!(?:{_UI_WORDS})\b)[A-Z][a-z'\-]+[A-Za-z'\-]*)\b"
+    rf"\b(?P<v>(?!(?:{_UI_WORDS}),){_UPPER}(?:{_UPPER}|['\-]){{2,}},\s?"
+    rf"(?!(?:{_UI_WORDS})\b){_UPPER}(?:{_LOWER}|['\-])+(?:{_LETTER}|['\-])*)\b"
 )
 _LABELED_ID_RE = re.compile(
     r"(?i:\b(?:mrn|chart|medical\s+record|record|patient\s+id|member\s+id|"
@@ -111,10 +137,11 @@ _LABELED_DOB_RE = re.compile(
     r"(?i:\b(?:dob|d\.o\.b\.|date\s+of\s+birth|birth\s*date|born))\s*[:#]?\s*"
     r"(?P<v>\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})"
 )
-#: Six or more digits standing alone: a chart number or account number. An
-#: order number or a timestamp is masked too; that costs a VLM a number it
-#: rarely needs, while letting an unlisted MRN through would leak it.
-_BARE_DIGITS_RE = re.compile(r"(?<![\w$.,/-])(?P<v>\d{6,12})(?![\w/-])")
+#: Six or more digits standing alone, however many: a chart number, an
+#: account number, a 13-digit national ID. An order number or a timestamp is
+#: masked too; that costs a VLM a number it rarely needs, while letting an
+#: unlisted MRN through would leak it.
+_BARE_DIGITS_RE = re.compile(r"(?<![\w$.,/-])(?P<v>\d{6,})(?![\w/-])")
 
 _UNLISTED_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("name", _LABELED_NAME_RE),
@@ -206,8 +233,15 @@ class MaskReport:
         raw_dossier_leaks: Count of dossier keys whose tokens appear in the raw
             OCR text of a box that was not repainted, or survive in the text
             painted over a repainted box (0 when masking succeeded completely).
-        leaked_keys: Dossier keys that leaked, if any.
+            Unlisted values that survive (``unlisted_leaks``) are counted
+            here too, so a caller that refuses on it refuses on them.
+        leaked_keys: Dossier keys that leaked, if any, then ``unlisted:<kind>``
+            for each kind of unlisted value that leaked.
         leaked_box_indices: Indices into ``ocr_boxes`` of the leaking boxes.
+        unlisted_leaks: Values no dossier listed (a labeled name or ID, a
+            ``LAST, First`` name, a long digit run), found in a box's raw OCR
+            text read with the label beside or above it, that still show in
+            the text the VLM will read.
     """
 
     total_boxes: int
@@ -217,6 +251,7 @@ class MaskReport:
     raw_dossier_leaks: int
     leaked_keys: tuple[str, ...] = ()
     leaked_box_indices: tuple[int, ...] = ()
+    unlisted_leaks: int = 0
 
 
 def _hash_int(hkey: bytes, raw: str, nonce: int) -> int:
@@ -827,7 +862,29 @@ class SyntheticTwinProjector:
         """Return the original raw value for ``twin_value``, or ``twin_value`` if unknown."""
         return self._twin_to_raw.get(twin_value, twin_value)
 
-    def mask_text(self, text: str, *, force_fragments: bool = False) -> tuple[str, int]:
+    def unlisted_values(self, text: str, *, context: str = "") -> list[tuple[str, str]]:
+        """``(kind, value)`` for each value no dossier listed in ``text``.
+
+        ``context`` is the text just before ``text`` (the OCR box beside or
+        above it, often its label), so ``Patient:`` in one box marks the name
+        in the next. Only the part of a value inside ``text`` is returned.
+        """
+        return [(cat, text[a:b]) for cat, a, b in self._unlisted_spans(text, context)]
+
+    def _unlisted_spans(self, text: str, context: str) -> list[tuple[str, int, int]]:
+        joined = f"{context} {text}" if context else text
+        offset = len(joined) - len(text)
+        out: list[tuple[str, int, int]] = []
+        for cat, pattern in _UNLISTED_SPECS:
+            for match in pattern.finditer(joined):
+                start, end = match.start("v") - offset, match.end("v") - offset
+                if end > 0 and end > max(0, start):
+                    out.append((cat, max(0, start), end))
+        return out
+
+    def mask_text(
+        self, text: str, *, force_fragments: bool = False, context: str = ""
+    ) -> tuple[str, int]:
         """Replace known dossier values and detected PHI patterns in one pass.
 
         Exact registered values are replaced first; then every dossier
@@ -842,6 +899,9 @@ class SyntheticTwinProjector:
             force_fragments: Replace every digit run and month name, for
                 text that holds one part of a dossier value (a digit sequence
                 or a date) split across adjacent OCR boxes.
+            context: Text just before ``text`` on screen (the OCR box beside
+                or above it), read with it to find labeled unlisted values;
+                it is never masked or returned.
 
         Returns:
             A tuple ``(masked_text, replacement_count)``.
@@ -899,10 +959,9 @@ class SyntheticTwinProjector:
             for match in pattern.finditer(text):
                 _add(match.start(), match.end(), cat)
         # 5. Values no dossier listed: labeled or titled names, labeled IDs and
-        # birth dates, and long bare digit runs.
-        for cat, pattern in _UNLISTED_SPECS:
-            for match in pattern.finditer(text):
-                _add(match.start("v"), match.end("v"), cat)
+        # birth dates, and long bare digit runs, read with the label beside.
+        for cat, start, end in self._unlisted_spans(text, context):
+            _add(start, end, cat)
         for span in find_dates(text):
             if span.full_year:
                 _add(span.start, span.end, "date")
@@ -1062,6 +1121,15 @@ def mask_screenshot_png(
                 raw_hits[line[pos]].add(key)
                 split_boxes.add(line[pos])
 
+    # A label and its value are often separate OCR boxes ("Patient:" |
+    # "Margaret Okonkwo"): each box is read with the box before it on its
+    # line, or the label box just above it.
+    contexts = _label_contexts(ocr_boxes, lines)
+    raw_unlisted = [
+        projector.unlisted_values(box.text, context=contexts.get(idx, ""))
+        for idx, box in enumerate(ocr_boxes)
+    ]
+
     masked_box_count = 0
     masked_token_count = 0
     repainted: set[int] = set()
@@ -1069,7 +1137,9 @@ def mask_screenshot_png(
 
     for idx, box in enumerate(ocr_boxes):
         masked_text, count = projector.mask_text(
-            box.text, force_fragments=idx in split_boxes
+            box.text,
+            force_fragments=idx in split_boxes,
+            context=contexts.get(idx, ""),
         )
         if count == 0:
             continue
@@ -1116,6 +1186,20 @@ def mask_screenshot_png(
             leaked_keys.add(key)
             leaked_boxes.update(line[pos] for pos in positions)
     leaked = [key for key in projector.dossier if key in leaked_keys]
+    # Unlisted values found in the raw text must not show in what the VLM
+    # will read: an unrepainted box, or one painted with the value kept.
+    unlisted_kinds: list[str] = []
+    unlisted_leaks = 0
+    for idx, found in enumerate(raw_unlisted):
+        visible = painted_texts.get(idx, ocr_boxes[idx].text)
+        for kind, value in found:
+            if projector.dossier_hits(value):
+                continue  # a dossier value: the audit above counts it
+            if re.search(rf"(?<!\w){re.escape(value)}(?!\w)", visible):
+                unlisted_leaks += 1
+                leaked_boxes.add(idx)
+                if f"unlisted:{kind}" not in unlisted_kinds:
+                    unlisted_kinds.append(f"unlisted:{kind}")
 
     out = io.BytesIO()
     img.save(out, format="PNG")
@@ -1124,11 +1208,42 @@ def mask_screenshot_png(
         masked_box_count=masked_box_count,
         unmasked_box_count=len(ocr_boxes) - masked_box_count,
         masked_token_count=masked_token_count,
-        raw_dossier_leaks=len(leaked),
-        leaked_keys=tuple(leaked),
+        raw_dossier_leaks=len(leaked) + unlisted_leaks,
+        leaked_keys=(*leaked, *unlisted_kinds),
         leaked_box_indices=tuple(sorted(leaked_boxes)),
+        unlisted_leaks=unlisted_leaks,
     )
     return out.getvalue(), report
+
+
+def _label_contexts(
+    ocr_boxes: Sequence[OcrTextBox], lines: Sequence[Sequence[int]]
+) -> dict[int, str]:
+    """For each box, the text read before it: the box to its left on its
+    line, or, for the first box on a line, a label box (ending in ``:``)
+    just above it that overlaps it horizontally."""
+    out: dict[int, str] = {}
+    for line in lines:
+        for pos in range(1, len(line)):
+            out[line[pos]] = ocr_boxes[line[pos - 1]].text
+    for line in lines:
+        first = line[0]
+        x, y, w, h = ocr_boxes[first].region
+        best: tuple[int, int] | None = None
+        for idx, box in enumerate(ocr_boxes):
+            if idx == first or not box.text.rstrip().endswith(":"):
+                continue
+            bx, by, bw, bh = box.region
+            gap = y - (by + bh)
+            if gap < 0 or gap > 1.5 * max(1, h, bh):
+                continue
+            if min(x + max(1, w), bx + max(1, bw)) <= max(x, bx):
+                continue  # not above it
+            if best is None or gap < best[0]:
+                best = (gap, idx)
+        if best is not None:
+            out[first] = ocr_boxes[best[1]].text
+    return out
 
 
 def _reading_lines(ocr_boxes: Sequence[OcrTextBox]) -> list[list[int]]:

@@ -4126,12 +4126,11 @@ class TraceSynthesizer:
         catalog_desc = self._wire_catalog(catalog, aliases)
         guard = LocalEgressGuard(self.egress_ledger, policy=self._policy(vocabulary))
         # Second check before the guard: no raw demonstration value may appear
-        # whole in the wire, whatever the vocabulary allows.
+        # whole in a data field of the payload. Only the literals the caller
+        # declared are exempt, and one word of the fixed vocabulary, which a
+        # screen label may be (vet_screen_text keeps it).
         raw_literals = frozenset(
             t for t in _trace_literals(traces) if t.strip().casefold() not in allowed
-        )
-        wire_words = frozenset(w.casefold() for w in vocabulary) | frozenset(
-            w.casefold() for w in self.shifter.output_vocabulary()
         )
         allowed_anchors = tuple(sorted(catalog.anchors))
         anchor_specs = tuple(
@@ -4145,7 +4144,9 @@ class TraceSynthesizer:
                 today_ref, shifted, narration, catalog_desc, feedback
             )
             wire = canonical_json(payload)
-            leaked = raw_value_leaks(wire, raw_literals, wire_words)
+            leaked = raw_value_leaks(
+                payload, raw_literals, allowed, structural_words=vocabulary
+            )
             if leaked:
                 raise RawValueEgressError(leaked)
             verdict = guard.check_and_record(payload, destination="synthesizer")
@@ -4284,28 +4285,78 @@ class RawValueEgressError(RuntimeError):
         )
 
 
-def raw_value_leaks(
-    wire: str, raw_literals: Iterable[str], allowed_words: Iterable[str] = ()
-) -> int:
-    """How many raw values from ``raw_literals`` appear whole in ``wire``.
+#: Top-level payload fields that carry no demonstration data: the fixed
+#: kernel API text, the schemas the caller declared (as wire aliases), the
+#: shifted reference date and the checker's fixed codes.
+_STRUCTURAL_PAYLOAD_FIELDS = frozenset(
+    {"instructions", "input_schema", "output_schema", "today_ref", "checker_feedback"}
+)
+#: Fields of a demonstration event that name a kernel op or an anchor alias.
+_STRUCTURAL_EVENT_FIELDS = frozenset({"op", "anchor"})
 
-    A value is looked for as a whole-word, case-folded match, both as written
-    and as JSON escapes it. A value of fewer than three characters, or made
-    only of ``allowed_words`` (the fixed vocabulary and the shifter's own
-    surrogates), carries nothing beyond that vocabulary and is skipped.
+
+def _payload_data_texts(payload: Any) -> list[str]:
+    """Every string (and number, as text) in the data fields of a payload:
+    the narration, the anchor catalog and the demonstrations, but not the
+    object keys or the structural fields above."""
+    out: list[str] = []
+
+    def walk(v: Any, section: str | None) -> None:
+        if isinstance(v, Mapping):
+            for k, item in v.items():
+                k = str(k)
+                if section is None and k in _STRUCTURAL_PAYLOAD_FIELDS:
+                    continue
+                if section == "demonstrations" and k in _STRUCTURAL_EVENT_FIELDS:
+                    continue
+                walk(item, k if section is None else section)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                walk(item, section)
+        elif isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            out.append(json.dumps(v))
+
+    walk(payload, None)
+    return out
+
+
+def raw_value_leaks(
+    payload: Any,
+    raw_literals: Iterable[str],
+    trusted_literals: Iterable[str] = (),
+    *,
+    structural_words: Iterable[str] = (),
+) -> int:
+    """How many raw values from ``raw_literals`` appear whole in ``payload``.
+
+    ``payload`` is the decoded payload (or its JSON text). Each string in its
+    data fields (the narration, the anchor catalog, the demonstrations) is
+    searched for each raw value as a whole-word, case-folded match. Object
+    keys and the structural fields (the kernel API text, the declared
+    schemas, the reference date, checker codes, event ops and anchor
+    aliases) hold no demonstration data and are not searched. A value of
+    fewer than three characters is skipped, and so is one the caller
+    declared in ``trusted_literals``, or a single word with no digits that
+    ``structural_words`` (the fixed synthesis vocabulary) holds, such as a
+    status label ``Draft``. A value of several words is never exempt for
+    being made of vocabulary words: together they can be a note or a name.
     """
-    allowed = {w.casefold() for w in allowed_words}
-    haystack = wire.casefold()
+    if isinstance(payload, (str, bytes)):
+        payload = json.loads(payload)
+    texts = [t.casefold() for t in _payload_data_texts(payload)]
+    trusted = {" ".join(str(t).split()).casefold() for t in trusted_literals}
+    words = {str(w).casefold() for w in structural_words}
     count = 0
     for raw in raw_literals:
         text = str(raw).strip()
-        if len(text) < 3:
+        if len(text) < 3 or " ".join(text.split()).casefold() in trusted:
             continue
-        words = [w.casefold() for w in re.findall(r"\w+", text)]
-        if not words or all(w in allowed for w in words):
+        if re.fullmatch(r"[^\W\d_]+", text) and text.casefold() in words:
             continue
-        forms = {text.casefold(), json.dumps(text)[1:-1].casefold()}
-        if any(re.search(rf"(?<!\w){re.escape(f)}(?!\w)", haystack) for f in forms):
+        pattern = re.compile(rf"(?<!\w){re.escape(text.casefold())}(?!\w)")
+        if any(pattern.search(t) for t in texts):
             count += 1
     return count
 
