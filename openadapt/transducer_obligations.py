@@ -42,6 +42,7 @@ from openadapt.transducer_fields import (
     label_key,
     mask_uris,
     names_a_field,
+    quoted_empty,
     shows_whole_uri,
     unquoted_label,
     uris_of,
@@ -435,8 +436,10 @@ def _bound_field(
 
     def key(shown: str) -> str:
         # ``Claim #`` is ``Claim``'s, ``"Zone Code"`` and ``{"Dose"`` their
-        # label's: what wraps a label is no part of it.
-        return re.sub(r"^\W+|\W+$", "", label_key(shown))
+        # label's: what wraps a label is no part of it, but for a label
+        # that is all symbol (``#``), which is itself.
+        folded = label_key(shown)
+        return re.sub(r"^\W+|\W+$", "", folded) or folded.strip()
 
     # Each value of a field under ``label`` the matcher would part again at
     # a separator inside it once its tab is a space (``Ready\tState:
@@ -465,7 +468,7 @@ def _bound_field(
                     v, w = m.span("value")
                     value = line[a + v : a + w]
                     tabbed = re.sub(r"[ \t]*\t[ \t]*", " ", value)
-                    empty = re.fullmatch(r"[ \t]*([\"'])[ \t]*\1[ \t]*", tabbed)
+                    empty = quoted_empty(tabbed)
                     if empty or re.search(r"[:=]", mask_uris(tabbed)):
                         # Read whole: a separator inside it, tab or space
                         # before it (``Ready State: Closed``), or quotes
@@ -506,13 +509,22 @@ def _label_scan_text(expected: str, text: str) -> str:
     then ``  Status: Inactive``,
     :func:`~openadapt.transducer_fields.current_fields`) is never scanned:
     a past value never verifies a write."""
-    text = current_fields(text)
-    if not iter_uri_spans(expected):
-        return mask_uris(text)
     want = _norm_value(_bare(expected))
-    return _replace_uris(
-        text, lambda uri: uri if _norm_value(uri) == want else URI_MASK * len(uri)
-    )
+
+    def scanned(line: str) -> str:
+        if json_fields(line) is not None:
+            # A JSON object's strings are read decoded and whole
+            # (:func:`~openadapt.transducer_fields.json_fields`): a URI
+            # inside one is that value's own (``{"Note": "See
+            # https://a.test/x"}``), never a place a label shows.
+            return line
+        if not iter_uri_spans(expected):
+            return mask_uris(line)
+        return _replace_uris(
+            line, lambda uri: uri if _norm_value(uri) == want else URI_MASK * len(uri)
+        )
+
+    return "\n".join(scanned(line) for line in current_fields(text).split("\n"))
 
 
 def _value_in_text(
@@ -604,9 +616,11 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
             if not m or _in_uri(part, m) or not names_a_field(m["label"]):
                 continue
             value = _squash(m.group("value"))
-            if re.fullmatch(r"([\"'])\s*\1", value):
-                value = ""  # ``"Zone": ""`` shows ``Zone`` empty
-            if not value and i == len(spans) - 1:
+            # ``"Zone": ""`` shows ``Zone`` empty, never the line below.
+            empty = quoted_empty(value)
+            if empty:
+                value = ""
+            if not value and not empty and i == len(spans) - 1:
                 # Only the value the next line holds, isolated as every
                 # reader isolates it (:func:`~openadapt.transducer_fields.
                 # value_below`: ``Albion`` of ``\u2022 Albion | Ref\tN7``),
@@ -1145,6 +1159,20 @@ def _unlabeled(
             span = value_below(line)
             if span:
                 line = _blank(line, *span)
+        pairs = json_fields(line)
+        if pairs is not None:
+            # A JSON object is read as JSON (:func:`~openadapt.
+            # transducer_fields.json_fields`): its keys are its labels,
+            # never text a pinned value shows in (``{"Note": "x", "Beta":
+            # "y"}`` shows no ``Beta``), each value kept as every other
+            # field's is, a barrier before each.
+            kept = [
+                f"{k}: {v}" if not values else v
+                for k, v in pairs
+                if blank is not None and not blank(unquoted_label(k).strip(), v)
+            ]
+            lines.append("".join(FIELD_BARRIER + v for v in kept))
+            continue
         nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
         span = value_below(nxt)
         shown_below = nxt[span[0] : span[1]].strip() if span else None

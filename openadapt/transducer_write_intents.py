@@ -147,13 +147,18 @@ _BOX_NOUN = r"(?:checkbox|check\s+box|box|field)"
 #: (``Check Alerts then uncheck Sync field`` is two). A checkbox verb is a
 #: command by itself, a whole word (``and Marketing`` is no ``mark``); any
 #: other verb only with the value it writes in its own clause (``and set
-#: Zone to``, ``and enter 'x'``), never past a checkbox noun, so a label's
-#: own word (``the Search and Update box and set Mode to 'X'``) is never one.
+#: Zone to``, ``and enter 'x'``), its target ending in a checkbox noun only
+#: right before that ``to`` (``and set Mode field to 'X'``), never past one
+#: otherwise, so a label's own word (``the Search and Update box and set
+#: Mode to 'X'``, ``the Search and Update field and the Sync box``) is
+#: never one.
 _AND_COMMAND = (
     rf"(?:and[^\S\n]+then|and|then)[^\S\n]+"
     rf"(?:(?:(?:un)?(?:check|tick|mark)|toggle)\b"
     rf"|(?:clear|enable|disable|{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill)"
-    rf"[^\S\n]+(?:⟦|(?:(?!\b{_BOX_NOUN}\b)[^.,;!?\n])*?\b(?:to|as|into|in)\b))"
+    rf"[^\S\n]+(?:⟦|(?:(?!\b{_BOX_NOUN}\b)[^.,;!?\n]"
+    rf"|\b{_BOX_NOUN}\b(?=[^\S\n]+(?:to|as|into|in)\b))*?"
+    rf"\b(?:to|as|into|in)\b))"
 )
 
 #: The end of a checkbox's clause right after its noun: a sentence or clause
@@ -169,15 +174,27 @@ _BOX_END = (
 #: ``field`` may be (``the Track and Field of Play box``).
 _BOX_ONLY_NOUN = r"(?:checkbox|check\s+box|box)"
 
+#: A checkbox noun that ends its clause outright: one that only ever names a
+#: checkbox (:data:`_BOX_ONLY_NOUN`) before any end (:data:`_BOX_END`), or
+#: ``field`` before a sentence or clause mark, the line's end or a word that
+#: starts another clause (``the Search and Update field and the Sync box``),
+#: never before a word that goes on naming it (``the Track and Field of
+#: Play box``).
+_CLAUSE_NOUN = (
+    rf"(?:{_BOX_ONLY_NOUN}\b{_BOX_END}"
+    r"|field\b(?=[^\S\n]*(?:[.,;:!?)\n]|$)|[^\S\n]+(?:and|then|or|to)\b))"
+)
+
 #: A checkbox named before its ``box`` (``check the Option (v2) box``), no
 #: second command inside its label (:data:`_AND_COMMAND`), its noun the last
 #: one that ends its clause (:data:`_BOX_END`: ``the Track and Field of Play
 #: box`` names one box), never past one that ends a clause itself (``the
-#: Alerts box and the Sync box`` names ``Alerts``: :data:`_BOX_ONLY_NOUN`).
+#: Alerts box and the Sync box`` names ``Alerts``, ``the Search and Update
+#: field and the Sync box`` ``Search and Update``: :data:`_CLAUSE_NOUN`).
 _BOX_LABEL = re.compile(
     rf"\b((?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?)"
     rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
-    rf"(?:[^\S\n]+(?!{_AND_COMMAND}|{_BOX_ONLY_NOUN}\b{_BOX_END}){_BOX_WORD})*)"
+    rf"(?:[^\S\n]+(?!{_AND_COMMAND}|{_CLAUSE_NOUN}){_BOX_WORD})*)"
     rf"(?=[^\S\n]+{_BOX_NOUN}\b{_BOX_END})",
     re.I,
 )

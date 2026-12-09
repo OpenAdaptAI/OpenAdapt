@@ -14911,3 +14911,205 @@ def test_r60_a_longer_label_with_any_label_character_is_another_field(
     w = SavedWrite("input|zone", "Ready", 1, confirmed=True)
     assert _read_back_in(w, f"Zone: Ready\n{longer}: Wrong")
     assert not _read_back_in(w, "Zone: Ready\nZone: Wrong")
+
+
+@pytest.mark.parametrize(
+    ("prompt", "writes"),
+    [
+        (
+            "Check Alerts and set Mode field to 'X'. Set Stage to 'Ready'.",
+            [("Alerts", "1"), ("Mode", "X"), ("Stage", "Ready")],
+        ),
+        (
+            "Check the Search and Update field and the Sync box.",
+            [("Search and Update", "1")],
+        ),
+        (
+            "Check the Search and Update box and set Mode to 'X'.",
+            [("Search and Update", "1"), ("Mode", "X")],
+        ),
+        ("Check Mail and Marketing box.", [("Mail and Marketing", "1")]),
+        (
+            "Check the Track and Field of Play box.",
+            [("Track and Field of Play", "1")],
+        ),
+        ("Check Alerts then uncheck Sync field.", [("Alerts", "1"), ("Sync", "0")]),
+    ],
+)
+def test_r61_a_value_command_after_a_checkbox_is_one_only_with_its_value(
+    prompt: str, writes: list[tuple[str, str]]
+) -> None:
+    assert _r58_writes(prompt) == writes
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        'Tag: A | "Dose": 9',
+        'Tag: A, "Dose": 9',
+        'Tag: A; "Dose": 9',
+        "Tag: A | “Dose”: 9",
+        "Tag: A, ‘Dose’: 9",
+    ],
+)
+def test_r61_a_quoted_label_after_a_field_separator_is_its_field(row: str) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    obs = compile_write_obligations("Set Dose to '5'.")
+    assert not _r44_ok(obs, f"Dose: 5\n{row}")
+    assert _r44_ok(obs, f"Dose: 5\n{row.replace('9', '5')}")
+    w = SavedWrite("input|dose", "5", 1, confirmed=True)
+    assert not _read_back_in(w, f"Dose: 5\n{row}")
+
+
+@pytest.mark.parametrize("quoted", ['" Dose ": 9', "' Dose': 9", '"Dose ": 9'])
+def test_r61_a_quoted_label_padded_inside_its_quotes_is_its_field(
+    quoted: str,
+) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    instruction = 'Open the record named "Delta Co" and set Dose to "5". Save it.'
+    readback = f"Name: Delta Co\nDose: 5\n{quoted}"
+    tr, state = _reopen_run({"name": "Delta Co"}, [("5", readback)], instruction)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+    w = SavedWrite("input|dose", "5", 1, confirmed=True)
+    assert not _read_back_in(w, f"Dose: 5\n{quoted}")
+    assert _read_back_in(w, f"Dose: 5\n{quoted.replace('9', '5')}")
+    assert not _r44_ok(compile_write_obligations("Set Dose to '5'."), readback)
+
+
+@pytest.mark.parametrize("empty", ['""', "''", "“”"])
+def test_r61_an_explicitly_empty_quoted_value_never_borrows_the_next_line(
+    empty: str,
+) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    obs = compile_write_obligations("Set Zone to 'Ready'.")
+    w = SavedWrite("input|zone", "Ready", 1, confirmed=True)
+    assert not _r44_ok(obs, f"Zone: {empty}\nReady")
+    assert not _read_back_in(w, f"Zone: {empty}\nReady")
+    assert _r44_ok(obs, "Zone:\nReady")
+    assert _read_back_in(w, "Zone:\nReady")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"Note":"x | Zone: Ready | History: | Tag: y"}',
+        '{"Note":"x | Zone: Ready | Previous: | Tag: y"}',
+        '{"Note":"x","Previous Zone":"Ready"}',
+    ],
+)
+def test_r61_a_json_line_is_read_as_json_before_any_history_rule(text: str) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    assert not _r44_ok(compile_write_obligations("Set Zone to 'Ready'."), text)
+    w = SavedWrite("input|zone", "Ready", 1, confirmed=True)
+    assert not _read_back_in(w, text)
+
+
+@pytest.mark.parametrize(
+    ("row", "shown"),
+    [
+        ('{"Note":"x","Beta":"y"}', False),
+        ('{"Note":"x","Previous Name":"Beta"}', False),
+        ('{"History":"Beta","Note":"x"}', False),
+        ('{"Note":"Beta","Tag":"y"}', True),
+    ],
+)
+def test_r61_a_json_key_or_history_key_never_shows_the_pinned_record(
+    row: str, shown: bool
+) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    write = CompiledFieldObligation("w", "write", "Dose", "5")
+    text = f"{row}\nDose: 5"
+    assert _shows_pins(text, {"name": "Beta"}) is shown
+    assert evaluate_reopened_record([write], text, ["5"], {"name": "Beta"}).ok is shown
+    named = compile_write_obligations(
+        "Open the record named 'Beta' and set Dose to '5'."
+    )
+    assert _r44_ok(named, text) is shown
+
+
+@pytest.mark.parametrize(
+    ("value", "text", "ok"),
+    [
+        ("1.0", '{"Data":1.0000000000000001}', False),
+        ("1.0000000000000001", '{"Data":1.0000000000000001}', True),
+        ("[]", '{"Data":[null]}', False),
+        ("[null]", '{"Data":[null]}', True),
+        ("See https://a.test/x", '{"Note":"See https://a.test/x"}', True),
+        ("See https://a.test/x", '{"Note":"See https://a.test/y"}', False),
+    ],
+)
+def test_r61_a_json_value_is_decoded_exactly_and_compared_whole(
+    value: str, text: str, ok: bool
+) -> None:
+    from openadapt.transducer_fields import json_fields
+
+    label = text[2:6]
+    obs = [CompiledFieldObligation("w", "write", label, value)]
+    assert _r44_ok(obs, text) is ok
+    assert dict(json_fields(text) or [])[label] == text[8:-1].strip('"')
+
+
+def test_r61_a_next_line_iso_timestamp_is_its_bare_labels_value() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    want = "2026-12-10T08:45:00Z"
+    text = f"Start\n2026-12-11T08:45:00Z\nEnd: {want}"
+    w = SavedWrite("input|start", want, 1, confirmed=True)
+    assert not _read_back_in(w, text)
+    assert not _r44_ok(compile_write_obligations(f"Set Start to '{want}'."), text)
+    assert _read_back_in(w, f"Start\n{want}\nEnd: 2026-12-11T08:45:00Z")
+
+
+@pytest.mark.parametrize(
+    "longer", ["Zone (v2) ID", "Zone (v2) Old Code", "Zone (a) b (c)"]
+)
+def test_r61_a_longer_label_with_words_after_a_note_is_another_field(
+    longer: str,
+) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|zone", "Ready", 1, confirmed=True)
+    assert _read_back_in(w, f"Zone: Ready\n{longer}: Wrong")
+    assert not _read_back_in(w, "Zone: Ready\nZone 50 (note: provisional)")
+
+
+@pytest.mark.parametrize(
+    ("row", "shown"),
+    [
+        ("'Settings' Customer Order External Reference Code: urn:demo:X'", True),
+        ("'Settings' Customer Order External Reference Code\turn:demo:X'", True),
+        ("Title: 'Drivers' guide to urn:demo:X'", False),
+    ],
+)
+def test_r61_a_possessive_quote_reads_a_label_of_any_length_ahead(
+    row: str, shown: bool
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    assert value_in_confirmed_writes(uri, [row]) is shown
+    assert _shows_pins(row, {"record": uri}) is shown
+    verdict = evaluate_reopened_record(
+        [write], f"{row}\nPhase: Done", ["Done"], {"record": uri}
+    )
+    assert verdict.ok is shown
+
+
+@pytest.mark.parametrize("label", ["#", "%", "№"])
+def test_r61_a_structured_field_with_no_letter_is_still_its_own_field(
+    label: str,
+) -> None:
+    obs = compile_write_obligations("Save the form.", structured_fields={label: "5"})
+    assert [(o.label, o.expected_value) for o in obs if o.kind == "write"] == [
+        (label, "5")
+    ]
+    assert _r44_ok(obs, f"{label}: 5")
+    assert not _r44_ok(obs, f"{label}: 9")
+    assert not _r44_ok(obs, "Call at 10:30\nNote: 5")

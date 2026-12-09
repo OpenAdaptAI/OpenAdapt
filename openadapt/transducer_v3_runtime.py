@@ -650,11 +650,12 @@ def _labelled_at(part: str, at: int, want: str) -> int | None:
 #: The rest of a longer label after a label shown with no separator: words
 #: of any label's characters (:data:`~openadapt.transducer_fields.
 #: _LABEL_CHAR`), any number of them (``International Distribution
-#: Reference Number:``, ``R&D:``, ``A/B:``), then perhaps one note in
-#: parentheses, then the separator (``2:``, ``Count: 7``, ``(mg): 5``),
-#: never a value with a note in it (``50 (note: provisional)``).
+#: Reference Number:``, ``R&D:``, ``A/B:``) and notes in parentheses
+#: among them (``(v2) ID:``, ``(a) b (c):``), then the separator (``2:``,
+#: ``Count: 7``, ``(mg): 5``), never a value with a note in it (``50
+#: (note: provisional)``).
 _LABEL_REST = re.compile(
-    rf"(?:{_IN_LABEL}[^\n\r\t|;,:=()])*(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)"
+    rf"(?:{_IN_LABEL}[^\n\r\t|;,:=()]|\([^()\n]*\))*[^\S\n]*[:=](?:\s|$)"
 )
 
 
@@ -662,12 +663,12 @@ _LABEL_REST = re.compile(
 #: (``ID:12345``, ``ID (local):12345``, ``(local):12345``, ``2:12345`` or
 #: ``Status:Cancelled`` after ``Order``, so ``Order 2:12345`` is not
 #: ``Order``): words of any label's characters (``R&D:``), any number of
-#: them, and perhaps one note in parentheses, or the note alone, never a
-#: time (``24:7 Services``) or a URI (:data:`_URI`: ``https://wrong.test``
+#: them, and notes in parentheses among them or alone (``(v2) ID:``), never
+#: a time (``24:7 Services``) or a URI (:data:`_URI`: ``https://wrong.test``
 #: after ``Website``, or ``XMPP:12345`` after ``Contact``, is its value).
 _COLON_LABEL_REST = re.compile(
-    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[^\n\r\t|;,:=()])*(?:\([^()\n]*\))?"
-    rf"|\([^()\n]*\))[^\S\n]*{_LABEL_SEP}",
+    rf"(?:{_IN_LABEL}\w|\([^()\n]*\))(?:{_IN_LABEL}[^\n\r\t|;,:=()]|\([^()\n]*\))*"
+    rf"[^\S\n]*{_LABEL_SEP}",
     re.I,
 )
 
@@ -753,12 +754,26 @@ def _part_entries(
         for at in dict.fromkeys((start.end(), start.start(1))):
             end = _quoted_label_end(part, at, want) if at >= done else None
             m = _AFTER_LABEL.match(part, end) if end is not None else None
-            if m and not any(a <= at < b for a, b in uris):
+            # A label alone, the rest of its line empty (``Start`` then
+            # ``2026-12-11T08:45:00Z`` below it).
+            alone = end is not None and bare and not (part[end:] + rest).strip()
+            if (m or alone) and not any(a <= at < b for a, b in uris):
                 break
         else:
             continue
-        done = m.end()
-        value = m.group(2)
+        done = m.end() if m else len(part)
+        value = m.group(2) if m else ""
+        if alone:
+            # A label alone on its line holds the value the next non-empty
+            # line holds (:func:`~openadapt.transducer_fields.value_below`:
+            # ``Start`` then ``2026-12-11T08:45:00Z``), as the obligation
+            # matcher reads it; with none there, it is a heading.
+            nxt = next((r for r in below if r.strip()), "")
+            span = value_below(nxt)
+            if span:
+                value = nxt[span[0] : span[1]]
+                out.append((unquoted_label(part[at:end]), _squash(value)))
+            continue
         if ":" not in m.group(1) and "=" not in m.group(1):
             # No separator: a value at all, not the rest of a longer label
             # (``Notes 2:``, ``Dose (mg):``). A note inside the value
@@ -787,13 +802,17 @@ def _quoted_label_end(part: str, at: int, want: str) -> int | None:
     """Where a label that is ``want`` starting at ``at`` of ``part`` ends
     (:func:`_labelled_at`), in one pair of quotes or none, as every reader
     reads a label (:func:`~openadapt.transducer_fields.unquoted_label`:
-    ``"Dose"`` and ``'Dose'`` are ``Dose``); else ``None``."""
+    ``"Dose"``, ``'Dose'`` and ``" Dose "`` are ``Dose``, space inside its
+    quotes no part of it); else ``None``."""
     quote = part[at : at + 1]
     if quote in ('"', "'", "\u201c", "\u2018"):
-        end = _labelled_at(part, at + 1, want)
-        if end is not None and unquoted_label(part[at : end + 1]) != part[at : end + 1]:
-            return end + 1
-        return None
+        inner = at + 1 + len(part[at + 1 :]) - len(part[at + 1 :].lstrip(" "))
+        end = _labelled_at(part, inner, want)
+        if end is None:
+            return None
+        close = end + len(part[end:]) - len(part[end:].lstrip(" "))
+        quoted = part[at : close + 1]
+        return close + 1 if unquoted_label(quoted) != quoted else None
     return _labelled_at(part, at, want)
 
 
