@@ -45,7 +45,7 @@ import secrets
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterator, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
 
@@ -479,6 +479,20 @@ class PendingEscalation(BaseModel):
 ENC_SUFFIX = ".enc"
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict(text: str | bytes) -> Any:
+    """``json.loads`` that refuses an object with a repeated key."""
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+
+
 class CheckpointStore:
     """Read/write the durable artifacts under a run directory.
 
@@ -631,7 +645,8 @@ class CheckpointStore:
 
     def _read_json(self, path: Path) -> Optional[dict]:
         """Read a plaintext ``path`` or its ``.enc`` sibling (decrypting the
-        latter), returning the parsed dict or None when neither exists."""
+        latter), returning the parsed dict or None when neither exists. A
+        repeated object key raises ``ValueError``: readers disagree on it."""
         enc = path.with_name(path.name + ENC_SUFFIX)
         if enc.is_file():
             from openadapt_flow import crypto as _crypto
@@ -642,9 +657,9 @@ class CheckpointStore:
                 aad=_crypto.CHECKPOINT_AAD,
                 keys=self._keys(),
             )
-            return json.loads(decrypted)  # type: ignore[no-any-return]
+            return _loads_strict(decrypted)  # type: ignore[no-any-return]
         if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+            return _loads_strict(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
         return None
 
     def _attended_key(self) -> Optional[str]:

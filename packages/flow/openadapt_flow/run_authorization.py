@@ -552,6 +552,7 @@ def seal_authorized(
     opens or makes one; the report sealed is exactly the one checked here.
     """
     from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
     from openadapt_flow.offline_seal import (
         LocalSealError,
         ManifestUnreadable,
@@ -568,7 +569,7 @@ def seal_authorized(
         # The plaintext report, in an encrypted run folder too.
         raw = sealed_set.read_bytes(Path(run_dir) / "report.json")
         report = parse_report(raw)
-    except (OSError, ValueError, at_rest.AtRestRefused) as exc:
+    except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
         raise LocalSealError("report_unreadable", str(run_dir)) from exc
     try:
         if run_is_synthetic(Path(run_dir), raw, report=report):

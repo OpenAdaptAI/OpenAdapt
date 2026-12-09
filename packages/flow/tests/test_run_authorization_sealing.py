@@ -106,3 +106,124 @@ def test_an_encrypted_run_is_sealed_under_its_authorization(tmp_path, monkeypatc
         assert seal.scope_item == "r3" and (run / SEAL_FILE).is_file()
     finally:
         at_rest._reset_for_tests()
+
+
+def _envelope(subject_sha256: str, signatures: list) -> str:
+    import base64
+
+    from openadapt_types import receipt as r
+
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": "report.json", "digest": {"sha256": subject_sha256}}],
+    }
+    payload = base64.b64encode(json.dumps(statement).encode()).decode()
+    return json.dumps(
+        {"payloadType": r.PAYLOAD_TYPE, "payload": payload, "signatures": signatures}
+    )
+
+
+def _bad_receipt(run, how: str) -> str:
+    import base64
+    import hashlib
+
+    path = run / "receipt.json"
+    digest = hashlib.sha256((run / "report.json").read_bytes()).hexdigest()
+    forged = [{"keyid": "k", "sig": base64.b64encode(b"x" * 64).decode()}]
+    if how == "json":
+        path.write_text("{not json")
+    elif how == "dangling":
+        path.symlink_to(run / "nowhere.json")
+    elif how == "not_envelope":
+        path.write_text('{"payload": 1}')
+    elif how == "unsigned":
+        path.write_text(_envelope(digest, []))
+    else:
+        assert how == "mismatch"
+        path.write_text(_envelope("0" * 64, forged))
+        return "receipt_report_mismatch"
+    return "receipt_unreadable"
+
+
+@pytest.mark.parametrize(
+    "how", ["json", "dangling", "not_envelope", "unsigned", "mismatch"]
+)
+@pytest.mark.parametrize("authorized", [False, True])
+def test_a_malformed_receipt_refuses_before_any_key_is_opened(
+    tmp_path, monkeypatch, capsys, how, authorized
+):
+    from openadapt_flow.__main__ import main
+    from openadapt_flow.offline_seal import seal_run
+
+    def no_key(*_a, **_k):
+        raise AssertionError("a key was opened for a receipt that can't be sealed")
+
+    _signed(tmp_path)
+    monkeypatch.setattr("openadapt_flow.cli_local_seal._signer", no_key)
+    run = _run(tmp_path, "r3")
+    code = _bad_receipt(run, how)
+    with pytest.raises(LocalSealError) as exc:
+        if authorized:
+            seal_authorized(run, tmp_path / "auth", "r3", signer_factory=no_key)
+        else:
+            seal_run(run, signer_factory=no_key)
+    assert exc.value.code == code
+    argv = ["local-seal", "--home", str(tmp_path / "cli-home"), "run", str(run)]
+    if authorized:
+        argv += ["--authorization", str(tmp_path / "auth"), "--item", "r3"]
+    assert main(argv) == 1
+    assert code in capsys.readouterr().err
+    assert not (tmp_path / "cli-home").exists()
+    assert not (run / SEAL_FILE).exists()
+
+
+def test_a_wrong_deployment_key_refuses_report_unreadable(
+    tmp_path, monkeypatch, capsys
+):
+    import argparse
+
+    from openadapt_flow import at_rest, cli_local_seal, crypto, sealed_set
+    from openadapt_flow.offline_seal import seal_run
+    from openadapt_flow.receipt_record import _report_bytes
+
+    for name in (
+        at_rest.OPT_OUT_ENV,
+        at_rest.MODE_ENV,
+        at_rest.ENCRYPT_ENV,
+        crypto.ENV_KEY,
+        sealed_set.RECORDING_ENV_KEY,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(at_rest.HOME_ENV, str(tmp_path / "at-rest-home"))
+    monkeypatch.setenv(crypto.ENV_KEY, "the-key-it-was-sealed-with")
+    at_rest._reset_for_tests()
+    try:
+        home, signer = _signed(tmp_path)
+        plain = _run(tmp_path, "plain")
+        run = tmp_path / "runs" / "r3"
+        with sealed_set.writing(run, "run", crypto.resolve_key(None)):
+            sealed_set.write_bytes(
+                run / "report.json", (plain / "report.json").read_bytes()
+            )
+        monkeypatch.setenv(crypto.ENV_KEY, "another-deployment-key")
+        assert _report_bytes(run) is None
+        for seal in (
+            lambda: seal_authorized(run, tmp_path / "auth", "r3", signer, home=home),
+            lambda: seal_run(run, signer=signer, home=home),
+        ):
+            with pytest.raises(LocalSealError) as exc:
+                seal()
+            assert exc.value.code == "report_unreadable"
+        # The command itself, past the gate that refuses encrypted input.
+        parser = argparse.ArgumentParser()
+        cli_local_seal.register(parser.add_subparsers(dest="cmd"))
+        fresh = tmp_path / "cli-home"
+        for extra in ([], ["--authorization", str(tmp_path / "auth"), "--item", "r3"]):
+            argv = ["local-seal", "--home", str(fresh), "run", str(run), *extra]
+            args = parser.parse_args(argv)
+            assert args.func(args) == 1
+            assert "report_unreadable" in capsys.readouterr().err
+        assert not fresh.exists()
+        assert not (run / SEAL_FILE).exists()
+    finally:
+        at_rest._reset_for_tests()

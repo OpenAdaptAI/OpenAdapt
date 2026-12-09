@@ -1034,12 +1034,13 @@ def receipt_after_run(
 def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
     """``run_dir/report.json``'s bytes, or None when there is none."""
     from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
 
     if not isinstance(run_dir, (str, Path)) or not run_dir:
         return None
     try:
         return sealed_set.read_bytes(Path(run_dir) / "report.json")
-    except (OSError, ValueError, at_rest.AtRestRefused):
+    except (OSError, ValueError, CryptoError, at_rest.AtRestRefused):
         return None  # unreadable: nothing to sign
 
 

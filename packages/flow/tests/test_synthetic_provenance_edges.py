@@ -144,3 +144,85 @@ def test_a_byte_order_mark_report_never_opens_the_machine_key(
     assert main(["local-seal", "--home", str(seal_home), "run", str(run)]) == 1
     assert "report_unreadable" in capsys.readouterr().err
     assert not seal_home.exists()
+
+
+def _both_manifests(run: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An encrypted manifest that says real, and a plaintext one that says synthetic."""
+    from openadapt_flow import crypto
+
+    monkeypatch.setenv(crypto.ENV_KEY, "the-deployment-key")
+    checkpoints = run / CHECKPOINTS_DIRNAME
+    CheckpointStore(run).write_manifest(RunManifest(workflow_name="w", bundle_dir="b"))
+    flagged = RunManifest(workflow_name="w", bundle_dir="b", synthetic_app=True)
+    (checkpoints / MANIFEST_FILENAME).write_text(flagged.model_dump_json())
+    assert (checkpoints / f"{MANIFEST_FILENAME}.enc").is_file()
+
+
+def test_resume_refuses_a_second_manifest_beside_the_one_it_read(tmp_path, monkeypatch):
+    """resume() reads the encrypted manifest; the plaintext one may say synthetic."""
+    import importlib
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    resume_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
+    run = tmp_path / "paused"
+    run.mkdir()
+    _both_manifests(run, monkeypatch)
+    leased: list[str] = []
+
+    class Coordinator:
+        def __init__(self, run_dir, *, key=None):
+            self.store = CheckpointStore(run_dir, key=key)
+            self.store.read_pending = lambda: SimpleNamespace(status="pending")
+
+        @contextmanager
+        def lease(self, **_k):
+            leased.append("lease")
+            yield "token"
+
+    monkeypatch.setattr(
+        "openadapt_flow.runtime.durable.continuation.ContinuationCoordinator",
+        Coordinator,
+    )
+    monkeypatch.setattr(resume_mod, "was_compensated", lambda _r: False)
+    monkeypatch.setattr(resume_mod, "_resume_under_lease", lambda *_a, **_k: "done")
+    replayer = SimpleNamespace(synthetic_app=False)
+    with pytest.raises(ManifestUnreadable):
+        resume_mod.resume(run, replayer)
+    assert leased == [] and replayer.synthetic_app is False
+
+
+DUPLICATE = b'{"workflow_name": "w", "bundle_dir": "b", "synthetic_app": true, '
+DUPLICATE += b'"synthetic_app": false}'
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_manifest_with_a_repeated_key_is_unreadable(
+    home, tmp_path, monkeypatch, encrypted
+):
+    """Ordinary JSON keeps the last ``synthetic_app``; another reader the first."""
+    run = _run(tmp_path, "run")
+    checkpoints = run / CHECKPOINTS_DIRNAME
+    checkpoints.mkdir()
+    if encrypted:
+        from openadapt_flow import crypto
+
+        monkeypatch.setenv(crypto.ENV_KEY, "the-deployment-key")
+        store = CheckpointStore(run)
+        store.write_manifest(RunManifest(workflow_name="w", bundle_dir="b"))
+        (checkpoints / f"{MANIFEST_FILENAME}.enc").write_bytes(
+            crypto.encrypt_bytes(
+                DUPLICATE,
+                store.key,
+                aad=crypto.CHECKPOINT_AAD,
+                salt=store._container_salt(),
+                keys=store._keys(),
+            )
+        )
+    else:
+        (checkpoints / MANIFEST_FILENAME).write_bytes(DUPLICATE)
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        CheckpointStore(run).read_manifest()
+    with pytest.raises(ManifestUnreadable):
+        run_is_synthetic(run, (run / "report.json").read_bytes())
+    _refuses_everywhere(run, home, "manifest_unreadable")

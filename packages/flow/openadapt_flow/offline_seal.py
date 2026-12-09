@@ -345,16 +345,17 @@ def run_is_synthetic(
         CheckpointStore,
     )
 
-    if manifest is not None:
-        return bool(getattr(manifest, "synthetic_app", False))
     store = CheckpointStore(run)
     path = store.checkpoints_dir / MANIFEST_FILENAME
     present = [p for p in (path, Path(f"{path}{ENC_SUFFIX}")) if _manifest_entry(p)]
-    if not present:
-        return False  # no manifest here: the report and the marker decided
     if len(present) > 1:
         # The reader prefers one; the other may be the record that says so.
+        # A manifest the caller read is one of them, so this holds for it too.
         raise ManifestUnreadable(str(path))
+    if manifest is not None:
+        return bool(getattr(manifest, "synthetic_app", False))
+    if not present:
+        return False  # no manifest here: the report and the marker decided
     try:
         manifest = store.read_manifest()
     except (OSError, ValueError, RuntimeError, CryptoError) as exc:
@@ -558,6 +559,7 @@ def seal_run(
     (``manifest_unreadable``).
     """
     from openadapt_flow import sealed_set
+    from openadapt_flow.crypto import CryptoError
 
     run_dir = Path(run_dir)
     report_path = run_dir / "report.json"
@@ -566,7 +568,7 @@ def seal_run(
         # directory too (docs/phi_at_rest.md, "Receipts").
         raw = sealed_set.read_bytes(report_path)
         report = parse_report(raw)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, CryptoError) as exc:
         raise LocalSealError("report_unreadable", str(report_path)) from exc
     digest = hashlib.sha256(raw).hexdigest()
     if expected_report_sha256 is not None and digest != expected_report_sha256:
@@ -579,12 +581,9 @@ def seal_run(
         raise LocalSealError(exc.code, str(exc)) from exc
     if synthetic:
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
-    if signer is None and signer_factory is not None:
-        # Only now, with the run known to be this key's to seal.
-        signer = signer_factory()
     # Before the idempotent return too: a Seal already here never vouches for
     # a run whose receipt another key signed, or that covers other bytes.
-    signer = _check_receipt_provenance(run_dir, raw, signer, home)
+    signer = _check_receipt_provenance(run_dir, raw, signer, signer_factory, home)
     if not allow_unredacted:
         _refuse_unredacted(report)
     seal_path = run_dir / SEAL_FILE
@@ -613,7 +612,9 @@ def seal_run(
             raise LocalSealError(
                 "already_anchored", "an anchored Seal is public and is never replaced"
             )
-    signer = signer or signer_for(home)
+    if signer is None:
+        # Only now, with the run known to be this key's to seal.
+        signer = signer_factory() if signer_factory else signer_for(home)
     outcome = report.get("execution_outcome")
     if not (isinstance(outcome, str) and re.match(_OUTCOME, outcome)):
         outcome = None
@@ -639,11 +640,14 @@ def _check_receipt_provenance(
     run_dir: Path,
     report_bytes: bytes,
     signer: Optional["SealSigner"],
+    signer_factory: Optional[Callable[[], "SealSigner"]],
     home: Optional[Path],
 ) -> Optional["SealSigner"]:
     """Refuse a run whose ``receipt.json`` is not this key's alone; return the signer.
 
-    No receipt: nothing to compare, and no key is opened. A dangling
+    No receipt: nothing to compare, and no key is opened. Every check that
+    needs no key runs before ``signer_factory`` (or this machine's key) is
+    opened, so a receipt those refuse never opens or makes one. A dangling
     ``receipt.json`` link, or a receipt that is unreadable, not an envelope or
     not a valid run receipt, refuses (``receipt_unreadable``); one signed by
     any other key, by more than one key, or whose signature doesn't verify
@@ -670,7 +674,9 @@ def _check_receipt_provenance(
         and isinstance(envelope.get("signatures"), list)
     ):
         raise LocalSealError("receipt_unreadable", "receipt.json is not an envelope")
-    signer = signer or signer_for(home)
+    _check_receipt_shape(envelope, report_bytes)
+    if signer is None:
+        signer = signer_factory() if signer_factory else signer_for(home)
     statement = receipt_statement_by(envelope, signer)
     from openadapt_types.receipt import report_subject_match
 
@@ -681,6 +687,40 @@ def _check_receipt_provenance(
             "receipt_report_mismatch", "receipt.json covers other report bytes"
         )
     return signer
+
+
+def _check_receipt_shape(envelope: Mapping[str, Any], report_bytes: bytes) -> None:
+    """The receipt checks no key is needed for; refuse like the keyed ones would.
+
+    No signature is a broken receipt (``receipt_unreadable``); more than one
+    is not this key's alone (``receipt_signed_elsewhere``); a payload that is
+    not a statement with a subject list is ``receipt_unreadable``; one whose
+    ``report.json`` subject is other bytes is ``receipt_report_mismatch``.
+    The signature itself is verified later, under the key.
+    """
+    from openadapt_types.receipt import PAYLOAD_TYPE, report_subject_match
+
+    signatures = envelope["signatures"]
+    if envelope["payloadType"] != PAYLOAD_TYPE or not signatures:
+        raise LocalSealError("receipt_unreadable", "receipt.json is not a run receipt")
+    if len(signatures) > 1:
+        raise LocalSealError(
+            "receipt_signed_elsewhere", "receipt.json is not signed by this key alone"
+        )
+    try:
+        statement = loads_strict(base64.b64decode(envelope["payload"], validate=True))
+    except ValueError as exc:
+        raise LocalSealError(
+            "receipt_unreadable", "receipt.json's payload is not a statement"
+        ) from exc
+    if not (isinstance(statement, dict) and isinstance(statement.get("subject"), list)):
+        raise LocalSealError(
+            "receipt_unreadable", "receipt.json's payload is not a statement"
+        )
+    if report_subject_match(statement, file_bytes=report_bytes) != "report.json":
+        raise LocalSealError(
+            "receipt_report_mismatch", "receipt.json covers other report bytes"
+        )
 
 
 #: ``verify_receipt`` refusals that mean another key signed (or co-signed)
