@@ -3132,6 +3132,9 @@ class SimplexTransducer:
         Returns ``(verified, reason, observed_effect_strength)``.
         """
         original = frame
+        if _extract_attr_or_key(frame, "verified", None) is False:
+            # A refusal verifies nothing, whatever status or scope it carries.
+            return False, "The verification frame refuses verification.", None
         if not isinstance(frame, Mapping):
             # Support object attributes too
             frame = {
@@ -3438,7 +3441,12 @@ class SimplexTransducer:
             else:
                 remaining_steps = self.config.min_budget_for_ui_reopen
 
-        commit_idx = self._latest_commit_index(state)
+        # The save that ran last, a retry included (as at the step cap); not
+        # the latest WAL index, which a retry of commit 1 leaves at a later
+        # commit already verified.
+        commit_idx = state.last_executed_commit_index or self._latest_commit_index(
+            state
+        )
         budget = int(remaining_steps) >= self.config.min_budget_for_ui_reopen
         has_unverified_work = bool(state.unverified_obligations()) or (
             state.pending_verification
@@ -3703,6 +3711,8 @@ class SimplexTransducer:
             return False
         if any(w.commit_index == commit_index for w in self._v3.unseen_writes(state)):
             return False  # a value this commit saved was never read back as saved
+        if commit_index in self._v3.off_record_commits(state):
+            return False  # saved on a screen of another record
         transitioned = False
         with state._lock:
             state.pending_verification = False
@@ -3832,6 +3842,7 @@ class SimplexTransducer:
             return []
         self._v3.mark_read_back(state, _readback_text(res), matched)
         unseen = {w.commit_index for w in self._v3.unseen_writes(state)}
+        unseen |= self._v3.off_record_commits(state)
         return [idx for idx in matched if idx not in unseen]
 
     def _reconcile_pending_commits(
@@ -4344,6 +4355,10 @@ class SimplexTransducer:
                         self._v3.field_writes_for(state, commit_index)
                     ),
                 }
+                if self._v3.commit_off_record(state, commit_index):
+                    # Saved on a screen of another record: a restart never
+                    # verifies it either, typed values or not.
+                    safe_summary["off_record"] = True
                 existing_rec = self.wal.get(run_id, task_id, commit_index)
                 if existing_rec is None:
                     self.wal.record_intent(

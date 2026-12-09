@@ -995,8 +995,10 @@ class FactLedgerHooks:
                 state, result, commit_idx
             ):
                 unseen = v3.unseen_writes(state) if v3 is not None else []
-                if unseen:
-                    # No budget left to read them: release unverified.
+                off_record = v3.off_record_commits(state) if v3 is not None else set()
+                if unseen or off_record:
+                    # No budget left to read them (and a save that went to
+                    # another record never shows here): release unverified.
                     return owner._emit_receipt(
                         state=state,
                         outcome="COMPLETED_UNVERIFIED",
@@ -1009,9 +1011,12 @@ class FactLedgerHooks:
                         delivery_uncertain=True,
                         commit_index=commit_idx,
                         reason=(
-                            f"Step cap reached; {len(unseen)} value(s) typed into a "
-                            f"saved form were not read back as saved by the {label} "
-                            "check."
+                            "Step cap reached; a save was made on a screen showing "
+                            "another record than the pinned one."
+                            if off_record
+                            else f"Step cap reached; {len(unseen)} value(s) typed "
+                            f"into a saved form were not read back as saved by the "
+                            f"{label} check."
                         ),
                     )
                 owner._mark_verified(state, commit_idx, tier=tier)
