@@ -10610,3 +10610,151 @@ def test_r30_a_plus_scheme_label_ends_the_field_before_it() -> None:
     text = "Notes: Old; coap+tcp: High"
     assert _field_entries(text, "notes") == [("Notes", "Old")]
     assert _field_entries(text, "coap+tcp") == [("coap+tcp", "High")]
+
+
+# -- a field's own unit case, currency and Unicode-minus quantities, compound
+# unit prefixes, exponent letters, label units, every field on a line, ``=``
+# fields, every unit in a label, empty plans on clicks, reset and shared
+# buttons (Codex R31) --
+
+
+@pytest.mark.parametrize("sep", [" | ", "; "])
+def test_r31_save_evidence_checks_only_the_fields_own_unit_case(sep: str) -> None:
+    from openadapt.transducer_quantity import unit_case_conflict
+
+    want = "−123 mg per shipment"
+    notes = CompiledFieldObligation("write:n", "write", "Notes", want)
+    bad = f"Name: Delta Co\nNotes: −123 Mg per shipment{sep}Tag: 1 mg"
+    assert not evaluate_save_evidence([notes], {"readback_text": bad}, _seen()).ok
+    good = f"Name: Delta Co\nNotes: {want}{sep}Tag: 1 Mg"
+    assert evaluate_save_evidence([notes], {"readback_text": good}, _seen()).ok
+    assert unit_case_conflict(want, f"−123 Mg per shipment{sep}Tag: 1 mg")
+
+
+@pytest.mark.parametrize("cur", ["€", "$", "£", "¥"])
+def test_r31_a_currency_quantity_is_read_whole(cur: str) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    value = f"123 {cur} per shipment"
+    w = SavedWrite(field_key="input|total", value=value, commit_index=1)
+    assert not _read_back_in(w, f"Name: Delta Co\nOther: 1,{value}")
+    assert not _read_back_in(w, f"Name: Delta Co\nOther: −{value}")
+    assert _read_back_in(w, f"Name: Delta Co\nOther: {value}")
+    assert not _r23_repeat(value, f"Save Dose {value}, then save Dose 1,{value}.")
+    assert _r23_repeat(value, f"Save Dose {value}, then save Dose {value} again.")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("1.5e−3 Mg per shipment", "1.5e−3 mg per shipment"),
+     ("123 mmol/L/day", "123 Mmol/L/day")],
+)  # fmt: skip
+def test_r31_unicode_minus_exponents_and_compound_prefixes_keep_their_case(
+    first: str, second: str
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import SavedWrite, _norm_value, _read_back_in
+
+    assert _norm_value(first) != _norm_value(second)
+    w = SavedWrite(field_key="input|total", value=first, commit_index=1)
+    assert not _read_back_in(w, f"Name: Delta Co\nOther: {second}")
+    assert _read_back_in(w, f"Name: Delta Co\nOther: {first}")
+    assert not value_in_confirmed_writes(first, [second])
+    assert value_in_confirmed_writes(first, [first])
+
+
+@pytest.mark.parametrize("again", ["1.5e3 Mg", "1.5E3 Mg"])
+def test_r31_an_exponents_letter_case_is_no_new_value(again: str) -> None:
+    from openadapt.transducer_v3_runtime import _norm_value
+
+    assert _norm_value("1.5E3 Mg") == _norm_value("1.5e3 Mg") != _norm_value("1.5e3 mg")
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "1.5e3 Mg"), _commit(), _fill("#d", again), _commit()]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = f"r31-exponent-{again}"
+    task = _task(name)
+    tr.act(_screen(_input("#d", "Dose")), task)
+    tr.act(_screen(_input("#d", "Dose", "1.5e3 Mg")), task)  # save 1
+    tr.act(_screen(_input("#d", "Dose", "1.5e3 Mg")), task)
+    state = tr.get_state("r", name)
+    obs = _screen(_input("#d", "Dose", again))
+    assert tr._v3.duplicate_of(state, task, _commit(), obs) is not None
+
+
+def test_r31_an_exact_label_reads_its_own_unit() -> None:
+    from openadapt.transducer_obligations import _write_value_proven
+
+    ob = CompiledFieldObligation("write:w", "write", "Weight (Mg)", "5")
+    assert not _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5 mg")
+    assert not _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5 kg")
+    assert _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5 Mg")
+    assert _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5")
+
+
+def test_r31_every_field_on_a_line_must_match() -> None:
+    from openadapt.transducer_obligations import _write_value_proven
+
+    ob = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    for line in ("Weight (Mg): 5 | Weight (Mg): 9", "Weight (Mg): 9 | Weight (Mg): 5",
+                 "Weight (Mg): 5; Weight (Mg): 9"):  # fmt: skip
+        assert not _write_value_proven(ob, f"Name: Delta Co\n{line}"), line
+    assert _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5 | Tag: 9")
+    per = CompiledFieldObligation("write:per", "write", "Weight (Mg) per shipment", "5")
+    assert _write_value_proven(per, "Name: Delta Co\nWeight (Mg) per shipment = 5")
+    assert not _write_value_proven(per, "Name: Delta Co\nWeight (Mg) per shipment = 9")
+    # A ``;`` with no field after it is part of the value.
+    notes = CompiledFieldObligation("write:n", "write", "Notes", "Ships Monday")
+    assert not _write_value_proven(
+        notes, "Name: Delta Co\nNotes: Ships Monday; canceled"
+    )
+
+
+@pytest.mark.parametrize(
+    ("saved", "shown"),
+    [("Weight (Mg/kg/day) per shipment", "Weight (mg/kg/day) per shipment"),
+     ("Weight (Mg) in bins (kg)", "Weight (mg) in bins (kg)")],
+)  # fmt: skip
+def test_r31_every_unit_in_a_label_keeps_its_case(saved: str, shown: str) -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _read_back_in,
+        _unit_case_sibling,
+        _unit_label,
+    )
+
+    assert _unit_label(saved) != _unit_label(shown)
+    assert _unit_case_sibling(saved, shown)
+    key = f"input|{saved.lower()}"
+    w = SavedWrite(field_key=key, value="5", commit_index=1, label=saved)
+    assert not _read_back_in(w, f"Name: Delta Co\n{shown}: 5")
+    assert _read_back_in(w, f"Name: Delta Co\n{saved}: 5")
+
+
+def test_r31_an_empty_plan_on_a_click_keeps_its_dom_id(tmp_path: Path) -> None:
+    search = _input("#q", "Search", "", form="A", type="search", id="q")
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    click = {"type": "click", "target_name": "Save", "dom_id": "q", "form_plan": {},
+             "is_commit": True}  # fmt: skip
+    screens = [_r29_form_a("5", search), _r29_form_a("6", search)]
+    got = _r28_ambiguity_after(tmp_path, "r31-empty-plan", [fill, click], screens)
+    assert got == (1, 1)
+
+
+@pytest.mark.parametrize("kind", ["reset", "shared"])
+def test_r31_a_reset_or_shared_locator_is_no_submit_button(
+    tmp_path: Path, kind: str
+) -> None:
+    controls = {
+        "reset": [{"selector": "#go", "tag": "button", "type": "reset",
+                   "text": "Reset", "form": "A"}],
+        "shared": [{"selector": "#go", "tag": "button", "text": "Go", "form": "A"},
+                   {"selector": "#go", "tag": "button", "text": "Go", "form": "",
+                    "container": "A"}],
+    }[kind]  # fmt: skip
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    click = {"type": "click", "target_name": "#go", "is_commit": True}
+    screens = [_r29_form_a("5", *controls), _r29_form_a("6", *controls)]
+    got = _r28_ambiguity_after(tmp_path, f"r31-{kind}", [fill, click], screens)
+    assert got == (1, 1)

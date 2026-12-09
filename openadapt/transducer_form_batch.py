@@ -162,7 +162,8 @@ def validate_form_plan(
 
 
 def expand_form_plan_to_steps(plan: FormSubmitPlan) -> list[dict[str, Any]]:
-    """Fill steps in order, then one commit click (when a submit selector is set)."""
+    """Fill steps in order, then one commit click (when a submit selector or
+    DOM id is set, the click naming its DOM id when it has one)."""
     steps: list[dict[str, Any]] = [
         {
             "action": "fill",
@@ -173,16 +174,17 @@ def expand_form_plan_to_steps(plan: FormSubmitPlan) -> list[dict[str, Any]]:
         }
         for fw in plan.fields
     ]
-    if plan.submit_selector:
-        steps.append(
-            {
-                "action": "click",
-                "selector": plan.submit_selector,
-                "value": "",
-                "field_name": "",
-                "is_commit": True,
-            }
-        )
+    if plan.submit_selector or plan.submit_dom_id:
+        click: dict[str, Any] = {
+            "action": "click",
+            "selector": plan.submit_selector,
+            "value": "",
+            "field_name": "",
+            "is_commit": True,
+        }
+        if plan.submit_dom_id:
+            click["dom_id"] = plan.submit_dom_id
+        steps.append(click)
     return steps
 
 

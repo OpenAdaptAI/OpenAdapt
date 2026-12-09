@@ -65,6 +65,7 @@ from openadapt.transducer_obligations import (
 from openadapt.transducer_quantity import (
     _NUMBER,
     _UNITS,
+    _is_unit,
     _norm_value,
     _squash,
     _unit_case_differs,
@@ -122,15 +123,17 @@ def _form_plan(action: Any) -> dict[str, Any]:
     ``submit_dom_id``), every check reading it here (its validation, the
     fields it records, its submit control, the commit it is): the
     ``form_plan`` on its ``raw_action`` or on the action itself, the first
-    that holds fields or a submit control (an empty ``raw_action`` never
-    hides the action's own), each part it lacks read flat on the
+    that names its fields or a submit control (an empty ``raw_action`` or
+    ``form_plan`` never hides the action's own), each part it names read
+    there even when empty (``fields: []`` is a plan with no fields, never
+    the flat ``raw_action``'s), each part it lacks read flat on the
     ``raw_action`` or the action."""
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     flat = action if isinstance(action, Mapping) else {}
     plans = _nested_plans(action)
-    spec = next((p for p in plans if any(p.get(k) for k in _PLAN_KEYS)), {})
-    return {k: spec.get(k) or raw.get(k) or flat.get(k) for k in _PLAN_KEYS}
+    spec = next((p for p in plans if any(k in p for k in _PLAN_KEYS)), {})
+    return {k: spec[k] if k in spec else raw.get(k) or flat.get(k) for k in _PLAN_KEYS}
 
 
 def _plan_submit(action: Any) -> tuple[str, str]:
@@ -162,12 +165,15 @@ def _is_button(el: Mapping[str, Any]) -> bool:
     """``el`` is a button a click submits a form with: a ``<button>``, an
     element whose role is ``button``, or an ``<input>`` of type ``submit``,
     ``button`` or ``image``; never a text or search ``<input>``, a
-    ``<textarea>`` or a ``<select>``, whatever role it reports."""
+    ``<textarea>``, a ``<select>`` or a reset button (``<button
+    type="reset">``, which clears a form, never submits it), whatever role
+    it reports."""
     tag = str(el.get("tag") or "").strip().lower()
     role = str(el.get("role") or "").strip().lower()
+    kind = str(el.get("type") or "").strip().lower()
     if tag == "input":
-        return str(el.get("type") or "").strip().lower() in _BUTTON_INPUT_TYPES
-    if tag in ("textarea", "select"):
+        return kind in _BUTTON_INPUT_TYPES
+    if tag in ("textarea", "select") or kind == "reset":
         return False
     return tag == "button" or role == "button"
 
@@ -306,15 +312,19 @@ def _norm_key(key: str) -> str:
 
 
 def _cased_key(key: str, label: str) -> str:
-    """``key`` with the unit its control's ``label`` names in that label's
+    """``key`` with each unit its control's ``label`` names in that label's
     case, wherever it is in the label (``input|weight (Mg)`` for ``Weight
     (Mg)``, ``input|weight (Mg) per shipment`` for ``Weight (Mg) per
-    shipment``)."""
-    unit = _label_unit(label)
-    if not unit:
-        return key
-    low = re.escape(f"({unit.lower()})")
-    return re.sub(rf"{low}(?!.*{low})", lambda _m: f"({unit})", key)
+    shipment``, ``input|weight (Mg) in bins (kg)`` for ``Weight (Mg) in
+    bins (kg)``)."""
+    units = list(_label_units(label))
+
+    def cased(m: re.Match[str]) -> str:
+        if units and _squash(m.group(1)).lower() == units[0].lower():
+            return f"({units.pop(0)})"
+        return m.group()
+
+    return re.sub(r"\(([^()]+)\)", cased, key)
 
 
 def _sibling_keys(rows: Sequence[tuple[Control, str]]) -> list[str]:
@@ -322,12 +332,12 @@ def _sibling_keys(rows: Sequence[tuple[Control, str]]) -> list[str]:
     control at its DOM id, selector and container shows its label with the
     unit in another case (``Weight (Mg)`` beside ``Weight (mg)``), when each
     keeps its unit's case (:func:`_cased_key`), so the two are two controls."""
-    units: dict[Control, set[str]] = {}
+    units: dict[Control, set[tuple[str, ...]]] = {}
     for control, label in rows:
-        units.setdefault(control, set()).add(_label_unit(label))
+        units.setdefault(control, set()).add(_label_units(label))
     return [
         _cased_key(control[0], label)
-        if len({u.lower() for u in units[control] if u}) == 1
+        if len({tuple(x.lower() for x in u) for u in units[control] if u}) == 1
         and len({u for u in units[control] if u}) > 1
         else control[0]
         for control, label in rows
@@ -693,6 +703,15 @@ def _label_unit(label: str) -> str:
     return units[-1] if units else ""
 
 
+def _label_units(label: str) -> tuple[str, ...]:
+    """Every unit a field label names in parentheses, in order and as the
+    label spells it, a compound one whole (``Mg/kg/day`` of ``Weight
+    (Mg/kg/day) per shipment``; ``Mg`` and ``kg`` of ``Weight (Mg) in bins
+    (kg)``)."""
+    groups = (_squash(n) for n in re.findall(r"\(([^()]+)\)", label))
+    return tuple(n for n in groups if _is_unit(n))
+
+
 def _with_unit(want: str, observed: str, label: str) -> bool:
     """``observed`` is the number ``want`` followed by the unit its field
     ``label`` names, spelled exactly as the label spells it (``5 mg`` under
@@ -773,11 +792,12 @@ def _all_are(entries: Sequence[tuple[str, str]], value: str, label: str = "") ->
 
 
 def _same_unit(shown: str, label: str) -> bool:
-    """A field shown as ``shown`` names the unit ``label`` names, if any,
-    spelled exactly as ``label`` spells it, never in another case
-    (``Weight (Mg)`` for ``Weight (mg)``, or ``Weight (mg)`` for ``Weight
-    (Mg)``)."""
-    want, seen = _label_unit(label), _label_unit(shown)
+    """A field shown as ``shown`` names the units ``label`` names, if any,
+    each spelled exactly as ``label`` spells it, never in another case
+    (``Weight (Mg)`` for ``Weight (mg)``, ``Weight (mg/kg/day)`` for
+    ``Weight (Mg/kg/day)``, ``Weight (mg) in bins (kg)`` for ``Weight (Mg)
+    in bins (kg)``)."""
+    want, seen = _label_units(label), _label_units(shown)
     return not (want and seen) or seen == want
 
 
@@ -2633,15 +2653,17 @@ class TransducerV3Hooks:
         ``form``, never their frame or container, nor what other elements on
         the screen report."""
         elements = self._screen_elements(observation, labels)
+
+        def own(el: Mapping[str, Any]) -> bool:
+            return _is_button(el) and bool(str(el.get("form") or "").strip())
+
         # One locator two elements share (an id-less search box and a submit
-        # input with one selector, name and form) is a button only when
-        # every element at it is one: a click there may be on either.
-        other = {c for c, el in elements if not _is_button(el)}
-        return {
-            c
-            for c, el in elements
-            if _is_button(el) and str(el.get("form") or "").strip() and c not in other
-        }
+        # input with one selector, name and form; a button with ``form="A"``
+        # and one only in container ``A``) is a button only when every
+        # element at it is one with a form of its own: a click there may be
+        # on either.
+        other = {c for c, el in elements if not own(el)}
+        return {c for c, el in elements if own(el) and c not in other}
 
     def _screen_map(
         self, observation: Any, labels: Mapping[str, str] | None = None
@@ -3012,7 +3034,9 @@ class TransducerV3Hooks:
         box it fills)."""
         raw = _raw(action) or {}
         plan_selector, plan_id = _plan_submit(action)
-        spec = bool(_nested_plans(action))
+        # Only a fill-and-submit reads its plan: an ordinary click carrying
+        # ``form_plan={}`` keeps its own DOM id (``q``).
+        spec = _type(action) in _PLAN_SUBMIT_TYPES and bool(_nested_plans(action))
         target = (
             plan_selector
             if plan_selector or plan_id

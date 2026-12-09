@@ -10,7 +10,7 @@ from __future__ import annotations
 import enum
 import re
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator
@@ -24,7 +24,9 @@ from openadapt._evidence import (
 )
 from openadapt.transducer_quantity import (
     _is_unit,
+    _unit_as_compared,
     _unit_case_differs,
+    _value_unit,
     unit_case_conflict,
     unit_label_key,
 )
@@ -430,6 +432,37 @@ def _field_lines(text: str) -> list[tuple[str, str]]:
     return [(m.group("label"), m.group("value")) for m in _FIELD_LINE_RE.finditer(text)]
 
 
+#: Where one field on a line ends and the next begins: a ``|`` or ``;``
+#: before a ``Label:`` or ``Label =`` (``Notes: 5 | Tag: 1``), never one
+#: inside a value (``Notes: Ships Monday; canceled``, ``Notes: a | b``).
+_NEXT_FIELD_RE = re.compile(r"[ \t]*[|;][ \t]*(?=[^\W\d_][^:=|;\n]{0,79}?[ \t]*[:=])")
+_FIELD_PART_RE = re.compile(
+    r"^[ \t]*(?P<label>[^:=\n]{1,80}?)[ \t]*[:=][ \t]*(?P<value>.*?)[ \t]*$"
+)
+
+
+def _field_parts(text: str) -> list[tuple[str, str]]:
+    """``(label, value)`` for every ``Label: value`` or ``Label = value``
+    field of a read-back, each of several on one line apart (``Weight (Mg):
+    5 | Weight (Mg): 9``, ``Notes: X; Tag: Y``), a value whole up to the
+    next field."""
+
+    return [
+        (m.group("label"), m.group("value"))
+        for line in text.splitlines()
+        for part in _NEXT_FIELD_RE.split(line)
+        for m in [_FIELD_PART_RE.match(part)]
+        if m
+    ]
+
+
+def _label_units(label: str) -> set[str]:
+    """Every unit a label names in parentheses (``Mg`` of ``Weight (Mg)``,
+    ``Mg`` and ``kg`` of ``Weight (Mg) in bins (kg)``), as values compare."""
+
+    return {_unit_as_compared(n) for n in _label_notes(label) if _is_unit(n)}
+
+
 def _label_tokens(label: str) -> set[str]:
     return {
         w
@@ -451,18 +484,20 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     never verifies against ``Dose: 50 mg``.
     """
 
-    lines = _field_lines(text)
+    lines = _field_parts(text)
     # Labels as labels compare, each unit in parentheses in its own case
     # wherever it is (``weight (Mg) per shipment``): ``Weight (mg) per
     # shipment`` is another field's.
     names = {unit_label_key(label) for label in _labels(ob)}
-    exact = [value for label, value in lines if unit_label_key(label) in names]
+    exact = [(lb, v) for lb, v in lines if unit_label_key(lb) in names]
     if exact:
-        # One field per line: the whole rest of the line is the field's value,
-        # including any ";" or run of spaces in it, and every one of them
-        # must be it (``Weight (Mg): 9`` beside ``Weight (Mg): 5`` is not).
-        for value in exact:
-            if not _whole_line_value_matches(ob.expected_value, value):
+        # Each field up to the next one on its line (:func:`_field_parts`),
+        # and every one of them must be it (``Weight (Mg): 9`` beside or
+        # after ``Weight (Mg): 5`` is not), a unit it shows the one its
+        # label names (``5 mg`` is never ``Weight (Mg)``'s ``5``).
+        for label, value in exact:
+            units = _label_units(label)
+            if not _whole_line_value_matches(ob.expected_value, value, units=units):
                 return False
         return True
     for label in _bind_labels(ob):
@@ -508,18 +543,26 @@ def _label_notes(label: str) -> set[str]:
     return {" ".join(n.split()) for n in re.findall(r"\(([^()]*)\)", label)}
 
 
-def _whole_line_value_matches(expected: str, value: str, strict: bool = False) -> bool:
+def _whole_line_value_matches(
+    expected: str, value: str, strict: bool = False, units: Collection[str] = ()
+) -> bool:
     """``value`` (a whole field value) is ``expected``, allowing only unit words
-    after a number (``5 mg`` for ``5``), never only with ``strict``; a unit
-    after a number in either keeps its case (``\u2212123 Mg per shipment``
-    is not ``\u2212123 mg per shipment``, quoted or ending a sentence or
-    not: :func:`~openadapt.transducer_quantity._unit_case_differs`)."""
+    after a number (``5 mg`` for ``5``), never only with ``strict``, and
+    with ``units`` (those its label names) only one of them (``5 Mg`` under
+    ``Weight (Mg)``, never ``5 mg`` or ``5 kg``); a unit after a number in
+    either keeps its case (``\u2212123 Mg per shipment`` is not
+    ``\u2212123 mg per shipment``, quoted or ending a sentence or not:
+    :func:`~openadapt.transducer_quantity._unit_case_differs`)."""
 
     if _unit_case_differs(value, expected) or unit_case_conflict(expected, value):
         # A unit in another case, in the whole line or in whatever part of
         # it a match below takes for the value (``\u2212123 Mg per shipment |
         # Tag: X``, ``"\u2212123 Mg per shipment" but expired``).
         return False
+    _number, unit = _value_unit(value)
+    if units and unit and not _value_unit(expected)[1]:
+        if _unit_as_compared(unit) not in units:
+            return False  # ``5 mg`` or ``5 kg`` under ``Weight (Mg)``
     if evaluate_field(expected, value).verdict is Verdict.MATCH:
         return True
     if strict:

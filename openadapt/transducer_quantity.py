@@ -13,6 +13,7 @@ case.
 from __future__ import annotations
 
 import re
+from itertools import accumulate
 from typing import Any
 
 
@@ -39,7 +40,7 @@ _UNITS: dict[str, str] = {
     **{u: u for u in (
         "mg g kg mcg µg ug ng lb lbs oz cc mm cm m km in ft mi ms s sec min h "
         "hr hrs d day days wk wks week weeks mo month months yr yrs year years "
-        "% units unit bpm kcal cal mg/kg mcg/kg mg/day $ €"
+        "% units unit bpm kcal cal mg/kg mcg/kg mg/day $ € £ ¥"
     ).split()},
     **{u.lower(): u for u in (
         "mL L dL cL IU mmHg mmol/L mg/dL mL/h mL/hr mL/min °C °F USD EUR GBP CAD "
@@ -69,12 +70,13 @@ _SIGN = "[-+\u2212\u2013\u2014\u00b1]"
 
 #: A whole quantity's number: its sign, thousands groups, decimals and
 #: exponent with it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``,
-#: ``1.5e3``), one decimal point at most (``1.2.3`` is none). The runtime's
-#: values and the form latch read a number the same way, so ``\u2212123
-#: Mg`` and ``1.5e3 Mg`` keep their unit's case wherever they are compared.
+#: ``1.5e3``, ``1.5e\u22123``), one decimal point at most (``1.2.3`` is
+#: none). The runtime's values and the form latch read a number the same
+#: way, so ``\u2212123 Mg`` and ``1.5e3 Mg`` keep their unit's case
+#: wherever they are compared.
 _QUANTITY_NUMBER = (
     rf"{_SIGN}?(?:(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?:[eE][-+]?\d+)?"
+    r"(?:[eE][-+\u2212]?\d+)?"
 )
 
 #: A whole number (:data:`_QUANTITY_NUMBER`): the only value a unit may follow.
@@ -96,19 +98,35 @@ _QUANTITY_END = r"(?![\w/-]|\.\w)"
 
 #: A number and the unit after it anywhere in a value, with or without a
 #: space, a compound unit whole however many parts it has (``\u2212123 Mg
-#: per shipment``, ``1,123 Mg``, ``5 mg/dL``, ``123 Mg/kg/day``), bounded as
-#: :data:`_QUANTITY_START` and :data:`_QUANTITY_END` bound it.
+#: per shipment``, ``1,123 Mg``, ``5 mg/dL``, ``123 Mg/kg/day``, ``123 \u20ac
+#: per shipment``), bounded as :data:`_QUANTITY_START` and
+#: :data:`_QUANTITY_END` bound it.
+_UNIT_CHAR = r"(?:[^\W\d_]|[%\u00b0$\u20ac\u00a3\u00a5])"
 _EMBEDDED_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*"
-    r"((?:[^\W\d_]|[%\u00b0])+(?:/(?:[^\W\d_]|[%\u00b0])+)*)"
+    rf"({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)*)"
     rf"{_QUANTITY_END}"
 )
 
 
 def _is_unit(unit: str) -> bool:
-    """``unit`` is a unit (:data:`_UNITS`), or a compound one of a unit
-    (``mg/dL``)."""
-    return unit.lower() in _UNITS or unit.split("/")[0].lower() in _UNITS
+    """``unit`` is a unit (:data:`_UNITS`), in any case, or a compound one
+    of which a leading run or any part is (``mg/dL``, ``mmol/L/day``,
+    ``Mmol/L/day``): its case is compared apart (:func:`_norm_value`)."""
+    parts = unit.lower().split("/")
+    runs = accumulate(parts, lambda run, part: f"{run}/{part}")
+    return any(p in _UNITS for p in (*runs, *parts))
+
+
+def _number_as_compared(number: str) -> str:
+    """``number`` as values compare: its exponent letter in one case
+    (``1.5E3`` reads ``1.5e3``)."""
+    return number.replace("E", "e")
+
+
+def _number_pattern(number: str) -> str:
+    """``number`` as a pattern, its exponent letter in either case."""
+    return re.escape(_number_as_compared(number)).replace("e", "[eE]")
 
 
 def _unit_case_differs(shown: str, value: str) -> bool:
@@ -137,12 +155,13 @@ def _norm_value(text: str) -> str:
     :data:`_PROSE_UNITS`) compares in any case."""
     number, unit = _value_unit(text)
     if unit:
-        return f"{number} {_unit_as_compared(unit)}"
+        return f"{_number_as_compared(number)} {_unit_as_compared(unit)}"
     squashed, out, at = _squash(text), [], 0
     for m in _EMBEDDED_QUANTITY.finditer(squashed):
         if _is_unit(m.group(2)):
+            number = _number_as_compared(m.group(1))
             unit = _unit_as_compared(m.group(2))
-            out += [squashed[at : m.start()].lower(), f"{m.group(1)} {unit}"]
+            out += [squashed[at : m.start()].lower(), f"{number} {unit}"]
             at = m.end()
     return "".join([*out, squashed[at:].lower()])
 
@@ -182,7 +201,7 @@ def _spaced_pattern(core: str) -> str:
     squashed, out, at = _squash(core), [], 0
     for m in _EMBEDDED_QUANTITY.finditer(squashed):
         if _is_unit(m.group(2)):
-            number, unit = re.escape(m.group(1)), re.escape(m.group(2))
+            number, unit = _number_pattern(m.group(1)), re.escape(m.group(2))
             out += [re.escape(squashed[at : m.start()]), rf"{number}[^\S\n]*{unit}"]
             at = m.end()
     return "".join([*out, re.escape(squashed[at:])])
@@ -203,7 +222,7 @@ def quantity_count(value: str, text: str) -> int:
         # With or without a space: ``12345Mg`` is ``12345 Mg``.
         flags = re.I if unit.lower() in _PROSE_UNITS else 0
         found = (
-            rf"{_QUANTITY_START}{re.escape(number)}[^\S\n]*{re.escape(unit)}"
+            rf"{_QUANTITY_START}{_number_pattern(number)}[^\S\n]*{re.escape(unit)}"
             rf"{_QUANTITY_END}"
         )
         return len(re.findall(found, squashed, flags))
@@ -223,16 +242,24 @@ def has_quantity(value: str) -> bool:
 
 
 def unit_case_conflict(value: str, text: str) -> bool:
-    """``text`` shows a unit of ``value`` (:func:`_cased_units`) only in
-    another case (``\u2212123 Mg per shipment | Tag: X`` for ``\u2212123 mg
-    per shipment``), and never ``value`` itself (:func:`quantity_count`):
-    whatever part of ``text`` a matcher takes for the value, it is another."""
+    """A part of ``text`` (each field of it, parted by ``|`` or ``;``) shows
+    a unit of ``value`` (:func:`_cased_units`) only in another case
+    (``\u2212123 Mg per shipment | Tag: X`` for ``\u2212123 mg per
+    shipment``), and never ``value`` itself (:func:`quantity_count`):
+    whatever part of ``text`` a matcher takes for the value, it is another,
+    and a unit in its own case in another field (``| Tag: 1 mg``) never
+    stands for it."""
     want = _cased_units(_bare(value))
-    if not want or quantity_count(value, text):
+    if not want:
         return False
-    shown = _cased_units(_squash(text))
-    lowered = {u.lower() for u in shown}
-    return any(u not in shown and u.lower() in lowered for u in want)
+    for part in re.split(r"[|;\n]", str(text)):
+        if quantity_count(value, part):
+            continue
+        shown = _cased_units(_squash(part))
+        lowered = {u.lower() for u in shown}
+        if any(u not in shown and u.lower() in lowered for u in want):
+            return True
+    return False
 
 
 def unit_label_key(label: str) -> str:
