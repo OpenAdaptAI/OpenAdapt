@@ -2744,6 +2744,11 @@ def _origin_of(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
 
 
+#: A point locked on before the pointer comes (``_lock_on``): ``(x, y, hit,
+#: chain, px, py, offsets)``.
+Aimed = tuple[float, float, Any, Any, float, float, list[list[float]]]
+
+
 class PlaywrightAnchorKernel:
     """The ``ctx`` a program runs against: anchor calls on a Playwright page.
 
@@ -3271,46 +3276,46 @@ class PlaywrightAnchorKernel:
         self._commit_writes.clear()
         self._watch_writes = True
 
-    def _aim(self, handle: Any) -> tuple[float, float, Any]:
-        """Where to press ``handle`` (:data:`_AIM_JS`), and the element hit
-        there, before the pointer comes; ``STALE_PAGE`` for a control with
-        no point of its own in view."""
+    def _aim(self, handle: Any) -> tuple[float, float, Any, Any]:
+        """Where to press ``handle`` (:data:`_AIM_JS`), the element hit
+        there and the elements from it up to the control, all in one task,
+        before the pointer comes; ``STALE_PAGE`` for a control with no point
+        of its own in view."""
         found = handle.evaluate_handle(_AIM_JS)
         x, y = (found.get_property(i).json_value() for i in ("0", "1"))
         hit = found.get_property("2").as_element()
         if x is None or hit is None:
             raise Escalation("STALE_PAGE", "the control is covered")
-        return float(x), float(y), hit
+        return float(x), float(y), hit, found.get_property("3")
 
-    def _lock_on(
-        self, handle: Any, at: tuple[float, float, Any], row: Any = None
-    ) -> tuple[float, float, Any, Any, float, float]:
-        """``at`` (``(x, y, hit)`` in the control's own document, a frame's
-        for one in a frame), with the elements from ``hit`` up to the
-        control (to its list ``row``, when given; :data:`_CHAIN_JS`) and
-        where the point is on the page, through every frame around it
-        (:data:`_TO_TOP_JS`), as ``(x, y, hit, chain, px, py)``, before the
-        pointer comes; ``STALE_PAGE`` when a frame around it is covered
-        there, clipped away or from another origin."""
-        x, y, hit = at
+    def _lock_on(self, handle: Any, at: tuple[float, float, Any, Any]) -> Aimed:
+        """``at`` (``(x, y, hit, chain)`` in the control's own document, a
+        frame's for one in a frame, ``chain`` the elements from ``hit`` up
+        to the control or its list row, found with the point in one task),
+        with where the point is on the page and each frame's own move on the
+        way, through every frame around it (:data:`_TO_TOP_JS`), as ``(x, y,
+        hit, chain, px, py, offsets)``, before the pointer comes;
+        ``STALE_PAGE`` when a frame around it is covered there, clipped
+        away, transformed, faded, inert or from another origin."""
+        x, y, hit, chain = at
         top = handle.evaluate(_TO_TOP_JS, [x, y])
         if top is None:
             raise Escalation("STALE_PAGE", "the frame the control is in is covered")
-        chain = hit.evaluate_handle(_CHAIN_JS, row or handle)
-        return x, y, hit, chain, float(top[0]), float(top[1])
+        return x, y, hit, chain, float(top[0]), float(top[1]), top[2]
 
     def _click_now(
         self,
         handle: Any,
         anchor_id: str,
-        at: tuple[float, float, Any] | None = None,
+        at: tuple[float, float, Any, Any] | None = None,
         row: Any = None,
     ) -> Any:
         """Click ``handle``, hovered first, committing or not.
 
         The pointer is brought once to a point on the control where it is
         hit, as the page was before the pointer came (``at``, as ``(x, y,
-        hit)``, a point on a list row's text, in list ``row``, when given),
+        hit, chain)``, a point on a list row's text, in list ``row``, when
+        given),
         and the control is pressed there, without moving it again: the
         element hit there must still be the one hit before (no label or
         Preview button come up over it or into it), the control must still
@@ -3330,9 +3335,10 @@ class PlaywrightAnchorKernel:
                 handle.wait_for_element_state(state, timeout=self.timeout_ms)
             handle.scroll_into_view_if_needed(timeout=self.timeout_ms)
             at = self._aim(handle)
-        aimed = self._lock_on(handle, at, row)
-        hit = aimed[2]
-        if not hit.evaluate(_HIT_PRESSABLE_JS, row or handle):
+        aimed = self._lock_on(handle, at)
+        # Disabled before the pointer comes, from the element hit up to the
+        # page's root: never hovered, whatever its hover would clear.
+        if not aimed[2].evaluate(_HIT_PRESSABLE_JS, row or handle):
             raise Escalation("STALE_PAGE", "the control does not take a press")
         self.page.mouse.move(aimed[4], aimed[5])
         self._press_here(handle, aimed, self.catalog.spec(anchor_id).commits, row)
@@ -3341,7 +3347,7 @@ class PlaywrightAnchorKernel:
     def _press_here(
         self,
         handle: Any,
-        aimed: tuple[float, float, Any, Any, float, float],
+        aimed: Aimed,
         commits: bool,
         row: Any = None,
     ) -> None:
@@ -3354,9 +3360,9 @@ class PlaywrightAnchorKernel:
         opacity 0 on it or around it, visible) and take a press, as must the
         element hit and each up from it (:data:`_HIT_PRESSABLE_JS`), or this
         halts (``STALE_PAGE``) with nothing counted or pressed."""
-        x, y, hit, chain, px, py = aimed
+        x, y, hit, chain, px, py, offsets = aimed
         if not handle.evaluate(
-            _STILL_HIT_JS, [hit, chain, row, x, y, px, py]
+            _STILL_HIT_JS, [hit, chain, row, x, y, px, py, offsets]
         ) or not handle.evaluate(_PAINTED_JS):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
@@ -3833,11 +3839,16 @@ _LOOK_JS = (
   };
   const INTERACTIVE = 'button, a, input, select, textarea, [role="button"],'
     + ' [role="link"], [tabindex]';
-  // Where a person clicks a shown element, as [element, x, y, hit], hit
-  // the element hit there: its own box, else what of it shows (a row of no
+  // A label of a form control: pressing it presses the control (a
+  // checkbox's label toggles it), so it is a control, never the row.
+  const formLabel = e => e.localName === 'label' && !!e.control;
+  // Where a person clicks a shown element, as [element, x, y, hit, chain],
+  // hit the element hit there and chain the elements from it up to the
+  // row, taken together: its own box, else what of it shows (a row of no
   // height whose label overflows it), in its order: a descendant's box or
-  // its own text, a point on either (FAN, not only the middle), a control in it (Preview) only when nothing
-  // else shows. A point counts only where the element itself is hit, and,
+  // its own text, a point on either (FAN, not only the middle), a control
+  // in it (Preview) only when nothing else shows, a form control's label
+  // never. A point counts only where the element itself is hit, and,
   // but for a control, under no control of the row (a Preview button inside
   // a plain span): a box whose middle is a control is looked into, for its
   // text or a box beside the control ("<span><button>Preview</button> Note
@@ -3866,9 +3877,17 @@ _LOOK_JS = (
     for (let e = hit; e; e = flatParent(e)) {
       if (e === el) mine = true;
       if (e === row) return mine;
-      if (!controls && e.matches(INTERACTIVE)) return false;
+      if (formLabel(e) || (!controls && e.matches(INTERACTIVE))) return false;
     }
     return false;
+  };
+  const chainTo = (hit, row) => {
+    const out = [];
+    for (let e = hit; e; e = flatParent(e)) {
+      out.push(e);
+      if (e === row) return out;
+    }
+    return null;
   };
   // A point on each part of node's rects left inside its clip and the
   // viewport (FAN, the middle first: a badge may cover it), where it is
@@ -3883,7 +3902,7 @@ _LOOK_JS = (
       if (w <= 0 || h <= 0) continue;
       for (const [fx, fy] of FAN) {
         const px = x0 + w * fx, py = y0 + h * fy, hit = hitAt(px, py);
-        if (hits(row, el, hit, controls)) return [el, px, py, hit];
+        if (hits(row, el, hit, controls)) return [el, px, py, hit, chainTo(hit, row)];
       }
     }
     return null;
@@ -3897,7 +3916,7 @@ _LOOK_JS = (
       if (found) return found;
     }
     for (const c of flatKids(el)) {
-      if (c.nodeType === 1 && (controls || !c.matches(INTERACTIVE))) {
+      if (c.nodeType === 1 && !formLabel(c) && (controls || !c.matches(INTERACTIVE))) {
         const found = clickIn(row, c, controls);
         if (found) return found;
       } else if (c.nodeType === 3 && !controls && textShown(c)) {
@@ -4075,8 +4094,9 @@ _LOOK_JS = (
   // or any element's rendered in it, in an open shadow root too): hidden or
   // not, in flow it takes room on its line, and where that line ends, for
   // an ellipsis, no Range measures (a space, or content "" sized by its
-  // width, as much as any text). Set absolutely and hidden (or at opacity
-  // 0, its own or a box's around it), it takes none and shows nothing.
+  // width, as much as any text). Set absolutely or fixed, it takes none:
+  // hidden (or at opacity 0, its own or a box's around it), or with no
+  // text (content ""), it puts nothing on the line.
   const generatedIn = box => renderedIn(box).some(el => {
     for (let e = el; e && e !== box; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return false;
@@ -4084,8 +4104,9 @@ _LOOK_JS = (
     return ['::before', '::after'].some(which => {
       const ps = getComputedStyle(el, which);
       const c = ps.content;
-      if (/^(absolute|fixed)$/.test(ps.position) && (ps.visibility !== 'visible'
-          || parseFloat(ps.opacity) <= 0 || faded(el))) return false;
+      if (/^(absolute|fixed)$/.test(ps.position) && (c === '""'
+          || ps.visibility !== 'visible' || parseFloat(ps.opacity) <= 0
+          || faded(el))) return false;
       return c && c !== 'none' && c !== 'normal' && ps.display !== 'none';
     });
   });
@@ -4483,14 +4504,15 @@ _FAN_JS = """
 """
 
 #: Where to click one list row (:data:`_LOOK_JS`), as ``[element, x, y,
-#: hit]``: a point on the row, or, when its own box does not show (no
-#: height), on what of it shows: a descendant's box or its own text
-#: (``clickTarget``), with the element hit there. All four null for none.
+#: hit, chain]``: a point on the row, or, when its own box does not show
+#: (no height), on what of it shows: a descendant's box or its own text
+#: (``clickTarget``), with the element hit there and the elements from it
+#: up to the row, all in this one task. All five null for none.
 _CLICK_TARGET_JS = (
     "el => {"
     + _LOOK_JS
     + _FAN_JS
-    + "return clickTarget(el) || [null, null, null, null];\n}"
+    + "return clickTarget(el) || [null, null, null, null, null];\n}"
 )
 
 #: The item's page digest material, in one task: the rendered text of its
@@ -4562,11 +4584,13 @@ _SNAPSHOT_JS = (
 #: node is an element or inside it, up the tree it renders in (through the
 #: slot a node renders in, and across shadow hosts). ``chainOf`` is every
 #: element from one up that tree to ``top``, null when ``top`` is not
-#: reached. ``toTop`` is where a point in this document is on the page:
-#: through each same-origin frame around it, moved by the frame's box, its
-#: border and padding, each frame hit there in the document around it; null
-#: when one is not hit there (covered, clipped away), scaled, or from
-#: another origin.
+#: reached. ``toTop`` is where a point in this document is on the page, as
+#: ``[x, y, offsets]``: through each same-origin frame around it, moved by
+#: the frame's box, its border and padding (each frame's own move, nearest
+#: first, in ``offsets``), each frame hit there in the document around it;
+#: null when one is not hit there (covered, clipped away), scaled, from
+#: another origin, or it or a box around it up to its document's root is
+#: transformed, at opacity 0, inert or (the frame) not visible.
 _HIT_JS = (
     _FAN_JS
     + """
@@ -4596,8 +4620,25 @@ _HIT_JS = (
     }
     return null;
   };
+  // Whether frame f is shown as laid out, from it up to the root of the
+  // document around it: none of those boxes transformed (a reflected frame
+  // keeps its size), at opacity 0 or inert, and f itself visible.
+  const framePlain = f => {
+    const view = f.ownerDocument.defaultView;
+    if (view.getComputedStyle(f).visibility !== 'visible') return false;
+    for (let e = f; e; e = flatUp(e)) {
+      const s = view.getComputedStyle(e);
+      if (e.hasAttribute('inert')) return false;
+      if ([s.transform, s.translate, s.rotate, s.scale].some(v => v && v !== 'none')) {
+        return false;
+      }
+      if (s.display !== 'contents' && parseFloat(s.opacity) <= 0) return false;
+    }
+    return true;
+  };
   const toTop = (x, y) => {
     let win = window;
+    const offsets = [];
     while (win !== win.top) {
       let f = null;
       try {
@@ -4605,16 +4646,19 @@ _HIT_JS = (
       } catch (e) {
         return null;
       }
-      if (!f) return null;
+      if (!f || !framePlain(f)) return null;
       const r = f.getBoundingClientRect(), s = f.ownerDocument.defaultView.getComputedStyle(f);
       if (Math.abs(r.width - f.offsetWidth) > 0.5
           || Math.abs(r.height - f.offsetHeight) > 0.5) return null;
-      x += r.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft);
-      y += r.top + parseFloat(s.borderTopWidth) + parseFloat(s.paddingTop);
+      const ox = r.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft);
+      const oy = r.top + parseFloat(s.borderTopWidth) + parseFloat(s.paddingTop);
+      offsets.push([ox, oy]);
+      x += ox;
+      y += oy;
       if (hitIn(f.ownerDocument, x, y) !== f) return null;
       win = win.parent;
     }
-    return [x, y];
+    return [x, y, offsets];
   };
 """
 )
@@ -4624,27 +4668,42 @@ _HIT_JS = (
 #: (a wrapped link has one per line), as far as the viewport and every box
 #: around it that clips (an overflow other than visible, paint containment)
 #: show it, its middle first, where the element hit is the element or
-#: inside it; ``hit`` is that element. A box only the viewport cuts is
-#: tried after: a control set out of a clip it is in shows past it. All
-#: three null for none.
+#: inside it; ``hit`` is that element, and ``chain`` the elements from it
+#: up to the control, taken in the same task. The body clips as any box
+#: does, unless its overflow is the viewport's (the root's is visible, and
+#: neither contains paint); the root's overflow is always the viewport's.
+#: A border is cut as the box is shown, scaled with it. A box only the
+#: viewport cuts is tried after: a control set out of a clip it is in shows
+#: past it. All four null for none.
 _AIM_JS = (
     "el => {"
     + _HIT_JS
     + """
   let [cl, ct, cr, cb] = [0, 0, innerWidth, innerHeight];
-  for (let a = flatUp(el); a && a !== document.body && a !== document.documentElement;
-       a = flatUp(a)) {
+  const root = document.documentElement, rs = getComputedStyle(root);
+  const paints = s => /paint|strict|content/.test(s.contain);
+  for (let a = flatUp(el); a; a = flatUp(a)) {
     const s = getComputedStyle(a);
     if (s.display === 'contents') continue;
-    const paint = /paint|strict|content/.test(s.contain);
-    const q = a.getBoundingClientRect(), side = k => parseFloat(s[`border${k}Width`]) || 0;
-    if (paint || s.overflowX !== 'visible') {
-      cl = Math.max(cl, q.left + side('Left'));
-      cr = Math.min(cr, q.right - side('Right'));
+    const paint = paints(s);
+    let x = s.overflowX !== 'visible', y = s.overflowY !== 'visible';
+    if (a === root) {
+      x = y = false;
+    } else if (a === document.body && !paint && !paints(rs)
+        && rs.overflowX === 'visible' && rs.overflowY === 'visible') {
+      x = y = false;
     }
-    if (paint || s.overflowY !== 'visible') {
-      ct = Math.max(ct, q.top + side('Top'));
-      cb = Math.min(cb, q.bottom - side('Bottom'));
+    const q = a.getBoundingClientRect();
+    const sx = a.offsetWidth > 0 ? q.width / a.offsetWidth : 1;
+    const sy = a.offsetHeight > 0 ? q.height / a.offsetHeight : 1;
+    const side = (k, f) => (parseFloat(s[`border${k}Width`]) || 0) * f;
+    if (paint || x) {
+      cl = Math.max(cl, q.left + side('Left', sx));
+      cr = Math.min(cr, q.right - side('Right', sx));
+    }
+    if (paint || y) {
+      ct = Math.max(ct, q.top + side('Top', sy));
+      cb = Math.min(cb, q.bottom - side('Bottom', sy));
     }
   }
   let rects = [...el.getClientRects()];
@@ -4656,17 +4715,13 @@ _AIM_JS = (
       if (w <= 0 || h <= 0) continue;
       for (const [fx, fy] of FAN) {
         const x = l + w * fx, y = t + h * fy, hit = hitAt(x, y);
-        if (hit && inside(hit, el)) return [x, y, hit];
+        if (hit && inside(hit, el)) return [x, y, hit, chainOf(hit, el)];
       }
     }
   }
-  return [null, null, null];
+  return [null, null, null, null];
 }"""
 )
-
-#: Every element from ``hit`` up the tree it renders in to ``top`` (the
-#: control, or its list row), null when ``top`` is not reached.
-_CHAIN_JS = "(hit, top) => {" + _HIT_JS + "return chainOf(hit, top);\n}"
 
 #: Where ``[x, y]``, in the element's own document, is on the page
 #: (``toTop`` in :data:`_HIT_JS`), as ``[x, y]``; null for none.
@@ -4674,20 +4729,25 @@ _TO_TOP_JS = "(el, [x, y]) => {" + _HIT_JS + "return toTop(x, y);\n}"
 
 #: Whether ``el``, pressed at ``[x, y]`` in its own document, ``[px, py]``
 #: on the page, where ``hit`` was hit before the pointer came, is still
-#: there as it was: still on the page (in list row ``row``, when given), its
-#: frames still where they were and hit there, and the elements from the one
-#: hit there up to ``el`` (``row``) still ``chain``, those from ``hit`` up
-#: before. Anything a hover brings up or puts there instead (a label, a
-#: Preview button, inside ``el`` or not), or wraps around ``hit`` in place,
-#: is another element hit or another chain.
+#: there as it was: still on the page (in list row ``row``, when given), each
+#: frame around it still where it was (``offsets``, one by one: two frames
+#: moving opposite ways still move the press), shown and hit there, and the
+#: elements from the one hit there up to ``el`` (``row``) still ``chain``,
+#: those from ``hit`` up before. Anything a hover brings up or puts there
+#: instead (a label, a Preview button, inside ``el`` or not), or wraps
+#: around ``hit`` in place, is another element hit or another chain.
 _STILL_HIT_JS = (
-    "(el, [hit, chain, row, x, y, px, py]) => {"
+    "(el, [hit, chain, row, x, y, px, py, offsets]) => {"
     + _HIT_JS
     + """
   if (!el.isConnected || !hit.isConnected || !chain) return false;
   if (row && (!row.isConnected || !inside(el, row))) return false;
   const at = toTop(x, y);
   if (!at || Math.abs(at[0] - px) > 0.01 || Math.abs(at[1] - py) > 0.01) return false;
+  if (at[2].length !== offsets.length || at[2].some(([ox, oy], i) =>
+      Math.abs(ox - offsets[i][0]) > 0.01 || Math.abs(oy - offsets[i][1]) > 0.01)) {
+    return false;
+  }
   const now = chainOf(hitAt(x, y), row || el);
   return !!now && now.length === chain.length && now.every((e, i) => e === chain[i])
     && chain[0] === hit && inside(hit, el);
@@ -4695,24 +4755,42 @@ _STILL_HIT_JS = (
 )
 
 #: Whether the element ``hit`` takes a press, as does every element up from
-#: it to ``top`` (the control, or its list row): none :disabled (a disabled
-#: fieldset's buttons too) or aria-disabled "true", and none up to the root
-#: inert. A disabled button inside a plain span is pressed, not the span.
+#: it to the root, and on through each frame around it to the page's root:
+#: none :disabled (a disabled fieldset's buttons too) or inert, none from
+#: ``hit`` to ``top`` (the control, or its list row) aria-disabled "true",
+#: and from ``top`` up, the nearest aria-disabled not "true" (a button's
+#: "false" overrides a "true" above it, as the accessibility tree has it).
+#: A disabled button inside a plain span is pressed, not the span; a span in
+#: a box that is aria-disabled is pressed in it.
 _HIT_PRESSABLE_JS = (
     "(hit, top) => {"
     + _HIT_JS
     + """
-  for (let e = hit; e; e = flatUp(e)) {
-    if (e.hasAttribute('inert')) return false;
+  let e = hit, below = true, aria = null;
+  while (e) {
+    const own = e.hasAttribute('aria-disabled')
+      ? e.getAttribute('aria-disabled').trim().toLowerCase() === 'true' : null;
+    if (e.hasAttribute('inert') || e.matches(':disabled')) return false;
+    if (e === top) below = false;
+    if (own !== null && aria === null && !below) aria = own;
+    if (own && (below || e === top)) return false;
+    let up = flatUp(e);
+    if (!up) {
+      const view = e.ownerDocument.defaultView;
+      if (!view || view === view.top) break;
+      try {
+        up = view.frameElement;
+      } catch (err) {
+        return false;
+      }
+      if (!up) return false;
+    }
+    e = up;
   }
-  for (let e = hit; e; e = flatUp(e)) {
-    const aria = (e.getAttribute('aria-disabled') || '').trim().toLowerCase();
-    if (e.matches(':disabled') || aria === 'true') return false;
-    if (e === top) break;
-  }
-  return true;
+  return aria !== true;
 }"""
 )
+
 
 #: Whether a control takes a press: not :disabled, and no aria-disabled
 #: "true" on it or, nearest first, up the tree it renders in.
@@ -4950,6 +5028,10 @@ class _PlaywrightPager:
             raise Escalation("STALE_PAGE", "the control is not on screen")
         handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
         aimed = k._lock_on(handle, k._aim(handle))
+        # Disabled before the pointer comes: never hovered (a hover could
+        # clear it).
+        if not aimed[2].evaluate(_HIT_PRESSABLE_JS, handle):
+            raise Escalation("STALE_PAGE", "the control does not take a press")
         point = aimed[4], aimed[5]
         k.page.mouse.move(*point)
         k.pointer_at, k.pointer_hit = point, aimed
@@ -4967,11 +5049,13 @@ class _PlaywrightPager:
         if self.k.pointer_at != point:
             raise Escalation("STALE_PAGE", "the pointer was moved off the control")
         handle = self._shown_element(anchor_id)
-        x, y, hit, chain, px, py = self.k.pointer_hit
+        x, y, hit, chain, px, py, offsets = self.k.pointer_hit
         if (
             handle is None
             or not handle.evaluate(_PAINTED_JS)
-            or not handle.evaluate(_STILL_HIT_JS, [hit, chain, None, x, y, px, py])
+            or not handle.evaluate(
+                _STILL_HIT_JS, [hit, chain, None, x, y, px, py, offsets]
+            )
         ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
@@ -5188,8 +5272,11 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 raise Escalation("STALE_PAGE", "the list item shows nothing to click")
             target = self.k._bind(target, left)
             x, y = (found.get_property(i).json_value() for i in ("1", "2"))
+            # The elements from the one hit up to the row, taken in the task
+            # that found the point: a page changed after it is another chain.
+            chain = found.get_property("4")
             return self.k._click_now(
-                target, anchor, (float(x), float(y), hit), items[int(index)]
+                target, anchor, (float(x), float(y), hit, chain), items[int(index)]
             )
 
         self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
