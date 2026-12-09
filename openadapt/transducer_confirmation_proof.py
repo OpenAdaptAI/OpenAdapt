@@ -9,8 +9,8 @@ finished work.
 
 This module adds the check a careful person makes instead:
 
-1. At submit time the screen showed an explicit confirmation (a banner text,
-   a sent or confirmation ID, or a timestamp).
+1. At submit time the screen showed an explicit confirmation (a banner text
+   or a sent or confirmation ID, optionally with a timestamp).
 2. A fresh reload of the *same* list shows the pinned item gone while the
    list itself is still there, with no error banner.
 
@@ -105,7 +105,7 @@ _EFFECT_VERBS: dict[str, str] = {
 # action. The object runs to the end of the clause.
 _EFFECT_RX = re.compile(
     r"\b(?P<verb>" + "|".join(sorted(_EFFECT_VERBS, key=len, reverse=True)) + r")"
-    r"\s+(?!(?:sent|was|were|is|are|has|have|had)\b)"
+    r"\s+(?!(?:sent|was|were|is|are|has|have|had|in|into|on|out|up|off)\b)"
     r"(?P<obj>(?:(?!\b(?:and|then|after|before|once|when)\b)[^.;,:\n]){1,60})",
     re.I,
 )
@@ -295,9 +295,11 @@ def _confirmation_key(proof: Mapping[str, Any]) -> set[tuple[str, str]] | None:
 def _check_one(proof: Mapping[str, Any], instruction: str) -> ClearanceVerdict:
     if not _proof_effect(proof):
         return ClearanceVerdict(False, "the proof names no effect")
-    if _confirmation_key(proof) is None:
+    # A timestamp alone can't tell two actions apart; it may only add to a
+    # banner text or a confirmation ID.
+    if not any(k != "timestamp" for k, _ in _confirmation_key(proof) or ()):
         return ClearanceVerdict(
-            False, "no confirmation (text, ID or timestamp) was seen at submit time"
+            False, "no confirmation (banner text or ID) was seen at submit time"
         )
     reload = proof.get("reload")
     if not isinstance(reload, Mapping):
@@ -343,7 +345,7 @@ def evaluate_confirmation_proof(
         if not verdict.ok:
             return verdict
         # One banner or one confirmation ID can't confirm two actions. A
-        # timestamp alone may repeat (two actions in the same second).
+        # timestamp may repeat (two actions in the same second).
         key = {kv for kv in _confirmation_key(proof) or () if kv[0] != "timestamp"}
         if key & seen:
             return ClearanceVerdict(

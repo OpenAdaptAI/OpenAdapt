@@ -162,6 +162,7 @@ def test_effects_compile_from_plain_action_verbs() -> None:
         "The email said the file was sent yesterday.",
         "Set the Dose of the record named 'Delta Co' to '5'.",
         "Open the Sent folder and read the newest message.",
+        "Sign in to the portal and open the newest message.",
     ],
 )
 def test_housekeeping_and_noun_uses_compile_no_effect(text: str) -> None:
@@ -200,6 +201,13 @@ def test_good_proof_covers_every_effect() -> None:
         (
             [
                 {**_proof("send", "TX-88"), "confirmation": {}},
+                _proof("clear", "CL-12"),
+            ],
+            "no confirmation",
+        ),
+        (
+            [
+                {**_proof("send", "TX-88"), "confirmation": {"timestamp": "10:02"}},
                 _proof("clear", "CL-12"),
             ],
             "no confirmation",
@@ -396,3 +404,55 @@ def test_step_cap_proof_missing_one_effect_is_not_verified() -> None:
     answer = {"verified": True, "confirmation_proof": [_proof("clear", "CL-12")]}
     for rule in (True, False):
         assert _run_to_step_cap(answer, fresh_view_rule=rule) == "COMPLETED_UNVERIFIED"
+
+
+def test_sign_in_is_not_a_sign_effect() -> None:
+    effects = compile_effect_obligations("Sign in to the portal, then clear item Q-1.")
+    assert [e.effect for e in effects] == ["clear"]
+
+
+# -- the same contract at DONE -----------------------------------------------
+
+
+def _run_to_done(answer: dict[str, Any]) -> list[str]:
+    """Click a commit button, then call DONE with a Rung 2 check that answers
+    ``answer`` (and that the observer sees reload the list)."""
+    observer = _Observer()
+
+    def check(*_args: Any) -> Any:
+        observer.see()
+        return dict(answer)
+
+    tr = SimplexTransducer(
+        _Agent([{"type": "click", "target_name": "Send", "is_commit": True}]),
+        rung2_verifier=check,
+        fetch_observer=observer,
+    )
+    task = {"run_id": "r", "task_id": "d", "instruction": INSTRUCTION, "max_steps": 10}
+    tr.act(_obs(), task)
+    tr.act(_obs(), task)
+    return [str(r.outcome) for r in tr.get_state("r", "d").receipts]
+
+
+def test_done_with_a_good_proof_verifies() -> None:
+    assert "VERIFIED" in _run_to_done({"confirmation_proof": GOOD})
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"verified": True, "reason": "rows vanished from the list"},
+        {
+            "confirmation_proof": [
+                _proof("send", "TX-88"),
+                _proof(
+                    "clear",
+                    "CL-12",
+                    after=_view(url="https://app.test/partner/login", ids=[]),
+                ),
+            ]
+        },
+    ],
+)
+def test_done_without_a_good_proof_is_not_verified(answer: dict[str, Any]) -> None:
+    assert "VERIFIED" not in _run_to_done(answer)
