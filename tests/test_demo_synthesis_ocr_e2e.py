@@ -4077,3 +4077,82 @@ def test_an_alignment_dropping_a_faint_edge_axis_keeps_its_energy_checked() -> N
     now = (moved, np.zeros((24, 24)))
     assert not _same_press_shape(before, now)
     assert not _same_press_shape(now, before)
+
+
+# --- Codex R25: a capture bound to its document, a row read whole -------------
+
+
+@pytest.mark.parametrize("path", ["click", "pager"])
+def test_a_navigation_right_after_the_capture_sends_nothing(path: str) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    # The page changes after the capture was checked, before the point on
+    # it is worked out: the new page has a label in the same place.
+    screen = _FakeScreen()
+    moves: list[tuple[int, int]] = []
+    screen.move = lambda x, y: moves.append((x, y))  # type: ignore[method-assign]
+    words = [
+        OcrWord(text="Open Chart", x=40, y=40, width=100, height=20),
+        OcrWord(text="Copy", x=40, y=260, width=60, height=20),
+    ]
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    real_point = kernel._anchor_point
+
+    def navigate_then_point(*args: Any, **kwargs: Any) -> Any:
+        screen.gen += 1
+        return real_point(*args, **kwargs)
+
+    kernel._anchor_point = navigate_then_point  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        if path == "click":
+            kernel.click("open_chart")
+        else:
+            _PixelPager(kernel, copy_anchor="note_copy")._point_at("note_copy")
+    assert exc.value.code == "NAVIGATED"
+    assert screen.clicks == [] and moves == []
+
+
+@pytest.mark.parametrize("changes", [True, False], ids=["changes", "stays"])
+def test_a_row_whose_text_changes_as_the_pointer_comes_is_not_pressed(
+    changes: bool,
+) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image
+
+    # "Note Alpha" reads "Note Beta" once the pointer is on "Note".
+    screen = _FakeScreen()
+    first = screen.png
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), "#fefefe").save(buf, format="PNG")
+    hovered = buf.getvalue()
+
+    def move(x: int, y: int) -> None:
+        if changes:
+            screen.png = hovered
+
+    screen.move = move  # type: ignore[method-assign]
+
+    def ocr(png: bytes) -> list[Any]:
+        second = "Alpha" if png == first else "Beta"
+        return [
+            OcrWord(text="Note", x=20, y=70, width=50, height=20),
+            OcrWord(text=second, x=80, y=70, width=60, height=20),
+        ]
+
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr,
+        origin="http://127.0.0.1:1",
+    )
+    if changes:
+        with pytest.raises(Escalation) as exc:
+            kernel.click_row("order_rows", 0)
+        assert exc.value.code == "STALE_PAGE"
+        assert screen.clicks == []
+    else:
+        kernel.click_row("order_rows", 0)
+        assert len(screen.clicks) == 1

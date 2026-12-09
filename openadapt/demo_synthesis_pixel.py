@@ -1347,16 +1347,24 @@ class PixelAnchorKernel:
             raise Escalation(
                 "STALE_PAGE", "the screen cannot check a control before pressing it"
             )
-        png = self.screenshot()
-        point, doc = self._anchor_point(anchor_id, index, png)
-        read = self._press_read(anchor_id, index, png, point)
+        shot = self._capture()
+        point, doc = self._anchor_point(anchor_id, index, shot)
+        read = self._press_read(anchor_id, index, shot[0], point)
         self.require_same_document(doc, "the screen changed page during OCR")
         self._send_move(point, doc)
         self.settle()
         self.require_same_document(doc, "the screen changed page under the pointer")
-        self._still_reads(anchor_id, index, self.screenshot(), point, read)
+        self._still_reads(anchor_id, index, self._capture_of(doc), point, read)
         self.require_same_document(doc, "the screen changed page under it")
         self._send_press_in_place(point, doc)
+
+    def _capture_of(self, doc: tuple[str, int]) -> bytes:
+        """A screenshot of document ``doc``; ``NAVIGATED`` for one of any
+        other (``CROSS_ORIGIN`` off the bound origin)."""
+        png, now = self._capture()
+        if now != doc:
+            raise Escalation("NAVIGATED", "the screen changed page under the pointer")
+        return png
 
     def _can_move(self) -> bool:
         """Whether the screen can move the pointer alone.
@@ -1377,7 +1385,7 @@ class PixelAnchorKernel:
         region = _region_read(self, anchor_id, png, at)
         if region is not None:
             return region
-        return _spaced(self._anchor_word(anchor_id, index, png).text)
+        return self._anchor_read(anchor_id, index, png)[1]
 
     def _still_reads(
         self,
@@ -1392,19 +1400,20 @@ class PixelAnchorKernel:
         ``at``: a region as before, the word nearest the point included (a
         control the hover moved aside leaves another, or none, there), else
         the same word, its box (a hover may restyle it by a pixel) still
-        holding the point."""
+        holding the point, and a row's every word as before (a hover that
+        turns "Note Alpha" into "Note Beta" leaves "Note" under it)."""
         if not isinstance(read, str):
             now = _region_read(self, anchor_id, png, at)
             if now is not None and _same_press_read(read, now):
                 return
         else:
             try:
-                w = self._anchor_word(anchor_id, index, png)
+                w, text = self._anchor_read(anchor_id, index, png)
             except Escalation:
-                w = None
+                w = text = None
             if (
                 w is not None
-                and _spaced(w.text) == read
+                and text == read
                 and w.x <= at[0] < w.x + w.width
                 and w.y <= at[1] < w.y + w.height
             ):
@@ -1419,26 +1428,32 @@ class PixelAnchorKernel:
         self._send_move(point, doc)
 
     def _anchor_point(
-        self, anchor_id: str, index: int, png: bytes | None = None
+        self,
+        anchor_id: str,
+        index: int,
+        shot: tuple[bytes, tuple[str, int]] | None = None,
     ) -> tuple[tuple[int, int], tuple[str, int]]:
-        """Where an anchor shows (on capture ``png``, else a new one), and
-        the document the capture showed."""
+        """Where an anchor shows (on capture ``shot``, as :meth:`_capture`
+        returns it, else a new one), and the document that capture showed,
+        taken with it: a page changed after the capture is never the one
+        input goes to. A region needs no capture: the document is the one
+        shown now."""
         sel = _parse_selector(self.catalog.spec(anchor_id).selector)
-        doc = self.require_document()
         if sel.kind == "region" and sel.region is not None:
+            doc = shot[1] if shot is not None else self.require_document()
             x, y, w, h = sel.region
-            point = (x + w // 2, y + h // 2)
-        else:
-            point = _center(
-                self._anchor_word(
-                    anchor_id, index, self.screenshot() if png is None else png
-                )
-            )
-        return point, doc
+            return (x + w // 2, y + h // 2), doc
+        png, doc = shot if shot is not None else self._capture()
+        return _center(self._anchor_word(anchor_id, index, png)), doc
 
     def _anchor_word(self, anchor_id: str, index: int, png: bytes) -> Any:
         """The word a label anchor is clicked on, on capture ``png``: its
         one label, or the first word of row ``index``."""
+        return self._anchor_read(anchor_id, index, png)[0]
+
+    def _anchor_read(self, anchor_id: str, index: int, png: bytes) -> tuple[Any, str]:
+        """:meth:`_anchor_word`, and what the anchor reads on ``png``: the
+        label, or every word of row ``index``, not only the one clicked."""
         sel = _parse_selector(self.catalog.spec(anchor_id).selector)
         found = self._find(anchor_id, png)
         if sel.kind in ("rows", "table"):
@@ -1447,12 +1462,13 @@ class PixelAnchorKernel:
                 rows = rows[1:]
             if not 0 <= index < len(rows):
                 raise Escalation("UNKNOWN_ANCHOR", "row is not on screen")
-            return rows[index][0]
+            row = rows[index]
+            return row[0], _spaced(" ".join(w.text for w in row))
         if not found:
             raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
         if len(found) > 1:
             raise Escalation("ANCHOR_AMBIGUOUS", "the label is on several controls")
-        return found[0]
+        return found[0], _spaced(found[0].text)
 
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
@@ -1636,10 +1652,16 @@ class PixelAnchorKernel:
         the capture, so a redirect away and back during it halts
         ``NAVIGATED``.
         """
+        return self._capture()[0]
+
+    def _capture(self) -> tuple[bytes, tuple[str, int]]:
+        """A screenshot, as :meth:`screenshot`, and the document it shows:
+        input worked out from the capture goes only to that document, never
+        to one the screen changed to after it was taken."""
         doc = self.require_document()
         shot = self.screen.screenshot()
         self.require_same_document(doc, "the screen changed page during a capture")
-        return shot
+        return shot, doc
 
     def wait(self, seconds: float) -> None:
         self.screen.wait(seconds)
@@ -2001,9 +2023,9 @@ class _PixelPager:
         just before."""
 
         def point() -> _Pointed:
-            png = self.k.screenshot()
-            at, doc = self.k._anchor_point(anchor_id, 0, png)
-            read = self.k._press_read(anchor_id, 0, png, at)
+            shot = self.k._capture()
+            at, doc = self.k._anchor_point(anchor_id, 0, shot)
+            read = self.k._press_read(anchor_id, 0, shot[0], at)
             self.k.require_same_document(doc, "the screen changed page during OCR")
             self.k._send_move(at, doc)
             return at, doc, read
@@ -2018,7 +2040,7 @@ class _PixelPager:
         at, doc, read = pointed
 
         def press() -> None:
-            self.k._still_reads(anchor_id, 0, self.k.screenshot(), at, read)
+            self.k._still_reads(anchor_id, 0, self.k._capture_of(doc), at, read)
             self.k.require_same_document(doc, "the screen changed page under it")
             self.k._send_press_in_place(at, doc)
 
