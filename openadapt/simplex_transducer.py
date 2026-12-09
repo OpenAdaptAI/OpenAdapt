@@ -50,6 +50,7 @@ from openadapt.transducer_obligations import (
     MicroHandoffTicket,
 )
 from openadapt.transducer_v3_runtime import (
+    _PLAN_SUBMIT_TYPES,
     TransducerV3Hooks,
     observation_state_prefix,
     with_screen_flags,
@@ -2838,7 +2839,7 @@ class SimplexTransducer:
             return True
         # A fill-and-submit with a submit control saves the form it fills.
         spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
-        if _action_type_str(action) == "fill_form" and (
+        if _action_type_str(action) in _PLAN_SUBMIT_TYPES and (
             spec.get("submit_selector") or raw.get("submit_selector")
         ):
             return True

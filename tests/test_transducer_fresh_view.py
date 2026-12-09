@@ -9955,21 +9955,23 @@ def test_r28_an_embedded_quantity_keeps_its_units_case(first: str, second: str) 
         w = SavedWrite(field_key=key, value=first, commit_index=1)
         assert not _read_back_in(w, f"Name: Delta Co\nDose: {second}")
         assert _read_back_in(w, f"Name: Delta Co\nDose: {first}")
-    tr = SimplexTransducer(
-        _Agent([_fill("#d", first), _commit()]),
-        pinned={"name": "Delta Co"},
-        config=SupervisorConfig(require_fresh_view_for_saves=False),
-    )
-    name = f"r28-unit-{first}"
-    tr.act(_screen(_input("#d", "Dose")), _task(name))
-    tr.act(_screen(_input("#d", "Dose", first)), _task(name))  # save
-    state = tr.get_state("r", name)
-    assert tr._v3.duplicate_of(
-        state, _task(name), _fill("#d", second), _screen(_input("#d", "Dose", second))
-    ) is None  # fmt: skip
-    assert tr._v3.duplicate_of(
-        state, _task(name), _fill("#d", first), _screen(_input("#d", "Dose", first))
-    ) is not None  # fmt: skip
+    # A real second fill and Save: the other case is saved, the same held.
+    held = {"DUPLICATE_SAVE", "FORM_COMMIT_LATCHED"}
+    for again, saved in ((second, 2), (first, 1)):
+        tr = SimplexTransducer(
+            _Agent([_fill("#d", first), _commit(), _fill("#d", again), _commit()]
+                   + [{"type": "click"}] * 2),
+            pinned={"name": "Delta Co"},
+            config=SupervisorConfig(require_fresh_view_for_saves=False),
+        )  # fmt: skip
+        name = f"r28-unit-{first}-{again}"
+        tr.act(_screen(_input("#d", "Dose")), _task(name))
+        tr.act(_screen(_input("#d", "Dose", first)), _task(name))  # save
+        tr.act(_screen(_input("#d", "Dose", first)), _task(name))
+        tr.act(_screen(_input("#d", "Dose", again)), _task(name))  # second save
+        state = tr.get_state("r", name)
+        assert len(tr.wal.commits_for("r", name)) == saved, again
+        assert any(iv.kind in held for iv in state.intervention_log) is (saved == 1)
 
 
 @pytest.mark.parametrize(
@@ -9996,3 +9998,362 @@ def test_r28_unkeyed_or_letter_signed_values_never_latch(
         "k", typed("Package arrived yesterday."), step_index=1, commit_index=1
     )
     assert prose.match("k", typed("Yesterday, package arrived.")) is not None
+
+
+# -- button-only submit clear, plan kinds, own form, current container,
+# obligation units and history, verifier unit case, IANA schemes, embedded
+# quantities, unkeyed latch slots, prose words (Codex R29) --
+
+
+def _r29_form_a(dose: str, *extra: dict[str, Any]) -> Any:
+    """Form A of :func:`_r21_ambiguous` alone, with ``extra`` controls."""
+    obs = _r21_ambiguous(dose, "Ready")
+    dom = obs["raw_observation"]["dom_elements"]
+    dom[:] = [el for el in dom if el.get("form") == "A"] + list(extra)
+    return obs
+
+
+_R29_SEARCH = _input("#q", "Search", "", form="A", type="search")
+
+
+@pytest.mark.parametrize(
+    ("kind", "want"),
+    [("search_click", (1, 1)), ("search_textarea", (1, 1)),
+     ("plan_missing_submit", (1, 1)), ("submit_input", (0, 0)),
+     ("role_button", (0, 0))],
+)  # fmt: skip
+def test_r29_only_a_button_clears_ambiguity(
+    tmp_path: Path, kind: str, want: tuple[int, int]
+) -> None:
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    field = {"selector": "#a", "name": "Dose", "value": "6"}
+    control = {
+        "search_click": _R29_SEARCH,
+        "search_textarea": {"selector": "#q", "tag": "textarea", "text": "Search",
+                            "form": "A"},
+        "plan_missing_submit": _R29_SEARCH,
+        "submit_input": {"selector": "#q", "tag": "input", "type": "submit",
+                         "value": "Save", "form": "A"},
+        "role_button": {"selector": "#q", "tag": "div", "role": "button",
+                        "text": "Save", "form": "A"},
+    }[kind]  # fmt: skip
+    if kind == "plan_missing_submit":
+        steps: list[Any] = [
+            {
+                "type": "fill_form",
+                "target_name": "#q",
+                "raw_action": {
+                    "form_plan": {"fields": [field], "submit_selector": "#gone"},
+                    "target_name": "#q",
+                    "selector": "#q",
+                },
+                "is_commit": True,
+            }
+        ]
+        screens = [_r29_form_a("6", control)]
+    else:
+        click = {"type": "click", "target_name": "#q", "is_commit": True}
+        steps = [fill, click]
+        screens = [_r29_form_a("5", control), _r29_form_a("6", control)]
+    assert _r28_ambiguity_after(tmp_path, f"r29-{kind}", steps, screens) == want
+
+
+@pytest.mark.parametrize("kind", ["fill_form", "form_plan"])
+def test_r29_a_form_plan_records_its_own_fields(tmp_path: Path, kind: str) -> None:
+    import json as _json
+
+    plan = {
+        "type": kind,
+        "raw_action": {
+            "form_plan": {
+                "fields": [{"selector": "#a", "name": "Dose", "value": "6"}],
+                "submit_selector": "Save",
+            }
+        },
+        "is_commit": True,
+    }
+    steps = [{"type": "fill", "target_name": "#a", "text": "11"}, plan]
+    name = f"r29-plan-{kind}"
+    got = _r28_ambiguity_after(
+        tmp_path, name, steps, [_r29_form_a("5"), _r29_form_a("11")]
+    )
+    assert got == (0, 0)
+    rows = [
+        _json.loads(x) for x in (tmp_path / "wal.jsonl").read_text().splitlines() if x
+    ]
+    last = [
+        fw
+        for r in rows
+        for fw in (r.get("action_summary") or {}).get("field_writes") or []
+        if fw.get("field_key") == "input|dose" and fw.get("in_form")
+    ][-1]
+    assert last["value"] == "6"
+
+
+def test_r29_a_flat_submit_selector_clears_ambiguity(tmp_path: Path) -> None:
+    field = {"selector": "#a", "name": "Dose", "value": "6"}
+    flat = {
+        "type": "fill_form",
+        "raw_action": {"fields": [field], "submit_selector": "Save"},
+        "is_commit": True,
+    }
+    got = _r28_ambiguity_after(tmp_path, "r29-flat", [flat], [_r29_form_a("5")])
+    assert got == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("ref_attrs", "save_form", "want"),
+    [({"form": "frame:f1"}, "", (1, 1)),
+     ({"container": "frame:f1"}, "", (1, 1)),
+     ({"form": "frame:f1"}, "frame:f1", (0, 0))],
+)  # fmt: skip
+def test_r29_only_the_save_controls_own_form_clears_ambiguity(
+    tmp_path: Path, ref_attrs: dict[str, str], save_form: str, want: tuple[int, int]
+) -> None:
+    fill = {"type": "fill", "target_name": "#ref", "text": "R-1"}
+    archive = {"type": "click", "target_name": "Archive", "is_commit": True}
+
+    def screen(ref: str) -> Any:
+        obs = _r21_ambiguous("5", "Ready")
+        obs["raw_observation"]["dom_elements"] += [
+            _input("#ref", "Ref", ref, **ref_attrs),
+            {"selector": "Archive", "tag": "button", "text": "Archive",
+             "form": save_form, "frame": "frame:f1"},
+        ]  # fmt: skip
+        return obs
+
+    got = _r28_ambiguity_after(
+        tmp_path,
+        f"r29-own-form-{sorted(ref_attrs)}-{save_form}",
+        [fill, archive],
+        [screen(""), screen("R-1")],
+    )
+    assert got == want
+
+
+def test_r29_a_moved_draft_logs_its_current_form(tmp_path: Path) -> None:
+    import json as _json
+
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    save_a = {"type": "click", "target_name": "#saveA", "is_commit": True}
+    save_b = {"type": "click", "target_name": "#saveB", "is_commit": True}
+
+    def screen(ref: str, form: str) -> Any:
+        return _screen(
+            _input("#x", "Ref", ref, id="x", form=form),
+            {"selector": "#saveA", "tag": "button", "text": "Save", "form": "A"},
+            {"selector": "#saveB", "tag": "button", "text": "Save", "form": "B"},
+        )
+
+    tr = SimplexTransducer(
+        _Agent([_fill("#x", "R-1"), save_a, save_b, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    name = "r29-moved-container"
+    tr.act(screen("", "A"), _task(name))
+    tr.act(screen("R-1", "B"), _task(name))  # save A
+    tr.act(screen("R-1", "B"), _task(name))  # save B
+    rows = [_json.loads(x) for x in wal.read_text().splitlines() if x]
+    got = [
+        (fw["container"], fw["in_form"])
+        for r in rows
+        for fw in (r.get("action_summary") or {}).get("field_writes") or []
+        if fw.get("value") == "R-1"
+    ]
+    assert got and all(c == "B" for c, _f in got), got
+    assert (("B", True) in got) and all(f == (c == "B") or not f for c, f in got)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Name: Delta Co\nWeight (mg) per shipment: 5",
+     "Name: Delta Co\nWeight (Mg) history: 5",
+     "Name: Delta Co\nWeight (Mg) historical: 5",
+     "Name: Delta Co\nArchived Weight (Mg): 5",
+     "Name: Delta Co\nBaseline Weight (Mg): 5",
+     "Name: Delta Co\nInitial Weight (Mg): 5",
+     "Name: Delta Co\nWeight (Mg) before: 5"],
+)  # fmt: skip
+def test_r29_qualified_or_historical_labels_never_prove_a_unit_field(
+    text: str,
+) -> None:
+    from openadapt.transducer_obligations import _write_value_proven
+
+    big = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    assert not _write_value_proven(big, text)
+    verdict = evaluate_save_evidence([big], {"readback_text": text}, _seen())
+    assert not verdict.ok
+    assert _write_value_proven(big, "Name: Delta Co\nWeight (Mg): 5")
+    name = CompiledFieldObligation("write:n", "write", "Name", "Smith")
+    assert _write_value_proven(name, "Last Name: Smith")
+
+
+def test_r29_a_verifier_sibling_read_back_keeps_the_others_contradiction(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    big = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    small = CompiledFieldObligation("write:small", "write", "Weight (mg)", "7")
+    wal = tmp_path / "wal.jsonl"
+    name = "r29-verifier-sibling"
+    tr = SimplexTransducer(
+        _Agent([*_r24_sibling_fills("5", "7"), _commit()] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(_r24_weights("", ""), _task(name))
+    tr.act(_r24_weights("5", ""), _task(name))
+    tr.act(_r24_weights("5", "7"), _task(name))  # save
+    state = tr.get_state("r", name)
+    tr._v3.ep(state).obligations = [big, small]
+    tr._v3.mark_read_back(state, "Name: Delta Co\nWeight (Mg): 99")
+    assert tr._v3.has_contradicted_obligation(state)
+    tr._v3.mark_read_back(state, "Name: Delta Co\nWeight (mg): 7")
+    assert tr._v3.has_contradicted_obligation(state)
+    markers = tr._v3.contradiction_markers(state)["contradicted_fields"]
+    assert any(m[0] == "weight (Mg)" for m in markers), markers
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    again.act(_r14_blank(), _task(name))
+    cold = again.get_state("r", name)
+    again._v3.ep(cold).obligations = [big, small]
+    assert again._v3.has_contradicted_obligation(cold)
+
+
+#: Every permanent IANA URI scheme (iana.org/assignments/uri-schemes,
+#: fetched 2026-12-09).
+_R29_IANA_PERMANENT = (
+    "aaa aaas about acap acct cap cid coap coap+tcp coap+ws coaps coaps+tcp "
+    "coaps+ws crid data dav dict dns doi dtn example file ftp geo go gopher h323 "
+    "http https iax icap im imap ipn ipp ipps iris iris.beep iris.lwz iris.xpc "
+    "iris.xpcs jabber ldap leaptofrogans mailto mid msrp msrps mt mtqp mupdate "
+    "news nfs ni nih nntp opaquelocktoken pkcs11 pop pres reload rtsp rtsps rtspu "
+    "service session shttp sieve sip sips sms snmp soap.beep soap.beeps stun "
+    "stuns tag tel telnet tftp thismessage tip tn3270 turn turns tv urn vemmi vnc "
+    "ws wss xcon xcon-userid xmlrpc.beep xmlrpc.beeps xmpp z39.50r z39.50s"
+).split()
+
+
+@pytest.mark.parametrize("scheme", _R29_IANA_PERMANENT)
+def test_r29_every_permanent_iana_scheme_stays_in_its_value(scheme: str) -> None:
+    import re
+
+    from openadapt.transducer_v3_runtime import _field_entries
+
+    text = f"Notes: Ships Monday; see {scheme}:10.1234/example"
+    assert _field_entries(text, "notes") == [("Notes", text[len("Notes: ") :])]
+    if re.fullmatch(r"[a-z][\w.-]*", scheme):
+        # A label spelled as a scheme, a space after its separator, is a label.
+        assert _field_entries(f"Dose: 5; {scheme}: High", scheme) == [(scheme, "High")]
+
+
+def test_r29_an_embedded_quantity_is_read_back_whole_and_in_case() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    def back(key: str, value: str, text: str) -> bool:
+        w = SavedWrite(field_key=key, value=value, commit_index=1)
+        return _read_back_in(w, f"Name: Delta Co\n{text}")
+
+    # The saved field absent: found elsewhere only whole and in its case.
+    low, up = "−123 mg per shipment", "−123 Mg per shipment"
+    assert not back("input|total", low, f"Other: {up}")
+    assert back("input|total", low, f"Other: {low}")
+    assert not back(
+        "input|total", "123 Mg per shipment", "Other: 1,123 Mg per shipment"
+    )
+    assert back("input|total", "123 Mg per shipment", "Other: 123 Mg per shipment")
+    # On its own line, quoted or ending a sentence, the unit's case still counts.
+    for shown in (f'"{up}."', f"{up}.", f'"{up}"', f'"{up}".'):
+        assert not back("input|notes", low, f"Notes: {shown}"), shown
+    for shown in (f"{low}.", f'"{low}"'):
+        assert back("input|notes", low, f"Notes: {shown}"), shown
+
+
+def test_r29_save_evidence_keeps_an_embedded_units_case() -> None:
+    notes = CompiledFieldObligation("write:n", "write", "Notes", "−123 mg per shipment")
+    wrong = "Name: Delta Co\nNotes: −123 Mg per shipment"
+    right = "Name: Delta Co\nNotes: −123 mg per shipment"
+    assert not evaluate_save_evidence([notes], {"readback_text": wrong}, _seen()).ok
+    assert evaluate_save_evidence([notes], {"readback_text": right}, _seen()).ok
+
+
+def test_r29_task_mentions_count_an_embedded_unit_in_its_case() -> None:
+    form = {("input|notes", "", "#n", ""): "−123 mg per shipment"}
+
+    def times(instruction: str) -> int:
+        tr = SimplexTransducer(_Agent([{"type": "click"}]), pinned={"name": "Delta Co"})
+        task = {**_task("r29-mentions"), "instruction": instruction}
+        tr.act(_screen(_input("#n", "Notes")), task)
+        state = tr.get_state("r", "r29-mentions")
+        return tr._v3._times_task_names(state, task, form)
+
+    up, low = "'−123 Mg per shipment'", "'−123 mg per shipment'"
+    assert times(f"Add Notes {up}, then add Notes {up} again.") == 1
+    assert times(f"Add Notes {low}, then add Notes {low} again.") == 2
+    assert times(f"Add Notes '1,123 mg per shipment' then {low}.") == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "duplicate"),
+    [("−123 mg per shipment", "−123 Mg per shipment", False),
+     ("−123 mg per shipment", "−123 mg per shipment", True),
+     ("5 Mg", "5 mg", False),
+     ("5 in stock", "5 IN STOCK", True),
+     ("5 in stock", "5 in stock", True)],
+)  # fmt: skip
+def test_r29_a_real_second_save_is_judged_by_its_units_case(
+    first: str, second: str, duplicate: bool
+) -> None:
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", first), _commit(), _fill("#d", second), _commit()]
+               + [{"type": "click"}] * 2),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )  # fmt: skip
+    name = f"r29-dup-{first}-{second}"
+    tr.act(_screen(_input("#d", "Dose")), _task(name))
+    tr.act(_screen(_input("#d", "Dose", first)), _task(name))  # save
+    tr.act(_screen(_input("#d", "Dose", first)), _task(name))
+    tr.act(_screen(_input("#d", "Dose", second)), _task(name))  # second save
+    state = tr.get_state("r", name)
+    # The second save is held back as the same content saved again.
+    held = {"DUPLICATE_SAVE", "FORM_COMMIT_LATCHED"}
+    assert any(iv.kind in held for iv in state.intervention_log) is duplicate
+    assert len(tr.wal.commits_for("r", name)) == (1 if duplicate else 2)
+
+
+def test_r29_prose_words_are_no_units() -> None:
+    from openadapt.transducer_v3_runtime import _norm_value
+
+    assert _norm_value("5 in stock") == _norm_value("5 IN STOCK")
+    assert _norm_value("Ships 5 per box") == _norm_value("SHIPS 5 PER BOX")
+    assert _norm_value("5 Mg") != _norm_value("5 mg")
+    assert _norm_value("−123 Mg per shipment") != _norm_value("−123 mg per shipment")
+    assert _norm_value("5 mL") != _norm_value("5 ML")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("UTC-5", "UTC+5"), ("2026-12-09", "2026-09-12"), ("−5", "5"),
+     ("5 Mg", "5 mg")],
+)  # fmt: skip
+def test_r29_each_unkeyed_typing_keeps_its_own_slot(first: str, second: str) -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def typed(*texts: str) -> str:
+        return " ".join(submit_text({"type": "type", "text": t}) for t in texts)
+
+    latch = FormCommitLatch()
+    latch.latch_now("k", typed(first, "unchanged"), step_index=1, commit_index=1)
+    assert latch.match("k", typed(second, "unchanged")) is None
+    assert latch.match("k", typed(first, "unchanged")) is not None

@@ -22,6 +22,7 @@ from openadapt._evidence import (
     has_negation_or_modal,
     occurrences,
 )
+from openadapt.transducer_quantity import _unit_case_differs
 
 __all__ = [
     "CompiledFieldObligation",
@@ -221,10 +222,15 @@ _OTHER_RECORD_MODIFIERS = frozenset(
 _FREE_TEXT_KINDS = frozenset({"phrase", "narrative_criterion"})
 
 #: Words that mark a field's history (``Previous Weight``, ``Old Dose``,
-#: ``Original Notes``): such a field never proves the value saved now.
+#: ``Original Notes``, ``Weight (Mg) history``): such a field never proves
+#: the value saved now. ``Last`` is none (``Last Name`` is a name).
 _HISTORY_WORDS = frozenset(
-    {"previous", "prior", "old", "older", "original", "former", "earlier", "past"}
-)
+    {
+        "previous", "prior", "old", "older", "original", "former", "earlier",
+        "past", "history", "historical", "archived", "baseline", "initial",
+        "before",
+    }
+)  # fmt: skip
 
 
 def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
@@ -434,37 +440,49 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     for label in _labels(ob):
         result = evaluate_field(ob.expected_value, text, label=label)
         if result.basis == "label":
-            return result.verdict is Verdict.MATCH
+            # Each value bound to the label, a unit's case kept (``\u2212123
+            # Mg per shipment`` is not ``\u2212123 mg per shipment``).
+            bound = result.bound_values
+            return result.verdict is Verdict.MATCH and not any(
+                _unit_case_differs(v, ob.expected_value) for v in bound
+            )
     wanted = set().union(*(_label_tokens(label) for label in _labels(ob))) or set()
     own_words = _label_tokens(ob.label or "")
-    note = _label_note(ob.label or "")
+    notes = _label_notes(ob.label or "")
     for label, value in lines:
         if not (wanted & _label_tokens(label) and value.strip()):
             continue
         if (_label_tokens(label) - own_words) & _HISTORY_WORDS:
             continue  # ``Previous Weight (Mg)`` is its history, never the field
-        if note and _label_note(label) not in ("", note):
-            # Another unit or note, in any case (``Weight (mg)`` for ``Weight
-            # (Mg)``): another field's.
+        if notes and _label_notes(label) not in (set(), notes):
+            # Another unit or note anywhere in it, in any case (``Weight
+            # (mg)`` or ``Weight (mg) per shipment`` for ``Weight (Mg)``):
+            # another field's.
             continue
-        if evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH:
+        if _whole_line_value_matches(ob.expected_value, value, strict=True):
             return True
     return False
 
 
-def _label_note(label: str) -> str:
-    """The note in parentheses a label ends in (``Mg`` of ``Weight (Mg)``),
-    its case kept, or ``""``."""
-    m = re.search(r"\(([^()]*)\)\s*$", label.strip().rstrip(":").strip())
-    return " ".join(m.group(1).split()) if m else ""
+def _label_notes(label: str) -> set[str]:
+    """Every note in parentheses in a label, wherever it is (``Mg`` of
+    ``Weight (Mg)`` and of ``Weight (Mg) per shipment``), its case kept."""
+    return {" ".join(n.split()) for n in re.findall(r"\(([^()]*)\)", label)}
 
 
-def _whole_line_value_matches(expected: str, value: str) -> bool:
+def _whole_line_value_matches(expected: str, value: str, strict: bool = False) -> bool:
     """``value`` (a whole field value) is ``expected``, allowing only unit words
-    after a number (``5 mg`` for ``5``)."""
+    after a number (``5 mg`` for ``5``), never only with ``strict``; a unit
+    after a number in either keeps its case (``\u2212123 Mg per shipment``
+    is not ``\u2212123 mg per shipment``, quoted or ending a sentence or
+    not: :func:`~openadapt.transducer_quantity._unit_case_differs`)."""
 
+    if _unit_case_differs(value, expected):
+        return False
     if evaluate_field(expected, value).verdict is Verdict.MATCH:
         return True
+    if strict:
+        return False
     if re.search(r";|\s{2,}", value):
         return False
     return (

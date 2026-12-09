@@ -1,0 +1,202 @@
+"""Quantities in field values: a number and the unit after it.
+
+One reading for every check that compares a typed or saved value with what a
+page shows or a task asks for (the runtime's read-back, its count of the
+task's mentions and its duplicate check, the obligation matcher and the form
+latch): a unit's case is part of it (``\u2212123 Mg per shipment`` is not
+``\u2212123 mg per shipment``), a quantity is read whole (``123 Mg`` is not
+inside ``1,123 Mg``), and quotes or a sentence end around a value change
+nothing. A word that is no unit in prose (``5 in stock``) compares in any
+case.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+def _squash(text: Any) -> str:
+    """``text`` on one line, its case kept: a unit's case is part of it."""
+    return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def _unquoted(value: str) -> str:
+    """``value`` without a pair of quotes around all of it (``"Active"``,
+    ``"it's ready"``); one with text after its closing quote (``"Active"
+    but expired``), or another of its quotes inside, keeps them."""
+    m = re.fullmatch(r'"([^"]*)"|\'([^\']*)\'', value)
+    return (
+        (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else value
+    )
+
+
+#: Units a field label may name for a number (``Dose (mg)``), lowercase, each
+#: with its usual spelling where case tells it from another (``mL``; ``Mg``,
+#: a megagram, is not ``mg``). A note in parentheses (``Status (required)``)
+#: is no unit.
+_UNITS: dict[str, str] = {
+    **{u: u for u in (
+        "mg g kg mcg µg ug ng lb lbs oz cc mm cm m km in ft mi ms s sec min h "
+        "hr hrs d day days wk wks week weeks mo month months yr yrs year years "
+        "% units unit bpm kcal cal mg/kg mcg/kg mg/day $ €"
+    ).split()},
+    **{u.lower(): u for u in (
+        "mL L dL cL IU mmHg mmol/L mg/dL mL/h mL/hr mL/min °C °F USD EUR GBP CAD "
+        "KB MB GB TB kWh W kW V A Hz"
+    ).split()},
+}  # fmt: skip
+
+#: Words :data:`_UNITS` holds that are no unit in prose, or whose case never
+#: tells one unit from another (``5 in stock``, ``5 IN STOCK``; ``5 min``,
+#: ``5 MIN``): they compare in any case. Every other unit keeps its case
+#: (``Mg``/``mg``, ``mL``/``ML``, ``Ms``/``ms``, ``%``, ``\u00b0C``).
+_PROSE_UNITS = frozenset(
+    "in at on to of or by as is it no so up an be do go if my us we am pm per "
+    "for sec min hr hrs day days wk wks week weeks mo month months yr yrs year "
+    "years unit units ft mi lb lbs oz cc bpm".split()
+)
+
+
+def _unit_as_compared(unit: str) -> str:
+    """``unit`` as values compare: its case kept, but for a word that is no
+    unit in prose (:data:`_PROSE_UNITS`)."""
+    return unit.lower() if unit.lower() in _PROSE_UNITS else unit
+
+
+#: A sign a quantity may carry (``-5``, ``\u22125``, ``\u00b15``).
+_SIGN = "[-+\u2212\u2013\u2014\u00b1]"
+
+#: A whole quantity's number: its sign, thousands groups and decimals with
+#: it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``), one decimal
+#: point at most (``1.2.3`` is none). The runtime's values and the form
+#: latch read a number the same way, so ``\u2212123 Mg`` and ``1,123 Mg``
+#: keep their unit's case wherever they are compared.
+_QUANTITY_NUMBER = rf"{_SIGN}?(?:(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
+
+#: A whole number (:data:`_QUANTITY_NUMBER`): the only value a unit may follow.
+_NUMBER = re.compile(_QUANTITY_NUMBER)
+
+#: Where a quantity found in running text may start: never inside a longer
+#: number or word, nor after a sign, thousands separator or fraction bar
+#: (``-123 Mg``, ``\u2212123 Mg``, ``\u00b1123 Mg``, ``1,123 Mg``, ``1/123
+#: Mg``), each of which makes it another quantity. A comma after a word is a
+#: list's (``123 Mg,123 Mg``), never a thousands separator.
+_QUANTITY_START = r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
+
+#: Where a quantity found in running text ends, after its unit: never inside
+#: a longer or compound unit (``123 Mg/kg``, ``123 Mg-h``, ``123 Mg.m``),
+#: though a sentence may end right after it (``123 Mg.``). The page's
+#: read-back and the count of the task's mentions both end it here.
+_QUANTITY_END = r"(?![\w/-]|\.\w)"
+
+
+#: A number and the unit after it anywhere in a value, with or without a
+#: space, a compound unit whole (``\u2212123 Mg per shipment``, ``1,123
+#: Mg``, ``5 mg/dL``), bounded as :data:`_QUANTITY_START` and
+#: :data:`_QUANTITY_END` bound it.
+_EMBEDDED_QUANTITY = re.compile(
+    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*"
+    r"((?:[^\W\d_]|[%\u00b0])+(?:/(?:[^\W\d_]|[%\u00b0])+)?)"
+    rf"{_QUANTITY_END}"
+)
+
+
+def _is_unit(unit: str) -> bool:
+    """``unit`` is a unit (:data:`_UNITS`), or a compound one of a unit
+    (``mg/dL``)."""
+    return unit.lower() in _UNITS or unit.split("/")[0].lower() in _UNITS
+
+
+def _unit_case_differs(shown: str, value: str) -> bool:
+    """``shown`` and ``value`` are one text but for the case of a unit after
+    a number in it (``5 mg``, ``5 Mg``, ``\u2212123 Mg per shipment``),
+    either quoted or ending a sentence (``"\u2212123 Mg per shipment."``,
+    :func:`_bare`): ``Mg``, a megagram, is not ``mg``, whatever case the
+    rest compares in (:func:`_norm_value`)."""
+    a, b = _norm_value(_bare(shown)), _norm_value(_bare(value))
+    return a != b and a.lower() == b.lower()
+
+
+def _value_unit(text: str) -> tuple[str, str]:
+    """``(number, unit)`` of a value that is a number and a unit, with or
+    without a space between (``5 mg``, ``5Mg``), perhaps ending a sentence,
+    the unit's case kept; else ``("", "")``."""
+    m = re.fullmatch(rf"({_NUMBER.pattern})[^\S\n]*(\S+?)\.?", _unquoted(_squash(text)))
+    return (m.group(1), m.group(2)) if m and m.group(2).lower() in _UNITS else ("", "")
+
+
+def _norm_value(text: str) -> str:
+    """``text`` as values compare across saves (:func:`_norm_text`), but for
+    each unit after a number in it, whose case is kept (``5 Mg``, ``\u2212123
+    Mg per shipment``): ``5 mg`` saved after ``5 Mg`` is another value, never
+    a duplicate. A word that is no unit in prose (``5 in stock``,
+    :data:`_PROSE_UNITS`) compares in any case."""
+    number, unit = _value_unit(text)
+    if unit:
+        return f"{number} {_unit_as_compared(unit)}"
+    squashed, out, at = _squash(text), [], 0
+    for m in _EMBEDDED_QUANTITY.finditer(squashed):
+        if _is_unit(m.group(2)):
+            unit = _unit_as_compared(m.group(2))
+            out += [squashed[at : m.start()].lower(), f"{m.group(1)} {unit}"]
+            at = m.end()
+    return "".join([*out, squashed[at:].lower()])
+
+
+def _bare(text: str) -> str:
+    """``text`` on one line (:func:`_squash`) without the quotes around all
+    of it or the sentence end after it (``"\u2212123 Mg per shipment."``
+    reads ``\u2212123 Mg per shipment``), its case kept."""
+    once = _unquoted(_squash(text))
+    return _unquoted(re.sub(r"[.!?]$", "", once).rstrip())
+
+
+def _cased_units(text: str) -> list[str]:
+    """Each unit after a number in ``text`` whose case is part of it
+    (``Mg``, ``mL``, ``%``), never a word that is no unit in prose (``in``
+    of ``5 in stock``, :data:`_PROSE_UNITS`)."""
+    _number, unit = _value_unit(text)
+    found = (
+        [unit]
+        if unit
+        else [
+            m.group(2)
+            for m in _EMBEDDED_QUANTITY.finditer(_squash(text))
+            if _is_unit(m.group(2))
+        ]
+    )
+    return [u for u in found if u.lower() not in _PROSE_UNITS]
+
+
+def quantity_count(value: str, text: str) -> int:
+    """How many times running ``text`` shows ``value``, a value holding a
+    unit after a number (:func:`_cased_units`), whole and with each such
+    unit in its own case, the rest in any case: never inside a signed,
+    grouped or compound quantity (``-123 Mg``, ``1,123 Mg``, ``123 Mg/kg``,
+    :data:`_QUANTITY_START`, :data:`_QUANTITY_END`), and quoted or ending a
+    sentence alike (:func:`_bare`). The page's read-back, the count of the
+    task's mentions and the obligation matcher all read it here."""
+    core = _bare(value)
+    squashed = _squash(text)
+    number, unit = _value_unit(core)
+    if unit:
+        # With or without a space: ``12345Mg`` is ``12345 Mg``.
+        flags = re.I if unit.lower() in _PROSE_UNITS else 0
+        found = (
+            rf"{_QUANTITY_START}{re.escape(number)}[^\S\n]*{re.escape(unit)}"
+            rf"{_QUANTITY_END}"
+        )
+        return len(re.findall(found, squashed, flags))
+    want = _norm_value(core)
+    found = rf"{_QUANTITY_START}{re.escape(_squash(core))}{_QUANTITY_END}"
+    return sum(
+        _norm_value(m.group()) == want for m in re.finditer(found, squashed, re.I)
+    )
+
+
+def has_cased_quantity(value: str) -> bool:
+    """``value`` holds a unit after a number whose case is part of it
+    (:func:`_cased_units`): it is found in running text only as
+    :func:`quantity_count` reads it."""
+    return bool(_cased_units(_bare(value)))

@@ -28,16 +28,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
-from openadapt.transducer_v3_runtime import (
+from openadapt.transducer_quantity import (
+    _PROSE_UNITS,
     _QUANTITY_NUMBER,
     _QUANTITY_START,
     _SIGN,
     _UNITS,
     _squash,
-    _unit_label,
-    observation_state_prefix,
+    _unit_as_compared,
 )
+from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
+from openadapt.transducer_v3_runtime import _unit_label, observation_state_prefix
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt.simplex_transducer import (
@@ -377,13 +378,32 @@ class MonotoneFactLedger:
             return self._verified_commit is not None
 
 
+#: The mark of an unkeyed field's slot (:func:`_slotted`), never in a key.
+_SLOT_MARK = "\x1a"
+
+
+def _slotted(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Field -> the last value typed into it, of ``(field, value)`` pairs in
+    typing order. Each value typed into a focused field no source names
+    (key ``""``, :func:`_field_value`) keeps a slot of its own, in order
+    (``UTC-5`` then ``unchanged`` are two fields), never the one before it:
+    every such field's numbers, dates and signs are compared."""
+    out: dict[str, str] = {}
+    unkeyed = 0
+    for f, v in pairs:
+        if not f:
+            f, unkeyed = f"{_SLOT_MARK}{unkeyed}", unkeyed + 1
+        out[f] = v
+    return out
+
+
 def _semantic_tokens(text: str) -> frozenset[str]:
     """``text``'s words, lowercased but for a unit after a number (``5 Mg``,
     ``5Mg``), whose case is kept as :func:`~openadapt.transducer_v3_runtime.
     _norm_value` keeps it: ``5 mg`` after ``5 Mg`` is other content. Each
     field's value (:func:`_field_value`) is one token of its own, the last
     value typed into each field: see :meth:`FormCommitLatch.match`."""
-    pairs = {f: v for f, v in _FIELD_VALUE_RE.findall(text or "")}
+    pairs = _slotted(_FIELD_VALUE_RE.findall(text or ""))
     text = _FIELD_VALUE_RE.sub(" ", text or "")
     raw = _TOKEN_RE.findall(text)
     out = set()
@@ -393,7 +413,8 @@ def _semantic_tokens(text: str) -> frozenset[str]:
             continue
         glued = re.fullmatch(r"\d+(\D+)", tok)
         unit = glued.group(1) if glued else tok if i and raw[i - 1].isdigit() else ""
-        out.add(tok if unit and unit.lower() in _UNITS else low)
+        cased = unit.lower() in _UNITS and unit.lower() not in _PROSE_UNITS
+        out.add(tok if unit and cased else low)
     # Each number and its whole unit, compound ones too, its case kept
     # (``5 mg/dL`` is not ``5 mg/dl``): see :meth:`FormCommitLatch.match`.
     out.update(_QUANTITY_TOKEN + q for q in _quantities(text))
@@ -434,7 +455,7 @@ def _quantity_list(text: str) -> list[str]:
     number's sign and thousands groups and the unit's case kept: ``\u2212123
     Mg`` is neither ``\u2212123 mg`` nor ``123 Mg``."""
     return [
-        f"{m.group(1)} {m.group(2)}"
+        f"{m.group(1)} {_unit_as_compared(m.group(2))}"
         for m in _QUANTITY_RE.finditer(text)
         if m.group(2).lower() in _UNITS or m.group(2).split("/")[0].lower() in _UNITS
     ]
@@ -488,7 +509,8 @@ def _structured(text: str) -> tuple[str, ...]:
     for m in _STRUCTURED_RE.finditer(text):
         unit = m.group(2) or ""
         known = unit.lower() in _UNITS or unit.split("/")[0].lower() in _UNITS
-        out.append(f"{m.group(1)} {unit}" if unit and known else m.group(1))
+        shown = _unit_as_compared(unit)
+        out.append(f"{m.group(1)} {shown}" if unit and known else m.group(1))
     return tuple(out)
 
 
