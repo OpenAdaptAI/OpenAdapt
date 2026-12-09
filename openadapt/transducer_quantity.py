@@ -19,7 +19,12 @@ from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
-from openadapt.transducer_fields import _KNOWN_SCHEME, _uri_as_compared, iter_uri_spans
+from openadapt.transducer_fields import (
+    _KNOWN_SCHEME,
+    _own_uri_end,
+    _uri_as_compared,
+    iter_uri_spans,
+)
 
 
 def _squash(text: Any) -> str:
@@ -620,12 +625,27 @@ def _norm_pieces(text: str) -> list[tuple[str, str]]:
     """``(as it is, in one case)`` of each piece of running ``text`` as
     :func:`_norm_running` reads it: a URI or a quantity one way both, the
     text between them folded."""
-    squashed, out, at = _squash(text), [], 0
-    for a, b in iter_uri_spans(squashed):
+    return [(c, f) for c, f, _uri in _norm_parts(text)]
+
+
+def _norm_parts(text: str) -> list[tuple[str, str, bool]]:
+    """:func:`_norm_pieces`, each marked whether it is a URI. Each URI is
+    read on ``text``'s own lines before they are joined into one
+    (:func:`~openadapt.transducer_fields.iter_uri_spans`): a line's end
+    ends a value there, so ``urn:example:file,`` of ``Ref:
+    urn:example:file,`` then ``Status: Ready`` keeps its own ``,``."""
+    # ``text`` squashed as :func:`_squash` does, but each run of space
+    # holding a line break one ``\n``: one length, so a URI's place in one
+    # is its place in the other.
+    lined = re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", str(text))
+    lined = lined.strip()
+    squashed, out, at = lined.replace("\n", " "), [], 0
+    for a, b in iter_uri_spans(lined):
         uri = uri_as_compared(squashed[a:b])
-        out += [*_quantity_pieces(squashed[at:a]), (uri, uri)]
+        out += [(c, f, False) for c, f in _quantity_pieces(squashed[at:a])]
+        out.append((uri, uri, True))
         at = b
-    return [*out, *_quantity_pieces(squashed[at:])]
+    return [*out, *((c, f, False) for c, f in _quantity_pieces(squashed[at:]))]
 
 
 def _quantity_pieces(text: str) -> list[tuple[str, str]]:
@@ -776,8 +796,13 @@ def url_text_count(value: str, text: str) -> int:
     token first. A query left empty keeps the punctuation after it
     (``?op=.`` is not ``?op=``) but no closing quote, bracket or separator
     at its token's very end (``"https://a.test/?op="``): ``?op=;active=true``
-    is another query."""
-    core = _bare(value)
+    is another query. A URI ``value`` is all of with its own last ``.`` or
+    ``)`` (:func:`~openadapt.transducer_fields._own_uri_end`:
+    ``https://a.test/file.``) shows only with that end, never as
+    ``https://a.test/file`` nor ``https://a.test/file.csv``. Each URI of
+    ``text`` is read on its own line (:func:`_norm_parts`)."""
+    own = _own_uri_end(value)
+    core = own or _bare(value)
     ncore = _norm_value(core)
     uris = iter_uri_spans(ncore)
     starts = bool(uris) and uris[0][0] == 0
@@ -803,22 +828,31 @@ def url_text_count(value: str, text: str) -> int:
     else:
         end = r"(?![\w-]|\.\w)"
     normed = _norm_value(text)
-    tokens = set(iter_uri_spans(normed))
     # The quantities of the value, each where it reads whole in it
     # (:func:`_whole_quantities`), found in the text's own case, so an
     # amount's code (``/ USD 100``) still reads as one, wherever folding
     # moved it (``\u0130\u015flem ... EUR 5 %``: :func:`_folded_index`).
-    pieces, cpieces = _norm_pieces(text), _norm_pieces(core)
+    parts, cpieces = _norm_parts(text), _norm_pieces(core)
+    pieces = [(c, f) for c, f, _uri in parts]
     cased = "".join(c for c, _f in pieces)
     ccore = "".join(c for c, _f in cpieces)
     if "".join(f for _c, f in pieces) == normed:
         at = _folded_index(pieces)
+        # Each URI as :func:`_norm_parts` read it, on its own line, where
+        # it is folded, and nothing in one a quantity.
+        tokens, masked, pos = set(), "", 0
+        for c, f, uri in parts:
+            if uri:
+                tokens.add((pos, pos + len(f)))
+            masked += "\x00" * len(c) if uri else c
+            pos += len(f)
     else:  # not running text (an amount alone): one place each way
         cased, at = normed, list(range(len(normed) + 1))
+        tokens, masked = set(iter_uri_spans(normed)), _without_uris(cased)
     if "".join(f for _c, f in cpieces) != ncore:
         ccore = ncore
     quantities = _whole_quantities(_without_uris(ccore))
-    masked = _without_uris(cased)
+    ends_at = dict(tokens)
     count = 0
     for m in re.finditer(rf"{start}{re.escape(ncore)}{end}", normed):
         rest = normed[m.end() :]
@@ -832,10 +866,17 @@ def url_text_count(value: str, text: str) -> int:
         # one (``https://a.test/P?x=1``, ``'urn:example:ABC,'``), nor inside
         # another (``data:text/plain,https://a.test/Case``); a sentence's
         # ``!`` or ``?`` after the last aside.
+        # A value's own last ``.`` (``https://a.test/file.``) its URI's there
+        # too, quoted or not, but never with more after it.
         if not all(
             (m.start() + a, m.start() + b) in tokens
             or (
                 prose_end and b == len(ncore) and (m.start() + a, len(normed)) in tokens
+            )
+            or (
+                own
+                and b == uris[-1][1]
+                and m.start() + b <= ends_at.get(m.start() + a, -1) <= m.end()
             )
             for a, b in uris
         ):

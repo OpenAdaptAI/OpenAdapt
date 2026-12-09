@@ -73,6 +73,7 @@ from openadapt.transducer_obligations import (
     apply_human_resolution,
     build_micro_handoff,
     evaluate_readback_with_completeness,
+    field_values_only,
     is_multi_record_list_view,
     label_names_obligation,
     mark_drafted_from_action,
@@ -751,13 +752,17 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
     if _unit_case_differs(shown, value):
         return False  # ``5 mg`` is not ``5 Mg``, though the text compares in any case
+    if not shows_whole_uri(value, shown):
+        # Any URI the value ends with its own end (``https://a.test/file.``,
+        # ``urn:example:file.``): never shown cut short.
+        return False
     if url_key(value) or url_key(shown):
         # A URL alone, as URLs compare (:func:`url_key`): a query's own
         # punctuation is part of it (``?op=.`` is not ``?op=``), a
         # sentence's end after a path is not (``https://a.test/Case.``),
         # but one the value ends with is its own (``https://a.test/file.``
         # is never ``https://a.test/file``: :func:`shows_whole_uri`).
-        return url_key(shown) == url_key(value) and shows_whole_uri(value, shown)
+        return url_key(shown) == url_key(value)
     if value.strip() and not any(ch.isalnum() for ch in value):
         # Punctuation alone (``.``, ``-``, ``/``): that, never ``!``, ``/!``
         # or ``""``.
@@ -996,11 +1001,18 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     (``History:`` then ``  URL: https://a.test/Case``,
     :func:`~openadapt.transducer_fields.current_fields`) is never read, nor
     a field its own label names history (``Previous URL:``,
-    :func:`~openadapt.transducer_fields.without_history_fields`)."""
+    :func:`~openadapt.transducer_fields.without_history_fields`). A pinned
+    value shows in a field's value or in text no field holds, never in a
+    label (``Batch ID: B`` shows no ``Batch``), but one heading another
+    pinned value (``Ada Quill DOB: 1959-08-03``): :func:`~openadapt.
+    transducer_obligations.field_values_only`."""
     text = without_history_fields(current_fields(text))
     if not _norm_text(text):
         return False
-    masked = _norm_text(mask_uris(text))
+    values = field_values_only(
+        text, lambda v: any(_is_pin(v, str(p)) for p in pins.values())
+    )
+    masked = _norm_text(mask_uris(values))
     for key, value in pins.items():
         pin = _norm_text(value)
         label = _norm_text(str(key).replace("_", " "))
@@ -1010,7 +1022,7 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
             # own case (``https://a.test/Case`` is not ``https://a.test/case``,
             # nor inside ``?next=https://a.test/Case``), wherever its label
             # shows it too.
-            if not urls_shown(str(value), text):
+            if not urls_shown(str(value), values):
                 return False
             if label and any(
                 url_key(v) != url for _l, v in _field_entries(text, label)
@@ -1022,7 +1034,7 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # only as a URI token whole, never inside another
         # (``https://a.test/?to=tel:123456``).
         if uri_spans(value):
-            shown = _norm_text(mask_uris_but(text, uris_of(value)))
+            shown = _norm_text(mask_uris_but(values, uris_of(value)))
         else:
             shown = masked
         if not _whole_token(pin, shown):
@@ -1089,7 +1101,9 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
         if not urls_shown(w.value, rest):
             return False
         if url_key(w.value):
-            return True
+            # Its own last ``.`` too (``https://a.test/file.``):
+            # :func:`~openadapt.transducer_fields.shows_whole_uri`.
+            return shows_whole_uri(w.value, rest)
         if not has_quantity(w.value):
             # The text around it too, each URL compared in place in its own
             # case (:func:`~openadapt.transducer_quantity.url_text_count`):

@@ -43,6 +43,7 @@ from openadapt.transducer_fields import (
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
+    field_values_only,
     identity_contradicted,
     identity_scope,
 )
@@ -378,9 +379,14 @@ def evaluate_reopened_record(
     saved = _norm(readback_text or "")
     # The text as shown, a unit's case kept (:func:`has_whole_token`), but
     # for its past fields (``Previous Ref = urn:example:ABC``), which name
-    # no record now.
+    # no record now. A pin shows in a field's value or in text no field
+    # holds, never in a label (``Batch ID: B`` shows no ``Batch``), but one
+    # heading a pinned value (``Ada Quill DOB: 1959-08-03``):
+    # :func:`~openadapt.transducer_obligations.field_values_only`.
     current = without_history_fields(current_fields(readback_text or ""))
-    if not saved or not all(has_whole_token(p, current) for p in pins):
+    norms = {_norm(p) for p in pins}
+    shown = field_values_only(current, lambda v: _norm(v) in norms)
+    if not saved or not all(has_whole_token(p, shown) for p in pins):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))
     required = [o for o in obligations if o.required]
@@ -398,13 +404,14 @@ def evaluate_reopened_record(
             # MRN ``5`` never stands for ``Dose = 5``.
             ok = value_in_confirmed_writes(ob.expected_value, confirmed)
         elif ob.kind == "record_identity":
-            # A pin stands for it only where it may show (:func:`~openadapt.
-            # transducer_obligations.identity_scope`): its own field or text
-            # no field holds, never another field (``Note: A`` for ``with
-            # Ref 'A'``) nor one a write names (``Note: Alpha`` for ``named
-            # 'Alpha'`` and ``Set Note to 'Alpha'``), as the fresh view reads
-            # it; and never where a current field names another record
-            # (``Ref: urn:example:abc`` for a pinned ``urn:example:ABC``).
+            # A pin stands for it as a token only in text no field holds
+            # (:func:`~openadapt.transducer_obligations.identity_scope`); in
+            # a field, only as the whole value of one that may show it, as
+            # the fresh view reads it (``Ref: N7``, never ``Customer Ref: N7
+            # West``, ``Note: A`` for ``with Ref 'A'`` nor ``Note: Alpha``
+            # for ``named 'Alpha'`` and ``Set Note to 'Alpha'``); and never
+            # where a current field names another record (``Ref:
+            # urn:example:abc`` for a pinned ``urn:example:ABC``).
             pinned_here = value_in_confirmed_writes(
                 ob.expected_value, (), pins
             ) and has_whole_token(

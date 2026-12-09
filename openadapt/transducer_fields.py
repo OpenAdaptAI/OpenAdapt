@@ -182,16 +182,17 @@ _VALUE_HEAD = re.compile(rf"[ \t]*{_LIST_MARK}(?:[^:=\n]{{1,80}}?[ \t]*[:=][ \t]
 
 def _whole_value_end(text: str, start: int) -> int | None:
     """Where the URI at ``start`` ends when it is all of a value: all of
-    ``text`` or of its line's value (:data:`_VALUE_HEAD`), nothing but
-    space after it on that line and no space or ``|`` inside it; else
-    ``None``. Such a URI was put there whole, so a ``,`` or ``;`` ending it
-    is its own (``https://a.test/P,``, ``Ref: https://a.test/P,``): no
-    list or clause goes on after it."""
-    head = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+    ``text`` or of its field's value, a field being a line or a part of one
+    between ``|`` bars (:data:`_VALUE_HEAD`), nothing but space after it in
+    that field and no space inside it; else ``None``. Such a URI was put
+    there whole, so a ``,`` or ``;`` ending it is its own
+    (``https://a.test/P,``, ``Ref: https://a.test/P,``, ``Status: Ready |
+    Ref: https://a.test/P,``): no list or clause goes on after it."""
+    head = max(text.rfind(c, 0, start) for c in "\n\r|") + 1
     if not _VALUE_HEAD.fullmatch(text, head, start):
         return None
-    rest = re.compile(r"[^\n\r]*").match(text, start).group().rstrip()
-    return None if re.search(r"[\s|]", rest) else start + len(rest)
+    rest = re.compile(r"[^\n\r|]*").match(text, start).group().rstrip()
+    return None if re.search(r"\s", rest) else start + len(rest)
 
 
 def _trimmed_end(text: str, start: int, end: int) -> int:
@@ -272,17 +273,22 @@ def _own_uri_end(value: str) -> str:
 
 def shows_whole_uri(value: str, text: str) -> bool:
     """``text`` shows the URI ``value`` is all of with the end it asks for
-    (:func:`_own_uri_end`), never cut short: ``https://kb.test/file`` is
-    not ``https://kb.test/file.``. What the URI must not run on into
-    (``https://kb.test/file.x``) its other checks read (:func:`uris_of`).
-    A value that asks for no such end holds nothing this checks."""
+    (:func:`_own_uri_end`) on one URI of it, never cut short nor running
+    on past that end: ``https://kb.test/file`` and ``https://kb.test/file.csv``
+    are not ``https://kb.test/file.``, nor together (``https://kb.test/file
+    and https://kb.test/file.csv``). A value that asks for no such end holds
+    nothing this checks."""
     uri = _own_uri_end(value)
     if not uri:
         return True
     want = _uri_as_compared(uri)
+    # One URI of ``text``, its span ``(a, b)`` ending at that end or before
+    # it, short of only what running text never keeps (the ``.`` of
+    # ``See https://kb.test/file.``), never running on past it
+    # (``https://kb.test/file.csv``, ``'https://kb.test/file.,'``).
     return any(
-        _uri_as_compared(text[a : a + len(uri)]) == want
-        for a, _b in iter_uri_spans(text)
+        b <= a + len(uri) and _uri_as_compared(text[a : a + len(uri)]) == want
+        for a, b in iter_uri_spans(text)
     )
 
 

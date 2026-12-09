@@ -13349,3 +13349,173 @@ def test_r48_a_value_is_keeps_a_uris_own_last_period() -> None:
     assert not _value_is("https://kb.test/file", "https://kb.test/file.")
     assert _value_is("https://kb.test/file.", "https://kb.test/file.")
     assert _value_is("https://kb.test/Case.", "https://kb.test/Case")
+
+
+@pytest.mark.parametrize("own, other", [("x", "Y"), ("Y", "x"), ("2", "3")])
+def test_r49_a_lowercase_one_character_qualifier_names_another_identity(
+    own: str, other: str
+) -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose Zone {own} Code is 'N7'. Set Status to 'Processed'."
+    )
+    wrong = f"Zone {other} Code: N7\nStatus: Processed"
+    assert not _r44_ok(obs, wrong)
+    assert not evaluate_reopened_record(obs, wrong, ["Processed"], ["N7"]).ok
+    right = f"Zone {own} Code: N7\nStatus: Processed"
+    assert _r44_ok(obs, right)
+    assert evaluate_reopened_record(obs, right, ["Processed"], ["N7"]).ok
+
+
+def test_r49_a_caller_pin_never_shows_in_a_field_label() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    write = CompiledFieldObligation("w", "write", "Status", "Processed")
+    label = "Batch ID: B\nStatus: Processed"
+    assert not evaluate_reopened_record([write], label, ["Processed"], ["Batch"]).ok
+    assert not _shows_pins(label, {"id": "Batch"})
+    for shown in ("ID: Batch\nStatus: Processed", "Batch\nStatus: Processed"):
+        assert evaluate_reopened_record([write], shown, ["Processed"], ["Batch"]).ok
+        assert _shows_pins(shown, {"id": "Batch"})
+    # A line heading another pinned value is the pinned record's own.
+    header = "Ada Quill DOB: 1959-08-03\nStatus: Processed"
+    pins = {"patient": "Ada Quill", "date_of_birth": "1959-08-03"}
+    assert _shows_pins(header, pins)
+    assert evaluate_reopened_record(
+        [write], header, ["Processed"], list(pins.values())
+    ).ok
+
+
+def test_r49_a_longer_field_value_never_proves_a_shorter_identity() -> None:
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", "N7")
+    write = CompiledFieldObligation("w", "write", "Status", "Processed")
+    longer = "Customer Ref: N7 West\nStatus: Processed"
+    assert not _r44_ok([ident, write], longer)
+    assert not evaluate_reopened_record(
+        [ident, write], longer, ["Processed"], ["N7"]
+    ).ok
+    for whole in (
+        "Customer Ref: N7\nStatus: Processed",
+        "Record N7\nStatus: Processed",
+    ):
+        assert evaluate_reopened_record([ident, write], whole, ["Processed"], ["N7"]).ok
+
+
+@pytest.mark.parametrize("layout", ["Note\tAlbion", "Note\nAlbion"])
+def test_r49_a_tab_or_bare_label_write_never_proves_a_fallback_identity(
+    layout: str,
+) -> None:
+    obs = compile_write_obligations(
+        "Open the record named 'Albion'. Set Note to 'Albion'."
+    )
+    text = f"Name: Beta\n{layout}"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Albion"], ["Albion"]).ok
+    both = f"Name: Albion\n{layout}"
+    assert evaluate_reopened_record(obs, both, ["Albion"], ["Albion"]).ok
+
+
+def test_r49_a_field_sharing_only_a_word_with_a_write_still_shows_identity() -> None:
+    obs = compile_write_obligations(
+        "Open the record named 'North'. Set Account Status to 'Processed'."
+    )
+    text = "Account Name: North\nAccount Status: Processed"
+    assert _r44_ok(obs, text)
+    assert evaluate_reopened_record(obs, text, ["Processed"], ["North"]).ok
+    other = "Account Name: South\nAccount Status: Processed"
+    assert not _r44_ok(obs, other)
+    assert not evaluate_reopened_record(obs, other, ["Processed"], ["North"]).ok
+
+
+def test_r49_two_urls_never_jointly_prove_a_literal_period() -> None:
+    from openadapt.transducer_fields import shows_whole_uri
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    v = "https://kb.test/file."
+    both = "See https://kb.test/file and https://kb.test/file.csv"
+    assert not shows_whole_uri(v, both)
+    assert not shows_whole_uri(v, "https://kb.test/file.csv")
+    assert not value_in_confirmed_writes(v, [both])
+    assert shows_whole_uri(v, "See https://kb.test/file.")
+    assert shows_whole_uri(v, "Link: 'https://kb.test/file.'")
+    assert value_in_confirmed_writes(v, ["See https://kb.test/file."])
+
+
+def test_r49_runtime_read_back_keeps_a_literal_last_period() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in, _value_is
+
+    url = SavedWrite("f|Link", "https://kb.test/file.", 0)
+    assert not _read_back_in(url, "Resource: https://kb.test/file")
+    assert _read_back_in(url, "Resource: https://kb.test/file.")
+    urn = SavedWrite("f|Link", "urn:example:file.", 0)
+    assert not _read_back_in(urn, "Link: urn:example:file")
+    assert _read_back_in(urn, "Link: urn:example:file.")
+    assert not _value_is("urn:example:file", "urn:example:file.")
+    assert _value_is("urn:example:file.", "urn:example:file.")
+    assert _value_is("https://kb.test/Case.", "https://kb.test/Case")
+
+
+def test_r49_a_repeat_counts_only_mentions_with_a_literal_last_period() -> None:
+    from openadapt.transducer_quantity import url_text_count
+
+    v = "https://kb.test/file."
+    cut = "Save https://kb.test/file then https://kb.test/file again"
+    assert url_text_count(v, cut) == 0
+    assert (
+        url_text_count(v, "See https://kb.test/file. and https://kb.test/file.csv") == 1
+    )
+    assert (
+        url_text_count(v, "Save https://kb.test/file. then https://kb.test/file. again")
+        == 2
+    )
+    assert (
+        url_text_count(
+            "urn:example:file.", "Save urn:example:file then urn:example:file"
+        )
+        == 0
+    )
+    assert not _r23_repeat(v, cut)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Status: Processed | Customer Ref: https://kb.test/p,",
+        "Customer Ref: https://kb.test/p, | Status: Processed",
+    ],
+)
+def test_r49_a_bar_parted_field_uri_keeps_its_last_comma(text: str) -> None:
+    from openadapt.transducer_fields import uris_of
+
+    pin = "https://kb.test/p"
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", pin)
+    write = CompiledFieldObligation("w", "write", "Status", "Processed")
+    assert pin + "," in uris_of(text)
+    assert not _r44_ok([ident, write], text)
+    assert not evaluate_reopened_record([ident, write], text, ["Processed"], [pin]).ok
+    exact = text.replace("p,", "p")
+    assert evaluate_reopened_record([ident, write], exact, ["Processed"], [pin]).ok
+
+
+def test_r49_a_quoted_literal_period_uri_verifies_fresh() -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    v = "https://kb.test/file."
+    obs = compile_write_obligations(f"Set Link to '{v}'.")
+    assert ("write", "Link", v) in [(o.kind, o.label, o.expected_value) for o in obs]
+    assert _r44_ok(obs, f"Link: '{v}'")
+    assert _r44_ok(obs, f"Link: {v}")
+    assert not _r44_ok(obs, "Link: https://kb.test/file")
+    assert not _r44_ok(obs, "Link: https://kb.test/file.csv")
+    assert field_value_matches(v, f"'{v}'")
+    assert field_value_matches("urn:example:file.", "'urn:example:file.'")
+    assert not field_value_matches("urn:example:file.", "urn:example:file")
+
+
+def test_r49_a_following_field_line_keeps_a_urns_last_comma() -> None:
+    from openadapt.transducer_fresh_view import has_whole_token
+
+    pin = "urn:example:file,"
+    assert has_whole_token(pin, "Ref: urn:example:file,\nStatus: Ready")
+    assert has_whole_token(pin, "Ref: urn:example:file,")
+    assert not has_whole_token(pin, "Ref: urn:example:file\nStatus: Ready")
+    assert not has_whole_token(pin, "See urn:example:file, then go")

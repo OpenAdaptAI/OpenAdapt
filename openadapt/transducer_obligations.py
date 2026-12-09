@@ -23,10 +23,12 @@ from openadapt._evidence import (
     occurrences,
 )
 from openadapt.transducer_fields import (
+    _LIST_MARK,
     _NEXT_LINE_VALUE,
     FIELD_PART,
     HISTORY_WORDS,
     _field_spans,
+    _own_uri_end,
     _replace_uris,
     current_fields,
     history_header,
@@ -652,11 +654,14 @@ def _whole_line_value_matches(
         return False
     if _other_unit(expected, value, units):
         return False  # ``5 mg``, ``5 kg`` or ``5 mmol`` under ``Weight (Mg)``
-    wanted = uris_of(expected)
-    if wanted and not wanted <= uris_of(value):
+    if _own_uri_end(expected):
+        # A URI with its own last ``.`` or ``)``, quoted or not
+        # (``'https://kb.test/file.'``, ``https://kb.test/file.``): that whole
+        # URI, never ``https://kb.test/file`` nor ``https://kb.test/file.csv``.
+        if not shows_whole_uri(expected, value):
+            return False
+    elif not uris_of(expected) <= uris_of(value):
         return False  # ``urn:example:abc`` is never ``urn:example:ABC``
-    if not shows_whole_uri(expected, value):
-        return False  # ``https://kb.test/file`` is never ``https://kb.test/file.``
     want, seen = currency_of(_bare(expected)), currency_of(_bare(value))
     if want and seen and want != seen:
         return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
@@ -748,7 +753,7 @@ def _identity_proven(
     if other and not ob.fallback:
         text = _unlabeled(text)  # its own fields are ``parts``
     elif other:
-        text = _unlabeled(text, other)
+        text = _unlabeled(text, other, layouts=True)
     return _shows_identity(want, text) or any(
         value.strip() and _shows_identity(want, value) for _l, value in parts
     )
@@ -764,16 +769,33 @@ def _not_identity_field(
     ``Record ID``) or in text no field holds (a heading, ``Record #A``),
     never in another field (``Note: A``); a ``record`` one in any. A
     fallback one (``named 'Alpha'``) never in a field one of ``written``
-    names, as the write's own check reads it (:func:`_write_field`: ``Note:
-    Alpha`` for ``Set Note to 'Alpha'`` or ``Set Delivery Note to 'Alpha'``,
-    ``ID: Alpha`` for ``Set ID to 'Alpha'``)."""
+    writes into (:func:`_writes_into`: ``Note: Alpha`` for ``Set Note to
+    'Alpha'`` or ``Set Delivery Note to 'Alpha'``, ``ID: Alpha`` for ``Set
+    ID to 'Alpha'``, never ``Account Name: Alpha`` for ``Set Account Status
+    to 'Alpha'``)."""
     own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
     if not own <= {"record"}:
         return lambda label: not own <= _identity_label_tokens(label)
     mine = [w for w in written if w.kind == "write" and w.label]
     if not (ob.fallback and mine):
         return None
-    return lambda label: any(_write_field(w, label) for w in mine)
+    return lambda label: any(_writes_into(w, label) for w in mine)
+
+
+def _writes_into(w: CompiledFieldObligation, label: str) -> bool:
+    """A read-back field ``label`` may hold ``w``'s written value: one the
+    write reader reads it from (:func:`_write_field`) whose words are all
+    the write's own (``Note`` or ``Delivery Note`` for ``Delivery Note``,
+    ``ID`` for ``ID``), never one that only shares a word with it and names
+    another field (``Account Name`` for ``Account Status``)."""
+    if not _write_field(w, label):
+        return False
+    if _own_write_label(w, label):
+        return True
+    words = _label_tokens(label)
+    return bool(words) and words <= set().union(
+        *(_label_tokens(lb) for lb in _bind_labels(w))
+    )
 
 
 def identity_scope(
@@ -781,15 +803,45 @@ def identity_scope(
     text: str,
     written: Sequence[CompiledFieldObligation] = (),
 ) -> str:
-    """``text`` with each field that never shows ``ob``'s identity blanked
-    (:func:`_not_identity_field`), and every other field's label: where a
-    pinned value may stand for it, a field's value or text no field holds,
-    never a label (``Batch ID: B`` shows no ``Batch``)."""
-    return _unlabeled(text, _not_identity_field(ob, written), values=True)
+    """``text`` with every field blanked, label and value, and so each a
+    write fills for a fallback identity in any layout the write reader
+    binds (:func:`_unlabeled`): where a pinned value may stand for ``ob``
+    whole token alone, text no field holds (a heading, ``Record #A``). A
+    field's value shows it only whole (:func:`_identity_proven`: never ``N7``
+    of ``Customer Ref: N7 West``), and a label never (``Batch ID: B`` shows
+    no ``Batch``)."""
+    other = _not_identity_field(ob, written)
+    if other and ob.fallback:
+        text = _unlabeled(text, other, layouts=True)
+    return _unlabeled(text)
+
+
+def field_values_only(text: str, pinned: Callable[[str], bool] | None = None) -> str:
+    """``text`` with every field's label blanked, its value and text no field
+    holds kept (:func:`_unlabeled`): where a pinned value may show, never a
+    label (``Batch ID: B`` shows no ``Batch``; ``ID: Batch`` and a heading
+    ``Batch`` do). A field whose value ``pinned`` takes, itself a pinned
+    value, keeps its label: that line heads the pinned record (``Ada Quill
+    DOB: 1959-08-03``)."""
+    return _unlabeled(text, lambda _label: False, values=True, keep=pinned)
+
+
+#: A ``Label<tab>value`` field (``Note\tAlbion``), after any list mark.
+_TAB_FIELD = re.compile(
+    rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ ]*\t[ \t]*(?P<value>.*?)[ \t]*$"
+)
+
+#: A label alone on its line (``Note``), after any list mark: its value is
+#: the next non-empty line, where ``blank`` names it a field.
+_BARE_LABEL = re.compile(rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ \t]*$")
 
 
 def _unlabeled(
-    text: str, blank: Callable[[str], bool] | None = None, values: bool = False
+    text: str,
+    blank: Callable[[str], bool] | None = None,
+    values: bool = False,
+    layouts: bool = False,
+    keep: Callable[[str], bool] | None = None,
 ) -> str:
     """``text`` with every ``Label: value`` field blanked
     (:data:`~openadapt.transducer_fields.FIELD_PART`), or only those whose
@@ -797,8 +849,11 @@ def _unlabeled(
     on the next non-empty line of one shown with none on its own (``Note:``
     then ``A``, or ``A | Status: Ready``: :func:`~openadapt.
     transducer_fields.value_below`): what is left is text no such field
-    holds. With ``values``, every other field keeps only its value, its
-    label blanked too."""
+    holds. A ``Label:`` inside a URI is none (``https://a.test/P`` alone on
+    its line). With ``values``, every other field keeps only its value, its
+    label blanked too, but one whose value ``keep`` takes. With ``layouts``, a field ``blank`` takes is blanked
+    in the other layouts the write reader binds too: ``Note<tab>Albion``,
+    and ``Note`` alone on its line with ``Albion`` the next one."""
     lines = []
     below = False  # a field above left its value to this line
     for line in str(text).splitlines():
@@ -807,12 +862,23 @@ def _unlabeled(
             span = value_below(line)
             if span:
                 line = line[: span[0]] + " " * (span[1] - span[0]) + line[span[1] :]
+        if layouts and blank is not None and not FIELD_PART.match(line):
+            m = _TAB_FIELD.match(line) or _BARE_LABEL.match(line)
+            if m and m["label"].strip() and blank(m["label"].strip()):
+                below = not m.groupdict().get("value")
+                lines.append(" " * len(line))
+                continue
+        uris = iter_uri_spans(line)
         for a, b in _field_spans(line):
             m = FIELD_PART.match(line[a:b])
+            if m and any(
+                u < a + m.start("value") and v > a + m.end("label") for u, v in uris
+            ):
+                continue  # ``https:`` of a URI is no label
             if m and (blank is None or blank(m["label"])):
                 line = line[:a] + " " * (b - a) + line[b:]
                 below = not m["value"] and b == len(line)
-            elif m and values:
+            elif m and values and not (keep and keep(m["value"])):
                 line = line[:a] + " " * m.start("value") + line[a + m.start("value") :]
         lines.append(line)
     return "\n".join(lines)
@@ -835,11 +901,11 @@ _IDENTITY_WORDS = frozenset(
 
 def _identity_label_tokens(label: str) -> set[str]:
     """:func:`_label_tokens`, but ``id`` kept, an ``ID`` label names a field,
-    and so is a one-character qualifier, a capital or a digit (``A`` of
-    ``Zone A Code``, ``2`` of ``Line 2 Ref``): ``Zone B Code`` is another
-    field."""
+    and so is a one-character qualifier, a letter in either case or a digit
+    (``A`` of ``Zone A Code``, ``x`` of ``Zone x Code``, ``2`` of ``Line 2
+    Ref``): ``Zone B Code`` and ``Zone Y Code`` are other fields."""
     words = set(re.findall(r"[a-z0-9]+", label.lower()))
-    one = re.findall(r"(?<![A-Za-z0-9])[A-Z0-9](?![A-Za-z0-9])", label)
+    one = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9](?![A-Za-z0-9])", label)
     return _label_tokens(label) | (words & {"id"}) | {c.lower() for c in one}
 
 
