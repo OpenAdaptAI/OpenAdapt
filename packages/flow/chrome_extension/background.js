@@ -105,6 +105,10 @@ let sessionPersistDirty = false;
 // A retry of the whole snapshot (retryStaleSession) is queued: events that
 // arrive meanwhile queue no other.
 let sessionRetryQueued = false;
+// An event needed the stored state read again while a read was already in
+// flight (one it did not start, or one started before it): if that read
+// fails, it is read once more, so the event's cleanup is still written.
+let sessionHydrateRetryNeeded = false;
 // The popups storage may hold: those the last stored snapshot (or the state
 // read at startup) named. A failed write that lets one of them go removes the
 // stored popups instead, when it can (see persistSessionValues).
@@ -116,6 +120,13 @@ let storedPopupIds = new Set();
 // restarted worker revokes the run if that tab is closed, so this worker
 // revokes it too once it knows the tab closed (closeTabState, bindRunTab).
 let storedProposedBinding = null;
+// The write in flight that clears storedProposedBinding, storing the run on
+// another tab, { runId, tabId, closedDuringClear }, or null. The proposed tab
+// closing meanwhile defers to it (closeTabState): once it is stored, storage
+// no longer names that tab, and the run stays on its tab, as a restarted
+// worker would read it; if it fails, storage still names the closed tab, and
+// the run is revoked here as a restarted worker would revoke it.
+let clearingProposal = null;
 // Every session write waits for the one before it to settle, so storage
 // always ends with the last write issued: a slow write never lands over a
 // newer one. A run state write builds its values when its turn comes, from
@@ -921,13 +932,21 @@ function persistSessionValues(values) {
   const write = sessionWriteQueue.then(async () => {
     const built = build();
     if (!built) return false;
+    const clearing = proposalClearedBy(built);
+    if (clearing) clearingProposal = clearing;
     const ok = await writeSessionValues(built);
+    if (ok && SESSION_BOUND_RUN_KEY in built) storedProposedBinding = proposedBindingOf(built);
+    if (clearing) {
+      clearingProposal = null;
+      if (!ok && clearing.closedDuringClear && boundRunId === clearing.runId && clearing.runId !== revokedRunId) {
+        revokeRun(clearing.runId, clearing.tabId);
+      }
+    }
     if (SESSION_POPUPS_KEY in built) await settleStoredPopups(built[SESSION_POPUPS_KEY], ok);
     if (!(SESSION_BOUND_RUN_KEY in built)) return ok;
     if (ok && revokedRunId && built[SESSION_REVOKED_RUN_KEY] === revokedRunId) {
       persistedRevokedRunId = revokedRunId;
     }
-    if (ok) storedProposedBinding = proposedBindingOf(built);
     // Later writes land over this one; a failed write is retried, whole, by
     // the next poll.
     sessionPersistDirty = !ok;
@@ -940,6 +959,17 @@ function persistSessionValues(values) {
     () => {}
   );
   return write;
+}
+
+// The stored proposal a write of `built` clears, as a new clearingProposal,
+// or null: it stores the proposed run on another tab (or none). A write that
+// stores the run on the proposed tab, proposed or committed, clears nothing.
+function proposalClearedBy(built) {
+  const proposal = storedProposedBinding;
+  if (!proposal || !(SESSION_BOUND_RUN_KEY in built)) return null;
+  const bound = built[SESSION_BOUND_RUN_KEY];
+  if (!bound || bound.runId !== proposal.runId || bound.tabId === proposal.tabId) return null;
+  return { runId: proposal.runId, tabId: proposal.tabId, closedDuringClear: false };
 }
 
 // Track the popups storage holds after a write of `popups`. A failed write
@@ -997,19 +1027,27 @@ async function retrySessionPersist() {
 // waiting or a popup evicted meanwhile (tabsEvictedBeforeHydration) reads it
 // again first: that cleanup lives only in memory until the merged state is
 // written, and a second restart would otherwise restore the popup.
+// An event that finds a read already in flight may have changed memory after
+// that read was issued: if it fails, the state is read once more (only once
+// per batch of such events, so storage that stays broken is not read in a
+// loop).
 function retryStaleSession() {
-  if (sessionHydrating || sessionRetryQueued) return;
+  if (sessionHydrating) return;
   if (!sessionHydrated) {
     if (!sessionPersistDirty && tabsEvictedBeforeHydration.size === 0) return;
+    if (sessionRetryQueued || hydrationPromise) sessionHydrateRetryNeeded = true;
+    if (sessionRetryQueued) return;
     sessionRetryQueued = true;
     const loaded = (ok) => {
       sessionRetryQueued = false;
-      if (ok) retryStaleSession();
+      const again = ok || sessionHydrateRetryNeeded;
+      sessionHydrateRetryNeeded = false;
+      if (again) retryStaleSession();
     };
     ensureSessionHydrated().then(loaded, () => loaded(false));
     return;
   }
-  if (!sessionPersistDirty) return;
+  if (sessionRetryQueued || !sessionPersistDirty) return;
   sessionRetryQueued = true;
   const done = () => {
     sessionRetryQueued = false;
@@ -1764,7 +1802,13 @@ function closeTabState(tabId) {
     storedProposedBinding.tabId === tabId &&
     boundRunId !== revokedRunId
   ) {
-    closedPendingBind = true;
+    // Unless a write clearing that proposal is in flight: it decides (see
+    // clearingProposal).
+    if (clearingProposal && clearingProposal.runId === boundRunId && clearingProposal.tabId === tabId) {
+      clearingProposal.closedDuringClear = true;
+    } else {
+      closedPendingBind = true;
+    }
   }
   const deferred = Boolean(committingAway) && !closedPendingBind;
   if (deferred) committingAway.oldTabClosed = true;
@@ -3030,8 +3074,10 @@ if (typeof globalThis !== 'undefined') {
       tabsEvictedBeforeHydration.clear();
       sessionPersistDirty = false;
       sessionRetryQueued = false;
+      sessionHydrateRetryNeeded = false;
       storedPopupIds = new Set();
       storedProposedBinding = null;
+      clearingProposal = null;
       sessionWriteQueue = Promise.resolve();
       runCommitSettled = null;
       runTabDecisionSeq = 0;

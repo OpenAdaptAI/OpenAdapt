@@ -34,7 +34,8 @@ let hostDelayMs = 0;
 // chrome.storage.session survives a worker restart: a scenario may start from
 // the store a previous worker left behind, read back after a delay.
 const sessionStore = Object.assign({}, scenario.sessionStore || {});
-// The first `storageGetFailures` reads reject; every write is logged per step.
+// The first `storageGetFailures` reads reject (`storageGetFailureDelayMs`
+// late); every write is logged per step.
 let storageGetFailures = scenario.storageGetFailures || 0;
 // A write whose value for `key` names `tabId` rejects and stores nothing; a
 // rule with no `tabId` rejects every write that includes `key`.
@@ -92,7 +93,9 @@ const chromeMock = {
       get: (keys) => {
         if (storageGetFailures > 0) {
           storageGetFailures -= 1;
-          return Promise.reject(new Error('session read failed'));
+          const err = new Error('session read failed');
+          if (!scenario.storageGetFailureDelayMs) return Promise.reject(err);
+          return new Promise((_, j) => setTimeout(() => j(err), scenario.storageGetFailureDelayMs));
         }
         const out = {};
         for (const k of keys) if (k in sessionStore) out[k] = JSON.parse(JSON.stringify(sessionStore[k]));
@@ -5119,6 +5122,49 @@ def test_a_popup_evicted_while_the_startup_read_fails_stays_dropped() -> None:
     _assert_restart_keeps_evicted_popups_out(store)
 
 
+def test_a_popup_evicted_while_a_slow_startup_read_fails_stays_dropped() -> None:
+    # Run A on tab 30 opened popup 41, and both are stored. A restarted
+    # worker's startup read fails, but only after 100ms; meanwhile 41 goes to
+    # a page Chrome hides, then to an unrelated web page, and reports in. All
+    # three events find that read in flight, so once it fails the state is
+    # read once more and the cleanup written: a second restart restores no
+    # popup 41.
+    first = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _start(window_id=1),
+                {"op": "open", "tab": _SSO_POPUP},
+            ],
+        }
+    )
+    stored = first["sessionStore"]
+    assert [p["childTabId"] for p in stored[_POPUPS_KEY]] == [41]
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": stored,
+            "storageGetFailures": 1,
+            "storageGetFailureDelayMs": 100,
+            "tabs": [_RUN_TAB, {**_SSO_POPUP, "active": False}],
+            "steps": [
+                _update(41, hidden=True, status="loading"),
+                _update(41, url="https://other.example/", status="loading"),
+                _caption_ready(41),
+                {"op": "sleep", "ms": 300},
+            ],
+        }
+    )
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    _assert_restart_keeps_evicted_popups_out(store)
+
+
 def test_popups_are_still_stored_and_restored_while_writes_succeed() -> None:
     # No write fails: both popups are stored, and a restarted worker restores
     # them for the run on tab 30 (back in run scope; no recording survives a
@@ -5300,6 +5346,69 @@ def test_closing_a_tab_whose_stale_proposal_is_still_stored_revokes_the_run() ->
     r = out["results"]
     store = out["sessionStore"]
     assert r[6]["activeRunTabId"] == 30
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+    assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
+    assert r[-1]["activeRunTabId"] is None
+    tab, messages = _restarted_run_tab(store, tabs=[_RUN_TAB])
+    assert tab is None
+    assert not any(
+        m["tabId"] == 30 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in messages
+    )
+
+
+def _close_proposed_tab_during_correction(*, correction_fails: bool) -> dict:
+    # Run A on tab 30: poll 1's rebind to 31 is slow to write. Poll 2 keeps A
+    # on 30, which supersedes it. Poll 1's proposal (31 proposed, 30 in force)
+    # lands, and the write correcting it (30 in force, nothing proposed)
+    # starts. While that write is in flight, 31 closes and every later write
+    # of the bound run fails.
+    rejects = [{"key": _BOUND_KEY, "tabId": 30}] if correction_fails else []
+    return _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                _begin_poll("p2", tabId=30),
+                {"op": "await", "id": "p2"},
+                {"op": "storageSetRejects", "rejects": rejects},
+                {"op": "await", "id": "p1"},
+                {"op": "sleep", "ms": 20},
+                {"op": "close", "tabId": 31},
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                {"op": "sleep", "ms": 300},
+            ],
+        }
+    )
+
+
+def test_closing_the_proposed_tab_during_a_stored_correction_keeps_the_run() -> None:
+    # The correction is stored: storage no longer names closed 31, so a
+    # restarted worker keeps A on 30, and so does the live worker.
+    out = _close_proposed_tab_during_correction(correction_fails=False)
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[9]["activeRunTabId"] == 30
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert store.get(_COMMITTED_KEY) is None
+    assert r[-1]["activeRunTabId"] == 30
+    tab, _ = _restarted_run_tab(store, tabs=[_RUN_TAB])
+    assert tab == 30
+
+
+def test_closing_the_proposed_tab_during_a_failed_correction_revokes_the_run() -> None:
+    # The correction fails too: storage still names closed 31 as proposed, so
+    # a restarted worker revokes A, and so does the live worker.
+    out = _close_proposed_tab_during_correction(correction_fails=True)
+    r = out["results"]
+    store = out["sessionStore"]
+    # The live worker waits for the correction before it revokes A.
+    assert r[9]["activeRunTabId"] == 30
     assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
     assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
     assert r[-1]["activeRunTabId"] is None
