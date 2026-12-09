@@ -37,6 +37,7 @@ from openadapt_flow.execute.dispatch import (
 from openadapt_flow.execute.keys import (
     DEMO_KEY_DIR,
     archived_issuer,
+    bind_key_role,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
@@ -104,6 +105,8 @@ class ExecuteService:
             self.data_dir / DEMO_KEY_DIR
         )
         self.demo_fingerprint = fingerprint_of(self._demo_key.public_key())
+        bind_key_role(self.data_dir, self._key, demo=False)
+        bind_key_role(self.data_dir / DEMO_KEY_DIR, self._demo_key, demo=True)
         remember_issuer(self.data_dir, self._key, demo=False)
         remember_issuer(self.data_dir, self._demo_key, demo=True)
         self.runner = runner or functools.partial(

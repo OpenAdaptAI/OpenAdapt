@@ -29,6 +29,8 @@ _KEY_NAME = "ed25519.pem"
 #: signs results about the bundled synthetic demo app, never the worker's key.
 DEMO_KEY_DIR = "demo"
 _PUB_NAME = "ed25519.pub"
+#: The key's one role (demo or not), bound beside it by exclusive create.
+_ROLE_NAME = "ed25519.role.json"
 #: Held while a key is generated, so callers racing on first use get one key.
 _LOCK_NAME = ".ed25519.lock"
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -142,8 +144,9 @@ def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
 
 def _rename_noreplace(src: Path, dst: Path) -> None:
     """Rename ``src`` to ``dst`` atomically, raising ``FileExistsError``
-    rather than replacing an existing ``dst``. Only where the platform has
-    no such rename does it fall back to a plain replace."""
+    rather than replacing an existing ``dst``. Where the platform or file
+    system has no such rename it raises ``OSError``: publication stops
+    rather than risk replacing another caller's file."""
     if os.name == "nt":
         os.rename(src, dst)  # never replaces on Windows
         return
@@ -157,9 +160,7 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
         code = libc.renameat2(-100, old, -100, new, 1) and ctypes.get_errno()
     else:
         code = errno.ENOSYS
-    if code in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
-        os.replace(src, dst)
-    elif code:
+    if code:  # EEXIST makes this a FileExistsError
         raise OSError(code, os.strerror(code), str(dst))
 
 
@@ -549,34 +550,47 @@ def _issuer_path(data_dir: Path, fingerprint: str) -> Path:
     return data_dir / ISSUERS_DIR / f"{fingerprint.split(':', 1)[-1]}.json"
 
 
+def _publish_role_record(path: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
+    """Publish ``key``'s public half and role at ``path`` by exclusive
+    create, never replacing it. A record already there must name this key
+    with this role; one that names another, or cannot be read, is refused
+    and left in place."""
+    public_key_hex = _pub_line(key).decode("ascii").strip()
+    record = {"public_key_hex": public_key_hex, "demo": bool(demo)}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(record, sort_keys=True) + "\n").encode("ascii")
+    if _publish_exclusive(path, data, mode=0o644):
+        return
+    try:  # another caller (or an earlier start) published first
+        current = json.loads(path.read_text("ascii"))
+        recorded = (current["public_key_hex"], current["demo"])
+    except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
+        raise ValueError(
+            f"key role record {path} is unreadable or damaged; refusing to replace it"
+        ) from exc
+    if not isinstance(recorded[1], bool) or recorded[0] != public_key_hex:
+        raise ValueError(f"key role record {path} names another key")
+    if recorded[1] is not bool(demo):
+        raise ValueError(
+            f"{path} records a {'demo' if recorded[1] else 'non-demo'} key;"
+            " a key never changes role"
+        )
+
+
+def bind_key_role(directory: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
+    """Bind ``key``, loaded from ``directory`` by
+    :func:`load_or_create_private_key`, to one role inside its own key
+    directory, so workers with different data dirs sharing it cannot give
+    it opposite roles."""
+    _publish_role_record(key_dir(directory) / _ROLE_NAME, key, demo=demo)
+
+
 def remember_issuer(data_dir: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
     """Record ``key``'s public half and its role, written atomically
     together, so neither is ever read without the other. A key archived
     with the other role is refused: its role never changes."""
     path = _issuer_path(data_dir, fingerprint_of(key.public_key()))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = (
-        json.dumps(
-            {"public_key_hex": _pub_line(key).decode("ascii").strip(), "demo": demo},
-            sort_keys=True,
-        )
-        + "\n"
-    ).encode("ascii")
-    try:
-        current = path.read_bytes()
-    except OSError:
-        current = None
-    try:
-        recorded = json.loads(current).get("demo") if current else None
-    except (ValueError, RecursionError, AttributeError):
-        recorded = None
-    if isinstance(recorded, bool) and recorded is not demo:
-        raise ValueError(
-            f"issuer {path.stem} is archived as a {'demo' if recorded else 'non-demo'}"
-            " key; a key never changes role"
-        )
-    if current != record:
-        _atomic_write(path, record, mode=0o644)
+    _publish_role_record(path, key, demo=demo)
 
 
 def archived_issuer(

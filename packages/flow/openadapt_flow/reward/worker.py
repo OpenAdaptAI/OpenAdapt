@@ -50,6 +50,7 @@ from pydantic import ValidationError
 from openadapt_flow.execute.keys import (
     DEMO_KEY_DIR,
     archived_issuer,
+    bind_key_role,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
@@ -357,8 +358,11 @@ class RewardWorker:
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
-        # The same issuer archive Execute keeps, so an envelope signed by a
-        # key since replaced still verifies under its recorded role.
+        # The role is bound in the key directory itself, so a worker with
+        # another data dir sharing it can never give the key the other role;
+        # and in the same issuer archive Execute keeps, so an envelope signed
+        # by a key since replaced still verifies under its recorded role.
+        bind_key_role(self.key_dir, self._key, demo=self.synthetic_app)
         remember_issuer(self.data_dir, self._key, demo=self.synthetic_app)
         self.oracle: OracleAdapter = oracle or build_oracle(
             self.bundle.oracle, self.bundle.directory
@@ -568,6 +572,9 @@ class RewardWorker:
             or not _verify_with(issuer[0], receipt)
             # Outside both signatures: it must say what the receipt says.
             or envelope.unscored is not (receipt.scalar_reward is None)
+            # The receipt served is exactly the one whose signature verified.
+            or canonical_json_bytes(envelope.receipt)
+            != canonical_json_bytes(receipt.model_dump(mode="json"))
             or not verify_role_binding(
                 issuer[0],
                 envelope.role_signature,

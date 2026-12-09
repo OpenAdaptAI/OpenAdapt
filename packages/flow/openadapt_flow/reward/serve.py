@@ -80,9 +80,9 @@ def create_app(worker: RewardWorker) -> FastAPI:
     async def _worker_error(_request: Request, exc: RewardWorkerError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.body())
 
-    @app.get("/health")
-    def health() -> dict[str, Any]:
-        return {
+    @app.get("/health", response_model=None)
+    def health() -> JSONResponse:
+        body = {
             "status": "ok",
             "service": "openadapt-reward-ref",
             "issuer": "self_signed",
@@ -93,8 +93,10 @@ def create_app(worker: RewardWorker) -> FastAPI:
             "certificate_present": worker.certificate is not None,
             "execute_seal": False,
             "production_seal": False,
+            "demo": bool(worker.synthetic_app),
             "notice": REWARD_NOTICE,
         }
+        return JSONResponse(content=body, headers=_issuer_headers(worker))
 
     @app.post("/v1/episodes", status_code=200, response_model=None)
     async def begin_episode(
