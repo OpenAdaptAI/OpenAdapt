@@ -1312,7 +1312,12 @@ class OpaqueCredentialVault:
 
     def _redact_inner(self, value: Any, items: list[tuple[str, str]]) -> Any:
         if isinstance(value, str):
-            out = value
+            # One pass over the original text: every span any secret covers,
+            # in any case, is found there first, so a handle already emitted
+            # (``vault://demo-code``) is never searched again, and the output
+            # is built from slices, never a ``re.sub`` template a key could
+            # break (``region\\west``).
+            spans: list[tuple[int, int, str]] = []
             for key_name, secret in items:
                 # In any case: a screen may show a secret upper- or lowercased,
                 # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
@@ -1320,11 +1325,20 @@ class OpaqueCredentialVault:
                 # does (``SYNTHI9`` for ``Synthı9``, whose ``ı`` folds to itself).
                 handle = f"{self.HANDLE_PREFIX}{key_name}"
                 for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
-                    for start, end in reversed(_casefold_spans(out, form)):
-                        out = out[:start] + handle + out[end:]
+                    spans += [(a, b, handle) for a, b in _casefold_spans(value, form)]
                 if secret:
-                    out = re.sub(re.escape(secret), handle, out, flags=re.IGNORECASE)
-            return out
+                    spans += [
+                        (m.start(), m.end(), handle)
+                        for m in re.finditer(re.escape(secret), value, re.IGNORECASE)
+                        if m.end() > m.start()
+                    ]
+            out, at = [], 0
+            # Leftmost first, the longest of those: none overlaps another.
+            for start, end, handle in sorted(spans, key=lambda s: (s[0], s[0] - s[1])):
+                if start >= at:
+                    out += [value[at:start], handle]
+                    at = end
+            return "".join(out) + value[at:]
         if isinstance(value, dict):
             return {
                 self._redact_inner(k, items): self._redact_inner(v, items)
@@ -4580,6 +4594,12 @@ class SimplexTransducer:
                     # Saved on a screen of another record: a restart never
                     # verifies it either, typed values or not.
                     safe_summary["off_record"] = True
+                if self._v3.submitted_form(state):
+                    # The form it submitted, typed into or not, so a restart
+                    # judges only that form's fields for a save-only commit.
+                    safe_summary["submitted_form"] = self.vault.redact(
+                        self._v3.submitted_form(state)
+                    )
                 # The order saves ran in, a retry included, so a restart knows
                 # which commit ran last (:func:`_last_executed_commit`).
                 safe_summary["executed_seq"] = 1 + max(

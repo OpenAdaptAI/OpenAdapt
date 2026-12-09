@@ -256,6 +256,12 @@ def _write_label(w: SavedWrite) -> str:
     )
 
 
+def _names_key(label: str, key: str) -> bool:
+    """``label``, as a control showed it, is the label of field ``key``
+    (``Notes`` for ``input|notes``), even one that reads as its selector."""
+    return bool(label) and _norm_label(label) == _norm_label(key.split("|", 1)[-1])
+
+
 def _shown_label(el: Mapping[str, Any]) -> str:
     """The label a control shows of its own, its case kept (``Weight (mg)``),
     without its separator, or ``""``: its text, even one that reads as its
@@ -385,6 +391,12 @@ def _squash(text: Any) -> str:
 _LABEL_REST = re.compile(r"[\w \-]{0,30}(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)")
 
 
+#: The rest of a longer label shown with its value right after its separator
+#: (``ID:12345`` after ``Order``, so ``Order ID:12345`` is not ``Order``): words
+#: beginning with a letter, never a value (``24:7 Services``).
+_COLON_LABEL_REST = re.compile(r"[^\W\d_][\w \-]{0,30}[:=]")
+
+
 def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, str]]:
     """``(label as shown, value)`` of every field ``text`` shows under
     ``label`` at the start of a line or field (``Name: Delta Co``), the case
@@ -413,7 +425,12 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
             # No separator: a value at all, not the rest of a longer label
             # (``Notes 2:``, ``Dose (mg):``). A note inside the value
             # (``50 (note: provisional)``) is part of it.
-            if not bare or not value.strip() or _LABEL_REST.match(value):
+            if (
+                not bare
+                or not value.strip()
+                or _LABEL_REST.match(value)
+                or _COLON_LABEL_REST.match(value)
+            ):
                 continue
         elif not value.strip():
             below = _NEXT_LINE_VALUE.match(lines, m.end())
@@ -475,14 +492,38 @@ def _label_unit(label: str) -> str:
 
 def _with_unit(want: str, observed: str, label: str) -> bool:
     """``observed`` is the number ``want`` followed by the unit its field
-    ``label`` names, spelled as the label spells it or in its usual case
-    (``5 mL`` under ``Volume (ml)``), never another (``5 Mg`` under
-    ``Weight (mg)``)."""
+    ``label`` names, spelled exactly as the label spells it (``5 mg`` under
+    ``Weight (mg)``), never in another case (``5 Mg``, a megagram)."""
     unit = _label_unit(label)
     if not unit or not _NUMBER.fullmatch(want):
         return False
     m = re.fullmatch(rf"{re.escape(want)} (\S+)", _unquoted(_squash(observed)))
-    return bool(m) and m.group(1) in {unit, _UNITS[unit.lower()]}
+    return bool(m) and m.group(1) == unit
+
+
+def _usual_units(label: str) -> str:
+    """``label`` with the unit it names spelled the usual way (``volume (mL)``
+    for ``volume (ml)``): a label rebuilt from a lowercased field key keeps no
+    case of its own, so its unit is read as it is usually spelled."""
+    unit = _label_unit(label)
+    if not unit:
+        return label
+    usual = _UNITS[unit.lower()]
+    return re.sub(r"\([^()]+\)$", lambda _m: f"({usual})", label.strip().rstrip(" :"))
+
+
+def _unit_source(w: SavedWrite) -> str:
+    """The label a saved write's unit is judged by: the label its control
+    showed, its case kept (``Weight (Mg)``), when that is its own field's
+    label; else its own label (:func:`_write_label`) with its unit spelled
+    the usual way (:func:`_usual_units`), never the lowercased key's. ``""``
+    for a write with no label of its own."""
+    label = _write_label(w)
+    if not label:
+        return ""
+    if w.label and _norm_label(w.label) == _norm_label(label):
+        return w.label.strip().rstrip(" :")
+    return _usual_units(label)
 
 
 def _values_equal_or_same_date(expected: str, observed: str, label: str = "") -> bool:
@@ -525,12 +566,12 @@ def _all_are(entries: Sequence[tuple[str, str]], value: str, label: str = "") ->
 
 
 def _same_unit(shown: str, label: str) -> bool:
-    """A field shown as ``shown`` names the unit ``label`` names, if any:
-    spelled as ``label`` spells it or in its usual case (``Volume (mL)``
-    for ``volume (ml)``), never another (``Weight (Mg)`` for ``Weight
-    (mg)``)."""
+    """A field shown as ``shown`` names the unit ``label`` names, if any,
+    spelled exactly as ``label`` spells it, never in another case
+    (``Weight (Mg)`` for ``Weight (mg)``, or ``Weight (mg)`` for ``Weight
+    (Mg)``)."""
     want, seen = _label_unit(label), _label_unit(shown)
-    return not (want and seen) or seen in {want, _UNITS[want.lower()]}
+    return not (want and seen) or seen == want
 
 
 def _contradicts(text: str, label: str, value: str) -> bool:
@@ -616,6 +657,18 @@ def _field_at(f: tuple[str, str, str, int]) -> tuple[str, str]:
     return _norm_label(f[0]), f[1]
 
 
+def _newly_shown(
+    kept: Sequence[tuple[str, str, str, int]],
+    shown: Sequence[tuple[str, str, str, int]],
+) -> list[tuple[str, str, str, int]]:
+    """What a view that replaces nothing (refused, or scoped to an older
+    save) adds: each field it shows with a value not already remembered for
+    that field, so a new value (``Dose: 50``) stands beside an earlier one
+    (``Dose: 5``) and contradicts it, though it never clears it."""
+    seen = {(*_field_at(f), _norm_text(f[2])) for f in kept}
+    return [f for f in shown if (*_field_at(f), _norm_text(f[2])) not in seen]
+
+
 def _not_refused(back: Mapping[str, Any]) -> bool:
     """A read-back with no ``verified`` flag, or one whose flag is exactly
     ``True``: ``"false"``, ``0`` or ``None`` is a refusal, as ``False`` is
@@ -677,8 +730,10 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     own = _field_entries(text, label) if label else []
     if own:
         # Its own field, with or without a separator, perhaps in another
-        # format (``12/16/2026``): every value it shows must be it.
-        return _all_are(own, value, label)
+        # format (``12/16/2026``): every value it shows must be it, a unit
+        # in the case its label was saved in (:func:`_unit_source`).
+        unit = w.label if _norm_label(w.label) == _norm_label(label) else ""
+        return _all_are(own, value, unit.strip() or _usual_units(label))
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
     # history: Ships Monday``): a field whose label holds its own is not it.
     rest = _without_fields_naming(text, label) if label else text
@@ -711,7 +766,9 @@ def _without_fields_naming(text: str, label: str) -> str:
         if m.start() < at:
             continue
         end = m.end()
-        while not m.group(1).strip() and (line := below.match(text, end)):
+        # Its value may go on below, inline value or not (``Previous Notes:
+        # Prior entry`` then ``  Ships Monday``).
+        while line := below.match(text, end):
             end = line.end()
         out.append(text[at : m.start()] + "\n")
         at = end
@@ -949,14 +1006,16 @@ class V3EpisodeState:
     # (field key, selector) of each control a plan named, even by a name that
     # is its selector (``Dose`` at ``dose``): that name is its own label.
     plan_named: set[tuple[str, str]] = field(default_factory=set)
-    # (field key, selector) of each control typed into whose own label reads
-    # as its selector (``Notes`` at ``notes``): a label, not its selector.
-    own_labels: set[tuple[str, str]] = field(default_factory=set)
-    # field key -> its label as a screen last showed it, its case kept.
-    shown_labels: dict[str, str] = field(default_factory=dict)
+    # Each draft -> the label its own control showed when it was typed, its
+    # case kept (``Weight (mg)``), or ``""``: that control's, never another
+    # form's control with the same key, nor one the save screen shows since.
+    draft_labels: dict[Control, str] = field(default_factory=dict)
+    # (DOM id, selector, container) of each control on the current screen ->
+    # the label it shows, its case kept (:func:`_shown_label`).
+    screen_labels: dict[tuple[str, str, str], str] = field(default_factory=dict)
     # The container (form) the latest save submitted, with or without a
-    # typed value: another form's field says nothing of it. Not in the WAL,
-    # so a restart judges every form's, as before.
+    # typed value: another form's field says nothing of it. The WAL logs it,
+    # so a restart keeps it.
     submitted_form: str = ""
     writes_restored: bool = False
     screen_on_record: bool = False
@@ -1386,13 +1445,16 @@ class TransducerV3Hooks:
                 selector=selector,
                 container=container,
                 off_record=ep.screen_off_record,
-                named=(draft[0], draft[2]) in ep.plan_named | ep.own_labels,
-                label=ep.shown_labels.get(key, ""),
+                # A label its control showed, even one that reads as its
+                # selector (``Notes`` at ``notes``), is its own.
+                named=(draft[0], draft[2]) in ep.plan_named or _names_key(label, key),
+                label=label,
             )
             for draft, value in ep.drafts.items()
             for key, dom_id, selector, container in [
                 self._saved_control(ep, draft, submit)
             ]
+            for label in [self._saved_label(ep, draft, submit)]
         ]
         for w in ep.writes:
             # Only a control this save submitted, in the form it submitted,
@@ -1409,6 +1471,7 @@ class TransducerV3Hooks:
         # drafts, for the save of their own form.
         kept = self._other_form_drafts(ep, action, form)
         ep.drafts = {d: v for d, v in ep.drafts.items() if d in kept}
+        ep.draft_labels = {d: v for d, v in ep.draft_labels.items() if d in kept}
         raw = _raw(action) or {}
         remote = (
             raw.get("wire_mutation") is True
@@ -1882,18 +1945,9 @@ class TransducerV3Hooks:
             if not ep.screen_map.get(selector, ("", ""))[0]:
                 ep.screen_map[selector] = hit
         controls = self._screen_controls(observation, ep.plan_labels)
-        raw_obs = _get(observation, "raw_observation")
-        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        # (key, selector) of each control showing a label that reads as its
-        # selector (``Notes`` at ``notes``), which :func:`_label_of` takes
-        # for none.
-        shown_own = {
-            (key, selector)
-            for el in dom or []
-            if isinstance(el, Mapping) and _shown_label(el)
-            for key, selector in [(_field_key(el), str(el.get("selector") or ""))]
-            if key and not _label_of((key, "", selector, ""))
-        }
+        # The label each control on this screen shows, its case kept: a
+        # draft keeps its own control's, never another form's at its key.
+        typed_labels = self._screen_labels(observation)
         plan_controls: list[Control] = []
         if kind == "fill_form":
             # The screen as the plan names it, so its save finds each field's
@@ -1901,6 +1955,7 @@ class TransducerV3Hooks:
             ep.screen_controls = controls
             ep.screen_ids = self._screen_index(controls, 1)
             ep.screen_selectors = self._screen_index(controls, 2)
+            ep.screen_labels = typed_labels
         # Every control at a selector, not the last one listed: a toolbar
         # Search may share the record's Notes selector.
         by_selector = self._screen_index(controls, 2)
@@ -1981,15 +2036,17 @@ class TransducerV3Hooks:
                 else (hit[0], "", hit[1])
             )
             draft = (key, dom_id, selector, container)
-            if key and (key, selector) in shown_own:
-                # Its own label reads as its selector (``Notes`` at
-                # ``notes``): a label all the same.
-                ep.own_labels.add((key, selector))
             # Reinsert, so the drafts iterate in most-recent-write order. A
             # control with a DOM id is one control whatever selector reached it.
             for old in [d for d in ep.drafts if _same_either(d, draft)]:
                 del ep.drafts[old]
+                ep.draft_labels.pop(old, None)
             ep.drafts[draft] = str(value)
+            # The label its own control shows now, even one that reads as its
+            # selector (``Notes`` at ``notes``): a label all the same.
+            ep.draft_labels[draft] = (
+                typed_labels.get((at[1], at[2], at[3]), "") if at is not None else ""
+            )
         if kind == "fill_form":
             ep.plan_controls = plan_controls
 
@@ -2060,6 +2117,43 @@ class TransducerV3Hooks:
         return out
 
     @staticmethod
+    def _screen_labels(observation: Any) -> dict[tuple[str, str, str], str]:
+        """(DOM id, selector, container) -> the label each screen control
+        shows, its case kept (:func:`_shown_label`); ``""`` for none."""
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        return {
+            (
+                str(el.get("id") or ""),
+                str(el.get("selector") or ""),
+                _container_of(el),
+            ): (_shown_label(el))
+            for el in dom or []
+            if isinstance(el, Mapping)
+        }
+
+    @staticmethod
+    def _own_named(ep: V3EpisodeState, draft: Control) -> bool:
+        """A plan named the draft's field, or its own control showed its key's
+        label when typed (``Notes`` at ``notes``): that label is its own."""
+        return (draft[0], draft[2]) in ep.plan_named or _names_key(
+            ep.draft_labels.get(draft, ""), draft[0]
+        )
+
+    def _saved_label(
+        self, ep: V3EpisodeState, draft: Control, submit_container: str = ""
+    ) -> str:
+        """The label a save records for a draft, its case kept: the one its
+        own control showed when typed (``Weight (mg)``), never one the save
+        screen shows since (``Weight (Mg)``), else the one the save screen's
+        control for it shows (``Notes``, first shown there)."""
+        label = ep.draft_labels.get(draft, "")
+        if label:
+            return label
+        at = self._on_screen(ep, draft, submit_container)
+        return ep.screen_labels.get((at[1], at[2], at[3]), "") if at else ""
+
+    @staticmethod
     def _screen_index(controls: Sequence[Control], at: int) -> dict[str, list[Control]]:
         """DOM id (``at=1``) or selector (``at=2``) -> every screen control
         with it: a record frame and a toolbar frame may each hold one, so no
@@ -2102,7 +2196,7 @@ class TransducerV3Hooks:
         id), the one in the draft's own container, else in the form the save
         submits, else at its selector."""
         key, dom_id, selector, cont = draft
-        own = _label_of(draft) or ((key, selector) in ep.plan_named | ep.own_labels)
+        own = _label_of(draft) or TransducerV3Hooks._own_named(ep, draft)
 
         def fits(c: Control) -> bool:
             if own and _label_of(c) and _norm_key(c[0]) != _norm_key(key):
@@ -2151,27 +2245,41 @@ class TransducerV3Hooks:
         return None
 
     @staticmethod
-    def _relabelled(ep: V3EpisodeState, draft: Control) -> Control | None:
+    def _relabelled(
+        ep: V3EpisodeState, draft: Control, submit_container: str = ""
+    ) -> Control | None:
         """The screen control a draft was typed into that shows another label
         since the typing (:meth:`_on_screen` refuses it), or ``None``: its own
         element, by DOM id and selector (``Dose`` now reads ``Search``); or,
         for a field a plan named, its element by its DOM id wherever its
         selector moved, else (with none) at its selector. Still in the form
-        the save submits, under the name it was typed as."""
-        if draft[1] and draft[2]:
-            at = next(
-                (c for c in ep.screen_ids.get(draft[1], []) if c[2] == draft[2]), None
+        the save submits, under the name it was typed as: two forms may reuse
+        one DOM id, so one in its own form, else the form the save submits,
+        comes first, and never one in another form when the save's is known."""
+
+        def best(found: list[Control]) -> Control | None:
+            if submit_container:
+                found = [c for c in found if c[3] in ("", submit_container)]
+            return max(
+                found,
+                key=lambda c: (
+                    bool(draft[3]) and c[3] == draft[3],
+                    bool(submit_container) and c[3] == submit_container,
+                ),
+                default=None,
             )
+
+        if draft[1] and draft[2]:
+            at = best([c for c in ep.screen_ids.get(draft[1], []) if c[2] == draft[2]])
             if at is not None:
                 return at
         if (draft[0], draft[2]) not in ep.plan_named:
             return None
-        found = (
+        return best(
             ep.screen_ids.get(draft[1], [])
             if draft[1]
             else ep.screen_selectors.get(draft[2], [])
         )
-        return next(iter(found), None)
 
     def _draft_on_screen(
         self, ep: V3EpisodeState, draft: Control, submit_container: str = ""
@@ -2181,7 +2289,7 @@ class TransducerV3Hooks:
         that control is not on screen."""
         at = self._on_screen(ep, draft, submit_container)
         if at is None:
-            at = self._relabelled(ep, draft)
+            at = self._relabelled(ep, draft, submit_container)
         return None if at is None else at[3]
 
     def _saved_control(
@@ -2200,7 +2308,7 @@ class TransducerV3Hooks:
             # Relabelled since the typing: under the name it was typed as, at
             # the DOM id and selector the save screen shows for it, so a
             # control that later takes its old locator is never it.
-            at = self._relabelled(ep, draft)
+            at = self._relabelled(ep, draft, submit_container)
             if at is None:
                 return draft
             key, dom_id, selector, container = draft
@@ -2208,7 +2316,7 @@ class TransducerV3Hooks:
         key, dom_id, selector, container = draft
         # A field a plan named keeps the plan's name, whatever label or
         # selector the save screen shows for its element.
-        named = (key, draft[2]) in ep.plan_named | ep.own_labels
+        named = self._own_named(ep, draft)
         if at[2] and at[2] != selector:
             selector = at[2]
             if key and not (_label_of(draft) or named):
@@ -2220,7 +2328,10 @@ class TransducerV3Hooks:
     @staticmethod
     def _submit_container(ep: V3EpisodeState, action: Any) -> str:
         """The container of the control a save clicks: a fill-and-submit's own
-        submit control first, ahead of a target it also names."""
+        submit control first, ahead of a target it also names. Found by its
+        DOM id first, then by its selector only when every control at that
+        selector is in one container: two forms' Save buttons may share a
+        selector, and then neither is assumed (``""``)."""
         raw = _raw(action) or {}
         spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
         target = str(
@@ -2232,6 +2343,17 @@ class TransducerV3Hooks:
             or (raw.get("parsed_json") or {}).get("target_name")
             or ""
         )
+        dom_id = str(
+            spec.get("submit_dom_id")
+            or raw.get("submit_dom_id")
+            or (_get(action, "dom_id") if not spec else "")
+            or (raw.get("dom_id") if not spec else "")
+            or ""
+        )
+        for at, found in ((dom_id, ep.screen_ids), (target, ep.screen_selectors)):
+            forms = {c[3] for c in found.get(at, [])} if at else set()
+            if forms:
+                return next(iter(forms)) if len(forms) == 1 else ""
         return ep.screen_map.get(target, ("", ""))[1]
 
     def _other_form_drafts(
@@ -2293,6 +2415,11 @@ class TransducerV3Hooks:
             }
             for w in [*kept, *new]
         ]
+
+    def submitted_form(self, state: EpisodeState) -> str:
+        """The form the latest save submitted, for the WAL: a form id, no
+        value a screen showed."""
+        return self.ep(state).submitted_form
 
     def commit_off_record(self, state: EpisodeState, commit_index: int) -> bool:
         """``commit_index`` was saved on a screen of another record, for the
@@ -2365,6 +2492,8 @@ class TransducerV3Hooks:
         # save or screen replaces it. The WAL names the write or field only.
         latest = _latest_saved(state.saga_commits)
         summary = latest.action_summary if latest is not None else {}
+        # The form the save that ran last submitted, typed into or not.
+        ep.submitted_form = str(summary.get("submitted_form") or "")
         marked = {
             tuple(str(x) for x in m)
             for m in summary.get("contradicted_writes") or []
@@ -2402,7 +2531,7 @@ class TransducerV3Hooks:
                 label
                 and _norm_label(f_label) == label
                 and fits(w, place)
-                and not _value_is(v, w.value, _write_label(w))
+                and not _value_is(v, w.value, _unit_source(w))
                 for f_label, place, v, _view in legacy
             ):
                 w.contradicted, w.read_back, w.confirmed = True, False, False
@@ -2411,7 +2540,8 @@ class TransducerV3Hooks:
         # write's control: a value none of those writes holds stands against
         # each of them.
         for f_label, place, v, _view in legacy:
-            if _norm_label(f_label) or not _norm_text(v) or place == _TEXT:
+            # An empty one too: ``""`` is no saved write's value.
+            if _norm_label(f_label) or place == _TEXT:
                 continue
             unlabelled = [w for w in live if not _write_label(w) and fits(w, place)]
             if not any(_value_is(v, w.value) for w in unlabelled):
@@ -2642,9 +2772,7 @@ class TransducerV3Hooks:
         ep.plan_controls = []
         raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        for el in dom or []:
-            if isinstance(el, Mapping) and _field_key(el) and _shown_label(el):
-                ep.shown_labels[_field_key(el)] = _shown_label(el)
+        ep.screen_labels = self._screen_labels(observation)
         self._restore_writes(state, ep)
         pins = self._pins()
         ep.screen_off_record = False
@@ -2727,7 +2855,7 @@ class TransducerV3Hooks:
                 own = _reopened_writes(saved, control, shown_label)
                 for w in own:
                     shows.setdefault(id(w), set()).add(shown_value)
-                    if not _same_unit(shown_label, w.label or _write_label(w)):
+                    if not _same_unit(shown_label, _unit_source(w) or w.label):
                         unit_clash.add(id(w))
                 if own and not control[3]:
                     # A saved control reopened with no container is still in
@@ -2736,7 +2864,7 @@ class TransducerV3Hooks:
                 # A saved write's own control with no label of its own (one
                 # a plan named) is that write's field.
                 label = _unit_label(shown_label) or next(
-                    (_unit_label(w.label or _write_label(w)) for w in own), ""
+                    (_unit_label(_unit_source(w) or w.label) for w in own), ""
                 )
                 shown_fields.append((label, control[3], shown_value, ep.views))
                 norm = _norm_label(label)
@@ -2778,10 +2906,11 @@ class TransducerV3Hooks:
                 )
             ]
         else:
+            # Refused, or scoped to an older save: it clears nothing, but a
+            # value it shows that was not seen still stands against the save.
             kept = list(ep.reopened_fields)
-            seen = {_field_at(f) for f in kept}
-            shown_fields = [f for f in shown_fields if _field_at(f) not in seen]
-            text_fields = [f for f in text_fields if _field_at(f) not in seen]
+            shown_fields = _newly_shown(kept, shown_fields)
+            text_fields = _newly_shown(kept + shown_fields, text_fields)
         ep.reopened_fields = kept + shown_fields + text_fields
         for w in ep.writes:
             if w.superseded or not w.in_form or not w.value.strip():
@@ -2810,9 +2939,12 @@ class TransducerV3Hooks:
             shown = shows.get(id(w), set())
             label = _write_label(w)
             if (
-                (shown and not all(_value_is(v, w.value, label) for v in shown))
+                (
+                    shown
+                    and not all(_value_is(v, w.value, _unit_source(w)) for v in shown)
+                )
                 or id(w) in unit_clash
-                or _contradicts(raw_text, label, value)
+                or _contradicts(raw_text, _unit_source(w), value)
             ):
                 # Its own control, reopened, shows another value, or the
                 # record's text on this same screen shows its own field with
@@ -3006,15 +3138,13 @@ class TransducerV3Hooks:
             ]
         else:
             kept = list(ep.reopened_fields)
-            seen = {_field_at(k) for k in kept}
-            shown = [f for f in shown if _field_at(f) not in seen]
+            shown = _newly_shown(kept, shown)
         ep.reopened_fields = kept + shown
         for w in ep.writes:
             if w.superseded or w.off_record or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
-            label = _write_label(w)
             scoped = commit_ids is None or w.commit_index in commit_ids
-            if _contradicts(readback_text, label, w.value):
+            if _contradicts(readback_text, _unit_source(w), w.value):
                 # The record shows its own field with another value (``Notes:
                 # Rejected``): that is saved now, whatever scope the read-back
                 # names and whatever an earlier screen confirmed.
@@ -3248,17 +3378,25 @@ class TransducerV3Hooks:
         # A field saved in a known form, or in the form the latest save
         # submitted with nothing typed, is that form's: an empty ``Dose`` in
         # another form says nothing of it.
-        forms = {
-            w.container
+        # A later save of another form never scopes a field typed into one:
+        # the forms its own writes went to alone do. A control that reports
+        # no form is judged wherever it is.
+        typed = [
+            w
             for w in ep.writes
-            if w.in_form and not w.superseded and w.container and names(_write_label(w))
-        } | ({ep.submitted_form} if ep.submitted_form else set())
+            if w.in_form and not w.superseded and names(_write_label(w))
+        ]
+        forms = (
+            {w.container for w in typed if w.container}
+            if typed
+            else ({ep.submitted_form} if ep.submitted_form else set())
+        )
         groups: dict[tuple[str, str], list[tuple[str, str]]] = {
             ("", ""): _field_entries(text, exact)
         }
         for label, place, v, view in ep.reopened_fields:
             if names(label, view, place):
-                if not forms or place == _TEXT or place in forms:
+                if not forms or place in ("", _TEXT) or place in forms:
                     # Judged under the label it showed (``weight (Mg)``).
                     entry = (label or ob.label, v)
                     groups.setdefault((norm(label), place), []).append(entry)
