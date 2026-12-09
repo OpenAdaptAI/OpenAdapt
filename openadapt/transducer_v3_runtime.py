@@ -37,6 +37,7 @@ from openadapt.transducer_fields import (
     _LABEL_SEP,
     _VALUE,
     current_fields,
+    uri_spans,
 )
 from openadapt.transducer_form_batch import (
     FormFieldWrite,
@@ -192,8 +193,12 @@ def _submit_control(action: Any) -> tuple[str, str]:
 
 def _other_submit(a: tuple[str, str], b: tuple[str, str]) -> bool:
     """Two saves' submit controls (:func:`_submit_control`) are two: each
-    names a selector, or each a DOM id, and those differ."""
-    return any(x and y and x != y for x, y in zip(a, b))
+    names a DOM id and those differ, else each a selector and those differ.
+    One DOM id is one control however it is selected (``#save``,
+    ``[id=save]``)."""
+    if a[1] and b[1]:
+        return a[1] != b[1]
+    return bool(a[0] and b[0] and a[0] != b[0])
 
 
 def _ui_submit(action: Any) -> bool:
@@ -618,7 +623,12 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     out: list[tuple[str, str]] = []
     sep = r"[^\S\n]*[:=][^\S\n]*"
     pattern = rf"{_FIELD_START}({_label_pattern(label)})({sep}|[^\S\n]+){_VALUE}"
+    # Never a field inside a URL (``Link: https://example.test/item;
+    # version=2`` shows no ``version``).
+    uris = uri_spans(lines)
     for m in re.finditer(pattern, lines, re.I):
+        if any(a <= m.start(1) < b for a, b in uris):
+            continue
         value = m.group(3)
         if ":" not in m.group(2) and "=" not in m.group(2):
             # No separator: a value at all, not the rest of a longer label
@@ -3178,7 +3188,14 @@ class TransducerV3Hooks:
                 "type": summary.get("type"),
                 "raw_action": summary.get("raw_action"),
             }
-            ep.commit_submits[rec.commit_index] = _submit_control(logged)
+            # The one it logged (an outer plan's, its ``raw_action`` empty),
+            # else read from what it logged before that was kept.
+            control = summary.get("submit_control")
+            ep.commit_submits[rec.commit_index] = (
+                (str(control.get("selector") or ""), str(control.get("dom_id") or ""))
+                if isinstance(control, Mapping)
+                else _submit_control(logged)
+            )
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
                     seq = (
@@ -3757,8 +3774,14 @@ class TransducerV3Hooks:
                     and not all(_value_is(v, w.value, _unit_source(w)) for v in shown)
                 )
                 or id(w) in unit_clash
-                # The value as saved, its case kept (``5 Mg``).
-                or _contradicts(raw_text, _unit_source(w), _squash(w.value), siblings)
+                # The value as saved, its case kept (``5 Mg``), never what a
+                # history header shows (:func:`current_fields`).
+                or _contradicts(
+                    current_fields(raw_text),
+                    _unit_source(w),
+                    _squash(w.value),
+                    siblings,
+                )
             ):
                 # Its own control, reopened, shows another value, or the
                 # record's text on this same screen shows its own field with
@@ -3979,19 +4002,22 @@ class TransducerV3Hooks:
             kept = list(ep.reopened_fields)
             shown = _newly_shown(kept, shown)
         ep.reopened_fields = kept + shown
+        # What a history header shows on its line (``Status: Active |
+        # Previous: | Status: Inactive``) never contradicts the field.
+        current = current_fields(readback_text)
         for w in ep.writes:
             if w.superseded or w.off_record or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
             scoped = commit_ids is None or w.commit_index in commit_ids
             siblings = _sibling_labels(w, ep.writes)
-            if _contradicts(readback_text, _unit_source(w), w.value, siblings):
+            if _contradicts(current, _unit_source(w), w.value, siblings):
                 # The record shows its own field with another value (``Notes:
                 # Rejected``): that is saved now, whatever scope the read-back
                 # names and whatever an earlier screen confirmed.
                 w.confirmed = w.read_back = False
                 w.contradicted = True
             elif w.contradicted and not (
-                scoped and _read_back_own(w, readback_text, siblings)
+                scoped and _read_back_own(w, current, siblings)
             ):
                 # Only its own field showing it again clears what its own
                 # field showed; a value elsewhere on the page never does.

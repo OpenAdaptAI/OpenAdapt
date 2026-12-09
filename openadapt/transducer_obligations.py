@@ -23,18 +23,25 @@ from openadapt._evidence import (
     occurrences,
 )
 from openadapt.transducer_fields import (
+    _URI_SPAN,
     FIELD_PART,
     HISTORY_WORDS,
     history_header,
+    mask_uris,
     split_fields,
 )
 from openadapt.transducer_quantity import (
+    _PRODUCT,
+    _SPACED_JOIN,
     _bare,
     _is_unit,
     _norm_value,
+    _squash,
     _unit_as_compared,
     _unit_case_differs,
+    _unquoted,
     _value_unit,
+    quantity_count,
     unit_case_conflict,
     unit_label_key,
 )
@@ -324,8 +331,9 @@ def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
 
     kind = _evidence_kind(ob)
     labels = dict.fromkeys(m.group(1).strip() for m in _PAGE_LABEL_RE.finditer(text))
+    scanned = _label_scan_text(ob.expected_value, text)
     results = {
-        label: evaluate_field(ob.expected_value, text, label=label, kind=kind)
+        label: evaluate_field(ob.expected_value, scanned, label=label, kind=kind)
         for label in labels
     }
     prefix = _id_prefix(ob)
@@ -380,6 +388,14 @@ def _other_ids_with_prefix(ob: CompiledFieldObligation, text: str) -> bool:
     )
 
 
+def _label_scan_text(expected: str, text: str) -> str:
+    """``text`` as a label scan reads it: each URL masked (:func:`~openadapt.
+    transducer_fields.mask_uris`), so a label shown only inside one
+    (``Link: https://example.test/item;version=2``) is no field of its own,
+    unless ``expected`` is itself a URL."""
+    return text if _URI_SPAN.search(expected) else mask_uris(text)
+
+
 def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
     """True only when ``text`` proves the value (the shared strict matcher).
 
@@ -405,8 +421,9 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
         # The prompt's label ("date") would bind inside "Service date".
         whole = evaluate_field(ob.expected_value, text, kind=kind)
         return whole.verdict is Verdict.MATCH or _labelled_by_page(ob, text)
+    scanned = _label_scan_text(ob.expected_value, text)
     results = [
-        evaluate_field(ob.expected_value, text, label=label, kind=kind)
+        evaluate_field(ob.expected_value, scanned, label=label, kind=kind)
         for label in _bind_labels(ob) or [None]
     ]
     bound = {r.verdict for r in results if r.basis == "label"}
@@ -497,7 +514,8 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     for label in _bind_labels(ob):
         if _has_unit_note(label):
             continue  # the shared matcher binds a label in any case: ``(mg)``
-        result = evaluate_field(ob.expected_value, text, label=label)
+        scanned = _label_scan_text(ob.expected_value, text)
+        result = evaluate_field(ob.expected_value, scanned, label=label)
         if result.basis == "label":
             # Each value bound to the label, a unit's case kept (``\u2212123
             # Mg per shipment`` is not ``\u2212123 mg per shipment``), a unit
@@ -554,6 +572,13 @@ def _whole_line_value_matches(
     ``\u2212123 mg per shipment``, quoted or ending a sentence or not:
     :func:`~openadapt.transducer_quantity._unit_case_differs`)."""
 
+    if expected.strip() and not value.strip():
+        return False  # an empty field never shows a value
+    if not _bare(expected) and expected.strip():
+        # Punctuation alone (``.``, ``-``, ``/``): that, never ``""``.
+        return _unquoted(_squash(value)) == _unquoted(_squash(expected))
+    if _inside_quantity(expected, value):
+        return False  # ``\u20ac123.00%``, ``\u20ac123.00/kg``: another quantity
     if _unit_case_differs(value, expected) or unit_case_conflict(expected, value):
         # A unit in another case, in the whole line or in whatever part of
         # it a match below takes for the value (``\u2212123 Mg per shipment |
@@ -575,6 +600,20 @@ def _whole_line_value_matches(
         evaluate_field(expected, f"Field: {value}", label="Field").verdict
         is Verdict.MATCH
     )
+
+
+def _inside_quantity(expected: str, value: str) -> bool:
+    """``expected``, a quantity alone (``\u20ac123.00``, ``125.0 N``), shows in
+    ``value`` only inside a longer one (``\u20ac123.00%``, ``\u20ac123.00k``,
+    ``\u20ac123.00 / kg``, ``125.0 N\u00b7m``): a suffix or unit right after
+    it makes it another, whatever a looser match below would take."""
+    core = _bare(expected)
+    if not _value_unit(core)[1] or quantity_count(core, value):
+        return False
+    # Its own decimals (``$5.00`` for ``$5``) are the same amount, as the
+    # matcher below reads it.
+    suffix = rf"(?=[\w%/\u00b5\u03bc\u03a9]|{_PRODUCT}|{_SPACED_JOIN})"
+    return bool(re.search(re.escape(core) + suffix, _squash(value), re.I))
 
 
 def _other_unit(expected: str, value: str, units: Collection[str]) -> bool:

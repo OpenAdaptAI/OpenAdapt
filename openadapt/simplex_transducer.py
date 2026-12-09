@@ -54,6 +54,7 @@ from openadapt.transducer_v3_runtime import (
     _PLAN_SUBMIT_TYPES,
     TransducerV3Hooks,
     _plan_submit,
+    _submit_control,
     canonical_plan,
     observation_state_prefix,
     with_screen_flags,
@@ -477,6 +478,11 @@ def _quantize_coord(val: Any) -> Any:
     return int(f // 40)
 
 
+#: What a ``raw_action`` carries beside its target: its kind, its commit
+#: flag and its point, none of which names what a click hits.
+_RAW_ENVELOPE_KEYS = frozenset({"type", "is_commit", "x", "y"})
+
+
 def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     """Compute a deterministic content fingerprint for a commit action."""
     raw = _action_raw_dict(action)
@@ -492,7 +498,10 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     # ``form_plan``, empty or not, never stands for its target (``x``/``y``).
     plan_keys = {"form_plan", *(("type", *_PLAN_KEYS) if is_plan else ())}
     filtered_raw: dict[str, Any] = {}
-    for k, v in raw.items():
+    # A plan is its one plan (:func:`canonical_plan`) and its own fields,
+    # never its ``raw_action``'s envelope (``is_commit``), so a plan given
+    # with ``raw_action={}`` or none is one commit.
+    for k, v in ({} if is_plan else raw).items():
         if k in _VOLATILE_FINGERPRINT_KEYS or k in plan_keys:
             continue
         if k in ("x", "y"):
@@ -543,7 +552,13 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
             "entities",
             "form_plan",
         )
-    ) or bool({k for k in filtered_raw if k not in ("is_commit", "x", "y")})
+    ) or any(
+        # A raw target (``selector``, ``dom_id``, ``text``), never its
+        # envelope (``type``, ``is_commit``) or an empty value, stands for
+        # the point a click hits.
+        k not in _RAW_ENVELOPE_KEYS and v not in (None, "", {}, [])
+        for k, v in filtered_raw.items()
+    )
     if not has_semantic_payload:
         x = _extract_attr_or_key(action, "x", None)
         y = _extract_attr_or_key(action, "y", None)
@@ -4866,6 +4881,13 @@ class SimplexTransducer:
                 # of this commit logged.
                 safe_summary["submitted_form"] = self.vault.redact(
                     self._v3.submitted_form(state)
+                )
+                # The control it submitted on, however the action carried it
+                # (an outer plan's, its ``raw_action`` empty), so a restart
+                # tells ``#save-draft`` from ``#publish``.
+                selector, dom_id = _submit_control(action)
+                safe_summary["submit_control"] = self.vault.redact(
+                    {"selector": selector, "dom_id": dom_id}
                 )
                 # A Save two forms share, typed values or not: a restart
                 # never verifies it either, until another form's own Save

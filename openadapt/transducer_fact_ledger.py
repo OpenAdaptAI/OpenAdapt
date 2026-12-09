@@ -561,13 +561,18 @@ def submit_control_key(action: Any) -> str:
     for a fill-and-submit, the submit control its plan names
     (:func:`~openadapt.transducer_v3_runtime._plan_submit`), so a plan sent
     to ``#save-draft`` and one sent to ``#publish`` are two controls,
-    whichever plan kind sends it (``fill_form`` or ``form_plan``). A
+    whichever plan kind sends it (``fill_form`` or ``form_plan``), and a
+    DOM id the plan names its one control, whatever selector reaches it. A
     selector or DOM id keeps its case (``#save`` is not ``#SAVE``)."""
     kind = _get(action, "type", "")
     kind = str(getattr(kind, "value", kind) or "").strip().lower()
     selector, dom_id = _plan_submit(action)
-    if selector or dom_id:
-        return f"submit={selector}|dom_id={dom_id}|type=fill_form"
+    if dom_id:
+        # One DOM id is one control however it is selected (``#save``,
+        # ``[id=save]``).
+        return f"dom_id={dom_id}|type=fill_form"
+    if selector:
+        return f"submit={selector}|dom_id=|type=fill_form"
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     for name in ("target_node_id", "selector", "target_name", "control", "field"):

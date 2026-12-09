@@ -11132,3 +11132,232 @@ def test_r33_a_shadowed_flat_field_is_never_submitted_text() -> None:
     latch.latch_now("k", plan("-5"), step_index=1, commit_index=1)
     assert latch.match("k", plan("+5")) is None
     assert latch.match("k", plan("-5")) is not None
+
+
+# -- one submit control per DOM id, URLs never a field, a quantity's suffix and
+# an empty field never proving its value, spaced unit operators, one WAL
+# fingerprint and submit control for a plan however given and across a
+# restart, history never contradicting, an en-dash sign and one signed
+# currency amount (Codex R34) --
+
+
+def _r34_plan(submit: str, dom_id: str = "", where: str = "raw") -> dict[str, Any]:
+    plan = {"fields": [{"selector": "#s", "name": "Status", "value": "Active"}],
+            "submit_selector": submit, "submit_dom_id": dom_id}  # fmt: skip
+    if where == "outer":
+        return {"type": "fill_form", "is_commit": True, "raw_action": {},
+                "form_plan": plan}  # fmt: skip
+    return {"type": "fill_form", "is_commit": True, "raw_action": {"form_plan": plan}}
+
+
+def _r34_screen(value: str) -> dict[str, Any]:
+    buttons = [{"selector": s, "tag": "button", "text": t, "id": s.strip("#")}
+               for s, t in (("#save", "Save"), ("#save-draft", "Save draft"),
+                            ("#publish", "Publish"))]  # fmt: skip
+    return _screen(_input("#s", "Status", value), *buttons)
+
+
+def test_r34_one_dom_id_is_one_submit_control_whatever_its_selector() -> None:
+    from openadapt.transducer_fact_ledger import submit_control_key
+    from openadapt.transducer_v3_runtime import _other_submit
+
+    assert not _other_submit(("#save", "save"), ("[id=save]", "save"))
+    assert _other_submit(("#save", "save"), ("#save", "publish"))
+    assert _other_submit(("#save", ""), ("#publish", ""))
+    assert not _other_submit(("#save", "save"), ("#save", ""))
+    a = submit_control_key(_r34_plan("#save", "save"))
+    assert a == submit_control_key(_r34_plan("[id=save]", "save"))
+    assert a != submit_control_key(_r34_plan("#save", "publish"))
+    assert submit_control_key(_r34_plan("#save")) != submit_control_key(
+        _r34_plan("#publish")
+    )
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save", "save")] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r34-dom-id"
+    tr.act(_r34_screen(""), _task(name))  # save via #save
+    tr.act(_r34_screen("Active"), _task(name))
+    found = tr._v3.duplicate_of(
+        tr.get_state("r", name),
+        _task(name),
+        _r34_plan("[id=save]", "save"),
+        _r34_screen("Active"),
+    )
+    assert found is not None
+
+
+def test_r34_a_urls_parameter_never_verifies_an_absent_field() -> None:
+    line = "Link: https://example.test/item;version=2"
+    assert not _r32_proven("Version", "2", line)
+    assert not _r32_read_back("Version", "2", line)
+    assert _r32_proven("Version", "2", f"Version: 2 | {line}")
+    assert _r32_read_back("Version", "2", f"Version: 2 | {line}")
+    url = "https://example.test/item;version=2"
+    assert _r32_proven("Link", url, line)
+    assert _r32_read_back("Link", url, line)
+
+
+@pytest.mark.parametrize("shown", ["€123.00%", "€123.00k", "€123.00/kg",
+                                   "€123.00 / kg"])  # fmt: skip
+def test_r34_an_amount_with_a_suffix_never_proves_the_amount(shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not _r32_proven("Total", "€123.00", f"Total: {shown}")
+    assert not field_value_matches("€123.00", shown)
+    assert _r32_proven("Total", "€123.00", "Total: €123.00")
+
+
+@pytest.mark.parametrize("expected", [".", "-", "/"])
+def test_r34_an_empty_field_never_proves_a_punctuation_value(expected: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not _r32_proven("Delimiter", expected, "Delimiter:")
+    assert not field_value_matches(expected, "")
+    assert not field_value_matches(expected, "x")
+    assert field_value_matches(expected, expected)
+    assert _r32_proven("Delimiter", expected, f"Delimiter: {expected}")
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("125.0 N", "125.0 N · m"), ("€123.00", "€123.00 / kg"),
+     ("125.0 N", "125.0 N * s"), ("5 mg", "5 mg / day"), ("€5", "€5 / month")],
+)  # fmt: skip
+def test_r34_a_spaced_unit_operator_still_joins_the_unit(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes(value, [shown])
+    assert not _r32_read_back("Other", value, f"Note: {shown}")
+    assert value_in_confirmed_writes(value, [value])
+
+
+@pytest.mark.parametrize("prose", ["125.0 N / next line", "125.0 N / other",
+                                   "125.0 N · oral", "125.0 N • Route: x"])  # fmt: skip
+def test_r34_a_spaced_slash_before_prose_ends_the_quantity(prose: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert value_in_confirmed_writes("125.0 N", [prose])
+
+
+def test_r34_an_empty_raw_action_never_changes_a_plans_fingerprint() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    plan = {"fields": [{"selector": "#a", "name": "Dose", "value": "5"}],
+            "submit_selector": "Save"}  # fmt: skip
+    flat = {"type": "fill_form", "is_commit": True, **plan}
+    assert _commit_fingerprint(flat) == _commit_fingerprint({**flat, "raw_action": {}})
+    other = {**flat, "fields": [{"selector": "#a", "name": "Dose", "value": "7"}]}
+    assert _commit_fingerprint(flat) != _commit_fingerprint(other)
+
+
+def test_r34_a_raw_type_never_hides_a_clicks_point() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    def click(x: int) -> dict[str, Any]:
+        raw = {"type": "click", "is_commit": True, "form_plan": {}}
+        return {"type": "click", "raw_action": raw, "x": x, "y": 120}
+
+    assert _commit_fingerprint(click(120)) != _commit_fingerprint(click(800))
+    assert _commit_fingerprint(click(120)) == _commit_fingerprint(click(125))
+
+
+def test_r34_a_restart_keeps_an_outer_plans_submit_control(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    for second, duplicate in (("#publish", False), ("#save-draft", True)):
+        wal = tmp_path / f"wal-{second.strip('#')}.jsonl"
+        pinned, name = {"name": "Delta Co"}, f"r34-restart-{second}"
+        config = SupervisorConfig(require_fresh_view_for_saves=False)
+        first = SimplexTransducer(
+            _Agent([_r34_plan("#save-draft", where="outer")]),
+            pinned=pinned, config=config, wal=WriteAheadSagaLog(wal),
+        )  # fmt: skip
+        first.act(_r34_screen(""), _task(name))  # save, then the crash
+        again = SimplexTransducer(
+            _Agent([{"type": "click"}] * 3),
+            pinned=pinned, config=config, wal=WriteAheadSagaLog(wal),
+        )  # fmt: skip
+        again.act(_r34_screen("Active"), _task(name))
+        found = again._v3.duplicate_of(
+            again.get_state("r", name),
+            _task(name),
+            _r34_plan(second, where="outer"),
+            _r34_screen("Active"),
+        )
+        assert (found is not None) is duplicate, second
+
+
+def test_r34_history_never_contradicts_the_current_value() -> None:
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save")] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r34-history"
+    tr.act(_r34_screen(""), _task(name))  # save
+    state = tr.get_state("r", name)
+    text = "Name: Delta Co\nStatus: Active | Previous: | Status: Inactive"
+    tr._v3.mark_read_back(state, text)
+    (w,) = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert w.read_back and not w.contradicted
+    tr._v3.mark_read_back(state, "Name: Delta Co\nStatus: Inactive")
+    assert w.contradicted and not w.read_back
+    assert _r32_read_back("Status", "Active", "Status: Active | Previous: | Status: X")
+
+
+def test_r34_an_en_dash_apart_from_its_number_is_its_sign() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("123.00 €", ["– 123.00 €"])
+    assert not _r32_read_back("Total", "123.00 €", "Other: – 123.00 €")
+    assert value_in_confirmed_writes("123.00 €", ["Total — 123.00 €"])
+
+
+@pytest.mark.parametrize("shown", ["€-123.00", "−€123.00", "€−123.00",
+                                   "–€123.00"])  # fmt: skip
+def test_r34_a_signed_amount_reads_one_way(shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_quantity import _norm_value, quantity_count
+
+    assert field_value_matches("-€123.00", shown)
+    assert quantity_count("-€123.00", shown) == 1
+    assert quantity_count(shown, "Total: -€123.00") == 1
+    assert _norm_value(shown) == _norm_value("-€123.00")
+    assert not field_value_matches("€123.00", shown)
+    assert quantity_count("€123.00", shown) == 0
+
+
+@pytest.mark.parametrize(("expected", "shown"), [("$5", "$5.00"), ("€123", "€123.00")])
+def test_r34_an_amounts_own_decimals_still_match(expected: str, shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert field_value_matches(expected, shown)
+
+
+def test_r34_entry_points_refuse_the_repros(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    def diff(label: str, value: str, line: str) -> bool:
+        ob = CompiledFieldObligation("write:x", "write", label, value)
+        text = f"Name: Delta Co\n{line}"
+        return diff_readback_against_obligations([ob], text).all_verified
+
+    assert not diff("Version", "2", "Link: https://example.test/item;version=2")
+    assert not diff("Total", "€123.00", "Total: €123.00%")
+    assert not diff("Delimiter", ".", "Delimiter:")
+    assert diff("Total", "€123.00", "Total: €123.00")
+    wal = WriteAheadSagaLog(tmp_path / "wal.jsonl")
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save", "save"), _r34_plan("[id=save]", "save")]
+               + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=wal,
+    )  # fmt: skip
+    for value in ("", "Active", "Active", "Active"):
+        tr.act(_r34_screen(value), _task("r34-act"))
+    assert len(wal.commits_for("r", "r34-act")) == 1

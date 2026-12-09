@@ -132,12 +132,18 @@ _NUMBER = re.compile(_QUANTITY_NUMBER)
 
 #: Where a quantity found in running text may start: never inside a longer
 #: number or word, nor after a sign, a space apart or not, thousands
-#: separator or fraction bar (``-123 Mg``, ``\u2212 123 Mg``, ``\u00b1123
-#: Mg``, ``1,123 Mg``, ``1/123 Mg``), each of which makes it another
+#: separator or fraction bar (``-123 Mg``, ``\u2212 123 Mg``, ``\u2013 123
+#: Mg``, ``\u00b1123 Mg``, ``1,123 Mg``, ``1/123 Mg``), each of which makes it another
 #: quantity. A comma after a word is a list's (``123 Mg,123 Mg``), never a
 #: thousands separator.
+#: A sign that stays its number's a space apart (``\u2212 123``, ``\u2013
+#: 123``): :data:`_SIGN` but for an em dash, which a space apart is prose's
+#: (``Total \u2014 123.00 \u20ac``).
+_SPACED_SIGN = "[-+\u2212\u2013\u00b1]"
+
 _QUANTITY_START = (
-    r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)(?<![+\-\u2212\u00b1][^\S\n])"
+    r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
+    rf"(?<!{_SPACED_SIGN}[^\S\n])"
 )
 
 #: A currency sign, and a character a unit is spelled with.
@@ -149,12 +155,29 @@ _UNIT_CHAR = rf"(?:[^\W\d_]|[%\u00b0{_CURRENCY}])"
 _PRODUCT = "[\u00b7\u22c5\u2022*\u00d7]"
 _UNIT_JOIN = f"(?:/|{_PRODUCT})"
 
+
+def _unit_alternation() -> str:
+    """Every unit (:data:`_UNITS`, :data:`_SI_UNITS`) as one pattern, in any
+    case but a word's own spelling (:data:`_NOT_SI_UNITS`: ``as``, never
+    ``As``), longest first, never the start of a longer word."""
+    units = sorted({*_UNITS, *_SI_UNITS}, key=lambda u: (-len(u), u))
+    words = sorted(_NOT_SI_UNITS - set(_UNITS), key=lambda u: (-len(u), u))
+    alt, no = ("|".join(map(re.escape, group)) for group in (units, words))
+    return rf"(?!(?-i:{no})(?!\w))(?i:{alt})(?![\w\u00b5\u03bc\u03a9])"
+
+
+#: A bar or product a space apart, then a unit (``125.0 N \u00b7 m``,
+#: ``\u20ac123.00 / kg``, ``5 mg / day``): the quantity before it is part of
+#: a compound one. Prose after a bar or a bullet (``125.0 N / next line``,
+#: ``5 mg \u2022 Route: oral``) is none.
+_SPACED_JOIN = rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*{_unit_alternation()}"
+
 #: Where a quantity found in running text ends, after its unit: never inside
 #: a longer or compound unit (``123 Mg/kg``, ``125.0 N\u00b7m``, ``123
 #: Mg-h``, ``123 Mg.m``), though a sentence may end right after it (``123
 #: Mg.``), or a footnote mark (``123 Mg*``). The page's read-back and the
 #: count of the task's mentions both end it here.
-_QUANTITY_END = rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w)"
+_QUANTITY_END = rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w|{_SPACED_JOIN})"
 
 #: A whole unit, a compound one whole however many parts it has, joined by
 #: bars or products (``Mg/kg/day``, ``N\u00b7m``, ``kW*h``).
@@ -174,11 +197,13 @@ _EMBEDDED_QUANTITY = re.compile(
 #: ``\u2212\u20ac123.00``, ``-$5``), its sign before or after the currency
 #: sign part of it and its number read whole (``$1,123.00``, ``\u20ac123.005``),
 #: nothing after it that scales it or makes it a rate or product
-#: (``\u20ac123.00k``, ``\u20ac123.00/kg``, ``\u20ac123.00\u00b7kg``,
-#: ``\u20ac123.00%``): ``\u20ac123.00`` is never inside any of them.
+#: (``\u20ac123.00k``, ``\u20ac123.00/kg``, ``\u20ac123.00 / kg``,
+#: ``\u20ac123.00\u00b7kg``, ``\u20ac123.00%``): ``\u20ac123.00`` is never
+#: inside any of them.
 _PREFIX_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
-    rf"({_QUANTITY_NUMBER})(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d)"
+    rf"({_QUANTITY_NUMBER})"
+    rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN})"
 )
 
 
@@ -194,8 +219,13 @@ def _is_unit(unit: str) -> bool:
 
 def _prefix_amount(match: re.Match[str]) -> str:
     """A currency amount (:data:`_PREFIX_QUANTITY`) as amounts compare: its
-    sign, its currency sign and its number (``\u2212\u20ac123.00``)."""
+    sign, before or after its currency sign, first and a minus one way, then
+    its currency sign and its number (``\u20ac\u2212123.00``,
+    ``\u2013\u20ac123.00`` and ``-\u20ac123.00`` all read ``-\u20ac123.00``)."""
     sign, currency, number = match.groups()
+    if not sign and re.match(_SIGN, number):
+        sign, number = number[0], number[1:]
+    sign = re.sub("[\u2212\u2013\u2014]", "-", sign)
     return f"{sign}{currency}{_number_as_compared(number)}"
 
 

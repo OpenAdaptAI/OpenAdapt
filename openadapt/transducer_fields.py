@@ -136,9 +136,23 @@ _FIELD_BREAK = re.compile(rf"[^\S\n]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re
 _URI_SPAN = re.compile(_URI_TOKEN, re.I)
 
 
+def uri_spans(text: str) -> list[tuple[int, int]]:
+    """Where each URI token in ``text`` starts and ends (:data:`_URI_TOKEN`):
+    nothing inside one is a field's start (``https://example.test/item;
+    version=2`` shows no ``version``)."""
+    return [m.span() for m in _URI_SPAN.finditer(text)]
+
+
+def mask_uris(text: str) -> str:
+    """``text`` with each URI token in it (:func:`uri_spans`) masked, one
+    ``_`` for each character, so a label scan finds no field inside one:
+    ``Link: https://example.test/item;version=2`` shows ``Link`` alone."""
+    return _URI_SPAN.sub(lambda m: "_" * len(m.group()), text)
+
+
 def _field_spans(line: str) -> list[tuple[int, int]]:
     """Where each field of ``line`` starts and ends (:func:`split_fields`)."""
-    uris = [m.span() for m in _URI_SPAN.finditer(line)]
+    uris = uri_spans(line)
     spans, at = [], 0
     for m in _FIELD_BREAK.finditer(line):
         if m.start() < at or any(a <= m.start() < b for a, b in uris):
