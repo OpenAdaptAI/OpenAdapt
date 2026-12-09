@@ -226,7 +226,7 @@ def test_two_keys_in_one_vault_each_keep_their_own_binding(tmp_path: Path):
         keys.key_dir(home).mkdir(parents=True)
         _pem(home).symlink_to(pem)
         load_or_create_private_key(home, demo=False)
-        assert (vault / f"{name}.role.json").exists()
+        assert (vault / keys.role_record_name(name)).exists()
     assert not (vault / "ed25519.role.json").exists()
     other = tmp_path / "other"
     keys.key_dir(other).mkdir(parents=True)
@@ -240,7 +240,7 @@ def test_two_keys_in_one_vault_each_keep_their_own_binding(tmp_path: Path):
 def test_a_file_signer_reads_its_own_pem_role_record(tmp_path: Path):
     key = keys.Ed25519PrivateKey.generate()
     pem = _write_pem(tmp_path / "vault" / "key_a.pem", key)
-    (pem.parent / "key_a.pem.role.json").write_text(
+    (pem.parent / keys.role_record_name("key_a.pem")).write_text(
         json.dumps({"public_key_hex": _hex(key), "demo": True}), "ascii"
     )
     _refused(f"file:{pem}", tmp_path / "seal")

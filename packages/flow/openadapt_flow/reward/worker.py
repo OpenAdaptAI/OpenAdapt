@@ -57,6 +57,7 @@ from openadapt_flow.execute.keys import (
     sign_role_binding,
     verify_role_binding,
 )
+from openadapt_flow.execute.keys import key_dir as key_dir_of
 from openadapt_flow.reward.models import (
     EpisodeDescriptorV1,
     IdentityError,
@@ -358,9 +359,16 @@ class RewardWorker:
         # from it, so a worker with another data dir sharing it can never
         # give the key the other role; and in the same issuer archive Execute
         # keeps, so an envelope signed by a key since replaced still verifies
-        # under its recorded role.
+        # under its recorded role. This worker's own slots, and through them
+        # its issuer archive, are checked before anything is written, even
+        # when the key lives elsewhere.
         self._key: Ed25519PrivateKey = load_or_create_private_key(
-            self.key_dir, demo=self.synthetic_app
+            self.key_dir,
+            demo=self.synthetic_app,
+            extra_key_dirs=(
+                key_dir_of(self.data_dir),
+                key_dir_of(self.data_dir / DEMO_KEY_DIR),
+            ),
         )
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())

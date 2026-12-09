@@ -161,10 +161,15 @@ def resolve_signer(
 
 def _open_signer(
     spec: Optional[str], *, home: Path, env: Mapping[str, str]
-) -> tuple[SealSigner, tuple[Path, ...]]:
-    """The key ``spec`` names, and the key directories it was read from."""
+) -> tuple[SealSigner, tuple[tuple[Path, str], ...]]:
+    """The key ``spec`` names, and each key directory it was read from with
+    the key file's name there, whose own role record is read too."""
     if spec is None or spec == "generated":
-        from openadapt_flow.execute.keys import key_dir, load_or_create_private_key
+        from openadapt_flow.execute.keys import (
+            _KEY_NAME,
+            key_dir,
+            load_or_create_private_key,
+        )
 
         try:  # every directory _check_role reads, checked before binding
             key = load_or_create_private_key(
@@ -172,7 +177,7 @@ def _open_signer(
             )
         except (OSError, ValueError) as exc:
             raise KeyUnavailable("key_role_conflict", str(exc)) from exc
-        return SoftwareSigner(key, "generated"), (key_dir(home),)
+        return SoftwareSigner(key, "generated"), ((key_dir(home), _KEY_NAME),)
     kind, sep, rest = spec.partition(":")
     if not sep or not rest:
         raise KeyUnavailable(
@@ -194,7 +199,8 @@ def _open_signer(
             raise KeyUnavailable(
                 "key_unavailable", f"{named} is not a readable PEM private key ({exc})"
             ) from exc
-        return _file_signer(real, env, label=str(named)), (real.parent, logical.parent)
+        signer = _file_signer(real, env, label=str(named))
+        return signer, ((real.parent, real.name), (logical.parent, logical.name))
     if kind == "keychain":
         return _keychain_signer(rest), ()
     if kind == "pkcs11":
@@ -215,23 +221,25 @@ def _home_key_dirs(home: Path) -> tuple[Path, Path]:
 
 
 def _check_role(
-    signer: SealSigner, *, home: Path, key_dirs: tuple[Path, ...] = ()
+    signer: SealSigner, *, home: Path, key_dirs: tuple[tuple[Path, str], ...] = ()
 ) -> None:
     """Refuse ``signer``'s key as the Seal key when it is a demo key, by
     the check :func:`openadapt_flow.execute.keys.bind_key_role` makes, but
     writing nothing, so a key file in a read-only directory still opens.
-    Each of ``key_dirs`` is checked as a generated key's directory would
-    be, and so are the Seal home's own and demo key directories, whatever
+    Each of ``key_dirs`` (a directory and the key file's name in it, whose
+    own role record is read beside the directory's) is checked as a
+    generated key's directory would be, and so are the Seal home's own and demo key directories, whatever
     the source: the demo key provisioned again as a file or keychain item,
     or a key the home binds as demo, is refused."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    from openadapt_flow.execute.keys import check_key_role
+    from openadapt_flow.execute.keys import _KEY_NAME, check_key_role
 
+    home_dirs = tuple((one, _KEY_NAME) for one in _home_key_dirs(home))
     try:
         public = Ed25519PublicKey.from_public_bytes(signer.public_raw())
-        for directory in dict.fromkeys((*key_dirs, *_home_key_dirs(home))):
-            check_key_role(public, demo=False, key_dir=directory)
+        for directory, pem_name in dict.fromkeys((*key_dirs, *home_dirs)):
+            check_key_role(public, demo=False, key_dir=directory, pem_name=pem_name)
     except (OSError, ValueError) as exc:
         raise KeyUnavailable("key_role_conflict", str(exc)) from exc
 
