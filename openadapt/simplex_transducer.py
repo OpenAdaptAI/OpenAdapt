@@ -517,6 +517,12 @@ _OUTER_TARGET_KEYS = (
 _TARGET_KEYS = _RAW_TARGET_KEYS | {"target_role", "role"}
 
 
+#: What a flat action (no ``raw_action``) carries about itself rather than
+#: what it hits: its ``type``, which the fingerprint reads apart, its
+#: ``is_commit`` flag and an empty ``raw_action``.
+_ENVELOPE_KEYS = frozenset({"type", "is_commit", "raw_action"})
+
+
 def _blank_none(value: Any) -> Any:
     """``value``, or ``None`` for a blank string: an empty target
     (``target_name: ""``) is one never given."""
@@ -526,6 +532,11 @@ def _blank_none(value: Any) -> Any:
 def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     """Compute a deterministic content fingerprint for a commit action."""
     raw = _action_raw_dict(action)
+    nested = _extract_attr_or_key(action, "raw_action", None)
+    if isinstance(action, Mapping) and not (isinstance(nested, Mapping) and nested):
+        # A flat action, with ``raw_action={}`` or none, is one action: its
+        # own fields but its envelope (``type``, ``is_commit``).
+        raw = {k: v for k, v in action.items() if k not in _ENVELOPE_KEYS}
     explicit = _extract_attr_or_key(action, "idempotency_key", None) or raw.get(
         "idempotency_key"
     )

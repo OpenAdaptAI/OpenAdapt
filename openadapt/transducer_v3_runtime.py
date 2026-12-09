@@ -86,10 +86,12 @@ from openadapt.transducer_quantity import (
     _unit_case_differs,
     _unquoted,
     _value_unit,
+    has_own_url,
     has_quantity,
     has_url,
     quantity_count,
     same_amount,
+    same_money,
     unit_label_key,
     url_key,
     url_text_count,
@@ -733,6 +735,8 @@ def _values_equal_or_same_date(expected: str, observed: str, label: str = "") ->
         return True
     if same_amount(observed, expected):
         return True  # its own decimals: ``$5.00`` is ``$5``, never ``$5.00%``
+    if same_money(observed, expected):
+        return True  # one currency spelled two ways: ``\u20ac5.00`` is ``5.00 EUR``
     if _norm_value(_bare(observed)) == _norm_value(_bare(expected)):
         return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     return (
@@ -961,7 +965,10 @@ def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
     Echo Co`` when ``Delta Co`` is pinned): it is another record's screen,
     not one that merely omits the identity. A screen that also names the
     pinned record (``Name: Echo Co`` beside ``Name: Delta Co``) still names
-    another: which record it saves is not known."""
+    another: which record it saves is not known. History is never read, as
+    :func:`_shows_pins` reads none (``History:`` then ``  Ref:
+    urn:example:abc``, ``Previous Name: Echo Co``)."""
+    text = without_history_fields(current_fields(text))
     return any(
         _norm_text(v) and not _is_pin(v, str(value))
         for key, value in pins.items()
@@ -1072,7 +1079,7 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     )
     if len(value) < _MIN_VERBATIM_CHARS:
         return False
-    if has_url(w.value):
+    if has_own_url(w.value):
         # Each URL in it stands alone, never inside another's query
         # (``?next=https://other.test``), its path, query and fragment in
         # their own case (``https://a.test/Case`` is not ``https://a.test/case``).
@@ -1111,7 +1118,9 @@ def _without_fields_naming(text: str, label: str) -> str:
     words (``Previous Notes:``, ``Notes history:``, ``Previous_Notes:``),
     value and all: one alone on its line takes the lines below it, up to a
     blank line or another ``Label:`` (``Previous Notes:`` then ``Ships
-    Monday``)."""
+    Monday``), its first value line past any blank lines, as
+    :func:`~openadapt.transducer_fields.without_history_fields` reads one
+    (``Previous Notes:``, a blank line, then ``Ships Monday``)."""
     # An underscore parts words as a space does (``Previous_Notes``).
     words = (
         rf"[^\S\n]*[^\n\r|;,:=]*?(?<![^\W_]){_label_pattern(label)}(?![^\W_])"
@@ -1120,11 +1129,17 @@ def _without_fields_naming(text: str, label: str) -> str:
     # A value line below a history label alone on its line: up to a blank
     # line or another ``Label:``.
     below = re.compile(rf"[^\S\n]*[\n\r](?!{_LABEL_AHEAD})[^\S\n]*\S[^\n\r]*", re.I)
+    # A label with no value: its value is the next non-empty line.
+    first = re.compile(
+        rf"(?:[^\S\n]*[\n\r])+(?!{_LABEL_AHEAD})[^\S\n]*\S[^\n\r]*", re.I
+    )
     out, at = [], 0
     for m in re.finditer(rf"{_FIELD_START}{words}[^\S\n]*[:=]{_VALUE}", text, re.I):
         if m.start() < at:
             continue
         end = m.end()
+        if not m.group(1).strip() and (line := first.match(text, end)):
+            end = line.end()
         # Its value may go on below, inline value or not (``Previous Notes:
         # Prior entry`` then ``  Ships Monday``).
         while line := below.match(text, end):

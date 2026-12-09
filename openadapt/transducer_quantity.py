@@ -209,14 +209,15 @@ def _unit_alternation() -> str:
 #: concentration, its denominator a leading decimal, a fraction or neither
 #: (``5 mg / .5 L``, ``123 mg / 1/2 L``), in thousands groups (``123 mg /
 #: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``), its unit
-#: any ISO 4217 code too (``5 EUR / 100 KWD``). Prose after a bar or a
-#: bullet (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg /
-#: 100 patients``) is none.
+#: any ISO 4217 code too (``5 EUR / 100 KWD``), or an amount after its
+#: currency sign (``12.00 EUR / $100``). Prose after a bar or a bullet
+#: (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg / 100
+#: patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
     r"|\d+(?:[.,]\d+)?|\.\d+)"
     rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?(?:{_unit_alternation()}"
-    rf"|{_CODES}(?![^\W\d_]))"
+    rf"|{_CODES}(?![^\W\d_]))|[{_CURRENCY}][^\S\n]*\.?\d)"
 )
 
 #: Where a quantity found in running text ends, after its unit: never inside
@@ -397,7 +398,10 @@ def amount_in_other_unit(value: str, text: str) -> bool:
         return False
     sign, currency, number = _amount_parts(m)
     worth = _amount_of(f"{sign}{number}")
-    return any(u != currency and _amount_of(n) == worth for n, u in _quantities(text))
+    return any(
+        _currency_code(u) != _currency_code(currency) and _amount_of(n) == worth
+        for n, u in _quantities(text)
+    )
 
 
 def _number_as_compared(number: str) -> str:
@@ -443,13 +447,42 @@ def _value_unit(text: str) -> tuple[str, str]:
     return "", ""
 
 
+#: The ISO 4217 code a currency sign stands for where only one currency
+#: spells it (``\u20ac``, ``\u00a3``): ``$`` and ``\u00a5`` each stand for
+#: several (``USD``, ``CAD``, ``AUD``; ``JPY``, ``CNY``), so they stay as
+#: they are and never match a code.
+_SIGN_CODES = {"\u20ac": "EUR", "\u00a3": "GBP"}
+
+
+def _currency_code(unit: str) -> str:
+    """``unit``, a currency sign or code, as currencies compare: a sign one
+    currency alone spells as its code (:data:`_SIGN_CODES`: ``\u20ac`` is
+    ``EUR``), any other as it is."""
+    return _SIGN_CODES.get(unit, unit)
+
+
 def currency_of(text: str) -> str:
     """The currency of a value that is an amount alone, its sign or ISO 4217
     code before or after its number (``$`` of ``$5.00``, ``EUR`` of ``5.00
-    EUR`` and ``EUR 5.00``, ``\u20ac`` of ``5 \u20ac``), as it is spelled;
-    else ``""``."""
+    EUR``, ``EUR 5.00``, ``\u20ac5.00`` and ``5 \u20ac``), as currencies
+    compare (:func:`_currency_code`); else ``""``."""
     unit = _value_unit(text)[1]
-    return unit if unit in _CURRENCY_CODES or (unit and unit in _CURRENCY) else ""
+    if unit in _CURRENCY_CODES or (unit and unit in _CURRENCY):
+        return _currency_code(unit)
+    return ""
+
+
+def same_money(shown: str, value: str) -> bool:
+    """``shown`` and ``value`` are each an amount alone of one currency
+    (:func:`currency_of`) and one worth, however each spells it:
+    ``\u20ac5.00`` is ``5.00 EUR``, never ``$5.00`` or ``USD 5.00``."""
+    (a, unit_a), (b, unit_b) = (_value_unit(_bare(t)) for t in (shown, value))
+    want = currency_of(_bare(value))
+    return (
+        bool(want and unit_a and unit_b)
+        and currency_of(_bare(shown)) == want
+        and _amount_of(a) == _amount_of(b)
+    )
 
 
 def _amount(text: str) -> str:
@@ -585,6 +618,9 @@ def urls_shown(value: str, text: str) -> bool:
         if token[len(bare) : len(bare) + 1] == "." and bare.endswith(_QUERY_ENDS):
             bare += "."  # a query's own value (``?op=.``), no sentence's end
         shown.add(url_as_compared(token))
+        # A closing quote, bracket or separator after it is never its own
+        # (``"https://a.test/?op="``), as :func:`url_text_count` reads it.
+        shown.add(url_as_compared(_URL_CLOSERS.sub("", token)))
         if not bare.endswith(_QUERY_ENDS):
             shown.add(url_as_compared(bare))
     return all(url_as_compared(m.group()) in shown for m in _URL.finditer(_bare(value)))
@@ -592,6 +628,11 @@ def urls_shown(value: str, text: str) -> bool:
 
 #: What may close a sentence or bracket right after a URL (``(https://a.test).``).
 _URL_TAIL = re.compile(r"[.,;:!?)\]}>'\"]+$")
+
+#: What closes a quote, bracket or list right after a URL, at the very end
+#: of its token (``"https://a.test/?op="``, ``(https://a.test/?op=),``):
+#: never a query's own value, which a ``.``, ``!`` or ``?`` may be.
+_URL_CLOSERS = re.compile(r"[,;)\]}>'\"]+$")
 
 #: Where a URL's query or fragment leaves a value empty: punctuation right
 #: after one is that value (``?op=.``, ``?op=!``), never a sentence's end.
@@ -610,15 +651,17 @@ def url_text_count(value: str, text: str) -> int:
     ``data:text/plain,https://a.test/Case``): each URI is read as a whole
     token first. A query left empty keeps the punctuation after it
     (``?op=.`` is not ``?op=``) but no closing quote, bracket or separator
-    (``"https://a.test/?op="``)."""
+    at its token's very end (``"https://a.test/?op="``,
+    :data:`_URL_CLOSERS`): ``?op=;active=true`` is another query."""
     core = _bare(value)
     starts = _ANY_URI.match(core) is not None
     ends = [m for m in _ANY_URI.finditer(core) if m.end() == len(core)]
     start = r"(?<![^\s(\[{<\"'`:|,;])" if starts else r"(?<![\w.-])"
     if ends and ends[0].group().endswith(_QUERY_ENDS):
         # ``?op=`` then ``.`` is ``?op=.``, another URL; a quote, bracket or
-        # separator closes it.
-        end = r"(?=$|[\s\"')\]}>,;])"
+        # separator closes it only where its token ends (``?op=;active=true``
+        # is another URL).
+        end = r"(?=[\"')\]}>,;]*(?:\s|$))"
     elif ends:
         end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
     else:
@@ -652,17 +695,39 @@ def has_url(value: str) -> bool:
     return _URL.search(str(value)) is not None
 
 
+def has_own_url(value: str) -> bool:
+    """``value`` holds a URL (:data:`_URL`) that is no part of another URI
+    token in it (``data:text/plain,https://a.test/Case`` holds none: its
+    URI is the ``data:`` one, compared whole,
+    :func:`~openadapt.transducer_fields.uri_spans`)."""
+    squashed = _squash(value)
+    enclosing = uri_spans(squashed)
+    return any(
+        not any(a < m.start() < b for a, b in enclosing)
+        for m in _URL.finditer(squashed)
+    )
+
+
 def _bare(text: str) -> str:
     """``text`` on one line (:func:`_squash`) without the quotes around all
     of it or the sentence end after it (``"\u2212123 Mg per shipment."``
-    reads ``\u2212123 Mg per shipment``), its case kept. A URL ending it
-    loses only a period: a ``!`` or ``?`` is its own (``?op=!``), and so is
-    a period right after a query's ``=``, ``&``, ``?`` or ``#`` (``?op=.``)."""
+    reads ``\u2212123 Mg per shipment``), its case kept. A URI ending it
+    (:data:`_TAIL_URI`: ``https://a.test/?op=!``, ``urn:example:ABC!``)
+    loses only a period: a ``!`` or ``?`` is its own, and so is a period
+    right after a query's ``=``, ``&``, ``?`` or ``#`` (``?op=.``)."""
     once = _unquoted(_squash(text))
     if re.search(r"://\S*[=&?#]\.$", once):
         return once
-    end = r"\.$" if re.search(r"://\S*[!?]$", once) else r"[.!?]$"
+    end = r"\.$" if _TAIL_URI.search(once) else r"[.!?]$"
     return _unquoted(re.sub(end, "", once).rstrip())
+
+
+#: A URI token ending a text, a URL or a known scheme's
+#: (:data:`~openadapt.transducer_fields._KNOWN_SCHEME`: ``urn:``,
+#: ``mailto:``, ``doi:``), its last character a ``!`` or ``?``.
+_TAIL_URI = re.compile(
+    rf"(?<!\S)(?:[a-z][a-z0-9+.-]*://|{_KNOWN_SCHEME}:)\S*[!?]$", re.I
+)
 
 
 def _units(text: str) -> list[str]:
@@ -684,17 +749,17 @@ def spaced_quantities(text: str) -> str:
     """``text`` with each quantity in it spaced one way, its number then one
     space then its unit, each case kept (``Dose 123Mg`` reads ``Dose 123
     Mg``): every check reads ``123Mg`` as ``123 Mg``, never as ``123 mg``.
-    A URL stays as it is (``?size=5MB&Mode=A``): nothing in it is a
-    quantity."""
+    A URI stays as it is (``?size=5MB&Mode=A``, ``urn:example:5MB:Alpha``,
+    :data:`_ANY_URI`): nothing in it is a quantity."""
     squashed, out, at = _squash(text), [], 0
-    for m in _URL.finditer(squashed):
+    for m in _ANY_URI.finditer(squashed):
         out += [_spaced(squashed[at : m.start()]), m.group()]
         at = m.end()
     return "".join([*out, _spaced(squashed[at:])])
 
 
 def _spaced(text: str) -> str:
-    """``text``, holding no URL, each quantity in it spaced one way
+    """``text``, holding no URI, each quantity in it spaced one way
     (:func:`spaced_quantities`)."""
     out, at = [], 0
     for m in _EMBEDDED_QUANTITY.finditer(text):

@@ -12276,3 +12276,173 @@ def test_r40_a_quoted_empty_query_url_is_counted() -> None:
     q = "https://a.test/filter?op="
     assert url_text_count(q, f"Save {q} and {q}.") == 1
     assert url_text_count(q, f"Save {q}! and {q}?") == 0
+
+
+def test_r41_a_flat_click_and_one_with_an_empty_raw_action_are_one_commit() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    a = {"type": "click", "is_commit": True, "selector": "#publish"}
+    assert _commit_fingerprint(a) == _commit_fingerprint({**a, "raw_action": {}})
+    b = {**a, "x": 412, "y": 96}
+    assert _commit_fingerprint(b) == _commit_fingerprint({**b, "raw_action": {}})
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "selector": "#draft"})
+
+
+def test_r41_a_history_labels_value_after_a_blank_line_is_history() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|notes", "Ships Monday", 1)
+    assert not _read_back_in(w, "Previous Notes:\n\nShips Monday")
+    assert not _read_back_in(w, "Previous Notes:\n\n  Ships Monday")
+    assert _read_back_in(w, "Previous Notes:\n\nNotes: Ships Monday")
+    assert _read_back_in(w, "Notes:\n\nShips Monday")
+
+
+def test_r41_a_record_identity_urn_compares_its_nss_case() -> None:
+    ref = CompiledFieldObligation(
+        "record:x", "record_identity", "Ref", "urn:example:ABC"
+    )
+    ob = CompiledFieldObligation("write:x", "write", "Status", "Ready")
+    for text in (
+        "Ref:\nurn:example:abc\nStatus: Ready",
+        "Ref: urn:example:abc\nStatus: Ready",
+        "Status: Ready\nurn:example:abc",
+        "Status: Ready\nSee urn:example:abc today",
+    ):
+        assert not evaluate_save_evidence(
+            [ob, ref], {"readback_text": text}, _seen()
+        ).ok
+    for text in (
+        "Ref:\nurn:example:ABC\nStatus: Ready",
+        "Ref: URN:EXAMPLE:ABC\nStatus: Ready",
+    ):
+        assert evaluate_save_evidence([ob, ref], {"readback_text": text}, _seen()).ok
+
+
+def test_r41_a_longer_query_after_a_semicolon_is_another_url() -> None:
+    from openadapt.transducer_quantity import url_text_count
+
+    u = "https://a.test/?op="
+    assert url_text_count(u, f"Save {u} then {u};active=true") == 1
+    assert url_text_count(u, f"Save {u} then {u},next=1") == 1
+    assert url_text_count(u, f"Save {u}; then {u}, done") == 2
+    assert url_text_count(u, f'Save "{u}";') == 1
+
+
+@pytest.mark.parametrize("sign", ["$", "€", "£", "¥"])
+def test_r41_a_currency_sign_denominator_makes_a_rate(sign: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    assert not value_in_confirmed_writes("12.00 EUR", [f"12.00 EUR / {sign}100"])
+    assert not value_in_confirmed_writes("12.00 EUR", [f"12.00 EUR/{sign}100"])
+    w = SavedWrite("input|price", "12.00 EUR", 1)
+    assert not _read_back_in(w, f"Rate: 12.00 EUR / {sign}100")
+    assert _read_back_in(w, f"Rate: 12.00 EUR, then {sign}100")
+    assert value_in_confirmed_writes("12.00 EUR", [f"Paid 12.00 EUR, then {sign}100"])
+
+
+@pytest.mark.parametrize("mark", ["!", "?"])
+def test_r41_a_uris_own_bang_or_question_mark_is_part_of_it(mark: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    for uri in ("urn:example:ABC", "doi:10.1000/ABC", "mailto:help@example.test"):
+        w = SavedWrite("input|ref", uri + mark, 1)
+        assert not _read_back_in(w, f"Ref: {uri}")
+        assert _read_back_in(w, f"Ref: {uri}{mark}")
+        assert not field_value_matches(uri + mark, uri)
+        ob = CompiledFieldObligation("write:x", "write", "Ref", uri + mark)
+        verdict = evaluate_save_evidence(
+            [ob], {"readback_text": f"Ref: {uri}"}, _seen()
+        )
+        assert not verdict.ok
+    assert _read_back_in(
+        SavedWrite("input|ref", "urn:example:ABC", 1), "Ref: urn:example:ABC."
+    )
+
+
+def test_r41_a_history_row_never_names_another_record() -> None:
+    from openadapt.transducer_v3_runtime import _names_other_record, _shows_pins
+
+    t = "History:\n  Ref: urn:example:abc\nRef: urn:example:ABC"
+    p = {"ref": "urn:example:ABC"}
+    assert _shows_pins(t, p)
+    assert not _names_other_record(t, p)
+    assert not _names_other_record(
+        "Previous Ref: urn:example:abc\nRef: urn:example:ABC", p
+    )
+    assert _names_other_record("Ref: urn:example:abc\nRef: urn:example:ABC", p)
+
+
+def test_r41_a_quantity_inside_a_urn_is_never_spaced() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch
+    from openadapt.transducer_quantity import spaced_quantities
+
+    assert spaced_quantities("Ref urn:example:5MB:Alpha") == "Ref urn:example:5MB:Alpha"
+    assert (
+        spaced_quantities("Dose 5MB, urn:example:5MB") == "Dose 5 MB, urn:example:5MB"
+    )
+    latch = FormCommitLatch()
+    latch.latch_now("k", "Ref: urn:example:5MB:Alpha", step_index=1, commit_index=1)
+    assert latch.match("k", "Ref: urn:example:5MB:alpha") is None
+    assert latch.match("k", "Ref: urn:example:5MB:Alpha") is not None
+
+
+def test_r41_a_quoted_empty_query_url_is_shown_and_counted_alike() -> None:
+    from openadapt.transducer_quantity import url_text_count, urls_shown
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://a.test/?op="
+    for text in (f'URL: "{u}"', f"URL: '{u}'", f'See "{u}"'):
+        assert urls_shown(u, text) and url_text_count(u, text) == 1
+        assert _shows_pins(text, {"url": u})
+    for text in (f"See ({u})", f"See {u}, then"):
+        assert urls_shown(u, text) and url_text_count(u, text) == 1
+    for text in (f"URL: {u}.", f"URL: {u};active=true"):
+        assert not urls_shown(u, text) and url_text_count(u, text) == 0
+        assert not _shows_pins(text, {"url": u})
+
+
+def test_r41_a_data_uri_is_compared_whole() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    d = "data:text/plain,https://a.test/Case"
+    assert value_in_confirmed_writes(d, [d])
+    assert value_in_confirmed_writes(d, [f"Saved {d}"])
+    assert not value_in_confirmed_writes(d, ["data:text/plain,https://a.test/case"])
+    assert not value_in_confirmed_writes(d, ["https://a.test/Case"])
+    assert not value_in_confirmed_writes("https://a.test/Case", [d])
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("5.00 EUR", "€5.00"), ("€5.00", "5.00 EUR"), ("EUR 5", "5.00 €"),
+     ("5.00 GBP", "£5.00"), ("-5.00 EUR", "-€5.00")],
+)  # fmt: skip
+def test_r41_a_currency_sign_matches_its_own_code(value: str, shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    assert field_value_matches(value, shown)
+    assert _read_back_in(SavedWrite("input|total", value, 1), f"Total: {shown}")
+    ob = CompiledFieldObligation("write:x", "write", "Total", value)
+    verdict = evaluate_save_evidence(
+        [ob], {"readback_text": f"Name: Delta Co\nTotal: {shown}"}, _seen()
+    )
+    assert verdict.ok
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("5.00 EUR", "USD 5.00"), ("5.00 EUR", "$5.00"), ("5.00 USD", "$5.00"),
+     ("5.00 JPY", "¥5.00"), ("5.00 EUR", "£5.00"), ("5.00 EUR", "€5.01")],
+)  # fmt: skip
+def test_r41_an_ambiguous_or_other_currency_never_matches(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    assert not field_value_matches(value, shown)
+    assert not _read_back_in(SavedWrite("input|total", value, 1), f"Total: {shown}")

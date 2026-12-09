@@ -41,8 +41,8 @@ from openadapt.transducer_obligations import (
 from openadapt.transducer_quantity import (
     _squash,
     _unquoted,
+    has_own_url,
     has_quantity,
-    has_url,
     quantity_count,
     url_key,
     url_text_count,
@@ -258,7 +258,7 @@ def has_whole_token(value: str, text: str) -> bool:
     want = _norm(value)
     if not want:
         return False
-    if has_url(value):
+    if has_own_url(value):
         # Each URL in it stands alone, its path, query and fragment in their
         # own case (``https://a.test/Case`` is not ``https://a.test/case``):
         # :func:`~openadapt.transducer_quantity.urls_shown`.
@@ -277,7 +277,8 @@ def has_whole_token(value: str, text: str) -> bool:
         # Never inside a URL (``https://a.test/?id=123456``): a link's
         # parameter is no value written. A URI the value is or holds
         # (``mailto:help@example.test``, ``tel:123456``, ``urn:example:ABC``)
-        # shows whole, in its own case, but for its scheme.
+        # shows whole, in its own case, but for its scheme, and so does one
+        # a URL is part of (``data:text/plain,https://a.test/Case``).
         wanted = uris_of(value)
         if not wanted <= uris_of(text):
             return False

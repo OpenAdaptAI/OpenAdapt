@@ -47,6 +47,7 @@ from openadapt.transducer_quantity import (
     amount_in_other_unit,
     currency_of,
     quantity_count,
+    same_money,
     suffixed_amount,
     unit_case_conflict,
     unit_label_key,
@@ -624,6 +625,8 @@ def _whole_line_value_matches(
         return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
     if want and not seen and _value_unit(_bare(value))[1]:
         return False  # ``5.00%`` or ``5.00 kg`` is never ``5.00 EUR``
+    if same_money(value, expected):
+        return True  # one currency spelled two ways: ``\u20ac5.00`` is ``5.00 EUR``
     if _norm_value(_bare(value)) == _norm_value(_bare(expected)):
         return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     if "|" in value and "|" not in expected:
@@ -678,14 +681,21 @@ def field_value_matches(expected: str, value: str) -> bool:
 
 
 def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
-    """The record's identity is the whole value of some field on the read-back."""
+    """The record's identity is the whole value of some field on the read-back,
+    a URI in it as URIs compare and a unit in its own case
+    (:func:`~openadapt.transducer_quantity._unit_case_differs`):
+    ``urn:example:abc`` is not ``urn:example:ABC``."""
 
-    if evaluate_field(ob.expected_value, text).verdict is Verdict.MATCH:
+    want = ob.expected_value
+    if evaluate_field(want, text).verdict is Verdict.MATCH and not _unit_case_differs(
+        text, want
+    ):
         return True
     for _label, value in _field_parts(text):
         if (
             value.strip()
-            and evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH
+            and evaluate_field(want, value).verdict is Verdict.MATCH
+            and not _unit_case_differs(value, want)
         ):
             return True
     return False
