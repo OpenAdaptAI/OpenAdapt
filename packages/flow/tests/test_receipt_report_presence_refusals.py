@@ -656,3 +656,113 @@ def test_a_receipt_refuses_a_report_directory_beside_ciphertext(seal_home, tmp_p
     assert note == "receipt not written: manifest_unreadable"
     assert not (run / "receipt.json").exists()
     assert not seal_home.exists()  # no key opened or made
+
+
+# -- 17. a recorded report stays recorded --------------------------------------
+
+
+def _adopted_report_gone(tmp_path: Path) -> Path:
+    """A finished run whose authenticated index lists ``report.json`` as
+    another store's ciphertext, then the file is gone."""
+    from openadapt_flow import crypto, sealed_set
+
+    run = tmp_path / "adopted"
+    writer = sealed_set.SealedSetWriter(run, "run", crypto.resolve_key(None))
+    (run / "report.json").write_bytes(
+        crypto.encrypt_bytes(b"{}", "another-store", aad=b"another-store")
+    )
+    writer.finalize(adopt_external=True)
+    assert sealed_set.open_set(run).codec("report.json") == "external"
+    (run / "report.json").unlink()
+    return run
+
+
+def test_an_unrelated_write_never_drops_a_recorded_report(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _adopted_report_gone(tmp_path)
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+        sealed_set.write_bytes(run / "notes.txt", b"unrelated")
+        assert sealed_set.read_bytes(run / "notes.txt") == b"unrelated"
+        assert sealed_set.open_set(run).recorded("report.json")
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+        sealed_set.write_bytes(run / "notes.txt", b"again")  # and stays listed
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_a_parent_writer_never_masks_a_nested_runs_index(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        parent = tmp_path / "parent"
+        run = _encrypted_run(parent, "nested", synthetic=True)
+        (run / "report.json.enc").unlink()
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+        writer = sealed_set.SealedSetWriter(parent, "run", crypto.resolve_key(None))
+        sealed_set.register_writer(writer)
+        try:
+            assert sealed_set.sealed_root(run / "report.json") == run
+            with pytest.raises(ManifestUnreadable):
+                report_bytes_or_refuse(run)
+        finally:
+            sealed_set.unregister_writer(writer)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_an_unfinished_header_that_fails_its_mac_refuses(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _unfinished_encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _unfinished_encrypted_run(tmp_path, "unfinished")
+        for name in ("report.json", "report.json.enc"):
+            (run / name).unlink(missing_ok=True)
+        assert report_bytes_or_refuse(run) is None
+        header_path = run / sealed_set.HEADER
+        header = json.loads(header_path.read_text())
+        assert header["version"] == sealed_set.ENVELOPE_VERSION
+        assert "index" not in header and "set_digest" not in header
+        header["mac"] = "0" * 64
+        header_path.write_text(json.dumps(header))
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_a_receipt_refuses_a_recorded_report_thats_gone(
+    seal_home, tmp_path, monkeypatch
+):
+    from openadapt_flow import at_rest
+    from openadapt_flow.receipt_record import receipt_after_run
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _adopted_report_gone(tmp_path)
+        note = receipt_after_run(run, {"OPENADAPT_RECEIPT": "on"})
+        assert note == "receipt not written: manifest_unreadable"
+        assert not (run / "receipt.json").exists()
+        assert not seal_home.exists()  # no key opened or made
+    finally:
+        at_rest._reset_for_tests()

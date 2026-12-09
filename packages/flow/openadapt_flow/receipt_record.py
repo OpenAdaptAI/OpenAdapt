@@ -1014,11 +1014,15 @@ def receipt_after_run(
 
         try:  # both report names on disk refuse, whatever either one is
             refuse_two_reports(Path(run_dir) / "report.json")
+            # Inside the boundary: an unfinished encrypted set refuses here
+            # too, and a report a finished set recorded is never "none".
+            if (
+                not sealed_set.is_file(Path(run_dir) / "report.json")
+                and report_bytes_or_refuse(Path(run_dir)) is None
+            ):
+                return None
         except ManifestUnreadable as exc:
             raise ReceiptRecordError(exc.code, str(exc)) from exc
-        # Inside the boundary: an unfinished encrypted set refuses here too.
-        if not sealed_set.is_file(Path(run_dir) / "report.json"):
-            return None
         from openadapt_flow.handoffs.registry import ledgers_for
 
         _, demo_signed = _signed_receipt(
@@ -1126,6 +1130,10 @@ def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[An
     if not isinstance(header.get("index"), str):
         if "index" in header or "set_digest" in header:
             raise ManifestUnreadable(str(path))  # finished, but no index
+        try:  # unfinished only if its header authenticates
+            sealed_set.authenticate_header(root)
+        except unreadable as exc:
+            raise ManifestUnreadable(str(path)) from exc
         return None, rel
     for candidate in (None, key) if key else (None,):
         try:

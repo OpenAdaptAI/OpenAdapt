@@ -527,6 +527,15 @@ def read_header(root: Path | str) -> dict[str, object]:
     return header
 
 
+def authenticate_header(root: Path | str) -> dict[str, object]:
+    """``root``'s header, its version 3 MACs checked with a key this computer
+    holds (versions 1 and 2 carry none). Raises :class:`SealedSetError`."""
+    header = read_header(root)
+    if header.get("version") == ENVELOPE_VERSION:
+        _open_v3(header)
+    return header
+
+
 def header_kind(root: Path | str) -> Kind:
     return read_header(root)["kind"]  # type: ignore[return-value]
 
@@ -811,16 +820,20 @@ class SealedSet:
         key: crypto.SetKey,
         files: dict[str, dict[str, str]],
         header: dict[str, object],
-        indexed: Optional[frozenset[str]] = None,
+        indexed: Optional[dict[str, dict[str, str]]] = None,
     ) -> None:
         self.root = root
         self.kind: Kind = kind
         self._key = key
         self._files = files
         self._header = header
+        indexed = files if indexed is None else indexed
         # The authenticated index's names, before a run's reconciliation
         # drops another store's files that are gone.
-        self.indexed = frozenset(files) if indexed is None else indexed
+        self.indexed = frozenset(indexed)
+        # Those dropped entries: a writer reopened on this set keeps them in
+        # the index it seals, so no later write erases that they were here.
+        self._gone = {rel: e for rel, e in indexed.items() if rel not in files}
 
     @property
     def set_digest(self) -> str:
@@ -858,7 +871,7 @@ class SealedSet:
             raise SealedSetError(
                 f"{base} does not match its sealed index ({'; '.join(detail)})"
             )
-        return cls(base, kind, set_key, files, header, frozenset(indexed))
+        return cls(base, kind, set_key, files, header, indexed)
 
     def is_file(self, rel: str) -> bool:
         return rel in self._files
@@ -1062,6 +1075,7 @@ class SealedSetWriter:
         self.kind: Kind = kind
         self._codecs: dict[str, Codec] = {}
         self._indexed: frozenset[str] = frozenset()
+        self._gone: dict[str, dict[str, str]] = {}
         self._new = False
         self._hashes: dict[str, str] = {}
         self._lines: dict[str, list[bytes]] = {}
@@ -1080,6 +1094,7 @@ class SealedSetWriter:
             self._key = opened._key
             self._header_revision = _sha256((self.root / HEADER).read_bytes())
             self._indexed = opened.indexed
+            self._gone = dict(opened._gone)
             for rel, entry in opened._files.items():
                 self._codecs[rel] = entry["codec"]  # type: ignore[assignment]
                 self._hashes[rel] = entry["sha256"]
@@ -1319,7 +1334,10 @@ class SealedSetWriter:
                         "the sealed writer"
                     )
                 files[rel] = {"codec": self._codecs[rel], "sha256": actual}
-            index = json.dumps({"kind": self.kind, "files": files}, sort_keys=True)
+            # Entries the reopened index listed whose owner removed them stay
+            # listed (open drops them again): never erased by a later write.
+            indexed = {**self._gone, **files}
+            index = json.dumps({"kind": self.kind, "files": indexed}, sort_keys=True)
             self._header["index"] = base64.b64encode(
                 self._key.seal(index.encode("utf-8"), aad=_index_aad(self.kind))
             ).decode("ascii")
@@ -1405,17 +1423,21 @@ def _locate(path: Path | str) -> tuple[Optional[str], str]:
     full = _abs(path)
     with _STATE_LOCK:
         writers = sorted(_WRITERS, key=len, reverse=True)
-    for root in writers:
-        if full.startswith(root + os.sep):
-            return root, full[len(root) + 1 :].replace(os.sep, "/")
+    found = next((root for root in writers if full.startswith(root + os.sep)), None)
+    # The nearest set owns the path: a writer on an ancestor directory never
+    # shadows a sealed set nested closer to it.
     current = os.path.dirname(full)
-    while True:
+    while found is None or len(current) > len(found):
         if os.path.isfile(os.path.join(current, HEADER)):
-            return current, full[len(current) + 1 :].replace(os.sep, "/")
+            found = current
+            break
         parent = os.path.dirname(current)
         if parent == current:
-            return None, full
+            break
         current = parent
+    if found is None:
+        return None, full
+    return found, full[len(found) + 1 :].replace(os.sep, "/")
 
 
 def open_set(root: Path | str, key: Optional[str] = None) -> SealedSet:
