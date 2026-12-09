@@ -11517,3 +11517,155 @@ def test_r35_an_amounts_decimals_read_back_on_the_runtime(
     assert not _contradicts(f"Name: Delta Co\nTotal: {shown}", "Total", expected)
     assert not _r32_read_back("Total", expected, "Total: $5.01")
     assert not _r32_read_back("Total", expected, f"Total: {shown}%")
+
+
+# -- a pin never read inside a URL, a concentration's every part in its own
+# case and never a quantity alone, a suffix after an amount however its
+# decimals are spelled, a leading-decimal amount's sign below its label, one
+# URL reading (standalone, its path's case kept) on every path, history never
+# stored by a saved screen, a bare role never a click's target, and
+# punctuation read exactly (Codex R36) --
+
+
+def test_r36_a_pin_inside_a_url_names_no_record() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"record_id": "123456"}
+    assert not _shows_pins("Related link: https://records.test/view?id=123456", pins)
+    assert _shows_pins("Record 123456 | https://records.test/view?id=123456", pins)
+    url = "https://records.test/view?id=1"
+    assert _shows_pins(f"Link: {url}", {"url": url})
+
+
+def test_r36_a_concentrations_numerator_keeps_its_case() -> None:
+    from openadapt.transducer_quantity import _norm_value
+
+    value = "5 mg / 100 mL"
+    assert _norm_value(value) != _norm_value("5 Mg / 100 mL")
+    assert _norm_value(value) != _norm_value("5 mg / 100 ML")
+    assert not _r32_read_back("Rate", value, "Rate: 5 Mg / 100 mL")
+    assert not _r32_proven("Rate", value, "Rate: 5 Mg / 100 mL")
+    assert _r32_read_back("Rate", value, f"Rate: {value}")
+    assert _r32_proven("Rate", value, f"Rate: {value}")
+
+
+@pytest.mark.parametrize(("value", "shown"), [("5 mg", "5 mg / .5 L"),
+                                              ("100 mL", "5 mg / 100 mL"),
+                                              ("100 mL", "5 mg/ 100 mL"),
+                                              ("$5", "$5 / 2 kg")])  # fmt: skip
+def test_r36_a_part_of_a_concentration_is_no_quantity_alone(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_quantity import quantity_count
+
+    assert quantity_count(value, shown) == 0
+    assert quantity_count(value, f"Volume {value} | Rate {shown}") == 1
+    assert quantity_count("100 mL", "Notes / 100 mL") == 1
+
+
+@pytest.mark.parametrize(("value", "shown"), [("$5.00", "$5%"), ("$5", "$5.00%"),
+                                              ("$5", "$5.00 %"), ("$5", "$5 %"),
+                                              ("$5.00", "$5 %")])  # fmt: skip
+def test_r36_a_suffix_refuses_an_amount_however_its_decimals_read(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_quantity import quantity_count
+
+    assert not field_value_matches(value, shown)
+    assert quantity_count(value, shown) == 0
+    assert not _r32_proven("Total", value, f"Total: {shown}")
+    assert not _r32_read_back("Total", value, f"Total: {shown}")
+    assert field_value_matches(value, "$5.00")
+    assert quantity_count(value, "$5 per item") == 1
+
+
+@pytest.mark.parametrize("sign", ["–", "-", "−"])
+def test_r36_a_leading_decimal_amount_below_its_label_keeps_its_sign(
+    sign: str,
+) -> None:
+    assert not _r32_read_back("Total", "$.50", f"Total:\n{sign} $.50")
+    assert not _r32_proven("Total", "$.50", f"Total:\n{sign} $.50")
+    assert _r32_read_back("Total", "$.50", "Total:\n$.50")
+
+
+def test_r36_the_runtime_fallback_reads_a_url_standalone_and_cased() -> None:
+    nested = "Link: https://example.test/item?next=https://other.test"
+    assert not _r32_read_back("Next", "https://other.test", nested)
+    assert not _r32_proven("Next", "https://other.test", nested)
+    assert not _r32_read_back("Link", "https://a.test/Case", "Open https://a.test/case")
+    assert not _r32_proven("Link", "https://a.test/Case", "Open https://a.test/case")
+    assert _r32_read_back("Link", "https://a.test/Case", "Open HTTPS://A.TEST/Case")
+    assert _r32_read_back("Link", "https://a.test/Case", "(see https://a.test/Case).")
+    assert _r32_read_back(
+        "Next", "https://other.test", f"Go https://other.test | {nested}"
+    )
+
+
+def test_r36_a_quantity_in_a_url_keeps_its_query_cased() -> None:
+    from openadapt.transducer_quantity import _norm_value
+
+    url = "https://a.test/x?size=5MB&Mode=A"
+    assert _norm_value(url) != _norm_value("https://a.test/x?size=5MB&Mode=a")
+    assert _norm_value(url) == _norm_value("HTTPS://A.TEST/x?size=5MB&Mode=A")
+    assert _norm_value("Size 5 MB at " + url) != _norm_value("size 5 mb at " + url)
+
+
+def test_r36_reopened_writes_and_the_latch_keep_a_urls_path_case() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    url = "https://a.test/Case"
+    assert not value_in_confirmed_writes(url, ["https://a.test/case"])
+    assert value_in_confirmed_writes(url, ["HTTPS://A.TEST/Case"])
+    assert value_in_confirmed_writes(url, ["Saved: see https://a.test/Case."])
+    assert not value_in_confirmed_writes(url, ["https://b.test/?next=" + url])
+    act = {"type": "type", "text": url, "selector": "#link"}
+    for text in (url, submit_text(act)):
+        latch = FormCommitLatch()
+        latch.latch_now("#link", text, step_index=1, commit_index=1)
+        assert latch.match("#link", text.replace("/Case", "/case")) is None
+        assert latch.match("#link", text.replace("https://a", "HTTPS://A"))
+
+
+def test_r36_a_saved_screen_never_stores_history_as_a_contradiction() -> None:
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save")] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(
+            require_fresh_view_for_saves=False, enable_obligation_compiler=True
+        ),
+    )
+    name = "r36-history"
+    task = {**_task(name), "instruction": "Open the record named 'Delta Co' and "
+            "set Status to 'Active'. Save it."}  # fmt: skip
+    tr.act(_r34_screen(""), task)  # save
+    state = tr.get_state("r", name)
+    assert any(ob.kind == "write" for ob in tr._v3.ep(state).obligations)
+    text = "Name: Delta Co\nStatus: Active | Previous: | Status: Inactive"
+    tr.act(_screen(text=text), task)
+    assert not tr._v3.has_contradiction(state)
+    tr.act(_screen(text="Name: Delta Co\nStatus: Inactive"), task)
+    assert tr._v3.has_contradiction(state)
+
+
+def test_r36_a_bare_role_never_hides_a_clicks_point() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    a = {"type": "click", "x": 120, "y": 120, "raw_action": {"role": "button"}}
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "x": 800})
+    b = {**a, "raw_action": {"target_role": "button"}}
+    assert _commit_fingerprint(b) != _commit_fingerprint({**b, "x": 800})
+    named = {**a, "raw_action": {"role": "button", "name": "Save"}}
+    assert _commit_fingerprint(named) == _commit_fingerprint({**named, "x": 800})
+
+
+@pytest.mark.parametrize(("expected", "shown"), [("/", "/!"), ("--", "--."),
+                                                 ("/", "!/")])  # fmt: skip
+def test_r36_punctuation_with_more_punctuation_is_another_value(
+    expected: str, shown: str
+) -> None:
+    assert not _r32_read_back("Delimiter", expected, f"Delimiter: {shown}")
+    assert not _r32_proven("Delimiter", expected, f"Delimiter: {shown}")
+    assert _r32_read_back("Delimiter", expected, f"Delimiter: {expected}")
+    assert _r32_proven("Delimiter", expected, f"Delimiter: {expected}")

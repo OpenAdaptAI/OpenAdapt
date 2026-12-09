@@ -181,10 +181,11 @@ def _unit_alternation() -> str:
 #: A bar or product a space apart, then a unit, perhaps after a number
 #: (``125.0 N \u00b7 m``, ``\u20ac123.00 / kg``, ``5 mg / day``, ``5 mg /
 #: 100 mL``): the quantity before it is part of a compound one or a
-#: concentration. Prose after a bar or a bullet (``125.0 N / next line``,
+#: concentration, its denominator a leading decimal or not (``5 mg / .5
+#: L``). Prose after a bar or a bullet (``125.0 N / next line``,
 #: ``5 mg \u2022 Route: oral``, ``5 mg / 100 patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:\d+(?:[.,]\d+)?[^\S\n]*)?"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+(?:[.,]\d+)?|\.\d+)[^\S\n]*)?"
     rf"{_unit_alternation()}"
 )
 
@@ -226,17 +227,53 @@ _EMBEDDED_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*({_UNIT}){_QUANTITY_END}"
 )
 
+#: A quantity read as one part of a concentration may be (``5 mg`` and ``100
+#: mL`` of ``5 mg / 100 mL``), each part's unit in its own case: bounded as
+#: :data:`_QUANTITY_END` bounds one, but for a bar and another quantity after
+#: it.
+_QUANTITY_PART = re.compile(
+    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*({_UNIT})"
+    rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w)"
+)
+
+#: A concentration's numerator, a number and its unit or a currency amount,
+#: then its bar a space apart (``5 mg / ``, ``$5 /``), ending where a
+#: quantity starts: that quantity is the denominator (``100 mL`` of ``5 mg /
+#: 100 mL``), never one alone.
+_NUMERATOR_BAR = re.compile(
+    rf"(?:{_QUANTITY_NUMBER}[^\S\n]*{_unit_alternation()}"
+    rf"|[{_CURRENCY}][^\S\n]*{_AMOUNT_NUMBER})[^\S\n]*/[^\S\n]*$"
+)
+
+
+def _denominator(text: str, start: int) -> bool:
+    """The quantity at ``start`` in ``text`` is a concentration's denominator
+    (:data:`_NUMERATOR_BAR`: ``100 mL`` of ``5 mg / 100 mL``)."""
+    return _NUMERATOR_BAR.search(text, max(0, start - 64), start) is not None
+
+
 #: An amount with its currency sign before it (``\u20ac123.00``,
 #: ``\u2212\u20ac123.00``, ``-$5``), its sign before or after the currency
 #: sign part of it and its number read whole (``$1,123.00``, ``\u20ac123.005``),
 #: nothing after it that scales it or makes it a rate or product
 #: (``\u20ac123.00k``, ``\u20ac123.00/kg``, ``\u20ac123.00 / kg``,
-#: ``\u20ac123.00\u00b7kg``, ``\u20ac123.00%``): ``\u20ac123.00`` is never
-#: inside any of them.
+#: ``\u20ac123.00\u00b7kg``, ``\u20ac123.00%``, ``\u20ac123.00 %``):
+#: ``\u20ac123.00`` is never inside any of them.
 _PREFIX_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_SPACED_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
     rf"({_AMOUNT_NUMBER})"
-    rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN})"
+    rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN}"
+    r"|[^\S\n]*%)"
+)
+
+#: A currency amount (:data:`_PREFIX_QUANTITY`), its number read whole, with
+#: something right after it that scales it or makes it a rate, product or
+#: percentage (``$5%``, ``$5.00 %``, ``$5.00k``, ``$5 / kg``).
+_SUFFIXED_AMOUNT = re.compile(
+    rf"{_QUANTITY_START}({_SPACED_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
+    rf"({_AMOUNT_NUMBER})(?![\d.,]\d|\d)"
+    rf"(?=[\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|{_SPACED_JOIN}"
+    r"|[^\S\n]*%)"
 )
 
 
@@ -287,6 +324,18 @@ def same_amount(shown: str, value: str) -> bool:
         for t in (shown, value)
     ]
     return all(found) and len({_amount_key(m) for m in found if m}) == 1
+
+
+def suffixed_amount(value: str, text: str) -> bool:
+    """``value``, a currency amount alone, shows in ``text`` with a suffix
+    after it (:data:`_SUFFIXED_AMOUNT`), however its decimals are spelled
+    (``$5%`` for ``$5.00``, ``$5.00 %`` for ``$5``): that is another
+    quantity."""
+    m = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(_bare(value))))
+    if not m:
+        return False
+    want = _amount_key(m)
+    return any(_amount_key(f) == want for f in _SUFFIXED_AMOUNT.finditer(_squash(text)))
 
 
 def _number_as_compared(number: str) -> str:
@@ -359,11 +408,13 @@ def _quantities(text: str) -> list[tuple[str, str]]:
 def _norm_value(text: str) -> str:
     """``text`` as values compare across saves (:func:`_norm_text`), but for
     each unit after a number in it, whose case is kept (``5 Mg``, ``\u2212123
-    Mg per shipment``): ``5 mg`` saved after ``5 Mg`` is another value, never
-    a duplicate. A word that is no unit in prose (``5 in stock``,
-    :data:`_PROSE_UNITS`) compares in any case. A currency amount alone
-    reads as amounts compare, its sign first (``\u2212\u20ac123.00``:
-    :func:`_amount`)."""
+    Mg per shipment``, each part of ``5 mg / 100 mL``): ``5 mg`` saved after
+    ``5 Mg`` is another value, never a duplicate. A word that is no unit in
+    prose (``5 in stock``, :data:`_PROSE_UNITS`) compares in any case. A
+    currency amount alone reads as amounts compare, its sign first
+    (``\u2212\u20ac123.00``: :func:`_amount`). Each URL is one token, read
+    first (:func:`url_as_compared`): nothing in its query (``?size=5MB&Mode=A``)
+    is a quantity, and its path, query and fragment keep their case."""
     amount = _amount(text)
     if amount:
         return amount
@@ -371,29 +422,79 @@ def _norm_value(text: str) -> str:
     if unit:
         return f"{_number_as_compared(number)} {_unit_as_compared(unit)}"
     squashed, out, at = _squash(text), [], 0
-    for m in _EMBEDDED_QUANTITY.finditer(squashed):
+    for m in _URL.finditer(squashed):
+        out += [_norm_quantities(squashed[at : m.start()]), url_as_compared(m.group())]
+        at = m.end()
+    return "".join([*out, _norm_quantities(squashed[at:])])
+
+
+def _norm_quantities(text: str) -> str:
+    """``text``, holding no URL, in one case but for each unit after a number
+    (:data:`_QUANTITY_PART`), each part of a concentration too."""
+    out, at = [], 0
+    for m in _QUANTITY_PART.finditer(text):
         if _is_unit(m.group(2)):
             number = _number_as_compared(m.group(1))
             unit = _unit_as_compared(m.group(2))
-            out += [_folded(squashed[at : m.start()]), f"{number} {unit}"]
+            out += [text[at : m.start()].lower(), f"{number} {unit}"]
             at = m.end()
-    return "".join([*out, _folded(squashed[at:])])
+    return "".join([*out, text[at:].lower()])
 
 
-#: A URL's scheme and host, in any case, then its path, query and fragment,
-#: whose case is part of it (RFC 3986).
-_URL_REST = re.compile(r"(?<![\w.+-])[a-z][a-z0-9+.-]*://[^/?#\s]*(\S*)", re.I)
+#: A URL whole: its scheme, its authority (``user@host:port``), then its
+#: path, query and fragment.
+_URL = re.compile(r"(?<![\w.+-])([a-z][a-z0-9+.-]*://)([^/?#\s]*)(\S*)", re.I)
+
+#: A URL that stands alone in running text: at its start, or after a space,
+#: an opening bracket or quote or a separator, never inside another URL
+#: (``?next=https://other.test``, ``/https://other.test``).
+_STANDALONE_URL = re.compile(r"(?<![^\s(\[{<\"'`:|,;])[a-z][a-z0-9+.-]*://\S+", re.I)
 
 
-def _folded(text: str) -> str:
-    """``text`` in one case but for each URL's path, query and fragment
+def url_as_compared(url: str) -> str:
+    """``url`` as URLs compare (RFC 3986): its scheme and host in one case,
+    its user, port, path, query and fragment as they are
     (``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``, never
     ``https://a.test/case``)."""
-    out, at = [], 0
-    for m in _URL_REST.finditer(text):
-        out += [text[at : m.start(1)].lower(), m.group(1)]
-        at = m.end(1)
-    return "".join([*out, text[at:].lower()])
+    m = _URL.fullmatch(url)
+    if not m:
+        return url
+    user, at, host = m.group(2).rpartition("@")
+    return f"{m.group(1).lower()}{user}{at}{host.lower()}{m.group(3)}"
+
+
+def url_key(value: str) -> str:
+    """``value``, a URL alone, perhaps quoted or ending a sentence, as URLs
+    compare (:func:`url_as_compared`); else ``""``."""
+    core = _bare(value)
+    return url_as_compared(core) if _URL.fullmatch(core) else ""
+
+
+def urls_shown(value: str, text: str) -> bool:
+    """Each URL in ``value`` stands alone in ``text`` (:data:`_STANDALONE_URL`)
+    as URLs compare (:func:`url_as_compared`), perhaps before a sentence's
+    end or a closing bracket: ``https://a.test/Case`` is not
+    ``https://a.test/case``, nor inside ``?next=https://a.test/Case``."""
+    shown = set()
+    for m in _STANDALONE_URL.finditer(_squash(text)):
+        token = m.group()
+        shown |= {url_as_compared(token), url_as_compared(_URL_TAIL.sub("", token))}
+    return all(url_as_compared(m.group()) in shown for m in _URL.finditer(_bare(value)))
+
+
+#: What may close a sentence or bracket right after a URL (``(https://a.test).``).
+_URL_TAIL = re.compile(r"[.,;:!?)\]}>'\"]+$")
+
+
+def url_list(text: str) -> list[str]:
+    """Every URL in ``text`` (:data:`_URL`), each time it is there, as URLs
+    compare (:func:`url_as_compared`)."""
+    return [url_as_compared(m.group()) for m in _URL.finditer(str(text))]
+
+
+def has_url(value: str) -> bool:
+    """``value`` holds a URL (:data:`_URL`)."""
+    return _URL.search(str(value)) is not None
 
 
 def _bare(text: str) -> str:
@@ -449,7 +550,9 @@ def quantity_count(value: str, text: str) -> int:
     unit after a number (:func:`_cased_units`), whole and with each such
     unit in its own case, the rest in any case: never inside a signed,
     grouped or compound quantity (``-123 Mg``, ``1,123 Mg``, ``123 Mg/kg``,
-    :data:`_QUANTITY_START`, :data:`_QUANTITY_END`), and quoted or ending a
+    :data:`_QUANTITY_START`, :data:`_QUANTITY_END`) nor a part of a
+    concentration (``5 mg`` or ``100 mL`` of ``5 mg / 100 mL``,
+    :func:`_denominator`), and quoted or ending a
     sentence alike (:func:`_bare`). The page's read-back, the count of the
     task's mentions and the obligation matcher all read it here."""
     core = _bare(value)
@@ -460,7 +563,10 @@ def quantity_count(value: str, text: str) -> int:
         # never ``\u2212\u20ac123.00``, ``$1,123.00`` or ``\u20ac123.005``;
         # its own decimals are the same amount (``$5.00`` for ``$5``).
         want = _amount_key(amount)
-        return sum(_amount_key(m) == want for m in _PREFIX_QUANTITY.finditer(squashed))
+        return sum(
+            _amount_key(m) == want and not _denominator(squashed, m.start())
+            for m in _PREFIX_QUANTITY.finditer(squashed)
+        )
     number, unit = _value_unit(core)
     if unit:
         # With or without a space: ``12345Mg`` is ``12345 Mg``.
@@ -469,11 +575,15 @@ def quantity_count(value: str, text: str) -> int:
             rf"{_QUANTITY_START}{_number_pattern(number)}[^\S\n]*{_unit_pattern(unit)}"
             rf"{_QUANTITY_END}"
         )
-        return len(re.findall(found, squashed, flags))
+        return sum(
+            not _denominator(squashed, m.start())
+            for m in re.finditer(found, squashed, flags)
+        )
     want = _norm_value(core)
     found = rf"{_QUANTITY_START}{_spaced_pattern(core)}{_QUANTITY_END}"
     return sum(
-        _norm_value(m.group()) == want for m in re.finditer(found, squashed, re.I)
+        _norm_value(m.group()) == want and not _denominator(squashed, m.start())
+        for m in re.finditer(found, squashed, re.I)
     )
 
 

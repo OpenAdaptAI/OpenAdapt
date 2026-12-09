@@ -84,9 +84,12 @@ from openadapt.transducer_quantity import (
     _unquoted,
     _value_unit,
     has_quantity,
+    has_url,
     quantity_count,
     same_amount,
     unit_label_key,
+    url_key,
+    urls_shown,
     usual_unit,
 )
 from openadapt.transducer_shell_and_egress import (
@@ -561,8 +564,8 @@ def _container_of(el: Mapping[str, Any]) -> str:
 
 
 #: A dash before a number or amount: its sign (``\u2013 123.00 \u20ac``,
-#: ``- $5``), never a list bullet.
-_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*[$\u20ac\u00a3\u00a5]?[^\S\n]*\d"
+#: ``- $5``, ``\u2013 $.50``), never a list bullet.
+_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*[$\u20ac\u00a3\u00a5]?[^\S\n]*\.?\d"
 
 #: The value of a label alone on its line: the next non-empty line, after any
 #: list bullet (``• Ships Monday``; a number, ``5.``, is a value, and so is a
@@ -754,8 +757,9 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
     if _unit_case_differs(shown, value):
         return False  # ``5 mg`` is not ``5 Mg``, though the text compares in any case
-    if not _bare(value) and value.strip():
-        # Punctuation alone (``.``, ``-``, ``/``): that, never ``!`` or ``""``.
+    if value.strip() and not any(ch.isalnum() for ch in value):
+        # Punctuation alone (``.``, ``-``, ``/``): that, never ``!``, ``/!``
+        # or ``""``.
         return _unquoted(_squash(shown)) == _unquoted(_squash(value))
     return bool(_norm_text(shown)) and (
         _is_value(shown, value) or _values_equal_or_same_date(value, shown, label)
@@ -978,12 +982,14 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     (``Name: Delta Co West`` is another record): it reads the pinned record,
     not another one that shares its other values or names the pinned one
     under another label (``Referred by``)."""
-    saved = _norm_text(text)
-    if not saved:
+    if not _norm_text(text):
         return False
+    masked = _norm_text(mask_uris(text))
     for key, value in pins.items():
         pin = _norm_text(value)
-        if not _whole_token(pin, saved):
+        # Never only inside a URL (``https://records.test/view?id=123456``):
+        # a link's parameter names no record, unless the pin is a URL.
+        if not _whole_token(pin, _norm_text(text) if uri_spans(value) else masked):
             return False
         label = _norm_text(str(key).replace("_", " "))
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
@@ -1034,6 +1040,14 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
         rest = mask_uris(rest)
     if len(value) < _MIN_VERBATIM_CHARS:
         return False
+    if has_url(w.value):
+        # Each URL in it stands alone, never inside another's query
+        # (``?next=https://other.test``), its path, query and fragment in
+        # their own case (``https://a.test/Case`` is not ``https://a.test/case``).
+        if not urls_shown(w.value, rest):
+            return False
+        if url_key(w.value):
+            return True
     if has_quantity(w.value):
         # A unit after a number in it, in the case it was saved in (a word
         # that is no unit in prose, ``min``, in any), the rest in any case,
@@ -3731,7 +3745,11 @@ class TransducerV3Hooks:
         # replaces only what the text showed before, never a form's control.
         # A screen whose scope does not name the latest save only adds what
         # was not seen: it clears nothing.
-        text_fields = _text_fields(ep, raw_text, ep.views)
+        # What a history header shows on its line (``Status: Active |
+        # Previous: | Status: Inactive``) is never the field
+        # (:func:`current_fields`), as :meth:`mark_read_back` reads it.
+        current = current_fields(raw_text)
+        text_fields = _text_fields(ep, current, ep.views)
         for f in shown_fields + text_fields:
             ep.view_labels.setdefault((f[3], f[1]), set()).add(_norm_label(f[0]))
         latest = self.owner._latest_commit_index(state)
@@ -3804,7 +3822,7 @@ class TransducerV3Hooks:
                 # The value as saved, its case kept (``5 Mg``), never what a
                 # history header shows (:func:`current_fields`).
                 or _contradicts(
-                    current_fields(raw_text),
+                    current,
                     _unit_source(w),
                     _squash(w.value),
                     siblings,
@@ -3820,7 +3838,7 @@ class TransducerV3Hooks:
             elif (
                 # Its own field, never only a sibling's (``Weight (Mg): 5``
                 # for this ``Weight (mg)``): :func:`_own_entries`.
-                (shown or _own_entries(raw_text, label, siblings))
+                (shown or _own_entries(current, label, siblings))
                 and not refused
                 and self.owner._scope_names(state, back, w.commit_index)
             ):

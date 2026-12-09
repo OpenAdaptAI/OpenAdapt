@@ -36,6 +36,7 @@ from openadapt.transducer_quantity import (
     _quantities,
     _unit_as_compared,
     spaced_quantities,
+    url_list,
 )
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
 from openadapt.transducer_v3_runtime import (
@@ -423,6 +424,10 @@ def _semantic_tokens(text: str) -> frozenset[str]:
     # Each number and its whole unit, compound ones too, its case kept
     # (``5 mg/dL`` is not ``5 mg/dl``): see :meth:`FormCommitLatch.match`.
     out.update(_QUANTITY_TOKEN + q for q in _quantity_list(text))
+    # Each URL as URLs compare, its path, query and fragment in their own
+    # case (``https://a.test/Case`` is not ``https://a.test/case``), held to
+    # as a quantity is: see :meth:`FormCommitLatch.match`.
+    out.update(_QUANTITY_TOKEN + u for u in url_list(text))
     out.update(f"{_FIELD_TOKEN}{f}{_VALUE_MARK}{v}" for f, v in pairs.items())
     return frozenset(out)
 
@@ -511,6 +516,8 @@ def _same_field_value(old: str, new: str, similarity: float) -> bool:
         return False
     if Counter(_quantity_list(old)) != Counter(_quantity_list(new)):
         return False
+    if Counter(url_list(old)) != Counter(url_list(new)):
+        return False  # ``https://a.test/Case`` is not ``https://a.test/case``
     return _jaccard(_semantic_tokens(old), _semantic_tokens(new)) >= similarity
 
 

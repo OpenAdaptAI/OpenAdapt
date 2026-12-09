@@ -43,6 +43,7 @@ from openadapt.transducer_quantity import (
     _unquoted,
     _value_unit,
     quantity_count,
+    suffixed_amount,
     unit_case_conflict,
     unit_label_key,
 )
@@ -583,8 +584,8 @@ def _whole_line_value_matches(
 
     if expected.strip() and not value.strip():
         return False  # an empty field never shows a value
-    if not _bare(expected) and expected.strip():
-        # Punctuation alone (``.``, ``-``, ``/``): that, never ``""``.
+    if expected.strip() and not any(ch.isalnum() for ch in expected):
+        # Punctuation alone (``.``, ``-``, ``/``): that, never ``/!`` or ``""``.
         return _unquoted(_squash(value)) == _unquoted(_squash(expected))
     if _inside_quantity(expected, value):
         return False  # ``\u20ac123.00%``, ``\u20ac123.00/kg``: another quantity
@@ -619,12 +620,13 @@ def _inside_quantity(expected: str, value: str) -> bool:
     core = _bare(expected)
     if not _value_unit(core)[1] or quantity_count(core, value):
         return False
-    # Its own decimals (``$5.00`` for ``$5``) are the same amount, as the
-    # matcher below reads it: a suffix after them (``$5.00%``) still makes it
-    # another.
-    decimals = r"(?:[.,]\d+(?!\d))?" if _amount(core) else ""
+    if _amount(core):
+        # One worth however its decimals are spelled (``$5`` for ``$5.00``,
+        # as the matcher below reads it): a suffix after it (``$5%``,
+        # ``$5.00 %``) still makes it another.
+        return suffixed_amount(core, value)
     suffix = rf"(?=[\w%/\u00b5\u03bc\u03a9]|{_PRODUCT}|{_SPACED_JOIN})"
-    found = re.escape(core) + decimals + suffix
+    found = re.escape(core) + suffix
     return bool(re.search(found, _squash(value), re.I))
 
 

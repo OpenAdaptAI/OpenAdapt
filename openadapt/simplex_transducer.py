@@ -482,11 +482,12 @@ def _quantize_coord(val: Any) -> Any:
 #: name or text, or its box. Anything else it carries (its ``type``,
 #: ``is_commit``, ``button``, ``modifiers``, ``click_count``, ``delay``,
 #: ``timeout``, ``force``) is how it is sent, never where; its own point
-#: (``x``/``y``) is kept with it and never hides the action's.
+#: (``x``/``y``) is kept with it and never hides the action's. A bare role
+#: (``button``) names no one target: many controls share it.
 _RAW_TARGET_KEYS = frozenset(
-    "selector dom_id id target target_name target_node_id target_role node_id "
-    "element element_id ref locator xpath css role aria_label name label text "
-    "value url href coordinates bbox".split()
+    "selector dom_id id target target_name target_node_id node_id element "
+    "element_id ref locator xpath css aria_label name label text value url "
+    "href coordinates bbox".split()
 )
 
 

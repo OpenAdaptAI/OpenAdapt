@@ -37,7 +37,13 @@ from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
 )
-from openadapt.transducer_quantity import has_quantity, quantity_count
+from openadapt.transducer_quantity import (
+    has_quantity,
+    has_url,
+    quantity_count,
+    url_key,
+    urls_shown,
+)
 
 __all__ = [
     "FetchObserver",
@@ -248,6 +254,14 @@ def has_whole_token(value: str, text: str) -> bool:
     want = _norm(value)
     if not want:
         return False
+    if has_url(value):
+        # Each URL in it stands alone, its path, query and fragment in their
+        # own case (``https://a.test/Case`` is not ``https://a.test/case``):
+        # :func:`~openadapt.transducer_quantity.urls_shown`.
+        if not urls_shown(value, text):
+            return False
+        if url_key(value):
+            return True
     if has_quantity(value):
         # A unit after a number, in its own case, read whole: ``\u2212123 mg
         # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``
