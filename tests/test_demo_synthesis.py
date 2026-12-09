@@ -500,6 +500,19 @@ def test_identifiers_differing_only_in_case_stay_two_identity_values() -> None:
         collect_paginated(Pager("", ""), identity=identity, settle_s=0)  # type: ignore[arg-type]
 
 
+def test_identity_match_and_dedup_fold_case_alike() -> None:
+    from openadapt.demo_synthesis import _distinct_identity
+
+    # One case fold (str.casefold) for both: "Straße" is "STRASSE", while
+    # "KIR" and "Kır" stay two words, so one "KIR" never counts as both.
+    assert _identity_matches("STRASSE 12", {"a": "Straße"})
+    assert _identity_matches("Straße", {"a": "STRASSE"})
+    expected = {"a": "KIR", "b": "Kır"}
+    assert _distinct_identity(expected) == ["KIR", "Kır"]
+    assert not _identity_matches("KIR KIR", expected)
+    assert _identity_matches("KIR, Kır", expected)
+
+
 class _OnePagePager:
     def identity_text(self) -> str:
         return "Longer 91234"

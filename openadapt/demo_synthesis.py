@@ -1948,24 +1948,28 @@ def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
     digit in it, an identifier, which must show with its own case: "aB12"
     does not match "Ab12".
     """
-    text = identity_text
+    # Words compared one by one under :func:`_identity_words`, the rule
+    # :func:`_distinct_identity` keeps values apart by: ``str.casefold``,
+    # never a regex's own case folding, which differs from it ("Straße"
+    # folds to "strasse"; "KIR" and "Kır" stay two words).
+    found = [
+        (_identity_words(m.group(0))[0], m.span())
+        for m in re.finditer(r"[^\W_]+", identity_text)
+    ]
+    words = [w for w, _span in found]
     claimed: list[tuple[int, int]] = []
     values = sorted(expected.values(), key=lambda v: -len(_identity_tokens(v)))
     for value in values:
-        words = re.findall(r"[^\W_]+", str(value))
-        if not words:
+        want = _identity_words(value)
+        if not want:
             return False
-        pattern = (
-            r"(?<![^\W_])"
-            + r"[\W_]+".join(
-                f"(?-i:{re.escape(w)})" if any(c.isdigit() for c in w) else re.escape(w)
-                for w in words
-            )
-            + r"(?![^\W_])"
-        )
-        for m in re.finditer(pattern, text, flags=re.IGNORECASE):
-            if all(m.end() <= a or m.start() >= b for a, b in claimed):
-                claimed.append(m.span())
+        n = len(want)
+        for i in range(len(words) - n + 1):
+            if tuple(words[i : i + n]) != want:
+                continue
+            span = (found[i][1][0], found[i + n - 1][1][1])
+            if all(span[1] <= a or span[0] >= b for a, b in claimed):
+                claimed.append(span)
                 break
         else:
             return False
@@ -2746,8 +2750,13 @@ def _origin_of(url: str) -> str:
 
 
 #: A point locked on before the pointer comes (``_lock_on``): ``(x, y, hit,
-#: chain, px, py, offsets)``.
-Aimed = tuple[float, float, Any, Any, float, float, list[list[float]]]
+#: chain, px, py, offsets, node)``, ``node`` the element DevTools hits there
+#: (:func:`_flat_tree_node`), in a closed shadow root too.
+Aimed = tuple[float, float, Any, Any, float, float, list[list[float]], int]
+
+#: What :meth:`PlaywrightAnchorKernel._flat_clear` gives where the browser
+#: has no DevTools: the scripts' own walks still ran.
+_NO_DEVTOOLS = -1
 
 
 class PlaywrightAnchorKernel:
@@ -3298,32 +3307,59 @@ class PlaywrightAnchorKernel:
         to the control or its list row, found with the point in one task),
         with where the point is on the page and each frame's own move on the
         way, through every frame around it (:data:`_TO_TOP_JS`), as ``(x, y,
-        hit, chain, px, py, offsets)``, before the pointer comes;
+        hit, chain, px, py, offsets, node)``, ``node`` the element DevTools
+        hits there (:meth:`_node_at`), before the pointer comes;
         ``STALE_PAGE`` when a frame around it is covered there, clipped
-        away, transformed, faded, inert or from another origin."""
+        away, transformed, faded, inert or from another origin, or the
+        control does not paint (:data:`_PAINTED_JS`): a control hidden
+        before the pointer comes is never hovered, whatever its hover would
+        show."""
         x, y, hit, chain = at
+        if not handle.evaluate(_PAINTED_JS):
+            raise Escalation("STALE_PAGE", "the control is hidden")
         top = handle.evaluate(_TO_TOP_JS, [x, y])
         if top is None:
             raise Escalation("STALE_PAGE", "the frame the control is in is covered")
-        if top[2] and not self._frames_true(handle, x, y, top[0], top[1]):
+        node = self._node_at(handle, x, y, float(top[0]), float(top[1]), top[2])
+        if node is None:
             raise Escalation(
-                "STALE_PAGE", "the frame the control is in is turned, faded or disabled"
+                "STALE_PAGE",
+                "the control renders in a box that is disabled, hidden, turned"
+                " or faded",
             )
-        if not top[2] and not self._flat_clear(top[0], top[1]):
-            raise Escalation(
-                "STALE_PAGE", "the control renders in a box that is disabled or hidden"
-            )
-        return x, y, hit, chain, float(top[0]), float(top[1]), top[2]
+        return x, y, hit, chain, float(top[0]), float(top[1]), top[2], node
 
-    def _flat_clear(self, px: float, py: float) -> bool:
+    def _node_at(
+        self,
+        handle: Any,
+        x: float,
+        y: float,
+        px: float,
+        py: float,
+        offsets: list[list[float]],
+    ) -> int | None:
+        """The element DevTools hits at ``(px, py)`` on the page, for
+        ``handle`` pressed at ``(x, y)`` in its own document, when it and
+        everything it renders in takes a press and shows: through the
+        frames around it (:meth:`_frames_true`) or in the page's own
+        document (:meth:`_flat_clear`); None when not. The press checks the
+        same element is hit there once the pointer rests on it: one put in
+        its place inside a closed shadow root is another."""
+        if offsets:
+            return self._frames_true(handle, x, y, px, py)
+        return self._flat_clear(px, py)
+
+    def _flat_clear(self, px: float, py: float) -> int | None:
         """For a control in the page's own document, pressed at ``(px,
-        py)``: whether the element hit there and every one it renders in
-        takes a press and shows as Chromium has them (:func:`_flat_tree_clear`),
+        py)``: the element hit there when it and every one it renders in
+        takes a press and shows as Chromium has them (:func:`_flat_tree_node`),
         through a slot in a closed shadow root the page's scripts cannot
-        see. True where the browser has no DevTools: the scripts' own walks
-        still ran."""
+        see; None when not. :data:`_NO_DEVTOOLS` where the browser has no
+        DevTools: the scripts' own walks still ran."""
         devtools = self._devtools()
-        return devtools is None or _flat_tree_clear(devtools, px, py)
+        if devtools is None:
+            return _NO_DEVTOOLS
+        return _flat_tree_node(devtools, px, py)
 
     @contextlib.contextmanager
     def _gone_is_stale(self) -> Iterator[None]:
@@ -3364,27 +3400,81 @@ class PlaywrightAnchorKernel:
             self._devtools_on = (session, self.page)
         return session
 
+    def _mark_closed_hidden(self) -> None:
+        """Mark, for the next read (:data:`_LOOK_JS`'s ``closedHidden``),
+        every text node slotted into a closed shadow root's hidden box
+        (:data:`_CLOSED_SLOT_HIDDEN_JS`): a bare "Draft" in a host whose
+        closed root wraps its slot at opacity 0 renders in no box the
+        page's scripts can see, and would read as shown. The marks of the
+        read before are cleared first. Nothing where the browser has no
+        DevTools; ``STALE_PAGE`` where it does but does not answer."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        devtools = self._devtools()
+        if devtools is None:
+            return
+        unanswered = (PlaywrightError, KeyError, TypeError)
+        try:
+            devtools.send(
+                "Runtime.evaluate",
+                {
+                    "expression": "document[Symbol.for("
+                    + json.dumps(_CLOSED_HIDDEN_KEY)
+                    + ")] = new WeakSet(), 0"
+                },
+            )
+            root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
+                "root"
+            ]
+            slots: list[int] = []
+            stack: list[tuple[Any, bool]] = [(root, False)]
+            while stack:
+                node, closed = stack.pop()
+                if closed and node.get("localName") == "slot":
+                    slots.append(node["backendNodeId"])
+                for shadow in node.get("shadowRoots", []):
+                    stack.append(
+                        (shadow, closed or shadow.get("shadowRootType") == "closed")
+                    )
+                stack.extend((child, closed) for child in node.get("children", []))
+            for key in slots:
+                found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
+                object_id = found["object"]["objectId"]
+                devtools.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": object_id,
+                        "functionDeclaration": _CLOSED_SLOT_HIDDEN_JS,
+                        "returnByValue": True,
+                    },
+                )
+                devtools.send("Runtime.releaseObject", {"objectId": object_id})
+        except unanswered:
+            raise Escalation(
+                "STALE_PAGE", "the page's closed shadow roots could not be read"
+            ) from None
+
     def _frames_true(
         self, handle: Any, x: float, y: float, px: float, py: float
-    ) -> bool:
+    ) -> int | None:
         """For ``handle`` in a frame, pressed at ``(x, y)`` in its document,
         ``(px, py)`` on the page: whether the browser shows it where the
         frames' boxes put it (its box on the page, through every transform
         around it, a closed shadow root's too, is its box in its document
         moved by the frames), and the element hit there and every one it
-        renders in takes a press and shows (:func:`_flat_tree_clear`). A
-        frame in a box the page's scripts cannot reach, reflected, faded or
-        aria-disabled, is not."""
+        renders in takes a press and shows (:func:`_flat_tree_node`): the
+        element hit there, None when not. A frame in a box the page's
+        scripts cannot reach, reflected, faded or aria-disabled, is not."""
         box = handle.bounding_box()
         if box is None:
-            return False
+            return None
         left, top, width, height = handle.evaluate(_RECT_JS)
         laid_out = (left + px - x, top + py - y, width, height)
         shown = (box["x"], box["y"], box["width"], box["height"])
         if any(abs(a - b) > 1 for a, b in zip(laid_out, shown)):
-            return False
+            return None
         devtools = self._devtools()
-        return devtools is not None and _flat_tree_clear(devtools, px, py)
+        return None if devtools is None else _flat_tree_node(devtools, px, py)
 
     def _click_now(
         self,
@@ -3411,6 +3501,9 @@ class PlaywrightAnchorKernel:
         click.
         """
         self.pointer_at = None
+        # Aimed here (:data:`_AIM_JS`), the point is on no other control in
+        # it; a point given (a list row's) was chosen by its own rule.
+        controls = at is None
         if at is None:
             # A frame around it not rendered never shows it: no wait.
             if not handle.evaluate(_FRAMES_SHOWN_JS):
@@ -3426,10 +3519,52 @@ class PlaywrightAnchorKernel:
         # page's root: never hovered, whatever its hover would clear.
         if not aimed[2].evaluate(_HIT_PRESSABLE_JS, row or handle):
             raise Escalation("STALE_PAGE", "the control does not take a press")
+        # A list row's text as shown before the pointer comes, case kept: a
+        # row whose "aB12" turns "Ab12" on hover is another record.
+        text = self._row_text(row) if row is not None else None
         with self._gone_is_stale():
             self.page.mouse.move(aimed[4], aimed[5])
-            self._press_here(handle, aimed, self.catalog.spec(anchor_id).commits, row)
+            self._press_here(
+                handle,
+                aimed,
+                self.catalog.spec(anchor_id).commits,
+                row,
+                text,
+                controls,
+            )
         return None
+
+    def _row_text(self, row: Any) -> str:
+        """List ``row``'s rendered text (:data:`_RENDERED_JS`), spacing
+        collapsed and case kept; ``STALE_PAGE`` for text that cannot be
+        read."""
+        self._mark_closed_hidden()
+        text = str(row.evaluate(_RENDERED_JS))
+        if text == _UNREADABLE:
+            raise Escalation("STALE_PAGE", "the row shows text that cannot be read")
+        return " ".join(text.split())
+
+    def _still_aimed(
+        self, handle: Any, aimed: Aimed, row: Any = None, controls: bool = True
+    ) -> bool:
+        """Whether ``handle`` is still as :meth:`_lock_on` found it once
+        the pointer rests at ``aimed``: the same element hit there and the
+        same elements up from it to the control (in list ``row`` when
+        given), the frames around it where they were (:data:`_STILL_HIT_JS`),
+        the control still painted (:data:`_PAINTED_JS`), and the same
+        element DevTools hits there, in a closed shadow root too, still
+        taking a press and shown (:meth:`_node_at`): one put in place of
+        the button inside a closed shadow root is another. With
+        ``controls``, as :data:`_AIM_JS` aims, the point is on no other
+        control inside ``handle`` (a list row's Preview, chosen on purpose
+        when nothing else of the row shows, is pressed without it)."""
+        x, y, hit, chain, px, py, offsets, node = aimed
+        args = [hit, chain, row, x, y, px, py, offsets, controls]
+        return bool(
+            handle.evaluate(_STILL_HIT_JS, args)
+            and handle.evaluate(_PAINTED_JS)
+            and self._node_at(handle, x, y, px, py, offsets) == node
+        )
 
     def _press_here(
         self,
@@ -3437,26 +3572,27 @@ class PlaywrightAnchorKernel:
         aimed: Aimed,
         commits: bool,
         row: Any = None,
+        row_text: str | None = None,
+        controls: bool = True,
     ) -> None:
         """Press where the pointer rests on ``handle``, at ``aimed``
         (:meth:`_lock_on`), counting a committing control's write just
         before: the element hit there must still be the one hit before the
         pointer came, the elements from it up to the control (in list
         ``row`` when given) the same ones, the frames around it where they
-        were (:data:`_STILL_HIT_JS`), and the control still painted (no
-        opacity 0 on it or around it, visible) and take a press, as must the
-        element hit and each up from it (:data:`_HIT_PRESSABLE_JS`), or this
-        halts (``STALE_PAGE``) with nothing counted or pressed."""
-        x, y, hit, chain, px, py, offsets = aimed
-        if (
-            not handle.evaluate(_STILL_HIT_JS, [hit, chain, row, x, y, px, py, offsets])
-            or not handle.evaluate(_PAINTED_JS)
-            or (offsets and not self._frames_true(handle, x, y, px, py))
-            or (not offsets and not self._flat_clear(px, py))
-        ):
+        were, the same element DevTools hits there (:meth:`_still_aimed`),
+        the row's text as it was (``row_text``, case kept), and the control
+        still painted (no opacity 0 on it or around it, visible) and take a
+        press, as must the element hit and each up from it
+        (:data:`_HIT_PRESSABLE_JS`), or this halts (``STALE_PAGE``) with
+        nothing counted or pressed."""
+        hit = aimed[2]
+        if not self._still_aimed(handle, aimed, row, controls):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
+        if row_text is not None and self._row_text(row) != row_text:
+            raise Escalation("STALE_PAGE", "the row's text changed under the pointer")
         # Playwright takes aria-disabled from the DOM parent, not the slot a
         # control renders in: both are asked.
         if (
@@ -3498,7 +3634,8 @@ class PlaywrightAnchorKernel:
                 waited += 50
             if not 0 <= int(index) < len(rows):
                 raise Escalation("STALE_PAGE", "the table row is not on screen")
-            return self._click_now(rows[int(index)], anchor_id)
+            target = rows[int(index)]
+            return self._click_now(target, anchor_id, row=target)
 
         self._step(
             lambda: self._act(anchor_id, row),
@@ -3677,6 +3814,111 @@ class PlaywrightAnchorKernel:
 #: any box does, rather than handing it to the viewport: the root's
 #: overflow is not visible (the root takes the viewport's), or the body or
 #: the root has any containment. Shared by the text reader and the aim.
+#: Whether a computed ``filter`` hides what it paints: an ``opacity(0)``
+#: filter hides a box at opacity 1, and a ``url()`` filter may too. One rule
+#: for a control's paint check and a text's.
+_FILTER_HIDES_JS = r"""
+  const filterHides = f => !!f && f !== 'none' && (/url\(/.test(f)
+    || [...f.matchAll(/opacity\(\s*([-\d.]+)%?\s*\)/g)].some(m => parseFloat(m[1]) <= 0));
+"""
+
+#: A box turned or skewed, as shown, for every clip walk (where a control
+#: is pressed, which text shows, where a list row is clicked): ``linear``
+#: is the 2D part of how a box shows, by its transforms and those of every
+#: box around it (null on a motion path or in 3D); ``paddingQuad`` its
+#: padding box on screen as four corners (its local corners inside the
+#: borders, taken through ``linear``, placed where its border box's bounds
+#: are; null when that cannot be worked out, ``[]`` for none);
+#: ``inQuads`` whether a point is inside every quad; ``facing`` how a box
+#: shows, ``[fx, fy]``, -1 for an axis reflected, null when turned or
+#: skewed.
+_QUAD_JS = """
+  const quadUp = e => e.assignedSlot || e.parentElement
+    || (e.parentNode && e.parentNode.host) || null;
+  const linear = a => {
+    let m = new DOMMatrix();
+    for (let e = a; e; e = quadUp(e)) {
+      const s = getComputedStyle(e);
+      if (s.display === 'contents' || s.display === 'inline') continue;
+      if ((s.offsetPath && s.offsetPath !== 'none')
+          || (s.perspective && s.perspective !== 'none')) return null;
+      let own = new DOMMatrix();
+      if (s.rotate && s.rotate !== 'none') {
+        if (!/^-?[\\d.]+(deg|rad|grad|turn)$/.test(s.rotate)) return null;
+        own = own.multiply(new DOMMatrix(`rotate(${s.rotate})`));
+      }
+      if (s.scale && s.scale !== 'none') {
+        const [kx, ky = kx] = s.scale.split(/\\s+/).map(parseFloat);
+        own = own.scale(kx, ky);
+      }
+      if (s.transform && s.transform !== 'none') {
+        own = own.multiply(new DOMMatrix(s.transform));
+      }
+      if (!own.is2D) return null;
+      m = own.multiply(m);
+    }
+    return m;
+  };
+  const paddingQuad = (a, s, q) => {
+    const m = linear(a);
+    if (!m) return null;
+    const W = a.offsetWidth, H = a.offsetHeight;
+    const map = ([x, y]) => [m.a * x + m.c * y, m.b * x + m.d * y];
+    const outer = [[0, 0], [W, 0], [W, H], [0, H]].map(map);
+    const xs = outer.map(p => p[0]), ys = outer.map(p => p[1]);
+    if (Math.abs(Math.max(...xs) - Math.min(...xs) - q.width) > 1
+        || Math.abs(Math.max(...ys) - Math.min(...ys) - q.height) > 1) return null;
+    const tx = q.left - Math.min(...xs), ty = q.top - Math.min(...ys);
+    const b = k => parseFloat(s[`border${k}Width`]) || 0;
+    const [l, t, r, d] = [b('Left'), b('Top'), W - b('Right'), H - b('Bottom')];
+    if (r <= l || d <= t) return [];
+    return [[l, t], [r, t], [r, d], [l, d]].map(p => {
+      const [u, v] = map(p);
+      return [u + tx, v + ty];
+    });
+  };
+  const inQuads = (quads, x, y) => quads.every(Q => {
+    if (!Q.length) return false;
+    let pos = false, neg = false;
+    for (let i = 0; i < 4; i++) {
+      const [x1, y1] = Q[i], [x2, y2] = Q[(i + 1) % 4];
+      const c = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1);
+      if (c > 1e-6) pos = true;
+      if (c < -1e-6) neg = true;
+    }
+    return !(pos && neg);
+  });
+  const facing = a => {
+    let fx = 1, fy = 1;
+    for (let e = a; e; e = quadUp(e)) {
+      const s = getComputedStyle(e);
+      if (s.rotate && s.rotate !== 'none') return null;
+      if (s.offsetPath && s.offsetPath !== 'none') return null;
+      if (s.scale && s.scale !== 'none') {
+        const [kx, ky = kx] = s.scale.split(/\\s+/).map(parseFloat);
+        fx *= Math.sign(kx) || 1;
+        fy *= Math.sign(ky) || 1;
+      }
+      if (s.transform && s.transform !== 'none') {
+        const m = new DOMMatrixReadOnly(s.transform);
+        if (!m.is2D || Math.abs(m.b) > 1e-6 || Math.abs(m.c) > 1e-6) return null;
+        fx *= Math.sign(m.a) || 1;
+        fy *= Math.sign(m.d) || 1;
+      }
+    }
+    return [fx, fy];
+  };
+  // Paint containment clips a box's content to its padding box, whatever
+  // its overflow.
+  const paints = s => /paint|strict|content/.test(s.contain);
+"""
+
+#: The text nodes the kernel found, through DevTools, slotted into a closed
+#: shadow root's hidden box (a wrapper at opacity 0 the page's scripts
+#: cannot see), marked before each read (:meth:`PlaywrightAnchorKernel.
+#: _mark_closed_hidden`).
+_CLOSED_HIDDEN_KEY = "openadapt.closedHidden"
+
 _BODY_CLIPS_JS = """
   const bodyClips = () => {
     const b = document.body, r = document.documentElement;
@@ -3706,17 +3948,28 @@ _BODY_CLIPS_JS = """
 #: a shadow root: the caller halts rather than read nothing.
 _LOOK_JS = (
     _BODY_CLIPS_JS
+    + _FILTER_HIDES_JS
+    + _QUAD_JS
     + """
   const parentOf = n => n.parentElement || (n.parentNode && n.parentNode.host) || null;
   const flatParent = n => n.assignedSlot || parentOf(n);
   // checkVisibility walks the boxes a node renders in as layout does,
   // through a slot in a closed shadow root too, out of reach of the walk:
   // asked of the nearest element with a box (display: contents has none).
+  // A filter to nothing (opacity(0), url()) hides a box at opacity 1, as it
+  // hides a control. A text node slotted into a closed shadow root's hidden
+  // box, which no walk here reaches, is one the kernel marked
+  // (closedHidden).
+  const closedHidden = document[Symbol.for('"""
+    + _CLOSED_HIDDEN_KEY
+    + """')];
   const faded = n => {
+    if (n.nodeType === 3 && closedHidden && closedHidden.has(n)) return true;
     const start = n.nodeType === 1 ? n : flatParent(n);
     for (let e = start; e; e = flatParent(e)) {
       const s = getComputedStyle(e);
-      if (s.display !== 'contents' && parseFloat(s.opacity) <= 0) return true;
+      if (s.display !== 'contents'
+          && (parseFloat(s.opacity) <= 0 || filterHides(s.filter))) return true;
     }
     let box = start;
     while (box && getComputedStyle(box).display === 'contents') box = flatParent(box);
@@ -3752,7 +4005,9 @@ _LOOK_JS = (
   // left once every flat-tree ancestor that clips it has cut it to its
   // padding box: overflow-x cuts left and right, overflow-y top and bottom,
   // each alone, so a row of no height whose overflow-y is visible still
-  // shows a label below it. Only an ancestor holding the node's box clips
+  // shows a label below it; paint containment cuts both, whatever its
+  // overflow; a turned or skewed box clipping both ways cuts to its padding
+  // box as shown (paddingQuad), as a press is aimed. Only an ancestor holding the node's box clips
   // it: a positioned box escapes static ancestors (a fixed one all but a
   // transformed or contained one), and an inline box clips nothing. The
   // root clips only as the viewport, which counts as shown, and the body
@@ -3803,7 +4058,7 @@ _LOOK_JS = (
   // positioned (generated text set absolutely), in place of node's own.
   const clipBox = (node, inside = false, from = null) => {
     let [l, t, r, b] = [-Infinity, -Infinity, Infinity, Infinity];
-    const ells = [];
+    const ells = [], quads = [];
     let pos = from
       || (node.nodeType === 1 && !inside ? getComputedStyle(node).position : 'static');
     const bodyOwn = bodyClips();
@@ -3818,7 +4073,23 @@ _LOOK_JS = (
       if (pos === 'absolute' && s.position === 'static' && !holdsFixed) continue;
       pos = s.position;
       if (s.display === 'inline') continue;
+      const paint = paints(s);
+      const [cx, cy] = [paint || CLIPS.has(s.overflowX), paint || CLIPS.has(s.overflowY)];
+      if (!cx && !cy) continue;
       const box = a.getBoundingClientRect();
+      // Turned or skewed and clipped both ways: cut to its padding box as
+      // shown (paddingQuad), as a press is aimed, the bounds here and each
+      // box tried against it (within).
+      const quad = !facing(a) && cx && cy ? paddingQuad(a, s, box) : null;
+      if (quad) {
+        quads.push(quad);
+        const us = quad.map(p => p[0]), vs = quad.map(p => p[1]);
+        l = Math.max(l, us.length ? Math.min(...us) : Infinity);
+        r = Math.min(r, us.length ? Math.max(...us) : -Infinity);
+        t = Math.max(t, vs.length ? Math.min(...vs) : Infinity);
+        b = Math.min(b, vs.length ? Math.max(...vs) : -Infinity);
+        continue;
+      }
       const sx = Math.abs(box.width - a.offsetWidth) > 1 ? box.width / a.offsetWidth : 1;
       const sy = Math.abs(box.height - a.offsetHeight) > 1 ? box.height / a.offsetHeight : 1;
       const [fx, fy] = flipped(a);
@@ -3835,9 +4106,9 @@ _LOOK_JS = (
         inset('Bottom', a.offsetHeight - a.clientTop - a.clientHeight)];
       if (fx) [il, ir] = [ir, il];
       if (fy) [it, ib] = [ib, it];
-      if (CLIPS.has(s.overflowX)) {
+      if (cx) {
         const [from, to] = [box.left + il * sx, box.right - ir * sx];
-        if (s.textOverflow !== 'clip') {
+        if (CLIPS.has(s.overflowX) && s.textOverflow !== 'clip') {
           // Whether a line overflows is measured in fractions of a pixel
           // (``ellipsized``): whole-pixel scroll and client widths can be
           // equal with the last character under the ellipsis. The content
@@ -3851,16 +4122,28 @@ _LOOK_JS = (
         l = Math.max(l, from);
         r = Math.min(r, to);
       }
-      if (CLIPS.has(s.overflowY)) {
+      if (cy) {
         t = Math.max(t, box.top + it * sy);
         b = Math.min(b, box.bottom - ib * sy);
       }
     }
-    return Object.assign([l, t, r, b], {ells});
+    return Object.assign([l, t, r, b], {ells, quads});
   };
-  // Whether some of rect is left inside clip, a clipBox.
-  const within = (rect, [l, t, r, b]) => Math.min(r, rect.right) > Math.max(l, rect.left)
-    && Math.min(b, rect.bottom) > Math.max(t, rect.top);
+  // Whether some of rect is left inside clip, a clipBox: inside its bounds,
+  // and, in a turned clip, a point of that part inside its quads.
+  const within = (rect, clip) => {
+    const [l, t, r, b] = clip;
+    const x0 = Math.max(l, rect.left), x1 = Math.min(r, rect.right);
+    const y0 = Math.max(t, rect.top), y1 = Math.min(b, rect.bottom);
+    if (x1 <= x0 || y1 <= y0) return false;
+    if (!clip.quads || !clip.quads.length) return true;
+    for (const fy of [0.1, 0.5, 0.9]) {
+      for (const fx of [0.1, 0.5, 0.9]) {
+        if (inQuads(clip.quads, x0 + (x1 - x0) * fx, y0 + (y1 - y0) * fy)) return true;
+      }
+    }
+    return false;
+  };
   // Whether an ellipsis of clip covers rect, a character's box: its line
   // (any box of the ellipsis' box's content level with it, rect included)
   // overflows the content box's end edge by more than layout's 1/64 px,
@@ -3907,7 +4190,8 @@ _LOOK_JS = (
     const clip = clipBox(n), range = document.createRange();
     range.selectNodeContents(n);
     const [l, t, r, b] = clip;
-    if (!clip.ells.length && [...range.getClientRects()].every(x => x.left >= l
+    if (!clip.ells.length && !clip.quads.length
+        && [...range.getClientRects()].every(x => x.left >= l
         && x.right <= r && x.top >= t && x.bottom <= b)) return n.data;
     let out = '', at = 0;
     for (const ch of n.data) {
@@ -4011,15 +4295,17 @@ _LOOK_JS = (
   // viewport (FAN, the middle first: a badge may cover it), where it is
   // hit, and the element hit there; null for none.
   const pointOn = (row, el, node, rects, controls) => {
-    const [l, t, r, b] = clipBox(node);
+    const clip = clipBox(node), [l, t, r, b] = clip;
     for (const x of rects) {
-      if (!within(x, [l, t, r, b])) continue;
+      if (!within(x, clip)) continue;
       const x0 = Math.max(l, x.left, 0), y0 = Math.max(t, x.top, 0);
       const w = Math.min(r, x.right, innerWidth) - x0;
       const h = Math.min(b, x.bottom, innerHeight) - y0;
       if (w <= 0 || h <= 0) continue;
       for (const [fx, fy] of FAN) {
-        const px = x0 + w * fx, py = y0 + h * fy, hit = hitAt(px, py);
+        const px = x0 + w * fx, py = y0 + h * fy;
+        if (clip.quads.length && !inQuads(clip.quads, px, py)) continue;
+        const hit = hitAt(px, py);
         if (hits(row, el, hit, controls)) return [el, px, py, hit, chainTo(hit, row)];
       }
     }
@@ -4165,16 +4451,18 @@ _LOOK_JS = (
   // Whether a box around el (el's own too, with inside) up to the root cuts
   // what renders in it: skips painting its content, masks it, contains it
   // in any way (body and root too), clips its overflow, or ends its lines
-  // in an ellipsis. The root and body clip their overflow only as the
-  // viewport does.
+  // in an ellipsis. The root clips its overflow only as the viewport does,
+  // and the body too unless it clips as its own box (bodyClips()), as
+  // clipBox has them.
   const clipped = (el, inside) => {
+    const bodyOwn = bodyClips();
     for (let a = inside ? el : flatParent(el); a; a = flatParent(a)) {
       const s = getComputedStyle(a);
       if ((s.contentVisibility && s.contentVisibility !== 'visible') || masked(s)
           || (s.contain && s.contain !== 'none')) {
         return true;
       }
-      if (s.display === 'contents' || a === document.body
+      if (s.display === 'contents' || (a === document.body && !bodyOwn)
           || a === document.documentElement) continue;
       if (CLIPS.has(s.overflowX) || CLIPS.has(s.overflowY)
           || s.textOverflow === 'ellipsis') return true;
@@ -4224,7 +4512,8 @@ _LOOK_JS = (
     return ['::before', '::after'].some(which => {
       const ps = getComputedStyle(el, which);
       const c = ps.content;
-      const bare = c === '""' && (paintedSize(ps).some(v => v <= 0) || !paintsBox(ps));
+      const bare = c === '""' && !paintsOutside(ps)
+        && (paintedSize(ps).some(v => v <= 0) || !paintsBox(ps));
       if (/^(absolute|fixed)$/.test(ps.position) && (bare
           || ps.visibility !== 'visible' || parseFloat(ps.opacity) <= 0
           || faded(el))) return false;
@@ -4250,12 +4539,18 @@ _LOOK_JS = (
   // Whether pseudo-element style s paints anything of its own box: a
   // background, a border side of some width, style and color, outline,
   // shadow or text decoration.
+  // A border image paints whatever the border's color (a transparent
+  // border with a fill image paints over the whole box).
   const paintsBox = s => s.backgroundImage !== 'none' || !clear(s.backgroundColor)
     || ['Top', 'Right', 'Bottom', 'Left'].some(k => parseFloat(s[`border${k}Width`]) > 0
       && !['none', 'hidden'].includes(s[`border${k}Style`])
       && !clear(s[`border${k}Color`]))
-    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0)
-    || s.boxShadow !== 'none' || (s.textDecorationLine || 'none') !== 'none';
+    || (!!s.borderImageSource && s.borderImageSource !== 'none')
+    || paintsOutside(s) || (s.textDecorationLine || 'none') !== 'none';
+  // Whether style s paints past its box, so even a box of no size paints:
+  // a shadow (spread 200px around a 0x0 box) or an outline.
+  const paintsOutside = s => (!!s.boxShadow && s.boxShadow !== 'none')
+    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
   // The text a pseudo-element (which) shows: its content, or, for a list
   // marker with none, its list-style-type string (content). Hidden, at
   // opacity 0 or not displayed, it shows none. For shows (is any text
@@ -4766,11 +5061,19 @@ _HIT_JS = (
   // label's.
   const ACTIVE = 'a[href], button, input:not([type="hidden"]), select, textarea,'
     + ' details, iframe, embed, object, audio[controls], video[controls], img[usemap]';
-  const labelledElsewhere = (n, el) => {
+  // A control of its own, by markup or role: pressed inside el, el is not
+  // what is pressed.
+  const CONTROL = ACTIVE + ', [role="button"], [role="link"], [role="checkbox"],'
+    + ' [role="switch"], [role="radio"]';
+  const labelledElsewhere = (n, el, controls = true) => {
+    let below = true;
     for (let e = n; e; e = flatUp(e)) {
+      if (e === el) below = false;
       if (e.localName === 'label') {
         const c = e.control;
         if (c && c !== el) return true;
+      } else if (controls && below && e.matches(CONTROL)) {
+        return true;
       } else if (e.matches(ACTIVE)) {
         return false;
       }
@@ -4850,93 +5153,11 @@ _AIM_JS = (
     "el => {"
     + _HIT_JS
     + _BODY_CLIPS_JS
+    + _QUAD_JS
     + """
   let [cl, ct, cr, cb] = [0, 0, innerWidth, innerHeight];
   const root = document.documentElement;
-  const paints = s => /paint|strict|content/.test(s.contain);
-  // The 2D part of how box a shows, by its transforms and those of every
-  // box around it, translation aside; null on a motion path or in 3D.
-  const linear = a => {
-    let m = new DOMMatrix();
-    for (let e = a; e; e = flatUp(e)) {
-      const s = getComputedStyle(e);
-      if (s.display === 'contents' || s.display === 'inline') continue;
-      if ((s.offsetPath && s.offsetPath !== 'none')
-          || (s.perspective && s.perspective !== 'none')) return null;
-      let own = new DOMMatrix();
-      if (s.rotate && s.rotate !== 'none') {
-        if (!/^-?[\\d.]+(deg|rad|grad|turn)$/.test(s.rotate)) return null;
-        own = own.multiply(new DOMMatrix(`rotate(${s.rotate})`));
-      }
-      if (s.scale && s.scale !== 'none') {
-        const [kx, ky = kx] = s.scale.split(/\\s+/).map(parseFloat);
-        own = own.scale(kx, ky);
-      }
-      if (s.transform && s.transform !== 'none') {
-        own = own.multiply(new DOMMatrix(s.transform));
-      }
-      if (!own.is2D) return null;
-      m = own.multiply(m);
-    }
-    return m;
-  };
-  // The padding box of a turned or skewed box a (style s, client box q) on
-  // screen, as four corners: its local corners, inside the borders, taken
-  // through linear(a), placed where its border box's bounds are; null when
-  // that cannot be worked out.
-  const paddingQuad = (a, s, q) => {
-    const m = linear(a);
-    if (!m) return null;
-    const W = a.offsetWidth, H = a.offsetHeight;
-    const map = ([x, y]) => [m.a * x + m.c * y, m.b * x + m.d * y];
-    const outer = [[0, 0], [W, 0], [W, H], [0, H]].map(map);
-    const xs = outer.map(p => p[0]), ys = outer.map(p => p[1]);
-    if (Math.abs(Math.max(...xs) - Math.min(...xs) - q.width) > 1
-        || Math.abs(Math.max(...ys) - Math.min(...ys) - q.height) > 1) return null;
-    const tx = q.left - Math.min(...xs), ty = q.top - Math.min(...ys);
-    const b = k => parseFloat(s[`border${k}Width`]) || 0;
-    const [l, t, r, d] = [b('Left'), b('Top'), W - b('Right'), H - b('Bottom')];
-    if (r <= l || d <= t) return [];
-    return [[l, t], [r, t], [r, d], [l, d]].map(p => {
-      const [u, v] = map(p);
-      return [u + tx, v + ty];
-    });
-  };
-  // Whether (x, y) is inside every quad (a convex one, edges included).
   const quads = [];
-  const inQuads = (x, y) => quads.every(Q => {
-    if (!Q.length) return false;
-    let pos = false, neg = false;
-    for (let i = 0; i < 4; i++) {
-      const [x1, y1] = Q[i], [x2, y2] = Q[(i + 1) % 4];
-      const c = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1);
-      if (c > 1e-6) pos = true;
-      if (c < -1e-6) neg = true;
-    }
-    return !(pos && neg);
-  });
-  // How box a shows, by its transforms and those of every box around it:
-  // [fx, fy], -1 for an axis reflected; null when turned or skewed.
-  const facing = a => {
-    let fx = 1, fy = 1;
-    for (let e = a; e; e = flatUp(e)) {
-      const s = getComputedStyle(e);
-      if (s.rotate && s.rotate !== 'none') return null;
-      if (s.offsetPath && s.offsetPath !== 'none') return null;
-      if (s.scale && s.scale !== 'none') {
-        const [kx, ky = kx] = s.scale.split(/\\s+/).map(parseFloat);
-        fx *= Math.sign(kx) || 1;
-        fy *= Math.sign(ky) || 1;
-      }
-      if (s.transform && s.transform !== 'none') {
-        const m = new DOMMatrixReadOnly(s.transform);
-        if (!m.is2D || Math.abs(m.b) > 1e-6 || Math.abs(m.c) > 1e-6) return null;
-        fx *= Math.sign(m.a) || 1;
-        fy *= Math.sign(m.d) || 1;
-      }
-    }
-    return [fx, fy];
-  };
   for (let a = flatUp(el); a; a = flatUp(a)) {
     const s = getComputedStyle(a);
     if (s.display === 'contents') continue;
@@ -4986,7 +5207,7 @@ _AIM_JS = (
       if (w <= 0 || h <= 0) continue;
       for (const [fx, fy] of FAN) {
         const x = l + w * fx, y = t + h * fy;
-        if (cut && !inQuads(x, y)) continue;
+        if (cut && !inQuads(quads, x, y)) continue;
         const hit = hitAt(x, y);
         if (hit && inside(hit, el) && !labelledElsewhere(hit, el)) {
           return [x, y, hit, chainOf(hit, el)];
@@ -5039,15 +5260,54 @@ _CLOSED_BOX_JS = """function () {
 }"""
 
 
-def _flat_tree_clear(devtools: Any, px: float, py: float) -> bool:
-    """Whether the element the browser hits at ``(px, py)`` in the page's
-    viewport, and every element it renders in up to the page's root, takes
-    a press and shows, as Chromium's DOM tree has it: the slot a node
-    renders in, in a closed shadow root too (where ``assignedSlot`` is null
-    to the page's scripts, so a walk there skips the box around the slot),
-    and the frame around each document. None inert, the nearest ``aria-disabled`` not
-    "true", and each element in a closed shadow root shown as laid out
-    (:data:`_CLOSED_BOX_JS`). False when the browser answers none of it."""
+#: Run on a slot in a closed shadow root (``this``), out of reach of the
+#: page's scripts: whether what renders in it is hidden (the slot not
+#: visible, or it or a box around it not displayed, at opacity 0 or
+#: filtered to nothing, up through the shadow host); if so, each text node
+#: assigned to it is marked in the set :data:`_LOOK_JS` reads
+#: (``closedHidden``), so text slotted into a wrapper at opacity 0 is never
+#: read as shown.
+_CLOSED_SLOT_HIDDEN_JS = (
+    "function () {"
+    + _FILTER_HIDES_JS
+    + """
+  let hidden = getComputedStyle(this).visibility !== 'visible';
+  for (let e = this; e && !hidden; e = e.assignedSlot || e.parentElement
+       || (e.parentNode && e.parentNode.host) || null) {
+    const s = getComputedStyle(e);
+    hidden = s.display === 'none' || (s.display !== 'contents'
+      && (parseFloat(s.opacity) <= 0 || filterHides(s.filter)));
+  }
+  const set = document[Symbol.for('"""
+    + _CLOSED_HIDDEN_KEY
+    + """')];
+  if (hidden && set) {
+    for (const n of this.assignedNodes({flatten: true})) {
+      if (n.nodeType === 3) set.add(n);
+    }
+  }
+  return hidden;
+}"""
+)
+
+#: Elements a ``disabled`` attribute disables (a fieldset's disables what is
+#: in it, but for its first legend).
+_DISABLES = frozenset({"button", "input", "select", "textarea", "option", "optgroup"})
+
+
+def _flat_tree_node(devtools: Any, px: float, py: float) -> int | None:
+    """The element the browser hits at ``(px, py)`` in the page's viewport
+    (its ``backendNodeId``, in a closed shadow root too), when it and every
+    element it renders in up to the page's root takes a press and shows, as
+    Chromium's DOM tree has it: the slot a node renders in, in a closed
+    shadow root too (where ``assignedSlot`` is null to the page's scripts,
+    so a walk there skips the box around the slot), and the frame around
+    each document. None inert or disabled (a ``disabled`` button, input,
+    select, textarea, option or optgroup; a ``disabled`` fieldset but for
+    its first legend), the nearest ``aria-disabled`` not "true", and each
+    element in a closed shadow root shown as laid out
+    (:data:`_CLOSED_BOX_JS`). None when not, or when the browser answers
+    none of it."""
     from playwright.sync_api import Error as PlaywrightError
 
     unanswered = (PlaywrightError, KeyError, TypeError)
@@ -5065,7 +5325,7 @@ def _flat_tree_clear(devtools: Any, px: float, py: float) -> bool:
         )["backendNodeId"]
         root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
     except unanswered:
-        return False
+        return None
     nodes: dict[int, Any] = {}
     up: dict[int, int] = {}
     closed: set[int] = set()
@@ -5094,16 +5354,32 @@ def _flat_tree_clear(devtools: Any, px: float, py: float) -> bool:
         if "contentDocument" in node:
             stack.append((node["contentDocument"], key, hidden))
     if hit not in nodes:
-        return False
+        return None
     aria: bool | None = None
     key: int | None = hit
+    below: int | None = None
     while key is not None:
         node = nodes[key]
         if node["nodeType"] == 1:
             pairs = node.get("attributes", [])
             attrs = dict(zip(pairs[::2], pairs[1::2]))
             if "inert" in attrs:
-                return False
+                return None
+            name = str(node.get("localName", "")).lower()
+            if "disabled" in attrs and name in _DISABLES:
+                return None
+            if "disabled" in attrs and name == "fieldset":
+                legend = next(
+                    (
+                        c["backendNodeId"]
+                        for c in node.get("children", [])
+                        if c.get("nodeType") == 1
+                        and str(c.get("localName", "")).lower() == "legend"
+                    ),
+                    None,
+                )
+                if legend is None or legend != below:
+                    return None
             if aria is None and "aria-disabled" in attrs:
                 aria = attrs["aria-disabled"].strip().lower() == "true"
             if key in closed:
@@ -5122,11 +5398,11 @@ def _flat_tree_clear(devtools: Any, px: float, py: float) -> bool:
                         {"objectId": found["object"]["objectId"]},
                     )
                 except unanswered:
-                    return False
+                    return None
                 if shown is not True:
-                    return False
-        key = up.get(key)
-    return aria is not True
+                    return None
+        below, key = key, up.get(key)
+    return hit if aria is not True else None
 
 
 #: Whether ``el``, pressed at ``[x, y]`` in its own document, ``[px, py]``
@@ -5141,7 +5417,7 @@ def _flat_tree_clear(devtools: Any, px: float, py: float) -> bool:
 #: around it that takes another control as the pointer comes (``for`` set
 #: on hover) keeps the chain, and is found again (``labelledElsewhere``).
 _STILL_HIT_JS = (
-    "(el, [hit, chain, row, x, y, px, py, offsets]) => {"
+    "(el, [hit, chain, row, x, y, px, py, offsets, controls]) => {"
     + _HIT_JS
     + """
   if (!el.isConnected || !hit.isConnected || !chain) return false;
@@ -5154,7 +5430,7 @@ _STILL_HIT_JS = (
   }
   const now = chainOf(hitAt(x, y), row || el);
   return !!now && now.length === chain.length && now.every((e, i) => e === chain[i])
-    && chain[0] === hit && inside(hit, el) && !labelledElsewhere(hit, row || el);
+    && chain[0] === hit && inside(hit, el) && !labelledElsewhere(hit, el, controls);
 }"""
 )
 
@@ -5246,9 +5522,10 @@ _PRESSABLE_JS = """el => {
 #: shadow hosts; checkVisibility also through a slot in a closed shadow
 #: root, out of reach of the walk), none of them filtered to nothing (an
 #: opacity(0) filter hides a box at opacity 1; a url() filter may too).
-_PAINTED_JS = r"""el => {
-  const filterHides = f => !!f && f !== 'none' && (/url\(/.test(f)
-    || [...f.matchAll(/opacity\(\s*([-\d.]+)%?\s*\)/g)].some(m => parseFloat(m[1]) <= 0));
+_PAINTED_JS = (
+    "el => {"
+    + _FILTER_HIDES_JS
+    + r"""
   const own = getComputedStyle(el);
   if (own.visibility !== 'visible') return false;
   if (own.display !== 'contents' && el.checkVisibility
@@ -5263,6 +5540,7 @@ _PAINTED_JS = r"""el => {
   }
   return true;
 }"""
+)
 
 #: A point in the viewport off the element (the corners first, then beside
 #: it), where the pointer can rest before coming onto it again; null for
@@ -5314,6 +5592,7 @@ class _PlaywrightPager:
                 return got.as_element() is None and got.json_value() == marker
             return bool(got == marker)
 
+        k._mark_closed_hidden()
         got = run(_SHOWN_JS, [selector, None, pick])
         if marked(got, _NOT_CSS):
             # A selector only Playwright parses, or orders its own way: the
@@ -5392,6 +5671,7 @@ class _PlaywrightPager:
         copy = self.a.get("copy_anchor")
         k.require_origin()
         left = k._left_origin
+        k._mark_closed_hidden()
         got = k.page.evaluate(
             _PAGE_JS,
             [
@@ -5442,6 +5722,7 @@ class _PlaywrightPager:
         anchors = [selector(a) for a in self.a["fields"].values()]
         k.require_origin()
         left = k._left_origin
+        k._mark_closed_hidden()
         read = k.page.evaluate(
             _SNAPSHOT_JS,
             [
@@ -5486,21 +5767,28 @@ class _PlaywrightPager:
 
     def _takes_press_unhovered(self, anchor_id: str) -> bool:
         """Whether the anchor's first shown element, the pointer not on it,
-        takes a press where it is hit (a disabled button in it does not);
-        with no point of it in view (scrolled away, covered), whether it and
-        every element in it do (:data:`_ALL_PRESSABLE_JS`), as a hover that
-        scrolls it into view may bring the pointer onto any of them. True
-        when none shows. Asked before the pointer is brought near it."""
+        takes a press where it is hit (a disabled button in it does not),
+        painted and taking a press as DevTools has it there too, through a
+        closed shadow root's aria-disabled box around its slot
+        (:meth:`PlaywrightAnchorKernel._lock_on`); with no point of it in
+        view (scrolled away, covered), whether it and every element in it
+        do (:data:`_ALL_PRESSABLE_JS`), as a hover that scrolls it into view
+        may bring the pointer onto any of them. True when none shows. Asked
+        before the pointer is brought near it."""
         k = self.k
         handle = self._shown_element(anchor_id)
         if handle is None:
             return True
         try:
-            hit = k._aim(handle)[2]
+            at = k._aim(handle)
         except Escalation:
             return bool(handle.evaluate(_ALL_PRESSABLE_JS))
+        try:
+            k._lock_on(handle, at)
+        except Escalation:
+            return False
         return bool(
-            handle.evaluate(_PRESSABLE_JS) and hit.evaluate(_HIT_PRESSABLE_JS, handle)
+            handle.evaluate(_PRESSABLE_JS) and at[2].evaluate(_HIT_PRESSABLE_JS, handle)
         )
 
     def _still_under(
@@ -5516,16 +5804,8 @@ class _PlaywrightPager:
             raise Escalation("STALE_PAGE", "the pointer was moved off the control")
         with self.k._gone_is_stale():
             handle = self._shown_element(anchor_id)
-            x, y, hit, chain, px, py, offsets = self.k.pointer_hit
-            if (
-                handle is None
-                or not handle.evaluate(_PAINTED_JS)
-                or not handle.evaluate(
-                    _STILL_HIT_JS, [hit, chain, None, x, y, px, py, offsets]
-                )
-                or (offsets and not self.k._frames_true(handle, x, y, px, py))
-                or (not offsets and not self.k._flat_clear(px, py))
-            ):
+            hit = self.k.pointer_hit[2]
+            if handle is None or not self.k._still_aimed(handle, self.k.pointer_hit):
                 raise Escalation(
                     "STALE_PAGE", "the control is no longer where the pointer rests"
                 )
@@ -5597,13 +5877,42 @@ class _PlaywrightPager:
         already read."""
         handle = self._shown_element(self.a["body_anchor"])
         copy = self.a.get("copy_anchor")
-        if handle is not None and (not copy or self._takes_press_unhovered(copy)):
-            self.k._step(lambda: self._enter(handle), settle=True)
+        if handle is None or (copy and not self._takes_press_unhovered(copy)):
+            return
 
-    def _enter(self, handle: Any) -> None:
-        """Bring the pointer onto ``handle`` from off it: a pointer left on
-        the body across a scroll would never enter the item now there, whose
-        copy control shows only as the pointer enters."""
+        def enter() -> None:
+            try:
+                aimed = self._entry(handle)
+            except Escalation as exc:
+                if exc.code != "STALE_PAGE":
+                    raise
+                # The hover would come onto a control that does not take a
+                # press: never hovered, the item skipped unread either way.
+                return
+            self._enter(handle, aimed)
+
+        self.k._step(enter, settle=True)
+
+    def _entry(self, handle: Any) -> Aimed:
+        """The point the pointer enters body ``handle`` at, checked before
+        it comes as a press is (:meth:`PlaywrightAnchorKernel._lock_on`):
+        a point on the body itself, never on a control in it or over it
+        (Copy), painted and taking a press as the scripts and DevTools have
+        it there; ``STALE_PAGE`` for none. The hover goes to this point, not
+        the body's middle: a Copy checked only where it is pressed may be
+        entered elsewhere."""
+        k = self.k
+        handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
+        aimed = k._lock_on(handle, k._aim(handle))
+        if not aimed[2].evaluate(_HIT_PRESSABLE_JS, handle):
+            raise Escalation("STALE_PAGE", "the body does not take the pointer")
+        return aimed
+
+    def _enter(self, handle: Any, aimed: Aimed) -> None:
+        """Bring the pointer onto ``handle`` from off it, at ``aimed``
+        (:meth:`_entry`): a pointer left on the body across a scroll would
+        never enter the item now there, whose copy control shows only as the
+        pointer enters."""
         k = self.k
         k.pointer_at = None
         off = handle.evaluate(_OFF_POINT_JS)
@@ -5612,7 +5921,7 @@ class _PlaywrightPager:
         # pointerleave for a move to (-1, -1)).
         with k._gone_is_stale():
             k.page.mouse.move(*(off if off is not None else (-1, -1)))
-            handle.hover(timeout=k.timeout_ms)
+            k.page.mouse.move(aimed[4], aimed[5])
 
     def _point_at_body(self) -> None:
         # Many apps show a copy button only while the pointer is over the
@@ -5621,7 +5930,7 @@ class _PlaywrightPager:
         handle = self._shown_element(self.a["body_anchor"])
         if handle is None:
             raise Escalation("STALE_PAGE", "the body is not on screen")
-        self._enter(handle)
+        self._enter(handle, self._entry(handle))
 
     def point_at_copy(self) -> None:
         """Bring the pointer onto the body, then onto Copy, pressing nothing:
@@ -5722,6 +6031,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         k.require_origin()
         left = k._left_origin
         handles = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
+        k._mark_closed_hidden()
         return [h for h in handles if h.evaluate(_ROW_SHOWN_JS)]
 
     def detail_identity_text(self) -> str:

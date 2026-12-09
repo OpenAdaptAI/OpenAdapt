@@ -6117,6 +6117,318 @@ def test_a_control_in_a_turned_clip_is_pressed_in_its_padding_box(env: Env) -> N
         context.close()
 
 
+# --- Codex R29: the same check before and after the pointer, for every caller
+
+
+def test_a_row_whose_text_changes_case_as_the_pointer_comes_is_not_clicked(
+    env: Env,
+) -> None:
+    # "aB12" turns "Ab12" in place as the pointer enters: another record,
+    # though every element under the pointer is the one there before.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<table id="results"><tbody><tr onclick="window.opens++">'
+        '<td id="cell" style="width:300px">aB12</td></tr></tbody></table><script>'
+        "window.opens = 0; const cell = document.getElementById('cell');"
+        "cell.parentElement.addEventListener('pointerenter', () => {"
+        " cell.firstChild.data = 'Ab12'; });</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.click_row("results", 0)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+def test_a_list_item_whose_text_changes_case_as_the_pointer_comes_is_not_opened(
+    env: Env,
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="item" style="width:300px" onclick="window.opens++">Note aB12</div>'
+        "<script>window.opens = 0; const item = document.getElementById('item');"
+        "item.addEventListener('pointerenter', () => {"
+        " item.firstChild.data = 'Note Ab12'; });</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "item"), {})
+        pager = _PlaywrightListDetailPager(kernel, item_anchor="item")
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+def _closed_button_site(script: str, button: str = "<button>Open</button>") -> str:
+    """An inline-block host ``#open`` whose closed shadow root holds
+    ``button``; ``script`` runs with ``host``, ``root`` and the counters."""
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0; window.previews = 0; window.enters = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        f"root.innerHTML = '{button}';"
+        "root.firstChild.onclick = () => window.opens++;"
+        "host.addEventListener('pointerenter', () => window.enters++);"
+        f"{script}</script></body></html>"
+    )
+
+
+def test_a_button_replaced_inside_a_closed_shadow_root_on_hover_is_not_pressed(
+    env: Env,
+) -> None:
+    # Preview takes Open's place as the pointer enters: the page's scripts
+    # hit the host either way; DevTools hits another button.
+    site = _closed_button_site(
+        "host.addEventListener('pointerenter', () => {"
+        " const b = document.createElement('button'); b.textContent = 'Preview';"
+        " b.onclick = () => window.previews++;"
+        " root.replaceChild(b, root.firstChild); }, {once: true});"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.opens, window.previews]") == [0, 0]
+    finally:
+        context.close()
+
+
+def test_a_disabled_button_in_a_closed_shadow_root_is_never_hovered(
+    env: Env,
+) -> None:
+    # Disabled until the pointer enters: never brought near, never pressed.
+    site = _closed_button_site(
+        "host.addEventListener('pointerenter', () =>"
+        " root.firstChild.removeAttribute('disabled'));",
+        "<button disabled>Open</button>",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.enters, window.opens]") == [0, 0]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "script"),
+    [
+        (
+            '<span id="status">In Error<span style="filter:opacity(0)">Draft</span></span>',
+            "",
+        ),
+        (
+            '<span id="status">In Error<span id="host">Draft</span></span>',
+            "document.getElementById('host').attachShadow({mode: 'closed'})"
+            ".innerHTML = '<span style=\"opacity:0\"><slot></slot></span>';",
+        ),
+        (
+            "<style>body{position:relative;width:250px;contain:paint}</style>"
+            '<span id="status">In Error<span style="position:absolute;left:270px">'
+            "Draft</span></span>",
+            "",
+        ),
+    ],
+    ids=["filter-opacity-0", "bare-text-in-faded-closed-slot", "contain-paint-body"],
+)
+def test_hidden_status_suffix_is_not_read(env: Env, status: str, script: str) -> None:
+    # Only "In Error" shows: the note is skipped, never copied.
+    context, kernel = _status_kernel(env, _status_site(status, script), "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_generated_status_text_past_a_clipping_body_halts(env: Env) -> None:
+    # "Draft" is ::after text of a box set past the body, which clips as its
+    # own box (the root's overflow is not the viewport's): never read.
+    site = _status_site(
+        "<style>html{overflow:auto}body{overflow:clip;width:250px;position:relative}"
+        '#sfx::after{content:"Draft"}</style><span id="status">In Error<span'
+        ' id="sfx" style="position:absolute;left:270px"></span></span>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def _wide_copy_site(status: str) -> str:
+    # Copy's box is 125px wide, its button 50px: Copy's own middle is off
+    # the button, the body's middle on it.
+    return (
+        _body_copy_site(status)
+        .replace('left:70px;top:15px">', 'left:70px;top:15px;width:125px">')
+        .replace('aria-disabled="true">', 'aria-disabled="true" style="width:50px">')
+    )
+
+
+def _closed_copy_site(status: str) -> str:
+    # Copy's button slots into a closed shadow root's aria-disabled box,
+    # cleared as the pointer enters the button.
+    return (
+        _body_copy_site(status)
+        .replace(' aria-disabled="true">', ">")
+        .replace(
+            "inner.removeAttribute('aria-disabled');",
+            "copyRoot.firstChild.removeAttribute('aria-disabled');",
+        )
+        .replace(
+            "window.copies = 0; window.enters = 0;",
+            "window.copies = 0; window.enters = 0;"
+            " const copyRoot = document.getElementById('copy')"
+            ".attachShadow({mode: 'closed'});"
+            " copyRoot.innerHTML = '<span aria-disabled=\"true\"><slot></slot></span>';",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("site", "skipped"),
+    [
+        (_wide_copy_site("In Error"), True),
+        (_closed_copy_site("In Error"), True),
+        (_closed_copy_site("Final"), False),
+    ],
+    ids=["wide-copy-skipped", "closed-copy-skipped", "closed-copy-final"],
+)
+def test_a_disabled_copy_is_never_entered_by_the_body_hover(
+    env: Env, site: str, skipped: bool
+) -> None:
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        if skipped:
+            assert _collect_with_status(kernel) == []
+        else:
+            with pytest.raises(Escalation) as exc:
+                _collect_with_status(kernel)
+            assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.enters, window.copies]") == [0, 0]
+    finally:
+        context.close()
+
+
+def test_a_row_is_clicked_beside_a_checkbox_in_its_middle(env: Env) -> None:
+    # The checkbox, in its label, sits in the middle of a 300px cell: the
+    # row is pressed in the free space beside it, the box left unchecked.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<table id="results"><tbody><tr onclick="window.opens++">'
+        '<td style="width:300px;text-align:center"><label for="pick">'
+        '<input type="checkbox" id="pick"></label></td></tr></tbody></table>'
+        "<script>window.opens = 0;</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("window.opens") == 1
+        assert kernel.page.evaluate("document.getElementById('pick').checked") is False
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "paint",
+    [
+        "width:0;height:0;box-shadow:0 0 0 200px white",
+        "border:20px solid transparent;"
+        "border-image:linear-gradient(white,white) 1 fill",
+    ],
+    ids=["spread-shadow", "border-image-fill"],
+)
+def test_an_empty_out_of_flow_box_painting_past_its_size_halts(
+    env: Env, paint: str
+) -> None:
+    # Of no size, or with a transparent border, it still paints white over
+    # "Final": where the text shows cannot be told.
+    site = _status_site(
+        f'<style>#status::after{{content:"";position:absolute;left:0;top:0;{paint}}}'
+        '</style><span id="status" style="display:inline-block;position:relative;'
+        'width:30ch;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">'
+        "Final</span>"
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_control_filtered_to_nothing_until_hovered_is_never_hovered(
+    env: Env,
+) -> None:
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<button id="open" style="filter:opacity(0)" onclick="window.opens++"'
+        " onpointerenter=\"window.enters++; this.style.filter = 'none'\">Open"
+        "</button><script>window.opens = 0; window.enters = 0;</script>"
+        "</body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.enters, window.opens]") == [0, 0]
+    finally:
+        context.close()
+
+
+def test_a_list_item_in_a_turned_clip_is_opened_in_its_padding_box(
+    env: Env,
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    # The turned-clip control of the click test, opened as a list item: the
+    # same padding box, 98..140 by 490..504 on the page.
+    site = (
+        '<!doctype html><html><body style="margin:0"><h1 id="header"'
+        ' style="position:absolute;left:300px;top:0">Rivera, Ana</h1>'
+        '<div style="position:absolute;left:140px;top:90px;width:14px;height:42px;'
+        "border-left:400px solid #345;overflow:clip;transform:rotate(90deg);"
+        'transform-origin:0 0"><button id="open" style="position:relative;'
+        'left:-600px;width:2000px;height:42px" onclick="window.opens++;'
+        ' window.at = [event.clientX, event.clientY]">Open</button></div>'
+        "<script>window.opens = 0;</script></body></html>"
+    )
+    context = env.browser.new_context(viewport={"width": 800, "height": 600})
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        _PlaywrightListDetailPager(kernel, item_anchor="open").open_item(0)
+        assert kernel.page.evaluate("window.opens") == 1
+        x, y = kernel.page.evaluate("window.at")
+        assert 98 <= x <= 140 and 490 <= y <= 504
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

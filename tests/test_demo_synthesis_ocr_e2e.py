@@ -4247,3 +4247,42 @@ def test_next_shown_both_enabled_and_disabled_halts(
     else:
         assert pager.next_state() is state
     assert screen.clicks == []
+
+
+# --- Codex R29: Next dimmed as the pointer comes ---------------------------
+
+
+def test_next_that_dims_as_the_pointer_comes_is_not_pressed() -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image, ImageDraw
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    # Next reads the same, in the same box, but its ink turns #cccccc (51,
+    # under the 140 threshold) once the pointer is on it: disabled now.
+    def shot(ink: str) -> bytes:
+        image = Image.new("RGB", (400, 400), "white")
+        ImageDraw.Draw(image).rectangle((100, 255, 129, 274), fill=ink)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
+
+    screen = _FakeScreen()
+    screen.png = shot("#000000")
+    dimmed = shot("#cccccc")
+    screen.move = lambda x, y: setattr(screen, "png", dimmed)  # type: ignore[method-assign]
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda png: [OcrWord(text="Next", x=100, y=255, width=60, height=20)],
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(kernel, next_anchor="note_next")
+    assert pager.next_state() is True
+    pager.point_at_next()
+    assert pager.next_state() is False
+    with pytest.raises(Escalation) as exc:
+        pager.advance()
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.clicks == []

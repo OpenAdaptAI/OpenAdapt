@@ -2033,15 +2033,25 @@ class _PixelPager:
 
         return self.k._step(point, settle=True)
 
-    def _press_at(self, anchor_id: str, pointed: _Pointed) -> None:
+    def _press_at(
+        self,
+        anchor_id: str,
+        pointed: _Pointed,
+        enabled: Callable[[bytes], bool | None] | None = None,
+    ) -> None:
         """Press where :meth:`_point_at` left the pointer, without moving
         it: the anchor must still read there, on the same document, with the
-        pointer still there, or this halts (``STALE_PAGE``, ``NAVIGATED``)
-        with nothing pressed."""
+        pointer still there, and, with ``enabled`` (a state check on the
+        capture, as :meth:`next_state` reads it), still show enabled (a Next
+        that dims as the pointer comes), or this halts (``STALE_PAGE``,
+        ``NAVIGATED``) with nothing pressed."""
         at, doc, read = pointed
 
         def press() -> None:
-            self.k._still_reads(anchor_id, 0, self.k._capture_of(doc), at, read)
+            png = self.k._capture_of(doc)
+            self.k._still_reads(anchor_id, 0, png, at, read)
+            if enabled is not None and enabled(png) is not True:
+                raise Escalation("STALE_PAGE", "the control shows disabled now")
             self.k.require_same_document(doc, "the screen changed page under it")
             self.k._send_press_in_place(at, doc)
 
@@ -2059,7 +2069,11 @@ class _PixelPager:
         return self.k.screen.clipboard_read()
 
     def next_state(self) -> bool | None:
-        png = self.k.screenshot()
+        return self._next_state_on(self.k.screenshot())
+
+    def _next_state_on(self, png: bytes) -> bool | None:
+        """:meth:`next_state` on capture ``png``: also asked once the
+        pointer rests on Next, just before it is pressed."""
         found = self.k._find(self.a["next_anchor"], png)
         if not found:
             return None
@@ -2099,8 +2113,9 @@ class _PixelPager:
                     "STALE_PAGE", "Next showed after the page was read without it"
                 )
             raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
-        # Pressed where the pointer was brought onto Next and checked.
-        self._press_at(self.a["next_anchor"], pointed)
+        # Pressed where the pointer was brought onto Next and checked, and
+        # only while Next still shows enabled there.
+        self._press_at(self.a["next_anchor"], pointed, self._next_state_on)
 
     def wait(self, seconds: float) -> None:
         self.k.wait(seconds)
@@ -2137,8 +2152,11 @@ class _PixelListDetailPager(_PixelPager):
             self.k._step(lambda: self.k.screen.press("Alt+ArrowLeft"), settle=True)
 
     def next_state(self) -> bool | None:
-        if self.k._find(self.a["next_anchor"]):
+        return self._next_state_on(self.k.screenshot())
+
+    def _next_state_on(self, png: bytes) -> bool | None:
+        if self.k._find(self.a["next_anchor"], png):
             return True
-        if self.k._find(self.a["next_disabled_anchor"]):
+        if self.k._find(self.a["next_disabled_anchor"], png):
             return False
         return None
