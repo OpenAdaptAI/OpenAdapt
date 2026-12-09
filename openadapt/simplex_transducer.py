@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from openadapt.transducer_concurrency import SharedWorkLease, WorkLeaseHooks
+from openadapt.transducer_confirmation_proof import proof_refusal
 from openadapt.transducer_fact_ledger import (
     FactLedgerHooks,
     FormCommitLatch,
@@ -3213,11 +3214,14 @@ class SimplexTransducer:
         evidence: the highest of the result's ``verified_commit_indices`` when
         it names them, else the latest."""
 
+        ep = self._v3.ep(state)
         verdict = evaluate_save_evidence(
-            self._v3.ep(state).obligations,
+            ep.obligations,
             result,
             self._observed_fetches(state, result),
             agent_session=self._agent_session(),
+            effects=ep.effects,
+            instruction=ep.instruction_text,
         )
         named = (
             result.get("verified_commit_indices")
@@ -3264,7 +3268,13 @@ class SimplexTransducer:
         for a save, its read-back passes the fresh-view save check."""
 
         if not self._save_gate_applies(state):
-            return verifier_passed(result)
+            # A confirmation proof the result offers must hold even here: a
+            # row that vanished because the agent left the list is not a
+            # clearance.
+            instruction = self._v3.ep(state).instruction_text
+            return (
+                verifier_passed(result) and proof_refusal(result, instruction) is None
+            )
         return self._admit_save_evidence(state, result).ok
 
     def _save_evidence_covers(self, state: EpisodeState) -> bool:

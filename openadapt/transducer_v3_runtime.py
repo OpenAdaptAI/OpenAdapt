@@ -25,6 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from openadapt.transducer_confirmation_proof import (
+    EffectObligation,
+    compile_effect_obligations,
+)
 from openadapt.transducer_cow_container import run_probes, synthesize_probes
 from openadapt.transducer_dual_egress import EgressDecision
 from openadapt.transducer_form_batch import (
@@ -306,6 +310,10 @@ class V3EpisodeState:
     started: bool = False
     oracle_snapshot: dict[str, str] | None = None
     obligations: list[CompiledFieldObligation] = field(default_factory=list)
+    # Value-less actions the instruction asks for (send, submit, clear ...),
+    # proven by a confirmation proof when no value is written.
+    effects: list[EffectObligation] = field(default_factory=list)
+    instruction_text: str = ""
     detector: NoProgressDetector = field(default_factory=NoProgressDetector)
     mutated: bool = False
     regression_passed: bool = False
@@ -506,6 +514,10 @@ class TransducerV3Hooks:
         fields = (
             raw_cfg.get("structured_fields") if isinstance(raw_cfg, Mapping) else None
         )
+        # Value-less actions are tracked whatever the config: a step-cap
+        # check must prove them even when no value obligation is compiled.
+        ep.instruction_text = self._instruction(state, task)
+        ep.effects = compile_effect_obligations(ep.instruction_text)
         if (
             fields
             or self.owner.config.enable_obligation_compiler
@@ -515,7 +527,7 @@ class TransducerV3Hooks:
             # record they go to) are required. Facts the instruction or a
             # document merely mention are not.
             ep.obligations = compile_write_obligations(
-                self._instruction(state, task),
+                ep.instruction_text,
                 fields if isinstance(fields, Mapping) else None,
             )
 
