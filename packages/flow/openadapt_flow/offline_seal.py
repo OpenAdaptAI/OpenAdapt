@@ -310,14 +310,19 @@ def run_is_synthetic(
     if manifest is not None:
         return bool(getattr(manifest, "synthetic_app", False))
     store = CheckpointStore(run)
+    error: Optional[Exception] = None
     try:
         manifest = store.read_manifest()
     except (OSError, ValueError, RuntimeError, CryptoError) as exc:
+        manifest, error = None, exc
+    if manifest is None:
+        # Read as nothing (JSON null, a directory, a dangling link) or not
+        # read at all: only a manifest path with nothing on it means "none".
         path = store.checkpoints_dir / MANIFEST_FILENAME
         if os.path.lexists(path) or os.path.lexists(f"{path}{ENC_SUFFIX}"):
-            raise ManifestUnreadable(str(path)) from exc
-        manifest = None  # no manifest here: the report and the marker decide
-    return manifest is not None and manifest.synthetic_app
+            raise ManifestUnreadable(str(path)) from error
+        return False  # no manifest here: the report and the marker decided
+    return manifest.synthetic_app
 
 
 def public_key_entry(

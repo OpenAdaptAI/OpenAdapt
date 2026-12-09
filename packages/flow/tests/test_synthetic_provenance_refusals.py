@@ -59,11 +59,19 @@ def _corrupt_manifest(run: Path, how: str) -> None:
         (checkpoints / MANIFEST_FILENAME).write_text("{not json")
     elif how == "invalid":
         (checkpoints / MANIFEST_FILENAME).write_text('{"synthetic_app": "maybe"}')
-    else:  # an encrypted manifest that no key opens
+    elif how == "encrypted":  # an encrypted manifest that no key opens
         (checkpoints / f"{MANIFEST_FILENAME}.enc").write_bytes(b"\x00garbage")
+    # There, but read as nothing: still not "no manifest".
+    elif how == "null":
+        (checkpoints / MANIFEST_FILENAME).write_text("null")
+    elif how == "directory":
+        (checkpoints / MANIFEST_FILENAME).mkdir()
+    else:  # a link to nowhere
+        assert how == "dangling"
+        (checkpoints / MANIFEST_FILENAME).symlink_to(checkpoints / "gone.json")
 
 
-HOWS = ["json", "invalid", "encrypted"]
+HOWS = ["json", "invalid", "encrypted", "null", "directory", "dangling"]
 
 
 @pytest.mark.parametrize("how", HOWS)
@@ -100,6 +108,34 @@ def test_receipt_after_run_refuses_a_run_whose_manifest_is_unreadable(
     ]
     assert not (run / "seal.json").exists()
     assert not home.exists()  # no machine key was made for it
+
+
+@pytest.mark.parametrize("demo", [False, True])
+def test_the_receipt_line_names_the_key_that_signed(home, tmp_path, monkeypatch, demo):
+    """Provenance that changes once the receipt is signed never relabels it."""
+    from openadapt_flow import receipt_record
+    from openadapt_flow.offline_seal import demo_signer_for, signer_for
+
+    run = _run(tmp_path, "run")
+    if demo:
+        (run / ".synthetic_app").write_text("")
+    write = receipt_record._write_locked
+
+    def then_change(*args, **kwargs):
+        signed = write(*args, **kwargs)
+        if demo:
+            (run / ".synthetic_app").unlink()
+        else:
+            _corrupt_manifest(run, "json")
+        return signed
+
+    monkeypatch.setattr(receipt_record, "_write_locked", then_change)
+    line = receipt_after_run(run)
+    assert line is not None and line.endswith("receipt.json"), line
+    assert ("demo key" in line) is demo, line
+    envelope = json.loads((run / "receipt.json").read_text())
+    key = demo_signer_for(home) if demo else signer_for(home)
+    assert [s["keyid"] for s in envelope["signatures"]] == [key.key_id]
 
 
 def test_an_unreadable_manifest_says_nothing_for_a_mode_that_is_off(
@@ -255,8 +291,17 @@ def test_the_manifest_omits_a_false_synthetic_app_on_pydantic_before_2_12():
     assert flagged.model_dump()["synthetic_app"] is True
     report = RunReport(workflow_name="w", started_at="t", results=[])
     assert "synthetic_app" not in json.loads(report.report_bytes())
+    assert "synthetic_app" not in report.model_dump()
+    flagged_report = RunReport(
+        workflow_name="w", started_at="t", results=[], synthetic_app=True
+    )
+    assert json.loads(flagged_report.report_bytes())["synthetic_app"] is True
     assert "synthetic_app" in RunManifest.model_json_schema()["properties"]
-    assert "synthetic_app" in RunReport.model_json_schema()["properties"]
+    import pydantic
+
+    # RunReport's schema needs 2.12+: other fields of it use exclude_if.
+    if tuple(int(n) for n in pydantic.VERSION.split(".")[:2]) >= (2, 12):
+        assert "synthetic_app" in RunReport.model_json_schema()["properties"]
 
 
 def test_the_manifest_round_trips_a_synthetic_flag(tmp_path):

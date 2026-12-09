@@ -1408,6 +1408,9 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(tmp_path / "seal"))
     # The device key goes to a file here, never to the OS keychain.
     monkeypatch.setenv("OPENADAPT_FLOW_KEY_STORE", "file")
+    # As a user runs it: no trust root, so the run gate asks for no local
+    # qualification certificate (conftest's empty trust dir would).
+    monkeypatch.delenv("OPENADAPT_TRUST_DIR", raising=False)
     root = tmp_path / "openadapt-quickstart"
     stream = io.StringIO()
     outcome = run_quickstart(

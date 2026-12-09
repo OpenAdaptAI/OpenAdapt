@@ -666,6 +666,21 @@ def write_receipt_record(
     Idempotent: an existing receipt over the same report bytes is kept. A
     receipt over different bytes is never silently replaced.
     """
+    return _signed_receipt(
+        Path(run_dir),
+        signer,
+        home,
+        flow_version,
+        env,
+        expected_report,
+        handoff_ledgers,
+        synthetic,
+    )[0]
+
+
+def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
+    """:func:`write_receipt_record`, and whether the demo key signed it: what
+    the run's receipt line says, never re-read from its provenance."""
     from openadapt_flow import sealed_set
     from openadapt_flow.sealed_maintenance import mutation_lock
 
@@ -677,16 +692,7 @@ def write_receipt_record(
         else mutation_lock(run_dir)
     )
     with lock:
-        return _write_locked(
-            Path(run_dir),
-            signer,
-            home,
-            flow_version,
-            env,
-            expected_report,
-            handoff_ledgers,
-            synthetic,
-        )
+        return _write_locked(run_dir, *args)
 
 
 def _write_locked(
@@ -698,7 +704,7 @@ def _write_locked(
     expected_report: Optional["RunReport"],
     handoff_ledgers: Sequence[Any] = (),
     synthetic: bool = False,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
     from openadapt_types import receipt as r
 
     from openadapt_flow import sealed_set
@@ -833,7 +839,7 @@ def _write_locked(
                     existing,
                     r.loads_strict(sealed_set.read_bytes(private))["openings"],
                 )
-                return existing
+                return existing, synthetic
         except (OSError, ValueError) as exc:
             raise ReceiptRecordError("existing_unreadable", str(out)) from exc
         if (
@@ -868,7 +874,7 @@ def _write_locked(
         from openadapt_flow.handoffs.followup import record_signed
 
         record_signed(run_dir, RECEIPT_FILE, placed)
-    return envelope
+    return envelope, synthetic
 
 
 def public_reveal(run_dir: Path) -> list[str]:
@@ -999,13 +1005,15 @@ def receipt_after_run(
         from openadapt_flow.handoffs.registry import ledgers_for
         from openadapt_flow.offline_seal import seal_home
 
-        write_receipt_record(
+        _, demo_signed = _signed_receipt(
             Path(run_dir),
-            home=seal_home(env),
-            env=env,
-            expected_report=expected_report,
-            handoff_ledgers=ledgers_for(env),
-            synthetic=synthetic,
+            None,
+            seal_home(env),
+            None,
+            env,
+            expected_report,
+            ledgers_for(env),
+            synthetic,
         )
     except ImportError:
         return "receipt not written: openadapt-types is older than 0.25"
@@ -1013,7 +1021,7 @@ def receipt_after_run(
         return f"receipt not written: {exc.code}"
     except Exception as exc:  # a receipt failure must never change the run's result
         return f"receipt not written: {type(exc).__name__}"
-    if synthetic or _synthetic_or_unknown(run_dir):
+    if demo_signed:  # the key that signed, not the provenance read again
         return (
             f"receipt (demo key, synthetic app; it proves nothing about a real "
             f"system): {Path(run_dir) / RECEIPT_FILE}"
@@ -1042,17 +1050,6 @@ def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:
     if not isinstance(run_dir, (str, Path)) or not run_dir:
         return False
     return run_is_synthetic(run_dir, _report_bytes(run_dir))
-
-
-def _synthetic_or_unknown(run_dir: Optional[str | Path]) -> bool:
-    """:func:`report_is_synthetic`, with an unreadable manifest counted as
-    synthetic: no machine key is offered for a run that may be one."""
-    from openadapt_flow.offline_seal import ManifestUnreadable
-
-    try:
-        return report_is_synthetic(run_dir)
-    except ManifestUnreadable:
-        return True
 
 
 def after_run_notes(

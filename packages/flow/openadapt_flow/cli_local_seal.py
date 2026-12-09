@@ -190,8 +190,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 Path(args.run_dir),
                 Path(args.authorization),
                 args.item,
-                _signer(args),
                 home=_home(args),
+                signer_factory=lambda: _signer(args),
                 replace_unanchored=args.replace_unanchored,
                 allow_unredacted=args.allow_unredacted,
             )

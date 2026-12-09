@@ -534,20 +534,30 @@ def seal_authorized(
     run_dir: Path,
     target: Path,
     item: str,
-    signer: Any,
+    signer: Any = None,
     *,
     home: Optional[Path] = None,
     replace_unanchored: bool = False,
     allow_unredacted: bool = False,
     now: Optional[datetime] = None,
+    signer_factory: Optional[Callable[[], Any]] = None,
 ) -> Any:
     """Seal ``run_dir`` under the authorization at ``target`` as scope ``item``.
 
     Refuses, and writes nothing, unless the authorization verifies and the
     run's report fits it: the item, profile and Seal key are in scope and
-    the bundle digest matches.
+    the bundle digest matches. ``signer_factory`` opens the key only once
+    the authorization verifies and the report is a readable, non-synthetic
+    object (``signer`` given wins; neither: this machine's Seal key), so a
+    refused run never opens or makes one.
     """
-    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.offline_seal import (
+        LocalSealError,
+        ManifestUnreadable,
+        run_is_synthetic,
+        seal_run,
+        signer_for,
+    )
 
     auth = verify(target)
     if not auth.ok:
@@ -555,11 +565,19 @@ def seal_authorized(
     from openadapt_flow.offline_seal import loads_strict
 
     try:
-        report = loads_strict((Path(run_dir) / "report.json").read_bytes())
+        raw = (Path(run_dir) / "report.json").read_bytes()
+        report = loads_strict(raw)
     except (OSError, ValueError) as exc:
         raise LocalSealError("report_unreadable", str(run_dir)) from exc
     if not isinstance(report, dict):
         raise LocalSealError("report_unreadable", str(run_dir))
+    try:
+        if run_is_synthetic(Path(run_dir), raw):
+            raise LocalSealError("synthetic_run", "a run on a synthetic app")
+    except ManifestUnreadable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
+    if signer is None:
+        signer = signer_factory() if signer_factory else signer_for(home)
     claim = {
         "authorization_sha256": auth.sha256,
         "scope_item": item,

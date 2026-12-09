@@ -893,6 +893,31 @@ def test_cli_run_verify_authorize_and_profile(tmp_path, rekor):
     assert held.returncode == 1 and "auth_live_unavailable" in held.stderr
 
 
+@pytest.mark.parametrize("report", ["{not json", "[1, 2]", "null"])
+def test_cli_authorized_run_refuses_a_bad_report_before_opening_a_key(
+    tmp_path, monkeypatch, capsys, report
+):
+    from openadapt_flow.__main__ import main
+
+    person = Person()
+    _, _, statement, _ = _setup(tmp_path, person)
+    person.sign(statement)  # the authorization verifies: the report refuses
+
+    def no_key(*_a, **_k):
+        raise AssertionError("a key was opened for a report it refuses")
+
+    monkeypatch.setattr("openadapt_flow.offline_seal.signer_for", no_key)
+    run = _run(tmp_path, "r3")
+    (run / "report.json").write_text(report)
+    seal_home = tmp_path / "cli-home"
+    argv = ["local-seal", "--home", str(seal_home), "run", str(run)]
+    argv += ["--authorization", str(tmp_path / "auth"), "--item", "r3"]
+    assert main(argv) == 1
+    assert "report_unreadable" in capsys.readouterr().err
+    assert not seal_home.exists()
+    assert not (run / SEAL_FILE).exists()
+
+
 def test_profile_and_verify_refuse_duplicates_and_reused_items(tmp_path, rekor):
     import shutil as _shutil
 
