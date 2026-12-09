@@ -4492,6 +4492,226 @@ def test_a_committing_row_clicked_by_its_label_disabled_as_the_pointer_comes(
         context.close()
 
 
+# --- Codex R23: spaces on a host of no size, fixed generated text, body and ---
+# --- marker containment, mask-box images, ellipsis spaces, faded pseudo -----
+# --- elements, rows changed on hover, non-committing controls ---------------
+
+
+def test_a_space_after_a_host_of_no_height_never_shadows_the_status(env: Env) -> None:
+    # A plain space generated in an empty box of no height paints nothing:
+    # the status shown is "In Error", and the note is skipped.
+    site = _status_site(
+        '<style>#empty{height:0}#empty::after{content:" "}</style>'
+        '<div id="empty" class="status"></div><span class="status">In Error</span>'
+    )
+    context, kernel = _status_kernel(env, site, ".status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_fixed_generated_text_out_of_a_clipped_host_of_no_height_halts(
+    env: Env,
+) -> None:
+    # The host's own clip is empty, but a fixed ::after escapes it: "In
+    # Error" shows, set where no Range measures it.
+    site = _status_site(
+        '<style>#status{height:0;overflow:hidden}#status::after{content:"In Error";'
+        "position:fixed;top:300px;left:0}</style>"
+        '<div id="status"></div>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        '<style>body{contain:paint}.h::after{content:"Rivera, Ana"}</style>'
+        '<span class="h">Other | </span>',
+        '<style>html{contain:paint}.h::after{content:"Rivera, Ana"}</style>'
+        '<span class="h">Other | </span>',
+        '<style>.h::after{content:"Rivera, Ana"}</style><div style="contain:size">'
+        '<span class="h">Other | </span></div>',
+        '<style>.h::after{content:"Rivera, Ana"}</style><div style="contain:layout">'
+        '<span class="h">Other | </span></div>',
+        # Masked out by a mask-box image; mask-image stays none.
+        '<style>.h::after{content:"Rivera, Ana";-webkit-mask-box-image:'
+        "linear-gradient(transparent,transparent)}</style>"
+        '<span class="h">Other | </span>',
+        # The name in a list marker at font size 0.
+        '<style>.m::marker{content:"Rivera, Ana ";font-size:0}</style>'
+        '<span class="m" style="display:list-item;list-style-position:inside">'
+        "| Other</span>",
+    ],
+    ids=[
+        "contain-paint-on-body",
+        "contain-paint-on-html",
+        "contain-size",
+        "contain-layout",
+        "mask-box-image",
+        "marker-font-size-zero",
+    ],
+)
+def test_identity_text_generated_under_containment_masks_or_markers_halts(
+    env: Env, header: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_hidden_in_flow_space_on_an_ellipsis_status_halts(env: Env) -> None:
+    # The hidden space takes 5ch on the line: "Final" ends in the ellipsis.
+    site = _status_site(
+        "<style>#status{font-family:monospace;display:inline-block;width:5ch;"
+        "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+        '#status::after{content:" ";display:inline-block;width:5ch;'
+        'visibility:hidden}</style><span id="status">Final</span>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_an_out_of_flow_pseudo_element_faded_by_an_ancestor_leaves_ellipsis_read(
+    env: Env,
+) -> None:
+    # The ::after is set absolutely under a box at opacity 0: it takes no
+    # room on the line and shows nothing, so "Final" is read whole.
+    site = _status_site(
+        '<style>.x::after{content:"In Error";position:absolute}</style>'
+        '<span id="status" style="display:inline-block;position:relative;'
+        'width:30ch;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">'
+        'Final<span style="opacity:0"><i class="x"></i></span></span>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "hover",
+    [
+        "copy.style.opacity = '0';",
+        "copy.style.position = 'relative'; copy.style.left = '140px';",
+    ],
+    ids=["fades-to-nothing", "moves-away"],
+)
+def test_a_control_that_fades_or_moves_as_the_pointer_comes_is_not_pressed(
+    env: Env, hover: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.downs = 0; const copy = document.getElementById('copy');"
+        "copy.addEventListener('pointerdown', () => { window.downs++; });"
+        f"copy.onpointerenter = () => {{ {hover} }};",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert not kernel.catalog.spec("copy").commits
+        with pytest.raises(Escalation) as exc:
+            kernel.click("copy")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.downs") == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "hover",
+    [
+        # Row 2's label is moved into row 1, where it shows just the same.
+        "document.querySelectorAll('#list .item')[0].appendChild(label);",
+        # A Preview button comes up over the label.
+        "const b = document.createElement('button'); b.textContent = 'Preview';"
+        " b.style.cssText = 'position:absolute;inset:0;width:100%';"
+        " b.onclick = e => { e.stopPropagation(); e.preventDefault(); };"
+        " label.style.position = 'fixed'; label.appendChild(b);",
+    ],
+    ids=["label-moved-to-another-row", "preview-over-the-label"],
+)
+@pytest.mark.parametrize("commits", [True, False], ids=["committing", "plain"])
+def test_a_row_clicked_by_its_label_changed_as_the_pointer_comes_is_not_pressed(
+    env: Env, hover: str, commits: bool
+) -> None:
+    import dataclasses
+
+    # Row 2, of no height, is opened by its fixed label.
+    site = _zero_height_rows_site(
+        "height:0",
+        '<span id="label" style="display:block;position:fixed;top:160px;left:300px;'
+        'width:120px">Note 2</span>',
+    ).replace(
+        "</script>",
+        "window.opened = []; const shown = window.show;"
+        " window.show = n => { window.opened.push(n); shown(n); };"
+        " const label = document.getElementById('label'); let done = false;"
+        " label.addEventListener('pointerenter', () => { if (done) return;"
+        f" done = true; {hover} }});</script>",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "next_off", "header", "dheader", "title", "back"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "next_off": "#next[disabled]",
+                "dheader": ".dhdr",
+                "header": ".hdr",
+            },
+        )
+        kernel.timeout_ms = 2000
+        anchors = kernel.catalog.anchors
+        anchors["item"] = dataclasses.replace(anchors["item"], commits=commits)
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_list_and_detail(
+                item_anchor="item",
+                next_anchor="next",
+                next_disabled_anchor="next_off",
+                identity_anchor="header",
+                detail_identity_anchor="dheader",
+                detail_ready_anchor="title",
+                back_anchor="back",
+                fields={"title": "title"},
+                identity={"last": "Rivera", "unit": "A12"},
+            )
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opened") == [1]
+        assert kernel.commits_sent == (1 if commits else 0)
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

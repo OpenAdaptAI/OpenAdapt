@@ -3932,3 +3932,72 @@ def test_input_into_a_scaled_frame_is_never_sent(env: Env) -> None:
         assert int(page.evaluate("() => window.hits || 0")) == 1
     finally:
         context.close()
+
+
+# --- Codex R23: both cores checked, kept edge energy, half-open word boxes ----
+
+
+def _lines_png(lines: list[tuple[int, int]]) -> bytes:
+    """A white capture with a 1px vertical line at each ``(x, gray)``."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("L", (120, 80), 0xFF)
+    pen = ImageDraw.Draw(img)
+    for x, gray in lines:
+        pen.line((x, 0, x, 79), fill=gray)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_the_press_point_core_of_each_patch_is_checked_both_ways() -> None:
+    from openadapt.demo_synthesis_pixel import _press_shape, _same_press_shape
+
+    # A strong line outside both cores lines up a pixel apart; only the
+    # second patch has an edge in its own core, which that alignment
+    # leaves out of the first's core window.
+    at = (60, 40)
+    before = _press_shape(_lines_png([(50, 0)]), at)
+    now = _press_shape(_lines_png([(49, 0), (66, 205)]), at)
+    assert not _same_press_shape(before, now)
+    assert not _same_press_shape(now, before)
+
+
+def test_an_alignment_keeping_under_60_percent_of_edge_energy_never_matches() -> None:
+    from openadapt.demo_synthesis_pixel import _press_shape, _same_press_shape
+
+    # A line at the patch's edge holds half of its squared gradient: the
+    # alignment that matches the other line cuts it off (its norm, 71%,
+    # would pass a linear 60%).
+    at = (60, 40)
+    before = _press_shape(_lines_png([(48, 0), (58, 75)]), at)
+    now = _press_shape(_lines_png([(57, 75)]), at)
+    assert before is not None and now is not None
+    assert not _same_press_shape(before, now)
+    assert not _same_press_shape(now, before)
+
+
+def test_a_point_just_past_a_words_right_or_bottom_edge_is_not_in_it() -> None:
+    from types import SimpleNamespace
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    # The word covers pixels 50..61 across and 34..45 down.
+    class Kernel:
+        catalog = SimpleNamespace(
+            spec=lambda _a: SimpleNamespace(selector="region:0,0,120,80")
+        )
+
+        def _find(self, _anchor: str, _png: Any = None) -> list[Any]:
+            return [OcrWord(text="Copy", x=50, y=34, width=12, height=12)]
+
+    pager = _PixelPager(Kernel())  # type: ignore[arg-type]
+    png = _icon_png(_squares)
+    for inside in ((61, 40), (55, 45)):
+        read = pager._region_read("copy", png, inside)
+        assert read is not None and read[2][0] == "word"
+    for past in ((62, 40), (55, 46)):
+        read = pager._region_read("copy", png, past)
+        assert read is not None and read[2][0] != "word"

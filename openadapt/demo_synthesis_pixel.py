@@ -1591,8 +1591,8 @@ _PRESS_EDGE_STEP = 24
 #: best alignment, for the two to show the same control.
 _PRESS_GRADIENT_MATCH = 0.95
 
-#: How much (0-1) of each patch's gradient an alignment must keep for the
-#: two to be compared there.
+#: How much (0-1) of each patch's squared gradient (its edge energy) an
+#: alignment must keep for the two to be compared there.
 _PRESS_KEPT = 0.6
 
 
@@ -1627,12 +1627,14 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
     """Whether two patches (:func:`_press_shape`) show the same shape: at
     some alignment within a pixel (a hover may restyle a control by one),
     their gradients across alike and their gradients down alike, each
-    compared on its own, over the whole patch and over its core (the middle
-    half), so a bold outline never outweighs a thin icon inside it. A
-    gradient with no edge in either matches; one with an edge in only one
-    does not, nor one whose edges the alignment cuts off (a line at one
-    side of the patch, against another at the other). A patch with no
-    shape never matches."""
+    compared on its own, over the whole patch and over each patch's core
+    (the middle half, against the window of the other the alignment puts
+    there), so a bold outline never outweighs a thin icon inside it and
+    ``_same_press_shape(a, b)`` is ``_same_press_shape(b, a)``. A gradient
+    with no edge in either matches; one with an edge in only one does not,
+    nor one of which the alignment cuts off more than 40% of the squared
+    gradient (a line at one side of the patch, against another at the
+    other). A patch with no shape never matches."""
     import numpy as np
 
     if before is None or now is None or before[0].shape != now[0].shape:
@@ -1640,8 +1642,8 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
     h, w = before[0].shape
     core = h // 4, w // 4
 
-    def norm(a: Any) -> float:
-        return float(np.sqrt((a * a).sum()))
+    def energy(a: Any) -> float:
+        return float((a * a).sum())
 
     def alike(a: Any, b: Any, whole_a: Any, whole_b: Any) -> bool:
         # a, b: the parts of whole_a, whole_b the alignment overlaps.
@@ -1653,10 +1655,10 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
             return True
         if not all(edged):
             return False
-        na, nb = norm(a), norm(b)
-        if na < _PRESS_KEPT * norm(whole_a) or nb < _PRESS_KEPT * norm(whole_b):
+        ea, eb = energy(a), energy(b)
+        if ea < _PRESS_KEPT * energy(whole_a) or eb < _PRESS_KEPT * energy(whole_b):
             return False
-        return float((a * b).sum()) / (na * nb) >= _PRESS_GRADIENT_MATCH
+        return float((a * b).sum()) / float(np.sqrt(ea * eb)) >= _PRESS_GRADIENT_MATCH
 
     def pair(lo: int, hi: int, d: int, n: int) -> tuple[slice, slice]:
         # Rows (or columns) lo..hi of before, against those d before them
@@ -1668,15 +1670,19 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
         for dx in (-1, 0, 1):
             ours_y, theirs_y = pair(0, h, dy, h)
             ours_x, theirs_x = pair(0, w, dx, w)
-            mid_y, mid_now_y = pair(core[0], h - core[0], dy, h)
-            mid_x, mid_now_x = pair(core[1], w - core[1], dx, w)
+            # Each core against the window of the other aligned with it:
+            # before's shifted by (dy, dx) into now, now's back into before.
+            my = pair(core[0], h - core[0], dy, h)
+            mx = pair(core[1], w - core[1], dx, w)
+            ny = pair(core[0], h - core[0], -dy, h)
+            nx = pair(core[1], w - core[1], -dx, w)
             if all(
                 alike(b[ours_y, ours_x], n[theirs_y, theirs_x], b, n)
                 and alike(
-                    b[mid_y, mid_x],
-                    n[mid_now_y, mid_now_x],
-                    b[mid_y, mid_x],
-                    n[mid_now_y, mid_now_x],
+                    b[my[0], mx[0]], n[my[1], mx[1]], b[my[0], mx[0]], n[my[1], mx[1]]
+                )
+                and alike(
+                    n[ny[0], nx[0]], b[ny[1], nx[1]], n[ny[0], nx[0]], b[ny[1], nx[1]]
                 )
                 for b, n in zip(before, now)
             ):
@@ -1865,9 +1871,10 @@ class _PixelPager:
         text = _spaced(" ".join(w.text for w in words))
 
         def gap(w: Any) -> float:
-            # Distance from the point to the word's box: 0 inside it.
-            dx = max(w.x - at[0], 0, at[0] - (w.x + w.width))
-            dy = max(w.y - at[1], 0, at[1] - (w.y + w.height))
+            # Distance from the point to the word's box: 0 inside it. A word
+            # ``width`` wide at ``x`` covers pixels x .. x + width - 1.
+            dx = max(w.x - at[0], 0, at[0] - (w.x + w.width - 1))
+            dy = max(w.y - at[1], 0, at[1] - (w.y + w.height - 1))
             return float(dx * dx + dy * dy)
 
         nearest = None
@@ -1922,7 +1929,7 @@ class _PixelPager:
                 found = self.k._find(anchor_id, png)
                 w = found[0] if len(found) == 1 else None
                 if w is None or not (
-                    w.x <= at[0] <= w.x + w.width and w.y <= at[1] <= w.y + w.height
+                    w.x <= at[0] < w.x + w.width and w.y <= at[1] < w.y + w.height
                 ):
                     raise Escalation(
                         "STALE_PAGE", "the control moved from under the pointer"

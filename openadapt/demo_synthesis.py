@@ -3267,20 +3267,19 @@ class PlaywrightAnchorKernel:
         self._watch_writes = True
 
     def _click_now(self, handle: Any, anchor_id: str) -> Any:
-        """Click ``handle``; a committing control is hovered first.
+        """Click ``handle``, hovered first, committing or not.
 
         The pointer is brought once onto the middle of the control as it
         was before the pointer came, and the control is pressed there,
         without moving it again: it must still show (at an opacity above
         0), take a press and be under the pointer, or this halts
         (``STALE_PAGE``) with nothing pressed. One that disabled, faded or
-        moved itself as the pointer came is never followed or counted as
-        written. The write is counted, and watched, from the press itself:
-        a write the app sends on lookup or hover never confirms the click.
+        moved itself as the pointer came is never followed, pressed or
+        counted as written. A committing control's write is counted, and
+        watched, from the press itself: a write the app sends on lookup or
+        hover never confirms the click.
         """
         self.pointer_at = None
-        if not self.catalog.spec(anchor_id).commits:
-            return handle.click(timeout=self.timeout_ms)
         # Shown, still and in view, the pointer not yet on it: a trial hover
         # would move it there.
         for state in ("visible", "enabled", "stable"):
@@ -3295,26 +3294,31 @@ class PlaywrightAnchorKernel:
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
-        self._press_here(handle, x, y)
+        self._press_here(handle, x, y, self.catalog.spec(anchor_id).commits)
         return None
 
-    def _click_point(self, handle: Any, x: float, y: float, anchor_id: str) -> None:
+    def _click_point(
+        self, handle: Any, x: float, y: float, anchor_id: str, row: Any = None
+    ) -> None:
         """:meth:`_click_now` at a point on ``handle`` (text with no box of
-        its own to click): a committing one is hovered there first, then
-        pressed in place once it still shows there and takes a press."""
+        its own to click), in list ``row`` when given: hovered there first,
+        then pressed in place once it is still in that row, still the
+        element hit there (no control come up over it, or into it, there),
+        still shows there and takes a press."""
         self.pointer_at = None
-        if not self.catalog.spec(anchor_id).commits:
-            self.page.mouse.click(x, y)
-            return
         self.page.mouse.move(x, y)
-        self._press_here(handle, x, y)
+        if row is not None and not handle.evaluate(_ROW_POINT_JS, [row, x, y]):
+            raise Escalation(
+                "STALE_PAGE", "the row changed under the pointer as it came"
+            )
+        self._press_here(handle, x, y, self.catalog.spec(anchor_id).commits)
 
-    def _press_here(self, handle: Any, x: float, y: float) -> None:
+    def _press_here(self, handle: Any, x: float, y: float, commits: bool) -> None:
         """Press where the pointer rests, at ``(x, y)`` on ``handle``,
-        counting the write just before: the control must still be painted
-        (no opacity 0 on it or around it, visible), under the pointer and
-        take a press, or this halts (``STALE_PAGE``) with nothing counted
-        or pressed."""
+        counting a committing control's write just before: the control must
+        still be painted (no opacity 0 on it or around it, visible), under
+        the pointer and take a press, or this halts (``STALE_PAGE``) with
+        nothing counted or pressed."""
         if not handle.evaluate(_PAINTED_JS) or not handle.evaluate(
             _UNDER_POINT_JS, [x, y]
         ):
@@ -3325,8 +3329,9 @@ class PlaywrightAnchorKernel:
         # control renders in: both are asked.
         if not handle.is_enabled() or not handle.evaluate(_PRESSABLE_JS):
             raise Escalation("STALE_PAGE", "the control does not take a press")
-        self._count_commit()
-        self._arm_commit_watch()
+        if commits:
+            self._count_commit()
+            self._arm_commit_watch()
         self.page.mouse.down()
         self.page.mouse.up()
 
@@ -3763,7 +3768,7 @@ _LOOK_JS = (
   // An element paints something on screen: its own box, or, when that is
   // of no size, clipped away, hidden or absent (display: contents), a
   // descendant overflowing it or set back to visible, or its ::before/
-  // ::after text (generated()), which overflows a box of no size as a
+  // ::after text (generatedShows()), which overflows a box of no size as a
   // child would. With no box, that text renders in the box it would be in.
   const shown = el => {
     if (!el.isConnected || faded(el)) return false;
@@ -3772,13 +3777,17 @@ _LOOK_JS = (
     if (ownBoxShown(el)) return true;
     if (flatKids(el).some(c => c.nodeType === 1 ? shown(c)
       : c.nodeType === 3 && textShown(c))) return true;
-    // Its generated text renders inside every clip around it (its own box's
-    // too, when it has one): none shows in a clip cut down to no width or
-    // no height.
+    // Its generated text renders inside every clip around it that holds it
+    // (its own box's too, when it has one, unless the text is set absolutely
+    // or fixed out of it): none shows in a clip cut down to no width or no
+    // height.
     const box = contents ? boxed(el) : el;
     if (!box || !visibleBox(box)) return false;
-    const [l, t, r, b] = contents ? clipBox(el) : clipBox(el, true);
-    return r > l && b > t && generated(el);
+    return ['::before', '::after'].some(which => {
+      const pos = getComputedStyle(el, which).position;
+      const [l, t, r, b] = clipBox(el, !contents, pos);
+      return r > l && b > t && generatedShows(el, which);
+    });
   };
   const INTERACTIVE = 'button, a, input, select, textarea, [role="button"],'
     + ' [role="link"], [tabindex]';
@@ -3965,23 +3974,27 @@ _LOOK_JS = (
       : text.replace(/[ \t\n\r\f]+/g, ' ');
   };
   // Whether style s cuts or masks what it paints to a shape: a clip-path,
-  // a mask, or clip.
-  const masked = s => s.clipPath !== 'none' || [s.maskImage, s.webkitMaskImage]
-    .some(v => v && v !== 'none') || (s.clip && s.clip !== 'auto');
+  // a mask (a mask-box image too), or clip.
+  const masked = s => s.clipPath !== 'none' || [s.maskImage, s.webkitMaskImage,
+    s.webkitMaskBoxImageSource, s.maskBorderSource,
+    s.getPropertyValue('-webkit-mask-box-image-source'),
+    s.getPropertyValue('mask-border-source')].some(v => v && v !== 'none')
+    || (s.clip && s.clip !== 'auto');
   // Whether a box around el (el's own too, with inside) up to the root cuts
-  // what renders in it: skips painting its content, masks it, clips its
-  // overflow (or contains its paint), or ends its lines in an ellipsis. The
-  // root and body clip their overflow only as the viewport does.
+  // what renders in it: skips painting its content, masks it, contains it
+  // in any way (body and root too), clips its overflow, or ends its lines
+  // in an ellipsis. The root and body clip their overflow only as the
+  // viewport does.
   const clipped = (el, inside) => {
     for (let a = inside ? el : flatParent(el); a; a = flatParent(a)) {
       const s = getComputedStyle(a);
-      if ((s.contentVisibility && s.contentVisibility !== 'visible') || masked(s)) {
+      if ((s.contentVisibility && s.contentVisibility !== 'visible') || masked(s)
+          || (s.contain && s.contain !== 'none')) {
         return true;
       }
       if (s.display === 'contents' || a === document.body
           || a === document.documentElement) continue;
       if (CLIPS.has(s.overflowX) || CLIPS.has(s.overflowY)
-          || /paint|strict|content/.test(s.contain)
           || s.textOverflow === 'ellipsis') return true;
     }
     return false;
@@ -4008,8 +4021,9 @@ _LOOK_JS = (
   };
   // Whether ::before/::after text is laid out in box's lines (box's own, or
   // any element's in it): hidden or not, in flow it takes room on its line,
-  // and where that line ends, for an ellipsis, no Range measures. Set
-  // absolutely and hidden, it takes none and shows nothing.
+  // and where that line ends, for an ellipsis, no Range measures (a space
+  // as much as any text). Set absolutely and hidden (or at opacity 0, its
+  // own or a box's around it), it takes none and shows nothing.
   const generatedIn = box => [box, ...box.querySelectorAll('*')].some(el => {
     for (let e = el; e && e !== box; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return false;
@@ -4018,9 +4032,9 @@ _LOOK_JS = (
       const ps = getComputedStyle(el, which);
       const c = ps.content;
       if (/^(absolute|fixed)$/.test(ps.position) && (ps.visibility !== 'visible'
-          || parseFloat(ps.opacity) <= 0)) return false;
+          || parseFloat(ps.opacity) <= 0 || faded(el))) return false;
       return c && c !== 'none' && c !== 'normal' && ps.display !== 'none'
-        && contentText(el, c).trim() !== '';
+        && contentText(el, c) !== '';
     });
   });
   const pseudoText = (el, which, before) => {
@@ -4030,18 +4044,19 @@ _LOOK_JS = (
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
     const text = transformed(collapsed(contentText(el, c), s), s.textTransform, before,
       langOf(el));
-    // A space set out of flow may join or split words: any text counts.
-    if ((which === '::before' || which === '::after') && text
-        && !plainGenerated(el, s)) {
+    // A space set out of flow may join or split words: any text counts. A
+    // list marker's text is checked as ::before/::after text is.
+    if (text && !plainGenerated(el, s)) {
       throw new Unreadable('generated text set where no Range measures it');
     }
     return text;
   };
-  // Text an element with no box shows through ::before/::after; one that
-  // cannot be read counts as shown, for the reader to halt on.
-  const generated = el => {
+  // Whether an element with no box shows text through its ::before or
+  // ::after (which): plain spaces there paint nothing; text that cannot be
+  // read counts as shown, for the reader to halt on.
+  const generatedShows = (el, which) => {
     try {
-      return Boolean(pseudoText(el, '::before', '') || pseudoText(el, '::after', ''));
+      return pseudoText(el, which, '').trim() !== '';
     } catch (e) {
       if (e instanceof Unreadable) return true;
       throw e;
@@ -4066,7 +4081,11 @@ _LOOK_JS = (
     // A string drawn only when no image is: with a url() image, which may
     // or may not have loaded in its place, neither read nor left out.
     if (/^["']/.test(s.listStyleType) && s.listStyleImage === 'none') {
-      return contentText(el, s.listStyleType);
+      const text = contentText(el, s.listStyleType);
+      if (text && !plainGenerated(el, getComputedStyle(el, '::marker'))) {
+        throw new Unreadable('marker text set where no Range measures it');
+      }
+      return text;
     }
     throw new Unreadable('list marker the screen may or may not show');
   };
@@ -4468,6 +4487,39 @@ _UNDER_POINT_JS = """(el, [x, y]) => {
   for (let e = hit; e; e = e.assignedSlot || e.parentElement
        || (e.parentNode && e.parentNode.host) || null) {
     if (e === el) return true;
+  }
+  return false;
+}"""
+
+#: Whether ``el``, the part of list row ``row`` clicked at ``[x, y]``, is
+#: still in that row (through the slot it renders in and across shadow
+#: hosts) and still hit there: the element hit is ``el`` or inside it, with
+#: no control (a Preview button) between the two, nor, for an ``el`` that
+#: is no control, between ``el`` and the row.
+_ROW_POINT_JS = """(el, [row, x, y]) => {
+  const up = e => e.assignedSlot || e.parentElement
+    || (e.parentNode && e.parentNode.host) || null;
+  const controls = 'button, a, input, select, textarea, [role="button"],'
+    + ' [role="link"], [tabindex]';
+  if (!row.isConnected || !el.isConnected) return false;
+  let e = el;
+  while (e && e !== row) e = up(e);
+  if (!e) return false;
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  let mine = false;
+  for (e = hit; e; e = up(e)) {
+    if (e === row) return mine || e === el;
+    if (e === el) {
+      if (el.matches(controls)) return true;
+      mine = true;
+    } else if (e.matches(controls)) {
+      return false;
+    }
   }
   return false;
 }"""
@@ -4951,7 +5003,9 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             )
             if x is None:
                 return self.k._click_now(target, anchor)
-            return self.k._click_point(target, float(x), float(y), anchor)
+            return self.k._click_point(
+                target, float(x), float(y), anchor, items[int(index)]
+            )
 
         self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
 
