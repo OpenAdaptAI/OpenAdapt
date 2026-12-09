@@ -602,6 +602,8 @@ PR #2239 raised `__main__.py` and `terminal_verification_v2.py`: its review fixe
 
 PR #2280 raised `replayer.py` by 12 lines: the call sites of the clock-text check and the first-local fence's risk view, whose bodies live in `runtime/clock_checks.py`.
 
+`replayer.py` has a falling ceiling: its budget is set at its size after each split and is lowered by about 1,000 lines a week, one seam per pull request (recovery, healing, dispatch), until `Replayer` is under 3,000 lines. The first step moved the postcondition, no-duplicate and step-guard methods that were still in `Replayer` into `runtime/replay/confirming.py`.
+
 PR #2295 raised `replayer.py`, `ir.py`, `interactive_recorder.py` and `playwright_backend.py`: the dropdown choice contract, its dispatch and read-back, unexpected-dialog stops, and the recorder's choice and dialog hooks; the page-side capture code and the actuator live in `choice_capture.py` and `backends/choice.py`. The pinned dialog methods delegate to `runtime/dialog_delivery.py`, preserving the original document arm without rearming after input.
 
 The encryption-at-rest default lowered `__main__.py`: the `at-rest` command, `--no-encrypt`, the desktop recording key, the version 3 key precheck and their command-table entries live in `cli_at_rest.py`.
@@ -611,7 +613,7 @@ The `build_parser` split lowered `__main__.py`: each top-level command's registr
 <!-- size-ratchet:begin -->
 | File | Line budget |
 |---|---:|
-| `packages/flow/openadapt_flow/runtime/replayer.py` | 15119 |
+| `packages/flow/openadapt_flow/runtime/replayer.py` | 14527 |
 | `packages/flow/openadapt_flow/__main__.py` | 10341 |
 | `packages/flow/openadapt_flow/qualification/__init__.py` | 4891 |
 | `packages/flow/openadapt_flow/ir.py` | 6827 |
