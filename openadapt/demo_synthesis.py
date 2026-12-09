@@ -1925,19 +1925,27 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
     ]
     moved: dict[int, Any] = {}
     band = 0
+    shift = 0
     for i, w in enumerate(ordered):
         band += edges[i]
+        same_line = i > 0 and line_of[id(ordered[i - 1])] == line_of[id(w)]
+        if not same_line:
+            shift = 0
         # Flow 4.2.0 never parts a word from one of no width before it: a
         # word on an edge's near side is given one.
         width = max(w.width, 1) if i + 1 < len(ordered) and edges[i + 1] else w.width
         h = w.height if w.height > 0 else 16
-        x = w.x + band * _CONTROL_APART
+        x = w.x + band * _CONTROL_APART + shift
         # Each word of a line right of the one before it: 4.2.0 takes a
         # row's words by x, ties as it found them (by y), so "now?" set at
         # the x of "Sync" before it, and centered higher for being taller,
-        # would read first.
-        if i and line_of[id(ordered[i - 1])] == line_of[id(w)]:
-            x = max(x, moved[id(ordered[i - 1])].x + 1)
+        # would read first. The words after it on its line move with it,
+        # every gap after it kept: "now" moved 1 px right of "Not" leaves
+        # the 19 px to "Yes" that keeps "Yes" a word apart.
+        if same_line and x <= moved[id(ordered[i - 1])].x:
+            delta = moved[id(ordered[i - 1])].x + 1 - x
+            shift += delta
+            x += delta
         moved[id(w)] = dataclasses.replace(
             w,
             x=x,
@@ -4229,6 +4237,23 @@ class PlaywrightAnchorKernel:
 #: pressed (``filterHides``); text under a ``url()`` filter is neither read
 #: nor left out: the reader halts. One rule for a control's paint check and
 #: a text's.
+#: Whether text set in a computed style ``s`` puts any ink on the screen
+#: (``inked``): a fill (``-webkit-text-fill-color``, which follows
+#: ``color``) that is not clear, a shadow of a color that is not, or a
+#: stroke wider than 0 in one. "Save" in a clear color shows only by its
+#: shadow: that shadow gone, nothing of it shows. ``clearInk``: whether a
+#: computed color is clear (alpha 0). One rule for what text shows and for
+#: what a hover may change of it.
+_INK_JS = r"""
+  const clearInk = v => !v || v === 'transparent'
+    || /^rgba\((?:[^,]*,){3}\s*0(\.0*)?\)$|\/\s*0(\.0*)?%?\s*\)$/.test(v);
+  const inkColors = v => (v || '').match(
+    /(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^)]*\)|transparent/g) || [];
+  const inked = s => !clearInk(s.webkitTextFillColor || s.color)
+    || (s.textShadow !== 'none' && inkColors(s.textShadow).some(c => !clearInk(c)))
+    || (parseFloat(s.webkitTextStrokeWidth) > 0 && !clearInk(s.webkitTextStrokeColor));
+"""
+
 _FILTER_HIDES_JS = r"""
   const filterUnknown = f => !!f && f !== 'none' && /url\(/.test(f);
   const filterZero = f => !!f && f !== 'none'
@@ -4607,6 +4632,7 @@ _PAINTS_JS = r"""
 _LOOK_JS = (
     _BODY_CLIPS_JS
     + _FILTER_HIDES_JS
+    + _INK_JS
     + _HOLDS_FIXED_JS
     + _ROLE_JS
     + _QUAD_JS
@@ -5570,7 +5596,7 @@ _TEXT_SELECTOR = re.compile(
 )
 
 
-def _unquote(raw: str, *, json_escapes: bool = True) -> tuple[str, str] | None:
+def _unquote(raw: str) -> tuple[str, str] | None:
     """A quoted string and what follows it (``"No rows"i`` is ``No rows``,
     ``i``), escapes undone (:func:`_unescape`); None when ``raw`` is not
     one."""
@@ -5584,21 +5610,15 @@ def _unquote(raw: str, *, json_escapes: bool = True) -> tuple[str, str] | None:
             i += 2
             continue
         if c == q:
-            return _unescape(raw[1:i], q, json_escapes), raw[i + 1 :].strip()
+            return _unescape(raw[1:i], q), raw[i + 1 :].strip()
         i += 1
     return None
 
 
-def _unescape(body: str, quote: str, json_escapes: bool = True) -> str:
-    """A quoted string's ``body`` with its escapes undone as Playwright
-    undoes them. An ``internal:text`` one is read as JSON
+def _unescape(body: str, quote: str) -> str:
+    """A quoted string's ``body`` with its escapes undone, read as JSON
     (``"Caf\\u00e9"`` is "Café"), a single-quoted one's ``\\'`` too; where
-    JSON reads none, a backslash keeps the character after it. A public
-    ``text=`` one (``json_escapes`` false) only drops each backslash and
-    keeps the character after it, as Playwright's text engine unquotes it:
-    ``"Caf\\u00e9"`` is "Cafu00e9"."""
-    if not json_escapes:
-        return re.sub(r"\\(.)", r"\1", body, flags=re.S)
+    JSON reads none, a backslash keeps the character after it."""
     if quote == "'":
         # As the same string double-quoted: \' is ', " needs its escape.
         out, i = [], 0
@@ -5623,6 +5643,47 @@ def _pw_spaces(text: str) -> str:
     return " ".join(re.sub("[\u200b\u00ad]", "", text).split())
 
 
+def _text_query(body: str, internal: bool) -> list[str] | None:
+    """What a ``text=`` (``internal``: ``internal:text=``) query's ``body``
+    asks, as ``[how, text, flags]``, read as Playwright's text engine reads
+    it: a ``/.../`` regex; a body wrapped whole in one kind of quote (or,
+    internal, ``"..."i`` or ``"..."s``) unquoted whole, a public one by
+    dropping each backslash and keeping the character after it (``"Say
+    "go""`` is ``Say "go"``, ``"Caf\\u00e9"`` is "Cafu00e9"), an internal
+    one as JSON ("Café", and ``'...'`` none); ``runs`` (public quoted: some run of text right
+    in the element), ``exact`` (internal quoted, or ``s``: all of it),
+    ``contains`` (any case) for the rest, the body as given. None for an
+    internal body JSON cannot read (``"Another\\q row"s``), which
+    Playwright refuses: it is never matched here."""
+    if body[:1] == "/" and body.rfind("/") > 0:
+        cut = body.rfind("/")
+        return ["regex", body[1:cut], body[cut + 1 :]]
+    wrapped = len(body) > 1 and body[0] == body[-1] and body[0] in "\"'"
+    suffixed = (
+        internal and len(body) > 2 and body[0] == body[-2] == '"' and body[-1] in "is"
+    )
+    if not wrapped and not suffixed:
+        return ["contains", _pw_spaces(body), ""]
+    quoted = body if wrapped else body[:-1]
+    if internal:
+        try:
+            text = json.loads(quoted)
+        except ValueError:
+            return None
+        if not isinstance(text, str):
+            return None
+    else:
+        text = re.sub(r"\\(.)", r"\1", quoted[1:-1], flags=re.S)
+    how = (
+        "contains"
+        if not wrapped and body[-1] == "i"
+        else "exact"
+        if internal
+        else "runs"
+    )
+    return [how, _pw_spaces(text), ""]
+
+
 def _selector_text(selector: str) -> list[str] | None:
     """What a Playwright selector asks of the text of what it matches, as
     ``[how, text, flags]``: ``runs`` for a quoted ``text=`` (some run of
@@ -5630,27 +5691,18 @@ def _selector_text(selector: str) -> list[str] | None:
     Playwright matches it: "No rows" in ``<div>No rows <span>i</span>``),
     ``exact`` for ``:text-is`` or a quoted ``internal:text=`` (all its text),
     ``contains`` (any case) for an unquoted ``text=``, ``:text`` or
-    ``:has-text``, ``regex`` for a ``/.../`` one or ``:text-matches``; None
-    for a selector that asks nothing of its text, or one not read here."""
-    last = selector.split(">>")[-1].strip()
-    quoted = _unquote(last, json_escapes=False)
-    if quoted is not None and not quoted[1]:
-        return ["runs", _pw_spaces(quoted[0]), ""]
+    ``:has-text``, ``regex`` for a ``/.../`` one or ``:text-matches``
+    (:func:`_text_query`); None for a selector that asks nothing of its
+    text, or one not read here."""
+    last = _visible_bare(selector).split(">>")[-1].strip()
+    if len(last) > 1 and last[0] in "\"'" and last[-1] == last[0]:
+        return _text_query(last, False)
     m = _TEXT_SELECTOR.search(last)
     if not m:
         return None
     if m.group("engine"):
-        body = m.group("body").strip()
-        rx = re.fullmatch(r"/(.*)/([a-z]*)", body, re.S)
-        if rx:
-            return ["regex", rx.group(1), rx.group(2)]
         internal = m.group("engine").startswith("internal:")
-        quoted = _unquote(body, json_escapes=internal)
-        if quoted is None:
-            return ["contains", _pw_spaces(body), ""]
-        text, suffix = quoted
-        how = "contains" if suffix == "i" else "exact" if internal else "runs"
-        return [how, _pw_spaces(text), ""]
+        return _text_query(m.group("body").strip(), internal)
     pseudo, arg = m.group("pseudo"), m.group("arg").strip()
     if pseudo == "text-matches":
         quoted = _unquote(arg)
@@ -5666,51 +5718,67 @@ def _selector_text(selector: str) -> list[str] | None:
     return ["exact" if pseudo == "text-is" else "contains", text, ""]
 
 
+def _visible_bare(selector: str) -> str:
+    """``selector`` without the ``>> visible=true`` parts it ends with: a
+    look in one task (:data:`_EMPTY_ALONE_JS`) takes only what shows, so
+    ``#empty:checked >> visible=true`` is the CSS ``#empty:checked``, and
+    ``text=No rows >> visible=true`` the text query, matched there."""
+    bare = selector.strip()
+    while True:
+        cut = re.sub(r"\s*>>\s*visible\s*=\s*true\s*$", "", bare)
+        if cut == bare or not cut:
+            return bare
+        bare = cut
+
+
 def _text_engine(selector: str) -> list[str] | None:
     """A selector that is one Playwright text query alone (``text=...``,
     ``internal:text=...`` or a bare quoted string), as ``[how, text,
-    flags]`` for :data:`_EMPTY_ALONE_JS` to match as Playwright does, in
-    the task it looks in: ``runs`` (quoted: some run of text right in the
-    element), ``exact`` (``internal:text`` quoted: all of it), ``contains``
-    (any case) or ``regex``. None for any other selector."""
+    flags]`` (:func:`_text_query`) for :data:`_EMPTY_ALONE_JS` to match as
+    Playwright does, in the task it looks in: ``runs`` (quoted: some run of
+    text right in the element), ``exact`` (``internal:text`` quoted: all of
+    it), ``contains`` (any case) or ``regex``. None for any other selector,
+    or one Playwright refuses (left to Playwright, to raise its error)."""
     raw = selector.strip()
     if ">>" in raw:
         return None
     m = re.fullmatch(r"(internal:)?text=(.*)", raw, re.S)
-    internal = bool(m and m.group(1))
-    body = m.group(2).strip() if m else raw
-    if not m and (len(body) < 2 or body[0] not in "\"'" or body[-1] != body[0]):
-        return None
-    if body[:1] == "/" and body.rfind("/") > 0:
-        cut = body.rfind("/")
-        return ["regex", body[1:cut], body[cut + 1 :]]
-    quoted = _unquote(body, json_escapes=internal)
-    if quoted is not None and internal and quoted[1] in ("", "i", "s"):
-        how = "contains" if quoted[1] == "i" else "exact"
-        return [how, _pw_spaces(quoted[0]), ""]
-    if quoted is not None and not internal and not quoted[1]:
-        return ["runs", _pw_spaces(quoted[0]), ""]
-    return ["contains", _pw_spaces(body), ""]
+    if m:
+        return _text_query(m.group(2).strip(), bool(m.group(1)))
+    if len(raw) > 1 and raw[0] in "\"'" and raw[-1] == raw[0]:
+        return _text_query(raw, False)
+    return None
 
 
 #: Where :data:`_WATCH_JS` keeps its watch of the page, on the document.
 _WATCH_KEY = "openadapt:watch"
 
 #: Watch the page (the document and each open shadow root in it) for any
-#: change to its nodes, attributes or text, until :data:`_EMPTY_ALONE_JS`
-#: reads it: what changed between a Playwright query and that read, even
-#: changed back, makes the query's elements no account of the page.
+#: change to its nodes, attributes or text, and for any input a person
+#: makes (a box checked, a value typed: ``input`` and ``change``, which no
+#: node records), until :data:`_EMPTY_ALONE_JS` reads it: what changed
+#: between a Playwright query and that read, even changed back, makes the
+#: query's elements no account of the page.
 _WATCH_JS = (
     "() => {"
     f"const key = Symbol.for({json.dumps(_WATCH_KEY)});"
     """
-  if (document[key]) document[key].obs.disconnect();
+  if (document[key]) document[key].stop();
   const w = {seen: false};
   w.obs = new MutationObserver(() => { w.seen = true; });
+  const input = () => { w.seen = true; };
   const roots = [document];
   for (let i = 0; i < roots.length; i++) {
     for (const e of roots[i].querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
   }
+  // A change event stays in its shadow root: each root is listened on.
+  const each = how => roots.forEach(r => ['input', 'change']
+    .forEach(t => r[how](t, input, true)));
+  w.stop = () => {
+    w.obs.disconnect();
+    each('removeEventListener');
+  };
+  each('addEventListener');
   for (const r of roots) {
     w.obs.observe(r, {subtree: true, childList: true, attributes: true,
       characterData: true});
@@ -5743,8 +5811,9 @@ _EMPTY_ALONE_JS = (
   // or submit input's value. Read as shown (seen), as a person reads it: a
   // reset input's value too, and nothing of an element not rendered
   // (hidden, display: none, a template) or painted at opacity 0 (its own,
-  // or an opacity(0) filter), nor text set visibility: hidden: "No rows"
-  // in two hidden or faded spans beside a shown "Loading" is none of it.
+  // or an opacity(0) filter), nor text set visibility: hidden or with no
+  // ink (inked: a clear color, no shadow or stroke): "No rows" in two
+  // hidden, faded or clear spans beside a shown "Loading" is none of it.
   const caches = [new Map(), new Map()];
   const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE', 'TEMPLATE'].includes(e.nodeName)
     || !!(e.ownerDocument.head && e.ownerDocument.head.contains(e));
@@ -5756,7 +5825,9 @@ _EMPTY_ALONE_JS = (
   };
   const seenText = c => {
     const p = c.parentElement;
-    return !p || getComputedStyle(p).visibility === 'visible';
+    if (!p) return true;
+    const s = getComputedStyle(p);
+    return s.visibility === 'visible' && inked(s);
   };
   const domText = (root, seen = false) => {
     const cache = caches[seen ? 1 : 0];
@@ -5767,8 +5838,8 @@ _EMPTY_ALONE_JS = (
       // none
     } else if (root.localName === 'input' && (['submit', 'button'].includes(root.type)
         || (seen && root.type === 'reset'))) {
-      const value = seen && getComputedStyle(root).visibility !== 'visible'
-        ? '' : root.value;
+      const rs = getComputedStyle(root);
+      const value = seen && (rs.visibility !== 'visible' || !inked(rs)) ? '' : root.value;
       v = {full: value, runs: value ? [value] : []};
     } else {
       let run = '';
@@ -5857,7 +5928,7 @@ _EMPTY_ALONE_JS = (
   const watch = document[watchKey];
   const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
   if (watch) {
-    watch.obs.disconnect();
+    watch.stop();
     delete document[watchKey];
   }
   try {
@@ -5997,13 +6068,18 @@ _MODAL_READ_JS = (
   // and its alignment (text-align-last, the line being the last, else
   // text-align; justify is start) places it in what is left, start-aligned
   // when it overflows: a "From" set right in a 150px ::before indented
-  // 90px still ends at the box's right end.
+  // 90px still ends at the box's right end. An indent in percent is of the
+  // box's own content width (the one value Chromium leaves in percent):
+  // 40% of a 250px ::before is 100px.
   const inset = (text, ps) => {
     const rtl = ps.direction === 'rtl';
-    const indent = parseFloat(ps.textIndent) || 0;
     const tw = measured(text, ps);
-    // A box sized by its text is as wide as the text and its indent.
-    const cw = setWidth(ps) ?? Math.max(0, tw + indent);
+    const pct = /%/.test(ps.textIndent) ? (parseFloat(ps.textIndent) || 0) / 100 : null;
+    const fixed = pct === null ? parseFloat(ps.textIndent) || 0 : 0;
+    // A box sized by its text is as wide as the text and a fixed indent (a
+    // percent one counts for nothing as it is sized).
+    const cw = setWidth(ps) ?? Math.max(0, tw + fixed);
+    const indent = pct === null ? fixed : pct * cw;
     const last = ps.textAlignLast.replace(/^-webkit-/, '');
     let align = last !== 'auto' ? last : ps.textAlign.replace(/^-webkit-/, '');
     if (align === 'justify' || align === 'match-parent') align = 'start';
@@ -6850,6 +6926,47 @@ _TEXT_SHOWN_JS = (
 )
 
 
+#: ``setting(st)``: how text is set in a box of computed style ``st``,
+#: every computed style but those that only paint where the text already
+#: is (a hover's highlight: any color, which many follow, shadows,
+#: outline, underline, cursor, and the transitions that ease them in). A
+#: text-indent or a text-align-last sliding "Save" out of its own clipped
+#: box leaves the button blank, its quads and clip unchanged. The text's
+#: own color and the box's opacity count only as clear or not: a label
+#: turned clear, or faded to opacity 0, is hidden; one dimmed to 0.8 still
+#: reads. And whether its text puts any ink down (``inked``,
+#: :data:`_INK_JS`): a clear "Save" shown by its shadow alone is hidden
+#: once the hover takes the shadow away. ``digest(text)``: two 32-bit
+#: hashes of it, kept short.
+_SETTING_JS = """
+  const PAINT_ONLY = new RegExp('(^|-)color$|^(cursor|outline(-.*)?'
+    + '|box-shadow|text-shadow|text-decoration(-(line|style|thickness))?'
+    + '|-webkit-text-decorations-in-effect|text-underline-(offset|position)'
+    + '|transition(-.*)?|animation(-.*)?)$');
+  const CLEAR = {color: clearInk, '-webkit-text-fill-color': clearInk,
+    opacity: v => parseFloat(v) <= 0};
+  const setting = st => {
+    const out = [];
+    for (let i = 0; i < st.length; i++) {
+      const k = st.item(i), v = st.getPropertyValue(k);
+      if (CLEAR[k]) out.push(`${k}:${CLEAR[k](v)}`);
+      else if (!k.startsWith('--') && !PAINT_ONLY.test(k)) out.push(`${k}:${v}`);
+    }
+    out.push(`ink:${inked(st)}`);
+    return out.join(';');
+  };
+  // Kept short, as two 32-bit hashes of it.
+  const digest = s => {
+    let a = 0x811c9dc5, b = 0x01000193;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193) >>> 0;
+      b = (Math.imul(b, 31) + c) >>> 0;
+    }
+    return a.toString(16) + b.toString(16);
+  };
+"""
+
 #: Run on an element (``this``), in a closed shadow root too: where its
 #: ``::before`` or ``::after`` (``which``), drawn in DevTools' content
 #: ``quads`` (each eight numbers, on the viewport), shows: ``[x, y,
@@ -6874,6 +6991,7 @@ _TEXT_SHOWN_JS = (
 _PSEUDO_PLACE_JS = (
     "function (which, quads, origin) {"
     + _LOOK_JS
+    + _SETTING_JS
     + """
   const clip = clipBox(this, true, getComputedStyle(this, which).position);
   const own = {left: origin[0], top: origin[1]};
@@ -6895,46 +7013,26 @@ _PSEUDO_PLACE_JS = (
     }
   }
   if (x0 === Infinity) return null;
-  // How its text is set in its box, and the element's: every computed
-  // style, but those that only paint where the text already is (a hover's
-  // highlight: any color, which many follow, shadows, outline, underline,
-  // cursor, and the transitions that ease them in). A text-indent or a
-  // text-align-last sliding "Save" out of its own clipped box leaves the
-  // button blank, its quads and clip unchanged. The text's own color and
-  // the box's opacity count only as clear or not: a label turned clear,
-  // or faded to opacity 0, is hidden; one dimmed to 0.8 still reads.
-  const PAINT_ONLY = new RegExp('(^|-)color$|^(cursor|outline(-.*)?'
-    + '|box-shadow|text-shadow|text-decoration(-(line|style|thickness))?'
-    + '|-webkit-text-decorations-in-effect|text-underline-(offset|position)'
-    + '|transition(-.*)?|animation(-.*)?)$');
-  const clearInk = v => v === 'transparent'
-    || /^rgba\\((?:[^,]*,){3}\\s*0(\\.0*)?\\)$|\\/\\s*0(\\.0*)?%?\\s*\\)$/.test(v);
-  const CLEAR = {color: clearInk, '-webkit-text-fill-color': clearInk,
-    opacity: v => parseFloat(v) <= 0};
-  const setting = st => {
-    const out = [];
-    for (let i = 0; i < st.length; i++) {
-      const k = st.item(i), v = st.getPropertyValue(k);
-      if (CLEAR[k]) out.push(`${k}:${CLEAR[k](v)}`);
-      else if (!k.startsWith('--') && !PAINT_ONLY.test(k)) out.push(`${k}:${v}`);
-    }
-    return out.join(';');
-  };
-  // Kept short, as two 32-bit hashes of it.
-  const digest = s => {
-    let a = 0x811c9dc5, b = 0x01000193;
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      a = Math.imul(a ^ c, 0x01000193) >>> 0;
-      b = (Math.imul(b, 31) + c) >>> 0;
-    }
-    return a.toString(16) + b.toString(16);
-  };
+  // How its text is set in its box, and the element's (setting).
   const set = digest([getComputedStyle(this, which), getComputedStyle(this)]
     .map(setting).join('|'));
   return [x0, y0, y1 - y0, Math.round(x0 - own.left), Math.round(y0 - own.top),
     Math.round(l - own.left), Math.round(t - own.top), Math.round(r - l),
     Math.round(b - t), set];
+}"""
+)
+
+
+#: Run on an element (``this``), in a closed shadow root too: a digest of
+#: how text is set in it (:data:`_SETTING_JS`): ordinary text in a closed
+#: shadow root's 4ch button, "SaveDrop" slid 4ch left by a text-indent on
+#: hover, shows "Drop", its nodes and box held.
+_SETTING_OF_JS = (
+    "function () {"
+    + _INK_JS
+    + _SETTING_JS
+    + """
+  return digest(setting(getComputedStyle(this)));
 }"""
 )
 
@@ -7107,6 +7205,13 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
             found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
             object_id = found["object"]["objectId"]
             gone, visible, before, after = call(object_id, _TEXT_SHOWN_JS)
+            # How text is set in each element of the closed root it renders
+            # in (its own and its boxes'): a hover sliding ordinary text out
+            # of a clip by a text-indent, or turning its ink clear, shows
+            # other text, its nodes held.
+            set_in = (
+                "" if gone or key not in closed else call(object_id, _SETTING_OF_JS)
+            )
             texts = {"before": str(before), "after": str(after)}
             places: dict[str, Any] = {}
             for pseudo in nodes[key].get("pseudoElements", []):
@@ -7155,6 +7260,8 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                 and not _drawn_first(places["before"], places["after"])
             ):
                 first, last = last, first
+            if set_in:
+                first = f"\u2063#{set_in}\u2063{first}"
             styles[key] = (bool(gone), bool(visible), first, last)
         return styles[key]
 
@@ -7487,13 +7594,18 @@ class _PlaywrightPager:
         """Whether the empty marker shows and no item does, both in one
         task (:data:`_EMPTY_ALONE_JS`): a row gone between two looks never
         reads as an empty list. A CSS selector or a Playwright text query
-        (``text="Data row"``) is matched in that task; only another
-        selector takes elements a query found before it."""
+        (``text="Data row"``) is matched in that task, a ``>> visible=true``
+        it ends with taken there (only what shows counts): a marker and the
+        last row cleared together are never read one before the other.
+        Only another selector takes elements a query found before it."""
         empty = self.a.get("empty_anchor")
         if not empty:
             return False
         k = self.k
-        sels = [k.catalog.spec(a).selector for a in (empty, self.a["item_anchor"])]
+        sels = [
+            _visible_bare(k.catalog.spec(a).selector)
+            for a in (empty, self.a["item_anchor"])
+        ]
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()

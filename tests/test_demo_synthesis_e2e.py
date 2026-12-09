@@ -8854,6 +8854,277 @@ def test_a_still_dialog_with_no_box_in_a_fixed_overlay_is_answered(
         context.close()
 
 
+# --- Codex R41: percent indents, ink, closed text, visible=true, quoting ---
+
+
+def test_generated_text_indented_in_percent_reads_where_it_is_drawn(
+    env: Env,
+) -> None:
+    # Codex R41: each button's ::before is a 250px inline-block indented
+    # 40%: 100px of it, so "From" starts at 100px, right of the "To" span
+    # drawn 195px left of its place (55px): "To", then "From". Read as 40px
+    # (40% taken as pixels), "From" would come first.
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left}"
+        "button::before{display:inline-block;width:250px;text-indent:40%}"
+        '#a::before{content:"From"}#b::before{content:"To"}'
+        ".m{position:relative;left:-195px}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><span class="m">To</span></button> '
+        '<button id="b" class="option"><span class="m">From</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["To From", "From To"]
+        kernel.choose_modal_option("To From")
+        assert kernel.page.evaluate("window.presses") == ["a"]
+    finally:
+        context.close()
+
+
+def _closed_label_site(style: str, label: str, hover: str) -> str:
+    """A closed shadow root's button whose ``label`` markup is set by
+    ``style``; the pointer's arrival adds class ``on`` to its span, which
+    the rules ``hover`` set style."""
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{padding:0;border:0;font:16px monospace;"
+        f"height:30px}}{style}{hover}</style>"
+        f"<button>{label}</button>';"
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        "host.addEventListener('pointerenter', () => {"
+        " root.querySelector('span').className = 'on'; }, {once: true});"
+        "</script></body></html>"
+    )
+
+
+def _press_or_stale(env: Env, site: str, presses: bool) -> None:
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        if presses:
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+        else:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("hover", "presses"),
+    [
+        ("text-shadow:none", False),
+        ("text-shadow:0 0 0 transparent", False),
+        ("text-shadow:0 0 0 red", True),
+        ("", True),
+    ],
+    ids=["shadow-gone", "shadow-clear", "shadow-recolored", "held"],
+)
+def test_a_closed_button_whose_clear_label_loses_its_shadow_is_not_pressed(
+    env: Env, hover: str, presses: bool
+) -> None:
+    # Codex R41: "Save" is a ::before in a clear color, shown only by its
+    # black text-shadow. The pointer's arrival takes the shadow away (or
+    # makes it clear): nothing of the label shows. A shadow recolored still
+    # shows it.
+    site = _closed_label_site(
+        'span::before{content:"Save";color:transparent;text-shadow:0 0 0 black}',
+        "<span></span>",
+        f"span.on::before{{{hover}}}",
+    )
+    _press_or_stale(env, site, presses)
+
+
+@pytest.mark.parametrize(
+    ("hover", "presses"),
+    [
+        ("text-indent:-4ch", False),
+        ("color:transparent", False),
+        ("color:red;background-color:#eef;outline:1px solid", True),
+        ("", True),
+    ],
+    ids=["text-indent", "clear-ink", "highlight-only", "held"],
+)
+def test_a_closed_button_whose_own_text_slides_in_its_clip_is_not_pressed(
+    env: Env, hover: str, presses: bool
+) -> None:
+    # Codex R41: "SaveDrop" is ordinary text in a 4ch span that clips it:
+    # "Save" shows. The pointer's arrival sets a -4ch text-indent: "Drop"
+    # shows, its node, box and clip held. A clear color hides it; a
+    # highlight moves nothing.
+    site = _closed_label_site(
+        "span{display:inline-block;width:4ch;height:20px;overflow:hidden;"
+        "white-space:nowrap;vertical-align:top}",
+        "<span>SaveDrop</span>",
+        f"span.on{{{hover}}}",
+    )
+    _press_or_stale(env, site, presses)
+
+
+def test_a_marker_and_row_toggled_together_past_visible_true_is_no_empty_list(
+    env: Env,
+) -> None:
+    # Codex R41: marker and rows are checked boxes, each selector ending
+    # ">> visible=true". Both are unchecked right after the marker is first
+    # queried and checked again after the rows are queried a second time:
+    # queried one by one (marker 1, rows 0, rows 0, marker 1), the marker
+    # shows and no row does. Looked at in one task (visible=true is what
+    # that look checks), both show: no empty list.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        '<input id="empty" type="checkbox" checked>'
+        '<input class="row" type="checkbox" checked>',
+    )
+    marker = "#empty:checked >> visible=true"
+    item = "input.row:checked >> visible=true"
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": marker, "item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        page = kernel.page
+        query = page.query_selector_all
+        toggle = (
+            "on => { document.getElementById('empty').checked = on;"
+            " document.querySelector('.row').checked = on; }"
+        )
+
+        queried: list[str] = []
+
+        def toggling(sel: str) -> Any:
+            found = query(sel)
+            queried.append(sel)
+            if queried == [marker]:
+                page.evaluate(toggle, False)
+            elif queried.count(item) == 2:
+                page.evaluate(toggle, True)
+            return found
+
+        page.query_selector_all = toggling  # type: ignore[method-assign]
+        assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("ink", "marker"),
+    [
+        ("opacity:0", "text=No rows >> visible=true"),
+        ("color:transparent", "text=No rows"),
+        ("color:rgba(0, 0, 0, 0)", "text=No rows >> visible=true"),
+    ],
+    ids=["faded-visible-true", "clear", "clear-rgba-visible-true"],
+)
+def test_an_empty_marker_only_unseen_text_spells_is_no_end(
+    env: Env, ink: str, marker: str
+) -> None:
+    # Codex R41: "No " and "rows" are spans a person cannot read (faded, or
+    # in a clear color) beside a shown "Loading": no empty list, the marker
+    # ending ">> visible=true" or not. Shown, they are the marker.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        f'<div id="empty"><span style="{ink}">No </span>'
+        f'<span style="{ink}">rows</span><strong>Loading</strong></div>',
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": marker, "item": ".row"},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is False
+        kernel.page.evaluate(
+            "() => { document.getElementById('empty').innerHTML = 'No rows'; }"
+        )
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+def test_a_row_its_quoted_text_query_names_with_inner_quotes_is_found(
+    env: Env,
+) -> None:
+    # Codex R41: text="Say "go"" is quoted whole, as Playwright unquotes it:
+    # the row reading Say "go" is found, so "No rows" beside it is no empty
+    # list.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    item = 'text="Say "go""'
+    site = _scroll_site("", '<p id="empty">No rows</p><div id="row">Say "go"</div>')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        assert len(kernel.page.query_selector_all(item)) == 1
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is False
+        kernel.page.evaluate("() => document.getElementById('row').remove()")
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+def test_an_internal_text_query_json_cannot_read_fails_as_playwright_does(
+    env: Env,
+) -> None:
+    # Codex R41: internal:text="Another\q row"s is no JSON string: Playwright
+    # refuses it, so the list is never read as empty past it.
+    from playwright.sync_api import Error as PlaywrightError
+
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    item = 'internal:text="Another\\q row"s'
+    site = _scroll_site("", '<p id="empty">No rows</p>')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        with pytest.raises(PlaywrightError):
+            kernel.page.query_selector_all(item)
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        with pytest.raises(PlaywrightError):
+            pager.empty_without_items()
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

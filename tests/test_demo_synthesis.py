@@ -3439,6 +3439,37 @@ def test_a_quoted_text_query_is_read_with_its_escapes_undone(
     assert _selector_text(selector) == want
 
 
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('text="Say "go""', ["runs", 'Say "go"', ""]),
+        ("text='it's'", ["runs", "it's", ""]),
+        ('internal:text="Another\\q row"s', None),
+        ("internal:text='No rows'", None),
+        ('text="No rows"i', ["contains", '"No rows"i', ""]),
+    ],
+    ids=[
+        "inner-double-quotes",
+        "inner-single-quote",
+        "internal-bad-json",
+        "internal-single-quoted",
+        "public-suffix-literal",
+    ],
+)
+def test_a_text_query_is_unquoted_whole_as_playwright_unquotes_it(
+    selector: str, want: list[str] | None
+) -> None:
+    # Codex R41: Playwright unquotes a text= body wrapped whole in one kind
+    # of quote, inner quotes kept (text="Say "go"" is Say "go"); an
+    # internal:text JSON cannot read, or single-quoted, is refused there, so
+    # it is never matched here: Playwright raises its error.
+    from openadapt.demo_synthesis import _selector_text, _text_engine
+
+    assert _text_engine(selector) == want
+    assert _selector_text(selector) == want
+    assert _selector_text(f"{selector} >> visible=true") == want
+
+
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
     # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
     # the ops': its name is screen text, shifted with the record's ID, while

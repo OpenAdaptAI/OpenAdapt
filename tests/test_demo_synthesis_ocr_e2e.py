@@ -4751,6 +4751,33 @@ def test_a_card_builder_without_the_mark_keeps_fragments_set_at_one_x_in_order()
     assert got == ("Sync now?", ["Cancel", "OK"], True)
 
 
+def test_a_card_builder_without_the_mark_keeps_the_gaps_after_a_word_set_apart() -> (
+    None
+):
+    # Codex R41: "Not" and "now" start at one x, "Yes" 19 px past "now": a
+    # choice apart (Flow parts words more than 18 px apart on a 12 px
+    # line). "now" set 1 px right of "Not" for 4.2.0 (the launcher's lock)
+    # moves "Yes" with it, so the two choices stay two, on either builder.
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    words = [
+        ("Apply", 10, 0, 40),
+        ("update?", 56, 0, 60),
+        ("Not", 10, 60, 15),
+        ("now", 10, 60, 20),
+        ("Yes", 49, 60, 24),
+    ]
+    shown = [
+        ocr_word(text=t, x=x, y=y, width=w, height=12, interactive=False)
+        for t, x, y, w in words
+    ]
+    built = [card._normalize_ocr_word(w) for w in card_ocr_words(shown)]
+    got = card._split_prompt_and_options(card._group_ocr_rows(built), field_label="x")
+    assert got == ("Apply update?", ["Not now", "Yes"], True)
+
+
 def test_a_list_and_detail_screen_goes_back_with_no_back_control(env: Env) -> None:
     # Codex R38: with no back_anchor, the pager goes back as the browser's
     # Back button does: no key Playwright sends (Alt+ArrowLeft, or Cmd+[ on
@@ -4804,6 +4831,30 @@ def test_a_screen_with_no_back_of_its_own_is_sent_the_platform_back_key(
     monkeypatch.setattr(pixel.sys, "platform", platform)
     _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
     assert screen.keys == keys
+
+
+def test_a_screen_alt_left_took_to_another_document_is_sent_no_second_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R41: Alt+Left loads another document (the screen's generation
+    # grows) that happens to read as the detail did: Back went through, and
+    # Cmd+[ after it would go back a second page.
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    words = [OcrWord(text="Order 7 detail", x=20, y=16, width=140, height=22)]
+
+    def press(key: str) -> None:
+        screen.keys.append(key)
+        screen.gen += 1
+
+    screen.press = press  # type: ignore[method-assign]
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    monkeypatch.setattr(pixel.sys, "platform", "darwin")
+    _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
+    assert screen.keys == ["Alt+ArrowLeft"]
 
 
 @pytest.mark.parametrize(
