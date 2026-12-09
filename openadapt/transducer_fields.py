@@ -150,15 +150,12 @@ _NEXT_LINE_VALUE = re.compile(
 #: and ``Notes: Ships Monday; see https://example.test`` one each.
 _FIELD_BREAK = re.compile(rf"[^\S\n]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
 
-#: :data:`_URI_TOKEN`, to find each one on a line.
-_URI_SPAN = re.compile(_URI_TOKEN, re.I)
-
 
 def uri_spans(text: str) -> list[tuple[int, int]]:
-    """Where each URI token in ``text`` starts and ends (:data:`_URI_TOKEN`):
-    nothing inside one is a field's start (``https://example.test/item;
-    version=2`` shows no ``version``)."""
-    return [m.span() for m in _URI_SPAN.finditer(text)]
+    """Where each URI in ``text`` starts and ends, as every check reads one
+    (:func:`iter_uri_spans`): nothing inside one is a field's start
+    (``https://example.test/item;version=2`` shows no ``version``)."""
+    return iter_uri_spans(text)
 
 
 #: Where a URI starts (:data:`_URI`).
