@@ -5129,6 +5129,41 @@ def test_a_failed_popup_cleanup_is_retried_after_events_during_its_remove() -> N
     _assert_restart_keeps_evicted_popups_out(store)
 
 
+def test_a_failed_popup_cleanup_is_retried_after_a_poll_during_its_remove() -> None:
+    # Run A on tab 30 opened popup 41, and both are stored. A poll fails,
+    # which lets 41 go; that cleanup write fails, and removing the stored
+    # popups instead is slow and fails too. While that removal is pending,
+    # storage takes writes again and a poll succeeds: it finds no failed
+    # write to retry yet. Once the removal fails, the cleanup is written once
+    # more, so a restarted worker restores no popup 41.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "storageRemove": True,
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": _SSO_POPUP},
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                {"op": "storageRemove", "ms": 150, "fails": True},
+                {"op": "hostFails", "fails": True},
+                _sync(tabId=30),
+                {"op": "hostFails", "fails": False},
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(tabId=30),
+                {"op": "sleep", "ms": 400},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["popups"] == [41]
+    assert r[5]["popups"] == []
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    _assert_restart_keeps_evicted_popups_out(store)
+
+
 def test_a_popup_evicted_while_the_startup_read_fails_stays_dropped() -> None:
     # Run A on tab 30 opened popup 41, and both are stored. A restarted
     # worker's first reads fail; meanwhile 41 goes to a page Chrome hides,

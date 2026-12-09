@@ -1030,9 +1030,14 @@ function writeSessionValues(values) {
 }
 
 // Write the whole run state again after a failed or overwritten write.
-// Resolves true once stored.
+// Resolves true once stored. With nothing failed yet but a write (or its
+// fallback remove, or a retry) in flight, that write is retried once if it
+// fails, as for an event (retryStaleSession).
 async function retrySessionPersist() {
-  if (!sessionPersistDirty) return true;
+  if (!sessionPersistDirty) {
+    if (sessionRetryQueued || sessionWritesInFlight > 0) sessionWriteRetryNeeded = true;
+    return true;
+  }
   return persistRunSnapshot();
 }
 
