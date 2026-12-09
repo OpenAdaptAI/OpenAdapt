@@ -4711,14 +4711,13 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             "Start a new run. Nothing was executed."
         )
         return 3
-    # A governed run's resume takes its approver pin only from the deployment
-    # config, everywhere it checks an answer (the run directory and the
-    # environment are never the anchor).
-    _early_manifest = store.read_manifest()
-    args._resume_governed = bool(
-        _early_manifest is not None
-        and _early_manifest.governed_authorization is not None
-    )
+    # A governed run's resume takes its approver pin only from its deployment config.
+    try:  # a repeated key or an invalid field: refused, as resume() refuses it
+        _early = store.read_manifest()
+    except ValueError:
+        print("Resume REFUSED: the durable run manifest can't be read. Nothing ran.")
+        return 3
+    args._resume_governed = bool(getattr(_early, "governed_authorization", None))
     resume_pin = _approver_pin(args, config_only=_run_is_config_pinned(args))
     if pending.category == "item_approval" and pending.status == "pending":
         # The person may have approved while the run was giving up waiting,
@@ -4949,6 +4948,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     # a fresh Replayer here (deployment wiring from --config) and hand it to the
     # durable resume entrypoint, which re-binds params from the run manifest.
     from openadapt_flow.backends.factory import _normalize_kind, build_backend
+    from openadapt_flow.offline_seal import ManifestUnreadable
     from openadapt_flow.report import render_run_report
     from openadapt_flow.runtime.durable.approval import ResumeRefused
 
@@ -5097,10 +5097,10 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                 close = getattr(backend, "close", None)
                 if callable(close):
                     close()
-    except ResumeRefused as refused:
+    except (ResumeRefused, ManifestUnreadable) as refused:
         # P0-5: the library REFUSED the resume (no valid approval, an expired
-        # pause, a changed bundle, or a diverged app state) — never a silent
-        # proceed. Approve first:  openadapt-flow approve <run_dir>
+        # pause, a changed bundle, a diverged app state, or a report or
+        # manifest that can't be read) — never a silent proceed. Approve first:  openadapt-flow approve <run_dir>
         print(f"Resume REFUSED: {refused}")
         return 3
 

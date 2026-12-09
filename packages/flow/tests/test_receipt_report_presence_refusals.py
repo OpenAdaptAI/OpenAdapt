@@ -1,0 +1,335 @@
+"""Receipts, reports and Seals that refuse instead of standing for something.
+
+A resume never reads a report it can't open or parse as "not synthetic"; an
+authorized retry returns only a Seal its in-scope key signed and that
+verifies; a receipt's every signature entry is checked, on any supported
+openadapt-types, before any key decides; deep nesting is one sweep error;
+``local-seal`` never prints a receipt's own text; and the resume command
+refuses a manifest with a repeated key like ``resume()`` does.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("cryptography")
+
+from openadapt_types import receipt as r  # noqa: E402
+
+from openadapt_flow.offline_seal import (  # noqa: E402
+    SEAL_FILE,
+    LocalSealError,
+    ManifestUnreadable,
+    seal_run,
+    sign_subject,
+    signer_for,
+)
+from openadapt_flow.receipt_record import write_receipt_record  # noqa: E402
+from openadapt_flow.run_authorization import seal_authorized  # noqa: E402
+from openadapt_flow.runtime.durable.checkpoint import (  # noqa: E402
+    CHECKPOINTS_DIRNAME,
+    MANIFEST_FILENAME,
+    CheckpointStore,
+    RunManifest,
+)
+
+from .test_handoff import REPORT  # noqa: E402
+from .test_receipt_structure_refusals import (  # noqa: E402
+    _authorized,
+    _resume_up_to_lease,
+    _with_statement,
+)
+from .test_run_authorization import _run  # noqa: E402
+from .test_synthetic_provenance_edges import DUPLICATE  # noqa: E402
+from .test_synthetic_provenance_refusals import _run as _plain_run  # noqa: E402
+
+
+@pytest.fixture()
+def seal_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    seal_home = tmp_path / "seal-home"
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(seal_home))
+    for name in ("OPENADAPT_SEAL_KEY", "OPENADAPT_SEAL_KEY_FILE", "OPENADAPT_RECEIPT"):
+        monkeypatch.delenv(name, raising=False)
+    return seal_home
+
+
+def _no_key(*_a, **_k):
+    raise AssertionError("a key was opened for a receipt that can't be sealed")
+
+
+def _paused(tmp_path: Path) -> Path:
+    """A paused run whose manifest says not synthetic."""
+    run = tmp_path / "paused"
+    run.mkdir()
+    CheckpointStore(run).write_manifest(RunManifest(workflow_name="w", bundle_dir="b"))
+    return run
+
+
+# -- 1. a report on disk that can't be read is not "no report" -----------------
+
+
+@pytest.mark.parametrize("how", ["orphaned_ciphertext", "dangling", "directory"])
+def test_resume_refuses_a_report_name_it_cant_read(tmp_path, monkeypatch, how):
+    resume_mod, leased = _resume_up_to_lease(monkeypatch)
+    run = _paused(tmp_path)
+    if how == "orphaned_ciphertext":  # no set header names it
+        (run / "report.json.enc").write_bytes(b"\x00ciphertext")
+    elif how == "dangling":
+        (run / "report.json").symlink_to(run / "gone.json")
+    else:
+        (run / "report.json").mkdir()
+    replayer = SimpleNamespace(synthetic_app=False)
+    with pytest.raises(ManifestUnreadable):
+        resume_mod.resume(run, replayer)
+    assert leased == [] and replayer.synthetic_app is False
+
+
+def test_resume_with_no_report_at_all_goes_on(tmp_path, monkeypatch):
+    resume_mod, leased = _resume_up_to_lease(monkeypatch)
+    run = _paused(tmp_path)
+    assert resume_mod.resume(run, SimpleNamespace(synthetic_app=False)) == "done"
+    assert leased == ["lease"]
+
+
+# -- 2. a readable report that doesn't parse is unknown provenance -------------
+
+MALFORMED = {
+    "json": b'{"synthetic_app": true',
+    "bom": b"\xef\xbb\xbf" + json.dumps({**REPORT, "synthetic_app": True}).encode(),
+    "duplicate": b'{"synthetic_app": true, "synthetic_app": false}',
+    "not_object": b'[{"synthetic_app": true}]',
+}
+
+
+@pytest.mark.parametrize("how", sorted(MALFORMED))
+def test_resume_refuses_a_report_that_doesnt_parse(tmp_path, monkeypatch, how):
+    resume_mod, leased = _resume_up_to_lease(monkeypatch)
+    run = _paused(tmp_path)
+    (run / "report.json").write_bytes(MALFORMED[how])
+    replayer = SimpleNamespace(synthetic_app=False)
+    with pytest.raises(ManifestUnreadable):
+        resume_mod.resume(run, replayer)
+    assert leased == [] and replayer.synthetic_app is False
+
+
+# -- 3. an authorized retry returns only a Seal that verifies under its key ----
+
+
+@pytest.mark.parametrize("how", ["damaged_signature", "out_of_scope_signer"])
+def test_an_authorized_retry_refuses_a_stored_seal_it_cant_vouch_for(tmp_path, how):
+    home, signer = _authorized(tmp_path)
+    run = _run(tmp_path, "r3")
+    first = seal_authorized(run, tmp_path / "auth", "r3", signer, home=home)
+    wire = json.loads((run / SEAL_FILE).read_text())
+    if how == "damaged_signature":
+        wire["signature"] = base64.b64encode(bytes(64)).decode()
+        code = "existing_seal_unreadable"
+    else:
+        other = sign_subject(
+            "run-report",
+            first.subject_sha256,
+            first.run_id,
+            signer=signer_for(tmp_path / "other-home"),
+            authorization_sha256=first.authorization_sha256,
+            scope_item=first.scope_item,
+        )
+        wire = other.wire()
+        code = "already_sealed"
+    (run / SEAL_FILE).write_text(json.dumps(wire))
+    stored = (run / SEAL_FILE).read_bytes()
+    with pytest.raises(LocalSealError) as exc:
+        seal_authorized(run, tmp_path / "auth", "r3", signer, home=home)
+    assert exc.value.code == code
+    assert (run / SEAL_FILE).read_bytes() == stored
+
+
+def test_an_authorized_retry_still_returns_its_own_seal(tmp_path):
+    home, signer = _authorized(tmp_path)
+    run = _run(tmp_path, "r3")
+    first = seal_authorized(run, tmp_path / "auth", "r3", signer, home=home)
+    assert seal_authorized(run, tmp_path / "auth", "r3", signer, home=home) == first
+
+
+# -- 4. openadapt-types 0.24.2/0.24.3 carry no receipt_structure ---------------
+
+
+@pytest.fixture(params=["native", "fallback"])
+def types_release(request, monkeypatch):
+    if request.param == "fallback":
+        monkeypatch.delattr(r, "receipt_structure")
+    return request.param
+
+
+def test_seal_run_validates_and_seals_without_receipt_structure(
+    seal_home, tmp_path, types_release
+):
+    run = _plain_run(tmp_path, "mine")
+    write_receipt_record(run, signer=signer_for(seal_home))
+    assert seal_run(run, home=seal_home).subject_kind == "run-report"
+    bad = _plain_run(tmp_path, "bad")
+    receipt = write_receipt_record(bad, signer=signer_for(seal_home))
+    receipt["signatures"] = [{"keyid": "k"}]
+    (bad / "receipt.json").write_text(json.dumps(receipt))
+    with pytest.raises(LocalSealError) as exc:
+        seal_run(bad, signer_factory=_no_key)
+    assert exc.value.code == "receipt_unreadable"
+
+
+# -- 5-6. every signature entry is checked, before the count decides -----------
+
+
+def _sig(envelope: dict, value: str, index: int = 0) -> dict:
+    signatures = [dict(s) for s in envelope["signatures"]]
+    signatures[index]["sig"] = value
+    return {**envelope, "signatures": signatures}
+
+
+BAD_SIGS = {
+    "not_base64": "!!not base64!!",
+    "short": base64.b64encode(bytes(63)).decode(),
+    "long": base64.b64encode(bytes(65)).decode(),
+}
+
+
+@pytest.mark.parametrize("how", sorted(BAD_SIGS))
+def test_a_sig_that_isnt_64_bytes_of_base64_refuses_before_any_key(
+    seal_home, tmp_path, types_release, how
+):
+    run = _plain_run(tmp_path, "run")
+    receipt = write_receipt_record(run, signer=signer_for(tmp_path / "other"))
+    (run / "receipt.json").write_text(json.dumps(_sig(receipt, BAD_SIGS[how])))
+    with pytest.raises(LocalSealError) as exc:
+        seal_run(run, signer_factory=_no_key)
+    assert exc.value.code == "receipt_unreadable"
+
+
+def test_verify_receipt_keeps_its_refusal_order_for_a_bad_sig(tmp_path):
+    signer = signer_for(tmp_path / "k")
+    run = _plain_run(tmp_path, "run")
+    receipt = _sig(write_receipt_record(run, signer=signer), "!!not base64!!")
+    assert r.receipt_structure(receipt).reason == "malformed"
+    public = base64.b64encode(signer.public_raw()).decode()
+    keys = [r.RoleKey(signer.key_id, public, "this_computer")]
+    assert r.verify_receipt(receipt, keys).reason == "bad_signature"
+    assert r.verify_receipt(receipt, []).reason == "unknown_signer"
+
+
+def _cosigned(run: Path, tmp_path: Path) -> dict:
+    first = signer_for(tmp_path / "first")
+    second = signer_for(tmp_path / "second")
+    receipt = write_receipt_record(run, signer=first)
+    return r.add_signature(receipt, second.key_id, second.sign)
+
+
+def test_a_damaged_cosigned_receipt_is_one_sweep_error(
+    seal_home, tmp_path, types_release
+):
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    damaged = _plain_run(runs, "a-damaged")
+    cosigned = _plain_run(runs, "b-cosigned")
+    real = _plain_run(runs, "c-real")
+    receipt = _cosigned(damaged, tmp_path)
+    (damaged / "receipt.json").write_text(json.dumps(_sig(receipt, "x", index=1)))
+    (cosigned / "receipt.json").write_text(json.dumps(_cosigned(cosigned, tmp_path)))
+    # A well-formed receipt another key co-signed is not this key's, not an error.
+    assert seal_unsealed_runs(runs, seal_home) == (1, ["a-damaged: receipt_unreadable"])
+    assert (real / SEAL_FILE).is_file()
+    with pytest.raises(LocalSealError) as exc:
+        seal_run(cosigned, signer_factory=_no_key)
+    assert exc.value.code == "receipt_signed_elsewhere"
+
+
+# -- 7. deep nesting is a refusal, never a RecursionError ----------------------
+
+#: Deeper than the JSON parser goes; then within it, deeper than a recursive walk.
+PARSE_DEEP, WALK_DEEP = 12000, 2000
+
+
+def _deep(depth: int = PARSE_DEEP) -> str:
+    return "[" * depth + "]" * depth
+
+
+def _deep_statement() -> bytes:
+    """A payload that parses as a statement but nests past any recursive walk."""
+    head = {"_type": r.STATEMENT_TYPE, "predicateType": r.PREDICATE_TYPE}
+    text = json.dumps({**head, "extra": "DEEP"}).replace('"DEEP"', _deep(WALK_DEEP))
+    return text.encode()
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["receipt_file", "payload_parse", "payload_walk", "report_parse", "report_walk"],
+)
+def test_deep_nesting_is_one_sweep_error(seal_home, tmp_path, types_release, where):
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    deep = _plain_run(runs, "a-deep")
+    real = _plain_run(runs, "b-real")
+    code = "receipt_unreadable"
+    if where.startswith("report"):
+        depth = PARSE_DEEP if where == "report_parse" else WALK_DEEP
+        (deep / "report.json").write_text('{"x": ' + _deep(depth) + "}")
+        code = "report_unreadable"
+    elif where == "receipt_file":
+        (deep / "receipt.json").write_text(_deep())
+    else:
+        receipt = write_receipt_record(deep, signer=signer_for(tmp_path / "other"))
+        raw = _deep().encode() if where == "payload_parse" else _deep_statement()
+        payload = base64.b64encode(raw).decode()
+        (deep / "receipt.json").write_text(json.dumps({**receipt, "payload": payload}))
+    assert seal_unsealed_runs(runs, seal_home) == (1, [f"a-deep: {code}"])
+    assert (real / SEAL_FILE).is_file()
+
+
+def test_portable_receipt_structure_refuses_deep_nesting(tmp_path):
+    run = _plain_run(tmp_path, "run")
+    receipt = write_receipt_record(run, signer=signer_for(tmp_path / "k"))
+    for raw in (_deep().encode(), _deep_statement()):
+        deep = {**receipt, "payload": base64.b64encode(raw).decode()}
+        assert r.receipt_structure(deep).reason == "malformed"
+
+
+# -- 8. local-seal never prints a receipt's own text ---------------------------
+
+
+def test_local_seal_never_prints_a_receipts_field_names(tmp_path, capsys):
+    from openadapt_flow.__main__ import main
+
+    sentinel = "SENTINEL_r12_7f3a"
+    run = _plain_run(tmp_path, "run")
+    receipt = write_receipt_record(run, signer=signer_for(tmp_path / "other"))
+    bad = _with_statement(
+        receipt, lambda s: s.update({sentinel: "https://example.invalid/"})
+    )
+    (run / "receipt.json").write_text(json.dumps(bad))
+    assert main(["local-seal", "--home", str(tmp_path / "h"), "run", str(run)]) == 1
+    err = capsys.readouterr().err
+    assert "receipt_unreadable" in err
+    assert sentinel not in err
+
+
+# -- 9. the resume command refuses a manifest with a repeated key --------------
+
+
+def test_resume_command_refuses_a_manifest_with_a_repeated_key(
+    tmp_path, monkeypatch, capsys
+):
+    from openadapt_flow.__main__ import main
+
+    run = tmp_path / "paused"
+    (run / CHECKPOINTS_DIRNAME).mkdir(parents=True)
+    (run / CHECKPOINTS_DIRNAME / MANIFEST_FILENAME).write_bytes(DUPLICATE)
+    pause = SimpleNamespace(category="escalation", status="approved")
+    monkeypatch.setattr(CheckpointStore, "read_pending", lambda _self: pause)
+    assert main(["resume", str(run)]) == 3
+    assert "Resume REFUSED" in capsys.readouterr().out

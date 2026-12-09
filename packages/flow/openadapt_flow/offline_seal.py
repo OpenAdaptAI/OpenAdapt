@@ -266,8 +266,12 @@ def parse_report(raw: bytes) -> dict[str, Any]:
 
     Strict UTF-8 (a byte-order mark refuses), no repeated key, an object:
     every reader that signs, or picks a signer, parses a report this one way.
+    Nested deeper than the parser goes is a ``ValueError`` too.
     """
-    report = loads_strict(raw.decode("utf-8"))
+    try:
+        report = loads_strict(raw.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("report.json is nested too deeply") from None
     if not isinstance(report, dict):
         raise ValueError("report.json is not an object")
     return report
@@ -509,7 +513,12 @@ def _refuse_unredacted(report: Mapping[str, Any]) -> None:
         policy = report_redaction.load_policy()
     except report_redaction.RedactionPolicyError as exc:
         raise LocalSealError("redaction_policy_unreadable", str(exc)) from exc
-    found = report_redaction.find_unredacted(report, policy)
+    try:
+        found = report_redaction.find_unredacted(report, policy)
+    except RecursionError:  # nested deeper than the walk goes: not a report
+        raise LocalSealError(
+            "report_unreadable", "report.json is nested too deeply"
+        ) from None
     if found:
         from openadapt_flow.cli_hints import command
 
@@ -602,10 +611,13 @@ def seal_run(
                 "already_sealed", "seal.json covers different report bytes"
             )
         if same_ref:
-            if authorization is not None and signer is None and signer_factory:
+            if authorization is not None:
                 # A retry under an authorization still opens the key it would
-                # sign with, so one out of the authorization's scope refuses.
-                signer_factory()
+                # sign with, so one out of the authorization's scope refuses,
+                # and returns only a Seal that key signed and that verifies.
+                if signer is None:
+                    signer = signer_factory() if signer_factory else signer_for(home)
+                _check_stored_seal(existing, digest, signer)
             return existing
         if not replace_unanchored:
             raise LocalSealError(
@@ -641,6 +653,23 @@ def seal_run(
     return seal
 
 
+def _check_stored_seal(seal: LocalSealV1, digest: str, signer: "SealSigner") -> None:
+    """Refuse a stored Seal that ``signer``'s key (the one in scope) didn't
+    sign over ``digest``, or whose signature doesn't verify under it."""
+    from openadapt_flow.seal_keys import KeyUnavailable
+
+    try:
+        keys = parse_key_registry([signer.registry_entry()])
+    except KeyUnavailable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
+    if seal.key_id != signer.key_id:
+        raise LocalSealError("already_sealed", "seal.json was signed by another key")
+    if not verify_local_seal(seal, digest, keys).ok:
+        raise LocalSealError(
+            "existing_seal_unreadable", "seal.json's signature doesn't verify"
+        )
+
+
 def _check_receipt_provenance(
     run_dir: Path,
     report_bytes: bytes,
@@ -670,7 +699,13 @@ def _check_receipt_provenance(
         return signer
     try:
         envelope = loads_strict(sealed_set.read_text(path))
-    except (OSError, UnicodeDecodeError, ValueError, sealed_set.SealedSetError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,  # nested deeper than the parser goes
+        sealed_set.SealedSetError,
+    ) as exc:
         raise LocalSealError("receipt_unreadable", str(path)) from exc
     if not (
         isinstance(envelope, dict)
@@ -697,29 +732,30 @@ def _check_receipt_provenance(
 def _check_receipt_shape(envelope: Mapping[str, Any], report_bytes: bytes) -> None:
     """The receipt checks no key is needed for; refuse like the keyed ones would.
 
-    More than one signature is not this key's alone (``receipt_signed_elsewhere``);
-    any refusal of :func:`openadapt_types.receipt.receipt_structure` (the same
+    Any refusal of :func:`openadapt_types.receipt.receipt_structure` (the same
     checks :func:`~openadapt_types.receipt.verify_receipt` makes around the
-    signatures) is ``receipt_unreadable``; a statement whose ``report.json`` subject
+    signatures, :mod:`~openadapt_flow.receipt_shape` on a release without it)
+    is ``receipt_unreadable``; a structurally valid receipt with more than one
+    signature is not this key's alone (``receipt_signed_elsewhere``); a statement whose ``report.json`` subject
     is other bytes is ``receipt_report_mismatch``. The signature itself is
     verified later, under the key.
     """
-    from openadapt_types.receipt import (
-        ReceiptVerification,
-        receipt_structure,
-        report_subject_match,
-    )
+    from openadapt_types.receipt import report_subject_match
 
-    signatures = envelope["signatures"]
-    if isinstance(signatures, list) and len(signatures) > 1:
+    from openadapt_flow.receipt_shape import receipt_statement
+
+    try:
+        # Every entry is checked first, so a damaged co-signed receipt is
+        # unreadable (the sweep reports it), not another key's.
+        statement = receipt_statement(envelope)
+    except ValueError as exc:
+        # Fixed text: the refusal's detail can repeat the receipt's own fields.
+        raise LocalSealError(
+            "receipt_unreadable", "receipt.json is not a valid run receipt"
+        ) from exc
+    if len(envelope["signatures"]) > 1:
         raise LocalSealError(
             "receipt_signed_elsewhere", "receipt.json is not signed by this key alone"
-        )
-    statement = receipt_structure(envelope)
-    if isinstance(statement, ReceiptVerification):
-        raise LocalSealError(
-            "receipt_unreadable",
-            f"receipt.json is not a run receipt: {statement.reason} {statement.detail}",
         )
     if report_subject_match(statement.wire(), file_bytes=report_bytes) != "report.json":
         raise LocalSealError(

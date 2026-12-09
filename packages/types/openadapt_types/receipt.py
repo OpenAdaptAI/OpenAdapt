@@ -1063,13 +1063,17 @@ def _statement_shape(payload: bytes) -> "ReceiptVerification | RunStatementV1":
     no embedded content (so each subject has a digest), or a refusal."""
     try:
         raw = loads_strict(payload.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # Nested deeper than the parser goes: still within the size limit.
         return _refuse("malformed", "the payload is not JSON")
     if not isinstance(raw, Mapping):
         return _refuse("malformed", "the payload is not an object")
     if raw.get("_type") != STATEMENT_TYPE or raw.get("predicateType") != PREDICATE_TYPE:
         return _refuse("unknown_schema", "not a record/run/v1 statement")
-    found = _statement_embedded(raw)
+    try:
+        found = _statement_embedded(raw)
+    except RecursionError:
+        return _refuse("malformed", "the payload is nested too deeply")
     if found:
         return _refuse("embedded_content", found)
     try:
@@ -1089,11 +1093,21 @@ def receipt_structure(envelope: Any) -> "ReceiptVerification | RunStatementV1":
 
     Exactly the checks :func:`verify_receipt` makes around the signatures
     (envelope fields, payload size, signature entries, statement schema and
-    subject digests), refusing as it does; only the signatures are left.
+    subject digests), refusing as it does; only the signatures are left. Each
+    ``sig`` must also be strict base64 of 64 bytes, an Ed25519 signature's
+    length: one that isn't could never verify (``malformed`` here, where
+    :func:`verify_receipt` says ``bad_signature`` once it reaches it).
     """
     payload = _envelope_shape(envelope)
     if isinstance(payload, ReceiptVerification):
         return payload
+    for sig in envelope["signatures"]:
+        try:
+            raw_sig = base64.b64decode(sig["sig"], validate=True)
+        except ValueError:
+            return _refuse("malformed", "a signature's sig is not base64")
+        if len(raw_sig) != 64:
+            return _refuse("malformed", "a signature's sig is not 64 bytes")
     return _statement_shape(payload)
 
 

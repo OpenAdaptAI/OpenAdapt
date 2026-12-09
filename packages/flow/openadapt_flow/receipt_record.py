@@ -1062,22 +1062,34 @@ def report_bytes_or_refuse(
     unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
     try:
         return sealed_set.read_bytes(path)
-    except FileNotFoundError:
-        return None
     except unreadable as exc:
-        on_disk = (path, Path(f"{path}{sealed_set.SEALED_SUFFIX}"))
-        if not any(os.path.lexists(p) for p in on_disk):
-            return None  # e.g. a paused run's set, not finished, with no report
+        # Only both names confirmed absent mean no report (e.g. a paused
+        # run's set, not finished). A dangling link, a directory, a name that
+        # can't be looked at, or ciphertext no set header names is a report
+        # that can't be read.
+        if _both_absent(path, Path(f"{path}{sealed_set.SEALED_SUFFIX}")):
+            return None
         root = sealed_set.sealed_root(path)
         if key and root is not None:
             rel = Path(os.path.abspath(path)).relative_to(root).as_posix()
             try:
                 return sealed_set.open_set(root, key).read_bytes(rel)
-            except FileNotFoundError:
-                return None
             except unreadable:
                 pass
         raise ManifestUnreadable(str(path)) from exc
+
+
+def _both_absent(*paths: Path) -> bool:
+    """Whether ``os.lstat`` says no such file for every one of ``paths``."""
+    for path in paths:
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass  # can't be looked at: not known to be absent
+        return False
+    return True
 
 
 def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:

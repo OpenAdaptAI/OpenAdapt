@@ -1139,7 +1139,11 @@ def resume(
         from openadapt_flow.runtime.durable.approval import RunRejected
 
         raise RunRejected("the durable run was rejected and cannot be resumed")
-    from openadapt_flow.offline_seal import ManifestUnreadable, run_is_synthetic
+    from openadapt_flow.offline_seal import (
+        ManifestUnreadable,
+        parse_report,
+        run_is_synthetic,
+    )
     from openadapt_flow.receipt_record import report_bytes_or_refuse
 
     try:
@@ -1149,8 +1153,14 @@ def resume(
     if manifest is None:
         raise ApprovalRequired("the durable manifest is missing")
     prior_synthetic = getattr(replayer, "synthetic_app", False)
-    report = report_bytes_or_refuse(run_dir, resolved_key)
-    if run_is_synthetic(run_dir, report, manifest=manifest):
+    raw = report_bytes_or_refuse(run_dir, resolved_key)
+    report = None
+    if raw is not None:
+        try:  # damaged or not one object: whether it says synthetic is unknown
+            report = parse_report(raw)
+        except ValueError as exc:
+            raise ManifestUnreadable(str(Path(run_dir) / "report.json")) from exc
+    if run_is_synthetic(run_dir, raw, manifest=manifest, report=report):
         # A run that started on a bundled synthetic app stays one, even if it
         # stopped before its report was saved: the manifest says so from the
         # start. The resumed report says so too: only the demo key signs it.
