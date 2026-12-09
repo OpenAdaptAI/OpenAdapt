@@ -2574,6 +2574,48 @@ def test_paging_waits_for_the_next_page_and_never_ends_on_a_blank_one() -> None:
     assert run(["note one", ""], marker=True) == ["note one"]
 
 
+def test_paging_never_turns_past_max_pages() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, pages: list[str]) -> None:
+            super().__init__("", "")
+            self.pages, self.at = pages, 0
+
+        def empty_shown(self) -> bool:
+            return False
+
+        def page_digest(self) -> str:
+            return self.pages[self.at]
+
+        def visible_body(self) -> str:
+            return self.pages[self.at]
+
+        def copy_body(self, sentinel: str) -> str:
+            return self.pages[self.at]
+
+        def next_state(self) -> bool:
+            return self.at < len(self.pages) - 1
+
+        def advance(self) -> None:
+            self.at += 1
+
+    def run(pager: Pager, max_pages: int) -> list[str]:
+        out = collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+            max_pages=max_pages,
+        )
+        return [o["text"] for o in out]
+
+    # One page allowed and Next still enabled: halt, never turned.
+    pager = Pager(["note one", "note two"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        run(pager, 1)
+    assert pager.at == 0
+    assert run(Pager(["note one", "note two"]), 2) == ["note one", "note two"]
+
+
 def test_paging_waits_for_a_first_page_still_loading() -> None:
     class Pager(_CopyPager):
         def __init__(self, body: str, loading: int, marker: bool) -> None:

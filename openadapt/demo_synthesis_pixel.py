@@ -1286,7 +1286,13 @@ class PixelAnchorKernel:
         self._send_move(point, doc)
         self.settle()
         self.require_same_document(doc, "the dialog's page changed under the pointer")
-        hovered = self._read_dialog(self._capture_of(doc))
+        png = self._capture_of(doc)
+        # An error the pointer's arrival brought up, on the capture the
+        # press is checked on: the answer is for the dialog as taught.
+        if self._error_in(png):
+            self.rejections += 1
+            raise Escalation("ERROR_BANNER", "an error message is on screen")
+        hovered = self._read_dialog(png)
         if (
             hovered is None
             or _dialog_key(hovered) != approved_key
@@ -1321,8 +1327,11 @@ class PixelAnchorKernel:
         The constructor refused any selector other than ``text:`` or
         ``region:``, so this check is never skipped.
         """
+        return self._error_in(self.screenshot())
+
+    def _error_in(self, png: bytes) -> bool:
+        """True when capture ``png`` shows the catalog's error message."""
         parsed = _parse_selector(self.catalog.error_selector)
-        png = self.screenshot()
         words = [w for w in self._words(png) if _inside(w, parsed.region)]
         if parsed.kind == "text":
             want = _compact(parsed.label)

@@ -1959,6 +1959,25 @@ def test_a_dialog_option_whose_label_swaps_as_the_pointer_comes_is_not_pressed()
     assert screen.clicks == []
 
 
+def test_a_dialog_option_is_not_pressed_once_an_error_shows_on_hover() -> None:
+    # Codex R31: the pointer's arrival on Continue brings up an error in the
+    # catalog's error strip, outside the dialog: nothing is pressed.
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    kernel, screen, words = _dialog_kernel(TWO_BUTTONS)
+    assert kernel.probe_modal() is not None
+
+    def move(x: int, y: int) -> None:
+        screen.png = _dialog_png(TWO_BUTTONS, prompt="Save the changes?!")
+        words.append(OcrWord(text="Error", x=20, y=560, width=60, height=16))
+
+    screen.move = move  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "ERROR_BANNER"
+    assert screen.clicks == []
+
+
 def test_an_answer_without_a_probed_dialog_is_refused() -> None:
     kernel, screen, _words = _dialog_kernel(TWO_BUTTONS)
     with pytest.raises(Escalation) as exc:

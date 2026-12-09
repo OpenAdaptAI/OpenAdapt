@@ -570,6 +570,19 @@ def test_page_bound_escalates() -> None:
     assert exc.value.code == "LOOP_GUARD_EXCEEDED"
 
 
+def test_max_pages_is_never_passed_to_turn_a_page() -> None:
+    # Codex R31: one page allowed and Next still enabled: halt on page 1,
+    # never turned to page 2 and read.
+    pager = ScriptedPager([[_item(0)], [_item(1)]])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager, max_pages=1)
+    assert exc.value.code == "LOOP_GUARD_EXCEEDED"
+    assert pager.page == 0
+    # Two pages allowed: both read, the list ends on the disabled Next.
+    pager = ScriptedPager([[_item(0)], [_item(1)]])
+    assert [i["title"] for i in _collect(pager, max_pages=2)] == ["Item 0", "Item 1"]
+
+
 def _catalog() -> AnchorCatalog:
     names = (
         "issue_link",
