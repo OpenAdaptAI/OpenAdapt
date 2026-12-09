@@ -109,6 +109,13 @@ let sessionRetryQueued = false;
 // flight (one it did not start, or one started before it): if that read
 // fails, it is read once more, so the event's cleanup is still written.
 let sessionHydrateRetryNeeded = false;
+// Session writes issued and not yet settled (a failed write's fallback
+// remove included).
+let sessionWritesInFlight = 0;
+// An event needed the whole snapshot written again while a write (or the
+// retry itself) was in flight: if that write fails, the snapshot is written
+// once more, so the event's cleanup is still stored.
+let sessionWriteRetryNeeded = false;
 // The popups storage may hold: those the last stored snapshot (or the state
 // read at startup) named. A failed write that lets one of them go removes the
 // stored popups instead, when it can (see persistSessionValues).
@@ -929,6 +936,7 @@ function persistSession(key, value) {
 // the write failed or was dropped.
 function persistSessionValues(values) {
   const build = typeof values === 'function' ? values : () => values;
+  sessionWritesInFlight += 1;
   const write = sessionWriteQueue.then(async () => {
     const built = build();
     if (!built) return false;
@@ -950,25 +958,34 @@ function persistSessionValues(values) {
     // Later writes land over this one; a failed write is retried, whole, by
     // the next poll.
     sessionPersistDirty = !ok;
+    if (ok) {
+      if (sessionWritesInFlight === 1) sessionWriteRetryNeeded = false;
+    } else if (sessionWriteRetryNeeded && !sessionRetryQueued) {
+      // An event arrived while this write was in flight: written once more.
+      sessionWriteRetryNeeded = false;
+      retryStaleSession();
+    }
     return ok;
   });
   // The caller, awaiting `write` itself, resumes before the next write is
   // built, so a write it then issues sees what it took into memory.
-  sessionWriteQueue = write.then(
-    () => {},
-    () => {}
-  );
+  const settled = () => {
+    sessionWritesInFlight -= 1;
+  };
+  sessionWriteQueue = write.then(settled, settled);
   return write;
 }
 
 // The stored proposal a write of `built` clears, as a new clearingProposal,
-// or null: it stores the proposed run on another tab (or none). A write that
-// stores the run on the proposed tab, proposed or committed, clears nothing.
+// or null: it overwrites the bound run, and neither the bound run it stores
+// nor the committed one names the proposed run on the proposed tab (another
+// run, or the proposed run on another tab or none). A write that stores the
+// run on the proposed tab, proposed or committed, clears nothing.
 function proposalClearedBy(built) {
   const proposal = storedProposedBinding;
   if (!proposal || !(SESSION_BOUND_RUN_KEY in built)) return null;
-  const bound = built[SESSION_BOUND_RUN_KEY];
-  if (!bound || bound.runId !== proposal.runId || bound.tabId === proposal.tabId) return null;
+  const names = (b) => Boolean(b) && b.runId === proposal.runId && b.tabId === proposal.tabId;
+  if (names(built[SESSION_BOUND_RUN_KEY]) || names(built[SESSION_COMMITTED_RUN_KEY])) return null;
   return { runId: proposal.runId, tabId: proposal.tabId, closedDuringClear: false };
 }
 
@@ -1030,7 +1047,9 @@ async function retrySessionPersist() {
 // An event that finds a read already in flight may have changed memory after
 // that read was issued: if it fails, the state is read once more (only once
 // per batch of such events, so storage that stays broken is not read in a
-// loop).
+// loop). Likewise, an event that finds a write (or its fallback remove, or
+// the retry itself) in flight has the snapshot written once more if that
+// write fails.
 function retryStaleSession() {
   if (sessionHydrating) return;
   if (!sessionHydrated) {
@@ -1047,10 +1066,17 @@ function retryStaleSession() {
     ensureSessionHydrated().then(loaded, () => loaded(false));
     return;
   }
-  if (sessionRetryQueued || !sessionPersistDirty) return;
+  if (sessionRetryQueued || !sessionPersistDirty) {
+    if (sessionRetryQueued || sessionWritesInFlight > 0) sessionWriteRetryNeeded = true;
+    return;
+  }
   sessionRetryQueued = true;
-  const done = () => {
+  const done = (ok) => {
     sessionRetryQueued = false;
+    if (ok !== true && sessionWriteRetryNeeded && sessionPersistDirty) {
+      sessionWriteRetryNeeded = false;
+      retryStaleSession();
+    }
   };
   retrySessionPersist().then(done, done);
 }
@@ -3075,6 +3101,7 @@ if (typeof globalThis !== 'undefined') {
       sessionPersistDirty = false;
       sessionRetryQueued = false;
       sessionHydrateRetryNeeded = false;
+      sessionWriteRetryNeeded = false;
       storedPopupIds = new Set();
       storedProposedBinding = null;
       clearingProposal = null;

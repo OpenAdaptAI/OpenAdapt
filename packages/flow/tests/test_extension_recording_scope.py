@@ -43,6 +43,10 @@ let storageGetFailures = scenario.storageGetFailures || 0;
 let storageSetRejects = scenario.storageSetRejects || [];
 // Writes resolve (and land) this many ms late, so steps can run mid-write.
 let storageSetDelayMs = scenario.storageSetDelayMs || 0;
+// With `storageRemove`, removals settle this many ms late, and reject (storing
+// nothing) while `storageRemoveFails` is set.
+let storageRemoveDelayMs = 0;
+let storageRemoveFails = false;
 // Tabs acknowledge messages this many ms late, so steps can run mid-broadcast.
 let tabSendDelayMs = 0;
 const inFlight = {};
@@ -124,11 +128,16 @@ const chromeMock = {
         return new Promise((r) => setTimeout(() => { land(); r(); }, storageSetDelayMs));
       },
       // Only with `storageRemove`: removing keys succeeds even while writes
-      // reject.
+      // reject (unless `storageRemoveFails`).
       remove: scenario.storageRemove
         ? (keys) => {
-            for (const k of [].concat(keys)) delete sessionStore[k];
-            return Promise.resolve();
+            const fails = storageRemoveFails;
+            const settle = () => {
+              if (fails) throw new Error('session remove failed');
+              for (const k of [].concat(keys)) delete sessionStore[k];
+            };
+            if (!storageRemoveDelayMs) return new Promise((r) => r(settle()));
+            return new Promise((r) => setTimeout(r, storageRemoveDelayMs)).then(settle);
           }
         : undefined,
     },
@@ -263,6 +272,10 @@ async function evidence(tabId, frameId) {
     else if (step.op === 'hostFails') hostFails = step.fails;
     else if (step.op === 'hostDelay') hostDelayMs = step.ms;
     else if (step.op === 'storageSetRejects') storageSetRejects = step.rejects;
+    else if (step.op === 'storageRemove') {
+      storageRemoveDelayMs = step.ms || 0;
+      storageRemoveFails = Boolean(step.fails);
+    }
     else if (step.op === 'activate') {
       const target = tabs.find((t) => t.id === step.tabId);
       tabs = tabs.map((t) => (t.windowId === target.windowId ? Object.assign({}, t, { active: t.id === step.tabId }) : t));
@@ -5079,6 +5092,43 @@ def test_a_failed_popup_cleanup_removes_the_stored_popups() -> None:
     _assert_restart_keeps_evicted_popups_out(store)
 
 
+def test_a_failed_popup_cleanup_is_retried_after_events_during_its_remove() -> None:
+    # Run A on tab 30 opened popup 41, and both are stored. 41 loads a page
+    # Chrome hides; that cleanup write fails, and removing the stored popups
+    # instead is slow and fails too. While that removal is pending, storage
+    # takes writes again, 41 loads an unrelated web page, and its page
+    # reports in. Neither event finds a failed write to retry yet; once the
+    # removal fails, the cleanup is written once more, so a restarted worker
+    # restores no popup 41, though it is on a web page.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "storageRemove": True,
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _start(window_id=1),
+                {"op": "open", "tab": _SSO_POPUP},
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                {"op": "storageRemove", "ms": 80, "fails": True},
+                _update(41, hidden=True, status="loading"),
+                {"op": "storageSetRejects", "rejects": []},
+                _update(41, url="https://other.example/", status="loading"),
+                _caption_ready(41),
+                {"op": "sleep", "ms": 300},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["popups"] == [41]
+    assert r[5]["popups"] == []
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    _assert_restart_keeps_evicted_popups_out(store)
+
+
 def test_a_popup_evicted_while_the_startup_read_fails_stays_dropped() -> None:
     # Run A on tab 30 opened popup 41, and both are stored. A restarted
     # worker's first reads fail; meanwhile 41 goes to a page Chrome hides,
@@ -5418,6 +5468,65 @@ def test_closing_the_proposed_tab_during_a_failed_correction_revokes_the_run() -
         m["tabId"] == 30 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
         for m in messages
     )
+
+
+def test_closing_the_proposed_tab_during_a_stored_run_change_keeps_the_run() -> None:
+    # Run A on tab 30: poll 1's rebind to 31 is slow to write, poll 2 keeps A
+    # on 30, and the write correcting poll 1's proposal fails, so storage
+    # names 31 as proposed, 30 in force. Run B then starts: its first write
+    # (B with no tab, A on 30 in force) overwrites that proposal, and 31
+    # closes while it is in flight. It is stored, and every later write of
+    # the bound run fails. Storage no longer names 31, so a restarted worker
+    # keeps A on 30, and so does the live worker.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                _begin_poll("p2", tabId=30),
+                {"op": "await", "id": "p2"},
+                {
+                    "op": "storageSetRejects",
+                    "rejects": [{"key": _BOUND_KEY, "tabId": 30}],
+                },
+                {"op": "await", "id": "p1"},
+                {"op": "sleep", "ms": 200},
+                {"op": "host", "state": _captions("run-b", None, 1)},
+                # The poll first writes the correction again twice, which
+                # fails, and then B's first write: 31 closes while that is in
+                # flight.
+                {"op": "storageSetDelay", "ms": 150},
+                _begin_poll("p3", tabId=30),
+                {"op": "sleep", "ms": 375},
+                {"op": "close", "tabId": 31},
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                {"op": "await", "id": "p3"},
+                {"op": "sleep", "ms": 600},
+                # The host reports A again: the live worker still has A on 30.
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "host", "state": _captions("run-a", None, 1)},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert any(
+        s["values"][_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+        and s["values"].get(_COMMITTED_KEY) == {"runId": "run-a", "tabId": 30}
+        for s in out["sessionSets"]
+    )
+    assert store[_BOUND_KEY] == {"runId": "run-b", "tabId": None}
+    assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
+    assert "openadapt_copilot_revoked_run" not in store
+    assert r[-1]["activeRunTabId"] == 30
+    tab, _ = _restarted_run_tab(store, tabs=[_RUN_TAB])
+    assert tab == 30
 
 
 def test_a_popup_write_during_a_rebind_keeps_the_proposal_for_a_restart() -> None:
