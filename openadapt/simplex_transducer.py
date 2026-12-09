@@ -3508,7 +3508,13 @@ class SimplexTransducer:
                 )  # fmt: skip
                 if typed is not None:
                     return typed
-                self._mark_verified(state, commit_idx, tier=2)
+                text = _readback_text(res)
+                refused = self._done_refused(
+                    state, observation, task, history, budget, commit_idx, action, text
+                )
+                if refused is not None:
+                    return refused
+                self._mark_verified(state, commit_idx, tier=2, readback_text=text)
                 self._emit_receipt(
                     state=state,
                     outcome=ReceiptOutcome.VERIFIED.value,
@@ -3537,7 +3543,13 @@ class SimplexTransducer:
                 )  # fmt: skip
                 if typed is not None:
                     return typed
-                self._mark_verified(state, commit_idx, tier=1)
+                text = _readback_text(res)
+                refused = self._done_refused(
+                    state, observation, task, history, budget, commit_idx, action, text
+                )
+                if refused is not None:
+                    return refused
+                self._mark_verified(state, commit_idx, tier=1, readback_text=text)
                 self._emit_receipt(
                     state=state,
                     outcome=ReceiptOutcome.VERIFIED.value,
@@ -3577,7 +3589,16 @@ class SimplexTransducer:
                             tier: Literal[0, 1, 2, 3] = (
                                 1 if strength == "independent_session" else 0
                             )
-                            self._mark_verified(state, commit_idx, tier=tier)
+                            text = _readback_text(frame)
+                            refused = self._done_refused(
+                                state, observation, task, history, budget,
+                                commit_idx, action, text,
+                            )  # fmt: skip
+                            if refused is not None:
+                                return refused
+                            self._mark_verified(
+                                state, commit_idx, tier=tier, readback_text=text
+                            )
                             self._emit_receipt(
                                 state=state,
                                 outcome=ReceiptOutcome.VERIFIED.value,
@@ -3611,7 +3632,13 @@ class SimplexTransducer:
                 if typed is not None:
                     return typed
                 tier = 1 if strength == "independent_session" else 0
-                self._mark_verified(state, commit_idx, tier=tier)
+                text = _readback_text(verif_frame)
+                refused = self._done_refused(
+                    state, observation, task, history, budget, commit_idx, action, text
+                )
+                if refused is not None:
+                    return refused
+                self._mark_verified(state, commit_idx, tier=tier, readback_text=text)
                 reopen_steps = _extract_attr_or_key(observation, "reopen_steps", None)
                 if isinstance(reopen_steps, list):
                     self._compile_reopen_path(state, observation, reopen_steps)
@@ -3727,22 +3754,63 @@ class SimplexTransducer:
             _readback_text(frame), self._named_commit_ids(state, frame),
         )  # fmt: skip
 
+    def _verification_refused(
+        self, state: EpisodeState, commit_index: int, readback_text: str = ""
+    ) -> str:
+        """Why ``commit_index`` may not be verified on ``readback_text`` (or
+        on what the record already showed), or ``""`` when nothing refuses."""
+        if any(w.commit_index == commit_index for w in self._v3.unseen_writes(state)):
+            return "a value this commit saved was never read back as saved"
+        if commit_index in self._v3.off_record_commits(state):
+            return "it was saved on a screen showing another record"
+        if self._v3.has_contradicted_obligation(state, readback_text):
+            return "the record shows a field to write with another value"
+        return ""
+
+    def _done_refused(
+        self,
+        state: EpisodeState,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        budget: bool,
+        commit_idx: int,
+        action: Any,
+        readback_text: str,
+    ) -> Any | None:
+        """Hold, then release DONE unverified, when the commit may not be
+        verified (:meth:`_verification_refused`): no attached check's pass
+        stands over a field the record shows with another value."""
+        held = self._v3._contradiction_gate(
+            state, observation, task, history, budget, commit_idx, action,
+            {"readback_text": readback_text},
+        )  # fmt: skip
+        if held is not None:
+            return held
+        why = self._verification_refused(state, commit_idx, readback_text)
+        if not why:
+            return None
+        self._v3._release_unverified(state, commit_idx, f"Not verified: {why}.")
+        return action
+
     def _mark_verified(
-        self, state: EpisodeState, commit_index: int, *, tier: int
+        self,
+        state: EpisodeState,
+        commit_index: int,
+        *,
+        tier: int,
+        readback_text: str = "",
     ) -> bool:
         """Mark ``commit_index`` verified; whether its WAL commit moved to
-        ``VERIFIED`` here."""
+        ``VERIFIED`` here. ``readback_text``, the read-back it is verified
+        on, may refuse it (:meth:`_verification_refused`)."""
         if self._save_gate_applies(state) and not self._save_evidence_covers(state):
             # Every path that verifies a save goes through here: without a
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
             return False
-        if any(w.commit_index == commit_index for w in self._v3.unseen_writes(state)):
-            return False  # a value this commit saved was never read back as saved
-        if commit_index in self._v3.off_record_commits(state):
-            return False  # saved on a screen of another record
-        if self._v3.has_contradicted_obligation(state):
-            return False  # a reopened control of the record shows another value
+        if self._verification_refused(state, commit_index, readback_text):
+            return False
         transitioned = False
         with state._lock:
             state.pending_verification = False
@@ -3901,7 +3969,9 @@ class SimplexTransducer:
                     matched = []
             matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
-                if self._mark_verified(state, idx, tier=2):
+                if self._mark_verified(
+                    state, idx, tier=2, readback_text=_readback_text(res)
+                ):
                     verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
@@ -3915,7 +3985,9 @@ class SimplexTransducer:
                     matched = []
             matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
-                if self._mark_verified(state, idx, tier=1):
+                if self._mark_verified(
+                    state, idx, tier=1, readback_text=_readback_text(res)
+                ):
                     verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
@@ -3934,7 +4006,12 @@ class SimplexTransducer:
                             for idx in self._typed_values_read_back(
                                 state, frame, self._frame_indices(frame, pending)
                             ):
-                                if self._mark_verified(state, idx, tier=tier):
+                                if self._mark_verified(
+                                    state,
+                                    idx,
+                                    tier=tier,
+                                    readback_text=_readback_text(frame),
+                                ):
                                     verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
@@ -3961,7 +4038,12 @@ class SimplexTransducer:
                     for idx in self._typed_values_read_back(
                         state, verif_frame, self._frame_indices(verif_frame, pending)
                     ):
-                        if self._mark_verified(state, idx, tier=tier):
+                        if self._mark_verified(
+                            state,
+                            idx,
+                            tier=tier,
+                            readback_text=_readback_text(verif_frame),
+                        ):
                             verified_indices.append(idx)
 
         return verified_indices

@@ -209,6 +209,12 @@ def _bare_label(control: Control) -> str:
     return _label_of(control).rstrip(" :")
 
 
+def _norm_key(key: str) -> str:
+    """A field key without its label's separator: ``input|dose:`` is
+    ``input|dose``, a separator shown on one screen only."""
+    return key.rstrip(" :")
+
+
 def _same_control(a: Control, b: Control) -> bool:
     """The saved control ``a`` and the control ``b`` are the same control of
     the same form: the same field key when both have a label of their own
@@ -223,7 +229,7 @@ def _same_control(a: Control, b: Control) -> bool:
     separator is no part of a label (``Dose:`` is ``Dose``)."""
     (key_a, id_a, sel_a, cont_a), (key_b, id_b, sel_b, cont_b) = a, b
     # ``Dose`` and ``Dose:`` are one label: a separator shown on reopen only.
-    key_a, key_b = key_a.rstrip(" :"), key_b.rstrip(" :")
+    key_a, key_b = _norm_key(key_a), _norm_key(key_b)
     if not (id_a or sel_a or cont_a):
         return key_a == key_b
     if _label_of(a) and _label_of(b) and key_a != key_b:
@@ -238,6 +244,24 @@ def _same_control(a: Control, b: Control) -> bool:
 
 def _control_of(w: SavedWrite) -> Control:
     return (w.field_key, w.dom_id, w.selector, w.container)
+
+
+def _reopened_writes(saved: Sequence[SavedWrite], control: Control) -> list[SavedWrite]:
+    """The saved writes a reopened ``control`` is the control of: the same
+    control (:func:`_same_control`) and, where both report a selector, the
+    same selector (two frames may reuse a DOM id). None when those writes are
+    of more than one field or form: one unlabelled ``.inp`` is not both
+    ``Dose`` and ``Count``, nor an ``Amount`` with no container form A's and
+    form B's, so it confirms neither and lends neither its form."""
+    own = [
+        w
+        for w in saved
+        if _same_control(_control_of(w), control)
+        and not (w.selector and control[2] and w.selector != control[2])
+    ]
+    if len({(_bare_label(_control_of(w)), w.container) for w in own}) > 1:
+        return []
+    return own
 
 
 def _same_either(a: Control, b: Control) -> bool:
@@ -332,17 +356,38 @@ def _is_value(shown: str, value: str) -> bool:
     return re.fullmatch(rf"{re.escape(value)}\.?", shown) is not None
 
 
+def _value_is(shown: str, value: str) -> bool:
+    """``shown``, a field's whole value, is ``value`` or an equivalent of it
+    (``12/16/2026`` for ``2026-12-16``, ``5 mg`` for ``5``)."""
+    shown, value = _norm_text(shown), _norm_text(value)
+    return bool(shown) and (
+        _is_value(shown, value) or field_value_matches(value, shown)
+    )
+
+
 def _contradicts(text: str, label: str, value: str) -> bool:
     """``text`` shows the field ``label``, and none of the values it shows
-    there is the whole ``value``: an explicitly empty field (``Notes:`` then
-    ``Previous Notes: Ships Monday``) reads ``""``, not its history."""
+    there is the whole ``value`` or an equivalent of it: an explicitly empty
+    field (``Notes:`` then ``Previous Notes: Ships Monday``) reads ``""``, not
+    its history."""
     own = _field_values(text, label) if label else []
-    return bool(own) and not any(_is_value(v, value) for v in own)
+    return bool(own) and not any(_value_is(v, value) for v in own)
 
 
 #: Where :attr:`V3EpisodeState.reopened_fields` keeps a field the record's
 #: read-back text showed, apart from any form's control.
 _TEXT = "\x00text"
+
+
+def _text_fields(ep: V3EpisodeState, text: str) -> list[tuple[str, str, str]]:
+    """``(label, _TEXT, value)`` for each value ``text`` shows under the label
+    of a field ``ep``'s obligations name."""
+    return [
+        (label, _TEXT, v)
+        for label in {_norm_text(ob.label) for ob in ep.obligations}
+        if label
+        for v in _field_values(text, label)
+    ]
 
 
 def _not_refused(back: Mapping[str, Any]) -> bool:
@@ -404,12 +449,12 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     if _contradicts(text, label, value):
         return False
+    if label and any(_value_is(v, value) for v in _field_values(text, label)):
+        return True  # its own field, perhaps in another format (``12/16/2026``)
     if len(value) >= _MIN_VERBATIM_CHARS:
         return _whole_token(value, _norm_text(text))
     if not label:
         return False
-    if any(_is_value(v, value) for v in _field_values(text, label)):
-        return True  # ``Notes: PA-77``, or ``Notes:`` with ``PA-77`` below it
     # Lines are kept: a label counts only where a line or field begins. A
     # separator follows it (``Notes2`` is another label), and a "value" that
     # is followed by one is itself a label (``Notes 2: empty``).
@@ -456,8 +501,9 @@ def _plan_fields(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 
 def _by_field_key(form: Mapping[Control, str]) -> dict[str, str]:
-    """``form`` with one value per field key: the last one written."""
-    return {control[0]: value for control, value in form.items()}
+    """``form`` with one value per field key (``Dose:`` is ``Dose``): the last
+    one written."""
+    return {_norm_key(control[0]): value for control, value in form.items()}
 
 
 def _same_form(saved: Mapping[Control, str], current: Mapping[Control, str]) -> bool:
@@ -1501,22 +1547,10 @@ class TransducerV3Hooks:
                 ep.plan_labels[str(target)] = _norm_text(str(target))
         elif kind == "fill_form":
             names: dict[str, set[str]] = {}
-            # A locator this plan uses names what this plan says, never what
-            # an earlier form's plan said: drop every earlier name at any of
-            # its selectors or DOM ids (pairs included).
-            sels = {str(w.get("selector") or "") for w in _plan_fields(raw)} - {""}
-            ids = {str(w.get("dom_id") or "") for w in _plan_fields(raw)} - {""}
-            for at in list(ep.plan_labels):
-                pair_id, _, pair_sel = at[len("\x00pair:") :].partition("\x00")
-                if (
-                    at in sels
-                    or (at.startswith(_ID_LABEL) and at[len(_ID_LABEL) :] in ids)
-                    or (
-                        at.startswith("\x00pair:")
-                        and (pair_id in ids or pair_sel in sels)
-                    )
-                ):
-                    del ep.plan_labels[at]
+            # Plan names disambiguate this plan's form only: an earlier form's
+            # plan never names a control of this one, by any locator (a DOM
+            # id this plan omits included).
+            ep.plan_labels.clear()
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value"), write))
                 # A field with no name of its own is keyed by its selector.
@@ -1593,14 +1627,19 @@ class TransducerV3Hooks:
                     or source.get("label")
                     or ""
                 ).rstrip(" :")
+                # A field named only by its selector has no name of its own.
+                if name == _norm_text(selector):
+                    name = ""
                 # Each plan field takes its own control, never one another
-                # field took: one with its DOM id, else (at a selector shared
-                # with another plan field, or for a field with a DOM id) only
-                # one whose label is its name.
+                # field took, nor one with another label of its own (a toolbar
+                # ``Search`` is not ``Dose``): one with its DOM id, else (at a
+                # selector shared with another plan field, or for a field
+                # with a DOM id) only one whose label is its name.
                 found = [
                     c
                     for c in found
                     if c not in claimed
+                    and not (name and _bare_label(c) and _bare_label(c) != name)
                     and (
                         (want_id and c[1] == want_id)
                         or (
@@ -1631,7 +1670,9 @@ class TransducerV3Hooks:
             elif kind != "fill_form" and (hit is None or not hit[0]):
                 continue
             key, dom_id, container = (
-                (at[0], at[1], at[3]) if at is not None else (hit[0], "", hit[1])
+                (at[0], at[1] or want_id, at[3])
+                if at is not None
+                else (hit[0], "", hit[1])
             )
             draft = (key, dom_id, selector, container)
             # Reinsert, so the drafts iterate in most-recent-write order. A
@@ -1655,13 +1696,13 @@ class TransducerV3Hooks:
         want_id = str(_get(action, "dom_id") or raw.get("dom_id") or "")
         want_label = _norm_text(
             _get(action, "label") or raw.get("label") or raw.get("field_name") or ""
-        )
+        ).rstrip(" :")
         active = next((d[3] for d in reversed(list(ep.drafts)) if d[3]), "")
         return max(
             (c for c in found if c[0]),
             key=lambda c: (
                 bool(want_id) and c[1] == want_id,
-                bool(want_label) and _label_of(c) == want_label,
+                bool(want_label) and _bare_label(c) == want_label,
                 bool(active) and c[3] == active,
             ),
             default=None,
@@ -1754,7 +1795,7 @@ class TransducerV3Hooks:
         own = _label_of(draft)
 
         def fits(c: Control) -> bool:
-            if own and _label_of(c) and c[0] != key:
+            if own and _label_of(c) and _norm_key(c[0]) != _norm_key(key):
                 return False
             return not (dom_id and c[1] and c[1] != dom_id)
 
@@ -1789,7 +1830,11 @@ class TransducerV3Hooks:
         for found in (
             [c for c in by_id if fits(c)],
             [c for c in controls if selector and c[2] == selector and fits(c)],
-            [c for c in controls if key and c[0] == key and fits(c)],
+            [
+                c
+                for c in controls
+                if key and _norm_key(c[0]) == _norm_key(key) and fits(c)
+            ],
         ):
             if found:
                 return best(found)
@@ -2216,6 +2261,9 @@ class TransducerV3Hooks:
                 label = _bare_label(_control_of(w))
                 saved_forms.setdefault(label, set()).add(w.container)
         record_controls: set[str] = set()
+        # id(saved write) -> what the reopened controls that are its own,
+        # unambiguously (:func:`_reopened_writes`), show.
+        shows: dict[int, set[str]] = {}
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
@@ -2226,17 +2274,9 @@ class TransducerV3Hooks:
                     _container_of(el),
                 )
                 shown_value = _norm_text(el.get("value") or "")
-                # Saved writes this is the control of. Where both report a
-                # selector they must share it (two frames may reuse a DOM id);
-                # one that names two fields names neither.
-                own = [
-                    w
-                    for w in saved
-                    if _same_control(_control_of(w), control)
-                    and not (w.selector and control[2] and w.selector != control[2])
-                ]
-                if len({_bare_label(_control_of(w)) for w in own}) > 1:
-                    own = []
+                own = _reopened_writes(saved, control)
+                for w in own:
+                    shows.setdefault(id(w), set()).add(shown_value)
                 if own and not control[3]:
                     # A saved control reopened with no container is still in
                     # the form it was saved in.
@@ -2250,7 +2290,9 @@ class TransducerV3Hooks:
                 if label and (own or control[3] in saved_forms.get(label, ())):
                     record_controls.add(label)
                 if key:
-                    reopened.setdefault(key, []).append((control, shown_value))
+                    reopened.setdefault(_norm_key(key), []).append(
+                        (control, shown_value)
+                    )
                 if control[1] or control[2]:
                     located.append((control, shown_value))
         # A field this screen shows replaces what an earlier screen of the
@@ -2263,12 +2305,7 @@ class TransducerV3Hooks:
         # replaces only what the text showed before, never a form's control.
         # A screen whose scope does not name the latest save only adds what
         # was not seen: it clears nothing.
-        text_fields = [
-            (label, _TEXT, v)
-            for label in {_norm_text(ob.label) for ob in ep.obligations}
-            if label
-            for v in _field_values(raw_text, label)
-        ]
+        text_fields = _text_fields(ep, raw_text)
         if self.owner._scope_names(state, back, self.owner._latest_commit_index(state)):
             controls_now = {(label, place) for label, place, _v in shown_fields}
             text_now = {label for label, _p, _v in text_fields}
@@ -2295,10 +2332,10 @@ class TransducerV3Hooks:
                 # (another ``Dose`` box) says nothing about this one.
                 continue
             value = _norm_text(w.value)
-            controls = reopened.get(w.field_key, []) + [
+            controls = reopened.get(_norm_key(w.field_key), []) + [
                 (c, v)
                 for c, v in located
-                if c[0] != w.field_key
+                if _norm_key(c[0]) != _norm_key(w.field_key)
                 and (
                     (w.dom_id and c[1] == w.dom_id)
                     or (w.selector and c[2] == w.selector)
@@ -2306,9 +2343,10 @@ class TransducerV3Hooks:
             ]
             # The write's own control (DOM id, else selector, in its own form,
             # never one with another label); one with neither reads a field
-            # key whose controls all agree, never an ambiguous one.
-            shown = {v for c, v in controls if _same_control(_control_of(w), c)}
-            if shown and shown != {value}:
+            # key whose controls all agree, never an ambiguous one. An
+            # equivalent value (``12/16/2026`` for ``2026-12-16``) is it.
+            shown = shows.get(id(w), set())
+            if shown and not all(_value_is(v, w.value) for v in shown):
                 # Its own control, reopened, shows another value: whatever an
                 # earlier view or read-back showed is no longer what is saved.
                 w.confirmed = w.read_back = False
@@ -2470,7 +2508,22 @@ class TransducerV3Hooks:
         pins = self._pins()
         if not pins or not _shows_pins(readback_text, pins):
             return
-        for w in self.ep(state).writes:
+        ep = self.ep(state)
+        # The fields to write it shows are what the record shows for them, as
+        # a screen's text is: a later read-back that omits them (the identity
+        # alone) still sees a contradiction this one showed (``Dose: 50``).
+        # One scoped to other commits than the latest only adds what was not
+        # seen.
+        shown = _text_fields(ep, readback_text)
+        now = {label for label, _p, _v in shown}
+        latest = self.owner._latest_commit_index(state)
+        if commit_ids is None or latest in commit_ids:
+            kept = [f for f in ep.reopened_fields if f[1] != _TEXT or f[0] not in now]
+        else:
+            kept = list(ep.reopened_fields)
+            shown = [f for f in shown if f[:2] not in {k[:2] for k in kept}]
+        ep.reopened_fields = kept + shown
+        for w in ep.writes:
             if w.superseded or w.off_record or not w.value.strip():
                 continue
             value = _norm_text(w.value)
@@ -2649,8 +2702,8 @@ class TransducerV3Hooks:
         ob: CompiledFieldObligation, ep: V3EpisodeState, text: str
     ) -> bool:
         """This screen of the pinned record shows the obligation's own field,
-        in ``text`` or a reopened control (even an empty one), and no value it
-        shows there holds the expected one."""
+        in ``text`` or a reopened control (even an empty one), and a value it
+        shows there is not the expected one."""
         want = _norm_text(ob.expected_value)
         # A reopened control is the field itself: shown empty, it holds no
         # value, so another field's value never stands for it. Each form (and
@@ -2674,14 +2727,12 @@ class TransducerV3Hooks:
             if label and label_names_obligation(ob, label):
                 if not forms or place == _TEXT or place in forms:
                     groups.setdefault(place, []).append(v)
-        # An equivalent value (``12/16/2026`` for ``2026-12-16``) holds it, as
-        # it meets the obligation.
+        # Every value a place shows there must be the expected one, whole
+        # (``Previously Active`` is not ``Active``, and ``Dose: 50`` beside
+        # ``Dose: 5`` is another value), or an equivalent (``12/16/2026`` for
+        # ``2026-12-16``), as it meets the obligation.
         return any(
-            shown
-            and not any(
-                _whole_token(want, v) or (v and field_value_matches(want, v))
-                for v in shown
-            )
+            shown and not all(_value_is(v, want) for v in shown)
             for shown in groups.values()
         )
 
