@@ -1116,15 +1116,12 @@ def _undo_run_target_problem(args: argparse.Namespace, workflow) -> Optional[str
 
 
 def _print_terminal_receipt(
-    run_dir: Path, report, *, require_opt_in: bool = False, synthetic: bool = False
+    run_dir: Path, report, *, require_opt_in: bool = False, demo: bool = False
 ) -> None:
     from openadapt_flow.receipt_record import receipt_after_run
 
     note = receipt_after_run(
-        run_dir,
-        require_opt_in=require_opt_in,
-        expected_report=report,
-        synthetic=synthetic,
+        run_dir, require_opt_in=require_opt_in, expected_report=report, synthetic=demo
     )
     if note:
         print(note, file=sys.stderr)
@@ -1177,10 +1174,9 @@ def _finish_replay(
     _maybe_report_break(run_dir, report)
     _maybe_report_run(run_dir, report, args, backend_kind=backend_kind)
     if args is not None:
-        # --demo-app replays run on the bundled synthetic app: demo key.
-        _print_terminal_receipt(
-            run_dir, report, synthetic=bool(getattr(args, "demo_app", False))
-        )
+        # A replay that ran on the bundled synthetic app is signed by the demo key.
+        demo = bool(getattr(args, "_demo_app_dispatched", False))
+        _print_terminal_receipt(run_dir, report, demo=demo)
     _maybe_attest_run(run_dir, report, args)
     if getattr(report, "execution_profile", None) in {"standard", "regulated"}:
         return 0 if outcome == "VERIFIED" else 1
@@ -2947,6 +2943,8 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     if refused is not None:
         return refused
     backend_cfg = _resolve_backend_config(args, cfg, workflow)
+    if getattr(args, "demo_app", False) and _normalize_kind(backend_cfg.kind) != "web":
+        raise SystemExit("--demo-app is a web app; it can't run on a non-web backend.")
     refused = _enforce_surface_binding(args, workflow, backend_cfg, operation=operation)
     if refused is not None:
         return refused
@@ -3165,6 +3163,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         url, stop, demo_effect_verifier = start_demo_app_for_replay(
             workflow=workflow, drift=args.drift
         )
+        args._demo_app_dispatched = True  # the receipt signer reads this
         if effect_verifier is None and demo_effect_verifier is not None:
             effect_verifier = demo_effect_verifier
         drift_note = f" (drift: {args.drift})" if args.drift else ""
@@ -9546,16 +9545,16 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
     contract = args.contract
     seeded_paths: dict[str, Path] = {}
     seeded_store: Optional[tuple[Path, Path]] = None
-    key_dir: Optional[Path] = None
     if args.seed_mockmed:
         from openadapt_flow.tutorial import seed_demo_reward_signed
 
-        seeded_paths, seeded_store, contract, key_dir = seed_demo_reward_signed(
+        seeded_paths, seeded_store, contract = seed_demo_reward_signed(
             data_dir, contract
         )
     if contract is None:
         raise SystemExit("serve-reward needs --contract <bundle dir> or --seed-mockmed")
-    worker = RewardWorker(contract, data_dir, token=args.token, key_dir=key_dir)
+    # A contract marked as about the bundled synthetic app picks the demo key.
+    worker = RewardWorker(contract, data_dir, token=args.token)
     print("openadapt-flow reference reward worker")
     print(f"  http://{args.host}:{args.port}")
     print(f"  data dir     {data_dir}")
@@ -9567,7 +9566,7 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
     )
     print(f"  certificate  {'present' if worker.certificate else 'absent'}")
     print(f"  token        {worker.token}")
-    demo_note = " (demo key: bundled synthetic app contract)" if key_dir else ""
+    demo_note = " (demo key: synthetic app contract)" if worker.synthetic_app else ""
     print(f"  issuer       self_signed{demo_note}")
     print(f"  fingerprint  {worker.fingerprint}")
     print(f"  {REWARD_NOTICE}")
@@ -10310,7 +10309,8 @@ def main(
 
                 run_dir = getattr(args, "run_dir", None)
                 folder = Path(run_dir) if run_dir else None
-                for note in after_run_notes(folder, include_receipt=False):
+                demo = bool(getattr(args, "_demo_app_dispatched", False))
+                for note in after_run_notes(folder, include_receipt=False, demo=demo):
                     print(note, file=sys.stderr)
             return code
         except (sealed_set.SealedSetError, at_rest.AtRestRefused) as exc:

@@ -173,6 +173,9 @@ directory and serves the tier-2 one when `--contract` is omitted. The seeded
 contracts describe MockMed, a synthetic app, so their certificates and every
 reward receipt for them are signed with the demo key under `<data dir>/demo`,
 not the worker's own key. A client that pins the worker's key refuses them.
+Each seeded bundle carries a `synthetic_app.json` marker, so a worker started
+later on it with `--contract` (no `--seed-mockmed`) signs with the demo key
+too.
 
 `contracts/mockmed` reads `mockmed/records.db` through the `sqlite` recipe,
 channel `db`, tier 2. The database starts with two rows for the duplicate

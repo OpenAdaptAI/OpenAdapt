@@ -847,7 +847,8 @@ class FlowEngine:
         no Seal and no command to check one.
         """
 
-        return seal_runs(runs)
+        # MockMed is the bundled synthetic app: its receipts get the demo key.
+        return seal_runs(runs, synthetic=True)
 
     def seal_pages(
         self,
@@ -876,12 +877,14 @@ class FlowEngine:
                 host={
                     "footer": (
                         "A run of the program you compiled, on your computer, in "
-                        "MockMed with synthetic data, signed with your computer's "
-                        "Seal key and checked here against that key. This page "
-                        "makes no network requests; nothing was uploaded."
+                        "MockMed with synthetic data. MockMed is synthetic, so the "
+                        "receipt is signed with your computer's demo key and "
+                        "checked here against that key. This page makes no "
+                        "network requests; nothing was uploaded."
                     ),
                 },
                 commands=command(run_dir) if command else None,
+                synthetic=True,
             )
 
         pages = SealPages()
@@ -894,15 +897,19 @@ class FlowEngine:
         return pages
 
 
-def seal_runs(runs: list[RunFacts]) -> Optional[SealFacts]:
-    """Sign each checked run's report with this computer's Seal key."""
+def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[SealFacts]:
+    """Sign each checked run's report with this computer's Seal key.
+
+    ``synthetic``: the runs were on the bundled synthetic app, so their
+    receipts are signed with the demo key (see :func:`write_run_receipts`).
+    """
 
     try:
         from openadapt_flow.offline_seal import seal_home, seal_run
     except ImportError:
         return None
     # Every run gets a receipt, whatever its outcome; signing isn't grading.
-    write_run_receipts([run.run_dir for run in runs])
+    write_run_receipts([run.run_dir for run in runs], synthetic=synthetic)
     checked = [run for run in runs if run.checked]
     if not checked:
         return None
@@ -915,8 +922,12 @@ def seal_runs(runs: list[RunFacts]) -> Optional[SealFacts]:
     return SealFacts(key_id=key_id, sealed=len(checked))
 
 
-def write_run_receipts(run_dirs: list[Path]) -> int:
-    """Write each run's ``receipt.json`` (record/run/v1); returns how many exist."""
+def write_run_receipts(run_dirs: list[Path], *, synthetic: bool = False) -> int:
+    """Write each run's ``receipt.json`` (record/run/v1); returns how many exist.
+
+    ``synthetic``: the runs were on the bundled synthetic app, not a real one,
+    so the demo key signs, never this computer's Seal key.
+    """
 
     try:
         from openadapt_flow.receipt_record import mode_enabled, receipt_after_run
@@ -929,10 +940,10 @@ def write_run_receipts(run_dirs: list[Path]) -> int:
         if not _artifact_is_file(Path(run_dir) / "report.json"):
             continue
         try:
-            note = receipt_after_run(Path(run_dir))
+            note = receipt_after_run(Path(run_dir), synthetic=synthetic)
         except Exception:  # noqa: BLE001 - a receipt failure never ends the finale
             continue
-        if note and note.startswith("receipt: "):
+        if note and note.startswith(("receipt: ", "receipt (demo key")):
             written += 1
     return written
 

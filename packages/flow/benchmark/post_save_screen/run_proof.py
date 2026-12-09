@@ -170,7 +170,8 @@ def main() -> int:
             getattr(report, "success", None),
             getattr(report, "halt_reason", None),
         )
-        write_receipt_record(run_dir)
+        # The benchmark app is synthetic: the demo key signs, not the Seal key.
+        write_receipt_record(run_dir, synthetic=True)
         summary = _receipt_summary(run_dir)
         print(json.dumps(summary, indent=2))
         (out / f"summary-{args.fault}-{args.profile}.json").write_text(

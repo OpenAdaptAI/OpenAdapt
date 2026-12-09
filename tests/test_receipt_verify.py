@@ -522,8 +522,9 @@ def test_completed_unverified_no_write_uses_actual_report_serialization(
             receipt_record, "receipt_after_run", wraps=receipt_record.receipt_after_run
         ) as sign:
             cli.main(["replay", str(tmp_path / "unused"), "--run-dir", str(tmp_path)])
+        # A real run (no bundled demo app was dispatched): never the demo key.
         sign.assert_called_once_with(
-            tmp_path, require_opt_in=False, expected_report=report
+            tmp_path, require_opt_in=False, expected_report=report, synthetic=False
         )
     else:
         from openadapt_flow.cli_worklist_pool import _item_run
@@ -991,3 +992,73 @@ def test_durable_pause_cannot_be_signed(tmp_path, status):
         write_receipt_record(run)
     assert not (run / r.RECEIPT_FILE).exists()
     assert not (run / r.PRIVATE_FILE).exists()
+
+
+def _signer_ids(run: Path) -> list[str]:
+    envelope = json.loads((run / r.RECEIPT_FILE).read_bytes())
+    return [s["keyid"] for s in envelope["signatures"]]
+
+
+def test_quickstart_mockmed_receipts_use_the_demo_key(tmp_path, monkeypatch):
+    """The default quickstart runs on bundled MockMed: demo key, never the Seal key."""
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home, signer_for
+
+    from openadapt.quickstart import engine
+
+    calls: list[dict] = []
+    monkeypatch.setattr(engine, "seal_runs", lambda runs, **kw: calls.append(kw))
+    engine.FlowEngine(tmp_path, visible=False).seal([])
+    assert calls == [{"synthetic": True}]
+
+    home = seal_home()
+    demo, seal = demo_signer_for(home), signer_for(home)
+    mock, real = _run(tmp_path, "VERIFIED", "mock"), _run(tmp_path, "VERIFIED", "real")
+    assert engine.write_run_receipts([mock], synthetic=True) == 1
+    assert engine.write_run_receipts([real]) == 1
+    assert _signer_ids(mock) == [demo.key_id] != [seal.key_id]
+    assert _signer_ids(real) == [seal.key_id]
+    assert verify_run_receipt(mock, local_registry()).reason == "unknown_signer"
+
+
+def test_the_post_save_screen_benchmark_signs_its_synthetic_run_with_the_demo_key():
+    """The benchmark replays MockMed; its receipt must say so (synthetic=True)."""
+    import ast
+
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "packages/flow/benchmark/post_save_screen/run_proof.py"
+    )
+    calls = [
+        node
+        for node in ast.walk(ast.parse(script.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "write_receipt_record"
+    ]
+    assert calls
+    for call in calls:
+        flags = {k.arg: k.value for k in call.keywords}
+        assert isinstance(flags.get("synthetic"), ast.Constant)
+        assert flags["synthetic"].value is True
+
+
+@pytest.mark.parametrize("synthetic", [True, False])
+def test_the_quickstart_page_checks_a_demo_receipt_as_demo(tmp_path, synthetic):
+    """The MockMed page pins this computer's demo key as ``demo``, a real page doesn't."""
+    from openadapt.seal_view import write_seal_page
+
+    run = _run(tmp_path, "VERIFIED")
+    assert receipt_after_run(run, synthetic=True)
+    page = write_seal_page(
+        run,
+        program={"bundle": {"provenance": {"content_digest": BUNDLE}}},
+        synthetic=synthetic,
+    )
+    html = page.read_text(encoding="utf-8")
+    start = html.index(">", html.index('id="seal-data"')) + 1
+    data = json.loads(html[start : html.index("</script>", start)])
+    registry = r.parse_registry(data["receipt_keys"])
+    checked = r.verify_receipt(json.loads(data["receipt_text"]), registry)
+    if synthetic:
+        assert checked.ok and checked.demo
+    else:
+        assert not checked.ok and checked.reason == "unknown_signer"

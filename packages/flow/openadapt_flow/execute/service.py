@@ -242,7 +242,8 @@ class ExecuteService:
                 if exc.pre_effect
                 else _reconciliation_required_result(request, str(exc))
             )
-            self._finalize_fault(execution_id, request, fault, demo=admission.synthetic)
+            demo = admission.synthetic or exc.demo_app
+            self._finalize_fault(execution_id, request, fault, demo=demo)
             return
         except Exception as exc:
             self._finalize_fault(

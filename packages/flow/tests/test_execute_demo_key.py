@@ -194,3 +194,75 @@ def test_serve_reward_seed_mockmed_signs_with_the_demo_key(tmp_path, monkeypatch
     assert worker.fingerprint == demo != own
     assert worker.certificate is not None
     assert worker.certificate.issuer_key_id == "self_signed:" + demo
+
+
+def test_a_fault_mid_replay_on_the_bundled_demo_app_is_demo_signed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The default runner picked the demo app, then the replay raised."""
+    from openadapt_flow.ir import Workflow
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    admission = _real_admission().model_copy(update={"bundle_dir": str(bundle)})
+
+    def crash(**_kwargs):
+        raise RuntimeError("browser died after the save click")
+
+    monkeypatch.setattr("openadapt_flow.jit.lifecycle.ensure_runnable", lambda _b: None)
+    monkeypatch.setattr(
+        "openadapt_flow.ir.Workflow.load", lambda _b: Workflow(name="w", steps=[])
+    )
+    monkeypatch.setattr("openadapt_flow.tutorial.run_demo_workflow_replay", crash)
+    client, store = _client(
+        tmp_path / "data", seed_admissions=(*mockmed_admissions(), admission)
+    )
+    seal = _seal(client, "caller_key_democrash1", environment_id=REAL_ENVIRONMENT)
+    assert seal.receipt["outcome"] == "reconciliation_required"
+    assert seal.issuer_key_fingerprint == store.demo_fingerprint != store.fingerprint
+
+
+def test_a_fault_before_the_demo_app_was_chosen_keeps_the_worker_key(tmp_path: Path):
+    """A non-synthetic admission refused before dispatch is not about the demo app."""
+    client, store = _client(
+        tmp_path, seed_admissions=(*mockmed_admissions(), _real_admission())
+    )
+    seal = _seal(client, "caller_key_nobundle01", environment_id=REAL_ENVIRONMENT)
+    assert seal.receipt["outcome"] == "failed_platform"
+    assert seal.issuer_key_fingerprint == store.fingerprint
+
+
+def test_serve_reward_restart_without_seed_keeps_the_demo_key(tmp_path, monkeypatch):
+    """Restarting on a seeded contract without --seed-mockmed still uses the demo key."""
+    pytest.importorskip("openadapt_flow.reward.serve")
+    import openadapt_flow.reward.serve as serve_mod
+    from openadapt_flow.__main__ import main as flow_main
+    from openadapt_flow.execute.keys import fingerprint_of
+
+    workers: list[Any] = []
+    monkeypatch.setattr(serve_mod, "serve", lambda worker, **_k: workers.append(worker))
+    data = tmp_path / "reward"
+    base = ["serve-reward", "--data-dir", str(data), "--port", "0"]
+    flow_main([*base, "--seed-mockmed"])
+    for name in ("mockmed", "mockmed-tier0"):
+        flow_main([*base, "--contract", str(data / "contracts" / name)])
+    demo = fingerprint_of(load_or_create_private_key(data / "demo").public_key())
+    own = fingerprint_of(load_or_create_private_key(data).public_key())
+    assert [w.fingerprint for w in workers] == [demo, demo, demo]
+    assert all(w.synthetic_app for w in workers) and demo != own
+
+
+def test_a_real_reward_contract_keeps_the_worker_key(tmp_path: Path):
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.mockmed.reward_seed import seed_mockmed
+    from openadapt_flow.reward.models import SYNTHETIC_APP_FILE
+    from openadapt_flow.reward.worker import RewardWorker
+
+    data = tmp_path / "reward"
+    key = load_or_create_private_key(data)
+    issuer = "self_signed:" + fingerprint_of(key.public_key())
+    contract = seed_mockmed(data, key, issuer)["tier2"]
+    (contract / SYNTHETIC_APP_FILE).unlink()  # as if the contract were real
+    worker = RewardWorker(contract, data)
+    assert worker.synthetic_app is False
+    assert worker.fingerprint == fingerprint_of(key.public_key())

@@ -159,3 +159,66 @@ def test_a_demo_signature_beside_a_real_one_is_refused(home, tmp_path):
     # The payload still names the run's own report: nothing else changed.
     statement = json.loads(base64.b64decode(both["payload"]))
     assert statement["subject"][0]["name"] == "report.json"
+
+
+def _replay(tmp_path: Path, monkeypatch, *, dispatched: bool) -> Path:
+    """``replay --demo-app`` through the CLI; ``dispatched``: the demo app ran."""
+    import openadapt_flow.__main__ as cli
+    from openadapt_flow.ir import RunReport
+
+    run = tmp_path / ("demo" if dispatched else "real")
+    report = RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+    )
+    report.save(run)
+
+    def fake_replay(args):
+        if dispatched:
+            args._demo_app_dispatched = True
+        return cli._finish_replay(run, report, args)
+
+    monkeypatch.setattr(cli, "_cmd_replay", fake_replay)
+    cli.main(["replay", str(tmp_path / "unused"), "--demo-app", "--run-dir", str(run)])
+    return run
+
+
+def test_a_demo_app_replay_writes_no_machine_signed_seal(home, tmp_path, monkeypatch):
+    run = _replay(tmp_path, monkeypatch, dispatched=True)
+    assert _signer_ids(run) == [demo_signer_for(home).key_id]
+    # The legacy seal.json has only this computer's Seal key, so none is written.
+    assert not (run / "seal.json").exists()
+
+
+def test_the_receipt_signer_follows_the_app_actually_dispatched(
+    home, tmp_path, monkeypatch
+):
+    """--demo-app that never served the demo app is not signed as synthetic."""
+    run = _replay(tmp_path, monkeypatch, dispatched=False)
+    assert _signer_ids(run) == [signer_for(home).key_id]
+    assert (run / "seal.json").is_file()
+
+
+@pytest.mark.parametrize("backend", ["windows", "macos", "linux", "rdp", "citrix"])
+def test_demo_app_is_refused_on_a_non_web_backend(tmp_path, monkeypatch, backend):
+    """The bundled demo app is a web app: a desktop replay never runs as 'synthetic'."""
+    import openadapt_flow.__main__ as cli
+    from openadapt_flow.ir import Workflow
+
+    def never(*_a, **_k):
+        raise AssertionError("dispatched a desktop replay under --demo-app")
+
+    monkeypatch.setattr(
+        "openadapt_flow.ir.Workflow.load", lambda _b: Workflow(name="w", steps=[])
+    )
+    monkeypatch.setattr(cli, "_replay_desktop", never)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    args = cli.build_parser().parse_args(
+        ["replay", str(bundle), "--demo-app", "--backend", backend]
+        + ["--run-dir", str(tmp_path / "run")]
+    )
+    with pytest.raises(SystemExit, match="non-web backend"):
+        cli._cmd_replay(args)

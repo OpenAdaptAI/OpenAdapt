@@ -38,6 +38,7 @@ from openadapt_flow.reward.bundle import (
     _write,
     write_bundle,
 )
+from openadapt_flow.reward.models import SYNTHETIC_APP_FILE
 
 
 class _BundleIds(TypedDict):
@@ -143,6 +144,10 @@ def seed_mockmed(
         certify=False,
         **_SEED_BUNDLE_IDS,
     )
+    # Both contracts are about this synthetic app: whichever one a worker
+    # loads, now or after a restart, it signs with its demo key.
+    for bundle in (tier2, tier0):
+        _write(bundle / SYNTHETIC_APP_FILE, {"synthetic_app": True})
     return {"tier2": tier2, "tier0": tier0}
 
 

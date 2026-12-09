@@ -125,8 +125,8 @@ signature, and so does a demo key next to a real one.
 
 ### Runs on a synthetic app use the demo key
 
-The tutorial and `replay --demo-app` run on MockMed, a synthetic app. Their
-`receipt.json` is signed with this computer's **demo key**, kept under
+The tutorial, the default quickstart and `replay --demo-app` run on MockMed,
+a synthetic app. Their `receipt.json` is signed with this computer's **demo key**, kept under
 `<seal home>/demo`. It is never the Seal key, and never a key named by
 `OPENADAPT_SEAL_KEY`. A receipt has no field that marks a run as synthetic,
 and the receiver's registry decides what a key means. So a synthetic run
@@ -138,6 +138,9 @@ signed with this computer's key would read like proof about a real system.
   checks only in this demo".
 - Adding this computer's signature to it is refused as a mixed demo
   signature.
+- `replay --demo-app` writes no legacy `seal.json`: that format has only the
+  Seal key. `--demo-app` with a non-web backend is refused before anything
+  runs.
 
 ## Check one
 

@@ -1013,14 +1013,18 @@ def receipt_after_run(
 
 
 def after_run_notes(
-    run_dir: Optional[Path], *, include_receipt: bool = True
+    run_dir: Optional[Path], *, include_receipt: bool = True, demo: bool = False
 ) -> list[str]:
-    """Return the legacy Seal note and, when requested, the signed receipt note."""
+    """Return the legacy Seal note and, when requested, the signed receipt note.
+
+    ``demo``: the run was on a synthetic app. The legacy Seal has only this
+    computer's Seal key, so it is not written; the receipt carries the demo key.
+    """
     from openadapt_flow.offline_seal import seal_after_run
 
-    notes = [seal_after_run(run_dir)]
+    notes = [None if demo else seal_after_run(run_dir)]
     if include_receipt:
-        notes.append(receipt_after_run(run_dir))
+        notes.append(receipt_after_run(run_dir, synthetic=demo))
     return [note for note in notes if note]
 
 

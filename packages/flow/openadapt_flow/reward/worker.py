@@ -45,6 +45,7 @@ from openadapt_types.reward import (
 from pydantic import ValidationError
 
 from openadapt_flow.execute.keys import (
+    DEMO_KEY_DIR,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
@@ -326,9 +327,12 @@ class RewardWorker:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        # ``key_dir`` holds the signing key when it isn't the data dir: the
-        # seeded synthetic demo-app contract uses the demo key, so a client that
-        # pins this worker's key never accepts a reward about a synthetic app.
+        # ``key_dir`` holds the signing key when it isn't the data dir. A
+        # contract about a bundled synthetic app uses the demo key, so a client
+        # that pins this worker's key never accepts a reward about that app.
+        self.synthetic_app = self.bundle.synthetic_app
+        if key_dir is None and self.synthetic_app:
+            key_dir = self.data_dir / DEMO_KEY_DIR
         self.key_dir = Path(key_dir).expanduser() if key_dir else self.data_dir
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)
         self.token = load_or_create_token(self.data_dir, token)

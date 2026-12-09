@@ -612,7 +612,7 @@ The `build_parser` split lowered `__main__.py`: each top-level command's registr
 | File | Line budget |
 |---|---:|
 | `packages/flow/openadapt_flow/runtime/replayer.py` | 15119 |
-| `packages/flow/openadapt_flow/__main__.py` | 10346 |
+| `packages/flow/openadapt_flow/__main__.py` | 10345 |
 | `packages/flow/openadapt_flow/qualification/__init__.py` | 4891 |
 | `packages/flow/openadapt_flow/ir.py` | 6829 |
 | `packages/desktop/openadapt_desktop/dispatch.py` | 6501 |

@@ -44,6 +44,10 @@ REQUIRED_EFFECTS_FILE = "required_effects.json"
 FORBIDDEN_EFFECTS_FILE = "forbidden_effects.json"
 ORACLE_FILE = "oracle.json"
 CERTIFICATE_FILE = "certificate.json"
+#: Present in a bundle whose contract is about a bundled synthetic app. A
+#: worker serving it signs with its demo key, never its own key. Absent means
+#: real; a marker on a real contract only moves it to the key nobody pins.
+SYNTHETIC_APP_FILE = "synthetic_app.json"
 
 _OPAQUE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
 
@@ -410,6 +414,8 @@ class RewardBundle(_Strict):
     forbidden_effects: tuple[Effect, ...]
     oracle: OracleRecipeV1
     certificate: Optional[RewardCertificateV1] = None
+    #: The contract is about a bundled synthetic app (:data:`SYNTHETIC_APP_FILE`).
+    synthetic_app: bool = False
 
     @classmethod
     def load(cls, directory: Path | str) -> "RewardBundle":
@@ -498,6 +504,7 @@ class RewardBundle(_Strict):
             forbidden_effects=forbidden,
             oracle=oracle,
             certificate=certificate,
+            synthetic_app=(base / SYNTHETIC_APP_FILE).is_file(),
         )
 
     @property

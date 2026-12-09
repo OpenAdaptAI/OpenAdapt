@@ -34,11 +34,17 @@ class DispatchError(RuntimeError):
     replay started, when no business effect is possible. Every other dispatch
     error may follow a write, so the service maps it to
     ``reconciliation_required`` instead of ``failed_platform``.
+
+    ``demo_app`` is True when the replay had already been sent to the bundled
+    demo app: the fault's seal is signed with the demo key, like a result.
     """
 
-    def __init__(self, message: str, *, pre_effect: bool = False) -> None:
+    def __init__(
+        self, message: str, *, pre_effect: bool = False, demo_app: bool = False
+    ) -> None:
         super().__init__(message)
         self.pre_effect = pre_effect
+        self.demo_app = demo_app
 
 
 @dataclass(frozen=True)
@@ -212,6 +218,8 @@ def live_replay(
             run_dir,
             authority=admission.qualification_authority_file,
         )
+    # From here the run is on the demo app the worker serves itself, so any
+    # fault below is about that app too and carries ``demo_app``.
     try:
         report = run_demo_workflow_replay(
             workflow=workflow,
@@ -219,14 +227,16 @@ def live_replay(
             run_dir=run_dir,
             break_it=admission.break_it,
         )
+        result = project_run_report(report, workflow_digest=request.workflow_digest)
+    except DispatchError as exc:
+        exc.demo_app = True
+        raise
     except Exception as exc:
         # The replay may have dispatched a write before it failed.
-        raise DispatchError(f"local replay failed: {exc}", pre_effect=False) from exc
-    # In process, the worker replays only on the demo app it serves itself.
-    return replace(
-        project_run_report(report, workflow_digest=request.workflow_digest),
-        demo_app=True,
-    )
+        raise DispatchError(
+            f"local replay failed: {exc}", pre_effect=False, demo_app=True
+        ) from exc
+    return replace(result, demo_app=True)
 
 
 def _surface_replay(
