@@ -424,34 +424,62 @@ def _bound_field(
     are ``Carrier``'s, ``Zone\tCode: 7`` is ``Zone``'s, never ``Zone
     Code``'s), and a ``Label: value`` field under ``label`` is read whole,
     a tab inside its value that value's own (``"Zone Code": Ready
-    Zone\tCode`` reads ``Ready Zone Code``)."""
+    Zone\tCode`` reads ``Ready Zone Code``, ``"Zone": Ready\tState:
+    Closed`` reads ``Ready State: Closed``, never ``Ready``). What is no
+    field is never blanked: a JSON object, whose own keys the matcher reads
+    (``{"Tag": "Blue", "Zone": "Wrong"}`` shows ``Zone``), a URI
+    (``urn:demo:A``) or a time (``10:30``): a label holds a letter."""
 
     def key(shown: str) -> str:
         # ``Claim #`` is ``Claim``'s, ``"Zone Code"`` and ``{"Dose"`` their
         # label's: what wraps a label is no part of it.
         return re.sub(r"^\W+|\W+$", "", label_key(shown))
 
+    # Each value of a field under ``label`` the matcher would part again at
+    # a separator inside it once its tab is a space (``Ready\tState:
+    # Closed``), read whole here.
+    whole: list[str] = []
     if label:
         lines = []
         for line in text.split("\n"):
             out, at = [], 0
             for a, b in _field_spans(line):
-                m = field_match(line[a:b])
-                if m is None or not m["label"].strip():
+                if line[a:b].lstrip().startswith("{"):
+                    continue
+                m = field_match(mask_uris(line[a:b]))
+                if m is None or not any(ch.isalpha() for ch in m["label"]):
                     continue
                 if key(m["label"]) != key(label):
                     part = _blank(line[a:b], 0, b - a)
                 elif m.re is FIELD_PART:
                     v, w = m.span("value")
-                    tabbed = re.sub(r"[ \t]*\t[ \t]*", " ", m["value"])
-                    part = line[a : a + v] + tabbed + line[a + w : b]
+                    value = line[a + v : a + w]
+                    tabbed = re.sub(r"[ \t]*\t[ \t]*", " ", value)
+                    if tabbed != value and re.search(r"[:=]", mask_uris(tabbed)):
+                        whole.append(tabbed)
+                        part = _blank(line[a:b], 0, b - a)
+                    else:
+                        part = line[a : a + v] + tabbed + line[a + w : b]
                 else:
                     continue
                 out += [line[at:a], part]
                 at = b
             lines.append("".join([*out, line[at:]]))
         text = "\n".join(lines)
-    return evaluate_field(expected, text, label=label, kind=kind)
+    result = evaluate_field(expected, text, label=label, kind=kind)
+    if not whole:
+        return result
+    labelled = result.basis == "label"
+    bound = (*(result.bound_values if labelled else ()), *whole)
+    verdicts = {result.verdict} if labelled else set()
+    verdicts |= {evaluate_field(expected, v, kind=kind).verdict for v in whole}
+    if verdicts == {Verdict.MATCH}:
+        verdict = Verdict.MATCH
+    elif len(set(bound)) > 1 or Verdict.AMBIGUOUS in verdicts:
+        verdict = Verdict.AMBIGUOUS  # one label, two values
+    else:
+        verdict = Verdict.MISMATCH
+    return FieldEvidence(verdict, "label", result.kind, bound)
 
 
 def _label_scan_text(expected: str, text: str) -> str:
@@ -654,29 +682,18 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
             units = _label_units(label) or own_units
             if not _whole_line_value_matches(ob.expected_value, value, units=units):
                 return False
-        return True
-    for label in _bind_labels(ob):
-        if _has_unit_note(label):
-            continue  # the shared matcher binds a label in any case: ``(mg)``
-        scanned = _label_scan_text(ob.expected_value, text)
-        result = _bound_field(ob.expected_value, scanned, label)
-        if result.basis == "label":
-            # Each value bound to the label, a unit's case kept (``\u2212123
-            # Mg per shipment`` is not ``\u2212123 mg per shipment``), a unit
-            # it shows one the obligation's label names (``Weight: 5 kg`` is
-            # never ``Weight (Mg)``'s ``5``).
-            bound = result.bound_values
-            return result.verdict is Verdict.MATCH and not any(
-                _unit_case_differs(v, ob.expected_value)
-                or _other_unit(ob.expected_value, v, own_units)
-                or not shows_whole_uri(ob.expected_value, v)
-                for v in bound
-            )
+        # Every other form of the label agrees too: ``"Zone": Wrong`` or
+        # ``{"Zone": "Wrong"}`` under ``Zone: Ready`` is another value.
+        return not _other_form_contradicts(ob, text, {lb for lb, _v in exact})
+    proven = _bound_write_proven(ob, text, own_units)
+    if proven is not None:
+        return proven
     # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
-    # against ``Weight (Mg): 5``, whichever comes first.
+    # against ``Weight (Mg): 5``, whichever comes first, and so does an empty
+    # one (``Zone<tab>| Rack: x`` shows ``Zone`` empty).
     by_label: dict[str, list[str]] = {}
     for label, value in lines:
-        if value.strip() and _write_field(ob, label):
+        if _write_field(ob, label):
             by_label.setdefault(unit_label_key(label), []).append(value)
     for values in by_label.values():
         for value in values:
@@ -687,6 +704,57 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         else:
             return True
     return False
+
+
+def _other_form_contradicts(
+    ob: CompiledFieldObligation, text: str, labels: Collection[str]
+) -> bool:
+    """A form of one of ``labels`` other than as shown, quoted or a JSON
+    key (``"Zone": Wrong``, ``{"Tag": "Blue", "Zone": "Wrong"}``), binds a
+    value in ``text`` (:func:`_bound_field`) that is not ``ob``'s written
+    one. Each field shown under one of ``labels`` itself is read by its own
+    rule, so it is blanked first (:func:`_blank`)."""
+    shown = {unit_label_key(lb) for lb in labels}
+    rows = []
+    for line in text.split("\n"):
+        for a, b in _field_spans(line):
+            m = field_match(line[a:b])
+            if m is not None and unit_label_key(m["label"]) in shown:
+                line = _blank(line, a, b)
+        rows.append(line)
+    scanned = _label_scan_text(ob.expected_value, "\n".join(rows))
+    for label in labels:
+        if _has_unit_note(label):
+            continue  # the shared matcher binds a label in any case: ``(mg)``
+        result = _bound_field(ob.expected_value, scanned, label)
+        if result.basis == "label" and result.verdict is not Verdict.MATCH:
+            return True
+    return False
+
+
+def _bound_write_proven(
+    ob: CompiledFieldObligation, text: str, own_units: Collection[str]
+) -> bool | None:
+    """Whether every value the shared matcher binds to one of ``ob``'s
+    labels in ``text`` (:func:`_bound_field`: ``Zone: x``, ``"Zone": x``,
+    ``{"Zone": "x"}`` alike) is its written value, a unit's case kept
+    (``\u2212123 Mg per shipment`` is not ``\u2212123 mg per shipment``), a
+    unit it shows one the obligation's label names (``Weight: 5 kg`` is
+    never ``Weight (Mg)``'s ``5``); ``None`` when none binds."""
+    for label in _bind_labels(ob):
+        if _has_unit_note(label):
+            continue  # the shared matcher binds a label in any case: ``(mg)``
+        scanned = _label_scan_text(ob.expected_value, text)
+        result = _bound_field(ob.expected_value, scanned, label)
+        if result.basis == "label":
+            bound = result.bound_values
+            return result.verdict is Verdict.MATCH and not any(
+                _unit_case_differs(v, ob.expected_value)
+                or _other_unit(ob.expected_value, v, own_units)
+                or not shows_whole_uri(ob.expected_value, v)
+                for v in bound
+            )
+    return None
 
 
 def _label_notes(label: str) -> set[str]:

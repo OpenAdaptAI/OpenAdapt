@@ -14685,3 +14685,94 @@ def test_r58_a_following_line_never_moves_a_uri_pins_own_comma() -> None:
     assert _shows_pins("Ref: urn:demo:A,", pins)
     assert _shows_pins("Ref: urn:demo:A,\nPhase: Done", pins)
     assert not _shows_pins("Ref: urn:demo:A, Phase Done", pins)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "writes"),
+    [
+        ("Check Alerts then uncheck Sync field.", [("Alerts", "1"), ("Sync", "0")]),
+        ("Check Alerts and uncheck Sync box.", [("Alerts", "1"), ("Sync", "0")]),
+        ("Check the Track and Field Events box.", [("Track and Field Events", "1")]),
+        ("Check the Search and Update box.", [("Search and Update", "1")]),
+        ("Check the Terms and Conditions field.", [("Terms and Conditions", "1")]),
+        (
+            "Check Alerts and set Zone to 'Ready'.",
+            [("Alerts", "1"), ("Zone", "Ready")],
+        ),
+    ],
+)
+def test_r59_a_checkbox_label_ends_at_its_clauses_noun_and_next_command(
+    prompt: str, writes: list[tuple[str, str]]
+) -> None:
+    assert _r58_writes(prompt) == writes
+
+
+def test_r59_a_json_object_line_is_never_blanked_as_one_field() -> None:
+    obs = compile_write_obligations("Set Zone to 'Ready'.")
+    assert not _r44_ok(obs, '{"Zone":"Ready"}\n{"Tag":"Blue","Zone":"Wrong"}')
+    assert _r44_ok(obs, '{"Zone":"Ready"}\n{"Tag":"Blue"}')
+
+
+def test_r59_a_next_line_time_or_uri_value_is_no_field_of_its_own() -> None:
+    start = compile_write_obligations("Set Start to '10:30'.")
+    assert _r44_ok(start, "Start\n10:30")
+    ref = compile_write_obligations("Set Ref to 'urn:demo:A'.")
+    assert _r44_ok(ref, "Ref\nurn:demo:A")
+    assert not _r44_ok(ref, "Ref\nurn:demo:B")
+
+
+def test_r59_a_tabbed_colon_value_is_compared_whole() -> None:
+    text = '"Zone": Ready\tState: Closed'
+    assert not _r44_ok(compile_write_obligations("Set Zone to 'Ready'."), text)
+    whole = compile_write_obligations("Set Zone to 'Ready State: Closed'.")
+    assert _r44_ok(whole, text)
+
+
+@pytest.mark.parametrize(
+    ("row", "shown"),
+    [
+        ("Title: 'Drivers' guide to urn:demo:X'", False),
+        ("Use 'Settings' (current) for urn:demo:X'", True),
+        ("'See the users' (revised) guide at urn:demo:X'", False),
+        ("'See users' guide at urn:demo:X'", False),
+        ("'The MP3s' metadata lists urn:demo:X'", False),
+        ("'tag' Ref: urn:demo:X'", True),
+        ("Bob's Ref: urn:demo:X'", True),
+    ],
+)
+def test_r59_a_first_word_possessive_before_a_lower_case_word_stays_open(
+    row: str, shown: bool
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    assert value_in_confirmed_writes(uri, [row]) is shown
+    assert _shows_pins(row, {"record": uri}) is shown
+    verdict = evaluate_reopened_record(
+        [write], f"{row}\nPhase: Done", ["Done"], {"record": uri}
+    )
+    assert verdict.ok is shown
+
+
+def test_r59_a_quoted_form_of_the_label_still_contradicts() -> None:
+    obs = compile_write_obligations("Set Zone to 'Ready'.")
+    assert not _r44_ok(obs, 'Zone: Ready\n"Zone": Wrong')
+    assert not _r44_ok(obs, 'Zone: Ready\n{"Tag":"Blue","Zone":"Wrong"}')
+    assert _r44_ok(obs, 'Zone: Ready\n"Zone": Ready')
+
+
+def test_r59_an_empty_fallback_label_occurrence_still_disagrees() -> None:
+    obs = compile_write_obligations("Set Delivery Zone to 'East'.")
+    assert not _r44_ok(obs, "Zone: East\nZone\t| Rack: x")
+    assert _r44_ok(obs, "Zone: East\nRack: x")
+
+
+def test_r59_a_longer_label_of_any_length_is_never_another_value() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|zone", "Ready", 1, confirmed=True)
+    text = "Zone: Ready\nZone International Distribution Reference Number: Wrong"
+    assert _read_back_in(w, text)
+    assert not _read_back_in(w, "Zone: Ready\nZone: Wrong")

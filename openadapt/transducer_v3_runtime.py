@@ -646,21 +646,22 @@ def _labelled_at(part: str, at: int, want: str) -> int | None:
 
 
 #: The rest of a longer label after a label shown with no separator: words,
+#: any number of them (``International Distribution Reference Number:``),
 #: then perhaps one note in parentheses, then the separator (``2:``,
 #: ``Count: 7``, ``(mg): 5``), never a value with a note in it (``50 (note:
 #: provisional)``).
-_LABEL_REST = re.compile(r"[\w \-]{0,30}(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)")
+_LABEL_REST = re.compile(r"[\w \-]*(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)")
 
 
 #: The rest of a longer label shown with its value right after its separator
 #: (``ID:12345``, ``ID (local):12345``, ``(local):12345``, ``2:12345`` or
 #: ``Status:Cancelled`` after ``Order``, so ``Order 2:12345`` is not
-#: ``Order``): words, digits and perhaps one note in parentheses, or the note
-#: alone, never a time (``24:7 Services``) or a URI (:data:`_URI`:
+#: ``Order``): words and digits, any number of them, and perhaps one note
+#: in parentheses, or the note alone, never a time (``24:7 Services``) or a URI (:data:`_URI`:
 #: ``https://wrong.test`` after ``Website``, or ``XMPP:12345`` after
 #: ``Contact``, is its value).
 _COLON_LABEL_REST = re.compile(
-    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[\w ./+-]){{0,30}}(?:\([^()\n]*\))?"
+    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[\w ./+-])*(?:\([^()\n]*\))?"
     rf"|\([^()\n]*\))[^\S\n]*{_LABEL_SEP}",
     re.I,
 )

@@ -444,18 +444,22 @@ def _open_quotes(text: str) -> set[str]:
 def _possessive(text: str, opened: int, i: int) -> bool:
     """The ``'`` at ``i`` of ``text``, inside the quote opened at
     ``opened``, is a plural's possessive apostrophe: right after a word
-    ending in ``s`` (``users'``, ``MP3s'``, ``1990s'``), a space already
-    inside that quote, and before a space and more of its line, whatever
-    that starts with (``'See users' guide``, ``'The MP3s' metadata``,
-    ``'See the users' (revised) guide``), never a quote closing a word it
-    opened (``'Settings' (current)``, ``'tag' Ref``) nor one ending its
-    line (``'See users'``)."""
-    return (
-        text[i] == "'"
-        and re.search(r"\w[sS]\Z", text[:i]) is not None
-        and re.search(r"\s", text[opened + 1 : i]) is not None
-        and re.match(r"[^\S\n]+\S", text[i + 1 :]) is not None
-    )
+    ending in ``s`` (``users'``, ``MP3s'``, ``1990s'``) and before a space
+    and more of its line, when a space is already inside that quote,
+    whatever follows (``'See users' guide``, ``'The MP3s' metadata``,
+    ``'See the users' (revised) guide``), or when what follows is a word in
+    lower case that is no field's label (``'Drivers' guide``); never a
+    quote closing a word it opened before anything else (``'Settings'
+    (current)``, ``'tag' Ref:``, ``'tag' ref: x``) nor one ending its line
+    (``'See users'``)."""
+    if text[i] != "'" or re.search(r"\w[sS]\Z", text[:i]) is None:
+        return False
+    after = re.match(r"[^\S\n]+(\S)(?:\w*([^\S\n]*[:=])?)?", text[i + 1 :])
+    if after is None:
+        return False
+    if re.search(r"\s", text[opened + 1 : i]):
+        return True
+    return after.group(1).islower() and after.group(2) is None
 
 
 def _open_depth(text: str, opener: str, closer: str) -> int:

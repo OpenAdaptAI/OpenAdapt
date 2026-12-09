@@ -142,20 +142,36 @@ _BOX_WORD = r"[^\s,;⟦]*[^\s,;⟦.!?]"
 #: box``, ``... field``), one set for every pattern that reads one.
 _BOX_NOUN = r"(?:checkbox|check\s+box|box|field)"
 
-#: An ``and`` before another command (``and uncheck``, ``and set``): never
-#: inside one checkbox's label (``Check Alerts and uncheck Sync box`` is two).
+#: An ``and``/``then`` before another command (``and uncheck``, ``then
+#: uncheck``, ``and set Zone to``): never inside one checkbox's label
+#: (``Check Alerts then uncheck Sync field`` is two). A checkbox verb is a
+#: command by itself; any other verb only with the value it writes (``and
+#: set Zone to``, ``and enter 'x'``), so a label's own word (``the Search
+#: and Update box``) is never one.
 _AND_COMMAND = (
-    rf"and[^\S\n]+(?:(?:un)?(?:check|tick|mark)|toggle|clear|enable|disable"
-    rf"|{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill)\b"
+    rf"(?:and[^\S\n]+then|and|then)[^\S\n]+"
+    rf"(?:(?:un)?(?:check|tick|mark)|toggle"
+    rf"|(?:clear|enable|disable|{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill)"
+    rf"[^\S\n]+(?:⟦|[^.,;!?\n]*?\b(?:to|as|into|in)\b))"
+)
+
+#: The end of a checkbox's clause right after its noun: a sentence or clause
+#: mark, the line's end, or a word that starts what follows (``box and
+#: ...``, ``box to agree``), never more of a label (``the Track and Field
+#: Events box`` names one box).
+_BOX_END = (
+    r"(?=[^\S\n]*(?:[.,;:!?)\n]|$)"
+    r"|[^\S\n]+(?:and|then|or|to|for|on|in|of|under|next|before|after)\b)"
 )
 
 #: A checkbox named before its ``box`` (``check the Option (v2) box``), no
-#: second command inside its label (:data:`_AND_COMMAND`).
+#: second command inside its label (:data:`_AND_COMMAND`), its noun the one
+#: that ends its clause (:data:`_BOX_END`).
 _BOX_LABEL = re.compile(
     rf"\b((?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?)"
     rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
     rf"(?:[^\S\n]+(?!{_AND_COMMAND}){_BOX_WORD})*?)"
-    rf"(?=[^\S\n]+{_BOX_NOUN}\b)",
+    rf"(?=[^\S\n]+{_BOX_NOUN}\b{_BOX_END})",
     re.I,
 )
 
