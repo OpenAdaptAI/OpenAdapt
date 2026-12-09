@@ -9,8 +9,8 @@ auto-signing a workflow has earned.
   Verdicts may come back late and in any order. It runs a halt test (is the
   rate above ``alpha_max``?), a certify test (is it at or below?) and keeps a
   two-sided interval.
-- :class:`RegressionMonitor` is a mixture e-CUSUM that raises an alarm when
-  the rate rises above ``alpha_max`` at any point.
+- :class:`RegressionMonitor` is a mixture e-CUSUM that raises an alarm once
+  enough evidence builds up that the rate has risen above ``alpha_max``.
 - :class:`AutonomyGovernor` maps both to ``PROBATION``, ``THROTTLED``,
   ``CERTIFIED_AUTO`` and a sticky ``HALTED_REQUALIFY``.
 
@@ -19,10 +19,11 @@ products of one factor per verdict. The fractions never depend on the data,
 so each factor is a fixed monotone function of its verdict. A pending
 verdict is filled in with the value least favorable to the test (clean for
 halting and the lower bound, flagged for certifying and the upper bound),
-which can only lower the wealth. Each statistic is the largest value over
-every prefix of the sample order, so finished reviews count without waiting
-for slow ones, and a batch released by one late verdict is checked prefix by
-prefix. Filled-in values only move toward the real ones, so the statistics
+which can only lower the wealth. The halt and certify tests and the alarm
+take the largest value over every prefix of the sample order, so finished
+reviews count without waiting for slow ones, and a batch released by one
+late verdict is checked prefix by prefix. The interval is narrowed at every
+finished leading prefix and at the whole sample after each verdict. Filled-in values only move toward the real ones, so the statistics
 never fall back: a halt, certification or alarm, once reached, stays. The
 computed wealth never exceeds the wealth of the complete verdict sequence,
 so by Ville's inequality a false halt or false certification has chance at
@@ -32,15 +33,20 @@ run length under the null is at least ``arl``.
 Assumptions:
 
 - A commit's sampling coin is drawn before anyone knows whether it is wrong,
-  with the stated probability. For the auditor that probability may change
+  with the stated probability, independently of that commit's verdict. For the auditor that probability may change
   over time but not with the commit's own content; when it does (say, more
   sampling of risky commits) only ``RegressionMonitor(weighting="ht")``
   applies, which weights each verdict by one over its sample rate.
-- Given earlier verdicts, each verdict's chance of being a flag is at most
-  the rate under test (halting, alarms) or at least it (certifying).
+- Given everything earlier (earlier verdicts, sampling coins and rates),
+  each sampled verdict's chance of being a flag is at most the rate under
+  test (halting, uniform alarms) or at least it (certifying). For the
+  ``ht`` alarm, the expected ``flag / q`` of each commit given everything
+  earlier is at most the rate under test. A rate that is right only on
+  average, but higher right after sampled commits, is not covered.
 - Reviewer error rates lie in the box given to :class:`ReviewerNoiseModel`.
 
-Standard library only; no per-app logic. :mod:`openadapt.audit_sample`
+Thresholds use a slightly stricter tested rate (``_MARGIN``) so float
+rounding never loosens a test. Standard library only; no per-app logic. :mod:`openadapt.audit_sample`
 re-exports the public names.
 """
 
@@ -67,6 +73,8 @@ __all__ = [
 # Bet fractions mixed into every wealth, below 1 so no factor is zero.
 BET_FRACTIONS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 0.95)
 _LOG_CAP = 700.0
+# Absolute margin larger than the rounding error of the tested rates.
+_MARGIN = 1e-12
 
 
 def _unit(name: str, value: object, low_ok: bool, high_ok: bool) -> float:
@@ -147,7 +155,7 @@ def interval_endpoints(
 ) -> Tuple[float, float]:
     """Means accepted at level ``delta`` (``delta / 2`` per side), using
     ``k_lo`` flags for the lower end and ``k_hi`` for the upper end."""
-    thresh = math.log(2.0 / delta)
+    thresh = math.log(2.0) - math.log(delta)
     lower = _boundary(n, k_lo, "up", thresh) if k_lo > 0 else 0.0
     upper = _boundary(n, k_hi, "down", thresh) if k_hi < n else 1.0
     return lower, upper
@@ -196,7 +204,8 @@ class ReviewerNoiseModel:
 class AuditBounds:
     """The auditor's evidence. ``e_halt`` and ``e_cert`` are latched maxima;
     ``e_halt_now`` is the halt wealth of the whole sample now (pending as
-    clean), which falls again as clean verdicts arrive. When the one-sided
+    clean); unlike the latched values it can fall, as more clean verdicts are
+    sampled. When the one-sided
     bounds cross (no single rate fits, as after a drift) ``consistent`` is
     False and the interval is (0, 1)."""
 
@@ -227,8 +236,8 @@ class RiskLimitingAuditor:
         self.alpha_max = _unit("alpha_max", alpha_max, False, False)
         self.delta = _unit("delta", delta, False, False)
         self.reviewer = reviewer or ReviewerNoiseModel()
-        self.p_halt = self.reviewer.null_obs_upper(self.alpha_max)
-        self.p_cert = self.reviewer.null_obs_lower(self.alpha_max)
+        self.p_halt = min(1.0, self.reviewer.null_obs_upper(self.alpha_max) + _MARGIN)
+        self.p_cert = max(0.0, self.reviewer.null_obs_lower(self.alpha_max) - _MARGIN)
         self._rng = random.Random(seed)
         self.total_commits = 0
         self._seen: set = set()
@@ -319,11 +328,11 @@ class RiskLimitingAuditor:
 
     @property
     def halted(self) -> bool:
-        return self._log_halt >= math.log(1.0 / self.delta)
+        return self._log_halt >= -math.log(self.delta)
 
     @property
     def certified(self) -> bool:
-        return self._log_cert >= math.log(1.0 / self.delta)
+        return self._log_cert >= -math.log(self.delta)
 
     def bounds(self) -> AuditBounds:
         consistent = self._lower <= self._upper
@@ -374,7 +383,8 @@ class RegressionMonitor:
             raise ValueError(f"bad arl={arl!r} or weighting={weighting!r}")
         self.q_min = _unit("q_min", q_min, False, True)
         self.arl, self.weighting = float(arl), weighting
-        self.m0 = (reviewer or ReviewerNoiseModel()).null_obs_upper(alpha)
+        m0 = (reviewer or ReviewerNoiseModel()).null_obs_upper(alpha)
+        self.m0 = min(1.0, m0 + _MARGIN)
         self._seen: set = set()
         self._slot: Dict[str, int] = {}
         self._q: Dict[str, float] = {}
@@ -549,9 +559,9 @@ class AutonomyGovernor:
         """Register a signed commit; return (sampled for review, decision)."""
         q = self.audit_sample_rate
         self.auditor.check_new(commit_id, q, sampled)
+        self.monitor.check_new(commit_id, q, bool(sampled))
         if sampled is None:
             sampled = self._rng.random() < q
-        self.monitor.check_new(commit_id, q, sampled)
         self.auditor.register_commit(commit_id, q, sampled)
         self.monitor.observe_commit(commit_id, q, sampled)
         return sampled, self.evaluate()
@@ -571,7 +581,7 @@ class AutonomyGovernor:
                 GovernorMode.HALTED_REQUALIFY,
                 "halted until re-qualified",
             )
-        elif b.e_halt_now >= (1.0 / a.delta) ** 0.5 or m.current >= m.arl**0.5:
+        elif b.e_halt_now >= a.delta**-0.5 or m.current >= m.arl**0.5:
             self.mode, reason = GovernorMode.THROTTLED, "rate may be above alpha_max"
         elif a.certified:
             self.mode, reason = GovernorMode.CERTIFIED_AUTO, "rate shown <= alpha_max"

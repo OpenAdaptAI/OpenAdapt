@@ -195,6 +195,36 @@ def test_alpha_max_near_one_never_halts_and_stays_finite(alpha):
         assert math.isfinite(decision.regression_statistic)
 
 
+def test_float_edges_never_loosen_a_test():
+    # Rounding pushed the certify rate to 1.0, so one clean verdict certified.
+    rev = ReviewerNoiseModel(fp_min=0.99999, fp_max=0.99999)
+    a = RiskLimitingAuditor(alpha_max=1 - 1e-12, delta=1e-20, reviewer=rev)
+    _feed(a, [False])
+    assert not a.certified
+    # 1/delta overflowed: no halt on one flag at a tiny alpha_max, a halt
+    # after 300 flags at the usual one.
+    tiny = RiskLimitingAuditor(alpha_max=2e-309, delta=1e-309)
+    _feed(tiny, [True])
+    assert not tiny.halted
+    usual = RiskLimitingAuditor(alpha_max=0.05, delta=1e-309)
+    _feed(usual, [True] * 300)
+    assert usual.halted
+    # The smallest alpha_max must not raise after registering a commit.
+    gov = AutonomyGovernor(alpha_max=math.ulp(0.0), seed=1)
+    gov.observe_signed_commit("a", sampled=False)
+    gov.observe_signed_commit("b", sampled=True)
+    assert gov.ingest_human_audit("b", True).regression_statistic > 0
+
+
+def test_governor_validates_before_drawing_the_sampling_coin():
+    gov = AutonomyGovernor(seed=9)
+    gov.monitor.observe_commit("x", gov.audit_sample_rate, False)
+    state = gov._rng.getstate()
+    with pytest.raises(ValueError, match="duplicate"):
+        gov.observe_signed_commit("x")
+    assert gov._rng.getstate() == state
+
+
 def _run_length(monitor, horizon, rng, contexts, declared_q=None):
     for t in range(1, horizon + 1):
         p_err, q = contexts[rng.random() < 0.5]
