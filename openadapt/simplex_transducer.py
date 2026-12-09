@@ -1760,9 +1760,11 @@ class EpisodeState:
     route_depth: int = 0
     # (start, end, result) of the latest check the runtime timed itself.
     last_check: Any = field(default=None, repr=False)
-    # Latest commit index a fresh-view read-back verified (0: none), the
-    # verdict that did, and why the last read-back was refused.
+    # Latest commit index a fresh-view read-back verified (0: none), every
+    # commit one covered (since its latest save), the verdict that did, and
+    # why the last read-back was refused.
     save_evidence_commit: int = 0
+    save_evidence_commits: set[int] = field(default_factory=set)
     save_evidence: Any = field(default=None, repr=False)
     save_evidence_refusal: str = ""
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -3316,7 +3318,7 @@ class SimplexTransducer:
             # Named commits only, never one the log doesn't have.
             known = {c.commit_index for c in state.saga_commits}
             indices = [i for i in named if i in known]
-            self._record_save_evidence(state, verdict, max(indices, default=0))
+            self._record_save_evidence(state, verdict, indices)
         else:
             self._record_save_evidence(state, verdict)
         return verdict
@@ -3339,19 +3341,23 @@ class SimplexTransducer:
         self,
         state: EpisodeState,
         verdict: SaveEvidenceVerdict,
-        commit_index: int | None = None,
+        commit_indices: Collection[int] | None = None,
     ) -> None:
-        """Record a fresh-view verdict: a passing one covers ``commit_index``,
-        or the latest commit when none is given (:meth:`_save_evidence_covers`);
-        a refusal is kept as the reason."""
+        """Record a fresh-view verdict: a passing one covers exactly the
+        commits ``commit_indices``, or the latest commit when none are given
+        (:meth:`_save_evidence_covers`); a refusal is kept as the reason."""
 
         with state._lock:
             if verdict.ok:
-                state.save_evidence_commit = (
-                    self._latest_commit_index(state)
-                    if commit_index is None
-                    else max(state.save_evidence_commit, commit_index)
-                )
+                if commit_indices is None:
+                    latest = self._latest_commit_index(state)
+                    state.save_evidence_commit = latest
+                    state.save_evidence_commits.add(latest)
+                else:
+                    state.save_evidence_commit = max(
+                        [state.save_evidence_commit, *commit_indices]
+                    )
+                    state.save_evidence_commits.update(commit_indices)
                 state.save_evidence = verdict
                 state.save_evidence_refusal = ""
             else:
@@ -3374,9 +3380,11 @@ class SimplexTransducer:
         return ok
 
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
-        """Fresh-view evidence was admitted after the latest commit."""
+        """Fresh-view evidence admitted after the latest commit covers that
+        very commit: a read scoped to commit 2 never covers a retry of
+        commit 1, though 2 is the higher index."""
 
-        return state.save_evidence_commit >= self._latest_commit_index(state)
+        return self._latest_commit_index(state) in state.save_evidence_commits
 
     @staticmethod
     def _latest_commit_index(state: EpisodeState) -> int:
@@ -4408,6 +4416,7 @@ class SimplexTransducer:
                     state.save_evidence_commit = min(
                         state.save_evidence_commit, commit_index - 1
                     )
+                    state.save_evidence_commits.discard(commit_index)
                     # Past any later commit already verified (before a
                     # restart), so the next distinct save is not refused as it.
                     state.next_commit_index = self.wal.resume_point(

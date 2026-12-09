@@ -811,9 +811,12 @@ class FactLedgerHooks:
         owner = self.owner
         ledger = state.fact_ledger
         if not ledger.unproven_facts(required):
-            if owner._save_gate_applies(state):
-                # Facts proven across views are not a fresh read of the save.
+            if owner._save_gate_applies(state) or owner.config.attached_verifier_only:
+                # Facts proven across views are not a fresh read of the save,
+                # nor an attached verifier's verdict.
                 return None
+            if owner._v3.release_off_record(state, commit_idx):
+                return action
             owner._mark_verified(state, commit_idx, tier=0)
             self._emit_verified(
                 state,
@@ -887,11 +890,10 @@ class FactLedgerHooks:
             # a reopened control or the record's text showing another value
             # unconfirms it.
             v3.observe_saved(state, observation, task)
-        # The save that ran last, a retry included; not the cursor, which a
-        # retry moves past later commits already verified.
-        commit_idx = state.last_executed_commit_index or max(
-            1, state.next_commit_index - 1
-        )
+        # The save that ran last, a retry included; with none run since a
+        # restart, the latest WAL commit, never the resume cursor (the first
+        # unverified commit, behind a pending later one).
+        commit_idx = owner._latest_commit_index(state)
         tampered = self._oracle_tampered(state)
         if tampered:
             return owner._emit_receipt(
