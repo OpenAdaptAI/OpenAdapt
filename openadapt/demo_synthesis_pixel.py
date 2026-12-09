@@ -751,6 +751,34 @@ def _inside(word: Any, region: tuple[int, int, int, int] | None) -> bool:
     return x <= cx < x + w and y <= cy < y + h
 
 
+def _label_extent(
+    found: Sequence[Any], words: Sequence[Any]
+) -> tuple[int, int, int, int]:
+    """The box, ``(left, top, right, bottom)``, of a label read as ``found``
+    and the ``words`` on its line that run on from it, each less than a
+    line's height from the last: OCR may read "Copy note 1" as words apart,
+    only "Copy" matching the selector."""
+    left = min(w.x for w in found)
+    top = min(w.y for w in found)
+    right = max(w.x + w.width for w in found)
+    bottom = max(w.y + w.height for w in found)
+    grown = True
+    while grown:
+        grown = False
+        gap = bottom - top
+        for w in words:
+            cy = w.y + w.height / 2
+            if (
+                top <= cy <= bottom
+                and w.x <= right + gap
+                and w.x + w.width >= left - gap
+                and (w.x < left or w.x + w.width > right)
+            ):
+                left, right = min(left, w.x), max(right, w.x + w.width)
+                grown = True
+    return left, top, right, bottom
+
+
 def _rows(words: Sequence[Any]) -> list[list[Any]]:
     """Group words into rows by vertical center, each row sorted left to right."""
     rows: list[list[Any]] = []
@@ -1520,17 +1548,14 @@ class _PixelPager:
         if not copy_id:
             return []
         found = self.k._find(copy_id, png)
+        region = _parse_selector(self.k.catalog.spec(copy_id).selector).region
         if found:
-            self._copy_box = (
-                min(w.x for w in found),
-                min(w.y for w in found),
-                max(w.x + w.width for w in found),
-                max(w.y + w.height for w in found),
+            self._copy_box = _label_extent(
+                found, [w for w in self.k._words(png) if _inside(w, region)]
             )
         if self._copy_box is None:
             return found
         left, top, right, bottom = self._copy_box
-        region = _parse_selector(self.k.catalog.spec(copy_id).selector).region
         there = [
             w
             for w in self.k._words(png)

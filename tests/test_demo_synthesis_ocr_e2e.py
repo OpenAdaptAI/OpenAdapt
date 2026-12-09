@@ -2246,6 +2246,56 @@ def test_a_toolbar_copy_label_that_changes_is_part_of_the_ocr_digest() -> None:
     assert screen.note == 2
 
 
+class _ToolbarCopyWordsScreen(_ToolbarCopyScreen):
+    """As :class:`_ToolbarCopyScreen`, its label OCR'd as three words."""
+
+    def words(self) -> list[Any]:
+        from openadapt_flow.pixel_prepare_card import OcrWord
+
+        return [
+            *super().words()[:-1],
+            OcrWord(text="Copy", x=700, y=246, width=40, height=22),
+            OcrWord(text="note", x=746, y=246, width=40, height=22),
+            OcrWord(text=str(self.note), x=792, y=246, width=12, height=22),
+        ]
+
+
+def test_every_word_of_a_toolbar_copy_region_is_part_of_the_ocr_digest() -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    cat = pixel_catalog()
+    copy = AnchorSpec("note_copy", "text:Copy@690,240,200,34", "control", "")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    screen = _ToolbarCopyWordsScreen()
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        cat,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda _png: screen.words(),
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(
+        kernel,
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        empty_anchor=None,
+        fields={"date": "note_date", "status": "note_status"},
+    )
+    # Only "Copy" matches the selector; "1" turning "2" beside it, in the
+    # control's region, is the only sign of note 2.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager, identity={"last": "Hartwell", "mrn": "123"}, settle_s=0
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.note == 2
+
+
 #: Three notes on one page, laid out as the chart app's notes page. Next's
 #: first pointerenter shows note 2; a press shows the note after the one
 #: shown; note 3's Next is drawn disabled.

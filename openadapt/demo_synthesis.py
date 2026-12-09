@@ -2231,10 +2231,15 @@ def collect_paginated(
         # the first time some show (a hover brought them up): from then on
         # they must stay those, or none.
         digest = pager.page_digest()
-        if any(_same_page(digest, seen) for seen in seen_digests):
+        if any(
+            _same_page(digest, seen)
+            and (_SHOWN_COPY in digest) == (_SHOWN_COPY in seen)
+            for seen in seen_digests
+        ):
             # The same page again (A -> B -> A included): never copy it twice.
+            # A page whose copy control shows in only one of the two reads
+            # is told apart once a hover has brought it up (below).
             raise Escalation("STALE_PAGE", "page was already read")
-        seen_digests.add(digest)
 
         def same_page(now: str) -> bool:
             nonlocal digest
@@ -2288,6 +2293,16 @@ def collect_paginated(
             point_at_copy()
             if not same_page(pager.page_digest()):
                 raise Escalation("STALE_PAGE", "page changed as Copy came up")
+            # The hover may change what the page digest leaves out: the
+            # record and the item are checked again before Copy is pressed.
+            if not _identity_matches(pager.identity_text(), expected):
+                raise Escalation("WRONG_RECORD", "identity header changed on hover")
+            require_same_item("item changed as Copy came up")
+        # The page as read, its copy control's label included once a hover
+        # showed it: "Copy note 2" after "Copy note 1" is a new page.
+        if any(_same_page(digest, seen) for seen in seen_digests):
+            raise Escalation("STALE_PAGE", "page was already read")
+        seen_digests.add(digest)
         if wanted:
             # Two items alike in fields, body and item text may differ only
             # in the page digest (their copy control's label): a copy that
@@ -3438,16 +3453,37 @@ _LOOK_JS = (
   // transformed or contained one), and an inline box clips nothing. The
   // root and body clip only as the viewport, which counts as shown. The
   // padding box is taken on screen: a scaled ancestor's client box scaled
-  // as its border box is.
+  // as its border box is, and a reflected one's (scaleX(-1)) insets taken
+  // from the side they show on. Where text-overflow draws an ellipsis over
+  // the overflowing end, that end is cut short by the ellipsis' width:
+  // ``whole`` on the result says a character there shows only whole.
+  const flips = s => {
+    let m = new DOMMatrix(s.transform === 'none' ? undefined : s.transform);
+    if (s.scale !== 'none') {
+      const [x, y = x] = s.scale.split(/\\s+/).map(parseFloat);
+      m = new DOMMatrix().scale(x, y).multiply(m);
+    }
+    if (/^-?[\\d.]+(deg|rad|grad|turn)$/.test(s.rotate)) {
+      m = new DOMMatrix(`rotate(${s.rotate})`).multiply(m);
+    }
+    return [m.a < 0, m.d < 0];
+  };
+  const ellipsisWidth = s => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = s.font;
+    return ctx.measureText(s.textOverflow === 'ellipsis' ? '\\u2026' : '').width;
+  };
   const clipBox = node => {
     let [l, t, r, b] = [-Infinity, -Infinity, Infinity, Infinity];
+    let whole = false;
     let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
     for (let a = flatParent(node); a && a !== document.body
          && a !== document.documentElement; a = flatParent(a)) {
       const s = getComputedStyle(a);
       if (s.display === 'contents') continue;
-      const holdsFixed = s.transform !== 'none' || s.perspective !== 'none'
-        || s.filter !== 'none' || /paint|layout|strict|content/.test(s.contain);
+      const holdsFixed = [s.transform, s.scale, s.rotate, s.translate,
+        s.perspective, s.filter].some(v => v !== 'none')
+        || /paint|layout|strict|content/.test(s.contain);
       if (pos === 'fixed' && !holdsFixed) continue;
       if (pos === 'absolute' && s.position === 'static' && !holdsFixed) continue;
       pos = s.position;
@@ -3455,17 +3491,27 @@ _LOOK_JS = (
       const box = a.getBoundingClientRect();
       const sx = Math.abs(box.width - a.offsetWidth) > 1 ? box.width / a.offsetWidth : 1;
       const sy = Math.abs(box.height - a.offsetHeight) > 1 ? box.height / a.offsetHeight : 1;
-      const left = box.left + a.clientLeft * sx, top = box.top + a.clientTop * sy;
+      const [fx, fy] = flips(s);
+      const insetX = fx ? a.offsetWidth - a.clientLeft - a.clientWidth : a.clientLeft;
+      const insetY = fy ? a.offsetHeight - a.clientTop - a.clientHeight : a.clientTop;
+      const left = box.left + insetX * sx, top = box.top + insetY * sy;
       if (CLIPS.has(s.overflowX)) {
-        l = Math.max(l, left);
-        r = Math.min(r, left + a.clientWidth * sx);
+        let [from, to] = [left, left + a.clientWidth * sx];
+        if (s.textOverflow !== 'clip' && a.scrollWidth > a.clientWidth) {
+          // The ellipsis takes the end text overflows at, on screen.
+          const cut = ellipsisWidth(s) * sx + 0.5;
+          if ((s.direction === 'rtl') !== fx) from += cut; else to -= cut;
+          whole = true;
+        }
+        l = Math.max(l, from);
+        r = Math.min(r, to);
       }
       if (CLIPS.has(s.overflowY)) {
         t = Math.max(t, top);
         b = Math.min(b, top + a.clientHeight * sy);
       }
     }
-    return [l, t, r, b];
+    return Object.assign([l, t, r, b], {whole});
   };
   // Whether some of rect is left inside clip, a clipBox.
   const within = (rect, [l, t, r, b]) => Math.min(r, rect.right) > Math.max(l, rect.left)
@@ -3502,7 +3548,8 @@ _LOOK_JS = (
       range.setStart(n, at);
       range.setEnd(n, at + ch.length);
       at += ch.length;
-      if (/\\s/.test(ch) || [...range.getClientRects()].some(x => within(x, clip))) out += ch;
+      if (/\\s/.test(ch) || [...range.getClientRects()].some(x => within(x, clip)
+          && (!clip.whole || (x.left >= l - 0.5 && x.right <= r + 0.5)))) out += ch;
     }
     return out;
   };
@@ -3523,8 +3570,12 @@ _LOOK_JS = (
     if (ownBoxShown(el)) return true;
     if (flatKids(el).some(c => c.nodeType === 1 ? shown(c)
       : c.nodeType === 3 && textShown(c))) return true;
+    // Its generated text renders inside every clip around it: none shows
+    // in a clip cut down to no width or no height.
     const box = contents && boxed(el);
-    return Boolean(box) && visibleBox(box) && generated(el);
+    if (!box || !visibleBox(box)) return false;
+    const [l, t, r, b] = clipBox(el);
+    return r > l && b > t && generated(el);
   };
   const INTERACTIVE = 'button, a, input, select, textarea, [role="button"],'
     + ' [role="link"], [tabindex]';
@@ -3532,26 +3583,63 @@ _LOOK_JS = (
   // for the element's own box): its own box, else what of it shows (a row
   // of no height whose label overflows it), in its order: a descendant's
   // box or the middle of its own text, a control in it (Preview) only when
-  // nothing else shows. A point counts only where the element itself is hit.
-  // Null for none.
-  const clickTarget = el => clickIn(el, false) || clickIn(el, true);
-  const clickIn = (el, controls) => {
+  // nothing else shows. A point counts only where the element itself is hit,
+  // and, but for a control, under no control of the row (a Preview button
+  // inside a plain span). The row is first brought to the middle of the
+  // viewport, where a point on it can be hit. Null for none.
+  const clickTarget = row => {
+    let e = row;
+    while (e && getComputedStyle(e).display === 'contents') {
+      e = [...flatKids(e)].find(c => c.nodeType === 1 && c.getClientRects().length);
+    }
+    if (e) e.scrollIntoView({block: 'center', inline: 'center'});
+    return clickIn(row, row, false) || clickIn(row, row, true);
+  };
+  // The element hit at x, y, through open shadow roots.
+  const hitAt = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const hits = (row, el, x, y, controls) => {
+    let mine = false;
+    for (let e = hitAt(x, y); e; e = flatParent(e)) {
+      if (e === el) mine = true;
+      if (e === row) return mine;
+      if (!controls && e.matches(INTERACTIVE)) return false;
+    }
+    return false;
+  };
+  // The middle of each part of node's rects left inside its clip, where it
+  // is hit; null for none.
+  const pointOn = (row, el, node, rects, controls) => {
+    const [l, t, r, b] = clipBox(node);
+    for (const x of rects) {
+      const px = (Math.max(l, x.left) + Math.min(r, x.right)) / 2;
+      const py = (Math.max(t, x.top) + Math.min(b, x.bottom)) / 2;
+      if (within(x, [l, t, r, b]) && hits(row, el, px, py, controls)) return [el, px, py];
+    }
+    return null;
+  };
+  const clickIn = (row, el, controls) => {
     if (!shown(el)) return null;
-    if (ownBoxShown(el)) return [el, null, null];
+    if (ownBoxShown(el)) {
+      return el === row ? [el, null, null]
+        : pointOn(row, el, el, el.getClientRects(), controls);
+    }
     for (const c of flatKids(el)) {
       if (c.nodeType === 1 && (controls || !c.matches(INTERACTIVE))) {
-        const found = clickIn(c, controls);
+        const found = clickIn(row, c, controls);
         if (found) return found;
       } else if (c.nodeType === 3 && !controls && textShown(c)) {
         const range = document.createRange();
         range.selectNodeContents(c);
-        const [l, t, r, b] = clipBox(c);
-        for (const x of range.getClientRects()) {
-          const px = (Math.max(l, x.left) + Math.min(r, x.right)) / 2;
-          const py = (Math.max(t, x.top) + Math.min(b, x.bottom)) / 2;
-          const hit = within(x, [l, t, r, b]) && el.getRootNode().elementFromPoint(px, py);
-          for (let e = hit; e; e = flatParent(e)) if (e === el) return [el, px, py];
-        }
+        const found = pointOn(row, el, c, range.getClientRects(), controls);
+        if (found) return found;
       }
     }
     return null;
@@ -3589,11 +3677,11 @@ _LOOK_JS = (
     }
   };
   // A character after which a capitalized word starts: any but a letter,
-  // digit, mark, connector ("a_b"), apostrophe ("don't"), middle dot or
-  // soft hyphen, as Chromium capitalizes ("micro-gram" shows "Micro-Gram").
-  const IN_WORD = "\\p{L}\\p{N}\\p{M}\\p{Pc}\\p{Cf}'\\u2019\\u00b7";
-  const WORD_BREAK = new RegExp(`[^${IN_WORD}]`, 'u');
-  const CAPITALIZE = new RegExp(`(^|[^${IN_WORD}])(\\p{L})`, 'gu');
+  // digit, mark, connector ("a_b"), middle dot or soft hyphen, as Chromium
+  // capitalizes ("micro-gram" shows "Micro-Gram"). An apostrophe goes on
+  // as before it: within a word ("don't"), not at its start ("'Alpha").
+  const IN_WORD = /[\p{L}\p{N}\p{M}\p{Pc}\p{Cf}\u00b7]/u;
+  const APOSTROPHE = /['\u2019]/;
   // Text as CSS text-transform shows it, in its language (Turkish "iki"
   // shows "İKİ"). ``wordStart`` says the text rendered just before it
   // (inline boxes included) ends a word.
@@ -3601,9 +3689,12 @@ _LOOK_JS = (
     if (how.includes('uppercase')) return cased(text, true, lang);
     if (how.includes('lowercase')) return cased(text, false, lang);
     if (how.includes('capitalize')) {
-      return text.replace(CAPITALIZE,
-        (m, pre, ch, at) => at === 0 && !pre && !wordStart ? m
-          : pre + cased(ch, true, lang));
+      let out = '', start = wordStart;
+      for (const ch of text) {
+        out += start && /\p{L}/u.test(ch) ? cased(ch, true, lang) : ch;
+        if (!APOSTROPHE.test(ch)) start = !IN_WORD.test(ch);
+      }
+      return out;
     }
     return text;
   };
@@ -3675,7 +3766,8 @@ _LOOK_JS = (
     // ("micro<span>gram</span>") does not, a block's edge does.
     const wordStart = () => {
       for (let k = out.length - 1; k >= 0; k--) {
-        if (out[k]) return WORD_BREAK.test(out[k][out[k].length - 1]);
+        const tail = out[k].replace(/['\u2019]+$/u, '');
+        if (tail) return !IN_WORD.test([...tail.slice(-2)].pop());
       }
       return true;
     };
@@ -3704,7 +3796,11 @@ _LOOK_JS = (
       const block = !s.display.startsWith('inline') && s.display !== 'contents';
       if (block) out.push(' ');
       if (on && s.display.includes('list-item')) {
-        out.push(pseudoText(el, '::marker', wordStart()));
+        // A marker with no content of its own shows its list-style-type
+        // when that is a string ("10 "); a counter style numbers the list.
+        const marker = getComputedStyle(el, '::marker').content;
+        out.push(marker === 'normal' && /^["']/.test(s.listStyleType)
+          ? contentText(el, s.listStyleType) : pseudoText(el, '::marker', wordStart()));
       }
       if (on) out.push(pseudoText(el, '::before', wordStart()));
       const value = fieldText(el);
@@ -3977,7 +4073,8 @@ _CLICK_TARGET_JS = (
 #: ("Copy note 1" to "Copy note 2", in its markup or only in which of its
 #: labels renders), or another taking its place, changes the rest or the
 #: text it shows. ``null`` for a selector
-#: :data:`_LOOK_JS` cannot match or order, or text it cannot read.
+#: :data:`_LOOK_JS` cannot match or order; :data:`_UNREADABLE` for text it
+#: cannot read.
 _PAGE_JS = (
     "([item, copy]) => {"
     + _LOOK_JS
@@ -3995,7 +4092,7 @@ _PAGE_JS = (
       ? [i, renderedText(el).split(/\\s+/).join(' ').trim()] : null).filter(Boolean);
     return [text, labels, showing];
   } catch (e) {
-    return null;
+    return e instanceof Unreadable ? 'openadapt:unreadable' : null;
   }
 }
 """
@@ -4137,6 +4234,9 @@ class _PlaywrightPager:
             ],
         )
         k._still_home(left)
+        if got == _UNREADABLE:
+            # A copy control whose label cannot be read is never left out.
+            raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
         if got is None:
             material, showing = self._text(self.a["item_anchor"]), []
         else:
