@@ -94,10 +94,16 @@ def _load_or_create(
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / _KEY_NAME
     if os.path.lexists(path):  # a FIFO or a dangling link is refused, not replaced
-        return _with_public_half(directory, _load(path, demo=demo, bind=bind))
+        try:
+            return _load(path, demo=demo, bind=bind, pub=True)
+        except ValueError as exc:
+            # A key still linked twice may be a publisher's temporary link,
+            # removed before it lets go of the lock: read it again then.
+            if not isinstance(exc.__cause__, HardLinkedKey):
+                raise
     with _first_use_lock(directory):
         if os.path.lexists(path):  # another caller generated it meanwhile
-            return _with_public_half(directory, _load(path, demo=demo, bind=bind))
+            return _load(path, demo=demo, bind=bind, pub=True)
         key = Ed25519PrivateKey.generate()
         pem = key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -107,23 +113,33 @@ def _load_or_create(
         # The private key first, published by exclusive create, so one key
         # wins even where no cross-process lock exists; a loser adopts the
         # winner's key. Only then the public half, always derived from the
-        # key on disk, so a caller stopped mid-race never leaves its own. A
-        # role is bound to the key read back from disk.
-        if not _publish_exclusive(path, pem, mode=0o600) or bind is not None:
-            key = _load(path, demo=demo, bind=bind)
-        return _with_public_half(directory, key)
+        # key read back from disk, so a caller stopped mid-race never leaves
+        # its own. A role is bound to that key too.
+        _publish_exclusive(path, pem, mode=0o600)
+        return _load(path, demo=demo, bind=bind, pub=True)
 
 
-def _with_public_half(directory: Path, key: Ed25519PrivateKey) -> Ed25519PrivateKey:
-    """Write ``ed25519.pub`` from ``key`` when it is missing or another key's."""
+def _with_public_half(
+    directory: Path, key: Ed25519PrivateKey, *, dir_fd: int | None = None
+) -> Ed25519PrivateKey:
+    """Write ``ed25519.pub`` from ``key`` when it is missing or another key's;
+    with ``dir_fd``, by name in that open directory, beside the key's own
+    role record however ``directory`` is renamed meanwhile."""
     pub = directory / _PUB_NAME
     line = _pub_line(key)
     try:
-        current: bytes | None = _read_regular_bytes(pub)
+        if dir_fd is None:
+            current: bytes | None = _read_regular_bytes(pub)
+        else:
+            current = _read_regular_bytes(_PUB_NAME, dir_fd=dir_fd)
     except OSError:
         current = None
-    if current != line:
+    if current == line:
+        return key
+    if dir_fd is None:
         _atomic_write(pub, line, mode=0o644)
+    else:
+        _atomic_write_at(_PUB_NAME, line, mode=0o644, dir_fd=dir_fd)
     return key
 
 
@@ -156,10 +172,14 @@ def _publish_exclusive(
     unsupported, a lock directory serializes the publishers and the full
     temporary file is renamed into place: ``path`` never exists empty.
     False when another caller already published ``path``. ``on_link`` runs
-    the moment ``path`` is published, before anything that may still fail.
+    the moment ``path`` is published, before anything that may still fail
+    (releasing the lock included). The temporary file's own link is removed
+    at once, so a private key is never seen with a second link for longer
+    than that.
     """
 
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    linked = on_link if on_link is not None else (lambda: None)
     try:
         _write_new(tmp, data, mode=mode | stat.S_IRUSR | stat.S_IWUSR)
         try:
@@ -174,8 +194,10 @@ def _publish_exclusive(
                     _rename_noreplace(tmp, path)
                 except FileExistsError:
                     return False
-        if on_link is not None:
-            on_link()
+                linked()
+        else:
+            linked()
+            tmp.unlink(missing_ok=True)
         os.chmod(path, mode)
         return True
     finally:
@@ -446,9 +468,9 @@ def _publish_dir_lock(path: Path) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _owned_dir_lock(lock_dir: Path) -> Iterator[None]:
+def _owned_dir_lock(lock_dir: Path) -> Iterator[str]:
     """Hold ``lock_dir``, published already owned, waiting for a live holder
-    and clearing one that died (see above)."""
+    and clearing one that died (see above); given our owner file's name."""
     while True:
         token = _acquire_owned_dir(lock_dir)
         if token is not None:
@@ -456,26 +478,39 @@ def _owned_dir_lock(lock_dir: Path) -> Iterator[None]:
         _break_stale_lock(lock_dir)
         time.sleep(0.01)
     try:
-        yield
+        yield token
     finally:
         _release_owned_dir(lock_dir, token)
 
 
 def _load(
-    path: Path, *, demo: bool | None = None, bind: _Bind | None = None
+    path: Path,
+    *,
+    demo: bool | None = None,
+    bind: _Bind | None = None,
+    pub: bool = False,
 ) -> Ed25519PrivateKey:
     """The key at ``path``, read from its resolved directory held open, so
     with ``demo`` its role record and the issuer archives in that directory,
     its parent and its grandparent are checked in the same directories the
     key came from, and with ``bind`` its role is bound there (given the key,
     the :class:`PinnedKeyDir` and the slot ``path`` is in, held open from
-    before the key is read), before the directories are let go."""
+    before the key is read), before the directories are let go. The key
+    file is found through that held slot: a key file in it is read from it,
+    and a symlink there is read as the slot links it now, so a slot swapped
+    meanwhile never pairs one slot's key with another's records. With
+    ``pub``, the public half is written into that slot too."""
+    path = Path(path)
     with contextlib.ExitStack() as stack:
-        slot_fd = None if bind is None else _hold_dir(stack, Path(path).parent)
+        slot_fd = None
+        if bind is not None or pub:
+            slot_fd = _hold_dir(stack, path.parent)
         try:
-            real = Path(path).resolve(strict=True)
-            pinned = stack.enter_context(PinnedKeyDir(real.parent))
-            data, _ = pinned.read_key(real.name)
+            real, held, expect = _key_in_slot(path, slot_fd)
+            pinned = stack.enter_context(
+                PinnedKeyDir(real.parent, dir_fd=slot_fd if held else None)
+            )
+            data, _ = pinned.read_key(real.name, expect=expect)
             loaded = serialization.load_pem_private_key(data, password=None)
             if not isinstance(loaded, Ed25519PrivateKey):
                 raise ValueError(f"execute-ref key is not Ed25519: {path}")
@@ -485,7 +520,60 @@ def _load(
             raise ValueError(f"execute-ref key {path} cannot be read ({exc})") from exc
         if bind is not None:
             bind(loaded, pinned=pinned, slot_fd=slot_fd)
+        if pub:
+            _with_public_half(path.parent, loaded, dir_fd=slot_fd)
     return loaded
+
+
+def _key_in_slot(
+    path: Path, slot_fd: int | None
+) -> tuple[Path, bool, tuple[int, int] | None]:
+    """Where the key file ``path`` is, seen through its slot ``slot_fd``
+    held open: the file's resolved path; whether it is in that slot itself;
+    and, for a symlink there, the device and inode of the file it links to
+    now, which the file read must be. Without ``slot_fd``, by path."""
+    if slot_fd is None:
+        return path.resolve(strict=True), False, None
+    found = os.stat(path.name, dir_fd=slot_fd, follow_symlinks=False)
+    here = _held_path(slot_fd, path.parent.resolve())
+    if not stat.S_ISLNK(found.st_mode):
+        return here / path.name, True, None
+    target = os.stat(path.name, dir_fd=slot_fd)
+    link = os.readlink(path.name, dir_fd=slot_fd)
+    real = (here / link).resolve(strict=True)
+    return real, False, (target.st_dev, target.st_ino)
+
+
+def _held_path(fd: int, guess: Path) -> Path:
+    """``guess`` while it still names the open directory ``fd``; otherwise
+    where ``fd`` is now, where the OS can tell (else ``guess``)."""
+    try:
+        if os.path.samestat(os.stat(guess), os.fstat(fd)):
+            return guess
+    except OSError:
+        pass
+    return _fd_path(fd) or guess
+
+
+def _fd_path(fd: int) -> Path | None:
+    """The path of the open directory ``fd`` now, where the OS can tell."""
+    try:
+        if sys.platform == "darwin":
+            import fcntl
+
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        if sys.platform.startswith("linux"):
+            return Path(os.readlink(f"/proc/self/fd/{fd}"))
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+class HardLinkedKey(OSError):
+    """A private key file with more than one link: a link in another
+    directory, which no directory lists, could be bound to the other role
+    there, so the key is refused, as OpenSSH refuses one."""
 
 
 class NotRegularFile(OSError):
@@ -505,16 +593,21 @@ def _read_regular(
     *,
     dir_fd: int | None = None,
     check_mode: Callable[[int], None] | None = None,
+    check_stat: Callable[[os.stat_result], None] | None = None,
 ) -> tuple[bytes, int]:
     """The bytes and mode of the regular file at ``path``. Its ``fstat`` is
     taken before anything is read: a directory, FIFO or device raises
     :class:`NotRegularFile` at once, a symlink there raises ``OSError``, and
-    ``check_mode`` sees the mode before the first byte is read."""
+    ``check_stat`` sees the ``fstat`` and ``check_mode`` the mode before the
+    first byte is read."""
     fd = os.open(path, _READ_FLAGS, dir_fd=dir_fd)
     try:
-        mode = os.fstat(fd).st_mode
+        st = os.fstat(fd)
+        mode = st.st_mode
         if not stat.S_ISREG(mode):
             raise NotRegularFile(errno.EINVAL, "not a regular file", str(path))
+        if check_stat is not None:
+            check_stat(st)
         if check_mode is not None:
             check_mode(mode)
         chunks = []
@@ -548,8 +641,10 @@ class PinnedKeyDir:
     Where the OS has no directory descriptors, or cannot open one, each is
     read by path instead."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, dir_fd: int | None = None) -> None:
         self.directory = Path(directory)
+        #: An open descriptor of ``directory`` to hold (a copy of) instead.
+        self._seed = dir_fd
         parent = self.directory.parent
         self.levels = (self.directory, parent, parent.parent)
         self.fds: tuple[int, ...] | None = None
@@ -561,7 +656,10 @@ class PinnedKeyDir:
             return self
         fds: list[int] = []
         try:
-            fds.append(_open_dir(self.directory))
+            if self._seed is not None:
+                fds.append(os.dup(self._seed))
+            else:
+                fds.append(_open_dir(self.directory))
             for _ in range(2):
                 fds.append(_open_dir("..", dir_fd=fds[-1]))
         except PermissionError:
@@ -592,14 +690,31 @@ class PinnedKeyDir:
         return self.fds[0] if self.fds else None
 
     def read_key(
-        self, name: str, *, check_mode: Callable[[int], None] | None = None
+        self,
+        name: str,
+        *,
+        check_mode: Callable[[int], None] | None = None,
+        expect: tuple[int, int] | None = None,
     ) -> tuple[bytes, int]:
-        """The key file ``name`` in the directory, and its mode, which
-        ``check_mode`` sees before any of it is read."""
+        """The private key file ``name`` in the directory, and its mode,
+        which ``check_mode`` sees before any of it is read. A file with
+        another link raises :class:`HardLinkedKey`; one that is not the file
+        ``expect`` (device, inode) names, ``OSError``."""
         self.key_name = name
+
+        def check(st: os.stat_result) -> None:
+            if expect is not None and (st.st_dev, st.st_ino) != expect:
+                raise OSError(errno.ESTALE, "key file replaced meanwhile", name)
+            if sys.platform != "win32" and st.st_nlink > 1:
+                raise HardLinkedKey(
+                    errno.EMLINK, "private key file has another hard link", name
+                )
+            if check_mode is not None:
+                check_mode(st.st_mode)
+
         if self.fds is None:
-            return _read_regular(self.directory / name, check_mode=check_mode)
-        return _read_regular(name, dir_fd=self.fds[0], check_mode=check_mode)
+            return _read_regular(self.directory / name, check_stat=check)
+        return _read_regular(name, dir_fd=self.fds[0], check_stat=check)
 
     def check_role(
         self, key: Ed25519PrivateKey | Ed25519PublicKey, *, demo: bool
@@ -614,11 +729,9 @@ class PinnedKeyDir:
             )
             return
         public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
-        for name in _role_names(self.key_name, public):
-            where = self.directory / name
-            role = _role_bytes(where, self.fds[0])
-            if role is not None:
-                check_role_slot(public, where, demo=demo, data=role)
+        _check_role_records(
+            public, self.directory, self.key_name, demo=demo, dir_fd=self.fds[0]
+        )
         fingerprint = fingerprint_of(public)
         for fd, data_dir in zip(self.fds, self.levels):
             data = _read_issuer_at(fd, data_dir, fingerprint)
@@ -916,6 +1029,67 @@ def _role_names(
     return tuple(dict.fromkeys((_ROLE_NAME, _key_record_name(key), *legacy)))
 
 
+def _check_role_records(
+    public: Ed25519PublicKey,
+    directory: Path,
+    pem_name: str,
+    *,
+    demo: bool,
+    dir_fd: int | None = None,
+) -> None:
+    """Refuse ``public`` for this role by the role records in ``directory``
+    (read by name in ``dir_fd``, where given). Those :func:`_role_names`
+    names for the key file ``pem_name``, and for each name the directory
+    lists for that same file (another case of it), are checked as
+    :func:`check_role_slot` checks them. Every other record there was named
+    for some key file by an earlier version, whatever that file is called
+    now: one that reads cleanly and records this key with the other role
+    is refused too; one that cannot be read may be any other file's, and
+    is left to it. A directory that cannot be listed is read by name."""
+    try:
+        entries = os.listdir(directory if dir_fd is None else dir_fd)
+    except OSError:
+        entries = []
+    names = list(_role_names(pem_name, public))
+    if pem_name != _KEY_NAME:
+        folded = pem_name.casefold()
+        for entry in entries:
+            if entry != pem_name and entry.casefold() == folded:
+                if _same_file(directory, entry, pem_name, dir_fd):
+                    names.extend(_role_names(entry, public))
+    names = list(dict.fromkeys(names))
+    for name in names:
+        where = directory / name
+        data = _role_bytes(where, dir_fd)
+        if data is not None:
+            check_role_slot(public, where, demo=demo, data=data)
+    public_raw = _public_raw(public)
+    for entry in entries:
+        if not entry.endswith(".role.json") or entry in names:
+            continue
+        where = directory / entry
+        try:
+            data = _role_bytes(where, dir_fd)
+            recorded = None if data is None else _read_role_record(where, data)
+        except ValueError:
+            continue
+        if recorded is not None and recorded[0] == public_raw:
+            _check_role_record(where, public_raw, demo=demo, data=data)
+
+
+def _same_file(directory: Path, one: str, other: str, dir_fd: int | None) -> bool:
+    """Whether the names ``one`` and ``other`` in ``directory`` (or the open
+    directory ``dir_fd``) are one file."""
+    try:
+        if dir_fd is None:
+            return os.path.samefile(directory / one, directory / other)
+        return os.path.samestat(
+            os.stat(one, dir_fd=dir_fd), os.stat(other, dir_fd=dir_fd)
+        )
+    except OSError:
+        return False
+
+
 def role_record_name(pem_name: str, key: Ed25519PrivateKey | Ed25519PublicKey) -> str:
     """The role record bound for ``key`` in the key file ``pem_name``:
     ``ed25519.pem`` keeps ``ed25519.role.json``; any other key file has one
@@ -998,19 +1172,8 @@ def _publish_exclusive_at(
     ``dir_fd``. Where it cannot hard-link, the record is renamed into place
     without replacing anything, by name in the same directory."""
     tmp = f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(tmp, dir_fd=dir_fd)  # a temp a crashed caller left behind
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, 0o600, dir_fd=dir_fd)
     try:
-        try:
-            os.fchmod(fd, mode)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view) :]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _write_new_at(tmp, data, mode=mode, dir_fd=dir_fd)
         try:
             os.link(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except FileExistsError:
@@ -1023,6 +1186,33 @@ def _publish_exclusive_at(
         if on_link is not None:
             on_link()
         return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dir_fd)
+
+
+def _write_new_at(name: str, data: bytes, *, mode: int, dir_fd: int) -> None:
+    """:func:`_write_new` by ``name`` in the open directory ``dir_fd``."""
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=dir_fd)  # a temp a crashed caller left behind
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_at(name: str, data: bytes, *, mode: int, dir_fd: int) -> None:
+    """Replace ``name`` in the open directory ``dir_fd`` with ``data``."""
+    tmp = f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        _write_new_at(tmp, data, mode=mode, dir_fd=dir_fd)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp, dir_fd=dir_fd)
@@ -1147,13 +1337,7 @@ def bind_key_role(
     # ``ed25519.pem`` linked into another data dir's ``keys``, has that data
     # dir's other slot beside it too (``alias/keys`` or ``alias/keys/
     # ed25519.pem`` linked into ``worker/demo/keys`` checks ``worker/keys``).
-    physical = (one.parent for one in (slot, pem_dir) if one.name == "keys")
-    data_dirs = (*spellings, *physical)
-    others: list[Path] = []
-    for one in dict.fromkeys(data_dirs):
-        others.append(key_dir(one / DEMO_KEY_DIR))
-        if one.name == DEMO_KEY_DIR:
-            others.append(key_dir(one.parent))
+    others = _physical_siblings(spellings, (slot, pem_dir))
     # The key file's own record wherever it is a different record from the
     # slot's (a key read through a symlink, or an ``ed25519.pem`` aliasing
     # another file beside it), written through the directory it was read
@@ -1173,6 +1357,36 @@ def bind_key_role(
             checked=(key_dir(spellings[0]), *others, *extra_key_dirs),
             pinned=pinned,
         )
+
+
+def _physical_siblings(
+    data_dirs: Iterable[Path], key_dirs: Iterable[Path] = ()
+) -> list[Path]:
+    """The other role's key slot beside each of ``data_dirs``, and beside
+    the data dir of each of ``key_dirs`` that is a ``keys``: ``demo/keys``
+    under a data dir, and ``keys`` beside one that is a ``demo``. A name
+    spelled in another case is that name wherever it is the same directory
+    (a volume that folds case)."""
+    homes = (*data_dirs, *(one.parent for one in key_dirs if _named(one, "keys")))
+    others: list[Path] = []
+    for one in dict.fromkeys(homes):
+        others.append(key_dir(one / DEMO_KEY_DIR))
+        if _named(one, DEMO_KEY_DIR):
+            others.append(key_dir(one.parent))
+    return others
+
+
+def _named(directory: Path, name: str) -> bool:
+    """Whether ``directory`` is its parent's ``name``: so spelled, or
+    spelled in another case and the same directory."""
+    if directory.name == name:
+        return True
+    if directory.name.casefold() != name.casefold():
+        return False
+    try:
+        return os.path.samefile(directory, directory.parent / name)
+    except OSError:
+        return False
 
 
 def _hold_dir(stack: contextlib.ExitStack, directory: Path) -> int | None:
@@ -1225,24 +1439,38 @@ def _bind_records(
                 _check_role_record(path, public_raw, demo=demo, data=data)
         return missing
 
-    if not unwritten():
-        return
     # Every data dir whose slot is written or checked is locked, so two
     # binders whose slots see each other always share a lock, whatever
     # their directories are named; one not created yet holds no key. So is
     # the key file's directory wherever a record can be written there, so
-    # no binder relies on a record another may still remove.
-    lock_dirs = [slot.parent, *(one.parent for one in checked if one.is_dir())]
-    if pem_dir != slot and os.access(pem_dir, os.W_OK):
-        lock_dirs.append(pem_dir)
+    # no binder relies on a record another may still remove. The slot's
+    # home and the key file's directory are locked through the directories
+    # held open, where records are written, however they are renamed.
     created: list[tuple[Path, int | None]] = []
     publish = functools.partial(
         _publish_role_record, key=key, demo=demo, created=created
     )
     slot.parent.mkdir(parents=True, exist_ok=True)  # the home written to
-    with _role_locks(one.resolve() for one in lock_dirs):
+    with contextlib.ExitStack() as stack:
+        lock_dirs = [
+            (slot.parent, _hold_parent(stack, slot_fd)),
+            *((one.parent, None) for one in checked if one.is_dir()),
+        ]
+        if pem_dir != slot and _writable(pem_dir, pinned_fd):
+            lock_dirs.append((pem_dir, pinned_fd))
         try:
-            for path, fd in unwritten():
+            stack.enter_context(_role_locks(lock_dirs))
+        except OSError:
+            # A home no binder can lock (read-only) is only ever read: its
+            # records are all there, or the key is refused.
+            if not unwritten():
+                return
+            raise
+        # Read under the locks, so no binder relies on a record another
+        # binder has published but may still remove.
+        missing = unwritten()
+        try:
+            for path, fd in missing:
                 if path.parent == slot:
                     publish(path, dir_fd=fd)
                     continue
@@ -1260,25 +1488,69 @@ def _bind_records(
             raise
 
 
+def _hold_parent(stack: contextlib.ExitStack, fd: int | None) -> int | None:
+    """The parent of the open directory ``fd``, held open until ``stack``
+    closes; ``None`` where there is none to hold."""
+    if fd is None or not _LINK_AT:
+        return None
+    try:
+        parent = _open_dir("..", dir_fd=fd)
+    except OSError:
+        return None
+    stack.callback(os.close, parent)
+    return parent
+
+
+def _writable(directory: Path, dir_fd: int | None) -> bool:
+    """Whether a file can be created in ``directory`` (the open directory
+    ``dir_fd``, where given)."""
+    if dir_fd is not None and os.access in os.supports_dir_fd:
+        return os.access(".", os.W_OK, dir_fd=dir_fd)
+    return os.access(directory, os.W_OK)
+
+
 @contextlib.contextmanager
-def _role_locks(homes: Iterable[Path]) -> Iterator[None]:
+def _role_locks(homes: Iterable[tuple[Path, int | None]]) -> Iterator[None]:
     """Hold each directory's role lock once, in one order, so binders never
     deadlock: two spellings of one directory (another case, a symlink) are
-    one directory, by its device and inode."""
-    unique: dict[tuple[object, ...], Path] = {}
-    for home in homes:
-        unique.setdefault(_dir_identity(home), home)
+    one directory, by its device and inode. A directory given with its
+    open descriptor is locked there (:func:`_held_role_lock`)."""
+    unique: dict[tuple[object, ...], tuple[Path, int | None]] = {}
+    for home, fd in homes:
+        home = home.resolve()
+        unique.setdefault(_dir_identity(home, fd), (home, fd))
     with contextlib.ExitStack() as stack:
-        for _, home in sorted(unique.items(), key=lambda item: str(item[0])):
-            stack.enter_context(_owned_dir_lock(home / _ROLE_LOCK_NAME))
+        for _, (home, fd) in sorted(unique.items(), key=lambda item: str(item[0])):
+            stack.enter_context(_held_role_lock(home, fd))
         yield
 
 
-def _dir_identity(directory: Path) -> tuple[object, ...]:
-    """The directory ``directory`` names, by device and inode; by its
-    resolved, case-folded path where it cannot be read or has no inode."""
+#: Attempts to take a role lock inside a held directory that keeps moving.
+_HELD_LOCK_TRIES = 5
+
+
+@contextlib.contextmanager
+def _held_role_lock(home: Path, dir_fd: int | None) -> Iterator[None]:
+    """Hold the role lock in ``home``; with ``dir_fd``, in that open
+    directory however it is renamed. The lock is taken where the directory
+    is now, and held only once our owner token reads back through
+    ``dir_fd``: the lock lives inside the directory, so it moves with it
+    from then on. A directory that keeps moving is refused."""
+    for _ in range(_HELD_LOCK_TRIES):
+        where = home if dir_fd is None else _held_path(dir_fd, home)
+        with _owned_dir_lock(where / _ROLE_LOCK_NAME) as token:
+            if dir_fd is None or _lexists_at(f"{_ROLE_LOCK_NAME}/{token}", dir_fd):
+                yield
+                return
+    raise ValueError(f"{home} kept moving while a key role was bound in it")
+
+
+def _dir_identity(directory: Path, fd: int | None = None) -> tuple[object, ...]:
+    """The directory ``directory`` (the open directory ``fd``, where given)
+    names, by device and inode; by its resolved, case-folded path where it
+    cannot be read or has no inode."""
     try:
-        st = os.stat(directory)
+        st = os.stat(directory) if fd is None else os.fstat(fd)
     except OSError:
         st = None
     if st is None or not st.st_ino:  # some file systems report no inode
@@ -1303,8 +1575,7 @@ def check_key_role(
     key, not this one. Each directory is checked as written and resolved,
     with the same ancestors on both sides of a symlink."""
     public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
-    for name in _role_names(pem_name, public):
-        check_role_slot(public, Path(key_dir).resolve() / name, demo=demo)
+    _check_role_records(public, Path(key_dir).resolve(), pem_name, demo=demo)
     fingerprint = fingerprint_of(public)
     dirs = (
         *(p for d in _spellings(key_dir) for p in (d, d.parent, d.parent.parent)),

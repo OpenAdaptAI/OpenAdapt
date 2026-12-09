@@ -228,17 +228,28 @@ def _check_role(
     writing nothing, so a key file in a read-only directory still opens.
     Each of ``key_dirs`` (a directory and the key file's name in it, whose
     own role record is read beside the directory's) is checked as a
-    generated key's directory would be, and so are the Seal home's own and demo key directories, whatever
-    the source: the demo key provisioned again as a file or keychain item,
-    or a key the home binds as demo, is refused."""
+    generated key's directory would be, and so is the other role's slot
+    beside each that is a ``keys`` (``worker/keys`` for a key file in
+    ``worker/demo/keys``), as a generated key's bind checks it. So are the
+    Seal home's own and demo key directories, whatever the source: the demo
+    key provisioned again as a file or keychain item, or a key the home
+    binds as demo, is refused."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    from openadapt_flow.execute.keys import _KEY_NAME, check_key_role
+    from openadapt_flow.execute.keys import (
+        _KEY_NAME,
+        _physical_siblings,
+        check_key_role,
+    )
 
     home_dirs = tuple((one, _KEY_NAME) for one in _home_key_dirs(home))
     try:
+        siblings = _physical_siblings((), (one for one, _ in key_dirs))
+        sibling_dirs = tuple((one, _KEY_NAME) for one in siblings)
         public = Ed25519PublicKey.from_public_bytes(signer.public_raw())
-        for directory, pem_name in dict.fromkeys((*key_dirs, *home_dirs)):
+        for directory, pem_name in dict.fromkeys(
+            (*key_dirs, *sibling_dirs, *home_dirs)
+        ):
             check_key_role(public, demo=False, key_dir=directory, pem_name=pem_name)
     except (OSError, ValueError) as exc:
         raise KeyUnavailable("key_role_conflict", str(exc)) from exc
@@ -263,7 +274,11 @@ def _file_signer(path: Path, env: Mapping[str, str], *, label: str) -> SealSigne
     another's records."""
     from cryptography.hazmat.primitives import serialization
 
-    from openadapt_flow.execute.keys import NotRegularFile, PinnedKeyDir
+    from openadapt_flow.execute.keys import (
+        HardLinkedKey,
+        NotRegularFile,
+        PinnedKeyDir,
+    )
 
     unreadable = f"{label} is not a readable PEM private key"
     try:
@@ -272,6 +287,8 @@ def _file_signer(path: Path, env: Mapping[str, str], *, label: str) -> SealSigne
                 data, _ = pinned.read_key(
                     path.name, check_mode=lambda mode: _check_file_mode(label, mode)
                 )
+            except HardLinkedKey as exc:  # a link elsewhere may hold another role
+                raise KeyUnavailable("key_role_conflict", f"{label}: {exc}") from exc
             except (FileNotFoundError, NotADirectoryError, NotRegularFile) as exc:
                 raise KeyUnavailable(
                     "key_unavailable", f"no key file at {label}"
