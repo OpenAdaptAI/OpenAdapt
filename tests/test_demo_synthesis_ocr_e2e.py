@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import io
 import json
 import re
 import threading
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2741,6 +2743,128 @@ def test_an_ocr_region_label_whose_punctuation_changes_is_never_pressed(
         assert page.evaluate("window.nexts") == 0
     finally:
         context.close()
+
+
+# --- Codex R20: an unlabeled control in a region, checked by its shape -------
+
+#: A triangle (Copy's icon) and a circle: no text for OCR to read.
+_TRIANGLE_ICON = (
+    '<svg width="22" height="22"><path d="M2 20 L11 2 L20 20 Z" fill="#000"/></svg>'
+)
+_CIRCLE_ICON = (
+    '<svg width="22" height="22"><circle cx="11" cy="11" r="9" fill="#000"/></svg>'
+)
+
+
+def _unlabeled_copy_page(hover_js: str, decoy: bool) -> str:
+    """The hover notes page, its Copy an unlabeled icon button; ``decoy``
+    puts another unlabeled button, a circle, under it."""
+    under = (
+        '<button class="btn" id="decoy" style="left:20px;top:250px;width:80px;'
+        f'height:36px" onclick="window.decoys++">{_CIRCLE_ICON}</button>'
+        if decoy
+        else ""
+    )
+    return (
+        _HOVER_NOTES_PAGE.replace("</style>", "#copy:hover{background:#e3e9f5}</style>")
+        .replace(
+            '<button class="btn" style="left:20px;top:250px"',
+            f'{under}<button class="btn" id="copy" style="left:20px;top:250px;'
+            'width:80px;height:36px;z-index:1"',
+        )
+        .replace(">Copy</button>", f">{_TRIANGLE_ICON}</button>")
+        .replace(
+            "document.getElementById('next').onpointerenter = () => {"
+            " if (!entered) { entered = true; show(2); } };",
+            f"window.decoys = 0; {hover_js}",
+        )
+    )
+
+
+def _unlabeled_copy_catalog() -> Any:
+    import dataclasses
+
+    cat = pixel_catalog()
+    copy = dataclasses.replace(cat.anchors["note_copy"], selector="region:15,245,90,45")
+    return dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+
+
+def test_an_unlabeled_ocr_region_copy_moved_aside_on_hover_is_never_pressed(
+    env: Env,
+) -> None:
+    # Copy, an icon with no text, moves aside as the pointer reaches it,
+    # uncovering another unlabeled button: no words before, none after.
+    body = _unlabeled_copy_page(
+        "document.getElementById('copy').onpointerenter ="
+        " e => { e.target.style.top = '320px'; };",
+        decoy=True,
+    )
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, _unlabeled_copy_catalog())
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.decoys") == 0
+    finally:
+        context.close()
+
+
+def test_an_unlabeled_ocr_region_copy_that_stays_put_is_pressed(env: Env) -> None:
+    # The icon button only tints as the pointer reaches it.
+    body = _unlabeled_copy_page("", decoy=False)
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        _page, kernel = _ocr_hover_kernel(context, body, _unlabeled_copy_catalog())
+        notes = _collect_ocr_notes(kernel)
+        assert [n["text"] for n in notes] == [
+            "Pressure ulcer reviewed.",
+            "Wound dressing changed.",
+            "Discharge plan agreed.",
+        ]
+    finally:
+        context.close()
+
+
+def _icon_png(draw: Callable[[Any], None], fill: int = 0xF2) -> bytes:
+    from PIL import Image, ImageDraw
+
+    img = Image.new("L", (120, 80), 0xFF)
+    pen = ImageDraw.Draw(img)
+    pen.rectangle((20, 22, 100, 58), fill=fill, outline=0x77)
+    draw(pen)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _squares(pen: Any) -> None:
+    pen.rectangle((50, 30, 62, 42), outline=0, width=2)
+    pen.rectangle((56, 36, 68, 48), outline=0, width=2)
+
+
+def test_the_press_point_shape_survives_a_hover_tint_but_not_another_control() -> None:
+    from openadapt.demo_synthesis_pixel import _press_shape, _same_press_shape
+
+    at = (60, 40)
+    before = _press_shape(_icon_png(_squares), at)
+    assert before is not None
+    # Tinted on hover: the same edges.
+    assert _same_press_shape(before, _press_shape(_icon_png(_squares, 0xE0), at))
+    # Another button there: a circle, or the squares moved aside.
+    circle = _icon_png(lambda pen: pen.ellipse((50, 30, 70, 50), fill=0))
+    assert not _same_press_shape(before, _press_shape(circle, at))
+    assert not _same_press_shape(before, _press_shape(_icon_png(lambda pen: None), at))
+    # A flat patch has no shape to check by.
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("L", (120, 80), 0xFF).save(buf, format="PNG")
+    assert _press_shape(buf.getvalue(), at) is None
 
 
 class _NoInPlaceScreen(pixel.PlaywrightPixelScreen):

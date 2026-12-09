@@ -2810,6 +2810,9 @@ class PlaywrightAnchorKernel:
         self._commit_writes: set[int] = set()
         self._answered_writes: list[Any] = []
         self._watch_writes = False
+        #: A committing step's write, checked and not yet counted: counted
+        #: once, by :meth:`_count_commit`, just before the press.
+        self._commit_pending = False
         self._last_reads: dict[str, list[str]] = {}
         self._pre_commit_reads: dict[str, list[str]] = {}
         self._pre_commit_lines: set[str] = set()
@@ -3190,13 +3193,17 @@ class PlaywrightAnchorKernel:
         settle: bool = False,
         anchor_id: str | None = None,
         check: Callable[[], Any] | None = None,
+        count_at_press: bool = False,
     ) -> Any:
         """Run one UI step between dialog checks.
 
         ``check`` runs once the dialogs before the step are answered, after
         ``before_commit`` and just before any write is counted: one that
         halts (the control disabled meanwhile) leaves ``commits_sent`` as
-        it was.
+        it was. With ``count_at_press`` the write is counted by ``action``
+        itself (:meth:`_count_commit`), after its own last check and just
+        before the press: a control disabled between the two checks halts
+        with nothing counted.
         """
 
         def run() -> Any:
@@ -3212,18 +3219,17 @@ class PlaywrightAnchorKernel:
                     self.before_commit()
             if check is not None:
                 check()
-            if commits:
-                self.commits_sent += 1
-                self.reads_since_commit.clear()
-                self.fresh_reads_since_commit.clear()
-                # Requests sent while the control is looked up or hovered
-                # are not the click's: the watch starts in ``_click_now``.
-                self._arm_commit_watch()
-                self._watch_writes = False
-            result = action()
+            sent = self.commits_sent
+            self._commit_pending = commits
+            try:
+                if not count_at_press:
+                    self._count_commit()
+                result = action()
+            finally:
+                self._commit_pending = False
             if settle:
                 self.settle()
-            if commits:
+            if self.commits_sent > sent:
                 self.settle_writes()
             return result
 
@@ -3238,6 +3244,20 @@ class PlaywrightAnchorKernel:
         )
         self._halt_if_refused(before)
         return result
+
+    def _count_commit(self) -> None:
+        """Count the committing step's write as sent (once; nothing for a
+        step that commits nothing)."""
+        if not self._commit_pending:
+            return
+        self._commit_pending = False
+        self.commits_sent += 1
+        self.reads_since_commit.clear()
+        self.fresh_reads_since_commit.clear()
+        # Requests sent while the control is looked up or hovered are not
+        # the click's: the watch starts in ``_click_now``.
+        self._arm_commit_watch()
+        self._watch_writes = False
 
     def _arm_commit_watch(self) -> None:
         """From here on, write requests belong to the committing click."""
@@ -3880,6 +3900,18 @@ _LOOK_JS = (
     }
     return out;
   };
+  // Text as layout spaces it in style s: where white-space collapses
+  // (normal, nowrap, pre-line), a run of spaces and tabs shows as one space,
+  // word-spaced once ("In  Error" shows "In Error"); pre-line keeps its
+  // line breaks, the others show one as a space.
+  const collapsed = (text, s) => {
+    const how = s.whiteSpaceCollapse;
+    const lines = how ? how === 'preserve-breaks' : s.whiteSpace === 'pre-line';
+    if (how ? !['collapse', 'preserve-breaks'].includes(how)
+      : !['normal', 'nowrap', 'pre-line'].includes(s.whiteSpace)) return text;
+    return lines ? text.replace(/[ \t]*\n[ \t]*/g, '\n').replace(/[ \t]+/g, ' ')
+      : text.replace(/[ \t\n\r\f]+/g, ' ');
+  };
   // Each character's advance on screen (scaled by sx) in style s: as its
   // font draws it, with s's letter-spacing after every character and its
   // word-spacing after every space, as layout spaces them.
@@ -3897,7 +3929,8 @@ _LOOK_JS = (
     const s = getComputedStyle(el, which);
     const c = s.content;
     if (!c || c === 'none' || c === 'normal' || s.display === 'none') return 0;
-    const text = transformed(contentText(el, c), s.textTransform, '', langOf(el));
+    const text = transformed(collapsed(contentText(el, c), s), s.textTransform, '',
+      langOf(el));
     return glyphWidths(text, s, sx).reduce((u, v) => u + v, 0);
   };
   // The 2D map from a generated box's own axes (origin at its top left) to
@@ -4016,25 +4049,81 @@ _LOOK_JS = (
     // Pushed along the way the text runs when set after what is found, back
     // against it when set before.
     x += (after ? 1 : -1) * (leftward ? -shift : shift);
-    if (!/^inline/.test(ps.display) && !['absolute', 'fixed'].includes(ps.position)) {
-      // A block-level box (block, flex, grid, table...) starts a line of its
-      // own at the content's start edge: before the content for ::before,
-      // below what precedes it for ::after.
-      const padS = parseFloat(leftward ? bs.paddingRight : bs.paddingLeft) || 0;
-      x = leftward ? bb.right - (box.offsetWidth - box.clientLeft - box.clientWidth + padS) * sx
-        : bb.left + (box.clientLeft + padS) * sx;
-      top = bb.top + (box.clientTop + (parseFloat(bs.paddingTop) || 0)) * sx;
-      for (let k = at - 1; which === '::after' && k >= 0; k--) {
-        const q = rectsOf(order[k], true).pop();
-        if (q) { top = q.bottom; break; }
-      }
-      bottom = top + (parseFloat(ps.lineHeight) || 1.2 * parseFloat(ps.fontSize)) * sx;
-      [after, shift] = [true, 0];
-    }
     const widths = glyphWidths(text, ps, sx);
     const total = widths.reduce((u, v) => u + v, 0);
-    let pos = after ? x : leftward ? x + total : x - total;
-    if (flow) return {pos, top, bottom, leftward, widths};
+    // A box (any display but inline) has a size of its own: its width and
+    // height as layout resolved them, else its text's, with its padding and
+    // border, which set its text in from its edges. Inline text is its own
+    // extent.
+    const boxy = ps.display !== 'inline';
+    const num = v => parseFloat(v) || 0;
+    const inset = k => (boxy ? num(ps[`padding${k}`]) + num(ps[`border${k}Width`]) : 0) * sx;
+    const [iL, iR, iT, iB] = ['Left', 'Right', 'Top', 'Bottom'].map(inset);
+    const size = (v, inner, a, b) => {
+      if (!boxy || !/px$/.test(v)) return inner + a + b;
+      return ps.boxSizing === 'border-box' ? Math.max(parseFloat(v) * sx, a + b)
+        : parseFloat(v) * sx + a + b;
+    };
+    const BW = size(ps.width, total, iL, iR);
+    // The box's left edge on screen, once it is known.
+    let boxLeft = null;
+    if (!/^inline/.test(ps.display) && !['absolute', 'fixed'].includes(ps.position)) {
+      // A block-level box (block, flex, grid, table, a float...) starts a
+      // line of its own at the content's start edge: before the content for
+      // ::before, below what precedes it for ::after. A float is set at the
+      // edge it floats to, level with what precedes it. In a flex row the
+      // box is the row's first or last item: an ::after is set after the
+      // item before it, the row's gap between (on the next line when a
+      // wrapping row has no room left). Where a grid of more than one
+      // column (or one flowing by columns) sets it, or a reversed column or
+      // wrap, is not worked out: Unreadable.
+      const cl0 = bb.left + (box.clientLeft + num(bs.paddingLeft)) * sx;
+      const cr0 = bb.right
+        - (box.offsetWidth - box.clientLeft - box.clientWidth + num(bs.paddingRight)) * sx;
+      top = bb.top + (box.clientTop + num(bs.paddingTop)) * sx;
+      let prev = null;
+      for (let k = at - 1; which === '::after' && k >= 0 && !prev; k--) {
+        prev = rectsOf(order[k], true).pop() || null;
+      }
+      const flex = /flex$/.test(bs.display), grid = /grid$/.test(bs.display);
+      if ((grid && (/column/.test(bs.gridAutoFlow)
+          || bs.gridTemplateColumns.trim().split(/\s+/).length > 1))
+          || (flex && (bs.flexDirection === 'column-reverse'
+            || bs.flexWrap === 'wrap-reverse'))) {
+        throw new Unreadable('generated box placed by a grid or reversed flex');
+      }
+      const float = {left: 'left', right: 'right', 'inline-start': leftward ? 'right' : 'left',
+        'inline-end': leftward ? 'left' : 'right'}[ps.float];
+      if (flex && /^row/.test(bs.flexDirection)) {
+        const back = leftward !== /reverse$/.test(bs.flexDirection);
+        const gap = num(bs.columnGap) * sx;
+        boxLeft = back ? cr0 - BW : cl0;
+        if (prev) {
+          const next = back ? prev.left - gap - BW : prev.right + gap;
+          if (bs.flexWrap === 'nowrap' || (back ? next >= cl0 : next + BW <= cr0)) {
+            boxLeft = next;
+          } else {
+            top = prev.bottom;
+          }
+        }
+      } else if (float) {
+        boxLeft = float === 'right' ? cr0 - BW : cl0;
+        if (prev) top = prev.top;
+      } else {
+        boxLeft = leftward ? cr0 - BW : cl0;
+        if (prev) top = prev.bottom;
+      }
+      bottom = top + (parseFloat(ps.lineHeight) || 1.2 * parseFloat(ps.fontSize)) * sx;
+    } else {
+      boxLeft = after === leftward ? x - BW : x;
+    }
+    // The text's line, inside the box's top border and padding.
+    const lineH = bottom - top;
+    const BH = size(ps.height, lineH, iT, iB);
+    const textPos = () => (leftward ? boxLeft + BW - iR : boxLeft + iL);
+    if (flow) {
+      return {pos: textPos(), top: top + iT, bottom: top + iT + lineH, leftward, widths};
+    }
     // Offsets are in el's box's own axes: a reflected box moves them back.
     const [ux, uy] = [(fx ? -1 : 1) * sx, (fy ? -1 : 1) * sx];
     const px = v => (v === 'auto' ? null : parseFloat(v) || 0);
@@ -4070,72 +4159,92 @@ _LOOK_JS = (
         [cl, ct] = [-scrollX, -scrollY];
       }
       const margin = side => (parseFloat(ps[`margin${side}`]) || 0) * sx;
-      const height = bottom - top;
       // Set by an offset, else left where layout put it (its static place).
       const lx = L !== null ? cl + L * sx + margin('Left')
-        : R !== null ? cl + cw - R * sx - margin('Right') - total : null;
-      if (lx !== null) pos = leftward ? lx + total : lx;
+        : R !== null ? cl + cw - R * sx - margin('Right') - BW : null;
+      if (lx !== null) boxLeft = lx;
       const ty = T !== null ? ct + T * sx + margin('Top')
-        : B !== null ? ct + ch - B * sx - margin('Bottom') - height : null;
-      if (ty !== null) [top, bottom] = [ty, ty + height];
+        : B !== null ? ct + ch - B * sx - margin('Bottom') - BH : null;
+      if (ty !== null) top = ty;
     }
-    pos += dx * ux;
-    [top, bottom] = [top + dy * uy, bottom + dy * uy];
+    boxLeft += dx * ux;
+    top += dy * uy;
+    const pos = textPos();
+    const [boxRight, boxBottom] = [boxLeft + BW, top + BH];
+    [top, bottom] = [top + iT, top + iT + lineH];
+    // A box that clips its own overflow keeps its text inside its padding
+    // box (width:0 keeps none), checked before its transform, which moves
+    // the clip with the text.
+    let ownClip = null;
+    if (boxy && (CLIPS.has(ps.overflowX) || CLIPS.has(ps.overflowY))) {
+      const b = k => num(ps[`border${k}Width`]) * sx;
+      const [cx, cy] = [CLIPS.has(ps.overflowX), CLIPS.has(ps.overflowY)];
+      ownClip = [cx ? boxLeft + b('Left') : -Infinity, cy ? boxBottom - BH + b('Top') : -Infinity,
+        cx ? boxRight - b('Right') : Infinity, cy ? boxBottom - b('Bottom') : Infinity];
+    }
     // A box (an inline box takes no transform) shows as its transform maps
-    // it: each character's box, its corners mapped in the box's own axes
-    // (reflected with its box, scaled as it is), is bounded on screen. One
-    // mapped to no width or height (scale(0)) shows nothing: gone.
+    // it, about its own border box (the reference of a percentage): each
+    // character's box, its corners mapped in the box's own axes (reflected
+    // with its box, scaled as it is), is bounded on screen. One mapped to
+    // no width or height (scale(0)), or onto a line (a singular matrix),
+    // shows nothing: gone.
     let map = null, gone = false;
-    if (ps.display !== 'inline') {
+    if (boxy) {
       const [L0, R0] = leftward ? [pos - total, pos] : [pos, pos + total];
-      const w = total / sx, h = (bottom - top) / sx;
-      const m = generatedTransform(ps, w, h);
-      const toOwn = (X, Y) => [fx ? (R0 - X) / sx : (X - L0) / sx,
-        fy ? (bottom - Y) / sx : (Y - top) / sx];
-      const toScreen = (u, v) => [fx ? R0 - u * sx : L0 + u * sx,
-        fy ? bottom - v * sx : top + v * sx];
+      const boxTop = boxBottom - BH;
+      const m = generatedTransform(ps, BW / sx, BH / sx);
+      const toOwn = (X, Y) => [fx ? (boxRight - X) / sx : (X - boxLeft) / sx,
+        fy ? (boxBottom - Y) / sx : (Y - boxTop) / sx];
+      const toScreen = (u, v) => [fx ? boxRight - u * sx : boxLeft + u * sx,
+        fy ? boxBottom - v * sx : boxTop + v * sx];
+      const project = (u, v) => {
+        const p = m.transformPoint(new DOMPoint(u, v));
+        return [p.x / (p.w || 1), p.y / (p.w || 1)];
+      };
       map = q => {
         const pts = [[q.left, q.top], [q.right, q.top], [q.left, q.bottom],
-          [q.right, q.bottom]].map(([X, Y]) => {
-          const p = m.transformPoint(new DOMPoint(...toOwn(X, Y)));
-          return toScreen(p.x / (p.w || 1), p.y / (p.w || 1));
-        });
+          [q.right, q.bottom]].map(([X, Y]) => toScreen(...project(...toOwn(X, Y))));
         const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
         return {left: Math.min(...xs), right: Math.max(...xs),
           top: Math.min(...ys), bottom: Math.max(...ys)};
       };
+      const [p0, p1, p2] = [project(0, 0), project(1, 0), project(0, 1)];
+      const area = Math.abs((p1[0] - p0[0]) * (p2[1] - p0[1])
+        - (p1[1] - p0[1]) * (p2[0] - p0[0]));
       const all = map({left: L0, right: R0, top, bottom});
-      gone = !(all.right - all.left > 1e-3 && all.bottom - all.top > 1e-3);
+      gone = area < 1e-6 || !(all.right - all.left > 1e-3 && all.bottom - all.top > 1e-3);
     }
-    return {pos, top, bottom, leftward, widths, map, gone};
+    return {pos, top, bottom, leftward, widths, map, gone, ownClip};
   };
   // The part of text, the ::before or ::after (style ps) of el, left inside
   // the clip around it (placeGenerated), as its transform shows it: el's
   // own clip as well when it has a box, in whose content it renders, but
   // for generated text set absolutely, which only a positioned box clips.
-  // Any display (inline, inline-block, block, flex, ...) is clipped, on a
-  // boxed el and on one with no box alike; sticky text is clipped where it
-  // sits. A character is kept as shownText keeps one. Text a transform maps
-  // to nothing (scale(0)) shows none. A float of a boxed el, whose place
-  // is not worked out here, is taken whole unless its transform hides it.
+  // Any display (inline, inline-block, block, flex, a float...) is clipped,
+  // on a boxed el and on one with no box alike, first by its own box when
+  // it clips its overflow; sticky text is clipped where it sits. A
+  // character is kept as shownText keeps one. Text a transform maps to
+  // nothing (scale(0), a singular matrix) shows none.
   const clippedGenerated = (el, which, text, ps) => {
     const own = getComputedStyle(el).display !== 'contents';
     const placed = ['absolute', 'fixed'].includes(ps.position);
     const at = placeGenerated(el, which, text, ps);
     if (at && at.gone) return '';
-    if (own && ps.float !== 'none') return text;
     const clip = clipBox(el, own, placed ? ps.position : null);
     const [l, t, r, b] = clip;
-    if ([l, t, r, b].every(v => Math.abs(v) === Infinity)) return text;
+    if (!(at && at.ownClip) && [l, t, r, b].every(v => Math.abs(v) === Infinity)) {
+      return text;
+    }
     if (!at) return text;
-    const {leftward, widths, top, bottom, map} = at;
+    const {leftward, widths, top, bottom, map, ownClip} = at;
     let pos = at.pos, out = '';
     [...text].forEach((ch, i) => {
       const [from, to] = leftward ? [pos - widths[i], pos] : [pos, pos + widths[i]];
       pos = leftward ? from : to;
       const q0 = {left: from, right: to, top, bottom};
       const q = map ? map(q0) : q0;
-      if (/\s/.test(ch) || (within(q, clip) && !ellipsized(q, clip))) out += ch;
+      if (/\s/.test(ch) || ((!ownClip || within(q0, ownClip)) && within(q, clip)
+          && !ellipsized(q, clip))) out += ch;
     });
     return out;
   };
@@ -4157,14 +4266,13 @@ _LOOK_JS = (
         const c = ps.content;
         if (!c || c === 'none' || c === 'normal' || ps.display === 'none'
             || ps.float !== 'none' || ['absolute', 'fixed'].includes(ps.position)) continue;
-        let text;
+        let at;
         try {
-          text = contentText(el, c);
+          at = placeGenerated(el, which, collapsed(contentText(el, c), ps), ps, true);
         } catch (e) {
           if (e instanceof Unreadable) continue;
           throw e;
         }
-        const at = placeGenerated(el, which, text, ps, true);
         if (!at) continue;
         const total = at.widths.reduce((u, v) => u + v, 0);
         const [left, right] = at.leftward ? [at.pos - total, at.pos] : [at.pos, at.pos + total];
@@ -4179,7 +4287,8 @@ _LOOK_JS = (
     const c = s.content;
     if (!c || c === 'none' || c === 'normal' || s.display === 'none'
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
-    const text = transformed(contentText(el, c), s.textTransform, before, langOf(el));
+    const text = transformed(collapsed(contentText(el, c), s), s.textTransform, before,
+      langOf(el));
     return which === '::before' || which === '::after'
       ? clippedGenerated(el, which, text, s) : text;
   };
@@ -4878,10 +4987,12 @@ class _PlaywrightPager:
     ) -> None:
         """Press where the pointer rests, on the anchor, without moving it:
         moving it away and back would bring it onto the control again,
-        unchecked. Writes are watched from the press itself."""
+        unchecked. The write is counted, and watched, from the press itself,
+        once the last check passed."""
         k = self.k
         self._still_under(anchor_id, point, disabled)
         if k.catalog.spec(anchor_id).commits:
+            k._count_commit()
             k._arm_commit_watch()
         k.page.mouse.down()
         k.page.mouse.up()
@@ -4908,7 +5019,13 @@ class _PlaywrightPager:
 
         # The copy control goes through the same write fence as any other
         # control the catalog marks as committing.
-        self.k._step(click, settle=True, anchor_id=anchor, check=check)
+        self.k._step(
+            click,
+            settle=True,
+            anchor_id=anchor,
+            check=check,
+            count_at_press=point is not None,
+        )
         return str(page.evaluate("() => navigator.clipboard.readText()"))
 
     def point_at_body(self) -> None:
@@ -5016,6 +5133,7 @@ class _PlaywrightPager:
             settle=True,
             anchor_id=anchor,
             check=check,
+            count_at_press=True,
         )
 
     def wait(self, seconds: float) -> None:

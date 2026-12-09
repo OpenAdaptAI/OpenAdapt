@@ -3950,6 +3950,58 @@ def test_a_copy_disabled_before_the_commit_is_counted_halts_with_none_sent(
         context.close()
 
 
+def test_a_copy_disabled_between_its_press_checks_halts_with_none_sent(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.downs = 0; document.getElementById('copy')"
+        ".addEventListener('pointerdown', () => { window.downs++; });",
+    )
+    real = _PlaywrightPager._press_in_place
+
+    def disabled_first(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Copy passed the step's check; it is disabled before the press.
+        self.k.page.evaluate("document.getElementById('copy').disabled = true")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(_PlaywrightPager, "_press_in_place", disabled_first)
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.downs") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("spaces", [" ", "  "], ids=["one-space", "two-spaces"])
+def test_a_generated_status_whose_spaces_collapse_is_read_as_shown(
+    env: Env, spaces: str
+) -> None:
+    # Layout collapses the two spaces to one, word-spaced once: both show
+    # "In Error" whole, and the note is skipped either way.
+    site = _status_site(
+        f'<style>#status::after{{content:"In{spaces}Error";word-spacing:4ch}}'
+        '</style><span id="status" style="display:inline-block;'
+        "font-family:monospace;width:14ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top"></span>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
 def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
     env: Env,
 ) -> None:
@@ -4011,6 +4063,30 @@ def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
         # An inline-block ::after flattened to no height.
         '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
         'transform:scaleY(0)}</style><span class="h">Other | </span>',
+        # A float of a boxed el moved past its clip by a transform.
+        '<style>.h::after{content:"Rivera, Ana";float:right;'
+        'transform:translateX(500px)}</style><span class="h"'
+        ' style="display:inline-block;font-family:monospace;width:30ch;'
+        'overflow:hidden;white-space:nowrap;vertical-align:top">Other | </span>',
+        # A box far wider than its text moved by 100% of its own width:
+        # by its text's width, the name would still be inside.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'width:100ch;translate:100% 0}</style><span class="h"'
+        ' style="display:inline-block;font-family:monospace;width:40ch;'
+        'overflow:hidden;white-space:nowrap;vertical-align:top">Other | </span>',
+        # A singular matrix maps the box to a line: nothing is painted.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'transform:matrix(1,1,1,1,0,0)}</style><span class="h">Other | </span>',
+        # A flex item set after a sibling wider than the row's clip (a
+        # second line, where a block would go, is inside it).
+        '<style>.h::after{content:"Rivera, Ana"}</style><div class="h"'
+        ' style="display:flex;align-items:flex-start;width:180px;height:3em;'
+        'overflow:hidden;white-space:nowrap"><span style="flex:none;'
+        'width:200px">Other</span>'
+        "</div>",
+        # An inline-block that clips its own overflow, with no width.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'width:0;overflow:hidden}</style><span class="h">Other | </span>',
     ],
     ids=[
         "letter-spaced-generated-text",
@@ -4020,6 +4096,11 @@ def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
         "block-translated-past-its-clip",
         "absolute-scaled-to-nothing-no-box",
         "inline-block-flattened",
+        "float-translated-past-its-clip",
+        "box-percent-translate-past-its-clip",
+        "singular-matrix",
+        "flex-item-after-a-wide-sibling",
+        "own-overflow-no-width",
     ],
 )
 def test_spaced_or_transformed_identity_text_the_screen_hides_is_never_read(
@@ -4060,12 +4141,28 @@ def test_spaced_or_transformed_identity_text_the_screen_hides_is_never_read(
         # Scaled up, not to nothing.
         '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
         'transform:scale(1.2)}</style><span class="h">Other | </span>',
+        # A float of a boxed el inside its clip.
+        '<style>.h::after{content:"Rivera, Ana";float:right}</style>'
+        '<span class="h" style="display:inline-block;font-family:monospace;'
+        'width:30ch;overflow:hidden;white-space:nowrap;vertical-align:top">'
+        "Other | </span>",
+        # A flex item set after a narrow sibling, inside the row's clip.
+        '<style>.h::after{content:"Rivera, Ana"}</style><div class="h"'
+        ' style="display:flex;width:300px;overflow:hidden;white-space:nowrap">'
+        '<span style="flex:none;width:60px">Other</span></div>',
+        # An inline-block that clips its own overflow, wide enough.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        "width:20ch;overflow:hidden;font-family:monospace}</style>"
+        '<span class="h">Other | </span>',
     ],
     ids=[
         "letter-spaced-inside",
         "inline-block-translated-inside",
         "block-inside",
         "scaled-up",
+        "float-inside",
+        "flex-item-after-a-narrow-sibling",
+        "own-overflow-wide-enough",
     ],
 )
 def test_spaced_or_transformed_identity_text_the_screen_shows_is_read(
