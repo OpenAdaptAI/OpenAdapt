@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from openadapt._evidence import Verdict, evaluate_field, infer_kind
 from openadapt.transducer_cow_container import run_probes, synthesize_probes
 from openadapt.transducer_dual_egress import EgressDecision
 from openadapt.transducer_form_batch import (
@@ -56,7 +57,6 @@ from openadapt.transducer_obligations import (
     apply_human_resolution,
     build_micro_handoff,
     evaluate_readback_with_completeness,
-    field_value_matches,
     is_multi_record_list_view,
     label_names_obligation,
     mark_drafted_from_action,
@@ -250,16 +250,17 @@ def _reopened_writes(saved: Sequence[SavedWrite], control: Control) -> list[Save
     """The saved writes a reopened ``control`` is the control of: the same
     control (:func:`_same_control`) and, where both report a selector, the
     same selector (two frames may reuse a DOM id). None when those writes are
-    of more than one field or form: one unlabelled ``.inp`` is not both
-    ``Dose`` and ``Count``, nor an ``Amount`` with no container form A's and
-    form B's, so it confirms neither and lends neither its form."""
+    of more than one field, form or DOM id: one unlabelled ``.inp`` is not
+    both ``Dose`` and ``Count``, nor an ``Amount`` with no container form A's
+    and form B's, nor an id-less ``Amount`` both the ``left`` and the
+    ``right`` one, so it confirms neither and lends neither its form."""
     own = [
         w
         for w in saved
         if _same_control(_control_of(w), control)
         and not (w.selector and control[2] and w.selector != control[2])
     ]
-    if len({(_bare_label(_control_of(w)), w.container) for w in own}) > 1:
+    if len({(_bare_label(_control_of(w)), w.container, w.dom_id) for w in own}) > 1:
         return []
     return own
 
@@ -335,8 +336,9 @@ def _field_values(text: str, label: str) -> list[str]:
     first.`` are one value each. A label alone on its line takes the next
     non-empty line as its value, unless that line is another ``Label:``. A
     longer label that ends in this one (``Previous Notes:``) is not it. A
-    control labelled with its own separator (``Notes:``) reads ``Notes``."""
-    label = label.strip().rstrip(":=").strip()
+    control labelled with its own separator (``Notes:``) reads ``Notes``, and
+    a key spelled with underscores (``start_date``) reads ``Start Date``."""
+    label = label.strip().rstrip(":=").strip().replace("_", " ")
     if not label:
         return []
     lines = re.sub(r"[^\S\n]+", " ", str(text)).lower()
@@ -356,22 +358,54 @@ def _is_value(shown: str, value: str) -> bool:
     return re.fullmatch(rf"{re.escape(value)}\.?", shown) is not None
 
 
-def _value_is(shown: str, value: str) -> bool:
-    """``shown``, a field's whole value, is ``value`` or an equivalent of it
-    (``12/16/2026`` for ``2026-12-16``, ``5 mg`` for ``5``)."""
+def _unquoted(value: str) -> str:
+    """``value`` without the quotes around all of it (``"Active"``); one with
+    text after its closing quote (``"Active" but expired``) keeps them."""
+    m = re.fullmatch(r"([\"'])([^\"']*)\1", value)
+    return m.group(2).strip() if m else value
+
+
+def _label_unit(label: str) -> str:
+    """The unit a field label names for its value (``Dose (mg)`` reads ``mg``)."""
+    m = re.search(r"\(([^()]+)\)$", label.strip().rstrip(" :"))
+    return _norm_text(m.group(1)) if m else ""
+
+
+def _values_equal_or_same_date(expected: str, observed: str, label: str = "") -> bool:
+    """``observed``, a field's whole value, is ``expected``: the same text,
+    all of it quoted or not, or followed by the unit its field ``label``
+    names (``5 mg`` under ``Dose (mg)``); or each is wholly one and the same
+    calendar date (``12/16/2026`` for ``2026-12-16``). Another unit (``5
+    kg``), or text after a quoted value (``"Active" but expired``) or a date
+    (``12/16/2026 or later``), is another value."""
+    want, seen = _unquoted(_norm_text(expected)), _unquoted(_norm_text(observed))
+    if not want or not seen:
+        return False
+    unit = _label_unit(label)
+    if seen == want or (unit and seen == f"{want} {unit}"):
+        return True
+    return (
+        infer_kind(want) == "date" == infer_kind(seen)
+        and evaluate_field(want, seen, kind="date").verdict is Verdict.MATCH
+    )
+
+
+def _value_is(shown: str, value: str, label: str = "") -> bool:
+    """``shown``, a field's whole value, is ``value``, perhaps ending a
+    sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
     shown, value = _norm_text(shown), _norm_text(value)
     return bool(shown) and (
-        _is_value(shown, value) or field_value_matches(value, shown)
+        _is_value(shown, value) or _values_equal_or_same_date(value, shown, label)
     )
 
 
 def _contradicts(text: str, label: str, value: str) -> bool:
-    """``text`` shows the field ``label``, and none of the values it shows
-    there is the whole ``value`` or an equivalent of it: an explicitly empty
-    field (``Notes:`` then ``Previous Notes: Ships Monday``) reads ``""``, not
-    its history."""
+    """``text`` shows the field ``label``, and a value it shows there is not
+    the whole ``value`` (:func:`_value_is`): an explicitly empty field
+    (``Notes:`` then ``Previous Notes: Ships Monday``) reads ``""``, not its
+    history, and ``Dose: 50`` beside ``Dose: 5`` is another value."""
     own = _field_values(text, label) if label else []
-    return bool(own) and not any(_value_is(v, value) for v in own)
+    return bool(own) and not all(_value_is(v, value, label) for v in own)
 
 
 #: Where :attr:`V3EpisodeState.reopened_fields` keeps a field the record's
@@ -384,7 +418,7 @@ def _text_fields(ep: V3EpisodeState, text: str) -> list[tuple[str, str, str]]:
     of a field ``ep``'s obligations name."""
     return [
         (label, _TEXT, v)
-        for label in {_norm_text(ob.label) for ob in ep.obligations}
+        for label in {_norm_text(ob.label.replace("_", " ")) for ob in ep.obligations}
         if label
         for v in _field_values(text, label)
     ]
@@ -442,15 +476,16 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     shows the write's own field with a value, one such value must be it
     (:func:`_contradicts`): a value found elsewhere (``Previous Notes: Ships
     Monday``) never stands against its own field reading another (``Notes:
-    Rejected``, ``Notes: Ships Monday; canceled``)."""
+    Rejected``, ``Notes: Ships Monday; canceled``): every value its own
+    field shows must be it (``Dose: 50`` beside ``Dose: 5`` is not)."""
     value = _norm_text(w.value)
     if not value or not _norm_text(text):
         return False
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
-    if _contradicts(text, label, value):
-        return False
-    if label and any(_value_is(v, value) for v in _field_values(text, label)):
-        return True  # its own field, perhaps in another format (``12/16/2026``)
+    own = _field_values(text, label) if label else []
+    if own:
+        # Its own field, perhaps in another format (``12/16/2026``).
+        return all(_value_is(v, value, label) for v in own)
     if len(value) >= _MIN_VERBATIM_CHARS:
         return _whole_token(value, _norm_text(text))
     if not label:
@@ -683,6 +718,9 @@ class V3EpisodeState:
     # One control per field the current fill-and-submit plan types that the
     # screen omits, by its plan name, DOM id and selector.
     plan_controls: list[Control] = field(default_factory=list)
+    # (field key, selector) of each control a plan named, even by a name that
+    # is its selector (``Dose`` at ``dose``): that name is its own label.
+    plan_named: set[tuple[str, str]] = field(default_factory=set)
     writes_restored: bool = False
     screen_on_record: bool = False
     # The current screen shows another record than the pinned one.
@@ -1621,15 +1659,14 @@ class TransducerV3Hooks:
                 if not (want_id and c[1] and c[1] != want_id)
             ]
             if kind == "fill_form":
-                name = _norm_text(
-                    source.get("field_name")
-                    or source.get("name")
-                    or source.get("label")
-                    or ""
-                ).rstrip(" :")
-                # A field named only by its selector has no name of its own.
-                if name == _norm_text(selector):
-                    name = ""
+                # A field named only by its selector (an HTML ``name`` that is
+                # the selector) has no name of its own; one the plan names
+                # (``field_name``, ``label``) keeps it, whatever its selector.
+                loose = _norm_text(source.get("name") or "").rstrip(" :")
+                name = _norm_text(source.get("field_name") or "").rstrip(" :") or (
+                    "" if loose == _norm_text(selector) else loose
+                )
+                name = name or _norm_text(source.get("label") or "").rstrip(" :")
                 # Each plan field takes its own control, never one another
                 # field took, nor one with another label of its own (a toolbar
                 # ``Search`` is not ``Dose``): one with its DOM id, else (at a
@@ -1665,6 +1702,8 @@ class TransducerV3Hooks:
                     continue
                 at = (key, want_id, selector, "")
                 plan_controls.append(at)
+                if name:
+                    ep.plan_named.add((key, selector))
             if at is not None:
                 claimed.add(at)
             elif kind != "fill_form" and (hit is None or not hit[0]):
@@ -1792,7 +1831,7 @@ class TransducerV3Hooks:
         id), the one in the draft's own container, else in the form the save
         submits, else at its selector."""
         key, dom_id, selector, cont = draft
-        own = _label_of(draft)
+        own = _label_of(draft) or ((key, selector) in ep.plan_named)
 
         def fits(c: Control) -> bool:
             if own and _label_of(c) and _norm_key(c[0]) != _norm_key(key):
@@ -1868,7 +1907,7 @@ class TransducerV3Hooks:
             selector = at[2]
             if key and not _label_of(draft):
                 key = f"{key.split('|', 1)[0]}|{_norm_text(selector)}"
-        if not _label_of(draft) and _label_of(at):
+        if not (_label_of(draft) or (key, draft[2]) in ep.plan_named) and _label_of(at):
             key = at[0]
         return key, dom_id or at[1], selector, container or at[3]
 
@@ -2007,6 +2046,30 @@ class TransducerV3Hooks:
                 if new.in_form and _overwrites(new, w):
                     w.superseded, w.confirmed = True, False
             ep.writes.append(new)
+        # What the record showed since the save that ran last (``Dose: 50``)
+        # still stands against it until another save or screen replaces it.
+        latest = max(state.saga_commits, key=_executed_seq, default=None)
+        shown = latest.action_summary.get("reopened_fields") if latest else None
+        if isinstance(shown, list):
+            ep.reopened_fields = [
+                (str(f[0]), str(f[1]), str(f[2]))
+                for f in shown
+                if isinstance(f, (list, tuple)) and len(f) == 3
+            ]
+
+    def _persist_reopened(self, state: EpisodeState, ep: V3EpisodeState) -> None:
+        """Log what the record's screens showed since the latest save on that
+        save's WAL record, so a restart still sees a contradiction there."""
+        owner = self.owner
+        idx = owner._latest_commit_index(state)
+        rec = owner.wal.get(state.run_id, state.task_id, idx) if idx else None
+        if rec is None:
+            return
+        fields = owner.vault.redact([list(f) for f in ep.reopened_fields])
+        if rec.action_summary.get("reopened_fields") != fields:
+            owner.wal.annotate(
+                state.run_id, state.task_id, idx, {"reopened_fields": fields}
+            )
 
     @staticmethod
     def _form_groups(
@@ -2321,6 +2384,7 @@ class TransducerV3Hooks:
             shown_fields = [f for f in shown_fields if f[:2] not in seen]
             text_fields = [f for f in text_fields if f[:2] not in seen]
         ep.reopened_fields = kept + shown_fields + text_fields
+        self._persist_reopened(state, ep)
         for w in ep.writes:
             if w.superseded or not w.value.strip():
                 continue
@@ -2346,7 +2410,9 @@ class TransducerV3Hooks:
             # key whose controls all agree, never an ambiguous one. An
             # equivalent value (``12/16/2026`` for ``2026-12-16``) is it.
             shown = shows.get(id(w), set())
-            if shown and not all(_value_is(v, w.value) for v in shown):
+            if shown and not all(
+                _value_is(v, w.value, _label_of(_control_of(w))) for v in shown
+            ):
                 # Its own control, reopened, shows another value: whatever an
                 # earlier view or read-back showed is no longer what is saved.
                 w.confirmed = w.read_back = False
@@ -2504,9 +2570,10 @@ class TransducerV3Hooks:
         them does not make them unseen again. Not ``confirmed``: this screen's
         fields did not show them. A read-back scoped to ``commit_ids`` speaks
         only for the writes of those commits; one showing a write's own field
-        with another value unconfirms it, whatever its scope."""
+        with another value unconfirms it, whatever its scope. With no pinned
+        identity, the fields to write it shows are still remembered."""
         pins = self._pins()
-        if not pins or not _shows_pins(readback_text, pins):
+        if pins and not _shows_pins(readback_text, pins):
             return
         ep = self.ep(state)
         # The fields to write it shows are what the record shows for them, as
@@ -2523,6 +2590,9 @@ class TransducerV3Hooks:
             kept = list(ep.reopened_fields)
             shown = [f for f in shown if f[:2] not in {k[:2] for k in kept}]
         ep.reopened_fields = kept + shown
+        self._persist_reopened(state, ep)
+        if not pins:
+            return
         for w in ep.writes:
             if w.superseded or w.off_record or not w.value.strip():
                 continue
@@ -2703,8 +2773,32 @@ class TransducerV3Hooks:
     ) -> bool:
         """This screen of the pinned record shows the obligation's own field,
         in ``text`` or a reopened control (even an empty one), and a value it
-        shows there is not the expected one."""
+        shows there is not the expected one. A shorter label (``Status``)
+        stands for the obligation's (``Order Status``) only when no field
+        shows its own exact label and no other obligation's label is it."""
         want = _norm_text(ob.expected_value)
+        exact = _norm_text(ob.label.replace("_", " ")).rstrip(" :")
+        others = {
+            _norm_text(o.label.replace("_", " ")).rstrip(" :")
+            for o in ep.obligations
+            if o is not ob
+        }
+        has_exact = any(
+            _norm_text(label.replace("_", " ")) == exact
+            for label, _p, _v in ep.reopened_fields
+        )
+
+        def names(label: str) -> bool:
+            label = _norm_text(label.replace("_", " ")).rstrip(" :")
+            if label == exact:
+                return True
+            return (
+                bool(label)
+                and not has_exact
+                and label not in others
+                and label_names_obligation(ob, label)
+            )
+
         # A reopened control is the field itself: shown empty, it holds no
         # value, so another field's value never stands for it. Each form (and
         # the record's text) that showed the field must hold the value: one
@@ -2718,13 +2812,11 @@ class TransducerV3Hooks:
             if w.in_form
             and not w.superseded
             and w.container
-            and label_names_obligation(ob, _label_of(_control_of(w)))
+            and names(_label_of(_control_of(w)))
         }
-        groups: dict[str, list[str]] = {
-            "\x00now": _field_values(text, _norm_text(ob.label))
-        }
+        groups: dict[str, list[str]] = {"\x00now": _field_values(text, exact)}
         for label, place, v in ep.reopened_fields:
-            if label and label_names_obligation(ob, label):
+            if names(label):
                 if not forms or place == _TEXT or place in forms:
                     groups.setdefault(place, []).append(v)
         # Every value a place shows there must be the expected one, whole
@@ -2732,7 +2824,7 @@ class TransducerV3Hooks:
         # ``Dose: 5`` is another value), or an equivalent (``12/16/2026`` for
         # ``2026-12-16``), as it meets the obligation.
         return any(
-            shown and not all(_value_is(v, want) for v in shown)
+            shown and not all(_value_is(v, want, exact) for v in shown)
             for shown in groups.values()
         )
 
@@ -2740,6 +2832,7 @@ class TransducerV3Hooks:
         """A value to write is contradicted on this screen of the pinned record
         (in ``text``) or in a reopened control of it, even an empty one."""
         ep = self.ep(state)
+        self._restore_writes(state, ep)
         return any(
             ob.kind == "write" and self._field_contradicted(ob, ep, text)
             for ob in ep.obligations

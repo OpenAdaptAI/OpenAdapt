@@ -1480,6 +1480,34 @@ class WriteAheadSagaLog:
             idempotency_key=idempotency_key,
         )
 
+    def annotate(
+        self,
+        run_id: str,
+        task_id: str,
+        commit_index: int,
+        action_summary: Mapping[str, Any],
+    ) -> SagaCommitRecord | None:
+        """Merge ``action_summary`` into a logged commit's record, its state
+        unchanged (what the record showed since the commit ran)."""
+        key = (run_id, task_id, commit_index)
+        with self._lock:
+            existing = self._records.get(key)
+            if existing is None:
+                return None
+            rec = SagaCommitRecord(
+                run_id=run_id,
+                task_id=task_id,
+                commit_index=commit_index,
+                state=existing.state,
+                action_summary={**existing.action_summary, **action_summary},
+                evidence=dict(existing.evidence),
+                updated_at=_utc_now_iso(),
+                idempotency_key=existing.idempotency_key,
+            )
+            self._append_durable(rec)
+            self._records[key] = rec
+            return rec
+
     def get(
         self, run_id: str, task_id: str, commit_index: int
     ) -> SagaCommitRecord | None:
@@ -4468,6 +4496,9 @@ class SimplexTransducer:
                     "field_writes": self.vault.redact(
                         self._v3.field_writes_for(state, commit_index)
                     ),
+                    # Nothing on screen yet speaks for this save (a retry's
+                    # earlier screens included).
+                    "reopened_fields": [],
                 }
                 if self._v3.commit_off_record(state, commit_index):
                     # Saved on a screen of another record: a restart never

@@ -3449,7 +3449,8 @@ def test_page_text_never_verifies_a_value_its_own_field_contradicts() -> None:
     w = SavedWrite("input|notes", "Ships Monday", 1)
     assert not _read_back_in(w, "Notes: Rejected\nPrevious Notes: Ships Monday")
     assert not _read_back_in(w, "- Notes: Rejected | Previous Notes: Ships Monday")
-    assert _read_back_in(w, "Notes: Rejected\nNotes: Ships Monday")
+    # Its own field read twice, once another value: which is saved is unknown.
+    assert not _read_back_in(w, "Notes: Rejected\nNotes: Ships Monday")
     assert _read_back_in(w, "Name: Delta Co\nPrevious Notes: Ships Monday")
     assert _read_back_in(w, "Notes:\nShips Monday")
     tr = SimplexTransducer(
@@ -5781,3 +5782,191 @@ def test_r15_a_separator_never_lets_a_legacy_write_be_saved_again(
     assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
     assert not (isinstance(out, dict) and out.get("is_commit"))
     assert len(second.wal.commits_for("r", name)) == 1
+
+
+# -- cached DONE, reopen ids, strict values, labels, WAL contradictions (Codex R16) --
+
+
+def test_r16_a_cached_verification_never_outlives_a_new_contradiction() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [_fill("#n", "Ready"), _commit(), {"type": "done"}, {"type": "click"}]
+            + [{"type": "done"}]
+        ),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        rung3_verifier=_r15_verifier("Name: Delta Co\nNotes: Ready\nDose: 5"),
+    )
+    name = "r16-cached-done"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    tr.act(_screen(_input("#n", "Notes")), task)
+    tr.act(_screen(_input("#n", "Notes", "Ready")), task)  # save
+    tr.act(_r14_blank(), task)  # DONE: verified
+    state = tr.get_state("r", name)
+    assert _outcomes(state).count("VERIFIED") == 1
+    tr.act(_screen(_input("#d", "Dose", "50", reopened=True)), task)
+    assert tr._v3.has_contradicted_obligation(state)
+    tr.act(_r14_blank(), task)  # DONE again: the record now shows Dose: 50
+    assert _outcomes(state).count("VERIFIED") == 1
+
+
+def test_r16_one_idless_control_never_confirms_two_plan_ids() -> None:
+    plan = _r13_plan(
+        _r13_field(".amt", "Amount", "left", "10"),
+        _r13_field(".amt", "Amount", "right", "10"),
+        is_commit=True,
+    )
+    tr = SimplexTransducer(
+        _Agent([plan, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r16-two-ids"
+    tr.act(_screen(_input(".amt", "Amount")), _task(name))
+    assert len(_r8_writes(tr, name)) == 2
+    tr.act(_screen(_input(".amt", "Amount", "10", reopened=True)), _task(name))
+    assert not any(w.confirmed for w in _r8_writes(tr, name))
+
+
+@pytest.mark.parametrize(
+    "key, value, text, ok",
+    [
+        ("input|dose (mg)", "5", "Dose (mg): 5 kg", False),
+        ("input|dose (mg)", "5", "Dose (mg): 5", True),
+        ("input|status", "Active", 'Status: "Active" but expired', False),
+        ("input|status", "Active", 'Status: "Active"', True),
+        ("input|start date", "2026-12-16", "Start Date: 12/16/2026", True),
+        ("input|start date", "2026-12-16", "Start Date: Dec 16, 2026", True),
+        ("input|start date", "2026-12-16", "Start Date: 12/16/2026 or later", False),
+        ("input|dose", "5", "Dose: 50\nDose: 5", False),
+        ("input|dose", "5", "Dose: 5\nDose: 5", True),
+    ],
+)
+def test_r16_a_read_back_value_is_the_whole_value_or_the_same_date(
+    key: str, value: str, text: str, ok: bool
+) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite(field_key=key, value=value, commit_index=1)
+    assert _read_back_in(w, "Name: Delta Co\n" + text) is ok
+
+
+@pytest.mark.parametrize(
+    "label, want, text, contradicted",
+    [
+        ("Dose (mg)", "5", "Dose (mg): 5 kg", True),
+        ("Status", "Active", 'Status: "Active" but expired', True),
+        ("Start Date", "2026-12-16", "Start Date: 12/16/2026", False),
+        ("start_date", "2026-12-16", "Start Date: 12/17/2026", True),
+        ("start_date", "2026-12-16", "Start Date: 12/16/2026", False),
+    ],
+)
+def test_r16_a_field_shown_with_a_changed_unit_suffix_or_date_contradicts(
+    label: str, want: str, text: str, contradicted: bool
+) -> None:
+    from openadapt.transducer_v3_runtime import (
+        TransducerV3Hooks,
+        V3EpisodeState,
+        _text_fields,
+    )
+
+    ob = CompiledFieldObligation(f"write:{label}", "write", label, want)
+    text = "Name: Delta Co\n" + text
+    assert TransducerV3Hooks._field_contradicted(ob, V3EpisodeState(), text) is (
+        contradicted
+    )
+    # Remembered from an earlier read-back, the field decides the same way.
+    ep = V3EpisodeState(obligations=[ob])
+    ep.reopened_fields = _text_fields(ep, text)
+    assert ep.reopened_fields
+    assert TransducerV3Hooks._field_contradicted(ob, ep, "") is contradicted
+
+
+def test_r16_a_saved_control_showing_a_changed_unit_is_not_confirmed() -> None:
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+    )
+    name = "r16-unit"
+    task = _task(name)
+    tr.act(_screen(_input("#d", "Dose (mg)")), task)
+    tr.act(_screen(_input("#d", "Dose (mg)", "5")), task)  # save
+    tr.act(_screen(_input("#d", "Dose (mg)", "5 kg", reopened=True)), task)
+    assert [w.confirmed for w in _r8_writes(tr, name)] == [False]
+
+
+def test_r16_an_explicit_plan_name_equal_to_its_selector_is_kept() -> None:
+    plan = _r13_plan(_r13_field("dose", "Dose", "d", "5"))
+    tr = SimplexTransducer(_Agent([plan, _commit()]), pinned={"name": "Delta Co"})
+    name = "r16-explicit-name"
+    tr.act(_screen(_input("dose", "Search", id="d")), _task(name))
+    tr.act(_screen(_input("dose", "Search", "5", id="d")), _task(name))  # save
+    keys = {w.field_key for w in _r8_writes(tr, name)}
+    assert keys and "input|search" not in keys
+
+
+def test_r16_a_status_field_never_stands_for_order_status() -> None:
+    from openadapt.transducer_v3_runtime import (
+        TransducerV3Hooks,
+        V3EpisodeState,
+        _text_fields,
+    )
+
+    obs = [
+        CompiledFieldObligation("write:status", "write", "Status", "Ready"),
+        CompiledFieldObligation("write:order", "write", "Order Status", "Pending"),
+    ]
+    text = "Name: Delta Co\nStatus: Ready\nOrder Status: Pending"
+    ep = V3EpisodeState(obligations=obs)
+    ep.reopened_fields = _text_fields(ep, text)
+    assert not any(TransducerV3Hooks._field_contradicted(o, ep, text) for o in obs)
+    assert not any(TransducerV3Hooks._field_contradicted(o, ep, "") for o in obs)
+
+
+def test_r16_an_identity_only_result_never_verifies_a_contradiction_without_pins() -> (
+    None
+):
+    tr = SimplexTransducer(
+        _Agent([_fill("#n", "Ready"), _commit()] + [{"type": "click"}] * 4),
+        config=_R15_CONFIG,
+        rung2_verifier=_r15_verifier(
+            "Name: Delta Co\nNotes: Ready\nDose: 50", "Name: Delta Co"
+        ),
+    )
+    name = "r16-no-pins"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    tr.act(_screen(_input("#n", "Notes")), task)
+    tr.act(_screen(_input("#n", "Notes", "Ready")), task)  # save
+    for _ in range(4):
+        tr.act(_r14_blank(), task)
+    assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+def test_r16_a_contradiction_survives_a_cold_wal_restart(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    name = "r16-cold-wal"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    first = SimplexTransducer(
+        _Agent([_fill("#n", "Ready"), _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+        rung2_verifier=_r15_verifier("Name: Delta Co\nNotes: Ready\nDose: 50"),
+    )
+    first.act(_screen(_input("#n", "Notes")), task)
+    first.act(_screen(_input("#n", "Notes", "Ready")), task)  # save
+    first.act(_r14_blank(), task)  # the record shows Dose: 50, then the crash
+    assert not first.wal.is_commit_verified("r", name, 1)
+    second = SimplexTransducer(
+        _Agent([{"type": "click"}] * 3 + [{"type": "done"}] * 2),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+        rung2_verifier=_r15_verifier("Name: Delta Co"),
+    )
+    for _ in range(5):  # the saved Notes shows; Dose is not on screen
+        second.act(_screen(_input("#n", "Notes", "Ready", reopened=True)), task)
+    assert not second.wal.is_commit_verified("r", name, 1)
+    assert "VERIFIED" not in _outcomes(second.get_state("r", name))

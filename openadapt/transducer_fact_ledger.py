@@ -765,11 +765,13 @@ class FactLedgerHooks:
         self, state: EpisodeState, commit_idx: int
     ) -> TransducerReceipt | None:
         """Re-issue VERIFIED for a commit already verified with no change since,
-        unless a value typed into a saved form, by any commit, is unseen."""
+        unless a value typed into a saved form, by any commit, is unseen, or
+        a screen since shows a field to write with another value."""
         prior = state.fact_ledger.verified_commit()
         if prior is None or not self.holds_verified_commit(state, commit_idx):
             return None
-        if self.owner._v3.unseen_writes(state):
+        v3 = self.owner._v3
+        if v3.unseen_writes(state) or v3.has_contradicted_obligation(state):
             return None
         return self._emit_verified(
             state,
