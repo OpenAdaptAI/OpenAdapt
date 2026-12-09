@@ -168,10 +168,14 @@ _LABEL_QUOTE_PAIRS = (
 )
 
 
-#: A label of symbols alone, no letter nor digit (``#``, ``%``, ``\u2116``:
-#: a structured field may be named so, :func:`names_a_field`), as a label
+#: A run of symbols, no letter nor digit, quote, space or separator.
+_SYMBOLS = r"[^\w\s|;,:=\"'\u201c\u201d\u2018\u2019]+"
+
+#: A label of symbols alone, no letter nor digit (``#``, ``%``, ``\u2116``,
+#: ``\u2605 \u2606``: a structured field may be named so,
+#: :func:`names_a_field`), one run or several apart by spaces, as a label
 #: at the start of a line is read; never a quote nor a separator.
-_SYMBOL_LABEL = r"[^\w\s|;,:=\"'\u201c\u201d\u2018\u2019]+"
+_SYMBOL_LABEL = rf"{_SYMBOLS}(?:[^\S\n]+{_SYMBOLS})*"
 
 
 def _label_shown(in_label: str = _IN_LABEL) -> str:
@@ -213,6 +217,12 @@ def _label_ahead(in_label: str = _IN_LABEL) -> str:
 #: mailto:team@example.test``, ``Contact XMPP:room``).
 _LABEL_AHEAD = _label_ahead()
 
+#: A ``Label<tab>`` ahead, as :data:`TAB_FIELD` reads one, a label of any
+#: length (``Previous Ref\tN7``), quoted or of symbols alone as a ``Label:``
+#: is (:func:`_label_shown`: ``Tag: A | \u201cDose\u201d\t9``), never a tab
+#: that only aligns a separator (``Ref\t: N7``).
+_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_label_shown()}[ ]*\t(?![ \t]*[:=])"
+
 #: A comma or semicolon that starts another field (``, Dose: 5``, ``; Status:
 #: Active``, ``; order status:Cancelled``), not one inside a free-text value
 #: (``Ships Monday; call first.``, ``Ships Monday; contact mailto:a@b.test``,
@@ -220,11 +230,13 @@ _LABEL_AHEAD = _label_ahead()
 #: before its separator always starts a field (``; priority:High``, ``;
 #: route:oral``), but for a URI scheme (``; sms:5550101``, ``; xmpp:room``)
 #: or a ``://``; a longer clause starts one only where its last word is no
-#: URI (``; Contact XMPP:room`` stays in the value).
+#: URI (``; Contact XMPP:room`` stays in the value). A ``Label<tab>`` after
+#: either starts one too, as after a ``|`` (:data:`_TAB_AHEAD`: ``Tag: A,
+#: \u201cDose\u201d\t9``).
 _NEXT_FIELD = (
     rf"(?:;(?=[^\S\n]*(?!{_KNOWN_SCHEME}:)[^\W\d_][\w{COMBINING_MARKS}-]*"
     rf"[^\S\n]*{_LABEL_SEP}"
-    rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}))"
+    rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}|{_TAB_AHEAD}))"
 )
 
 #: A URI token whole (:data:`_URI`), ``;`` or ``,`` with no space after them
@@ -233,12 +245,6 @@ _NEXT_FIELD = (
 #: (``see https://example.test, Dose: 5``): nothing inside one ever starts a
 #: field.
 _URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*"
-
-#: A ``Label<tab>`` ahead, as :data:`TAB_FIELD` reads one, a label of any
-#: length (``Previous Ref\tN7``), quoted or of symbols alone as a ``Label:``
-#: is (:func:`_label_shown`: ``Tag: A | \u201cDose\u201d\t9``), never a tab
-#: that only aligns a separator (``Ref\t: N7``).
-_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_label_shown()}[ ]*\t(?![ \t]*[:=])"
 
 #: A ``|`` that starts another field: one before a ``Label:`` or ``Label =``,
 #: or a ``Label<tab>value`` (``Carrier\tCopper | Previous Ref\tN7`` is two).
@@ -510,25 +516,22 @@ def _possessive(text: str, opened: int, i: int) -> bool:
     """The ``'`` at ``i`` of ``text``, inside the quote opened at
     ``opened``, is a plural's possessive apostrophe: right after a word
     ending in ``s`` (``users'``, ``MP3s'``, ``1990s'``) and before a space
-    and more of its line, when a space is already inside that quote,
-    whatever follows (``'See users' guide``, ``'The MP3s' metadata``,
-    ``'See the users' (revised) guide``), or when what follows is a word,
-    in any case, that starts no field's label (``'Drivers' guide``,
-    ``'Drivers' Guide to urn:demo:X'``, a URI's ``:`` no label's); never a
-    quote closing a word it opened before anything else (``'Settings'
-    (current)``, ``'tag' Ref:``, ``'tag' ref: x``, ``'tag' Ref<tab>x``)
-    nor one ending its line (``'See users'``)."""
+    and more of its line, when what follows starts no field's label,
+    however many words that quote holds (``'See users' guide``, ``'The
+    MP3s' metadata``, ``'See the users' (revised) guide``, ``'Drivers'
+    guide``, ``'Drivers' Guide to urn:demo:X'``, a URI's ``:`` no
+    label's); never a quote closing what it opened before a label
+    (``'Settings' (current)``, ``'tag' Ref:``, ``'tag' ref: x``, ``'tag'
+    Ref<tab>x``, ``'Board Settings' Customer Order (Local) Reference
+    Code:``) nor one ending its line (``'See users'``). Of one word, only
+    a word after it (``'Settings' (current)`` closes)."""
     if text[i] != "'" or re.search(r"\w[sS]\Z", text[:i]) is None:
         return False
     rest = mask_uris(text[i + 1 :])
     after = re.match(r"[^\S\n]+(\S)", rest)
-    if after is None:
+    if after is None or _POSSESSIVE_LABEL.match(flat_parens(rest)) is not None:
         return False
-    if re.search(r"\s", text[opened + 1 : i]):
-        return True
-    return (
-        after.group(1).isalpha() and _POSSESSIVE_LABEL.match(flat_parens(rest)) is None
-    )
+    return bool(re.search(r"\s", text[opened + 1 : i])) or after.group(1).isalpha()
 
 
 #: A field's label right after a quote (``'tag' Ref:``, ``'tag' Customer
@@ -746,13 +749,35 @@ def mask_uris_but(text: str, keep: set[str]) -> str:
     return "".join([*out, text[at:]])
 
 
+def _label_note_opener(line: str) -> list[int]:
+    """For each character of ``line``, where the outermost balanced pair of
+    parentheses holding it opens, at any depth (:func:`flat_parens`), a
+    URI's own bracket closing none; ``-1`` outside any."""
+    flat = flat_parens(mask_uris(line))
+    opener, at = [-1] * len(line), -1
+    for i, ch in enumerate(flat):
+        if ch == _PAREN_FILL:
+            opener[i] = at
+        else:
+            at = i
+    return opener
+
+
 def _field_spans(line: str) -> list[tuple[int, int]]:
-    """Where each field of ``line`` starts and ends (:func:`split_fields`)."""
+    """Where each field of ``line`` starts and ends (:func:`split_fields`),
+    never inside a URI nor inside a note in balanced parentheses, at any
+    depth, that a label holds before its separator (``Dose (Order
+    (Billing; Type: A)) Reference: Wrong`` is one field); one in a value
+    parts it as ever (``Reaction: :(; Ref: urn:demo:AX)`` is two)."""
     uris = uri_spans(line)
+    opener = _label_note_opener(line) if "(" in line else []
     spans, at = [], 0
     for m in _FIELD_BREAK.finditer(line):
         if m.start() < at or any(a <= m.start() < b for a, b in uris):
             continue
+        o = opener[m.start()] if opener else -1
+        if o >= at and not re.search(r"[:=]", mask_uris(line[at:o])):
+            continue  # inside a note of the label it is part of
         spans.append((at, m.start()))
         at = m.end()
     return [*spans, (at, len(line))]
@@ -914,15 +939,65 @@ def json_fields(line: str) -> list[tuple[str, str]] | None:
 def _json_leaves(value: object) -> Iterator[str]:
     """Each scalar a JSON value holds, at any depth, as a field shows it
     (:func:`_json_text`): a string, number or boolean, never ``null`` nor
-    any object's key (``{"Beta": "x"}`` holds ``x`` alone)."""
+    any object's key (``{"Beta": "x"}`` holds ``x`` alone), nor what a key
+    naming history holds (:func:`_without_history_keys`)."""
     if isinstance(value, _Pairs):
-        for _key, inner in value:
+        for _key, inner in _without_history_keys(value):
             yield from _json_leaves(inner)
     elif isinstance(value, list):
         for inner in value:
             yield from _json_leaves(inner)
     elif value is not None:
         yield _json_text(value)
+
+
+def _without_history_keys(pairs: _Pairs) -> _Pairs:
+    """``pairs``, a JSON object's, without any key naming history at any
+    depth, value and all (:func:`_names_history`: ``{"Record": {"Name":
+    "Gamma", "Previous Name": "Beta"}}`` holds no ``Beta``)."""
+    return _Pairs(
+        (k, _history_free(v))
+        for k, v in pairs
+        if not _names_history(unquoted_label(str(k)))
+    )
+
+
+def _history_free(value: object) -> object:
+    """``value``, a JSON value, without any object's key naming history at
+    any depth (:func:`_without_history_keys`)."""
+    if isinstance(value, _Pairs):
+        return _without_history_keys(value)
+    if isinstance(value, list):
+        return [_history_free(v) for v in value]
+    return value
+
+
+def _nested_fields(value: object) -> Iterator[tuple[str, str]]:
+    """``(key, value)`` of each key of every object ``value``, a JSON
+    value, holds below its own keys, at any depth, each value as a field
+    shows it (:func:`_json_text`), a key naming history and all it holds
+    never (:func:`_without_history_keys`)."""
+    if isinstance(value, _Pairs):
+        for k, inner in _without_history_keys(value):
+            yield str(k), _json_text(inner)
+            yield from _nested_fields(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _nested_fields(inner)
+
+
+def json_nested_fields(line: str) -> list[tuple[str, str]] | None:
+    """``(key, value)`` of each key nested inside a top-level value of
+    ``line`` when all of it is one JSON object (:func:`json_fields` reads
+    the top-level ones), at any depth, a key naming history and all it
+    holds never: ``{"Record": {"Name": "Gamma"}}`` shows ``Name``
+    ``Gamma``, as a top-level ``Name`` would; else ``None``."""
+    pairs = _json_pairs(line)
+    if pairs is None:
+        return None
+    return [
+        field for _k, v in _without_history_keys(pairs) for field in _nested_fields(v)
+    ]
 
 
 def json_field_leaves(line: str) -> list[tuple[str, str, list[str]]] | None:
@@ -942,21 +1017,55 @@ def json_field_leaves(line: str) -> list[tuple[str, str, list[str]]] | None:
 _LINE_END = re.compile(r"\r\n|\n|\r")
 
 
+#: Reads one JSON value at a place in a text, a masked URI's characters
+#: (:data:`URI_MASK`) still a string's (:func:`_json_pairs`).
+_JSON_DECODER = json.JSONDecoder(strict=False)
+
+#: Space then the ``{`` a JSON object on its line opens with.
+_JSON_OPEN = re.compile(r"[ \t]*\{")
+
+#: Any line break ``str.splitlines`` ends a line at (:data:`LINE_BREAKS`).
+_ANY_BREAK = re.compile(rf"[{LINE_BREAKS}]")
+
+
+def _chunk_lines(chunk: str) -> list[str]:
+    """``chunk``, text with no ``\r`` nor ``\n``, parted at every other line
+    break (:data:`LINE_BREAKS`), as ``str.splitlines`` parts it, a last
+    break starting one more line (``""``), but for one inside a JSON object
+    a line opens with: that object is read whole first
+    (``json.JSONDecoder.raw_decode``), a ``\u2028`` inside its string no
+    line break, and its line goes on to the next break after it."""
+    lines: list[str] = []
+    at = 0
+    while True:
+        start = at
+        lead = _JSON_OPEN.match(chunk, at)
+        if lead:
+            try:
+                obj, end = _JSON_DECODER.raw_decode(chunk, lead.end() - 1)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                at = end
+        brk = _ANY_BREAK.search(chunk, at)
+        if brk is None:
+            lines.append(chunk[start:])
+            return lines
+        lines.append(chunk[start : brk.start()])
+        at = brk.end()
+
+
 def split_lines(text: str) -> list[str]:
     """``text`` parted into its lines, the one way every line reader parts
-    it: at a ``\r\n``, ``\n`` or ``\r`` first, a line that is all one JSON
-    object kept whole (:func:`json_fields`: ``{"Note": "x\u2028Name: Beta"}``
-    is one value, a ``\u2028`` inside its string no line break), any other
-    then at every line break ``str.splitlines`` ends one at
-    (:data:`LINE_BREAKS`)."""
+    it: at a ``\r\n``, ``\n`` or ``\r`` first, then at every line break
+    ``str.splitlines`` ends one at (:data:`LINE_BREAKS`), but for one
+    inside a JSON object a line opens with (:func:`_chunk_lines`: ``{"Note":
+    "x\u2028Name: Beta"}`` is one value, a ``\u2028`` inside its string no
+    line break, and so with ``\u2028Dose: 5`` after it, a line of its
+    own)."""
     lines: list[str] = []
     for line in _LINE_END.split(str(text)):
-        if _json_pairs(line) is not None:
-            lines.append(line)
-            continue
-        lines += line.splitlines() or [""]
-        if line and line[-1] in LINE_BREAKS:
-            lines.append("")  # the line its last break starts
+        lines += _chunk_lines(line)
     if lines and not lines[-1]:
         lines.pop()  # as ``str.splitlines`` drops a last line break
     return lines
@@ -1089,10 +1198,13 @@ def value_below(line: str) -> tuple[int, int] | None:
     unless that first field is a field itself (``Status: Ready``,
     ``Ref\tQ8``), never a tab field after it (``\u2022 Albion | Ref\tN7``
     holds ``Albion``); else ``None``. An ISO-8601 date and time in any form
-    (:func:`iso_datetime`: ``2026-W50-5T08:45:00Z``) is a value whole."""
-    if iso_datetime(line):
-        start = len(line) - len(line.lstrip())
-        return start, len(line.rstrip())
+    (:func:`iso_datetime`: ``2026-W50-5T08:45:00Z``) is a value whole,
+    after any list bullet too (``\u2022 2026-W50-5T08:45:00Z``, ``-
+    2026-W50-5T08:45:00Z``: no date and time is signed)."""
+    bullet = re.match(rf"[^\S\n]*{_BULLET}[^\S\n]+", line)
+    head = bullet.end() if bullet else len(line) - len(line.lstrip())
+    if iso_datetime(line[head:]):
+        return head, len(line.rstrip())
     a, b = _field_spans(line)[0]
     tab = TAB_FIELD.match(line, a, b)
     if not line.strip() or _STARTS_FIELD.match(line) or (tab and tab["label"].strip()):
@@ -1134,14 +1246,20 @@ def without_history_fields(text: str) -> str:
         if pairs is not None:
             # A JSON object is read as JSON first (:func:`json_fields`),
             # never parted at what a string holds (``{"Note": "x | History:
-            # | Zone: Ready"}``): each top-level key naming history dropped,
+            # | Zone: Ready"}``): each key naming history dropped,
             # wherever it is (``{"Note": "x", "Previous Name": "Beta"}``).
-            kept = [(k, v) for k, v in pairs if not _names_history(unquoted_label(k))]
-            lines.append(_json_line(kept) if len(kept) < len(pairs) else line)
+            # Nested ones too, at every depth (``{"Record": {"Previous
+            # Name": "Beta"}}``: :func:`_without_history_keys`).
+            kept = _without_history_keys(pairs)
+            lines.append(_json_line(kept) if kept != pairs else line)
             continue
-        for a, b in _field_spans(line):
+        spans = _field_spans(line)
+        for i, (a, b) in enumerate(spans):
             m = field_match(line[a:b])
             if m and _names_history(m["label"]):
+                # The separator before it too (``Status: Active | Previous
+                # Status: Old`` leaves ``Status: Active``, no ``|`` its value).
+                a = spans[i - 1][1] if i else a
                 line = line[:a] + " " * (b - a) + line[b:]
                 below = not m["value"] and b == len(line)
         lines.append(line)

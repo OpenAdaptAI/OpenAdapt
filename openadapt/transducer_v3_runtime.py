@@ -37,14 +37,20 @@ from openadapt.transducer_fields import (
     _LABEL_HEAD,
     _LABEL_SEP,
     _LIST_MARK,
+    _PAREN_FILL,
     _VALUE,
     COMBINING_MARKS,
     TAB_FIELD,
     _field_spans,
+    _json_line,
+    _json_pairs,
+    _names_history,
+    _Pairs,
     current_fields,
     flat_parens,
     fold_outside_uris,
     json_fields,
+    json_nested_fields,
     label_key,
     mask_uris,
     mask_uris_but,
@@ -675,7 +681,9 @@ _COLON_LABEL_REST = re.compile(
 )
 
 
-def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, str]]:
+def _field_entries(
+    text: str, label: str, bare: bool = True, nested: bool = False
+) -> list[tuple[str, str]]:
     """``(label as shown, value)`` of every field ``text`` shows under
     ``label`` at the start of a line or field (``Name: Delta Co``), the case
     of each kept. The value ends at the end of the line or field; a comma or
@@ -689,7 +697,11 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     (``Previous Notes:``) is not it. A control labelled with its own
     separator (``Notes:``) reads ``Notes``, and a key spelled with
     underscores (``start_date``) reads the text's ``Start Date`` or
-    ``start_date``."""
+    ``start_date``. With ``nested``, a key nested inside a JSON object's
+    value is read too, at any depth (``{"Record": {"Name": "Gamma"}}``
+    shows ``Name``: :func:`~openadapt.transducer_fields.
+    json_nested_fields`), so a pinned field shown there with another value
+    names another record."""
     want = label_key(label.strip().rstrip(":="))
     if not want:
         return []
@@ -707,6 +719,8 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
             # field (``{"Revision":2,"Zone":"Wrong"}`` shows ``Zone``), what
             # a string holds no field of its own, as the obligation matcher
             # reads it.
+            if nested:
+                pairs += json_nested_fields(row) or []
             out += [
                 (unquoted_label(k).strip(), _squash(v))
                 for k, v in pairs
@@ -756,13 +770,20 @@ def _part_entries(
     # Never a field inside a URL (``Link: https://example.test/item;
     # version=2`` shows no ``version``).
     uris = uri_spans(part)
+    # Nor inside a balanced pair of parentheses, at any depth: a ``;``, ``,``
+    # or ``|`` there parts nothing (``Dose (Order (Billing; Type: A))
+    # Reference: Wrong`` is one longer label's field), and a value runs on
+    # past one (:func:`~openadapt.transducer_fields.flat_parens`).
+    flat_part = flat_parens(part)
     done = 0
     for start in _LABEL_STARTS.finditer(part):
+        if _PAREN_FILL in flat_part[start.start() : start.end()]:
+            continue
         # A list mark before a label, or the label's own start (``2FA``),
         # the label in quotes or not (``"Dose": 9`` is ``Dose``'s).
         for at in dict.fromkeys((start.end(), start.start(1))):
             end = _quoted_label_end(part, at, want) if at >= done else None
-            m = _AFTER_LABEL.match(part, end) if end is not None else None
+            m = _AFTER_LABEL.match(flat_part, end) if end is not None else None
             # A label alone, all of its line but any list mark, as the
             # obligation matcher reads one (``Start`` then
             # ``2026-12-11T08:45:00Z`` below it), never a word ending a
@@ -778,7 +799,7 @@ def _part_entries(
         else:
             continue
         done = m.end() if m else len(part)
-        value = m.group(2) if m else ""
+        value = part[m.start(2) : m.end(2)] if m else ""
         if alone:
             # A label alone on its line holds the value the line right below
             # it holds (:func:`~openadapt.transducer_fields.value_below`:
@@ -1164,7 +1185,7 @@ def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
     return any(
         _norm_text(v) and not _is_pin(v, str(value))
         for key, value in pins.items()
-        for _label, v in _field_entries(text, str(key))
+        for _label, v in _field_entries(text, str(key), nested=True)
     )
 
 
@@ -1217,7 +1238,7 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
                 return False
             if label and any(
                 url_key(v) != url or not shows_whole_uri(str(value), v)
-                for _l, v in _field_entries(text, label)
+                for _l, v in _field_entries(text, label, nested=True)
             ):
                 return False
             continue
@@ -1256,7 +1277,8 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.
         if label and any(
-            not _is_pin(v, str(value)) for _l, v in _field_entries(text, label)
+            not _is_pin(v, str(value))
+            for _l, v in _field_entries(text, label, nested=True)
         ):
             return False
     return True
@@ -1284,8 +1306,14 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     if not value or not _norm_text(text):
         return False
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
-    own = _own_entries(text, label, siblings)
-    if label and not own and _field_entries(text, label):
+    # Never a field its own label names history, nor the value a history
+    # label alone on its line leaves to the line below it (``Previous
+    # Entry:`` then ``{"Dose": "5"}``), read before its own field binds, as
+    # the obligation matcher reads it: :func:`~openadapt.transducer_fields.
+    # without_history_fields`.
+    bound = text if _names_history(label) else without_history_fields(text)
+    own = _own_entries(bound, label, siblings)
+    if label and not own and _field_entries(bound, label):
         return False  # only a sibling's field shows: never this one read back
     if own:
         # Its own field, with or without a separator, perhaps in another
@@ -1369,6 +1397,21 @@ def _without_fields_naming(text: str, label: str) -> str:
     # character alike (``Previous Ca\u0302\u0301p`` holds ``C\u1ea5p``).
     want = label_key(label)
     holds = re.compile(rf"(?<![^\W_]){re.escape(want)}(?![^\W_]|[{COMBINING_MARKS}])")
+    # A JSON object on its line is read as JSON first, each key holding the
+    # label dropped from it at any depth, value and all, and the object
+    # written again whole (``{"Note": {"RefToken42": "x", "Other number":
+    # "x"}}`` keeps ``RefToken42``'s key): never sliced as text, nor read
+    # for a field after.
+    rows, json_rows = [], []
+    for row in str(text).split("\n"):
+        pairs = _json_pairs(row) if want else None
+        if pairs is not None:
+            kept = _without_keys_holding(pairs, holds)
+            row = _json_line(kept) if kept != pairs else row
+            at = sum(len(r) + 1 for r in rows)
+            json_rows.append((at, at + len(row)))
+        rows.append(row)
+    text = "\n".join(rows)
     field = re.compile(
         rf"{_FIELD_START}[^\S\n]*([^\n\r|;,:=]*?)[^\S\n]*[:=]{_VALUE}", re.I
     )
@@ -1384,6 +1427,8 @@ def _without_fields_naming(text: str, label: str) -> str:
         pos = m.start() + 1
         if m.start() < at or not holds.search(label_key(m.group(1))):
             continue
+        if any(a <= m.start() + 1 and m.start() < b for a, b in json_rows):
+            continue  # inside a JSON object: read as JSON above
         end = m.end()
         if not m.group(2).strip() and (line := first.match(text, end)):
             end = line.end()
@@ -1394,6 +1439,25 @@ def _without_fields_naming(text: str, label: str) -> str:
         out.append(text[at : m.start()] + "\n")
         at = end
     return "".join(out) + text[at:]
+
+
+def _without_keys_holding(pairs: _Pairs, holds: re.Pattern[str]) -> _Pairs:
+    """``pairs``, a JSON object's, without any key at any depth whose label
+    ``holds`` matches as labels compare (:func:`~openadapt.
+    transducer_fields.label_key`), value and all."""
+
+    def kept(value: object) -> object:
+        if isinstance(value, _Pairs):
+            return _without_keys_holding(value, holds)
+        if isinstance(value, list):
+            return [kept(v) for v in value]
+        return value
+
+    return _Pairs(
+        (k, kept(v))
+        for k, v in pairs
+        if not holds.search(label_key(unquoted_label(str(k))))
+    )
 
 
 #: Where :attr:`V3EpisodeState.plan_labels` keeps a plan field's name by its

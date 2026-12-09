@@ -31,14 +31,17 @@ from openadapt.transducer_fields import (
     HISTORY_WORDS,
     URI_MASK,
     _field_spans,
+    _names_history,
     _own_uri_end,
     _replace_uris,
     current_fields,
     field_match,
     history_header,
+    iso_datetime,
     iter_uri_spans,
     json_field_leaves,
     json_fields,
+    json_nested_fields,
     label_fold,
     label_key,
     mask_uris,
@@ -450,6 +453,13 @@ def _bound_field(
     if label:
         lines = []
         for line in text.split("\n"):
+            if _iso_part(line):
+                # An ISO-8601 date and time alone on its line is a value
+                # whole after any list mark (``\u2022 2026-W50-5T08:45:00Z``
+                # below ``Start``), as every field reader reads one
+                # (:func:`~openadapt.transducer_fields.value_below`).
+                mark = re.match(rf"[ \t]*{_LIST_MARK}", line)
+                line = " " * (mark.end() if mark else 0) + line[mark.end() :]
             pairs = json_fields(line)
             if pairs is not None:
                 # A JSON object is read as JSON: each top-level key its own
@@ -576,7 +586,7 @@ _LABEL_STOPWORDS = frozenset(
 )
 
 
-def _field_parts(text: str) -> list[tuple[str, str]]:
+def _field_parts(text: str, nested: bool = False) -> list[tuple[str, str]]:
     """``(label, value)`` for every ``Label: value`` or ``Label = value``
     field of a read-back, each of several on one line apart where the
     runtime's field reader parts them
@@ -600,13 +610,19 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
     (:func:`~openadapt.transducer_fields.field_match`: ``Customer Ref\tN7``,
     ``Note\turn:example:AX``, ``Carrier\tCopper | Ref: N7``), never the
     value of a label above it (``Note:`` then ``Ref\tQ8``), and a ``:``
-    inside a URI is no separator (``See urn:example:AX`` is no field)."""
+    inside a URI is no separator (``See urn:example:AX`` is no field). With
+    ``nested``, each key nested inside a JSON object's value is a field
+    too, at any depth (``{"Record": {"Name": "Gamma"}}`` shows ``Name``:
+    :func:`~openadapt.transducer_fields.json_nested_fields`), where a field
+    showing another value names another record."""
 
     out: list[tuple[str, str]] = []
     shown = current_fields(text).split("\n")
     for n, raw in enumerate(shown):
         pairs = json_fields(raw)
         if pairs is not None:
+            if nested:
+                pairs += json_nested_fields(raw) or []
             out += [(_squash(unquoted_label(k)), _squash(v)) for k, v in pairs]
             continue
         spans = _field_spans(raw)
@@ -699,6 +715,14 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     never verifies against ``Dose: 50 mg``.
     """
 
+    if not _names_history(ob.label or ""):
+        # Never a field its own label names history, nor the value a
+        # history label alone on its line leaves to the line below it
+        # (``Previous Entry:`` then ``{"Dose": "5"}``), read before any
+        # write binds: :func:`~openadapt.transducer_fields.
+        # without_history_fields`), what a history header or heading holds
+        # read out first (:func:`~openadapt.transducer_fields.current_fields`).
+        text = without_history_fields(current_fields(text))
     lines = _field_parts(text)
     # The units the obligation's own label names (``Mg`` of ``Weight
     # (Mg)``), which a field matched by a shorter label must show too.
@@ -1027,7 +1051,7 @@ def field_values_only(
     alike = same or (lambda shown, pin: _squash(shown).lower() == _squash(pin).lower())
     own = {_label_key(k): v for k, v in keyed.items()}
     shown: dict[str, list[str]] = {}
-    for lb, v in _field_parts(text) if keyed else []:
+    for lb, v in _field_parts(text, nested=True) if keyed else []:
         shown.setdefault(_label_key(lb), []).append(v)
     if any(
         (
@@ -1189,8 +1213,10 @@ def _unlabeled(
                 continue
         for a, b in _field_spans(line):
             m = field_match(line[a:b])
-            if not m or _in_uri(line[a:b], m):
-                continue  # ``https:`` of a URI is no label
+            if not m or _in_uri(line[a:b], m) or _iso_part(line[a:b]):
+                # ``https:`` of a URI is no label, nor ``2026-12-11T08`` of
+                # an ISO-8601 date and time shown alone.
+                continue
             label, value = m["label"].strip(), m["value"]
             # A label ending its line with no value shows the one below it
             # (``Delivery Note:`` then ``Albion``).
@@ -1204,6 +1230,14 @@ def _unlabeled(
                 line = _blank(line, start, a + m.start("value"))
         lines.append(line)
     return "\n".join(lines)
+
+
+def _iso_part(part: str) -> bool:
+    """``part``, one field of a line, is one ISO-8601 date and time alone,
+    after any list mark (:func:`~openadapt.transducer_fields.iso_datetime`:
+    ``2026-12-11T08:45:00Z``, ``- 2026-W50-5T08:45:00Z``): a value whole,
+    never a ``Label: value``."""
+    return iso_datetime(re.sub(rf"^[ \t]*{_LIST_MARK}", "", part))
 
 
 def _shows_identity(want: str, value: str) -> bool:
@@ -1255,7 +1289,7 @@ def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:
     if not want:
         return False
     own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
-    parts = _field_parts(without_history_fields(current_fields(text)))
+    parts = _field_parts(without_history_fields(current_fields(text)), nested=True)
     mine = [v for label, v in parts if own and _identity_label_tokens(label) == own]
     if mine:
         return not all(v.strip() and _shows_identity(want, v) for v in mine)

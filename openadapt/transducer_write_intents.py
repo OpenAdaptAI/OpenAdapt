@@ -57,6 +57,18 @@ __all__ = ["compile_write_obligations"]
 _WRITE_VERBS = r"(?:set|change|update|make|switch|move|correct|amend)"
 _ENTER_VERBS = r"(?:enter|type|put|write|input|fill\s+in|add)"
 _SELECT_VERBS = r"(?:select|choose|pick)"
+#: A verb that starts a clause of its own, never a checkbox's label: what
+#: comes after ``and`` beginning with one (``and read the Sync field``,
+#: ``and open the Sync box``) is another step, no checkbox the command
+#: before goes on to.
+_ACTION_VERBS = (
+    rf"(?:{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill|clear|edit|read"
+    r"|open|view|inspect|verify|confirm|copy|get|note|record|save|submit"
+    r"|click|press|close|cancel|delete|remove|navigate|go|find|search|review"
+    r"|print|send|create|toggle|enable|disable|upload|download|log|sign)"
+)
+#: ``check`` as a verb: never the first word of the noun ``check box``.
+_CHECK = r"check(?![^\S\n]+box\b)"
 # "and the balance exceeds 500" or "and the balance over 500" compares a value;
 # it is not a field to write. A comparison word right before the value counts
 # ("over 500"), but not one that starts a label ("the Over Limit Fee 25").
@@ -154,7 +166,7 @@ _BOX_NOUN = r"(?:checkbox|check\s+box|box|field)"
 #: never one.
 _AND_COMMAND = (
     rf"(?:and[^\S\n]+then|and|then)[^\S\n]+"
-    rf"(?:(?:(?:un)?(?:check|tick|mark)|toggle)\b"
+    rf"(?:(?:(?:un)?(?:{_CHECK}|tick|mark)|toggle)\b"
     rf"|(?:clear|enable|disable|{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill)"
     rf"[^\S\n]+(?:⟦|(?:(?!\b{_BOX_NOUN}\b)[^.,;!?\n]"
     rf"|\b{_BOX_NOUN}\b(?=[^\S\n]+(?:to|as|into|in)\b))*?"
@@ -192,11 +204,14 @@ _CLAUSE_NOUN = (
 #: Alerts box and the Sync box`` names ``Alerts``, ``the Search and Update
 #: field and the Sync box`` ``Search and Update``: :data:`_CLAUSE_NOUN`).
 #: The next checkbox the same command goes on to is named so too, after
-#: its noun and ``and the`` (``the Terms and Conditions`` of ``the Alerts
-#: box and the Terms and Conditions box``).
+#: its noun and ``and``, ``the`` or none after it (``the Terms and
+#: Conditions`` of ``the Alerts box and the Terms and Conditions box``,
+#: ``Terms and Conditions`` of ``the Alerts box and Terms and Conditions
+#: box``), never a clause of another verb (:data:`_ACTION_VERBS`: ``and
+#: read the Sync field``).
 _BOX_LABEL = re.compile(
-    rf"\b((?:(?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
-    rf"|{_BOX_NOUN}[^\S\n]+and[^\S\n]+the[^\S\n]+))"
+    rf"\b((?:(?:un)?(?:{_CHECK}|tick)(?:ing)?\s+(?:the\s+)?"
+    rf"|{_BOX_NOUN}[^\S\n]+and[^\S\n]+(?:the[^\S\n]+)?(?!{_ACTION_VERBS}\b)))"
     rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
     rf"(?:[^\S\n]+(?!{_AND_COMMAND}|{_CLAUSE_NOUN}){_BOX_WORD})*)"
     rf"(?=[^\S\n]+{_BOX_NOUN}\b{_BOX_END})",
@@ -386,16 +401,17 @@ def compile_write_obligations(
     # ``C++``, ``A/B``, ``Option (v2)``), the clause already parted at its
     # sentence and clause breaks; :func:`_clean_label` wants a letter in it.
     check_rx = re.compile(
-        r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
+        rf"\b(?P<un>un)?(?:{_CHECK}|tick)(?:ing)?\s+(?:the\s+)?"
         rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
         rf"(?:\s+(?P<noun>{_BOX_NOUN}))?\s*$",
         re.I,
     )
     # Another checkbox the same command goes on to (``Check the Search and
     # Update field and the Sync box``): a clause that is only a label and
-    # its checkbox noun, right after a checkbox's.
+    # its checkbox noun, right after a checkbox's, ``the`` before it or
+    # none, never a clause another verb starts (``read the Sync field``).
     box_rx = re.compile(
-        rf"^(?:the\s+)?(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
+        rf"^(?:the\s+)?(?!{_ACTION_VERBS}\b)(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
         rf"\s+{_BOX_NOUN}\s*$",
         re.I,
     )
