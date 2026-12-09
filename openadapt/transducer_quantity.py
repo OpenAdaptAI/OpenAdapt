@@ -22,10 +22,12 @@ from typing import Any
 
 from openadapt.transducer_fields import (
     _KNOWN_SCHEME,
+    _URI_TRAIL,
     LINE_BREAKS,
     _own_uri_end,
     _uri_as_compared,
     iter_uri_spans,
+    label_fold,
     shows_whole_uri,
     stands_alone,
     uri_ends_as_asked,
@@ -661,9 +663,11 @@ def _norm_parts(text: str) -> list[tuple[str, str, bool]]:
     (:func:`~openadapt.transducer_fields.iter_uri_spans`): a line's end
     ends a value there, so ``urn:example:file,`` of ``Ref:
     urn:example:file,`` then ``Status: Ready`` keeps its own ``,``, after
-    any line break ``str.splitlines`` knows (``\r``, ``\u2028``, ``\x85``)."""
-    lined = _lined(text)
-    squashed, out, at = lined.replace("\n", " "), [], 0
+    any line break ``str.splitlines`` knows (``\r``, ``\u2028``, ``\x85``),
+    and a tab field's label apart from its URI (``Ref\turn:demo:Z,`` keeps
+    its ``,`` as ``Ref: urn:demo:Z,`` does)."""
+    lined = _lined(text, tabs=True)
+    squashed, out, at = re.sub(r"[\n\t]", " ", lined), [], 0
     for a, b in iter_uri_spans(lined):
         uri = uri_as_compared(squashed[a:b])
         out += [(c, f, False) for c, f in _quantity_pieces(squashed[at:a])]
@@ -753,10 +757,16 @@ def url_key(value: str) -> str:
     compare (:func:`url_as_compared`); else ``""``: never a compact row of
     two (``https://a.test/A|urn:demo:N7``), each URI of which
     (:func:`~openadapt.transducer_fields.iter_uri_spans`) shows in its own
-    place and order, as text compares."""
+    place and order, as text compares, nor one with more after it than
+    what a URI's end never keeps (:data:`~openadapt.transducer_fields.
+    _URI_TRAIL`: ``https://r.test/A|ready`` is no ``https://r.test/A``)."""
     core = _bare(value)
     spans = iter_uri_spans(core)
-    single = len(spans) == 1 and spans[0][0] == 0
+    single = (
+        len(spans) == 1
+        and spans[0][0] == 0
+        and (spans[0][1] == len(core) or _URI_TRAIL.fullmatch(core, spans[0][1]))
+    )
     return url_as_compared(core) if single and _URL.fullmatch(core) else ""
 
 
@@ -882,21 +892,26 @@ def url_text_count(value: str, text: str) -> int:
     cased = "".join(c for c, _f in pieces)
     ccore = "".join(c for c, _f in cpieces)
     # The text as shown, each line and tab field apart, where a wrapper's
-    # closer is read (:func:`_owns_end`): one place each with ``cased``.
+    # closer is read (:func:`_owns_end`), each URI where it stands there
+    # (``placed``), never at a place in ``cased``, whose quantities are
+    # spaced one way (``5 mg / kg`` reads ``5 mg/kg``).
     shown = _lined(text, tabs=True)
     if "".join(f for _c, f in pieces) == normed:
         at = _folded_index(pieces)
         # Each URI as :func:`_norm_parts` read it, on its own line, where
         # it is folded, and nothing in one a quantity.
-        tokens, masked, pos = set(), "", 0
+        tokens, masked, pos, placed = set(), "", 0, {}
+        lined_uris = iter(iter_uri_spans(_lined(text, tabs=True)))
         for c, f, uri in parts:
             if uri:
                 tokens.add((pos, pos + len(f)))
+                placed[pos] = next(lined_uris)
             masked += "\x00" * len(c) if uri else c
             pos += len(f)
     else:  # not running text (an amount alone): one place each way
         cased, at, shown = normed, list(range(len(normed) + 1)), normed
         tokens, masked = set(iter_uri_spans(normed)), _without_uris(cased)
+        placed = {a: (a, b) for a, b in tokens}
     if "".join(f for _c, f in cpieces) != ncore:
         ccore = ncore
     quantities = _whole_quantities(_without_uris(ccore))
@@ -917,7 +932,7 @@ def url_text_count(value: str, text: str) -> int:
         # A value's own last ``.`` (``https://a.test/file.``) its URI's there
         # too, quoted or not, but never with more after it.
         if not all(
-            _owns_end(shown, at, m, a, b, ends_at)
+            _owns_end(shown, placed, m, a, b, ends_at)
             if own and b == uris[-1][1]
             else (m.start() + a, m.start() + b) in tokens
             or (
@@ -944,7 +959,7 @@ def url_text_count(value: str, text: str) -> int:
 
 def _owns_end(
     shown: str,
-    index: Sequence[int],
+    placed: Mapping[int, tuple[int, int]],
     m: re.Match[str],
     a: int,
     b: int,
@@ -957,15 +972,17 @@ def _owns_end(
     bracket closing what wraps the token (:func:`~openadapt.
     transducer_fields.wrapper_closes`: ``'urn:example:AX'`` holds no
     ``urn:example:AX'``), read on ``shown``, the text with its lines and
-    tab fields apart, each folded place at ``index`` there
-    (:func:`_folded_index`)."""
+    tab fields apart, at the token's own span there (``placed``, by its
+    folded start): no place in a text spaced another way (``5 mg / kg``
+    read ``5 mg/kg``) ever indexes it."""
     at = m.start() + a
     end = ends_at.get(at, -1)
     if not m.start() + b <= end <= m.end():
         return False
-    return end == m.end() or not wrapper_closes(
-        shown, index[at], index[end], index[m.end()]
-    )
+    if end == m.end():
+        return True
+    start, stop = placed[at]
+    return not wrapper_closes(shown, start, stop, stop + m.end() - end)
 
 
 def _whole_quantities(text: str) -> list[tuple[re.Pattern[str], int, int]]:
@@ -1221,18 +1238,20 @@ def unit_case_conflict(value: str, text: str) -> bool:
 
 def unit_label_key(label: str) -> str:
     """``label`` as labels compare (one line, one spelling of each character,
-    NFC: ``Cafe\u0301`` is ``Caf\u00e9``, in any case, without its
-    separator), but for each unit it names in parentheses, wherever it is,
-    whose case is kept: ``Weight (Mg) per shipment`` reads ``weight (Mg) per
-    shipment``, never the ``Weight (mg) per shipment`` field's key."""
+    NFC: ``Cafe\u0301`` is ``Caf\u00e9``, in any case as every label folds
+    (:func:`~openadapt.transducer_fields.label_fold`: ``STRASSE`` is
+    ``Stra\u00dfe``), without its separator), but for each unit it names in
+    parentheses, wherever it is, whose case is kept: ``Weight (Mg) per
+    shipment`` reads ``weight (Mg) per shipment``, never the ``Weight (mg)
+    per shipment`` field's key."""
     label = unicodedata.normalize("NFC", str(label))
     text, out, at = _squash(label.replace("_", " ")).rstrip(" :="), [], 0
     for m in re.finditer(r"\(([^()]+)\)", text):
         unit = _squash(m.group(1))
         if _is_unit(unit):
-            out += [text[at : m.start()].lower(), f"({unit})"]
+            out += [label_fold(text[at : m.start()]), f"({unit})"]
             at = m.end()
-    return "".join([*out, text[at:].lower()])
+    return "".join([*out, label_fold(text[at:])])
 
 
 def has_cased_quantity(value: str) -> bool:

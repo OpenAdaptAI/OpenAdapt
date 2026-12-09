@@ -38,6 +38,24 @@ def _combining_marks() -> str:
 #: word holds its marks (``Zone e\u0301 Code``, ``Zone \u0915\u093c Code``).
 COMBINING_MARKS = _combining_marks()
 
+
+def label_fold(text: str) -> str:
+    """``text`` in one spelling and one case, the one way every check folds
+    a label's characters: NFC (``Ca\u0302\u0301p``, ``C\u00e2\u0301p`` and
+    ``C\u1ea5p`` alike), then full case folding (``Stra\u00dfe`` is
+    ``strasse``, never ``stra\u00dfe`` by one check and ``strasse`` by
+    another), then NFC again."""
+    nfc = unicodedata.normalize("NFC", str(text))
+    return unicodedata.normalize("NFC", nfc.casefold())
+
+
+def label_key(label: str) -> str:
+    """``label`` as a read-back's labels compare, displayed or a pin's key
+    alike: folded (:func:`label_fold`), an underscore a space
+    (``Record_ID`` is ``record id``), any spacing."""
+    return " ".join(label_fold(label).replace("_", " ").split())
+
+
 #: A list bullet, one class for every pattern that reads one.
 _BULLET = r"[-*•·▪◦–—]"
 
@@ -89,8 +107,11 @@ _URI = (
 _LABEL_SEP = r"[:=](?!//)"
 
 #: What may follow a label's separator: a space, the end of the line, a
-#: letter or digit, or a signed number (``Total:-1``, ``Total:\u22121``).
-_AFTER_SEP = r"(?=\s|$|[^\W_]|[-+\u2212][\d.])"
+#: letter or digit, a signed number (``Total:-1``, ``Total:\u22121``), or a
+#: quote opening a value (``R&D ID:'C'``, ``Note:"Albion"``), so a field
+#: shown with no space after its separator parts its line as one with a
+#: space does (``| R&D ID:'C'`` as ``| R&D ID: 'C'``).
+_AFTER_SEP = r"(?=\s|$|[^\W_]|[-+\u2212][\d.]|['\"][^\s'\"])"
 
 #: How a label starts: a letter in any script or a digit, perhaps after a
 #: ``%`` or ``#`` (``% Complete``, ``# Units``, ``\u00c9tage Code``, ``2nd
@@ -237,11 +258,21 @@ _VALUE_STOP = re.compile(
     rf"|[;,](?=[^\S\n]+{FIELD_BARRIER})|(?=[;,][^\S{LINE_BREAKS}])(?i:{_NEXT_FIELD})"
 )
 
+
+def _tab_label(name: str) -> str:
+    """A ``Label<tab>`` before its value, the label in group ``name``, as
+    :data:`TAB_FIELD` and :data:`_VALUE_HEAD` both read one: never a tab
+    that only aligns a separator (``Ref\t: N7``)."""
+    return rf"(?P<{name}>[^\t:=\n]{{1,80}}?)[ ]*\t(?![ \t]*[:=])[ \t]*"
+
+
 #: What may stand before a URI that is all of its line's value: nothing, or
-#: a ``Label:`` after any list mark (``Ref: https://a.test/P,``, ``- Link:
-#: https://a.test/P;``), as :data:`FIELD_PART` reads one.
+#: a ``Label:`` or ``Label<tab>`` after any list mark (``Ref:
+#: https://a.test/P,``, ``- Link: https://a.test/P;``, ``Ref\turn:demo:Z,``),
+#: as :func:`field_match` reads one.
 _VALUE_HEAD = re.compile(
-    rf"[ \t]*{_LIST_MARK}(?:(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*)?"
+    rf"[ \t]*{_LIST_MARK}(?:(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*"
+    rf"|{_tab_label('tab')})?"
 )
 
 
@@ -265,7 +296,7 @@ def _whole_value_end(text: str, start: int) -> int | None:
     semi = max(text.rfind(c, head, start) for c in ";,") + 1
     if semi:
         field = _VALUE_HEAD.fullmatch(text, semi, start)
-        if field and field.group("label"):
+        if field and (field.group("label") or field.group("tab")):
             head = semi
     if not _VALUE_HEAD.fullmatch(text, head, start):
         return None
@@ -378,12 +409,37 @@ def wrapper_closes(text: str, a: int, b: int, end: int | None = None) -> bool:
     line = text[head : min([s for s in stops if s >= 0], default=len(text))]
     start = max(s for s, _e in _field_spans(line) if s <= a - head)
     prefix, body = line[start : a - head], text[a:end]
+    if any(q in tail for q in _open_quotes(prefix)):
+        return True  # a quote its field opened before it (``'See urn:demo:X'``)
     return any(
         _open_depth(prefix, opener, closer)
         and closer in tail
         and body.count(closer) > body.count(opener)
         for closer, opener in _URI_OPENERS.items()
     )
+
+
+#: What an opening quote follows, beyond the start of its field or a space.
+_QUOTE_OPENS_AFTER = "([{:=,;"
+
+
+def _open_quotes(text: str) -> set[str]:
+    """The quotes (``'``, ``"``) ``text``, the start of a field, leaves
+    open, read forward: one opens at the start or after a space or what
+    :data:`_QUOTE_OPENS_AFTER` holds (``'See ``, ``Note: "See ``) and closes
+    before no letter or digit; one inside a word is an apostrophe
+    (``Bob's Ref: ``, ``'Don't see ``), opening nothing nor closing."""
+    open_: set[str] = set()
+    for i, ch in enumerate(text):
+        if ch not in "'\"":
+            continue
+        prev, nxt = text[i - 1 : i], text[i + 1 : i + 2]
+        if ch in open_:
+            if not (nxt.isalnum() or nxt == "_"):
+                open_.discard(ch)
+        elif not prev or prev.isspace() or prev in _QUOTE_OPENS_AFTER:
+            open_.add(ch)
+    return open_
 
 
 def _open_depth(text: str, opener: str, closer: str) -> int:
@@ -435,15 +491,22 @@ def uri_ends_as_asked(uri: str, text: str, a: int, b: int) -> bool:
     ends = (
         not after
         or after.isspace()
-        or after in "|;," + FIELD_BARRIER
+        or after in "|" + FIELD_BARRIER
+        or _CLAUSE_SEPARATOR.match(text, end) is not None
         or wrapper_closes(text, a, end, end + 1)
-        or (after in "'\"" and text.count(after, head, a) % 2 == 1)
+        or after in _open_quotes(text[head:a])
     )
     return (
         ends
         and (b == end or (b < end and not wrapper_closes(text, a, b, end)))
         and _uri_as_compared(text[a:end]) == _uri_as_compared(uri)
     )
+
+
+#: A ``;`` or ``,`` that separates a clause or field going on after it on
+#: its line (``See https://r.test/X., next item``), never one ending its
+#: line or field (``Ref: https://r.test/X.,``), which is the URI's own.
+_CLAUSE_SEPARATOR = re.compile(rf"[;,][^\S{LINE_BREAKS}]+[^\s|{FIELD_BARRIER}]")
 
 
 def mask_uris(text: str) -> str:
@@ -554,8 +617,7 @@ FIELD_PART = re.compile(
 #: tab that only aligns a separator (``Ref\t: N7``) is none: that is a
 #: :data:`FIELD_PART`.
 TAB_FIELD = re.compile(
-    rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ ]*\t(?![ \t]*[:=])[ \t]*"
-    r"(?P<value>.*?)[ \t]*$"
+    rf"^[ \t]*{_LIST_MARK}{_tab_label('label')}(?P<value>.*?)[ \t]*$"
 )
 
 

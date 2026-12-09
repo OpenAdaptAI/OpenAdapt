@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import enum
 import re
-import unicodedata
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +34,8 @@ from openadapt.transducer_fields import (
     field_match,
     history_header,
     iter_uri_spans,
+    label_fold,
+    label_key,
     mask_uris,
     shows_whole_uri,
     uris_of,
@@ -540,8 +541,10 @@ _LABEL_WORD = re.compile(rf"(?:[^\W_][{COMBINING_MARKS}]*)+")
 
 def _label_words(label: str) -> list[str]:
     """The words of ``label`` (:data:`_LABEL_WORD`), in one spelling of each
-    character (NFC: ``e\u0301`` reads ``\u00e9``) and one case."""
-    return _LABEL_WORD.findall(unicodedata.normalize("NFC", label).lower())
+    character and one case, as every label compares (:func:`~openadapt.
+    transducer_fields.label_fold`: ``e\u0301`` reads ``\u00e9``,
+    ``Stra\u00dfe`` ``strasse``)."""
+    return _LABEL_WORD.findall(label_fold(label))
 
 
 def _label_tokens(label: str) -> set[str]:
@@ -874,7 +877,7 @@ def field_values_only(
     ``same`` compares them, else in one case and spacing."""
     keyed = {str(k): str(v) for k, v in (pins or {}).items()}
     alike = same or (lambda shown, pin: _squash(shown).lower() == _squash(pin).lower())
-    own = {_label_key(k.replace("_", " ")): v for k, v in keyed.items()}
+    own = {_label_key(k): v for k, v in keyed.items()}
     shown: dict[str, list[str]] = {}
     for lb, v in _field_parts(text) if keyed else []:
         shown.setdefault(_label_key(lb), []).append(v)
@@ -897,16 +900,21 @@ def field_values_only(
 def _contradicts_pin(shown: str, pin: str, same: Callable[[str, str], bool]) -> bool:
     """``shown``, a field's value under a pinned key's own label, is another
     value than ``pin`` as ``same`` compares them, perhaps ending a sentence
-    (``MRN: 12.`` shows ``12``); an empty field contradicts nothing."""
+    (``MRN: 12.``, ``Ref: urn:example:A.``), but for a URI pin that asks
+    for its own last ``.`` and is not shown with it (:func:`~openadapt.
+    transducer_fields.shows_whole_uri`: ``https://r.test/x/..`` is no
+    ``https://r.test/x/.``); an empty field contradicts nothing."""
     value = _squash(shown)
-    return bool(value) and not (same(value, pin) or same(value.removesuffix("."), pin))
+    period = shows_whole_uri(pin, value) and same(value.removesuffix("."), pin)
+    return bool(value) and not (same(value, pin) or period)
 
 
 def _label_key(label: str) -> str:
-    """``label`` as a read-back's labels compare: one spelling of each
-    character (NFC: ``Cafe\u0301 ID`` is ``Caf\u00e9 ID``), any case and
-    spacing."""
-    return _squash(unicodedata.normalize("NFC", label)).casefold()
+    """``label`` as a read-back's labels compare, displayed or a pin's key
+    alike (:func:`~openadapt.transducer_fields.label_key`: ``Cafe\u0301 ID``
+    is ``Caf\u00e9 ID``, ``Record_ID`` is ``record id`` as ``record_id`` is,
+    ``Stra\u00dfe`` is ``STRASSE``)."""
+    return label_key(label)
 
 
 def _names_pinned_key(label: str, pins: Mapping[str, str]) -> bool:

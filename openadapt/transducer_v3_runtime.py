@@ -16,6 +16,7 @@ Hooks:
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import inspect
 import json
@@ -35,8 +36,12 @@ from openadapt.transducer_fields import (
     _LABEL_AHEAD,
     _LABEL_HEAD,
     _LABEL_SEP,
+    _LIST_MARK,
     _VALUE,
+    COMBINING_MARKS,
+    _field_spans,
     current_fields,
+    label_key,
     mask_uris,
     mask_uris_but,
     shows_whole_uri,
@@ -572,28 +577,46 @@ def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("form") or el.get("container") or el.get("frame") or "")
 
 
-def _label_pattern(label: str) -> str:
-    """``label`` as the text may show it: its words apart by spaces or
-    underscores (``start date`` is ``start_date``), in any case, each
-    character in either spelling (``Caf\u00e9`` is ``Cafe\u0301``)."""
-
-    def either(ch: str) -> str:
-        apart = unicodedata.normalize("NFD", ch)
-        return (
-            re.escape(ch) if apart == ch else f"(?:{re.escape(ch)}|{re.escape(apart)})"
-        )
-
-    label = unicodedata.normalize("NFC", label.strip())
-    return r"[\s_]+".join(
-        "".join(map(either, part)) for part in re.split(r"[\s_]+", label) if part
-    )
-
-
 def _norm_label(label: str) -> str:
-    """A field label as labels compare, each character in one spelling (NFC):
-    ``Order_Status:`` is ``order status``, ``Cafe\u0301`` is ``caf\u00e9``."""
-    label = unicodedata.normalize("NFC", label)
-    return _norm_text(label.replace("_", " ")).rstrip(" :")
+    """A field label as labels compare (:func:`~openadapt.transducer_fields.
+    label_key`): ``Order_Status:`` is ``order status``, ``Cafe\u0301`` is
+    ``caf\u00e9``, ``Stra\u00dfe`` is ``strasse``."""
+    return label_key(label).rstrip(" :")
+
+
+#: Where a label may start in a field (:func:`_field_spans`): its start, or
+#: after a ``|``, ``;`` or ``,`` inside it (``Notes: a | Dose 5``), past any
+#: space, a list mark taken or not (``group(1)``).
+_LABEL_STARTS = re.compile(rf"(?:^|[\n\r|;,])[^\S\n]*({_LIST_MARK})")
+
+#: What follows a label in a field: its separator, or a space before a
+#: value with none (``Dose 50``), then the value (:data:`_VALUE`).
+_AFTER_LABEL = re.compile(rf"([^\S\n]*[:=][^\S\n]*|[^\S\n]+){_VALUE}", re.I)
+
+
+@functools.lru_cache(maxsize=4096)
+def _row_fields(row: str) -> tuple[tuple[int, int], ...]:
+    """:func:`~openadapt.transducer_fields._field_spans` of ``row``, a line as
+    shown, tabs and all, read once."""
+    return tuple(_field_spans(row))
+
+
+def _labelled_at(part: str, at: int, want: str) -> int | None:
+    """Where a label starting at ``at`` of ``part`` that is ``want`` as
+    labels compare (:func:`~openadapt.transducer_fields.label_key`) ends,
+    the shortest such; else ``None``. Every spelling of a character alike
+    (``C\u1ea5p``, ``C\u00e2\u0301p``, ``Ca\u0302\u0301p``), each case
+    (``STRASSE`` is ``Stra\u00dfe``), its words apart by spaces or
+    underscores (``Start Date`` is ``start_date``); a combining mark after
+    it is still its own (``Cafe\u0301`` is no ``Cafe``)."""
+    if at >= len(part) or part[at].isspace() or part[at] == "_":
+        return None
+    for end in range(at + 1, min(len(part), at + 3 * len(want) + 4) + 1):
+        if part[end - 1] in " _" or re.match(f"[{COMBINING_MARKS}]", part[end:]):
+            continue
+        if label_key(part[at:end]) == want:
+            return end
+    return None
 
 
 #: The rest of a longer label after a label shown with no separator: words,
@@ -632,22 +655,47 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     separator (``Notes:``) reads ``Notes``, and a key spelled with
     underscores (``start_date``) reads the text's ``Start Date`` or
     ``start_date``."""
-    label = label.strip().rstrip(":=").strip().replace("_", " ")
-    if not label:
+    want = label_key(label.strip().rstrip(":="))
+    if not want:
         return []
-    lines = re.sub(r"[^\S\n]+", " ", str(text))
     rows = str(text).split("\n")
     out: list[tuple[str, str]] = []
-    sep = r"[^\S\n]*[:=][^\S\n]*"
-    pattern = rf"{_FIELD_START}({_label_pattern(label)})({sep}|[^\S\n]+){_VALUE}"
+    # Each line parted into its fields as shown, tabs and all, before any
+    # space is squashed (:func:`_row_fields`): ``Note: Albion | Ref\tN7`` is
+    # two fields, never one ``Note`` of ``Albion | Ref N7``, as the
+    # obligation matcher reads them.
+    for n, row in enumerate(rows):
+        for a, b in _row_fields(row):
+            part = re.sub(r"[^\S\n]+", " ", row[a:b])
+            rest = row[b:]
+            out += _part_entries(part, want, rest, rows[n + 1 :], bare)
+    return out
+
+
+def _part_entries(
+    part: str, want: str, rest: str, below: Sequence[str], bare: bool
+) -> list[tuple[str, str]]:
+    """``(label as shown, value)`` of each field under ``want``
+    (:func:`label_key`) that ``part``, one field of a line its space
+    squashed, shows (:func:`_field_entries`), ``rest`` the rest of its line
+    and ``below`` the lines under it."""
+    out: list[tuple[str, str]] = []
     # Never a field inside a URL (``Link: https://example.test/item;
     # version=2`` shows no ``version``).
-    uris = uri_spans(lines)
-    for m in re.finditer(pattern, lines, re.I):
-        if any(a <= m.start(1) < b for a, b in uris):
+    uris = uri_spans(part)
+    done = 0
+    for start in _LABEL_STARTS.finditer(part):
+        # A list mark before a label, or the label's own start (``2FA``).
+        for at in dict.fromkeys((start.end(), start.start(1))):
+            end = _labelled_at(part, at, want) if at >= done else None
+            m = _AFTER_LABEL.match(part, end) if end is not None else None
+            if m and not any(a <= at < b for a, b in uris):
+                break
+        else:
             continue
-        value = m.group(3)
-        if ":" not in m.group(2) and "=" not in m.group(2):
+        done = m.end()
+        value = m.group(2)
+        if ":" not in m.group(1) and "=" not in m.group(1):
             # No separator: a value at all, not the rest of a longer label
             # (``Notes 2:``, ``Dose (mg):``). A note inside the value
             # (``50 (note: provisional)``) is part of it.
@@ -663,12 +711,11 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
             # that line as shown, tabs and all (:func:`~openadapt.
             # transducer_fields.value_below`: ``Albion`` of ``\u2022 Albion
             # | Ref\tN7``), as the obligation matcher reads it.
-            n = lines.count("\n", 0, m.end())
-            nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
-            alone = not lines[m.end() :].split("\n", 1)[0].strip()
+            nxt = next((r for r in below if r.strip()), "")
+            alone = not (part[m.end() :] + rest).strip()
             span = value_below(nxt) if alone else None
             value = nxt[span[0] : span[1]] if span else ""
-        out.append((m.group(1), _squash(value)))
+        out.append((part[at:end], _squash(value)))
     return out
 
 
@@ -1040,7 +1087,6 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     if not _norm_text(text):
         return False
     values = field_values_only(text, pins, lambda v, p: _is_pin(v, str(p)))
-    masked = _norm_text(mask_uris(values))
     for key, value in pins.items():
         pin = _norm_text(value)
         label = _norm_text(str(key).replace("_", " "))
@@ -1067,10 +1113,18 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # (``(urn:example:P)`` is no ``urn:example:P)``): :func:`~openadapt.
         # transducer_fields.shows_whole_uri`.
         if uri_spans(value):
-            shown = _norm_text(mask_uris_but(values, uris_of(value)))
+            raw = mask_uris_but(values, uris_of(value))
         else:
-            shown = masked
-        if not (_whole_token(pin, shown) and shows_whole_uri(str(value), values)):
+            raw = mask_uris(values)
+        if not (
+            _whole_token(pin, _norm_text(raw)) and shows_whole_uri(str(value), values)
+        ):
+            return False
+        if has_quantity(str(value)) and not quantity_count(str(value), raw):
+            # A unit in the case it was pinned in, read whole on the text as
+            # shown, never folded (``5 mW`` is no ``5 MW``), as the reopened
+            # check reads one (:func:`~openadapt.transducer_quantity.
+            # quantity_count`).
             return False
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.
@@ -1179,10 +1233,14 @@ def _without_fields_naming(text: str, label: str) -> str:
     Monday``), its first value line past any blank lines, as
     :func:`~openadapt.transducer_fields.without_history_fields` reads one
     (``Previous Notes:``, a blank line, then ``Ships Monday``)."""
-    # An underscore parts words as a space does (``Previous_Notes``).
-    words = (
-        rf"[^\S\n]*[^\n\r|;,:=]*?(?<![^\W_]){_label_pattern(label)}(?![^\W_])"
-        r"[^\n\r|;,:=]*?"
+    # The label's words a whole run of the shown label's, as labels compare
+    # (:func:`~openadapt.transducer_fields.label_key`): an underscore parts
+    # words as a space does (``Previous_Notes``), every spelling of a
+    # character alike (``Previous Ca\u0302\u0301p`` holds ``C\u1ea5p``).
+    want = label_key(label)
+    holds = re.compile(rf"(?<![^\W_]){re.escape(want)}(?![^\W_]|[{COMBINING_MARKS}])")
+    field = re.compile(
+        rf"{_FIELD_START}[^\S\n]*([^\n\r|;,:=]*?)[^\S\n]*[:=]{_VALUE}", re.I
     )
     # A value line below a history label alone on its line: up to a blank
     # line or another ``Label:``.
@@ -1191,12 +1249,13 @@ def _without_fields_naming(text: str, label: str) -> str:
     first = re.compile(
         rf"(?:[^\S\n]*[\n\r])+(?!{_LABEL_AHEAD})[^\S\n]*\S[^\n\r]*", re.I
     )
-    out, at = [], 0
-    for m in re.finditer(rf"{_FIELD_START}{words}[^\S\n]*[:=]{_VALUE}", text, re.I):
-        if m.start() < at:
+    out, at, pos = [], 0, 0
+    while want and (m := field.search(text, pos)):
+        pos = m.start() + 1
+        if m.start() < at or not holds.search(label_key(m.group(1))):
             continue
         end = m.end()
-        if not m.group(1).strip() and (line := first.match(text, end)):
+        if not m.group(2).strip() and (line := first.match(text, end)):
             end = line.end()
         # Its value may go on below, inline value or not (``Previous Notes:
         # Prior entry`` then ``  Ships Monday``).

@@ -14183,3 +14183,169 @@ def test_r54_a_tab_field_keeps_its_uri_apart_from_an_earlier_opener() -> None:
         assert _shows_pins(row, {"record": uri})
         assert _read_back_in(SavedWrite("input|ref", uri, 1, confirmed=True), row)
         assert not value_in_confirmed_writes(uri, [f"(see {uri}"])
+
+
+def test_r55_a_url_key_never_drops_a_word_after_its_uri() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import url_key
+
+    assert url_key("https://r.test/A|ready") == ""
+    assert url_key("https://r.test/A.") == "https://r.test/A"
+    assert not value_in_confirmed_writes("https://r.test/A|ready", ["https://r.test/A"])
+    assert value_in_confirmed_writes("https://r.test/A", ["https://r.test/A"])
+
+
+def test_r55_runtime_parts_a_tab_field_before_squashing_its_line() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    row = "Note: Albion | Ref\tN7"
+    long = SavedWrite("input|note", "Albion | Ref N7", 1, confirmed=True)
+    assert not _read_back_in(long, row)
+    assert _read_back_in(SavedWrite("input|note", "Albion", 1, confirmed=True), row)
+    assert _field_entries(row, "Note") == [("Note", "Albion")]
+    assert not _r44_ok(compile_write_obligations("Set Note to 'Albion | Ref N7'."), row)
+
+
+@pytest.mark.parametrize("spelling", ["Cấp", "Cấp"])
+def test_r55_a_partly_decomposed_label_still_contradicts(spelling: str) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|Cấp", "1", 1, confirmed=True)
+    assert not _read_back_in(w, f"Cấp: 1\n{spelling}: 0")
+    assert _read_back_in(w, f"{spelling}: 1")
+    obs = compile_write_obligations("Check the Cấp box. Set Phase to 'Done'.")
+    assert not _r44_ok(obs, f"Name: Batch\nPhase: Done\nCấp: 1\n{spelling}: 0")
+
+
+def test_r55_a_hyphenated_checkbox_label_keeps_its_write() -> None:
+    obs = compile_write_obligations("Check the 2-Factor box. Set Phase to 'Done'.")
+    writes = [o.label for o in obs if o.kind == "write"]
+    assert "2-Factor" in writes and "Phase" in writes
+    assert not _r44_ok(obs, "Name: Batch\nPhase: Done\n2-Factor: 1\n2-Factor: 0")
+
+
+def test_r55_labels_fold_one_way_for_pins_and_writes() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in, _shows_pins
+
+    pins = {"Straße": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "Batch Straße: B\nBatch Straße: C"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record(
+        [write], text + "\nPhase: Done", ["Done"], pins
+    ).ok
+    assert _shows_pins("Batch Straße: B", pins)
+    w = SavedWrite("input|Straße", "1", 1, confirmed=True)
+    assert not _read_back_in(w, "Straße: 1\nSTRASSE: 0")
+    assert _read_back_in(w, "STRASSE: 1")
+
+
+def test_r55_an_inline_field_with_a_quote_after_its_colon_is_its_own() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    for shown in ("'C'", '"C"'):
+        text = f"R&D ID: B\nCarrier: Copper | R&D ID:{shown}\nPhase: Done"
+        assert not _shows_pins(text, pins)
+        assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    clean = "R&D ID: B\nCarrier: Copper\nPhase: Done"
+    assert evaluate_reopened_record([write], clean, ["Done"], pins).ok
+
+
+def test_r55_an_underscored_label_is_the_pinned_key() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"record_id": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "Record_ID: C\nNote: B\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    own = "Record_ID: B\nPhase: Done"
+    assert _shows_pins(own, pins)
+    assert evaluate_reopened_record([write], own, ["Done"], pins).ok
+
+
+def test_r55_a_uri_pin_asking_for_its_period_is_contradicted_by_more() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "https://r.test/x/."}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "ID: https://r.test/x/..\nNote: https://r.test/x/.\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    own = "ID: https://r.test/x/.\nPhase: Done"
+    assert evaluate_reopened_record([write], own, ["Done"], pins).ok
+    urn = {"id": "urn:demo:A"}
+    assert evaluate_reopened_record(
+        [write], "ID: urn:demo:A.\nPhase: Done", ["Done"], urn
+    ).ok
+
+
+def test_r55_a_runtime_pin_found_off_its_label_keeps_its_units_case() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"capacity": "5 MW"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    assert not _shows_pins("Nameplate: 5 mW", pins)
+    assert not evaluate_reopened_record(
+        [write], "Nameplate: 5 mW\nPhase: Done", ["Done"], pins
+    ).ok
+    assert _shows_pins("Nameplate: 5 MW", pins)
+
+
+def test_r55_a_comma_ending_a_field_is_the_uris_own() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    row = "Ref: https://r.test/X.,"
+    assert not value_in_confirmed_writes("https://r.test/X.", [row])
+    assert value_in_confirmed_writes("https://r.test/X.,", [row])
+    assert not _shows_pins(row, {"record": "https://r.test/X."})
+    assert value_in_confirmed_writes(
+        "https://r.test/X.", ["See https://r.test/X., next"]
+    )
+
+
+def test_r55_a_prose_quote_around_a_uri_never_is_its_own() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in, _shows_pins
+
+    uri = "urn:demo:X'"
+    row = "'See urn:demo:X'"
+    assert not value_in_confirmed_writes(uri, [row])
+    assert not _shows_pins(row, {"record": uri})
+    assert not _read_back_in(SavedWrite("input|link", uri, 1, confirmed=True), row)
+    apostrophe = "Bob's Ref: urn:demo:X'"
+    assert value_in_confirmed_writes(uri, [apostrophe])
+    line = '"Note: a | Ref: https://r.test/x/."'
+    assert value_in_confirmed_writes("https://r.test/x/.", [line])
+    assert _read_back_in(SavedWrite("input|link", uri, 1, confirmed=True), apostrophe)
+
+
+def test_r55_a_tab_field_keeps_its_uris_final_comma() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    row = "Ref\turn:demo:Z,"
+    assert value_in_confirmed_writes("urn:demo:Z,", [row])
+    assert not value_in_confirmed_writes("urn:demo:Z", [row])
+    assert _read_back_in(SavedWrite("input|ref", "urn:demo:Z,", 1, confirmed=True), row)
+    assert not _read_back_in(
+        SavedWrite("input|ref", "urn:demo:Z", 1, confirmed=True), row
+    )
+
+
+@pytest.mark.parametrize("rate", ["5 mg/kg", "5 mg / kg"])
+def test_r55_a_spaced_quantity_never_shifts_where_a_uri_ends(rate: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    text = f"Rate: {rate} (pending\nurn:demo:A)B)"
+    assert value_in_confirmed_writes("urn:demo:A)B)", [text])
+    assert not value_in_confirmed_writes(
+        "urn:demo:A)B)", [f"Rate: {rate} (urn:demo:A)B)"]
+    )

@@ -48,7 +48,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-from openadapt.transducer_fields import COMBINING_MARKS
+from openadapt.transducer_fields import COMBINING_MARKS, label_key
 from openadapt.transducer_obligations import CompiledFieldObligation
 from openadapt.transducer_quantity import _norm_value, _squash, unit_label_key
 
@@ -288,7 +288,7 @@ def compile_write_obligations(
     )
     check_rx = re.compile(
         r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
-        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS} ]{{0,40}}?))"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS} /&-]{{0,40}}?))"
         r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
         re.I,
     )
@@ -444,9 +444,9 @@ def compile_write_obligations(
 
 
 def _label_key(label: str) -> str:
-    """``label`` as labels compare: one spelling of each character (NFC:
-    ``Cafe\u0301`` is ``Caf\u00e9``), any case and spacing."""
-    return " ".join(unicodedata.normalize("NFC", label).lower().split())
+    """``label`` as labels compare (:func:`~openadapt.transducer_fields.
+    label_key`)."""
+    return label_key(label)
 
 
 def _identity_label(raw: str) -> str | None:
