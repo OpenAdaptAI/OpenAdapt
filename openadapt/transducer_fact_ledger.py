@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
-from openadapt.transducer_v3_runtime import observation_state_prefix
+from openadapt.transducer_v3_runtime import _UNITS, observation_state_prefix
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt.simplex_transducer import (
@@ -369,11 +369,19 @@ class MonotoneFactLedger:
 
 
 def _semantic_tokens(text: str) -> frozenset[str]:
-    return frozenset(
-        tok
-        for tok in (t.lower() for t in _TOKEN_RE.findall(text or ""))
-        if tok not in _LATCH_STOPWORDS
-    )
+    """``text``'s words, lowercased but for a unit after a number (``5 Mg``,
+    ``5Mg``), whose case is kept as :func:`~openadapt.transducer_v3_runtime.
+    _norm_value` keeps it: ``5 mg`` after ``5 Mg`` is other content."""
+    raw = _TOKEN_RE.findall(text or "")
+    out = set()
+    for i, tok in enumerate(raw):
+        low = tok.lower()
+        if low in _LATCH_STOPWORDS:
+            continue
+        glued = re.fullmatch(r"\d+(\D+)", tok)
+        unit = glued.group(1) if glued else tok if i and raw[i - 1].isdigit() else ""
+        out.add(tok if unit and unit.lower() in _UNITS else low)
+    return frozenset(out)
 
 
 def _token_hash(tokens: frozenset[str]) -> str:
@@ -405,6 +413,11 @@ def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> s
             value = raw.get(name)
         if _has_value(value):
             parts.append(str(value))
+    # A fill-and-submit plan's own field values (``5 mg``) are what it types.
+    spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
+    for f in spec.get("fields", raw.get("fields")) or []:
+        if isinstance(f, Mapping) and _has_value(f.get("value")):
+            parts.append(str(f["value"]))
     for key in sorted(dirty_fields or {}):
         value = (dirty_fields or {})[key]
         if _has_value(value):

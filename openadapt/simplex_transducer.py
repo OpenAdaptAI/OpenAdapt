@@ -1345,11 +1345,10 @@ class OpaqueCredentialVault:
                         )
                         if m.end(1) > m.start(1)
                     ]
-            spans = [
-                (a, b, h)
-                for a, b, h in spans
-                if not any(a < he and hs < b for hs, he in handles)
-            ]
+            # A secret reaching into or past a handle (``vault://k`` then
+            # ``XYZ`` of the secret ``kXYZ``) keeps the handle whole and is
+            # redacted outside it: none of its characters is left behind.
+            spans = [(x, y, h) for a, b, h in spans for x, y in _outside(a, b, handles)]
             out, at = [], 0
             # Leftmost first, the longest of those. Overlapping spans (``abc``
             # and ``cdefghij`` in ``abcdefghij``) are one: the whole of their
@@ -1408,6 +1407,23 @@ def _last_executed_commit(commits: Sequence[SagaCommitRecord]) -> int:
     is commit 1), or 0 when no record carries the order."""
     latest = max(commits, key=_executed_seq, default=None)
     return latest.commit_index if latest is not None and _executed_seq(latest) else 0
+
+
+def _outside(
+    start: int, end: int, holes: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The non-empty pieces of ``[start, end)`` outside every ``hole``."""
+    pieces = [(start, end)]
+    for hs, he in holes:
+        pieces = [
+            piece
+            for a, b in pieces
+            for piece in (
+                [(a, b)] if b <= hs or he <= a else [(a, min(b, hs)), (max(a, he), b)]
+            )
+            if piece[0] < piece[1]
+        ]
+    return pieces
 
 
 class WriteAheadSagaLog:
@@ -4631,6 +4647,10 @@ class SimplexTransducer:
                 safe_summary["submitted_form"] = self.vault.redact(
                     self._v3.submitted_form(state)
                 )
+                if self._v3.ambiguous_save(state) == commit_index:
+                    # A Save two forms share, typed values or not: a restart
+                    # never verifies it either, until another save runs.
+                    safe_summary["ambiguous_save"] = True
                 # The order saves ran in, a retry included, so a restart knows
                 # which commit ran last (:func:`_last_executed_commit`).
                 safe_summary["executed_seq"] = 1 + max(
