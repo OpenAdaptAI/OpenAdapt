@@ -417,24 +417,25 @@ _LABEL_WORDS = (
     "note|notes|status|dose|unit|rate|cost|role|plan|form|item|part|dept|site|"
     "room|ward|diag|desc|text|memo|addr|city|state|phone|email|order|total|"
     "price|count|value|level|grade|stage|phase|score|title|label|owner|group|"
-    "class|batch|alert|error"
+    "class|batch|alert|error|description|comment|comments|reason|priority|"
+    "route|weight|height|amount|quantity|address|account|category|subject|"
+    "message|location|contact|start|end|due|age|sex|gender"
 )
 
-#: A registered URI scheme, which no label is spelled as, in any case
-#: (``Sms:5550101`` is ``sms:5550101``).
+#: A registered URI scheme (``sms:5550101``, ``mailto:a@b.test``): a single
+#: word after a semicolon spelled as one is a value, never a field
+#: (:data:`_NEXT_FIELD`).
 _KNOWN_SCHEME = r"(?i:https?|ftp|mailto|tel|sms|sip|urn|data|file)"
 
 #: A URI token (``https://x.test``, ``xmpp:12345``, ``XMPP:room``,
-#: ``mailto:team@example.test``), the one rule that tells a value from a
-#: ``Label:``: a scheme, its rest right after its colon, that is a ``://``,
-#: a registered scheme (:data:`_KNOWN_SCHEME`), or a scheme all in lowercase
-#: or all in uppercase that is no label word (:data:`_LABEL_WORDS`). Any
-#: other Title-Case word (``Status:Cancelled``) is never a scheme, nor is a
-#: label word (``ID:12345``, ``status:Cancelled``).
+#: ``Matrix:room``, ``mailto:team@example.test``), the one rule that tells a
+#: value from a ``Label:``: a scheme, its rest right after its colon, that is
+#: a ``://``, or a scheme that is no label word (:data:`_LABEL_WORDS`) in any
+#: case. A label word is never a scheme (``ID:12345``, ``Status:Cancelled``,
+#: ``status:Cancelled``).
 _URI = (
     r"(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
-    rf"|(?:{_KNOWN_SCHEME}|(?!(?i:{_LABEL_WORDS}):)"
-    r"(?-i:[a-z][a-z0-9+.-]*|[A-Z][A-Z0-9+.-]*)):(?=[^\s:=]))"
+    rf"|(?!(?i:{_LABEL_WORDS}):)[A-Za-z][A-Za-z0-9+.-]*:(?=[^\s:=]))"
 )
 _LABEL_SEP = r"[:=](?!//)"
 
@@ -465,8 +466,14 @@ _LABEL_AHEAD = _label_ahead()
 #: A comma or semicolon that starts another field (``, Dose: 5``, ``; Status:
 #: Active``, ``; order status:Cancelled``), not one inside a free-text value
 #: (``Ships Monday; call first.``, ``Ships Monday; contact mailto:a@b.test``,
-#: ``Ships Monday; Contact XMPP:room``).
-_NEXT_FIELD = rf"[,;](?={_LABEL_AHEAD})"
+#: ``Ships Monday; Contact XMPP:room``). After a semicolon, one word alone
+#: before its separator always starts a field (``; priority:High``, ``;
+#: route:oral``), but for a registered scheme (``; sms:5550101``) or a
+#: ``://``; a longer clause starts one only where its last word is no URI.
+_NEXT_FIELD = (
+    rf"(?:;(?=[^\S\n]*(?!{_KNOWN_SCHEME}:)[A-Za-z][\w-]*[^\S\n]*{_LABEL_SEP}"
+    rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}))"
+)
 
 #: A field value: up to the end of the line, a ``|``, or the next field.
 _VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
@@ -606,8 +613,15 @@ _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
 #: Where a quantity found in running text may start: never inside a longer
 #: number or word, nor after a sign, thousands separator or fraction bar
 #: (``-123 Mg``, ``\u2212123 Mg``, ``\u00b1123 Mg``, ``1,123 Mg``, ``1/123
-#: Mg``), each of which makes it another quantity.
-_QUANTITY_START = r"(?<![\w./+,\-\u2212\u2013\u2014\u00b1])"
+#: Mg``), each of which makes it another quantity. A comma after a word is a
+#: list's (``123 Mg,123 Mg``), never a thousands separator.
+_QUANTITY_START = r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
+
+#: Where a quantity found in running text ends, after its unit: never inside
+#: a longer or compound unit (``123 Mg/kg``, ``123 Mg-h``, ``123 Mg.m``),
+#: though a sentence may end right after it (``123 Mg.``). The page's
+#: read-back and the count of the task's mentions both end it here.
+_QUANTITY_END = r"(?![\w/-]|\.\w)"
 
 
 def _unit_case_differs(shown: str, value: str) -> bool:
@@ -739,9 +753,19 @@ def _contradicts(
     shown under a saved sibling's exact label (``siblings``,
     :func:`_sibling_labels`: ``Weight (Mg)`` beside this ``Weight (mg)``)
     is that sibling's, never this one's, as on a reopened form."""
-    own = _field_entries(text, label) if label else []
-    own = [e for e in own if _unit_label(e[0]) not in siblings]
+    own = _own_entries(text, label, siblings)
     return bool(own) and not _all_are(own, value, label)
+
+
+def _own_entries(
+    text: str, label: str, siblings: Collection[str] = ()
+) -> list[tuple[str, str]]:
+    """The fields ``text`` shows under ``label`` (:func:`_field_entries`)
+    but those shown under a saved unit-case sibling's exact label
+    (``siblings``, :func:`_sibling_labels`): ``Weight (Mg): 5`` is never
+    ``Weight (mg)``'s, to contradict it, clear it or read it back."""
+    own = _field_entries(text, label) if label else []
+    return [e for e in own if _unit_label(e[0]) not in siblings]
 
 
 def _sibling_labels(w: SavedWrite, writes: Sequence[SavedWrite]) -> set[str]:
@@ -927,7 +951,7 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     return True
 
 
-def _read_back_in(w: SavedWrite, text: str) -> bool:
+def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
     """``w``'s value is in a verifier's read-back ``text``: whole, when it is
     long enough to stand alone, else as its own field's value at the start of
     a line or field (``Dose: 5``, ``| Dose: 5``, ``Dose:`` with ``5`` on the
@@ -938,12 +962,17 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     it (:func:`_contradicts`): a value found elsewhere (``Previous Notes: Ships
     Monday``) never stands against its own field reading another (``Notes:
     Rejected``, ``Notes: Ships Monday; canceled``): every value its own
-    field shows must be it (``Dose: 50`` beside ``Dose: 5`` is not)."""
+    field shows must be it (``Dose: 50`` beside ``Dose: 5`` is not). A field
+    shown under a saved unit-case sibling's exact label (``siblings``) is
+    the sibling's (:func:`_own_entries`), and one shown only there is not
+    this write's field at all."""
     value = _norm_text(w.value)
     if not value or not _norm_text(text):
         return False
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
-    own = _field_entries(text, label) if label else []
+    own = _own_entries(text, label, siblings)
+    if label and not own and _field_entries(text, label):
+        return False  # only a sibling's field shows: never this one read back
     if own:
         # Its own field, with or without a separator, perhaps in another
         # format (``12/16/2026``): every value it shows must be it, a unit
@@ -964,17 +993,20 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
         # ``\u2212123 Mg``, ``1,123 Mg``, ``123Mg/kg``, ``1/123 Mg``).
         found = (
             rf"{_QUANTITY_START}{re.escape(number)}[^\S\n]*{re.escape(unit)}"
-            r"(?![\w/-]|\.\w)"
+            rf"{_QUANTITY_END}"
         )
         return re.search(found, _squash(rest)) is not None
     return _whole_token(value, _norm_text(rest))
 
 
-def _read_back_own(w: SavedWrite, text: str) -> bool:
+def _read_back_own(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
     """``w``'s own field, by its label, shows its value in ``text``
-    (:func:`_read_back_in`), not a value found elsewhere on the page."""
+    (:func:`_read_back_in`), not a value found elsewhere on the page nor
+    under a unit-case sibling's label (``siblings``)."""
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
-    return bool(label and _field_entries(text, label)) and _read_back_in(w, text)
+    return bool(label and _own_entries(text, label, siblings)) and _read_back_in(
+        w, text, siblings
+    )
 
 
 def _without_fields_naming(text: str, label: str) -> str:
@@ -1738,7 +1770,8 @@ class TransducerV3Hooks:
         # A Save control two forms share, with nothing to tell which was
         # clicked: it submitted one form, never both, and which is not known.
         # One of them reporting no form is no less another button.
-        ambiguous = len(self._submit_forms(ep, action)) > 1
+        forms, found = self._submit_match(ep, action)
+        ambiguous = len(forms) > 1
         new = [
             SavedWrite(
                 key,
@@ -1803,11 +1836,13 @@ class TransducerV3Hooks:
         )
         if ambiguous:
             ep.ambiguous_save_commit = state.next_commit_index
-        elif any(n.in_form for n in new):
-            # Only a save that submitted one form's own fields tells what was
-            # saved. Any other commit (a file write, an API call, an
-            # ``Archive`` click with no form's fields) says nothing of which
-            # form the ambiguous Save submitted, so it leaves it standing.
+        elif found and any(n.in_form and n.container == submit for n in new):
+            # Only a click on a submit control the screen shows, in one form,
+            # that submitted that form's own fields tells what was saved. Any
+            # other commit (a file write, an API call, an ``Archive`` click
+            # the screen does not show, or one in no form beside form A's
+            # draft) says nothing of which form the ambiguous Save submitted,
+            # though a draft is still on screen, so it leaves it standing.
             ep.ambiguous_save_commit = 0
         if local and not remote:
             ep.workspace_commits += 1
@@ -2355,7 +2390,9 @@ class TransducerV3Hooks:
                         )
                     )
                 ]
-            at = self._typed_control(ep, found, source, typed_labels)
+            at = self._typed_control(
+                ep, found, source, typed_labels, plan=kind == "fill_form"
+            )
             if at is None and kind == "fill_form":
                 # A plan field the observation omits is still typed, by its
                 # plan name and its own DOM id: never dropped, and never
@@ -2458,15 +2495,18 @@ class TransducerV3Hooks:
         found: Sequence[Control],
         action: Any,
         labels: Mapping[Control, set[str]] | None = None,
+        plan: bool = False,
     ) -> Control | None:
         """The control a fill typed into, among the labelled screen controls
         at its selector: the one with the DOM id or label the action (or its
-        form plan's field) names; else one in the form a plan named the
-        field in; else one whose visible label (``labels``) is that name,
-        ahead of one that only reads it from an HTML ``name`` equal to its
-        selector, whatever order the screen lists them in; else one
-        showing a label at all; else the one in the form the agent is
-        filling (its latest draft's); else the first listed."""
+        form plan's field) names; else, for an ordinary fill, one in the form
+        the agent is filling (its latest draft's), ahead of the form an
+        earlier plan named the field in; for a plan's own field (``plan``),
+        that plan's form first; else one whose visible label (``labels``) is
+        that name, ahead of one that only reads it from an HTML ``name``
+        equal to its selector, whatever order the screen lists them in; else
+        one showing a label at all; else the one in the active form; else the
+        first listed."""
         labels = labels or {}
         raw = _raw(action) or {}
         want_id = str(_get(action, "dom_id") or raw.get("dom_id") or "")
@@ -2497,6 +2537,9 @@ class TransducerV3Hooks:
                 and _unit_label(_label_at(labels, c)) == _unit_label(named),
                 bool(want_label) and _bare_label(c) == want_exact,
                 bool(want_label) and _bare_label(c).lower() == want_label,
+                # An ordinary fill types into the form being filled now, not
+                # one an earlier plan filled: B's ``notes``, after B's Dose.
+                not plan and bool(active) and c[3] == active,
                 planned(c),
                 bool(want_label)
                 and _norm_label(_label_at(labels, c)) == _norm_label(named),
@@ -2849,13 +2892,20 @@ class TransducerV3Hooks:
         forms = cls._submit_forms(ep, action)
         return next(iter(forms)) if len(forms) == 1 else ""
 
-    @staticmethod
-    def _submit_forms(ep: V3EpisodeState, action: Any) -> set[str]:
+    @classmethod
+    def _submit_forms(cls, ep: V3EpisodeState, action: Any) -> set[str]:
         """Every container the control a save clicks may be in: a
         fill-and-submit's own submit control first, ahead of a target it also
         names. Found by its DOM id first, then by its explicit selector
         (``#saveB``), then by its accessible name (``Save``, another form's
         selector perhaps), whose controls may be in more than one form."""
+        return cls._submit_match(ep, action)[0]
+
+    @staticmethod
+    def _submit_match(ep: V3EpisodeState, action: Any) -> tuple[set[str], bool]:
+        """:meth:`_submit_forms`, and whether the click's control was found on
+        screen at all: an ``Archive`` the screen does not show, or an API
+        call that names no control, identifies no form's submit."""
         raw = _raw(action) or {}
         spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
         target = str(
@@ -2908,9 +2958,9 @@ class TransducerV3Hooks:
                 )
             forms = {c[3] for c in controls}
             if forms:
-                return forms
+                return forms, True
         at = next((at for at in named if at in ep.screen_map), target)
-        return {ep.screen_map.get(at, ("", ""))[1]}
+        return {ep.screen_map.get(at, ("", ""))[1]}, bool(at) and at in ep.screen_map
 
     def _other_form_drafts(
         self, ep: V3EpisodeState, action: Any, form: set[Control]
@@ -3258,12 +3308,11 @@ class TransducerV3Hooks:
             # A number and a unit, the unit in its own case, with or without a
             # space (``12345Mg`` is ``12345 Mg``; ``123 mg`` is not ``123 Mg``),
             # never part of a signed or compound one (``-12345 Mg``,
-            # ``12345Mg/kg``).
+            # ``12345Mg/kg``, ``12345 Mg.m``), as the page's read-back reads it.
             return len(
                 re.findall(
                     rf"{_QUANTITY_START}{re.escape(number)}[^\S\n]*"
-                    rf"{re.escape(unit)}"
-                    r"(?![\w/])",
+                    rf"{re.escape(unit)}{_QUANTITY_END}",
                     _squash(text),
                 )
             )
@@ -3594,6 +3643,7 @@ class TransducerV3Hooks:
             # equivalent value (``12/16/2026`` for ``2026-12-16``) is it.
             shown = shows.get(id(w), set())
             label = _write_label(w)
+            siblings = _sibling_labels(w, ep.writes)
             if (
                 (
                     shown
@@ -3601,12 +3651,7 @@ class TransducerV3Hooks:
                 )
                 or id(w) in unit_clash
                 # The value as saved, its case kept (``5 Mg``).
-                or _contradicts(
-                    raw_text,
-                    _unit_source(w),
-                    _squash(w.value),
-                    _sibling_labels(w, ep.writes),
-                )
+                or _contradicts(raw_text, _unit_source(w), _squash(w.value), siblings)
             ):
                 # Its own control, reopened, shows another value, or the
                 # record's text on this same screen shows its own field with
@@ -3616,7 +3661,9 @@ class TransducerV3Hooks:
                 w.confirmed = w.read_back = False
                 w.contradicted = True
             elif (
-                (shown or _field_entries(raw_text, label))
+                # Its own field, never only a sibling's (``Weight (Mg): 5``
+                # for this ``Weight (mg)``): :func:`_own_entries`.
+                (shown or _own_entries(raw_text, label, siblings))
                 and not refused
                 and self.owner._scope_names(state, back, w.commit_index)
             ):
@@ -3637,7 +3684,9 @@ class TransducerV3Hooks:
                 # overruled by page text elsewhere. Another form's or another
                 # field's control never confirms it.
                 w.confirmed = bool(shown)
-            elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(w, raw_text):
+            elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(
+                w, raw_text, siblings
+            ):
                 # The read-back is not an editable form and shows the pinned
                 # record. A value that was already on that record before the
                 # save (a no-op re-save) still reads as saved here; repeats are
@@ -3776,7 +3825,9 @@ class TransducerV3Hooks:
                     or w.read_back
                     or (
                         (commit_ids is None or w.commit_index in commit_ids)
-                        and _read_back_in(w, readback_text)
+                        and _read_back_in(
+                            w, readback_text, _sibling_labels(w, self.ep(state).writes)
+                        )
                     )
                 )
             )
@@ -3830,11 +3881,13 @@ class TransducerV3Hooks:
                 # names and whatever an earlier screen confirmed.
                 w.confirmed = w.read_back = False
                 w.contradicted = True
-            elif w.contradicted and not (scoped and _read_back_own(w, readback_text)):
+            elif w.contradicted and not (
+                scoped and _read_back_own(w, readback_text, siblings)
+            ):
                 # Only its own field showing it again clears what its own
                 # field showed; a value elsewhere on the page never does.
                 continue
-            elif scoped and _read_back_in(w, readback_text):
+            elif scoped and _read_back_in(w, readback_text, siblings):
                 # Read back: by a pinned record's read-back, as saved; by any,
                 # as no longer contradicted.
                 w.contradicted = False

@@ -22,6 +22,7 @@ import hashlib
 import json
 import re
 import threading
+from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,8 +30,6 @@ from typing import TYPE_CHECKING, Any
 
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
 from openadapt.transducer_v3_runtime import (
-    _NUMBER,
-    _QUANTITY_START,
     _UNITS,
     _norm_value,
     _unit_label,
@@ -413,23 +412,41 @@ _FIELD_VALUE_RE = re.compile("\x1e([^\x1e\x1f]*)\x1f([^\x1e]*)\x1e")
 #: (``%``, ``°C``, ``µg``).
 _UNIT_CHAR = r"(?:[^\W\d_]|[%°])"
 
-#: A number, a leading-dot decimal or signed one too (``.5``, ``-5``), and
-#: the unit after it, with or without a space, a compound unit whole (``5
-#: mg/dL``, ``12345Mg``, ``5 %``, ``37 °C``), never part of a longer, signed
-#: or thousands-separated quantity (``1,123 Mg``, ``\u2212123 Mg``).
+#: A sign a quantity may carry (``-5``, ``\u22125``, ``\u00b15``).
+_SIGN = "[-+\u2212\u2013\u2014\u00b1]"
+
+#: A whole quantity's number: its sign, thousands groups and decimals with
+#: it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``), never a part of
+#: one (``123`` of ``1,123``), starting after no word, number, sign, point,
+#: fraction bar or thousands separator; a comma after a word is a list's
+#: (``123 Mg,123 Mg``).
+_LATCH_NUMBER = (
+    rf"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
+    rf"({_SIGN}?(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|{_SIGN}?\.\d+)"
+)
+
+#: A whole quantity, its number (:data:`_LATCH_NUMBER`) and the unit after
+#: it, with or without a space, a compound unit whole (``5 mg/dL``,
+#: ``12345Mg``, ``5 %``, ``37 °C``, ``\u2212123 Mg``, ``1,123 Mg``).
 _QUANTITY_RE = re.compile(
-    rf"{_QUANTITY_START}({_NUMBER.pattern})[^\S\n]*"
-    rf"({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%°])"
+    rf"{_LATCH_NUMBER}[^\S\n]*({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%°])"
 )
 
 
-def _quantities(text: str) -> set[str]:
-    """Every ``number unit`` in ``text``, the unit's case kept."""
-    return {
+def _quantity_list(text: str) -> list[str]:
+    """Every ``number unit`` in ``text``, each time it is there, the
+    number's sign and thousands groups and the unit's case kept: ``\u2212123
+    Mg`` is neither ``\u2212123 mg`` nor ``123 Mg``."""
+    return [
         f"{m.group(1)} {m.group(2)}"
         for m in _QUANTITY_RE.finditer(text)
         if m.group(2).lower() in _UNITS or m.group(2).split("/")[0].lower() in _UNITS
-    }
+    ]
+
+
+def _quantities(text: str) -> set[str]:
+    """Every ``number unit`` in ``text`` (:func:`_quantity_list`)."""
+    return set(_quantity_list(text))
 
 
 def _quantity_tokens(tokens: frozenset[str]) -> frozenset[str]:
@@ -440,10 +457,37 @@ def _field_tokens(tokens: frozenset[str]) -> frozenset[str]:
     return frozenset(t for t in tokens if t.startswith(_FIELD_TOKEN))
 
 
+def _field_values(tokens: frozenset[str]) -> dict[str, str]:
+    """Field -> the value typed into it, from its field tokens."""
+    return dict(
+        t[len(_FIELD_TOKEN) :].split(_VALUE_MARK, 1)
+        for t in _field_tokens(tokens)
+        if _VALUE_MARK in t
+    )
+
+
+def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    union = a | b
+    return len(a & b) / len(union) if union else 1.0
+
+
+def _same_field_value(old: str, new: str, similarity: float) -> bool:
+    """One field's value submitted again: the same quantities, each as often
+    and exactly (``5 Mg`` is not ``5 mg``), and words that overlap by at
+    least ``similarity`` in any order (``Yesterday, package arrived.`` for
+    ``Package arrived yesterday.``). Compared field by field, so two
+    fields' values swapped (``5`` and ``7``) are never the same."""
+    if old == new:
+        return True
+    if Counter(_quantity_list(old)) != Counter(_quantity_list(new)):
+        return False
+    return _jaccard(_semantic_tokens(old), _semantic_tokens(new)) >= similarity
+
+
 def _field_value(source: Any, value: Any) -> str:
-    """The value typed into the field ``source`` names (its label, else its
-    selector), bound to that field: ``""`` for a source that names no field
-    (a bare ``type``). The label as labels compare, its unit's case kept
+    """The value typed into the field ``source`` names (its label, DOM id
+    and selector), bound to that field: ``""`` for a source that names no
+    field (a bare ``type``). The label as labels compare, its unit's case kept
     (``weight (Mg)``), and the value as values compare (``5 Mg``), so
     swapping two fields' values, or a unit's case, is other content."""
     raw = _get(source, "raw_action")
@@ -458,14 +502,16 @@ def _field_value(source: Any, value: Any) -> str:
         return ""
 
     label = first("label", "field_name", "name")
-    at = first("selector", "target_name", "dom_id")
-    if not (label or at):
+    # Its DOM id with its selector: two fields at one ``.input`` are two.
+    dom_id = first("dom_id")
+    at = first("selector", "target_name")
+    if not (label or at or dom_id):
         return ""
 
     def bare(text: str) -> str:
         return re.sub("[\x1e\x1f]", " ", text)
 
-    field_key = bare(f"{_unit_label(label)}|{at}")
+    field_key = bare(f"{_unit_label(label)}|{dom_id}|{at}")
     shown = bare(_norm_value(str(value)))
     return f"{_FIELD_MARK}{field_key}{_VALUE_MARK}{shown}{_FIELD_MARK}"
 
@@ -628,16 +674,20 @@ class FormCommitLatch:
                     # Another number or unit (``5 Mg`` now ``5 mg``) is other
                     # content, however long the text unchanged beside it.
                     continue
-                if _field_tokens(entry.tokens) != _field_tokens(tokens):
-                    # Any field holding another value (two siblings' values
-                    # swapped) is another form, whatever the words share.
+                old, new = _field_values(entry.tokens), _field_values(tokens)
+                if old.keys() != new.keys() or not all(
+                    _same_field_value(v, new[f], self.similarity)
+                    for f, v in old.items()
+                ):
+                    # Each field is judged against its own earlier value: one
+                    # holding another value (two siblings' values swapped, a
+                    # note's quantity changed) is another form, whatever the
+                    # words share; one whose words are only reordered is not.
                     continue
                 if entry.semantic_hash == digest:
                     return entry
-                union = entry.tokens | tokens
-                if union and len(entry.tokens & tokens) / len(union) >= (
-                    self.similarity
-                ):
+                rest = entry.tokens - _field_tokens(entry.tokens)
+                if _jaccard(rest, tokens - _field_tokens(tokens)) >= self.similarity:
                     return entry
             return None
 

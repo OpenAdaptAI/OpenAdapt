@@ -330,6 +330,14 @@ def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
     want = secret.casefold()
     if not want:
         return []
+    if text.isascii():
+        # Each character folds to one, its lowercase: positions are kept.
+        hay, found = text.lower(), []
+        at = hay.find(want)
+        while at != -1:
+            found.append((at, at + len(want)))
+            at = hay.find(want, at + 1)
+        return found
     starts: dict[int, int] = {}
     ends: dict[int, int] = {}
     folded: list[str] = []
@@ -1260,6 +1268,72 @@ class TransducerReceipt:
         )
 
 
+class _GapText:
+    """Text edited near a cursor, as views ``(text, start, end)`` of strings
+    before it and after it (the nearest last), so moving the cursor, or
+    editing where it is, copies only what it reads or writes, never the
+    rest of the text: a run of edits that each lie near the last costs what
+    the cursor moves, not the text's length each time."""
+
+    def __init__(self, text: str) -> None:
+        self.before: list[tuple[str, int, int]] = []
+        self.after: list[tuple[str, int, int]] = [(text, 0, len(text))] if text else []
+        self.at = 0
+        self.size = len(text)
+
+    def _move(self, pos: int) -> None:
+        while self.at > pos:
+            s, a, b = self.before.pop()
+            if self.at - (b - a) >= pos:
+                self.after.append((s, a, b))
+                self.at -= b - a
+            else:
+                cut = b - (self.at - pos)
+                self.before.append((s, a, cut))
+                self.after.append((s, cut, b))
+                self.at = pos
+        while self.at < pos:
+            s, a, b = self.after.pop()
+            if self.at + (b - a) <= pos:
+                self.before.append((s, a, b))
+                self.at += b - a
+            else:
+                cut = a + (pos - self.at)
+                self.before.append((s, a, cut))
+                self.after.append((s, cut, b))
+                self.at = pos
+
+    def slice(self, lo: int, hi: int) -> str:
+        """The text from ``lo`` to ``hi``."""
+        self._move(lo)
+        out, need, i = [], hi - lo, len(self.after) - 1
+        while need > 0 and i >= 0:
+            s, a, b = self.after[i]
+            out.append(s[a : a + min(need, b - a)])
+            need -= b - a
+            i -= 1
+        return "".join(out)
+
+    def replace(self, lo: int, hi: int, text: str) -> None:
+        """The text from ``lo`` to ``hi`` replaced with ``text``."""
+        self._move(lo)
+        need = hi - lo
+        while need > 0:
+            s, a, b = self.after.pop()
+            if b - a > need:
+                self.after.append((s, a + need, b))
+                break
+            need -= b - a
+        if text:
+            self.after.append((text, 0, len(text)))
+        self.size += len(text) - (hi - lo)
+
+    def __str__(self) -> str:
+        return "".join(s[a:b] for s, a, b in self.before) + "".join(
+            s[a:b] for s, a, b in reversed(self.after)
+        )
+
+
 class OpaqueCredentialVault:
     """Holds secrets behind opaque ``vault://<key_name>`` handles.
 
@@ -1311,20 +1385,7 @@ class OpaqueCredentialVault:
 
     def _redact_inner(self, value: Any, items: list[tuple[str, str]]) -> Any:
         if isinstance(value, str):
-            # To a fixed point: a handle may end where a secret's rest
-            # begins (``vault://key`` then ``ZZ``, where ``keyZZ`` is
-            # another secret), and the next pass redacts that rest, so the
-            # text written live and again for the WAL is the same and no
-            # secret is left whole in it. Each pass that changes the text
-            # consumes at least one raw character outside a handle, so the
-            # text's length (plus the secrets) bounds the passes, however
-            # often a boundary repeats (``aZ`` across ``aZZZZZZZZZZ``).
-            for _ in range(len(value) + len(items) + 2):
-                out = self._redact_once(value, items)
-                if out == value:
-                    break
-                value = out
-            return value
+            return self._redact_text(value, items)
         if isinstance(value, dict):
             return {
                 self._redact_inner(k, items): self._redact_inner(v, items)
@@ -1336,7 +1397,77 @@ class OpaqueCredentialVault:
             return tuple(self._redact_inner(v, items) for v in value)
         return value
 
+    def _redact_text(self, value: str, items: list[tuple[str, str]]) -> str:
+        """``value`` redacted to a fixed point of :meth:`_redact_once`.
+
+        A handle may end where a secret's rest begins (``vault://key`` then
+        ``ZZ``, where ``keyZZ`` is another secret), and the next pass redacts
+        that rest, so the text written live and again for the WAL is the same
+        and no secret is left whole in it. After the first pass over the whole
+        text, no secret is left outside a handle but one reaching into a
+        handle that pass emitted, so each later pass rescans only a window
+        around those handles, as wide as the longest secret can span (by case
+        folding, three characters to one) plus the longest handle, widened to
+        keep any handle at its edge whole. Each pass that changes the text
+        consumes at least one raw character outside a handle, so the text's
+        length bounds the passes, and each pass reads only its windows: the
+        whole is linear in the text's length, however often a boundary
+        repeats (``aZ`` across ``aZZZZZZZZZZ``).
+        """
+        width = 3 * max(len(s) for _k, s in items) + max(
+            len(self.HANDLE_PREFIX) + len(k) for k, _s in items
+        )
+        handle_re = re.compile(
+            "|".join(
+                re.escape(f"{self.HANDLE_PREFIX}{k}")
+                for k in sorted((k for k, _s in items), key=len, reverse=True)
+            )
+        )
+
+        first, emitted = self._redact_pass(value, items)
+        text = _GapText(first)
+
+        def whole(at: int, left: bool) -> int:
+            # ``at`` moved out of any handle it falls inside.
+            lo = max(0, at - width)
+            for m in handle_re.finditer(text.slice(lo, min(text.size, at + width))):
+                if lo + m.start() < at < lo + m.end():
+                    return lo + (m.start() if left else m.end())
+            return at
+
+        for _ in range(len(first) + len(items) + 2):
+            if not emitted:
+                break
+            windows: list[list[int]] = []
+            for start, end in emitted:
+                lo = whole(max(0, start - width), True)
+                hi = whole(min(text.size, end + width), False)
+                if windows and lo <= windows[-1][1]:
+                    windows[-1][1] = max(windows[-1][1], hi)
+                else:
+                    windows.append([lo, hi])
+            # Right to left, so a window's edit never moves one still to do.
+            done: list[tuple[int, list[tuple[int, int]], int]] = []
+            for lo, hi in reversed(windows):
+                chunk, got = self._redact_pass(text.slice(lo, hi), items)
+                if got:
+                    text.replace(lo, hi, chunk)
+                    done.append((lo, got, len(chunk) - (hi - lo)))
+            emitted, shift = [], 0
+            for lo, got, grew in reversed(done):
+                emitted += [(lo + shift + a, lo + shift + b) for a, b in got]
+                shift += grew
+        return str(text)
+
     def _redact_once(self, value: str, items: list[tuple[str, str]]) -> str:
+        """One pass of :meth:`_redact_pass`: the text it leaves."""
+        return self._redact_pass(value, items)[0]
+
+    def _redact_pass(
+        self, value: str, items: list[tuple[str, str]]
+    ) -> tuple[str, list[tuple[int, int]]]:
+        """``value`` with every secret outside a handle redacted, and where in
+        that text each run of handles it emitted is."""
         # One pass over the original text: every span any secret covers,
         # in any case, is found there first, so a handle already emitted
         # (``vault://demo-code``) is never searched again, and the output
@@ -1379,6 +1510,8 @@ class OpaqueCredentialVault:
         # union becomes the handle of each secret that reaches past the
         # rest, so no character of any secret is ever left in the text.
         ordered = sorted(spans, key=lambda s: (s[0], s[0] - s[1]))
+        emitted: list[tuple[int, int]] = []
+        size = 0
         i = 0
         while i < len(ordered):
             start, end, handle = ordered[i]
@@ -1389,9 +1522,13 @@ class OpaqueCredentialVault:
                     end = ordered[i][1]
                     handles.append(ordered[i][2])
                 i += 1
-            out += [value[at:start], *dict.fromkeys(handles)]
+            run = "".join(dict.fromkeys(handles))
+            size += start - at
+            emitted.append((size, size + len(run)))
+            size += len(run)
+            out += [value[at:start], run]
             at = end
-        return "".join(out) + value[at:]
+        return "".join(out) + value[at:], emitted
 
     def __repr__(self) -> str:
         with self._lock:

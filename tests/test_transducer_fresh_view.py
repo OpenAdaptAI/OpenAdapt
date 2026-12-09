@@ -8612,12 +8612,8 @@ def test_r24_a_draft_in_a_case_sibling_never_hides_a_contradiction() -> None:
 def test_r24_any_uri_scheme_is_a_value() -> None:
     from openadapt.transducer_v3_runtime import _field_entries
 
-    for shown in ("XMPP:beta", "xmpp:beta", "SMS:5550101"):
+    for shown in ("XMPP:beta", "xmpp:beta", "Matrix:room", "SMS:5550101"):
         assert _field_entries(f"Contact {shown}", "contact") == [("Contact", shown)]
-    # A Title-Case word is a label's, never a scheme (Codex R25).
-    assert _field_entries("Contact Matrix:room", "contact matrix") == [
-        ("Contact Matrix", "room")
-    ]
     text = "Notes: Ships Monday; contact xmpp:room"
     assert _field_entries(text, "notes") == [
         ("Notes", "Ships Monday; contact xmpp:room")
@@ -9219,3 +9215,260 @@ def test_r25_swapped_field_values_are_never_a_latched_resubmit() -> None:
     out = tr.act(_r24_weights("7", "5"), task)  # save 2, values swapped
     assert "FORM_ALREADY_SUBMITTED" not in repr(out)
     assert out.get("is_commit") is True or _get_commit(out)
+
+
+# -- form-submit clear, URI/semicolon, sibling matcher, latch, bounds, vault (Codex R26) --
+
+
+@pytest.mark.parametrize("kind", ["archive", "archive_on_screen", "api_call"])
+def test_r26_a_visible_draft_never_lets_an_unrelated_commit_clear_ambiguity(
+    tmp_path: Path, kind: str
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    save = {"type": "click", "target_name": "Save", "is_commit": True}
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    other = (
+        {"type": "click", "target_name": "Archive", "is_commit": True}
+        if kind.startswith("archive")
+        else {"type": "api_call", "raw_action": {"is_commit": True}}
+    )
+    name = f"r26-{kind}-visible-draft"
+
+    def screen(dose: str) -> dict[str, Any]:
+        obs = _r21_ambiguous(dose, "Ready")
+        if kind == "archive_on_screen":  # a toolbar button in no form
+            archive = {"selector": "Archive", "tag": "button", "text": "Archive"}
+            obs["raw_observation"]["dom_elements"].append(archive)
+        return obs
+
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    wal = tmp_path / "wal.jsonl"
+    tr = SimplexTransducer(
+        _Agent([save, fill, other, {"type": "click"}] + [{"type": "done"}] * 3),
+        config=_R15_CONFIG,
+        rung2_verifier=_r15_verifier("Name: Delta Co\nDose: 6\nNotes: Ready"),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(screen("5"), task)  # a Save two forms share
+    tr.act(screen("5"), task)  # type into form A
+    tr.act(screen("6"), task)  # the draft on screen; no form's Save
+    state = tr.get_state("r", name)
+    assert state.next_commit_index > 2
+    assert tr._v3.ambiguous_save(state) == 1
+    for _ in range(3):
+        tr.act(screen("6"), task)
+    assert "VERIFIED" not in _outcomes(state)
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]), config=_R15_CONFIG, wal=WriteAheadSagaLog(wal)
+    )
+    again.act(_r14_blank(), task)
+    assert again._v3.ambiguous_save(again.get_state("r", name)) == 1
+
+
+def test_r26_one_uri_rule_and_one_semicolon_rule() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    for shown in ("Matrix:room", "XMPP:12345", "XMPP:beta", "Sms:5550101"):
+        assert _field_entries(f"Contact {shown}", "contact") == [("Contact", shown)]
+    w = SavedWrite(field_key="input|contact", value="other-contact", commit_index=1)
+    assert not _read_back_in(w, "Contact Matrix:room\nOther: other-contact")
+    assert _field_entries("Order Status:Cancelled", "order status") == [
+        ("Order Status", "Cancelled")
+    ]
+    assert _field_entries("Order ID:12345", "order id") == [("Order ID", "12345")]
+    for text in (
+        "Notes: Ships Monday; Contact XMPP:room",
+        "Notes: Ships Monday; contact xmpp:room",
+    ):
+        assert _field_entries(text, "notes") == [("Notes", text.split(": ", 1)[1])]
+    for rest, label, value in (
+        ("priority:High", "priority", "High"),
+        ("status:Cancelled", "status", "Cancelled"),
+        ("route:oral", "route", "oral"),
+        ("order status:Cancelled", "order status", "Cancelled"),
+        ("Order 2:12345", "order 2", "12345"),
+    ):
+        text = f"Dose: 5; {rest}"
+        assert _field_entries(text, "dose") == [("Dose", "5")], text
+        assert [v for _l, v in _field_entries(text, label)] == [value], text
+    dose = SavedWrite(field_key="input|dose", value="5; priority:High", commit_index=1)
+    assert not _read_back_in(dose, "Name: Delta Co\nDose: 5; priority:High")
+
+
+def _r26_saved_siblings(name: str) -> SimplexTransducer:
+    tr = SimplexTransducer(
+        _Agent([*_r24_sibling_fills("5", "7"), _commit()] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    tr.act(_r24_weights("", ""), _task(name))
+    tr.act(_r24_weights("5", ""), _task(name))
+    tr.act(_r24_weights("5", "7"), _task(name))  # save
+    return tr
+
+
+def test_r26_a_partial_reopen_never_clears_an_absent_siblings_contradiction() -> None:
+    name = "r26-sibling-partial-clear"
+    tr = _r26_saved_siblings(name)
+    wrong = _screen(
+        _input(".input", "Weight (mg)", "99", form="A", reopened=True),
+        text="Name: Delta Co\nWeight (mg): 99",
+    )
+    tr.act(wrong, _task(name))
+    state = tr.get_state("r", name)
+    assert tr._v3.has_contradiction(state)
+    alone = _screen(
+        _input(".input", "Weight (Mg)", "5", form="A", reopened=True),
+        text="Name: Delta Co\nWeight (Mg): 5",
+    )
+    tr.act(alone, _task(name))
+    assert tr._v3.has_contradiction(state)
+    got = {w.label: w.contradicted for w in _r8_writes(tr, name)}
+    assert got == {"Weight (Mg)": False, "Weight (mg)": True}
+
+
+def test_r26_a_read_back_of_both_siblings_reads_back_each() -> None:
+    name = "r26-sibling-read-back"
+    tr = _r26_saved_siblings(name)
+    state = tr.get_state("r", name)
+    tr._v3.mark_read_back(state, "Name: Delta Co\nWeight (Mg): 5\nWeight (mg): 7")
+    got = sorted((w.label, w.read_back) for w in _r8_writes(tr, name))
+    assert got == [("Weight (Mg)", True), ("Weight (mg)", True)]
+    assert not tr._v3.unseen_writes(state, "Name: Delta Co")
+
+
+def test_r26_a_reordered_note_still_latches_per_field() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def note(text: str) -> str:
+        return submit_text({"type": "fill", "target_name": "#note", "text": text})
+
+    latch = FormCommitLatch()
+    latch.latch_now(
+        "k", note("Package arrived yesterday."), step_index=1, commit_index=1
+    )
+    assert latch.match("k", note("Yesterday, package arrived.")) is not None
+    assert latch.match("k", note("Yesterday, package arrived, 5 mg.")) is None
+    dosed = FormCommitLatch()
+    dosed.latch_now("k", note("Package arrived, 5 Mg."), step_index=1, commit_index=1)
+    assert dosed.match("k", note("Arrived package, 5 mg.")) is None
+    assert dosed.match("k", note("Arrived package, 5 Mg.")) is not None
+
+
+def test_r26_swapped_dom_id_fields_under_one_selector_never_latch() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def plan(*values: tuple[str, str]) -> str:
+        fields = [{"selector": ".input", "dom_id": i, "value": v} for i, v in values]
+        return submit_text({"type": "fill_form", "form_plan": {"fields": fields}})
+
+    latch = FormCommitLatch()
+    latch.latch_now(
+        "k", plan(("big", "5"), ("small", "7")), step_index=1, commit_index=1
+    )
+    assert latch.match("k", plan(("small", "5"), ("big", "7"))) is None
+    assert latch.match("k", plan(("small", "7"), ("big", "5"))) is not None
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("−123 Mg", "−123 mg"), ("1,123 Mg", "1,123 mg"),
+     ("1,234,567.89 mg/dL", "1,234,567.89 mg/dl"), ("-1,123 Mg", "-1,123 mg")],
+)  # fmt: skip
+def test_r26_a_signed_or_grouped_unit_case_change_never_latches(
+    first: str, second: str
+) -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch
+
+    latch = FormCommitLatch()
+    notes = " ".join(f"word{i}" for i in range(60))
+    latch.latch_now("n", f"{notes} {first}", step_index=1, commit_index=1)
+    assert latch.match("n", f"{notes} {second}") is None
+    assert latch.match("n", f"{notes} {first}") is not None
+
+
+def test_r26_read_back_and_repeat_share_one_quantity_boundary() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite(field_key="input|dose", value="123 Mg", commit_index=1)
+    assert not _read_back_in(w, "Name: Delta Co\nTotal 123 Mg.m")
+    assert _read_back_in(w, "Name: Delta Co\nTotal 123 Mg.")
+    assert _read_back_in(w, "Name: Delta Co\nTotals 7 Mg,123 Mg")
+    assert not _read_back_in(w, "Name: Delta Co\nTotal 1,123 Mg")
+    assert not _r23_repeat("123 Mg", "Save Dose 123 Mg, then save Dose 123 Mg.m")
+    assert _r23_repeat("123 Mg", "Save Dose 123 Mg, then save Dose 123 Mg.")
+    assert _r23_repeat("123 Mg", "Save Dose 123 Mg twice: 123 Mg,123 Mg")
+    assert not _r23_repeat("123 Mg", "Save Dose 123 Mg, then save Dose 1,123 Mg.")
+
+
+def test_r26_an_ordinary_fill_goes_to_the_active_form_over_an_earlier_plan() -> None:
+    plan = _r13_plan(_r13_field("notes", "Notes", "na", "Ready"))
+    fill_b = {"type": "fill", "target_name": "#b", "text": "5"}
+    fill_n = {"type": "fill", "target_name": "notes", "text": "Later"}
+    tr = SimplexTransducer(
+        _Agent([plan, fill_b, fill_n, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r26-active-over-plan"
+
+    def screen(a_note: str = "", b_dose: str = "", b_note: str = "") -> Any:
+        dom = [
+            _input("notes", "Notes", a_note, id="na", form="A"),
+            _input("#b", "Dose", b_dose, form="B"),
+            _input("notes", "Notes", b_note, id="nb", form="B"),
+        ]
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    tr.act(screen(), _task(name))  # plan: A's Notes
+    tr.act(screen("Ready"), _task(name))  # B's Dose: B is the active form
+    tr.act(screen("Ready", "5"), _task(name))  # the shared ``notes`` selector
+    tr.act(screen("Ready", "5", "Later"), _task(name))
+    ep = tr._v3.ep(tr.get_state("r", name))
+    got = {(d[1], d[3]): v for d, v in ep.drafts.items()}
+    assert got.get(("na", "A")) == "Ready"
+    assert got.get(("nb", "B")) == "Later"
+
+
+def test_r26_vault_redaction_is_linear_and_equals_the_fixed_point() -> None:
+    import random
+
+    from openadapt.simplex_transducer import OpaqueCredentialVault
+
+    def fixed_point(vault: OpaqueCredentialVault, text: str) -> str:
+        items = list(vault._secrets.items())
+        while (out := vault._redact_once(text, items)) != text:
+            text = out
+        return text
+
+    def leaks(text: str, secrets: dict[str, str]) -> bool:
+        bare = text.replace("vault://", "\x00").lower()
+        return any(s.lower() in bare for s in secrets.values())
+
+    secrets = {"a": "aZ"}
+    vault = OpaqueCredentialVault(secrets)
+    form = "a" + "Z" * 2000
+    start = time.process_time()  # this process's CPU, not the machine's load
+    once = vault.redact(form)
+    assert time.process_time() - start < 0.1
+    assert vault.redact(once) == once
+    assert not leaks(once, secrets)
+    assert once == "vault://a" * 2000
+    fuzz = {"a": "aZ", "b": "Za", "k": "kv", "s": "Straße9"}
+    vault = OpaqueCredentialVault(fuzz)
+    rng = random.Random(26)
+    for _ in range(400):
+        text = "".join(
+            rng.choice(["a", "Z", "b", "v", "k", "/", ":", "ß", "STRASSE9"])
+            for _ in range(rng.randint(0, 24))
+        )
+        got = vault.redact(text)
+        assert got == fixed_point(vault, text), text
+        assert vault.redact(got) == got
+        assert not leaks(got, fuzz)
