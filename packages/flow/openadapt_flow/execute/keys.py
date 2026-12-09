@@ -178,26 +178,37 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
 
     The directory is filled before it is renamed into place, and a rename
     onto a non-empty directory fails, so ``lock_dir`` never exists without
-    its owner and a held lock is never replaced."""
+    its owner and a held lock is never replaced.
+
+    What is at ``lock_dir`` after a failed rename is judged by one
+    ``lstat``, which never follows a symlink: a real directory is a holder,
+    nothing there is a holder that just released, and anything else (a
+    file, or a symlink even to a directory) no holder will ever release."""
     token = f"{_OWNER_PREFIX}{os.getpid()}.{os.urandom(8).hex()}"
     staging = lock_dir.with_name(f"{lock_dir.name}.tmp.{token}")
     os.mkdir(staging, 0o700)
     try:
         (staging / token).touch(exist_ok=False)
-        try:
-            os.rename(staging, lock_dir)
-        except OSError as exc:
-            if lock_dir.exists() and not lock_dir.is_dir():
+        for attempt in range(2):
+            try:
+                os.rename(staging, lock_dir)
+            except OSError as exc:
+                try:
+                    found = os.lstat(lock_dir)
+                except FileNotFoundError:
+                    if isinstance(exc, FileExistsError) or exc.errno in (
+                        errno.EEXIST,
+                        errno.ENOTEMPTY,
+                    ):
+                        return None  # the holder released it meanwhile
+                    if attempt == 0:
+                        continue  # Windows: denied, then released; try again
+                    raise exc  # nobody holds it: retrying would never succeed
+                if stat.S_ISDIR(found.st_mode):
+                    return None  # held (Windows denies renaming onto it)
                 raise  # a non-directory no holder will ever release
-            if isinstance(exc, FileExistsError) or exc.errno in (
-                errno.EEXIST,
-                errno.ENOTEMPTY,
-            ):
-                return None
-            if lock_dir.is_dir():
-                return None  # Windows: renaming onto a held lock is denied
-            raise  # nobody holds it, so retrying would never succeed
-        return token
+            return token
+        raise AssertionError("unreachable")  # pragma: no cover
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -251,9 +262,17 @@ def _break_legacy_lock(lock_dir: Path) -> None:
     try:
         pid: int | None = int((lock_dir / _LEGACY_PID).read_text(encoding="ascii"))
     except FileNotFoundError:
-        if not (lock_dir / f"{_LEGACY_PID}.tmp").exists():
+        try:
+            pending = (lock_dir / f"{_LEGACY_PID}.tmp").read_text(encoding="ascii")
+        except FileNotFoundError:
             return  # released meanwhile
-        pid = None  # died before publishing its pid: judged by age alone
+        except OSError:
+            pending = ""
+        # Not yet renamed to ``pid``: a live holder may be publishing it now.
+        with contextlib.suppress(ValueError):
+            if _pid_alive(int(pending)):
+                return
+        pid = None  # dead or unreadable: judged by age alone
     except (OSError, ValueError):
         pid = None
     if pid is not None and _pid_alive(pid):

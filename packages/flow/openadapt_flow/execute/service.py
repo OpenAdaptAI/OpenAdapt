@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any, Literal, Optional, cast
 from uuid import uuid4
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from openadapt_types.execute import (
     ExecuteAcceptedV1,
     ExecuteEvidenceContractV1,
@@ -33,10 +36,13 @@ from openadapt_flow.execute.dispatch import (
 )
 from openadapt_flow.execute.keys import (
     DEMO_KEY_DIR,
+    _atomic_write,
+    _pub_line,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
     sign_bytes,
+    verify_signature,
 )
 from openadapt_flow.execute.models import (
     AdmittedBundle,
@@ -52,6 +58,11 @@ from openadapt_flow.execute.registry import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Public halves of every key this worker has signed with, by fingerprint, so
+#: a seal still verifies after its key is replaced. Outside both key
+#: directories, so replacing either key leaves it in place.
+_ISSUERS_DIR = "issuers"
 
 
 class ExecuteServiceError(Exception):
@@ -93,6 +104,8 @@ class ExecuteService:
             self.data_dir / DEMO_KEY_DIR
         )
         self.demo_fingerprint = fingerprint_of(self._demo_key.public_key())
+        for key in (self._key, self._demo_key):
+            self._remember_issuer(key)
         self.runner = runner or functools.partial(
             default_runner,
             deployment=Path(deployment).expanduser() if deployment else None,
@@ -160,7 +173,10 @@ class ExecuteService:
         return ExecuteStatusV1.model_validate(json.loads(path.read_text("utf-8")))
 
     def get_receipt(self, execution_id: str) -> ExecuteEvidenceReceiptV1:
-        return ExecuteEvidenceReceiptV1.model_validate(self.receipt_body(execution_id))
+        """The receipt only as HTTP, MCP and /seals serve it: sealed."""
+        return ExecuteEvidenceReceiptV1.model_validate(
+            self.sealed_receipt(execution_id)[0]
+        )
 
     def receipt_body(
         self, execution_id: str, *, status: Optional[ExecuteStatusV1] = None
@@ -184,9 +200,16 @@ class ExecuteService:
                 "receipt_not_ready",
                 "terminal run still waits for trusted evidence",
             )
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        assert_no_forbidden_keys(payload)
-        ExecuteEvidenceReceiptV1.model_validate(payload)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("receipt.json is not an object")
+            assert_no_forbidden_keys(payload)
+            ExecuteEvidenceReceiptV1.model_validate(payload)
+        except (OSError, ValueError) as exc:
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the stored receipt is not a valid receipt"
+            ) from exc
         return cast(dict[str, Any], payload)
 
     def sealed_receipt(self, execution_id: str) -> tuple[dict[str, Any], str, bool]:
@@ -195,6 +218,7 @@ class ExecuteService:
         execution. One status snapshot judges both the body and its seal."""
         status = self.get_status(execution_id)
         body = self.receipt_body(execution_id, status=status)
+        _bind_status(status, execution_id, body)
         try:
             fingerprint, demo = self.seal_issuer(
                 execution_id,
@@ -289,11 +313,6 @@ class ExecuteService:
             status: Optional[ExecuteStatusV1] = self.get_status(execution_id)
         except (OSError, ValueError, ExecuteServiceError):
             status = None
-        named = (
-            status.evidence_receipt_id
-            if status is not None and status.state is ExecuteLifecycleStateV1.TERMINAL
-            else None
-        )
         try:
             ExecuteEvidenceReceiptV1.model_validate(receipt)
         except ValueError as exc:
@@ -308,22 +327,22 @@ class ExecuteService:
             or receipt.get("execution_id") != execution_id
             or not isinstance(stored, dict)
             or not _same_receipt(stored, receipt)
-            or named is None
-            or named != receipt.get("receipt_id")
         ):
             raise ExecuteServiceError(
                 409, "seal_unavailable", "the stored seal is for another receipt"
             )
+        _bind_status(status, execution_id, receipt)
         assert_no_forbidden_keys(receipt)
         return seal, self._sealed_as_demo(execution_id, seal)
 
     def _stored_seal(self, execution_id: str) -> Optional[SelfSignedSealV1]:
-        """The validated stored seal, ``None`` while there is none."""
+        """The validated stored seal whose signature verifies under the key
+        it names, ``None`` while there is none."""
         path = self._execution_path(execution_id) / "seal.json"
         if not path.is_file():
             return None
         try:
-            return SelfSignedSealV1.model_validate(
+            seal = SelfSignedSealV1.model_validate(
                 json.loads(path.read_text(encoding="utf-8"))
             )
         except (OSError, ValueError) as exc:
@@ -331,6 +350,45 @@ class ExecuteService:
             raise ExecuteServiceError(
                 409, "seal_unavailable", "the stored seal is malformed or incomplete"
             ) from exc
+        public_key = self._issuer_key(seal.issuer_key_fingerprint)
+        if public_key is None or not verify_signature(
+            public_key, _canonical_json(seal.receipt), seal.signature
+        ):
+            raise ExecuteServiceError(
+                409,
+                "seal_unavailable",
+                "the stored seal's signature does not verify under its issuer key",
+            )
+        return seal
+
+    def _remember_issuer(self, key: Ed25519PrivateKey) -> None:
+        directory = self.data_dir / _ISSUERS_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        fingerprint = fingerprint_of(key.public_key())
+        path = directory / f"{fingerprint.split(':', 1)[1]}.pub"
+        line = _pub_line(key)
+        try:
+            current = path.read_bytes()
+        except OSError:
+            current = None
+        if current != line:
+            _atomic_write(path, line, mode=0o644)
+
+    def _issuer_key(self, fingerprint: str) -> Optional[Ed25519PublicKey]:
+        """The public key of an issuer this worker has held, ``None`` for a
+        key it never held."""
+        for key in (self._key, self._demo_key):
+            if fingerprint_of(key.public_key()) == fingerprint:
+                return key.public_key()
+        path = self.data_dir / _ISSUERS_DIR / f"{fingerprint.split(':', 1)[-1]}.pub"
+        try:
+            public_key = Ed25519PublicKey.from_public_bytes(
+                bytes.fromhex(path.read_text(encoding="ascii").strip())
+            )
+        except (OSError, ValueError):
+            return None
+        # A file named for this issuer that holds another key is no issuer.
+        return public_key if fingerprint_of(public_key) == fingerprint else None
 
     def _start(self, execution_id: str, request: ExecuteRequestV1) -> None:
         if self.process_inline:
@@ -519,7 +577,9 @@ class ExecuteService:
             except (OSError, ValidationError, json.JSONDecodeError):
                 continue
             if status.evidence_receipt_id == seal_id:
-                return status.execution_id
+                # The directory names the execution; the status it holds is
+                # then checked against it like any other.
+                return status_path.parent.name
         raise ExecuteServiceError(404, "not_found", "no such seal")
 
     def _execution_path(self, execution_id: str) -> Path:
@@ -551,6 +611,28 @@ class ExecuteService:
             encoding="utf-8",
         )
         tmp.replace(path)
+
+
+def _bind_status(
+    status: Optional[ExecuteStatusV1], execution_id: str, receipt: dict[str, Any]
+) -> None:
+    """Refuse ``receipt`` unless this execution's terminal status names it:
+    the same execution, receipt id and outcome."""
+    outcome = status.terminal_outcome if status is not None else None
+    if (
+        status is None
+        or status.state is not ExecuteLifecycleStateV1.TERMINAL
+        or status.execution_id != execution_id
+        or status.evidence_receipt_id is None
+        or status.evidence_receipt_id != receipt.get("receipt_id")
+        or outcome is None
+        or outcome.value != receipt.get("outcome")
+    ):
+        raise ExecuteServiceError(
+            409,
+            "seal_unavailable",
+            "the execution's terminal status does not name this receipt",
+        )
 
 
 def _oracle_tier(observed: object | None) -> Literal[0, 1, 2, 3]:

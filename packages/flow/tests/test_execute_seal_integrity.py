@@ -34,6 +34,22 @@ from .test_execute_demo_key import (  # noqa: E402
 from .test_execute_ref import _client  # noqa: E402
 
 
+def _resign(store: Any, directory: Path) -> None:
+    """Re-sign an edited seal.json with the key it names, so a test reaches
+    the check it is about rather than the signature check."""
+    from openadapt_flow.execute.service import _canonical_json
+
+    path = directory / "seal.json"
+    seal = json.loads(path.read_text(encoding="utf-8"))
+    key = (
+        store._demo_key
+        if seal["issuer_key_fingerprint"] == store.demo_fingerprint
+        else store._key
+    )
+    seal["signature"] = keys.sign_bytes(key, _canonical_json(seal["receipt"]))
+    path.write_text(json.dumps(seal), encoding="utf-8")
+
+
 @pytest.mark.parametrize(
     "stored",
     [[], {}, {"issuer_key_fingerprint": "incomplete"}, "not json"],
@@ -169,15 +185,21 @@ def test_without_hard_links_racing_publishers_agree(tmp_path: Path, monkeypatch)
     results: dict[int, bool] = {}
     barrier = threading.Barrier(8)
 
+    errors: list[BaseException] = []
+
     def publish(n: int) -> None:
-        barrier.wait()
-        results[n] = keys._publish_exclusive(final, b"key-%d" % n, mode=0o600)
+        try:
+            barrier.wait()
+            results[n] = keys._publish_exclusive(final, b"key-%d" % n, mode=0o600)
+        except BaseException as exc:  # a race failure must fail this test
+            errors.append(exc)
 
     threads = [threading.Thread(target=publish, args=(n,)) for n in range(8)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    assert errors == []
     winners = [n for n, won in results.items() if won]
     assert len(winners) == 1
     assert final.read_bytes() == b"key-%d" % winners[0]
@@ -219,13 +241,14 @@ def test_receipt_is_checked_against_the_body_it_serves(tmp_path: Path, monkeypat
 
 def test_a_seal_receipt_equal_only_in_python_is_refused(tmp_path: Path):
     """``1`` is not ``true`` in the signed canonical bytes."""
-    client, _ = _client(tmp_path)
+    client, store = _client(tmp_path)
     seal = _seal(client, "caller_key_canonical1")
     path = tmp_path / "executions" / seal.receipt["execution_id"] / "seal.json"
     stored = json.loads(path.read_text(encoding="utf-8"))
     assert stored["receipt"]["contracts"]["effect_passed"] is True
     stored["receipt"]["contracts"]["effect_passed"] = 1
     path.write_text(json.dumps(stored), encoding="utf-8")
+    _resign(store, path.parent)
     url = f"/v1/executions/{seal.receipt['execution_id']}/receipt"
     response = client.get(url)
     assert response.status_code == 409
@@ -237,7 +260,7 @@ def test_a_seal_receipt_equal_only_in_python_is_refused(tmp_path: Path):
 
 @pytest.mark.parametrize("swap", ["another-run", "empty-receipt"])
 def test_a_seal_page_serves_only_this_executions_seal(tmp_path: Path, swap: str):
-    client, _ = _client(tmp_path)
+    client, store = _client(tmp_path)
     a = _seal(client, "caller_key_sealbind0a")
     b = _seal(client, "caller_key_sealbind0b")
     a_dir = tmp_path / "executions" / a.receipt["execution_id"]
@@ -248,6 +271,7 @@ def test_a_seal_page_serves_only_this_executions_seal(tmp_path: Path, swap: str)
         stored = json.loads((a_dir / "seal.json").read_text(encoding="utf-8"))
         stored["receipt"] = {}
         (a_dir / "seal.json").write_text(json.dumps(stored), encoding="utf-8")
+        _resign(store, a_dir)
     for query in ("?format=json", ""):
         page = client.get(f"/seals/{a.receipt['receipt_id']}{query}")
         assert page.status_code == 409
@@ -316,7 +340,7 @@ def test_a_receipt_from_another_run_is_refused_in_this_runs_directory(tmp_path):
 
 
 def test_a_seal_naming_no_execution_is_refused(tmp_path: Path):
-    client, _ = _client(tmp_path)
+    client, store = _client(tmp_path)
     seal = _seal(client, "caller_key_noexecid01")
     directory = tmp_path / "executions" / seal.receipt["execution_id"]
     for name in ("receipt.json", "seal.json"):
@@ -324,6 +348,7 @@ def test_a_seal_naming_no_execution_is_refused(tmp_path: Path):
         receipt = stored["receipt"] if name == "seal.json" else stored
         del receipt["execution_id"]
         (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    _resign(store, directory)
     for query in ("?format=json", ""):
         page = client.get(f"/seals/{seal.receipt['receipt_id']}{query}")
         assert page.status_code == 409
@@ -360,7 +385,7 @@ def test_the_seal_page_demo_flag_comes_from_the_seal_it_serves(
 
 
 def test_a_receipt_sealed_before_seal_signature_existed_is_served(tmp_path):
-    client, _ = _client(tmp_path)
+    client, store = _client(tmp_path)
     seal = _seal(client, "caller_key_preseal001")
     directory = tmp_path / "executions" / seal.receipt["execution_id"]
     for name in ("receipt.json", "seal.json"):
@@ -368,6 +393,7 @@ def test_a_receipt_sealed_before_seal_signature_existed_is_served(tmp_path):
         receipt = stored["receipt"] if name == "seal.json" else stored
         receipt.pop("seal_signature", None)
         (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    _resign(store, directory)
     response = client.get(f"/v1/executions/{seal.receipt['execution_id']}/receipt")
     assert response.status_code == 200
     assert "seal_signature" not in response.json()
@@ -478,13 +504,14 @@ def test_a_late_waiter_never_clears_a_fresh_holders_lock(tmp_path: Path, monkeyp
     assert not lock_dir.exists()
 
 
-def _resealed_as(directory: Path, receipt_id: str) -> None:
+def _resealed_as(store: Any, directory: Path, receipt_id: str) -> None:
     """Rewrite this run's receipt and seal to name ``receipt_id`` instead."""
     for name in ("receipt.json", "seal.json"):
         stored = json.loads((directory / name).read_text(encoding="utf-8"))
         receipt = stored["receipt"] if name == "seal.json" else stored
         receipt["receipt_id"] = receipt_id
         (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    _resign(store, directory)
 
 
 def test_the_receipt_endpoint_judges_one_status_snapshot(tmp_path, monkeypatch):
@@ -494,7 +521,7 @@ def test_the_receipt_endpoint_judges_one_status_snapshot(tmp_path, monkeypatch):
     client, store = _client(tmp_path)
     seal = _seal(client, "caller_key_onestatus1")
     execution_id = seal.receipt["execution_id"]
-    _resealed_as(tmp_path / "executions" / execution_id, "receipt_swapped0001")
+    _resealed_as(store, tmp_path / "executions" / execution_id, "receipt_swapped0001")
     real_get_status = store.get_status
     reads: list[int] = []
 
@@ -560,7 +587,7 @@ def test_another_runs_seal_index_never_labels_this_seal_demo(tmp_path: Path):
 
 
 def test_mcp_serves_a_legacy_receipt_as_stored(tmp_path: Path):
-    client, _ = _client(tmp_path)
+    client, store = _client(tmp_path)
     seal = _seal(client, "caller_key_mcplegacy1")
     execution_id = seal.receipt["execution_id"]
     directory = tmp_path / "executions" / execution_id
@@ -569,6 +596,7 @@ def test_mcp_serves_a_legacy_receipt_as_stored(tmp_path: Path):
         receipt = stored["receipt"] if name == "seal.json" else stored
         receipt.pop("seal_signature", None)
         (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    _resign(store, directory)
     rpc = client.post(
         "/mcp",
         json={
@@ -680,7 +708,7 @@ def test_a_seal_page_without_status_is_refused(tmp_path: Path):
 
 
 def test_a_seal_page_over_a_schema_invalid_receipt_is_refused(tmp_path: Path):
-    client, _ = _client(tmp_path)
+    client, store = _client(tmp_path)
     seal = _seal(client, "caller_key_nocontract")
     directory = tmp_path / "executions" / seal.receipt["execution_id"]
     for name in ("receipt.json", "seal.json"):
@@ -688,6 +716,7 @@ def test_a_seal_page_over_a_schema_invalid_receipt_is_refused(tmp_path: Path):
         receipt = stored["receipt"] if name == "seal.json" else stored
         del receipt["contracts"]
         (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    _resign(store, directory)
     for query in ("?format=json", ""):
         page = client.get(f"/seals/{seal.receipt['receipt_id']}{query}")
         assert page.status_code == 409
@@ -696,9 +725,14 @@ def test_a_seal_page_over_a_schema_invalid_receipt_is_refused(tmp_path: Path):
 
 def test_a_legacy_lock_holding_only_pid_tmp_is_recovered(tmp_path: Path):
     """An older publisher that died before renaming pid.tmp never blocks."""
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
     lock = tmp_path / "ed25519.pem.publish.lock"
     lock.mkdir()
-    (lock / "pid.tmp").write_text("123", encoding="ascii")
+    (lock / "pid.tmp").write_text(str(child.pid), encoding="ascii")
     stale = time.time() - 3600
     os.utime(lock, (stale, stale))
     keys._break_stale_lock(lock)
@@ -720,3 +754,201 @@ def test_a_regular_file_at_the_lock_path_is_raised_not_retried(tmp_path: Path):
         keys._acquire_owned_dir(lock)
     assert lock.is_file()
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+# Codex R30: one sealed-receipt contract for Python, HTTP, MCP and /seals.
+
+
+def _refused_everywhere(client: Any, store: Any, execution_id: str, seal_id: str):
+    from openadapt_flow.execute.service import ExecuteServiceError
+
+    http = client.get(f"/v1/executions/{execution_id}/receipt")
+    assert http.status_code == 409, http.text
+    assert http.json()["error"] == "seal_unavailable"
+    assert "X-OpenAdapt-Issuer-Fingerprint" not in http.headers
+    result = _mcp_receipt(client, execution_id)["result"]
+    assert result["isError"] is True
+    assert json.loads(result["content"][0]["text"])["error"] == "seal_unavailable"
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{seal_id}{query}")
+        assert page.status_code == 409, page.text
+        assert page.json()["error"] == "seal_unavailable"
+    with pytest.raises(ExecuteServiceError) as refused:
+        store.get_receipt(execution_id)
+    assert refused.value.status_code == 409
+
+
+def test_a_seal_with_a_corrupt_signature_is_refused_everywhere(tmp_path: Path):
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_badsig0001")
+    execution_id = seal.receipt["execution_id"]
+    path = tmp_path / "executions" / execution_id / "seal.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    raw = bytearray(bytes.fromhex(stored["signature"].split(":", 1)[1]))
+    raw[0] ^= 0x01
+    stored["signature"] = "ed25519:" + raw.hex()
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    _refused_everywhere(client, store, execution_id, seal.receipt["receipt_id"])
+
+
+def test_a_seal_signed_by_an_unknown_key_is_refused(tmp_path: Path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from openadapt_flow.execute.service import _canonical_json
+
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_foreign001")
+    execution_id = seal.receipt["execution_id"]
+    path = tmp_path / "executions" / execution_id / "seal.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    foreign = Ed25519PrivateKey.generate()
+    stored["issuer_key_fingerprint"] = fingerprint_of(foreign.public_key())
+    stored["signature"] = keys.sign_bytes(foreign, _canonical_json(stored["receipt"]))
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    _refused_everywhere(client, store, execution_id, seal.receipt["receipt_id"])
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("terminal_outcome", "reconciliation_required"),
+        ("execution_id", "execution_someoneelse01"),
+    ],
+)
+def test_a_contradictory_terminal_status_refuses_the_receipt(
+    tmp_path: Path, field: str, value: str
+):
+    client, store = _client(tmp_path)
+    seal = _seal(client, f"caller_key_status_{field[:6]}")
+    assert seal.receipt["outcome"] == "verified"
+    execution_id = seal.receipt["execution_id"]
+    path = tmp_path / "executions" / execution_id / "status.json"
+    status = json.loads(path.read_text(encoding="utf-8"))
+    status[field] = value
+    path.write_text(json.dumps(status), encoding="utf-8")
+    _refused_everywhere(client, store, execution_id, seal.receipt["receipt_id"])
+
+
+def test_a_schema_invalid_stored_receipt_is_409_on_http_and_mcp(tmp_path: Path):
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_nocontrhttp")
+    execution_id = seal.receipt["execution_id"]
+    path = tmp_path / "executions" / execution_id / "receipt.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    del stored["contracts"]
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    _refused_everywhere(client, store, execution_id, seal.receipt["receipt_id"])
+
+
+def test_python_get_receipt_refuses_a_receipt_without_its_seal(tmp_path: Path):
+    from openadapt_flow.execute.service import ExecuteServiceError
+
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_pynoseal01")
+    execution_id = seal.receipt["execution_id"]
+    assert store.get_receipt(execution_id).outcome.value == "verified"
+    (tmp_path / "executions" / execution_id / "seal.json").unlink()
+    with pytest.raises(ExecuteServiceError) as refused:
+        store.get_receipt(execution_id)
+    assert refused.value.status_code == 409
+    assert refused.value.error == "seal_unavailable"
+
+
+def test_a_lock_released_just_after_the_waiter_looks_is_retried(tmp_path, monkeypatch):
+    """The holder releasing right after the waiter's first look at the lock
+    is contention, never ENOTEMPTY raised out of the waiter."""
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    (lock / "owner.1.held").touch()
+    real_rename, real_stat, real_lstat = os.rename, os.stat, os.lstat
+
+    def held(src, dst):
+        raise OSError(errno.ENOTEMPTY, "Directory not empty", str(dst))
+
+    looked: list[bool] = []
+
+    def release_after(real):
+        def look(path, *args, **kwargs):
+            found = real(path, *args, **kwargs)
+            if not looked and os.fspath(path) == str(lock):
+                looked.append(True)  # the holder releases just after the look
+                os.unlink(os.path.join(str(lock), "owner.1.held"))
+                os.rmdir(lock)
+            return found
+
+        return look
+
+    monkeypatch.setattr(keys.os, "rename", held)
+    monkeypatch.setattr(os, "stat", release_after(real_stat))
+    monkeypatch.setattr(os, "lstat", release_after(real_lstat))
+    assert keys._acquire_owned_dir(lock) is None
+    monkeypatch.setattr(os, "stat", real_stat)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert not lock.exists()
+    assert not list(tmp_path.glob("*.tmp.*"))
+    monkeypatch.setattr(keys.os, "rename", real_rename)
+    token = keys._acquire_owned_dir(lock)
+    assert token is not None and (lock / token).is_file()
+
+
+def test_a_symlink_to_a_directory_at_the_lock_path_is_raised(tmp_path: Path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.symlink_to(target, target_is_directory=True)
+    with pytest.raises(OSError):
+        keys._acquire_owned_dir(lock)
+    assert lock.is_symlink()
+    assert not list(tmp_path.glob("*.tmp.*"))
+
+
+def test_a_legacy_pid_tmp_lock_of_a_live_process_is_kept(tmp_path: Path):
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    (lock / "pid.tmp").write_text(str(os.getpid()), encoding="ascii")
+    stale = time.time() - 60
+    os.utime(lock, (stale, stale))
+    keys._break_stale_lock(lock)
+    assert (lock / "pid.tmp").is_file()
+
+
+def test_a_rotated_demo_keys_seal_is_still_signature_checked(tmp_path: Path):
+    """After the demo key changes, the old seal verifies only under the key
+    the worker recorded for it: a flipped bit is still refused."""
+    from openadapt_flow.execute.keys import DEMO_KEY_DIR, key_dir
+    from openadapt_flow.execute.service import ExecuteService, ExecuteServiceError
+
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_rotsig0001")
+    execution_id = seal.receipt["execution_id"]
+    shutil.rmtree(key_dir(tmp_path / DEMO_KEY_DIR))
+    fresh = ExecuteService(tmp_path, token="test-token")
+    assert fresh.demo_fingerprint != seal.issuer_key_fingerprint
+    assert fresh.get_receipt(execution_id).receipt_id == seal.receipt["receipt_id"]
+    path = tmp_path / "executions" / execution_id / "seal.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    raw = bytearray(bytes.fromhex(stored["signature"].split(":", 1)[1]))
+    raw[-1] ^= 0x80
+    stored["signature"] = "ed25519:" + raw.hex()
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(ExecuteServiceError) as refused:
+        fresh.get_receipt(execution_id)
+    assert refused.value.error == "seal_unavailable"
+
+
+def test_an_issuer_file_holding_another_key_is_no_issuer(tmp_path: Path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from openadapt_flow.execute.keys import DEMO_KEY_DIR, key_dir
+    from openadapt_flow.execute.service import ExecuteService, ExecuteServiceError
+
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_issuerfile")
+    shutil.rmtree(key_dir(tmp_path / DEMO_KEY_DIR))
+    fresh = ExecuteService(tmp_path, token="test-token")
+    name = seal.issuer_key_fingerprint.split(":", 1)[1] + ".pub"
+    other = Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex()
+    (tmp_path / "issuers" / name).write_text(other + "\n", encoding="ascii")
+    with pytest.raises(ExecuteServiceError) as refused:
+        fresh.get_receipt(seal.receipt["execution_id"])
+    assert refused.value.error == "seal_unavailable"
