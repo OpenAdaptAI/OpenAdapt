@@ -1222,6 +1222,10 @@ class _FakeScreen:
     def move(self, x: int, y: int) -> None:
         pass
 
+    def click_in_place(self, x: int, y: int) -> None:
+        # Its pointer has no hover: pressing where it rests is a click there.
+        self.click(x, y)
+
     def press(self, key: str) -> None:
         self.keys.append(key)
 
@@ -2642,6 +2646,192 @@ def test_an_ocr_dialog_answered_after_copy_is_pointed_at_never_presses_elsewhere
             _collect_ocr_notes(kernel)
         assert exc.value.code == "STALE_PAGE"
         assert page.evaluate("[window.copies, window.others]") == [0, 1]
+    finally:
+        context.close()
+
+
+# --- Codex R19: the word under the pointer, punctuation, no in-place press ---
+
+
+def _next_aside(body: str) -> str:
+    """Next (and its disabled twin) moved right, clear of a wide Copy."""
+    return body.replace("left:130px;top:250px", "left:400px;top:250px")
+
+
+def test_an_ocr_region_copy_moved_sideways_within_its_region_is_never_pressed(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # Copy slides right as the pointer reaches it, still inside its region
+    # (which reads "Copy" throughout), leaving an unlabeled button under the
+    # pointer.
+    body = (
+        _next_aside(_HOVER_NOTES_PAGE)
+        .replace(
+            '<button class="btn" style="left:20px;top:250px"',
+            '<button class="btn" id="decoy" style="left:90px;top:250px;width:90px;'
+            'height:36px" onclick="window.decoys++"></button>'
+            '<button class="btn" id="copy" style="left:90px;top:250px;z-index:1"',
+        )
+        .replace(
+            "document.getElementById('next').onpointerenter = () => {"
+            " if (!entered) { entered = true; show(2); } };",
+            "window.decoys = 0; document.getElementById('copy').onpointerenter ="
+            " e => { e.target.style.left = '170px'; };",
+        )
+    )
+    cat = pixel_catalog()
+    copy = dataclasses.replace(
+        cat.anchors["note_copy"], selector="region:15,245,240,45"
+    )
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, cat)
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.decoys") == 0
+    finally:
+        context.close()
+
+
+def test_an_ocr_region_label_whose_punctuation_changes_is_never_pressed(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # Next, in a row of its own below Copy's, reads "Next 1.25" until the
+    # pointer reaches it, then "Next 125": another control, though the same
+    # with its punctuation dropped.
+    body = (
+        _HOVER_NOTES_PAGE.replace(
+            'id="next" style="left:130px;top:250px">Next</button>',
+            'id="next" style="left:130px;top:250px">Next 1.25</button>',
+        )
+        .replace("left:130px;top:250px", "left:130px;top:310px")
+        .replace(
+            "document.getElementById('next').onpointerenter = () => {"
+            " if (!entered) { entered = true; show(2); } };",
+            "window.nexts = 0; document.getElementById('next').onpointerenter ="
+            " e => { e.target.innerText = 'Next 125'; };",
+        )
+        .replace(
+            "document.getElementById('next').onclick = () => show(at + 1);",
+            "document.getElementById('next').onclick = () => {"
+            " window.nexts++; show(at + 1); };",
+        )
+    )
+    cat = pixel_catalog()
+    nxt = dataclasses.replace(
+        cat.anchors["note_next"], selector="region:120,305,200,45"
+    )
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_next": nxt})
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, cat)
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.nexts") == 0
+    finally:
+        context.close()
+
+
+class _NoInPlaceScreen(pixel.PlaywrightPixelScreen):
+    """A Playwright screen that can move the pointer and click, but not
+    press where the pointer rests."""
+
+    click_in_place = None  # type: ignore[assignment]
+
+
+def test_an_ocr_screen_without_an_in_place_press_never_presses_copy(
+    env: Env,
+) -> None:
+    # Copy's second pointermove brings up note 2: a click that moves the
+    # pointer onto Copy again copies note 2's body as note 1's.
+    body = _HOVER_NOTES_PAGE.replace(
+        '<button class="btn" style="left:20px;top:250px"',
+        '<button class="btn" id="copy" style="left:20px;top:250px"',
+    ).replace(
+        "document.getElementById('next').onpointerenter = () => {"
+        " if (!entered) { entered = true; show(2); } };",
+        "let moves = 0; document.getElementById('copy').onpointermove ="
+        " () => { if (++moves === 2) show(2); };",
+    )
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        context.route(
+            "https://pixel-notes.example/",
+            lambda route: route.fulfill(content_type="text/html", body=body),
+        )
+        page = context.new_page()
+        kernel = PixelAnchorKernel(
+            _NoInPlaceScreen(page),
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("https://pixel-notes.example/")
+        page.evaluate(
+            "window.copies = 0; document.getElementById('copy')"
+            ".addEventListener('pointerdown', () => { window.copies++; })"
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.copies") == 0
+        assert page.inner_text("#body") == "Pressure ulcer reviewed."
+    finally:
+        context.close()
+
+
+def test_an_ocr_next_shown_only_after_it_was_looked_for_is_never_pressed(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    # Next, in a row of its own below Copy's, shows only once next_state has
+    # found none; its first pointerenter brings up note 2, which a press
+    # would turn to note 3 unread.
+    body = _HOVER_NOTES_PAGE.replace(
+        "left:130px;top:250px", "left:130px;top:310px"
+    ).replace(
+        "show(1);</script>",
+        "document.getElementById('next').style.visibility = 'hidden';show(1);</script>",
+    )
+    cat = pixel_catalog()
+    nxt = dataclasses.replace(
+        cat.anchors["note_next"], selector="text:Next@10,300,880,50"
+    )
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_next": nxt})
+    real = _PixelPager.next_state
+
+    def late(self: Any) -> Any:
+        state = real(self)
+        self.k.screen.page.evaluate(
+            "document.getElementById('next').style.visibility = ''"
+        )
+        return state
+
+    monkeypatch.setattr(_PixelPager, "next_state", late)
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, cat)
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.inner_text("#body") == "Pressure ulcer reviewed."
     finally:
         context.close()
 

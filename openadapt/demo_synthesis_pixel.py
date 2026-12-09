@@ -107,8 +107,9 @@ class PixelScreen(Protocol):
 
     A screen may also have ``click_in_place(x, y)``: press and release where
     the pointer already rests at ``(x, y)``, sending no pointer move (see
-    :meth:`PlaywrightPixelScreen.click_in_place`). One without it is sent
-    ``click(x, y)`` there instead.
+    :meth:`PlaywrightPixelScreen.click_in_place`). One without it never
+    presses a control the pointer was brought onto and checked: its click
+    would move the pointer again first, so that halts ``STALE_PAGE``.
     """
 
     def screenshot(self) -> bytes: ...
@@ -1113,8 +1114,11 @@ class PixelAnchorKernel:
             raise Escalation("STALE_PAGE", "the pointer was moved off the control")
         press = getattr(self.screen, "click_in_place", None)
         if not callable(press):
-            self._send_click(point, doc)
-            return
+            # Its click moves the pointer again before pressing: a hover
+            # checked once may bring up another item on that second move.
+            raise Escalation(
+                "STALE_PAGE", "the screen cannot press without moving the pointer"
+            )
         self.pointer_at = None
         if self._in_place_takes_generation:
             press(*point, expected_generation=doc[1])
@@ -1548,9 +1552,36 @@ class PixelAnchorKernel:
         self.screen.wait(seconds)
 
 
+#: What a region anchor reads: all its words (spacing and case aside,
+#: punctuation kept) and the word nearest the press point, by its text and
+#: box (None for an empty region).
+_RegionRead = tuple[str, tuple[str, tuple[float, float, float, float]] | None]
+
 #: Where the pointer was brought onto a control: the point, the document,
 #: and what a region anchor read just before (None for a label anchor).
-_Pointed = tuple[tuple[int, int], tuple[str, int], str | None]
+_Pointed = tuple[tuple[int, int], tuple[str, int], _RegionRead | None]
+
+#: How far (pixels) a hover may restyle the word under the pointer before it
+#: counts as moved.
+_PRESS_WORD_SLACK = 4
+
+
+def _spaced(text: str) -> str:
+    """``text`` with its spacing and case aside, every other character kept:
+    "1.25" never reads as "125"."""
+    return " ".join(str(text).split()).casefold()
+
+
+def _same_press_read(before: _RegionRead, now: _RegionRead) -> bool:
+    """Whether a region reads now as it did before the pointer came: the
+    same words, and the same word, in the same place, nearest the point."""
+    if before[0] != now[0]:
+        return False
+    if before[1] is None or now[1] is None:
+        return before[1] is None and now[1] is None
+    if before[1][0] != now[1][0]:
+        return False
+    return all(abs(a - b) <= _PRESS_WORD_SLACK for a, b in zip(before[1][1], now[1][1]))
 
 
 class _PixelPager:
@@ -1697,13 +1728,29 @@ class _PixelPager:
         self._copy_point = None
         self._copy_point = self._point_at(self.a["copy_anchor"])
 
-    def _region_read(self, anchor_id: str, png: bytes) -> str | None:
-        """What a region anchor reads (its words, spacing and case aside);
-        None for any other anchor, found by its label."""
+    def _region_read(
+        self, anchor_id: str, png: bytes, at: tuple[int, int]
+    ) -> _RegionRead | None:
+        """What a region anchor reads, around the press point ``at`` (see
+        :data:`_RegionRead`); None for any other anchor, found by its
+        label."""
         sel = _parse_selector(self.k.catalog.spec(anchor_id).selector)
         if sel.kind != "region":
             return None
-        return _compact(" ".join(w.text for w in self.k._find(anchor_id, png)))
+        words = self.k._find(anchor_id, png)
+        text = _spaced(" ".join(w.text for w in words))
+
+        def gap(w: Any) -> float:
+            # Distance from the point to the word's box: 0 inside it.
+            dx = max(w.x - at[0], 0, at[0] - (w.x + w.width))
+            dy = max(w.y - at[1], 0, at[1] - (w.y + w.height))
+            return float(dx * dx + dy * dy)
+
+        if not words:
+            return text, None
+        near = min(words, key=gap)
+        box = (float(near.x), float(near.y), float(near.width), float(near.height))
+        return text, (_spaced(near.text), box)
 
     def _point_at(self, anchor_id: str) -> _Pointed:
         """Move the pointer onto an anchor, pressing nothing: where it
@@ -1712,7 +1759,7 @@ class _PixelPager:
 
         def point() -> _Pointed:
             at, doc = self.k._anchor_point(anchor_id, 0)
-            read = self._region_read(anchor_id, self.k.screenshot())
+            read = self._region_read(anchor_id, self.k.screenshot(), at)
             self.k.require_same_document(doc, "the screen changed page during OCR")
             self.k._send_move(at, doc)
             return at, doc, read
@@ -1729,11 +1776,13 @@ class _PixelPager:
         def press() -> None:
             # Read again where it shows: its label's box (a hover may restyle
             # it by a pixel) must still hold the point. A region is a point:
-            # it must read as it did before the pointer came (a control the
-            # hover moved aside leaves another, or none, there).
+            # it must read as it did before the pointer came, the word nearest
+            # the point included (a control the hover moved aside leaves
+            # another, or none, there).
             png = self.k.screenshot()
             if read is not None:
-                if self._region_read(anchor_id, png) != read:
+                now = self._region_read(anchor_id, png, at)
+                if now is None or not _same_press_read(read, now):
                     raise Escalation(
                         "STALE_PAGE", "the control moved from under the pointer"
                     )
@@ -1756,9 +1805,10 @@ class _PixelPager:
         anchor = self.a["copy_anchor"]
         pointed, self._copy_point = self._copy_point, None
         if pointed is None:
-            self.k._step(lambda: self.k._click_anchor(anchor), settle=True)
-        else:
-            self._press_at(anchor, pointed)
+            # Never pointed at and checked: its hover may bring up another
+            # item, copied as this one.
+            raise Escalation("STALE_PAGE", "Copy was not pointed at before pressing")
+        self._press_at(anchor, pointed)
         return self.k.screen.clipboard_read()
 
     def next_state(self) -> bool | None:
@@ -1788,11 +1838,17 @@ class _PixelPager:
         # The next item's copy control is its own, read afresh.
         self._copy_box = None
         pointed, self._next_point = self._next_point, None
-        if pointed is not None:
-            # Pressed where the pointer was brought onto Next and checked.
-            self._press_at(self.a["next_anchor"], pointed)
-            return
-        self.k._step(lambda: self.k._click_anchor(self.a["next_anchor"]), settle=True)
+        if pointed is None:
+            # No Next was found when the page was read: one shown since was
+            # never pointed at and checked, and its hover may bring up an
+            # item the press skips unread.
+            if self.k._find(self.a["next_anchor"]):
+                raise Escalation(
+                    "STALE_PAGE", "Next showed after the page was read without it"
+                )
+            raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
+        # Pressed where the pointer was brought onto Next and checked.
+        self._press_at(self.a["next_anchor"], pointed)
 
     def wait(self, seconds: float) -> None:
         self.k.wait(seconds)

@@ -3812,9 +3812,6 @@ _PNG_1X1 = (
         'top:0}</style><span class="h" style="display:inline-block;position:'
         "relative;font-family:monospace;width:30ch;overflow:hidden;"
         'white-space:nowrap;vertical-align:top">Other | </span>',
-        # A marker image that loads shows in place of the string.
-        '<ul style="margin:0"><li style="list-style-type:\\\'Rivera, Ana \\\';'
-        f'list-style-image:url({_PNG_1X1})">Other Record</li></ul>',
     ],
     ids=[
         "fractional-ellipsis",
@@ -3825,7 +3822,6 @@ _PNG_1X1 = (
         "relative-past-the-clip-no-box",
         "absolute-past-the-clip-no-box",
         "absolute-past-its-own-clip",
-        "loaded-image-marker",
     ],
 )
 def test_identity_text_the_screen_does_not_paint_is_never_read(
@@ -3884,6 +3880,247 @@ def test_skipped_scrolled_notes_told_apart_only_by_a_hover_label_are_passed(
     context, kernel = _status_kernel(env, site, "#status")
     try:
         assert _collect_with_status(kernel) == [{"text": "Stable."}]
+    finally:
+        context.close()
+
+
+# --- Codex R19: Next shown late, spaced and transformed text, markers, -------
+# --- a disabled Copy before the count, a body filling the viewport -----------
+
+
+def test_a_next_shown_only_after_it_was_looked_for_is_never_pressed(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    # Next shows only once next_state has found none; its first pointerenter
+    # brings up note 2, which a press would turn to note 3 unread.
+    site = _THREE_NOTES_SITE.replace(
+        "show(1);</script>",
+        "const nx = document.getElementById('next'); nx.style.display = 'none';"
+        "let entered = false; nx.onpointerenter = () => {"
+        " if (!entered) { entered = true; show(2); } };"
+        "show(1);</script>",
+    )
+    real = _PlaywrightPager.next_state
+
+    def late(self: Any) -> Any:
+        state = real(self)
+        self.k.page.evaluate("document.getElementById('next').style.display = ''")
+        return state
+
+    monkeypatch.setattr(_PlaywrightPager, "next_state", late)
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.inner_text("#title") == "Title 1"
+    finally:
+        context.close()
+
+
+def test_a_copy_disabled_before_the_commit_is_counted_halts_with_none_sent(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.downs = 0; document.getElementById('copy')"
+        ".addEventListener('pointerdown', () => { window.downs++; });",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        # The write intent is recorded; Copy is disabled meanwhile.
+        kernel.before_commit = lambda: kernel.page.evaluate(
+            "document.getElementById('copy').disabled = true"
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.downs") == 0
+    finally:
+        context.close()
+
+
+def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
+    env: Env,
+) -> None:
+    # The pointer rests on the body across the scroll, and every point in
+    # the viewport is on it: it leaves only by leaving the viewport, for
+    # note 2's label to show as it comes back.
+    site = _status_hover_site(["In Error", "In Error", "Final"], "", scroll=True)
+    site = site.replace(
+        "<style>",
+        "<style>#body{position:fixed;inset:0;margin:0}"
+        "#copy{position:relative;z-index:1}",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Stable."}]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # Letter-spaced ::after text runs into the ellipsis, which covers its
+        # last "a"; unspaced, it would fit.
+        '<style>.g::after{content:"Rivera, Ana";letter-spacing:.5ch}</style>'
+        '<span style="display:inline-block;font-family:monospace;width:24ch;'
+        "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+        # Word-spaced ::after text does the same.
+        '<style>.g::after{content:"Rivera, Ana";word-spacing:6ch}</style>'
+        '<span style="display:inline-block;font-family:monospace;width:24ch;'
+        "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+        # A narrow letter-spaced ::after after the name pushes its line into
+        # the ellipsis, which covers the last "a"; unspaced, it would fit.
+        '<style>.h::after{content:"|";font-family:serif;letter-spacing:2ch}'
+        '</style><span class="h" style="display:inline-block;'
+        "font-family:monospace;width:19.75ch;"
+        "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
+        'vertical-align:top">Other | Rivera, Ana</span>',
+        # An inline-block ::after moved past its clip by a transform.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'position:relative;transform:translateX(40ch)}</style><span class="h"'
+        ' style="display:inline-block;font-family:monospace;width:30ch;'
+        'overflow:hidden;white-space:nowrap;vertical-align:top">Other | </span>',
+        # A block ::after moved down past its clip by a transform.
+        '<style>.h::after{content:"Rivera, Ana";display:block;'
+        'transform:translateY(5em)}</style><span class="h"'
+        ' style="display:inline-block;font-family:monospace;width:30ch;'
+        'overflow:hidden;white-space:nowrap;vertical-align:top">Other | </span>',
+        # Set absolutely, with no box around it, and scaled to nothing.
+        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:12ch;'
+        'top:0;transform:scale(0)}</style><span style="display:inline-block;'
+        "position:relative;font-family:monospace;width:30ch;white-space:nowrap;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+        # An inline-block ::after flattened to no height.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'transform:scaleY(0)}</style><span class="h">Other | </span>',
+    ],
+    ids=[
+        "letter-spaced-generated-text",
+        "word-spaced-generated-text",
+        "letter-spaced-generated-text-after-the-name",
+        "inline-block-translated-past-its-clip",
+        "block-translated-past-its-clip",
+        "absolute-scaled-to-nothing-no-box",
+        "inline-block-flattened",
+    ],
+)
+def test_spaced_or_transformed_identity_text_the_screen_hides_is_never_read(
+    env: Env, header: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # Letter-spaced ::after text that still fits.
+        '<style>.g::after{content:"Rivera, Ana";letter-spacing:.5ch}</style>'
+        '<span style="display:inline-block;font-family:monospace;width:30ch;'
+        "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+        # An inline-block ::after moved by a transform, still inside its clip.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'transform:translateX(2ch)}</style><span class="h"'
+        ' style="display:inline-block;font-family:monospace;width:30ch;'
+        'overflow:hidden;white-space:nowrap;vertical-align:top">Other | </span>',
+        # A block ::after inside its clip.
+        '<style>.h::after{content:"Rivera, Ana";display:block}</style>'
+        '<span class="h" style="display:inline-block;font-family:monospace;'
+        'width:30ch;overflow:hidden;white-space:nowrap;vertical-align:top">'
+        "Other | </span>",
+        # Scaled up, not to nothing.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'transform:scale(1.2)}</style><span class="h">Other | </span>',
+    ],
+    ids=[
+        "letter-spaced-inside",
+        "inline-block-translated-inside",
+        "block-inside",
+        "scaled-up",
+    ],
+)
+def test_spaced_or_transformed_identity_text_the_screen_shows_is_read(
+    env: Env, header: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("where", "html"),
+    [
+        # The name, as a marker string that a loaded image hides.
+        (
+            "header",
+            '<ul style="margin:0"><li style="list-style-type:\\\'Rivera, Ana'
+            f" \\';list-style-image:url({_PNG_1X1})\">Other Record</li></ul>",
+        ),
+        # "10 ", as a marker string a broken image leaves shown: "10 mg".
+        (
+            "body",
+            "<ul><li style=\"list-style-type:'10 ';list-style-image:"
+            'url(data:image/png;base64,AAAA)">mg</li></ul>',
+        ),
+        # "10.", a number a broken image leaves shown.
+        (
+            "body",
+            '<ol start="10" style="list-style-image:url(data:image/png;base64,'
+            'AAAA)"><li>mg</li></ol>',
+        ),
+    ],
+    ids=["loaded-image-string", "broken-image-string", "broken-image-number"],
+)
+def test_a_marker_string_or_number_with_an_image_url_is_never_verified(
+    env: Env, where: str, html: str
+) -> None:
+    if where == "header":
+        site = _status_site(
+            '<span id="status">Final</span>',
+            f"document.getElementById('header').innerHTML = '{html}';",
+        )
+    else:
+        site = _status_site('<span id="status">Final</span>', body=html)
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
     finally:
         context.close()
 

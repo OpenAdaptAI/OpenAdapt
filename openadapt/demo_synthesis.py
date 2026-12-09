@@ -3193,17 +3193,16 @@ class PlaywrightAnchorKernel:
     ) -> Any:
         """Run one UI step between dialog checks.
 
-        ``check`` runs once the dialogs before the step are answered and
-        before any write is counted: one that halts leaves
-        ``commits_sent`` as it was.
+        ``check`` runs once the dialogs before the step are answered, after
+        ``before_commit`` and just before any write is counted: one that
+        halts (the control disabled meanwhile) leaves ``commits_sent`` as
+        it was.
         """
 
         def run() -> Any:
             # Act only on the authorized origin, on a screen with no error.
             self.require_origin()
             self._halt_if_refused(self.rejections)
-            if check is not None:
-                check()
             commits = anchor_id is not None and self.catalog.spec(anchor_id).commits
             if commits:
                 # What the screen showed before the write, so a confirmation
@@ -3211,6 +3210,9 @@ class PlaywrightAnchorKernel:
                 self._note_pre_commit_screen(self._screen_raw())
                 if self.before_commit is not None:
                     self.before_commit()
+            if check is not None:
+                check()
+            if commits:
                 self.commits_sent += 1
                 self.reads_since_commit.clear()
                 self.fresh_reads_since_commit.clear()
@@ -3878,16 +3880,51 @@ _LOOK_JS = (
     }
     return out;
   };
+  // Each character's advance on screen (scaled by sx) in style s: as its
+  // font draws it, with s's letter-spacing after every character and its
+  // word-spacing after every space, as layout spaces them.
+  const glyphWidths = (text, s, sx) => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = s.font;
+    const letter = parseFloat(s.letterSpacing) || 0;
+    const word = parseFloat(s.wordSpacing) || 0;
+    return [...text].map(ch => (ctx.measureText(ch).width + letter
+      + (ch === ' ' || ch === '\u00a0' ? word : 0)) * sx);
+  };
   // The width, on screen (scaled by sx), of el's ::before or ::after text,
   // 0 when none renders.
   const pseudoWidth = (el, which, sx) => {
     const s = getComputedStyle(el, which);
     const c = s.content;
     if (!c || c === 'none' || c === 'normal' || s.display === 'none') return 0;
-    const ctx = document.createElement('canvas').getContext('2d');
-    ctx.font = s.font;
     const text = transformed(contentText(el, c), s.textTransform, '', langOf(el));
-    return ctx.measureText(text).width * sx;
+    return glyphWidths(text, s, sx).reduce((u, v) => u + v, 0);
+  };
+  // The 2D map from a generated box's own axes (origin at its top left) to
+  // what its transform shows: its translate, rotate and scale properties,
+  // then its transform, about its transform-origin. A percentage translate
+  // is of the box's size (w, h).
+  const generatedTransform = (ps, w, h) => {
+    const len = (v, of) => (/%$/.test(v) ? parseFloat(v) / 100 * of : parseFloat(v) || 0);
+    const [ox = '0', oy = '0'] = ps.transformOrigin.split(/\s+/);
+    let m = new DOMMatrix().translate(len(ox, w), len(oy, h));
+    if (ps.translate && ps.translate !== 'none') {
+      const [tx = '0', ty = '0'] = ps.translate.split(/\s+/);
+      m = m.translate(len(tx, w), len(ty, h));
+    }
+    if (ps.rotate && ps.rotate !== 'none') {
+      const r = ps.rotate.split(/\s+/);
+      const fn = r.length === 1 ? `rotate(${r[0]})`
+        : r.length === 2 ? `rotate${r[0].toUpperCase()}(${r[1]})`
+          : `rotate3d(${r.join(',')})`;
+      m = m.multiply(new DOMMatrix(fn));
+    }
+    if (ps.scale && ps.scale !== 'none') {
+      const [x, y = x, z = 1] = ps.scale.split(/\s+/).map(parseFloat);
+      m = m.scale(x, y, z);
+    }
+    if (ps.transform && ps.transform !== 'none') m = m.multiply(new DOMMatrix(ps.transform));
+    return m.translate(-len(ox, w), -len(oy, h));
   };
   // Where text, the ::before or ::after (style ps) of el, renders on
   // screen, as {pos, top, bottom, leftward, widths}: pos is where its first
@@ -3979,9 +4016,22 @@ _LOOK_JS = (
     // Pushed along the way the text runs when set after what is found, back
     // against it when set before.
     x += (after ? 1 : -1) * (leftward ? -shift : shift);
-    const ctx = document.createElement('canvas').getContext('2d');
-    ctx.font = ps.font;
-    const widths = [...text].map(ch => ctx.measureText(ch).width * sx);
+    if (!/^inline/.test(ps.display) && !['absolute', 'fixed'].includes(ps.position)) {
+      // A block-level box (block, flex, grid, table...) starts a line of its
+      // own at the content's start edge: before the content for ::before,
+      // below what precedes it for ::after.
+      const padS = parseFloat(leftward ? bs.paddingRight : bs.paddingLeft) || 0;
+      x = leftward ? bb.right - (box.offsetWidth - box.clientLeft - box.clientWidth + padS) * sx
+        : bb.left + (box.clientLeft + padS) * sx;
+      top = bb.top + (box.clientTop + (parseFloat(bs.paddingTop) || 0)) * sx;
+      for (let k = at - 1; which === '::after' && k >= 0; k--) {
+        const q = rectsOf(order[k], true).pop();
+        if (q) { top = q.bottom; break; }
+      }
+      bottom = top + (parseFloat(ps.lineHeight) || 1.2 * parseFloat(ps.fontSize)) * sx;
+      [after, shift] = [true, 0];
+    }
+    const widths = glyphWidths(text, ps, sx);
     const total = widths.reduce((u, v) => u + v, 0);
     let pos = after ? x : leftward ? x + total : x - total;
     if (flow) return {pos, top, bottom, leftward, widths};
@@ -4029,39 +4079,62 @@ _LOOK_JS = (
         : B !== null ? ct + ch - B * sx - margin('Bottom') - height : null;
       if (ty !== null) [top, bottom] = [ty, ty + height];
     }
+    pos += dx * ux;
+    [top, bottom] = [top + dy * uy, bottom + dy * uy];
+    // A box (an inline box takes no transform) shows as its transform maps
+    // it: each character's box, its corners mapped in the box's own axes
+    // (reflected with its box, scaled as it is), is bounded on screen. One
+    // mapped to no width or height (scale(0)) shows nothing: gone.
+    let map = null, gone = false;
     if (ps.display !== 'inline') {
-      // A box takes a transform's translation (an inline box no transform).
-      const m = new DOMMatrix(ps.transform === 'none' ? undefined : ps.transform);
-      const [tx = '0', ty = '0'] = ps.translate === 'none' ? [] : ps.translate.split(/\s+/);
-      dx += m.e + (parseFloat(tx) || 0);
-      dy += m.f + (parseFloat(ty) || 0);
+      const [L0, R0] = leftward ? [pos - total, pos] : [pos, pos + total];
+      const w = total / sx, h = (bottom - top) / sx;
+      const m = generatedTransform(ps, w, h);
+      const toOwn = (X, Y) => [fx ? (R0 - X) / sx : (X - L0) / sx,
+        fy ? (bottom - Y) / sx : (Y - top) / sx];
+      const toScreen = (u, v) => [fx ? R0 - u * sx : L0 + u * sx,
+        fy ? bottom - v * sx : top + v * sx];
+      map = q => {
+        const pts = [[q.left, q.top], [q.right, q.top], [q.left, q.bottom],
+          [q.right, q.bottom]].map(([X, Y]) => {
+          const p = m.transformPoint(new DOMPoint(...toOwn(X, Y)));
+          return toScreen(p.x / (p.w || 1), p.y / (p.w || 1));
+        });
+        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+        return {left: Math.min(...xs), right: Math.max(...xs),
+          top: Math.min(...ys), bottom: Math.max(...ys)};
+      };
+      const all = map({left: L0, right: R0, top, bottom});
+      gone = !(all.right - all.left > 1e-3 && all.bottom - all.top > 1e-3);
     }
-    return {pos: pos + dx * ux, top: top + dy * uy, bottom: bottom + dy * uy,
-      leftward, widths};
+    return {pos, top, bottom, leftward, widths, map, gone};
   };
   // The part of text, the ::before or ::after (style ps) of el, left inside
-  // the clip around it (placeGenerated): el's own clip as well when it has a
-  // box, in whose content it renders, but for generated text set
-  // absolutely, which only a positioned box clips. A character is kept as
-  // shownText keeps one. Generated text out of the flow by a float or as a
-  // block (but set absolutely), or sticky, of a boxed el is taken whole, as
-  // before.
+  // the clip around it (placeGenerated), as its transform shows it: el's
+  // own clip as well when it has a box, in whose content it renders, but
+  // for generated text set absolutely, which only a positioned box clips.
+  // Any display (inline, inline-block, block, flex, ...) is clipped, on a
+  // boxed el and on one with no box alike; sticky text is clipped where it
+  // sits. A character is kept as shownText keeps one. Text a transform maps
+  // to nothing (scale(0)) shows none. A float of a boxed el, whose place
+  // is not worked out here, is taken whole unless its transform hides it.
   const clippedGenerated = (el, which, text, ps) => {
     const own = getComputedStyle(el).display !== 'contents';
     const placed = ['absolute', 'fixed'].includes(ps.position);
-    if (own && (ps.float !== 'none' || (ps.display !== 'inline' && !placed)
-        || !['static', 'relative', 'absolute', 'fixed'].includes(ps.position))) return text;
+    const at = placeGenerated(el, which, text, ps);
+    if (at && at.gone) return '';
+    if (own && ps.float !== 'none') return text;
     const clip = clipBox(el, own, placed ? ps.position : null);
     const [l, t, r, b] = clip;
     if ([l, t, r, b].every(v => Math.abs(v) === Infinity)) return text;
-    const at = placeGenerated(el, which, text, ps);
     if (!at) return text;
-    const {leftward, widths, top, bottom} = at;
+    const {leftward, widths, top, bottom, map} = at;
     let pos = at.pos, out = '';
     [...text].forEach((ch, i) => {
       const [from, to] = leftward ? [pos - widths[i], pos] : [pos, pos + widths[i]];
       pos = leftward ? from : to;
-      const q = {left: from, right: to, top, bottom};
+      const q0 = {left: from, right: to, top, bottom};
+      const q = map ? map(q0) : q0;
       if (/\s/.test(ch) || (within(q, clip) && !ellipsized(q, clip))) out += ch;
     });
     return out;
@@ -4072,6 +4145,13 @@ _LOOK_JS = (
   const generatedLines = box => {
     const out = [];
     for (const el of [box, ...box.querySelectorAll('*')]) {
+      // Nothing of an element not laid out (display:none on it or around it
+      // inside box) is on a line.
+      let laidOut = true;
+      for (let e = el; e && e !== box; e = flatParent(e)) {
+        if (getComputedStyle(e).display === 'none') { laidOut = false; break; }
+      }
+      if (!laidOut) continue;
       for (const which of ['::before', '::after']) {
         const ps = getComputedStyle(el, which);
         const c = ps.content;
@@ -4119,8 +4199,8 @@ _LOOK_JS = (
   // <ol start="10">) numbers it: Unreadable, never left out. Only a
   // gradient is sure to draw in its place: a url() image that fails to
   // load leaves the counter shown, and whether it loaded cannot be told.
-  // A string is left out whenever a url() image is set: one that loads
-  // hides it, and text the screen may not show is never read.
+  // A string with a url() image set is Unreadable too: one that loads
+  // hides it, one that fails shows it ("10 mg"), and which cannot be told.
   const BULLETS = new Set(['none', 'disc', 'circle', 'square', 'disclosure-open',
     'disclosure-closed']);
   const GRADIENT = /^(repeating-)?(linear|radial|conic)-gradient\(/;
@@ -4129,12 +4209,12 @@ _LOOK_JS = (
       return pseudoText(el, '::marker', before);
     }
     if (GRADIENT.test(s.listStyleImage) || BULLETS.has(s.listStyleType)) return '';
-    // A string drawn only when no image is: never read with a url() image,
-    // which may have loaded in its place.
-    if (/^["']/.test(s.listStyleType)) {
-      return s.listStyleImage === 'none' ? contentText(el, s.listStyleType) : '';
+    // A string drawn only when no image is: with a url() image, which may
+    // or may not have loaded in its place, neither read nor left out.
+    if (/^["']/.test(s.listStyleType) && s.listStyleImage === 'none') {
+      return contentText(el, s.listStyleType);
     }
-    throw new Unreadable('counter list marker');
+    throw new Unreadable('list marker the screen may or may not show');
   };
   const NO_VALUE = new Set(['password', 'hidden', 'checkbox', 'radio', 'file',
     'image', 'range', 'color']);
@@ -4846,8 +4926,10 @@ class _PlaywrightPager:
         k = self.k
         k.pointer_at = None
         off = handle.evaluate(_OFF_POINT_JS)
-        if off is not None:
-            k.page.mouse.move(*off)
+        # A body filling the viewport covers every point in it: the pointer
+        # leaves it only by leaving the viewport (Chromium sends
+        # pointerleave for a move to (-1, -1)).
+        k.page.mouse.move(*(off if off is not None else (-1, -1)))
         handle.hover(timeout=k.timeout_ms)
 
     def _point_at_body(self) -> None:
@@ -4913,32 +4995,28 @@ class _PlaywrightPager:
         point, self._next_point = self._next_point, None
         # Only a page with no Next pointed at turns by scrolling: a Next the
         # pointer was brought onto that is gone now halts (_still_under).
-        if point is None and not self._visible(anchor):
+        if point is None:
+            if self._visible(anchor):
+                # Shown only after it was looked for: never pointed at and
+                # checked, its hover may bring up another item, skipped
+                # unread by the press.
+                raise Escalation(
+                    "STALE_PAGE", "Next showed after the page was read without it"
+                )
             k.page.mouse.wheel(0, 600)
             return
 
         def check() -> None:
             # Next must still be where :meth:`point_at_next` left the
             # pointer: one moved there brought another item up.
-            if point is not None:
-                self._still_under(anchor, point, "NEXT_UNKNOWN")
+            self._still_under(anchor, point, "NEXT_UNKNOWN")
 
-        def click() -> Any:
-            if point is not None:
-                return self._press_in_place(anchor, point, "NEXT_UNKNOWN")
-            handle = self._shown_element(anchor)
-            if handle is None:
-                raise Escalation("STALE_PAGE", "Next is not on screen")
-            # Playwright takes aria-disabled from the DOM parent, not the slot
-            # Next renders in: a Next read enabled it will not press halts.
-            if not handle.is_enabled():
-                raise Escalation(
-                    "NEXT_UNKNOWN",
-                    "Next reads enabled but the browser will not press it",
-                )
-            return k._click_now(handle, anchor)
-
-        k._step(click, settle=True, anchor_id=anchor, check=check)
+        k._step(
+            lambda: self._press_in_place(anchor, point, "NEXT_UNKNOWN"),
+            settle=True,
+            anchor_id=anchor,
+            check=check,
+        )
 
     def wait(self, seconds: float) -> None:
         self.k.wait(seconds)
