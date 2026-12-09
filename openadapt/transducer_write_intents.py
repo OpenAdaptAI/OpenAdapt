@@ -191,8 +191,12 @@ _CLAUSE_NOUN = (
 #: box`` names one box), never past one that ends a clause itself (``the
 #: Alerts box and the Sync box`` names ``Alerts``, ``the Search and Update
 #: field and the Sync box`` ``Search and Update``: :data:`_CLAUSE_NOUN`).
+#: The next checkbox the same command goes on to is named so too, after
+#: its noun and ``and the`` (``the Terms and Conditions`` of ``the Alerts
+#: box and the Terms and Conditions box``).
 _BOX_LABEL = re.compile(
-    rf"\b((?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?)"
+    rf"\b((?:(?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
+    rf"|{_BOX_NOUN}[^\S\n]+and[^\S\n]+the[^\S\n]+))"
     rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
     rf"(?:[^\S\n]+(?!{_AND_COMMAND}|{_CLAUSE_NOUN}){_BOX_WORD})*)"
     rf"(?=[^\S\n]+{_BOX_NOUN}\b{_BOX_END})",
@@ -234,7 +238,13 @@ def _val_rx(name: str = "v") -> str:
     )
 
 
-def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
+def _clean_label(
+    raw: str, values: list[str] | None = None, trailing: bool = True
+) -> str | None:
+    """``raw`` as a field's label, or ``None``. With ``trailing``, one
+    control noun ending it is dropped (``Notes field``); without, the
+    caller has already dropped the one it ends in, and the label is kept
+    whole (``Track and Field`` of ``the Track and Field box``)."""
     label = raw.strip().strip(",:;.-").strip()
     old_value = r"(?:⟦\d+⟧|\d[\d/.,-]*)"
     from_tail = re.search(rf"\bfrom\s+(?:the\s+)?{old_value}\s+(?P<l>.+)$", label, re.I)
@@ -244,7 +254,9 @@ def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
     label = _OWNER.sub("", label)
     label = _OF_RECORD.sub("", label)
     label = _LEADING.sub("", label)
-    label = _TRAILING.sub("", label).strip().strip(",:;.-").strip()
+    if trailing:
+        label = _TRAILING.sub("", label)
+    label = label.strip().strip(",:;.-").strip()
     only = re.fullmatch(r"⟦(\d+)⟧", label)
     if only and values is not None:
         label = values[int(only.group(1))]  # a quoted label: "the 'Level' value"
@@ -376,7 +388,15 @@ def compile_write_obligations(
     check_rx = re.compile(
         r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
         rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
-        rf"(?:\s+{_BOX_NOUN})?\s*$",
+        rf"(?:\s+(?P<noun>{_BOX_NOUN}))?\s*$",
+        re.I,
+    )
+    # Another checkbox the same command goes on to (``Check the Search and
+    # Update field and the Sync box``): a clause that is only a label and
+    # its checkbox noun, right after a checkbox's.
+    box_rx = re.compile(
+        rf"^(?:the\s+)?(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
+        rf"\s+{_BOX_NOUN}\s*$",
         re.I,
     )
     with_pair_rx = re.compile(
@@ -388,6 +408,7 @@ def compile_write_obligations(
         clauses = [c for c in _CLAUSE_SPLIT.split(sentence) if c and c.strip()]
         writing = False
         with_list = False
+        checked: str | None = None  # the value the checkbox before set
         for clause in clauses:
             clause = clause.strip().rstrip(".!?,;").strip()
             hit = False
@@ -438,18 +459,32 @@ def compile_write_obligations(
                     if label:
                         add("write", label, _value(m, values))
                         hit = True
+            box = None
             if not hit:
                 m = check_rx.search(clause)
+                if m:
+                    box = "0" if m.group("un") else "1"
+                elif checked is not None:
+                    # A checkbox the one before goes on to, by the same
+                    # command (``... and the Sync box``).
+                    m, box = box_rx.search(clause), checked
                 if m:
                     label = (
                         values[int(m.group("ph"))]
                         if m.group("ph")
                         else m.group("label")
                     )
-                    label = _clean_label(label or "")
+                    # At most one control noun ends a checkbox's label: one
+                    # already dropped (``box`` of ``the Track and Field
+                    # box``, or one a placeholder's label ended at) leaves
+                    # the rest whole (``Track and Field``).
+                    dropped = bool(m.group("ph") or m.groupdict().get("noun"))
+                    dropped = dropped or m.re is box_rx
+                    label = _clean_label(label or "", trailing=not dropped)
                     if label:
-                        add("write", label, "0" if m.group("un") else "1")
+                        add("write", label, box)
                         hit = True
+            checked = box if hit and box is not None else None
             with_at = re.search(r"\bwith\b", clause, re.I)
             if not hit and (
                 with_list

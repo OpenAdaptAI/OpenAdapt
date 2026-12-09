@@ -42,6 +42,7 @@ from openadapt.transducer_fields import (
     TAB_FIELD,
     _field_spans,
     current_fields,
+    flat_parens,
     fold_outside_uris,
     json_fields,
     label_key,
@@ -651,9 +652,10 @@ def _labelled_at(part: str, at: int, want: str) -> int | None:
 #: of any label's characters (:data:`~openadapt.transducer_fields.
 #: _LABEL_CHAR`), any number of them (``International Distribution
 #: Reference Number:``, ``R&D:``, ``A/B:``) and notes in parentheses
-#: among them (``(v2) ID:``, ``(a) b (c):``), then the separator (``2:``,
-#: ``Count: 7``, ``(mg): 5``), never a value with a note in it (``50
-#: (note: provisional)``).
+#: among them (``(v2) ID:``, ``(a) b (c):``), at any depth when read on
+#: :func:`~openadapt.transducer_fields.flat_parens` (``((v2)) ID:``), then
+#: the separator (``2:``, ``Count: 7``, ``(mg): 5``), never a value with a
+#: note in it (``50 (note: provisional)``).
 _LABEL_REST = re.compile(
     rf"(?:{_IN_LABEL}[^\n\r\t|;,:=()]|\([^()\n]*\))*[^\S\n]*[:=](?:\s|$)"
 )
@@ -732,17 +734,24 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
                 continue
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
             rest = row[b:]
-            out += _part_entries(part, want, rest, rows[n + 1 :], bare)
+            lead = row[:a]
+            out += _part_entries(part, want, rest, rows[n + 1 :], bare, lead)
     return out
 
 
 def _part_entries(
-    part: str, want: str, rest: str, below: Sequence[str], bare: bool
+    part: str,
+    want: str,
+    rest: str,
+    below: Sequence[str],
+    bare: bool,
+    lead: str = "",
 ) -> list[tuple[str, str]]:
     """``(label as shown, value)`` of each field under ``want``
     (:func:`label_key`) that ``part``, one field of a line its space
-    squashed, shows (:func:`_field_entries`), ``rest`` the rest of its line
-    and ``below`` the lines under it."""
+    squashed, shows (:func:`_field_entries`), ``rest`` the rest of its line,
+    ``lead`` what comes before it on that line, and ``below`` the lines
+    under it."""
     out: list[tuple[str, str]] = []
     # Never a field inside a URL (``Link: https://example.test/item;
     # version=2`` shows no ``version``).
@@ -754,9 +763,16 @@ def _part_entries(
         for at in dict.fromkeys((start.end(), start.start(1))):
             end = _quoted_label_end(part, at, want) if at >= done else None
             m = _AFTER_LABEL.match(part, end) if end is not None else None
-            # A label alone, the rest of its line empty (``Start`` then
-            # ``2026-12-11T08:45:00Z`` below it).
-            alone = end is not None and bare and not (part[end:] + rest).strip()
+            # A label alone, all of its line but any list mark, as the
+            # obligation matcher reads one (``Start`` then
+            # ``2026-12-11T08:45:00Z`` below it), never a word ending a
+            # note (``Notes: Usual settings, Dose`` then ``5``).
+            alone = (
+                end is not None
+                and bare
+                and not (part[end:] + rest).strip()
+                and re.fullmatch(rf"[^\S\n]*{_LIST_MARK}", lead + part[:at]) is not None
+            )
             if (m or alone) and not any(a <= at < b for a, b in uris):
                 break
         else:
@@ -779,11 +795,14 @@ def _part_entries(
             # No separator: a value at all, not the rest of a longer label
             # (``Notes 2:``, ``Dose (mg):``). A note inside the value
             # (``50 (note: provisional)``) is part of it.
+            # Notes in balanced parentheses at any depth (``Dose ((v2)) ID:``)
+            # read as one (:func:`~openadapt.transducer_fields.flat_parens`).
+            flat = flat_parens(value)
             if (
                 not bare
                 or not value.strip()
-                or _LABEL_REST.match(value)
-                or _COLON_LABEL_REST.match(value)
+                or _LABEL_REST.match(flat)
+                or _COLON_LABEL_REST.match(flat)
             ):
                 continue
         elif not value.strip():
@@ -1280,7 +1299,10 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     # nor any field its own label names history (``Previous URL:`` for a
     # ``destination``: :func:`~openadapt.transducer_fields.without_history_fields`).
     rest = _without_fields_naming(text, label) if label else text
-    rest = without_history_fields(rest)
+    # Only what a field's value or text no field holds shows, never a
+    # label nor a JSON key (``RefToken42: x``, ``{"RefToken42": "x"}``):
+    # :func:`~openadapt.transducer_obligations.field_values_only`.
+    rest = field_values_only(without_history_fields(rest))
     # Never inside a URL (``https://example.test/item?version=123456``): a
     # parameter of a link is no field's value; a URI in the value only as a
     # URI token whole, never inside another (``https://a.test/?to=tel:123456``).

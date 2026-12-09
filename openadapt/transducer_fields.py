@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import datetime
 
 
 def _combining_marks() -> str:
@@ -114,9 +115,38 @@ _LABEL_SEP = r"(?::(?!//)|=)"
 #: Previous Ref``).
 _LABEL_HEAD = r"(?:[%#][^\S\n]*)?[^\W_]"
 
-#: A time (``10:30``, ``24:7``) or an ISO-8601 date and time
-#: (``2026-12-10T08:45:00Z``, ``2026-12-10 08:45``): never the end of a label.
-_TIME = r"(?<![\w.])(?:\d{4}-\d{1,2}-\d{1,2}[T ])?\d{1,2}[:=]\d{1,2}(?!\d)"
+#: An ISO-8601 date before its time, in any of its forms: calendar
+#: (``2026-12-10``, ``20261210``), week (``2026-W50-5``, ``2026W505``) or
+#: ordinal (``2026-345``, ``2026345``), as :func:`iso_datetime` reads one.
+_ISO_DATE = r"\d{4}-\d{1,2}-\d{1,2}|\d{8}|\d{4}-?W\d{2}(?:-?\d)?|\d{4}-?\d{3}"
+
+#: A time (``10:30``, ``24:7``) or an ISO-8601 date and time in any form
+#: (``2026-12-10T08:45:00Z``, ``2026-12-10 08:45``, ``2026-W50-5T08:45:00Z``,
+#: ``20261211T08:45:00Z``, ``2026-345T08:45:00Z``: :data:`_ISO_DATE`):
+#: never the end of a label.
+_TIME = rf"(?<![\w.])(?:(?:{_ISO_DATE})[T ])?\d{{1,2}}[:=]\d{{1,2}}(?!\d)"
+
+
+def iso_datetime(text: str) -> bool:
+    """``text``, stripped, is one ISO-8601 date and time in any of its
+    forms, as :func:`datetime.fromisoformat` reads one (calendar
+    ``2026-12-10T08:45:00Z``, week ``2026-W50-5T08:45:00Z``, basic
+    ``20261211T08:45:00Z``), an ordinal date too (``2026-345T08:45:00Z``,
+    which it reads as its calendar date): a value, never a ``Label:``."""
+    shown = text.strip()
+    ordinal = re.fullmatch(r"(\d{4})-?(\d{3})([T ].*)", shown)
+    if ordinal:
+        try:
+            day = datetime.strptime(ordinal[1] + ordinal[2], "%Y%j")
+        except ValueError:
+            return False
+        shown = day.strftime("%Y-%m-%d") + ordinal[3]
+    try:
+        datetime.fromisoformat(shown)
+    except ValueError:
+        return False
+    return ":" in shown
+
 
 #: What each character of a label is not the start of: a URI or a time.
 _IN_LABEL = rf"(?!{_URI}|{_TIME})"
@@ -138,6 +168,27 @@ _LABEL_QUOTE_PAIRS = (
 )
 
 
+#: A label of symbols alone, no letter nor digit (``#``, ``%``, ``\u2116``:
+#: a structured field may be named so, :func:`names_a_field`), as a label
+#: at the start of a line is read; never a quote nor a separator.
+_SYMBOL_LABEL = r"[^\w\s|;,:=\"'\u201c\u201d\u2018\u2019]+"
+
+
+def _label_shown(in_label: str = _IN_LABEL) -> str:
+    """A label as every reader reads one, before a ``:`` or ``=`` and a tab
+    alike (:data:`_LABEL_AHEAD`, :data:`_TAB_AHEAD`): a letter or digit and
+    any of :data:`_LABEL_CHAR` after it, each not the start of what ``in_label``
+    refuses, or symbols alone (:data:`_SYMBOL_LABEL`: ``#``, ``%``), in one
+    pair of quotes, space inside them or none, or none (``"Dose"``,
+    ``\u201cDose\u201d``, ``" Dose "``: :func:`unquoted_label`)."""
+    label = rf"(?:{in_label}{_LABEL_HEAD}(?:{in_label}{_LABEL_CHAR})*?|{_SYMBOL_LABEL})"
+    quoted = "|".join(
+        rf"{re.escape(a)}[^\S\n]*{label}[^\S\n]*{re.escape(b)}"
+        for a, b in _LABEL_QUOTE_PAIRS
+    )
+    return rf"(?:{quoted}|{label})"
+
+
 def _label_ahead(in_label: str = _IN_LABEL) -> str:
     """:data:`_LABEL_AHEAD`, each of its characters not the start of what
     ``in_label`` refuses: a label of any length, as a label shown at the
@@ -149,13 +200,9 @@ def _label_ahead(in_label: str = _IN_LABEL) -> str:
     every reader reads a label (:func:`unquoted_label`: ``Tag: A |
     "Dose": 9``, ``Tag: A, \u201cDose\u201d: 9``, ``" Dose ": 9``), its
     closing quote right before its separator (``Ships Monday, "see Dose:
-    5"`` starts none)."""
-    label = rf"{in_label}{_LABEL_HEAD}(?:{in_label}{_LABEL_CHAR})*?"
-    quoted = "|".join(
-        rf"{re.escape(a)}[^\S\n]*{label}[^\S\n]*{re.escape(b)}"
-        for a, b in _LABEL_QUOTE_PAIRS
-    )
-    return rf"[^\S\n]*{_LIST_MARK}(?:{quoted}|{label})[^\S\n]*{_LABEL_SEP}"
+    5"`` starts none), and so is one of symbols alone (``Tag: A | #: 9``):
+    :func:`_label_shown`."""
+    return rf"[^\S\n]*{_LIST_MARK}{_label_shown(in_label)}[^\S\n]*{_LABEL_SEP}"
 
 
 #: A ``Label:`` beginning with a letter (or ``%``/``#`` and a letter: ``%
@@ -188,9 +235,10 @@ _NEXT_FIELD = (
 _URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*"
 
 #: A ``Label<tab>`` ahead, as :data:`TAB_FIELD` reads one, a label of any
-#: length (``Previous Ref\tN7``), never a tab that only aligns a separator
-#: (``Ref\t: N7``).
-_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_LABEL_HEAD}[^\t|;,:=\n]*?[ ]*\t(?![ \t]*[:=])"
+#: length (``Previous Ref\tN7``), quoted or of symbols alone as a ``Label:``
+#: is (:func:`_label_shown`: ``Tag: A | \u201cDose\u201d\t9``), never a tab
+#: that only aligns a separator (``Ref\t: N7``).
+_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_label_shown()}[ ]*\t(?![ \t]*[:=])"
 
 #: A ``|`` that starts another field: one before a ``Label:`` or ``Label =``,
 #: or a ``Label<tab>value`` (``Carrier\tCopper | Previous Ref\tN7`` is two).
@@ -478,18 +526,49 @@ def _possessive(text: str, opened: int, i: int) -> bool:
         return False
     if re.search(r"\s", text[opened + 1 : i]):
         return True
-    return after.group(1).isalpha() and _POSSESSIVE_LABEL.match(rest) is None
+    return (
+        after.group(1).isalpha() and _POSSESSIVE_LABEL.match(flat_parens(rest)) is None
+    )
 
 
 #: A field's label right after a quote (``'tag' Ref:``, ``'tag' Customer
 #: Ref =``, ``'tag' Ref<tab>x``, ``'Settings' Customer Order External
 #: Reference Code:``): any number of words before its separator, as a label
-#: of any length is read (:data:`_LABEL_AHEAD`), none inside a masked URI
-#: (``\\x01``, :data:`URI_MASK`).
+#: of any length is read (:data:`_LABEL_AHEAD`), notes in balanced
+#: parentheses among them (``'Settings' Customer Order (Local) Reference
+#: Code:``, ``((v2))``, read on :func:`flat_parens`), none inside a masked
+#: URI (``\\x01``, :data:`URI_MASK`).
 _POSSESSIVE_LABEL = re.compile(
-    r"[^\S\n]+[^\W_][^\s:=|;,\x01]*(?:[^\S\n]+[^\W_][^\s:=|;,\x01]*)*"
+    r"[^\S\n]+[^\W_][^\s:=|;,\x01]*"
+    r"(?:[^\S\n]+(?:[^\W_][^\s:=|;,\x01]*|\([^()\n]*\)))*"
     r"(?:\t|[^\S\n]*[:=])"
 )
+
+
+#: What :func:`flat_parens` shows for each character inside a balanced
+#: pair of parentheses: no bracket, space, separator nor line break.
+_PAREN_FILL = "\x02"
+
+
+def flat_parens(text: str) -> str:
+    """``text`` with what each balanced pair of parentheses on one line
+    holds, nested ones too, shown as :data:`_PAREN_FILL`, one for each
+    character, the outermost pair kept: ``Dose ((v2)) ID:`` reads ``Dose
+    (\x02\x02\x02\x02) ID:``, so a pattern that reads one note in
+    parentheses (``\\([^()\\n]*\\)``) reads a note of any depth, at
+    the same places. A bracket no other closes on its line is kept."""
+    out = list(text)
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            start = stack.pop()
+            if not stack:
+                out[start + 1 : i] = _PAREN_FILL * (i - start - 1)
+        elif ch in "\n\r":
+            stack.clear()
+    return "".join(out)
 
 
 def _open_depth(text: str, opener: str, closer: str) -> int:
@@ -719,11 +798,16 @@ def names_a_field(label: str) -> bool:
     field's: it holds a letter, or is a symbol with no digit (``#``, ``%``,
     ``\u2116``: a structured field may be named so), and is no time
     (``10:30``) nor the start of an ISO-8601 date and time
-    (``2026-12-10T08`` of ``2026-12-10T08:45:00Z``, :data:`_TIME`)."""
+    (``2026-12-10T08`` of ``2026-12-10T08:45:00Z``, ``2026-W50-5T08`` of
+    ``2026-W50-5T08:45:00Z``: :data:`_TIME`, :func:`iso_datetime`)."""
     named = any(ch.isalpha() for ch in label) or (
         bool(label.strip()) and not any(ch.isdigit() for ch in label)
     )
-    return named and not re.match(rf"[^\S\n]*{_TIME}", f"{label}:00")
+    return (
+        named
+        and not re.match(rf"[^\S\n]*{_TIME}", f"{label}:00")
+        and not iso_datetime(f"{label}:00")
+    )
 
 
 #: :data:`_LABEL_QUOTE_PAIRS`, each opener's closer.
@@ -827,6 +911,57 @@ def json_fields(line: str) -> list[tuple[str, str]] | None:
     return None if pairs is None else [(str(k), _json_text(v)) for k, v in pairs]
 
 
+def _json_leaves(value: object) -> Iterator[str]:
+    """Each scalar a JSON value holds, at any depth, as a field shows it
+    (:func:`_json_text`): a string, number or boolean, never ``null`` nor
+    any object's key (``{"Beta": "x"}`` holds ``x`` alone)."""
+    if isinstance(value, _Pairs):
+        for _key, inner in value:
+            yield from _json_leaves(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _json_leaves(inner)
+    elif value is not None:
+        yield _json_text(value)
+
+
+def json_field_leaves(line: str) -> list[tuple[str, str, list[str]]] | None:
+    """``(key, value, leaves)`` of each top-level key of ``line`` when all of
+    it is one JSON object, as :func:`json_fields` reads it, with the scalars
+    its value holds at any depth (:func:`_json_leaves`): where a value alone
+    may show, never a key (``{"Note": {"Beta": "x"}}`` shows ``x``, no
+    ``Beta``), while ``value`` stays whole for comparing one field's value
+    with another (``[null]``); else ``None``."""
+    pairs = _json_pairs(line)
+    if pairs is None:
+        return None
+    return [(str(k), _json_text(v), list(_json_leaves(v))) for k, v in pairs]
+
+
+#: A line break as a line ends at one: ``\r\n``, ``\n`` or ``\r``.
+_LINE_END = re.compile(r"\r\n|\n|\r")
+
+
+def split_lines(text: str) -> list[str]:
+    """``text`` parted into its lines, the one way every line reader parts
+    it: at a ``\r\n``, ``\n`` or ``\r`` first, a line that is all one JSON
+    object kept whole (:func:`json_fields`: ``{"Note": "x\u2028Name: Beta"}``
+    is one value, a ``\u2028`` inside its string no line break), any other
+    then at every line break ``str.splitlines`` ends one at
+    (:data:`LINE_BREAKS`)."""
+    lines: list[str] = []
+    for line in _LINE_END.split(str(text)):
+        if _json_pairs(line) is not None:
+            lines.append(line)
+            continue
+        lines += line.splitlines() or [""]
+        if line and line[-1] in LINE_BREAKS:
+            lines.append("")  # the line its last break starts
+    if lines and not lines[-1]:
+        lines.pop()  # as ``str.splitlines`` drops a last line break
+    return lines
+
+
 def _json_line(pairs: list[tuple[str, object]]) -> str:
     """``pairs``, a JSON object's (:func:`_json_pairs`), as one JSON object
     on a line again, each value as spelled: :func:`json_fields` reads it
@@ -902,7 +1037,7 @@ def current_fields(text: str) -> str:
     lines: list[str] = []
     heading: int | None = None  # the indent of the history heading above
     listed = False  # that heading starts with a list mark of its own
-    for line in str(text).splitlines():
+    for line in split_lines(text):
         m = _INDENTED.match(line)
         if heading is not None and not line.strip():
             # A blank line inside the block keeps it: the next line's
@@ -953,7 +1088,11 @@ def value_below(line: str) -> tuple[int, int] | None:
     (``Albion`` of ``\u2022 Albion``, but ``\u2013 123.00 \u20ac`` whole),
     unless that first field is a field itself (``Status: Ready``,
     ``Ref\tQ8``), never a tab field after it (``\u2022 Albion | Ref\tN7``
-    holds ``Albion``); else ``None``."""
+    holds ``Albion``); else ``None``. An ISO-8601 date and time in any form
+    (:func:`iso_datetime`: ``2026-W50-5T08:45:00Z``) is a value whole."""
+    if iso_datetime(line):
+        start = len(line) - len(line.lstrip())
+        return start, len(line.rstrip())
     a, b = _field_spans(line)[0]
     tab = TAB_FIELD.match(line, a, b)
     if not line.strip() or _STARTS_FIELD.match(line) or (tab and tab["label"].strip()):
@@ -980,14 +1119,18 @@ def without_history_fields(text: str) -> str:
     Previous Ref: N7``)."""
     lines = []
     below = False  # a history field above left its value to this line
-    for line in str(text).splitlines():
+    for line in split_lines(text):
+        pairs = _json_pairs(line)
         if below and line.strip():
             below = False
-            span = value_below(line)
+            # A JSON object below is that field's value whole, never parted
+            # at what a string holds (``Previous Name:`` then ``{"Note": "x
+            # | Name: Beta"}``): its line blanked.
+            span = (0, len(line)) if pairs is not None else value_below(line)
             if span:
                 a, b = span
                 line = line[:a] + " " * (b - a) + line[b:]
-        pairs = _json_pairs(line)
+                pairs = None
         if pairs is not None:
             # A JSON object is read as JSON first (:func:`json_fields`),
             # never parted at what a string holds (``{"Note": "x | History:

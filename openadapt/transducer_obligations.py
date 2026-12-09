@@ -37,6 +37,7 @@ from openadapt.transducer_fields import (
     field_match,
     history_header,
     iter_uri_spans,
+    json_field_leaves,
     json_fields,
     label_fold,
     label_key,
@@ -44,6 +45,7 @@ from openadapt.transducer_fields import (
     names_a_field,
     quoted_empty,
     shows_whole_uri,
+    split_lines,
     unquoted_label,
     uris_of,
     value_below,
@@ -341,7 +343,7 @@ def _abbreviated_label(label: str) -> str:
 
 def _label_lines(label: str, text: str) -> list[str]:
     pattern = re.compile(rf"(?<![\w-]){re.escape(label)}[\"']?[ \t]*[:=#]", re.I)
-    return [line for line in text.splitlines() if pattern.search(line)]
+    return [line for line in split_lines(text) if pattern.search(line)]
 
 
 def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
@@ -1152,26 +1154,29 @@ def _unlabeled(
     one, too (``Note`` then ``Albion``), as the write reader binds it."""
     lines = []
     below = False  # a field above left its value to this line
-    rows = str(text).splitlines()
+    rows = split_lines(text)
     for n, line in enumerate(rows):
         if below and line.strip():
             below = False
             span = value_below(line)
             if span:
                 line = _blank(line, *span)
-        pairs = json_fields(line)
+        pairs = json_field_leaves(line)
         if pairs is not None:
             # A JSON object is read as JSON (:func:`~openadapt.
             # transducer_fields.json_fields`): its keys are its labels,
             # never text a pinned value shows in (``{"Note": "x", "Beta":
             # "y"}`` shows no ``Beta``), each value kept as every other
-            # field's is, a barrier before each.
+            # field's is, a barrier before each. With ``values``, only the
+            # scalars a value holds at any depth, never a nested object's
+            # key (``{"Note": {"Beta": "x"}}`` shows ``x`` alone:
+            # :func:`~openadapt.transducer_fields.json_field_leaves`).
             kept = [
-                f"{k}: {v}" if not values else v
-                for k, v in pairs
+                [f"{k}: {v}"] if not values else leaves
+                for k, v, leaves in pairs
                 if blank is not None and not blank(unquoted_label(k).strip(), v)
             ]
-            lines.append("".join(FIELD_BARRIER + v for v in kept))
+            lines.append("".join(FIELD_BARRIER + v for vs in kept for v in vs))
             continue
         nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
         span = value_below(nxt)
