@@ -2725,6 +2725,75 @@ def test_a_scroll_to_the_empty_marker_on_the_last_page_ends_the_list(
     assert pager.copies == 1
 
 
+class _MarkerBesideItemPager(_OneItemScrollPager):
+    """Codex R34: the scroll brings up "note two" with the empty marker
+    beside it."""
+
+    def is_empty(self) -> bool:
+        return self.at > 0 or not self.pages[self.at]
+
+    def empty_shown(self) -> bool:
+        return self.at > 0
+
+    def has_item(self) -> bool:
+        return bool(self.pages[self.at])
+
+
+def test_an_item_beside_the_empty_marker_past_the_last_page_is_no_end() -> None:
+    pager = _MarkerBesideItemPager(["note one", "note two"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        _scroll_run(pager, 1)
+    # With pages to go, the page is neither read nor taken as the end.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        _scroll_run(_MarkerBesideItemPager(["note one", "note two"]), 2)
+
+
+class _HeaderOnlyScrollPager(_OneItemScrollPager):
+    """Codex R34: the scroll turns only the identity header to another
+    record's, the item and the page digest alike."""
+
+    def identity_text(self) -> str:
+        return "LONG, JANE MRN 123" if self.at == 0 else "SHORT, BOB MRN 456"
+
+    def advance(self) -> None:
+        self.at = 1
+
+
+def test_a_scroll_that_turns_only_the_header_does_not_end_the_list() -> None:
+    pager = _HeaderOnlyScrollPager(["note one", "note one"])
+    with pytest.raises(Escalation, match="WRONG_RECORD"):
+        _scroll_run(pager, 5)
+
+
+def test_dialog_words_take_interactive_with_flow_4_2_ocr_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # openadapt-flow 4.2.0's OcrWord has six fields, no ``interactive``.
+    import dataclasses
+
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import ocr_word
+
+    @dataclasses.dataclass(frozen=True)
+    class OcrWord:
+        text: str
+        x: int = 0
+        y: int = 0
+        width: int = 0
+        height: int = 0
+        confidence: float = 1.0
+
+    monkeypatch.setattr(card, "OcrWord", OcrWord)
+    word = ocr_word(text="Continue", x=1, y=2, width=3, height=4, interactive=True)
+    assert isinstance(word, OcrWord)
+    assert (word.text, word.width, word.interactive) == ("Continue", 3, True)
+    assert ocr_word(text="Save changes?").interactive is False
+    # Flow's own OcrWord with the field is used as it is.
+    monkeypatch.undo()
+    assert type(ocr_word(text="Continue", interactive=True)) is card.OcrWord
+
+
 def test_paging_waits_for_a_first_page_still_loading() -> None:
     class Pager(_CopyPager):
         def __init__(self, body: str, loading: int, marker: bool) -> None:

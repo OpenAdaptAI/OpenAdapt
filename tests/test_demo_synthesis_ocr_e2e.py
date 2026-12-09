@@ -4325,3 +4325,40 @@ def test_next_that_dims_as_the_pointer_comes_is_not_pressed() -> None:
         pager.advance()
     assert exc.value.code == "STALE_PAGE"
     assert screen.clicks == []
+
+
+def test_a_status_outside_the_item_region_is_part_of_the_ocr_digest() -> None:
+    # Codex R34: the status sits below the note's region; Next turns only
+    # it, "In Error" to "Final", the body and Copy alike: another note.
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    cat = pixel_catalog()
+    status = AnchorSpec("note_status", "region:10,180,300,34", "control", "Status")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_status": status})
+
+    def digest(shown: str) -> str:
+        words = [
+            OcrWord(text="HARTWELL,MAREN MRN 123", x=20, y=16, width=300, height=22),
+            OcrWord(text="Stable.", x=20, y=116, width=80, height=22),
+            OcrWord(text=shown, x=20, y=186, width=80, height=22),
+            OcrWord(text="Copy", x=20, y=250, width=50, height=22),
+        ]
+        kernel = _fake_kernel(_FakeScreen(), cat, words=words)
+        pager = _PixelPager(
+            kernel,
+            item_anchor="note_item",
+            next_anchor="note_next",
+            copy_anchor="note_copy",
+            body_anchor="note_body",
+            identity_anchor="chart_header",
+            empty_anchor=None,
+            fields={"status": "note_status"},
+        )
+        return pager.page_digest()
+
+    assert digest("In Error") == digest("In  Error")
+    assert digest("In Error") != digest("Final")

@@ -97,6 +97,7 @@ from openadapt.demo_synthesis import (
     collect_list_and_detail,
     collect_paginated,
     item_digest_of,
+    ocr_word,
     page_digest_of,
     step_with_interrupts,
 )
@@ -1170,8 +1171,12 @@ class PixelAnchorKernel:
             if not _inside(word, panel):
                 continue
             for piece in self._split_controls(png, word):
-                if not piece.interactive and inside_control(png, piece):
-                    piece = type(piece)(**{**piece.__dict__, "interactive": True})
+                if not getattr(piece, "interactive", False) and inside_control(
+                    png, piece
+                ):
+                    piece = ocr_word(
+                        type(piece), **{**piece.__dict__, "interactive": True}
+                    )
                 words.append(piece)
         return words
 
@@ -1194,7 +1199,8 @@ class PixelAnchorKernel:
                 text = " ".join(w.text for w in self.ocr_fn(buf.getvalue()))
                 if text.strip():
                     out.append(
-                        type(word)(
+                        ocr_word(
+                            type(word),
                             text=text.strip(),
                             x=x0,
                             y=word.y,
@@ -1945,7 +1951,18 @@ class _PixelPager:
         return bool(empty) and bool(self.k._find(empty))
 
     def is_empty(self) -> bool:
-        return self.empty_shown() or not self.k._find(self.a["item_anchor"])
+        return self.empty_shown() or not self.has_item()
+
+    def has_item(self) -> bool:
+        """Whether a word shows in the item's region, the empty marker's
+        words apart (a marker read inside the region is no item)."""
+        png = self.k.screenshot()
+        empty = self.a.get("empty_anchor")
+        marker = self.k._find(empty, png) if empty else []
+        return any(
+            not any(w is m for m in marker)
+            for w in self.k._find(self.a["item_anchor"], png)
+        )
 
     def page_digest(self) -> str:
         """Digest of the item's region, its copy control's words apart.
@@ -1957,12 +1974,29 @@ class _PixelPager:
         that comes and goes (shown on hover, or gone once clicked) changes
         nothing, while one shown throughout whose label changes ("Copy note
         1" to "Copy note 2"), there or where it was read before, is
-        another item.
+        another item. Each field and the body, read from the same capture
+        (the copy control's words apart), count too, set apart from the
+        item's region or not: a Next that turns only a status shown beside
+        the item ("In Error" to "Final") brings up another page.
         """
         png = self.k.screenshot()
         copy = self._copy_words(png)
+
+        def text_of(words: list[Any]) -> list[str]:
+            kept = [w for w in words if not any(w is c for c in copy)]
+            return [" ".join(w.text for w in row) for row in _rows(kept)]
+
+        anchors = [*self.a.get("fields", {}).values()]
+        if self.a.get("body_anchor"):
+            anchors.append(self.a["body_anchor"])
         stable = _ordered_digest(
-            [" ".join(w.text for w in row) for row in _rows(self._item_words(png))]
+            [
+                json.dumps(text_of(self._item_words(png)), ensure_ascii=False),
+                *(
+                    json.dumps(text_of(self.k._find(a, png)), ensure_ascii=False)
+                    for a in anchors
+                ),
+            ]
         )
         shown = (
             _ordered_digest([" ".join(w.text for w in row) for row in _rows(copy)])
