@@ -18,13 +18,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from openadapt_flow.runtime.synthetic_twin_mask import (
-    InsecureTwinSeedWarning,
-    SyntheticTwinProjector,
-    _gen_member_id,
-)
 
-from openadapt.demo_synthesis import (
+# The launcher CI installs the published openadapt-flow, which predates the
+# keyed twins; the monorepo flow suite runs these against the source tree.
+_mask = pytest.importorskip("openadapt_flow.runtime.synthetic_twin_mask")
+if not hasattr(_mask, "InsecureTwinSeedWarning"):
+    pytest.skip(
+        "installed openadapt-flow predates keyed twins", allow_module_level=True
+    )
+InsecureTwinSeedWarning = _mask.InsecureTwinSeedWarning
+SyntheticTwinProjector = _mask.SyntheticTwinProjector
+_gen_member_id = _mask._gen_member_id
+
+from openadapt.demo_synthesis import (  # noqa: E402
     FormatPreservingPhiShifter,
     RawValueEgressError,
     raw_value_leaks,

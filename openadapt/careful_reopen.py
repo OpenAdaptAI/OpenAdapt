@@ -58,10 +58,18 @@ def _fold(text: object) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(text)).casefold().split())
 
 
+# What capture_before hands back when it could not snapshot: no sibling check.
+NOT_CHECKED: None = None
+
+
 class ReopenStatus(str, enum.Enum):
-    VERIFIED = "VERIFIED"
-    MISMATCH = "MISMATCH"
-    CANNOT_SEE = "CANNOT_SEE"
+    @staticmethod
+    def _generate_next_value_(name: str, start: int, count: int, last: list) -> str:
+        return name
+
+    VERIFIED = enum.auto()
+    MISMATCH = enum.auto()
+    CANNOT_SEE = enum.auto()
 
 
 @dataclass(frozen=True)
@@ -176,7 +184,7 @@ class CarefulReopenCheck:
         try:
             fields = self.reader(None)
         except Exception:
-            return None
+            return NOT_CHECKED
         if not isinstance(fields, Mapping) or not fields:
             return None
         wanted = {_fold(i) for i in intended}
@@ -210,7 +218,7 @@ class CarefulReopenCheck:
         """
         wants = [_Want(str(k), str(v), "write") for k, v in writes.items()]
         if not wants:
-            return self._cannot_see(
+            return self.not_checked(
                 "the instruction names no value to write, so a reopen can't show the save"
             )
         if self.reads is not None:
@@ -221,7 +229,7 @@ class CarefulReopenCheck:
                 check_readback_coverage({_fold(w.label) for w in wants}, reads)
             except ReadbackCoverageError:
                 missing = sorted(w.label for w in wants if _fold(w.label) not in reads)
-                return self._cannot_see(str(ReadbackCoverageError(missing)))
+                return self.not_checked(str(ReadbackCoverageError(missing)))
         names = [w.label for w in wants]
         if before is not None:
             names += [k for k in sorted(before.sibling_keys) if k not in names]
@@ -229,11 +237,11 @@ class CarefulReopenCheck:
             # The pinned record's identity can sit in any field: read them all.
             seen = self.reader(None if identity else tuple(names))
         except Exception as exc:
-            return self._cannot_see(
+            return self.not_checked(
                 f"the record could not be reopened: {type(exc).__name__}"
             )
         if not isinstance(seen, Mapping):
-            return self._cannot_see("the record could not be reopened")
+            return self.not_checked("the record could not be reopened")
         seen = {str(k): str(v) for k, v in seen.items()}
         by_fold = {_fold(k): k for k in seen}
         digest = hashlib.sha256(
@@ -319,7 +327,7 @@ class CarefulReopenCheck:
             digest,
         )
 
-    def _cannot_see(self, reason: str) -> ReopenOutcome:
+    def not_checked(self, reason: str) -> ReopenOutcome:
         return ReopenOutcome(ReopenStatus.CANNOT_SEE, self.check_level, reason=reason)
 
 
