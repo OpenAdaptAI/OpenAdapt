@@ -670,6 +670,8 @@ def seal_receipt(
         role_signature=sign_role_binding(
             key,
             demo=demo,
+            # Always present on a receipt this worker seals; ``get`` only so
+            # a test can re-seal a deliberately emptied one.
             receipt_id=str(payload.get("receipt_id", "")),
             execution_id=execution_id,
         ),

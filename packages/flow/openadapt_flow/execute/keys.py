@@ -173,9 +173,12 @@ def _pid_alive(pid: int) -> bool:
 
 #: Names an older publisher writes into its lock by path: first ``pid.tmp``,
 #: then ``pid``. A holder makes both directories in its own lock, each kept
-#: non-empty and read-only, so an older publisher evicted while paused that
-#: resumes inside this lock fails on them (EISDIR) and never publishes, and
-#: its cleanup (a best-effort recursive delete) cannot empty the lock.
+#: non-empty and read-only, then makes the lock itself read-only, so an
+#: older publisher evicted while paused that resumes inside this lock fails
+#: on them (EISDIR) and never publishes, and its cleanup (a best-effort
+#: recursive delete) can remove nothing in it, the owner file included.
+#: Where a directory's mode does not stop deletes (Windows), only the EISDIR
+#: refusal holds.
 _PLACEHOLDERS = (f"{_LEGACY_PID}.tmp", _LEGACY_PID)
 _PLACEHOLDER_SENTINEL = "sentinel"
 
@@ -240,8 +243,10 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
         raise  # a non-directory no holder will ever release
     try:
         (lock_dir / token).touch(exist_ok=False)
-    except FileNotFoundError:
-        return None  # evicted before recording an owner: never held
+    except (FileNotFoundError, PermissionError):
+        # Evicted before recording an owner: there is no lock, or the next
+        # holder's, already read-only. Never held.
+        return None
     try:
         for name in _PLACEHOLDERS:
             _make_placeholder(lock_dir / name)
@@ -249,8 +254,11 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
     except OSError:
         alone = False
     if not alone:  # recorded inside another holder's lock: back off
-        _release_owned_dir(lock_dir, token)
+        with contextlib.suppress(FileNotFoundError, PermissionError):
+            (lock_dir / token).unlink()
+        _clear_unowned(lock_dir)
         return None
+    os.chmod(lock_dir, 0o500)
     return token
 
 
@@ -258,6 +266,8 @@ def _release_owned_dir(lock_dir: Path, token: str) -> None:
     """Remove our owner file, then the placeholders and the directory only
     while no owner file is left, so a lock somebody else now holds is never
     removed."""
+    with contextlib.suppress(OSError):
+        os.chmod(lock_dir, 0o700)
     with contextlib.suppress(FileNotFoundError):
         (lock_dir / token).unlink()
     _clear_unowned(lock_dir)
@@ -272,6 +282,8 @@ def _clear_unowned(lock_dir: Path) -> None:
         return
     if any(name.startswith(_OWNER_PREFIX) for name in entries):
         return
+    with contextlib.suppress(OSError):
+        os.chmod(lock_dir, 0o700)
     for name in _PLACEHOLDERS:
         if name in entries:
             _remove_placeholder(lock_dir / name)
@@ -311,6 +323,10 @@ def _break_stale_lock(lock_dir: Path) -> None:
             continue
         if _pid_alive(pid):
             continue  # age alone never evicts a live holder
+        if not (lock_dir / name).exists():
+            continue  # cleared by another waiter meanwhile
+        with contextlib.suppress(OSError):
+            os.chmod(lock_dir, 0o700)  # a dead holder left it read-only
         try:
             (lock_dir / name).unlink()
         except FileNotFoundError:

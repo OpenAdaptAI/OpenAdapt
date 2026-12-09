@@ -353,6 +353,7 @@ def test_an_evicted_legacy_publisher_never_joins_a_newer_lock(
     with pytest.raises(OSError):  # EISDIR, or access denied on Windows
         _legacy_resume(lock)
     assert not (lock / "pid").is_file()
+    assert (lock / token).is_file()  # its cleanup left the owner file
     # Its cleanup could not empty the lock, so it is still held.
     assert lock.is_dir()
     assert keys._acquire_owned_dir(lock) is None
@@ -371,6 +372,8 @@ def test_a_dead_holders_lock_with_placeholders_is_recovered(tmp_path: Path):
     lock = tmp_path / "ed25519.pem.publish.lock"
     token = keys._acquire_owned_dir(lock)
     assert token is not None
+    os.chmod(lock, 0o700)
     os.rename(lock / token, lock / f"owner.{child.pid}.dead")
+    os.chmod(lock, 0o500)  # as the dead holder left it
     keys._break_stale_lock(lock)
     assert not lock.exists()
