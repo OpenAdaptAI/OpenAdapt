@@ -2725,7 +2725,9 @@ class ListDetailPager(Protocol):
         """Open row ``index`` of the list as it reads when the press is
         sent, after any dialog is answered, only while that list still
         reads as ``digest``: one reordered or shortened meanwhile halts
-        ``STALE_PAGE``, nothing opened."""
+        ``STALE_PAGE``, nothing opened. The list's identity header must
+        read the same with the pointer on the row as before it moved, or
+        this halts ``WRONG_RECORD`` before the press."""
         ...
 
     def detail_ready(self) -> bool:
@@ -3413,6 +3415,7 @@ class PlaywrightAnchorKernel:
         from playwright.sync_api import Error as PlaywrightError
 
         selector = self.catalog.spec(anchor_id).selector
+        _refuse_unported(selector)
         self.require_origin()
         left = self._left_origin
         try:
@@ -3475,6 +3478,7 @@ class PlaywrightAnchorKernel:
     def _visible_modal(self) -> Any:
         """The first dialog shown, for the caller to let go of; every other
         one found is let go here."""
+        _refuse_unported(self.catalog.modal_selector)
         found = self.page.query_selector_all(self.catalog.modal_selector)
         shown = None
         try:
@@ -3607,6 +3611,11 @@ class PlaywrightAnchorKernel:
         ``display: contents`` warning is. ``STALE_PAGE`` for text that
         cannot be read. The caller lets go of the option elements returned;
         every other handle the read takes is let go here."""
+        for selector in (
+            self.catalog.modal_text_selector,
+            self.catalog.modal_option_selector,
+        ):
+            _refuse_unported(selector)
         nodes = root.query_selector_all(
             f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
         )
@@ -6302,6 +6311,12 @@ _LOOK_JS = (
       if (ch === '"' || ch === "'") { quote = ch; native += ch; continue; }
       if (ch === '[') depth++;
       if (ch === ']') depth--;
+      // A pseudo-element is no selector to Playwright, at the top or in
+      // an :is(), :where() or :not() list (each read here as compounds):
+      // ":is(#item, ::before)" is refused, never read as #item.
+      if (depth === 0 && ch === ':' && colon === i - 1) {
+        throw new SyntaxError('openadapt: a pseudo-element is no selector');
+      }
       const [pseudo, after] = depth === 0 && ch === ':' && colon !== i - 1
         ? pseudoAt(text, i) : ['', i];
       if (ch === ':') colon = i;
@@ -6331,6 +6346,7 @@ _LOOK_JS = (
     }
     return [native || '*', subs];
   };
+  const CSS_SPACE = /^[ \t\r\n\f]$/;
   const parsed = new Map();
   // Selector groups, each a list of [combinator before, selector the
   // browser matches, :is()/:where() lists].
@@ -6365,7 +6381,9 @@ _LOOK_JS = (
       if (ch === ':') colon = i;
       if (ch === '(' || ch === '[') depth++;
       if (ch === ')' || ch === ']') depth--;
-      if (depth === 0 && /\s/.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
+      // CSS whitespace alone (space, tab, CR, LF, FF): a no-break space
+      // is a name character (".g\u00a0row" is one class), never a combinator.
+      if (depth === 0 && CSS_SPACE.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
       if (depth === 0 && '>+~'.includes(ch)) {
         flush();
         if (!parts.length) throw new SyntaxError(raw);
@@ -6634,7 +6652,7 @@ def _unquote(raw: str) -> tuple[str, str] | None:
     """A quoted string and what follows it (``"No rows"i`` is ``No rows``,
     ``i``), escapes undone (:func:`_unescape`); None when ``raw`` is not
     one."""
-    raw = raw.strip()
+    raw = raw.strip(_CSS_SPACE)
     if len(raw) < 2 or raw[0] not in "\"'":
         return None
     q, i = raw[0], 1
@@ -6644,7 +6662,7 @@ def _unquote(raw: str) -> tuple[str, str] | None:
             i += 2
             continue
         if c == q:
-            return _unescape(raw[1:i], q), raw[i + 1 :].strip()
+            return _unescape(raw[1:i], q), raw[i + 1 :].strip(_CSS_SPACE)
         i += 1
     return None
 
@@ -6728,6 +6746,11 @@ def _text_query(body: str, internal: bool) -> list[str] | None:
     )
     return [how, _pw_spaces(text), ""]
 
+
+#: CSS whitespace (CSS Syntax Level 3: space, tab, CR, LF, FF), all the
+#: CSS tokenizer skips: a no-break space or any other JavaScript ``\\s``
+#: is a name character in CSS (``.g\u00a0row`` is one class).
+_CSS_SPACE = " \t\r\n\f"
 
 #: The characters JavaScript's ``trim()`` strips (:data:`_JS_SPACE`), which
 #: Playwright trims a selector's parts by: U+FEFF too, never U+001C to
@@ -6825,7 +6848,7 @@ def _pseudo_at(css: str, i: int) -> tuple[str, int]:
 
 def _pseudo_ask(pseudo: str, arg: str) -> list[str] | None:
     """What one text pseudo-class asks, as ``[how, text, flags]``."""
-    arg = arg.strip()
+    arg = arg.strip(_CSS_SPACE)
     if pseudo == "text-matches":
         quoted = _unquote(arg)
         if quoted is None:
@@ -6859,7 +6882,7 @@ def _css_text_branches(css: str) -> list[tuple[str, list[tuple[str, str]]]]:
     depth, i, quote = 0, 0, ""
 
     def close() -> None:
-        out.append(("".join(bare).strip(_JS_TRIM), list(found)))
+        out.append(("".join(bare).strip(_CSS_SPACE), list(found)))
         bare.clear()
         found.clear()
 
@@ -6886,11 +6909,11 @@ def _css_text_branches(css: str) -> list[tuple[str, list[tuple[str, str]]]]:
             close()
             i += 1
             continue
-        elif depth == 0 and (c in ">+~" or c in _JS_TRIM):
+        elif depth == 0 and (c in ">+~" or c in _CSS_SPACE):
             # Spaces before a comma or the end close the compound, no
             # combinator.
-            rest = css[i:].lstrip(_JS_TRIM)
-            if "".join(bare).strip(_JS_TRIM) and rest[:1] not in ("", ","):
+            rest = css[i:].lstrip(_CSS_SPACE)
+            if "".join(bare).strip(_CSS_SPACE) and rest[:1] not in ("", ","):
                 found.clear()
         elif depth == 0 and c == ":":
             name, after = _pseudo_at(css, i)
@@ -7072,6 +7095,17 @@ def _text_ask(name: str, body: str) -> list[str] | None:
     for ``text:light``."""
     text = _text_query(body, name == "internal:text")
     return text + ["light"] if text is not None and name == "text:light" else text
+
+
+def _refuse_unported(selector: str) -> None:
+    """Halt ``STALE_PAGE`` for a selector holding an engine the Playwright
+    installed refuses (:data:`_PW_REFUSED_ENGINES`: ``text:light`` from
+    1.58 on), before Playwright itself is asked to match it: every look
+    refuses it alike, never one with Playwright's raw error."""
+    if any(name in _PW_REFUSED_ENGINES for name, *_r in _selector_parts(selector)):
+        raise Escalation(
+            "STALE_PAGE", "the selector uses an engine this Playwright refuses"
+        )
 
 
 def _text_chain(selector: str) -> list[list[Any]] | None:
@@ -7308,7 +7342,7 @@ _EMPTY_ALONE_JS = (
   // or an opacity(0) filter), nor text set visibility: hidden or with no
   // ink (inked: a clear color, no shadow or stroke): "No rows" in two
   // hidden, faded or clear spans beside a shown "Loading" is none of it.
-  const caches = [new Map(), new Map()];
+  const caches = [new Map(), new Map(), new Map()];
   const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE', 'TEMPLATE'].includes(e.nodeName)
     || !!(e.ownerDocument.head && e.ownerDocument.head.contains(e));
   const unseen = e => {
@@ -7353,13 +7387,19 @@ _EMPTY_ALONE_JS = (
   // shows nothing; and a text node only the characters of it left inside
   // every clip around it (shownText): "LoadingNo rows" clipped to 7ch
   // shows "Loading".
-  const kids = (n, seen) => seen ? flatKids(n) : [...n.childNodes];
+  // Seen 'light' (a text:light marker), only the light tree it matches
+  // in, as rendered: a host's light children a slot takes, never its
+  // shadow root, so "No rows" painted there never says it for the host.
+  const unslotted = n => !!(n.parentNode && n.parentNode.nodeType === 1
+    && n.parentNode.shadowRoot && !n.assignedSlot);
+  const kids = (n, seen) => seen === 'light' ? [...n.childNodes].filter(c => !unslotted(c))
+    : seen ? flatKids(n) : [...n.childNodes];
   const domText = (root, seen = false) => {
-    const cache = caches[seen ? 1 : 0];
+    const cache = caches[seen === 'light' ? 2 : seen ? 1 : 0];
     let v = cache.get(root);
     if (v) return v;
     v = {full: '', runs: []};
-    if (root.nodeType === 1 && (skipped(root) || (seen && unseen(root)))) {
+    if (root.nodeType === 1 && (skipped(root) || (seen && (unseen(root) || unslotted(root))))) {
       // none
     } else if (root.localName === 'input' && (['submit', 'button'].includes(root.type)
         || (seen && root.type === 'reset'))) {
@@ -7459,6 +7499,15 @@ _EMPTY_ALONE_JS = (
       return seen || !(el.shadowRoot && holds(read(el.shadowRoot)));
     });
   };
+  // The elements a text query matches, read as shown with seen; for
+  // text:light ("light") those Playwright's light engine matches, each
+  // held to say it by its light tree as shown: an unslotted clear copy
+  // beside "No rows" painted in the host's shadow root says nothing.
+  const textPool = (text, seen) => {
+    if (!seen || text[3] !== 'light') return textMatches(text, seen);
+    const holds = asks(text);
+    return textMatches(text).filter(el => holds(domText(el, 'light')));
+  };
   // Whether el is one a text query (text) looking in sc may match: any, or
   // for text:light ("light"), one in sc's own tree, never in a shadow root
   // below it, as Playwright's light engines match.
@@ -7506,7 +7555,7 @@ _EMPTY_ALONE_JS = (
       } else {
         const scopes = els;
         const self = kind === 'text';
-        const pool = self ? textMatches(arg, seen && !raw) : null;
+        const pool = self ? textPool(arg, seen && !raw) : null;
         const next = new Set();
         for (const sc of scopes || [document]) {
           const found = self ? pool.filter(el => (!scopes || under(el, sc, true))
@@ -7518,7 +7567,7 @@ _EMPTY_ALONE_JS = (
           const says = self ? asks(arg) : null;
           for (const el of els) {
             const via = !scopes || scopes.some(sc => ok.get(sc) && under(el, sc, self));
-            ok.set(el, via && (!says || says(domText(el, true))));
+            ok.set(el, via && (!says || says(domText(el, arg[3] === 'light' ? 'light' : true))));
           }
         }
       }
@@ -7554,7 +7603,7 @@ _EMPTY_ALONE_JS = (
   // returns, else as Playwright matches it, no text predicate taking part.
   const marked = ([sel, text, strict, chain]) => {
     const ok = pwFits(strict);
-    if (text) return textMatches(text, true).some(el => lit(text, document)(el) && ok(el));
+    if (text) return textPool(text, true).some(el => lit(text, document)(el) && ok(el));
     pqAsked = false;
     if (chain) return chained(chain, true).some(ok) && !pqAsked;
     if (bare) return bareAny(strict);
@@ -7577,6 +7626,11 @@ _EMPTY_ALONE_JS = (
     }
   };
   try {
+    // The marker checked whole first, every >> part and every comma
+    // branch with each argument (pqValid): a malformed regex in a later
+    // branch is refused though an earlier branch matched, never passed
+    // over because one did.
+    for (const [name, body] of pqParts(empty[0])) pqValid(name, body);
     // Both looked at, whatever the marker shows: a selector no task can
     // match is never left unread.
     const shows = marked(empty), items = itemShown(item);
@@ -7736,18 +7790,38 @@ _MODAL_READ_JS = (
   const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
     n + px(st, b === 'border' ? `border${side}Width` : `${b}${side}`), 0);
   // Whether a box sets up a formatting context of its own, as CSS
-  // generates boxes: display: contents (no box at all) never does; an
-  // absolute or fixed one does (blockified: an inline too), as does a
-  // flow-root, inline-block, flex, grid, a table, its cell or caption; and
-  // a block container (block, list-item) with overflow other than visible
-  // or clip, or layout or paint containment, which set up nothing on an
-  // inline box: no float inside one that does reaches a line outside it.
+  // generates boxes, its display read keyword by keyword ("flow-root
+  // list-item", "block flow"): display: contents (no box at all) never
+  // does; an absolute or fixed one does (blockified: an inline too), as
+  // does a flow-root, inline-block, flex, grid, a table, its cell or
+  // caption, whatever keyword is beside it; and a block container (block,
+  // flow, list-item and nothing inline) that is a multi-column container
+  // (a column count or width: "columns: 1" too), or has overflow other
+  // than visible or clip, or layout or paint containment, which set up
+  // nothing on an inline box; and a column spanner (column-span: all) in
+  // a multi-column container: no float inside one that does reaches a
+  // line outside it.
   const OWN_CONTEXT = /^(flow-root|inline-block|flex|inline-flex|grid|inline-grid|table|inline-table|table-cell|table-caption)$/;
-  const ownContext = st => st.display !== 'contents' && (/^(absolute|fixed)$/.test(st.position)
-    || OWN_CONTEXT.test(st.display)
-    || (/^(block|list-item)$/.test(st.display)
-      && ([st.overflowX, st.overflowY].some(o => o !== 'visible' && o !== 'clip')
-        || /\b(layout|paint|strict|content)\b/.test(st.contain || ''))));
+  const BLOCK_CONTAINER = /^(block|flow|list-item)$/;
+  const keywords = st => String(st.display).split(/[ \t\r\n\f]+/).filter(Boolean);
+  const blockContainer = st => keywords(st).every(k => BLOCK_CONTAINER.test(k));
+  const multicol = st => blockContainer(st)
+    && (st.columnCount !== 'auto' || st.columnWidth !== 'auto');
+  const ownContext = (st, el = null) => {
+    const ks = keywords(st);
+    if (ks.includes('contents')) return false;
+    if (/^(absolute|fixed)$/.test(st.position) || ks.some(k => OWN_CONTEXT.test(k))) {
+      return true;
+    }
+    if (!blockContainer(st)) return false;
+    if (multicol(st)
+        || [st.overflowX, st.overflowY].some(o => o !== 'visible' && o !== 'clip')
+        || /\b(layout|paint|strict|content)\b/.test(st.contain || '')) {
+      return true;
+    }
+    const up = el && st.columnSpan === 'all' ? flatParent(el) : null;
+    return !!up && up.nodeType === 1 && multicol(getComputedStyle(up));
+  };
   // A floated generated box (w) of n with some size.
   const floatedPseudo = (n, w) => {
     const st = getComputedStyle(n, w);
@@ -7785,7 +7859,7 @@ _MODAL_READ_JS = (
           throw new Unreadable('floated box beside the generated text');
         }
       }
-      if (ownContext(cs)) continue;
+      if (ownContext(cs, c)) continue;
       if (floatedPseudo(c, '::before') || floatedPseudo(c, '::after')) {
         throw new Unreadable('floated generated box beside the generated text');
       }
@@ -8046,11 +8120,15 @@ _MOVED = "openadapt:moved"
 #: submit row whose form's action turns ``/second`` on hover is another
 #: row. So does every control that form submits (``form.elements``, in
 #: order, inside the row or not: its name, kind, value, checked, multiple,
-#: dirname, disabled (a fieldset's too), whether a datalist bars it, and
-#: each option's value, selected and disabled (an optgroup's too); a
-#: submit button's value only on the row itself, the one pressed): a
-#: hidden ``item_id`` turned ``B``, or the selected option disabled, on
-#: hover is another row.
+#: dirname and its direction, disabled (a fieldset's too), whether a
+#: datalist bars it, and each option's value, selected and disabled (an
+#: optgroup's too); a submit button's value only on the row itself, the
+#: one pressed), and the payload the browser builds for it (``new
+#: FormData(form)``: a form-associated element's ``setFormValue()``, a
+#: dirname's direction), a submit row's own share of it beside the row
+#: (``new FormData(form, row)`` less that): a hidden ``item_id`` turned
+#: ``B``, the selected option disabled, or a value set through
+#: ElementInternals, on hover is another row.
 #: Which elements match, which show, their order and what each is all come
 #: from this one task, a selector only Playwright parses matched there too
 #: (:data:`_PW_QUERY_JS`). One no task can match, or a list of selectors
@@ -8096,9 +8174,19 @@ _ROWS_JS = (
   // kind, value (a submit button's never: only the one pressed is sent,
   // and that one is the row, its value read there), checked, multiple,
   // dirname, disabled (by a disabled fieldset too) and barred under a
-  // datalist, and each option's value, selected and disabled (by a
-  // disabled optgroup too): a selected option disabled on hover is no
-  // longer sent.
+  // datalist, each option's value, selected and disabled (by a disabled
+  // optgroup too), and a dirname control's direction (computed, and as
+  // HTML reads it): a selected option disabled on hover is no longer
+  // sent.
+  const direction = c => {
+    let rtl = null;
+    try {
+      rtl = c.matches(':dir(rtl)');
+    } catch (e) {
+      // No :dir() in this browser: the computed direction stands.
+    }
+    return [getComputedStyle(c).direction, rtl];
+  };
   const controls = f => [...ELEMENTS.call(f)].map(c => {
     const type = typeof c.type === 'string' ? c.type : '';
     const submits = (c.localName === 'button' && type === 'submit')
@@ -8108,21 +8196,57 @@ _ROWS_JS = (
       c.checked === true, c.multiple === true, attr.call(c, 'dirname'),
       c.matches(':disabled'), !!c.closest('datalist'),
       c.localName === 'select' ? [...c.options].map(o => [o.value, o.selected,
-        o.disabled, o.matches(':disabled')]) : null];
+        o.disabled, o.matches(':disabled')]) : null,
+      attr.call(c, 'dirname') === null ? null : direction(c)];
   });
+  // What the form submits, as the browser builds it (FormData: a
+  // form-associated element's ElementInternals.setFormValue(), a dirname
+  // control's direction, each control's effective state), a file as its
+  // name, size, type and time: a value set where no .value shows ("B"
+  // for "A" on hover) is another row. A payload no FormData can be built
+  // for is unreadable, never left out.
+  const entries = fd => [...fd].map(([k, v]) => JSON.stringify([k,
+    typeof v === 'string' ? v : [v.name, v.size, v.type, v.lastModified]]));
+  const payload = (f, by) => {
+    try {
+      return entries(by ? new FormData(f, by) : new FormData(f));
+    } catch (e) {
+      throw new Unreadable('form payload');
+    }
+  };
   // Each form a row's elements belong to read once in this look, each
   // element naming it by its place in forms: rows sharing one form never
   // each carry all of it.
-  const forms = [], formAt = new Map();
+  const forms = [], formAt = new Map(), sent = new Map();
   const sends = f => {
     if (!formAt.has(f)) {
       const action = attr.call(f, 'action');
       formAt.set(f, forms.length);
+      sent.set(f, payload(f));
       forms.push([action ? leads(f, action) : f.ownerDocument.URL,
         ...['method', 'target', 'enctype', 'accept-charset', 'novalidate', 'id', 'name']
-          .map(a => attr.call(f, a)), controls(f)]);
+          .map(a => attr.call(f, a)), controls(f), sent.get(f)]);
     }
     return formAt.get(f);
+  };
+  // What a submit row adds to its form's payload when it is the one
+  // pressed (FormData with it as submitter, less the form's own): its
+  // name and value, its dirname's direction, an image's x and y. Only
+  // that much per row: rows sharing a form never each carry all of it.
+  const isSubmit = n => {
+    const type = typeof n.type === 'string' ? n.type : '';
+    return (n.localName === 'button' && type === 'submit')
+      || (n.localName === 'input' && SUBMITS.test(type));
+  };
+  const added = (f, n) => {
+    const left = new Map();
+    for (const e of sent.get(f)) left.set(e, (left.get(e) || 0) + 1);
+    const out = [];
+    for (const e of payload(f, n)) {
+      if (left.get(e)) left.set(e, left.get(e) - 1);
+      else out.push(e);
+    }
+    return out;
   };
   const identity = row => {
     const said = [];
@@ -8137,6 +8261,7 @@ _ROWS_JS = (
       if (typeof n.value === 'string') attrs.push(['.value', n.value]);
       const form = formOf(n);
       if (form) attrs.push(['.form', sends(form)]);
+      if (form && isSubmit(n)) attrs.push(['.sent', added(form, n)]);
       said.push([n.localName, attrs]);
     }
     return said;
@@ -9544,6 +9669,7 @@ class _PlaywrightPager:
                 # checked by script) is no account of it.
                 _let_go([got])
                 got = None
+                _refuse_unported(selector)
                 with _watched(k.page) as made:
                     made.extend(k.page.query_selector_all(selector))
                     found = [k._bind(h, left) for h in made]
@@ -10206,6 +10332,11 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             # dialog, right before the press.
             items, now = self._rows(keep=True)
             held.extend(items)
+            # The record the list is for, as its header reads before the
+            # pointer moves: the rows leave it out. (A pager with no
+            # header declared has none to check; collection needs one.)
+            has_header = bool(self.a.get("identity_anchor"))
+            header = self.identity_text() if has_header else None
             if digest is not None and now != digest:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
             if not 0 <= int(index) < len(items):
@@ -10253,6 +10384,13 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 ):
                     raise Escalation(
                         "STALE_PAGE", "the list changed as the pointer came"
+                    )
+                # And the record's header, last before the button goes
+                # down: a hover that turns only the header to another
+                # record ("Lopez, Ben") opens nothing on its list.
+                if has_header and self.identity_text() != header:
+                    raise Escalation(
+                        "WRONG_RECORD", "identity header changed as the pointer came"
                     )
 
             return self.k._click_now(target, anchor, at, row, same_list)
