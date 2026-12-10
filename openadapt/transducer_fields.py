@@ -266,6 +266,9 @@ _IN_LABEL = rf"(?!{_URI}|{_TIME})"
 #: ``Patient's Name`` read alike there and after a ``|``.
 _LABEL_CHAR = r"[^\n\r\t|;,:=]"
 
+#: :data:`_LABEL_CHAR` but a space.
+_LABEL_CHAR_NOT_SPACE = r"[^ \n\r\t|;,:=]"
+
 
 #: The quotes a label may be shown in, each opener with its closer.
 _LABEL_QUOTE_PAIRS = (
@@ -286,19 +289,36 @@ _SYMBOLS = r"[^\w\s|;,:=\"'\u201c\u201d\u2018\u2019]+"
 _SYMBOL_LABEL = rf"{_SYMBOLS}(?:[^\S\n]+{_SYMBOLS})*"
 
 
-def _label_shown(in_label: str = _IN_LABEL) -> str:
+#: The space after a label of letters and digits, before what ends it: a
+#: tab or ``\r`` and any space after it, or none. Every other space is one of
+#: the label's own characters (:data:`_LABEL_CHAR`), so a run of them is read
+#: one way only, never tried as the label's and again as the space after it
+#: (``| Note`` and 4,096 spaces before no separator).
+_LABEL_TAIL = r"(?:[\t\r][^\S\n]*)?"
+
+
+def _label_shown(
+    in_label: str = _IN_LABEL, tail: str = _LABEL_TAIL, space: str = r"[^\S\n]*"
+) -> str:
     """A label as every reader reads one, before a ``:`` or ``=`` and a tab
     alike (:data:`_LABEL_AHEAD`, :data:`_TAB_AHEAD`): a letter or digit and
     any of :data:`_LABEL_CHAR` after it, each not the start of what ``in_label``
     refuses, or symbols alone (:data:`_SYMBOL_LABEL`: ``#``, ``%``), in one
     pair of quotes, space inside them or none, or none (``"Dose"``,
-    ``\u201cDose\u201d``, ``" Dose "``: :func:`unquoted_label`)."""
-    label = rf"(?:{in_label}{_LABEL_HEAD}(?:{in_label}{_LABEL_CHAR})*?|{_SYMBOL_LABEL})"
+    ``\u201cDose\u201d``, ``" Dose "``: :func:`unquoted_label`), with the
+    space after it: ``tail`` after one of letters and digits
+    (:data:`_LABEL_TAIL`), ``space`` after the others."""
+    word = rf"{in_label}{_LABEL_HEAD}(?:{in_label}{_LABEL_CHAR})*?"
+    # Unquoted, a label runs to its last character, as nothing ending it
+    # (its tail, ``:``, ``=``) is one of them: read once, never backtracked,
+    # a run of spaces at once (a space starts no URI nor time).
+    bare = rf"{in_label}{_LABEL_HEAD}(?:[ ]++|{in_label}{_LABEL_CHAR_NOT_SPACE})*+"
     quoted = "|".join(
-        rf"{re.escape(a)}[^\S\n]*{label}[^\S\n]*{re.escape(b)}"
+        rf"{re.escape(a)}[^\S\n]*(?:{word}{_LABEL_TAIL}|{_SYMBOL_LABEL}[^\S\n]*)"
+        rf"{re.escape(b)}"
         for a, b in _LABEL_QUOTE_PAIRS
     )
-    return rf"(?:{quoted}|{label})"
+    return rf"(?:(?:{quoted}|{_SYMBOL_LABEL}){space}|{bare}{tail})"
 
 
 def _label_ahead(in_label: str = _IN_LABEL) -> str:
@@ -314,7 +334,7 @@ def _label_ahead(in_label: str = _IN_LABEL) -> str:
     closing quote right before its separator (``Ships Monday, "see Dose:
     5"`` starts none), and so is one of symbols alone (``Tag: A | #: 9``):
     :func:`_label_shown`."""
-    return rf"[^\S\n]*{_LIST_MARK}{_label_shown(in_label)}[^\S\n]*{_LABEL_SEP}"
+    return rf"[^\S\n]*{_LIST_MARK}{_label_shown(in_label)}{_LABEL_SEP}"
 
 
 #: A ``Label:`` beginning with a letter (or ``%``/``#`` and a letter: ``%
@@ -329,7 +349,7 @@ _LABEL_AHEAD = _label_ahead()
 #: length (``Previous Ref\tN7``), quoted or of symbols alone as a ``Label:``
 #: is (:func:`_label_shown`: ``Tag: A | \u201cDose\u201d\t9``), never a tab
 #: that only aligns a separator (``Ref\t: N7``).
-_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_NO_MARK_TAB}{_label_shown()}[ ]*\t(?![ \t]*[:=])"
+_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_NO_MARK_TAB}{_label_shown(tail='', space='[ ]*')}\t(?![ \t]*[:=])"
 
 #: A comma or semicolon that starts another field (``, Dose: 5``, ``; Status:
 #: Active``, ``; order status:Cancelled``), not one inside a free-text value
@@ -2421,9 +2441,6 @@ def _headings(
     # into every record below. Such a heading only ever goes with the one it
     # is stacked over, and one gone beside it kept holds nothing that reads.
     spare: dict[int, list[int]] = {}
-    # Whether a line heads history by its header alone once cut
-    # (:func:`_bare_history`), each read once.
-    bare = _LineTest(rows, _bare_history)
     history = _LineTest(rows, _heads_history_cut)
     for n, row in enumerate(rows):
         if not row.strip():
@@ -2433,18 +2450,13 @@ def _headings(
             open_.pop()
         if n in found:
             up = run[-1] if run else -1
-            if (
-                up >= 0
-                and not _value_line(row)
-                and (up in found or not bare(up))
-                and history(up)
-            ):
-                # A record right below a line heading history inline, a
-                # record's (``ID: A | History: | Note: x``) or one with
-                # fields before its header (``ID: A | Mode: Active |
-                # History:`` read as no record), that starts a field of its
-                # own (``ID: B``) is no value of that header
-                # (:func:`without_history_fields`).
+            if up >= 0 and not _value_line(row) and history(up):
+                # A record right below a line heading history, alone
+                # (``History:``) or inline, a record's (``ID: A | History: |
+                # Note: x``) or one with fields before its header (``ID: A |
+                # Mode: Active | History:`` read as no record), that starts a
+                # field of its own (``ID: B``) is no value of that header
+                # (:func:`without_history_fields`): a record of its own.
                 run = []
             mine = dict.fromkeys(reversed(run))
             for _i, _l, up, stacked, k in open_:
@@ -2473,14 +2485,27 @@ def _headings(
             # (``History:`` or ``Note: x | History:`` over ``Details:``,
             # ``Note: x`` a field of the text, never history over the rows
             # ``Details:`` holds).
-            stack: list[int] = []
+            closed: list[int] = []  # nearest first
             while (
                 run
                 and history(run[-1])
                 and not _nests(_line_place(rows[run[-1]]), (indent, listed))
             ):
-                up = run.pop()
-                stack = [*spare.pop(up, []), up, *stack]
+                closed.append(run.pop())
+            # In order, the farthest heading's spare list grown in place, so
+            # a chain of stacked headings (``Note: x | History:`` stacked
+            # many times) appends each once, never copied at each heading.
+            stack: list[int] = []
+            for up in reversed(closed):
+                held_up = spare.pop(up, None)
+                if held_up is None:
+                    stack.append(up)
+                elif not stack:
+                    stack = held_up
+                    stack.append(up)
+                else:
+                    stack.extend(held_up)
+                    stack.append(up)
             if stack and history(n):
                 spare[n] = stack
             open_.append((indent, listed, n, run, len(run)))
@@ -2500,10 +2525,15 @@ def _headings(
 
 def _value_line(row: str) -> bool:
     """``row``, the next line under a label shown with no value, is that
-    label's value as :func:`without_history_fields` reads one: a JSON
+    label's value alone as :func:`without_history_fields` reads one: a JSON
     object or array whole, else its first field when that is no field
-    itself (:func:`value_below`)."""
-    return _json_whole(row) is not None or value_below(row) is not None
+    itself (:func:`value_below`) and no field after it is one either
+    (``2025 | ID: B | Zone: Copper7`` starts a record of its own, ``ID``)."""
+    if _json_whole(row) is not None:
+        return True
+    if value_below(row) is None:
+        return False
+    return not any(field_match(part) for part in split_fields(row)[1:])
 
 
 def _alone(
@@ -3169,10 +3199,13 @@ def current_records(text: str) -> list[str]:
     headings holding its line (:func:`_headings`: ``History:`` over it, its
     block indented or not, first or last), never by how many lines a reader
     leaves, so a record of history never stays, and a record naming no
-    identity (``{"Mode": "y"}``) is one still."""
+    identity (``{"Mode": "y"}``) is one still. A text holding no JSON
+    record is one record when it shows any field left, or showed nothing
+    to begin with (``""``, ``---``), and none when history held all it
+    shows (``History:`` then ``  ID: A``: :func:`_live_left`)."""
     rows, found, places, blocks = _records(text)
     if not places:
-        return [text]
+        return [text] if not _shows(text) or _live_left(text, (), places) else []
     past = _past(text, rows, found, blocks)
     if len(places) == 1:
         return [text] if _live_left(text, past, places) else []
@@ -3190,10 +3223,18 @@ def _live_left(
     records) left but for those history holds (``past``): a live one when
     one is left (``ID: A | Mode: Active`` over ``History:`` then any number
     of archived rows, read as no record is, the text whole), never when
-    history holds all it shows (``History:`` then ``  {"ID": "A"}``)."""
+    history holds all it shows (``History:`` then ``  {"ID": "A"}``, ``---``
+    then it: a divider is no record, :func:`_shows`)."""
     if any(n not in past for n, _path in places):
         return True
-    return bool(without_history_fields(current_fields(text)).strip())
+    return _shows(without_history_fields(current_fields(text)))
+
+
+def _shows(text: str) -> bool:
+    """``text`` shows something on a line but blank ones and dividers
+    (:func:`_divider`: ``---``): what a record may be."""
+    rows = text.split("\n")
+    return any(row.strip() and not _divider(rows, n) for n, row in enumerate(rows))
 
 
 def current_record_parts(text: str) -> list[tuple[str, ...]]:
@@ -3210,7 +3251,7 @@ def current_record_parts(text: str) -> list[tuple[str, ...]]:
     shows."""
     rows, found, places, blocks = _records(text)
     if not places:
-        return [(text,)]
+        return [(text,)] if not _shows(text) or _live_left(text, (), places) else []
     past = _past(text, rows, found, blocks)
     if len(places) == 1:
         return [(text,)] if _live_left(text, past, places) else []
@@ -3559,14 +3600,6 @@ def _heads_history_cut(line: str, keep: str = "") -> bool:
     """``line`` heads history as :func:`current_fields` reads it, cut after
     its first history header (:func:`_history_cut`)."""
     return _history_cut(line, keep) is not None
-
-
-def _bare_history(line: str) -> bool:
-    """``line`` heads history by its header alone once cut (:func:`_history_cut`):
-    ``History:``, or ``History: | Note: archived`` as ``History:`` alone,
-    never ``Note: x | History:``, whose fields before the header are its own."""
-    cut = _history_cut(line)
-    return cut is not None and _history_heading(cut)
 
 
 def _inline_history(line: str, keep: str = "") -> bool:
