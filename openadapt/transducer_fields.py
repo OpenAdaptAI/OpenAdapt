@@ -1305,34 +1305,83 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
     return [*spans, (at, len(line))]
 
 
-#: What a JSON object on a line is read by: each brace, quote or escape.
-_JSON_TOKEN = re.compile(r'[{}"\\]')
+#: Where a JSON value on a line may start: each ``{`` or ``[``, and each
+#: string, number or literal after JSON space or the ``{``, ``[``, ``,`` or
+#: ``:`` before a value, so no quote a backslash escapes or prose ends
+#: (``5" pipe``) opens a string, and no digit inside a number starts one.
+_JSON_START = re.compile(r'[{\[]|(?<![^ \t\n\r{\[,:])["\-0-9tfnNI]')
+
+#: A JSON string as :func:`json.loads` reads it (``strict=False``): it
+#: ends at the first quote no backslash escapes, so the strings
+#: :data:`_JSON_START` opens never overlap.
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"')
+
+#: A JSON number or literal as :func:`json.loads` reads it.
+_JSON_SCALAR = re.compile(
+    r"-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?+(?:[eE][-+]?[0-9]++)?+"
+    r"|true|false|null|NaN|-?Infinity"
+)
+
+_JSON_SPACE = re.compile(r"[ \t\n\r]*+")
 
 
 def _json_object_spans(line: str) -> list[tuple[int, int]]:
     """Where each JSON object ``line`` holds, whole and valid
     (:func:`_json_pairs`), starts and ends, after other text too (``Beta |
-    {"ID":"B","Mode":"Active"}``): each brace outside a string counted once,
-    the line read once, so a line of many is read in linear time."""
+    {"ID":"B","Mode":"Active"}``), however many unmatched braces, brackets
+    or quotes come before it (``see {draft {"ID":"B"}``, ``Note: "see {" |
+    {"ID":"B"}``), the one that starts first kept where two overlap.
+
+    Each value, key and element is read once, from the end of the line
+    back, by where it starts: what follows it is already read, so the line
+    is read in linear time however its braces and quotes nest or fail."""
+    if "{" not in line:
+        return []
+    starts = [m.start() for m in _JSON_START.finditer(line, line.find("{"))]
+    # The end of the value, the object a key opens a member of, and the
+    # array an element is part of, each starting at a position; -1: none.
+    value: dict[int, int] = {}
+    member: dict[int, int] = {}
+    item: dict[int, int] = {}
+
+    def after(i: int) -> int:
+        return _JSON_SPACE.match(line, i).end()  # type: ignore[union-attr]
+
+    for x in reversed(starts):
+        ch = line[x]
+        if ch == "{":
+            j = after(x + 1)
+            end = j + 1 if line[j : j + 1] == "}" else member.get(j, -1)
+        elif ch == "[":
+            j = after(x + 1)
+            end = j + 1 if line[j : j + 1] == "]" else item.get(j, -1)
+        else:
+            m = (_JSON_STRING if ch == '"' else _JSON_SCALAR).match(line, x)
+            end = m.end() if m else -1
+        value[x] = end
+        if end < 0:
+            continue
+        if ch == '"':
+            j = after(end)
+            v = after(j + 1) if line[j : j + 1] == ":" else -1
+            k = after(value.get(v, -1)) if value.get(v, -1) >= 0 else -1
+            close = line[k : k + 1] if k >= 0 else ""
+            member[x] = (
+                k + 1 if close == "}"
+                else member.get(after(k + 1), -1) if close == ","
+                else -1
+            )  # fmt: skip
+        k = after(end)
+        close = line[k : k + 1]
+        item[x] = (
+            k + 1 if close == "]"
+            else item.get(after(k + 1), -1) if close == ","
+            else -1
+        )  # fmt: skip
     spans: list[tuple[int, int]] = []
-    depth, start, quoted, skip = 0, 0, False, -1
-    for m in _JSON_TOKEN.finditer(line, line.find("{")):
-        i, ch = m.start(), m.group()
-        if i == skip:
-            continue  # the character an escape holds
-        if quoted:
-            if ch == "\\":
-                skip = i + 1
-            quoted = ch != '"'
-        elif ch == '"':
-            quoted = depth > 0
-        elif ch == "{":
-            start = i if not depth else start
-            depth += 1
-        elif ch == "}" and depth:
-            depth -= 1
-            if not depth and _json_pairs(line[start : i + 1]) is not None:
-                spans.append((start, i + 1))
+    for x in starts:
+        if line[x] == "{" and value[x] > 0 and (not spans or x >= spans[-1][1]):
+            spans.append((x, value[x]))
     return spans
 
 
@@ -1514,8 +1563,8 @@ def _json_whole(line: str) -> _Pairs | list[object] | None:
             parse_int=_Number,
             strict=False,
         )
-    except ValueError:
-        return None
+    except (ValueError, RecursionError):
+        return None  # not JSON, or nested deeper than it reads
     return pairs if isinstance(pairs, (_Pairs, list)) else None
 
 
