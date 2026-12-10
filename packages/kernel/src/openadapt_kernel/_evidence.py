@@ -70,7 +70,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Literal, Optional
+from typing import Hashable, Iterable, Iterator, Literal, Optional, Sequence
 
 __all__ = [
     "EvidenceKind",
@@ -213,27 +213,7 @@ def _phrase_spans(text: str, folded: str, parts: list[str]) -> list[tuple[int, i
     first, last = parts[0], parts[-1]
     k = len(middle)
     # Each place the runs between the first word and the last start at.
-    if k:
-        fail = [0] * k
-        j = 0
-        for i in range(1, k):
-            while j and middle[i] != middle[j]:
-                j = fail[j - 1]
-            if middle[i] == middle[j]:
-                j += 1
-            fail[i] = j
-        starts = []
-        j = 0
-        for i, x in enumerate(seq):
-            while j and x != middle[j]:
-                j = fail[j - 1]
-            if x == middle[j]:
-                j += 1
-            if j == k:
-                starts.append(i - k + 1)
-                j = fail[j - 1]
-    else:
-        starts = list(range(1, len(seq)))
+    starts: Iterable[int] = _matches(middle, seq) if k else range(1, len(seq))
     found: list[tuple[int, int]] = []
     for at in starts:
         if at < 1 or at + k >= len(runs):
@@ -251,33 +231,38 @@ def _phrase_spans(text: str, folded: str, parts: list[str]) -> list[tuple[int, i
     return found
 
 
-def _occurrences(part: str, folded: str) -> list[int]:
+def _occurrences(part: str, folded: str) -> Iterator[int]:
     """Every place ``part`` starts in ``folded``, overlapping or not, found
-    by one Knuth-Morris-Pratt pass, so a text whose every place begins a
-    near match (``!!!...?!`` against a run of ``!``) is read in time linear
-    in the two, never compared again from each place."""
-    if part not in folded:
-        return []
-    m = len(part)
+    by one Knuth-Morris-Pratt pass (:func:`_matches`), so a text whose every
+    place begins a near match (``!!!...?!`` against a run of ``!``) is read
+    in time linear in the two, never compared again from each place. Each
+    is yielded as it is found, never kept: a reader that drops most of them
+    (a run of ``a`` against ``a``, none a whole token) holds one at a time."""
+    if part in folded:
+        yield from _matches(part, folded)
+
+
+def _matches(pattern: Sequence[Hashable], seq: Iterable[Hashable]) -> Iterator[int]:
+    """Every place ``pattern`` (not empty) starts in ``seq``, overlapping or
+    not, by one Knuth-Morris-Pratt pass, each yielded as it is found."""
+    m = len(pattern)
     fail = [0] * m
     j = 0
     for i in range(1, m):
-        while j and part[i] != part[j]:
+        while j and pattern[i] != pattern[j]:
             j = fail[j - 1]
-        if part[i] == part[j]:
+        if pattern[i] == pattern[j]:
             j += 1
         fail[i] = j
-    starts = []
     j = 0
-    for i, ch in enumerate(folded):
-        while j and ch != part[j]:
+    for i, x in enumerate(seq):
+        while j and x != pattern[j]:
             j = fail[j - 1]
-        if ch == part[j]:
+        if x == pattern[j]:
             j += 1
         if j == m:
-            starts.append(i - m + 1)
+            yield i - m + 1
             j = fail[j - 1]
-    return starts
 
 
 def _spans(value: str, text: str) -> list[tuple[int, int]]:

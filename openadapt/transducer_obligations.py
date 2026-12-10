@@ -1747,6 +1747,10 @@ def diff_readback_against_obligations(
     # What each part shows, read once: the text records share (one string
     # for all of them) is judged once, never again for each record.
     proved: dict[tuple[int, int], bool | None | dict[str, bool]] = {}
+    # Of each run of parts records share, for each write, the fallback
+    # labels proved on them (their every value the written one) and those
+    # contradicted: folded once, never again for each record.
+    folded: dict[tuple[int, ...], tuple[frozenset[str], frozenset[str]]] = {}
 
     def on(o: CompiledFieldObligation, parts: tuple[str, ...]) -> bool:
         # A write is proved on a record when a part of it proves it and none
@@ -1770,11 +1774,27 @@ def diff_readback_against_obligations(
         got = [one(p) for p in parts]
         if o.kind != "write" or True in got or False in got:
             return True in got and (o.kind != "write" or False not in got)
-        labels: dict[str, bool] = {}
-        for g in got:
-            for label, ok in (g or {}).items():
-                labels[label] = labels.get(label, True) and ok
-        return any(labels.values())
+        # The parts it shares folded once (:data:`folded`), then its own
+        # labels alone read against them: a label proves when it is shown
+        # and contradicted on none, so many records beside many shared
+        # labels are judged in time linear in them.
+        key = (id(o), *(id(p) for p in parts[:-1]))
+        if key not in folded:
+            labels: dict[str, bool] = {}
+            for g in got[:-1]:
+                for label, ok in (g or {}).items():
+                    labels[label] = labels.get(label, True) and ok
+            folded[key] = (
+                frozenset(lb for lb, ok in labels.items() if ok),
+                frozenset(lb for lb, ok in labels.items() if not ok),
+            )
+        shared, against = folded[key]
+        mine = got[-1] if isinstance(got[-1], dict) else {}
+        if any(ok and lb not in against for lb, ok in mine.items()):
+            return True
+        return len(shared) > sum(
+            1 for lb, ok in mine.items() if not ok and lb in shared
+        )
 
     def shown(parts: tuple[str, ...]) -> tuple[bool, int]:
         return all(on(o, parts) for o in identities), sum(

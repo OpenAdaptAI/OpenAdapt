@@ -2457,15 +2457,26 @@ def _record_parts(
     :meth:`_OneRecord.apart`), each the same string for every record that
     shares it, and its own text: what records share is never copied into
     each, so reading many of them is linear in the text. A record a history
-    block holds (``past``: :func:`_past`) is read as its line is, whole,
-    with what it holds and the headings over it, one part every record on
-    it shares (all of it history), so no field an archived line keeps (``History:`` then ``  {"Ref": "Beta", "x":
-    {...}, "y": {...}}`` then ``    Zone: Copper7``) is ever read apart
-    from the heading that makes it history."""
+    block holds (``past``: :func:`_past`) is read as the text no record
+    holds alone, what its whole text reads as once its lines, all history,
+    are left out: no line an archived row keeps is ever a part of its own,
+    so no field of it (``History:`` then ``  {"Ref": "Beta", "x": {...},
+    "y": {...}}``, or ``Note: x | History:`` above it, which no heading
+    is) is read apart from what makes it history, and a long ``Note:`` the
+    history heading holds is never copied into each archived row. A heading
+    whose label takes the next line as its value (``Ref:``,
+    :func:`_heads_below`) right above a record's row, with another line it
+    holds below that row (``Ref:`` then ``  {"ID": "A"}`` then ``  Beta``),
+    takes the row as its value in the record's whole text, never ``Beta``:
+    the records between the two share the heading's part with an empty
+    object standing for their row (:func:`_stand_in`), one part for all of
+    them. A row read apart keeps no more of its indent than the deepest
+    heading over it and two spaces (:func:`_kept_lead`)."""
     heads, owned = _held(rows, found, blocks)
     below = _owned_lines(owned)
     common = _joined(rows, _shared_lines(rows, found, blocks), {})
-    groups: dict[tuple[int, ...], str] = {}
+    groups: dict[tuple[int, ...], tuple[str, list[int], int]] = {}
+    stand_ins: dict[tuple[tuple[int, ...], int, str], str] = {}
     alone: dict[int, _OneRecord] = {}
     below_line: dict[int, str] = {}
     leads: dict[int, str] = {}
@@ -2474,21 +2485,9 @@ def _record_parts(
         pairs, paths, holds = found[n]
         ups = heads.get(n, [])
         if n in past:
-            if n not in below_line:
-                # Its line whole, every record on it alike (all of it
-                # history), with what it holds and the headings over it.
-                mine = set(ups)
-                own = {n: rows[n]}
-                own.update((m, rows[m]) for m in blocks.get(n, ()))
-                own.update((up, rows[up]) for up in ups)
-                own.update(
-                    (k, rows[k])
-                    for up in ups
-                    for k in below.get(up, ())
-                    if mine.issuperset(owned[k])
-                )
-                below_line[n] = _joined(rows, [], own)
-            out.append((common, below_line[n]))
+            # All of its own lines history: what its whole text reads as is
+            # the text no record holds, the same part for every one.
+            out.append((common,))
             continue
         parts = [common]
         key = tuple(ups)
@@ -2504,21 +2503,34 @@ def _record_parts(
                 for k in below.get(up, ())
                 if mine.issuperset(owned[k])
             }
-            groups[key] = _joined(rows, [], {**{up: rows[up] for up in ups}, **held})
-        if groups[key]:
-            parts.append(groups[key])
+            text_at = {**{up: rows[up] for up in ups}, **held}
+            deepest = max((len(_lead(rows[u]).expandtabs()) for u in ups), default=-2)
+            groups[key] = (_joined(rows, [], text_at), sorted(text_at), deepest + 2)
+        group, lines, cap = groups[key]
+        lead = leads.get(n)
+        if lead is None:
+            # Read once for every record on it.
+            lead = leads[n] = _kept_lead(rows[n], cap)
+        at = bisect.bisect_left(lines, n)
+        if 0 < at < len(lines) and _heads_below(rows[lines[at - 1]]):
+            # A label right above the row, with a line it holds below it:
+            # the row is its value, never that line (:func:`_stand_in`).
+            hit = (key, lines[at - 1], lead)
+            if hit not in stand_ins:
+                stand_ins[hit] = _stand_in(rows, groups, key, n, lead)
+            group = stand_ins[hit]
+        if group:
+            parts.append(group)
         if len(paths) == 1:
             own = {n: rows[n]}
             own.update((m, rows[m]) for m in blocks.get(n, ()))
         else:
             one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds, paths))
-            if n not in leads:
-                leads[n] = _lead(rows[n])  # read once for every record on it
             split = one.apart(path)
             if split is None:
-                own = {n: leads[n] + one.line(path)}
+                own = {n: lead + one.line(path)}
             else:
-                own = {n: leads[n] + split[0]}
+                own = {n: lead + split[0]}
                 parts.extend(split[1])
             # What the line holds below it, every record on it alike: one
             # part they share, never copied into each.
@@ -2531,6 +2543,35 @@ def _record_parts(
         parts.append(_joined(rows, [], own))
         out.append(tuple(parts))
     return out
+
+
+def _stand_in(
+    rows: list[str],
+    groups: Mapping[tuple[int, ...], tuple[str, list[int], int]],
+    key: tuple[int, ...],
+    n: int,
+    lead: str,
+) -> str:
+    """The part the headings ``key`` and what they hold make
+    (:func:`_record_parts`) for the record on line ``n``, an empty object
+    (``{}``, at ``lead``) standing for its row: the label right above the
+    row takes it as its value, as it takes the row in the record's whole
+    text, never the line below it (``Ref:`` then ``  {"ID": "A"}`` then
+    ``  Beta`` shows no ``Ref: Beta`` on ``A``), and no field nor identity
+    of its own is read from it. Every record between the label and that
+    line shares it."""
+    lines = groups[key][1]
+    return _joined(rows, [], {**{k: rows[k] for k in lines}, n: lead + "{}"})
+
+
+def _kept_lead(row: str, cap: int) -> str:
+    """The indent a record read apart from ``row`` keeps (:func:`_record_parts`):
+    its own (:func:`_lead`), but never more than ``cap``, the deepest
+    heading over it and two spaces (none when no heading is over it), so a
+    line of many sibling records indented far (``" " * 4096 + "{...}"``)
+    never copies its indent into each."""
+    lead = _lead(row)
+    return lead if len(lead.expandtabs()) <= cap else " " * cap
 
 
 def json_record_parts(text: str) -> list[tuple[str, ...]]:
@@ -2595,9 +2636,11 @@ def _past(
     (:func:`_headings`), or, read as :func:`record_ids` reads a record, a
     row a history field above takes as its value, when its lines stay put."""
     heads, _owned = _held(rows, found, blocks)
-    past = {
-        n for n, ups in heads.items() if any(_history_heading(rows[u]) for u in ups)
+    # Each heading read once, however many records it holds.
+    history = {
+        u: _history_heading(rows[u]) for u in {u for v in heads.values() for u in v}
     }
+    past = {n for n, ups in heads.items() if any(history[u] for u in ups)}
     now = _now_lines(text, rows)
     if len(now) == len(rows):
         past.update(n for n in found if not now[n].strip())

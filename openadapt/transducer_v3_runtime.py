@@ -15,6 +15,7 @@ Hooks:
 
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import heapq
@@ -1602,13 +1603,17 @@ def _is_index(x: Any) -> bool:
 
 def _is_locator(row: Any, size: int) -> bool:
     """``row`` is a list of ``size`` naming a saved write as a WAL logs one:
-    its commit (:func:`_is_index`), then its control's text (``str``), so a
-    ``null`` read as ``"None"`` never names one no write is and is skipped."""
+    its commit (:func:`_is_index`, never below ``0``), then its control's
+    text (``str``), its field key never empty, so a ``null`` read as
+    ``"None"``, a commit ``-1`` or a key ``""`` never names one no write is
+    and is skipped."""
     return (
         isinstance(row, list)
         and len(row) == size
         and _is_index(row[0])
+        and row[0] >= 0
         and all(isinstance(x, str) for x in row[1:5])
+        and bool(row[1].strip())
     )
 
 
@@ -2349,26 +2354,60 @@ class _Index:
         """Whether any candidate may be met with ``ids`` (:func:`_meet`):
         one in the places every key of ``ids`` the view shows allows (those
         holding one of its values, or none of that key: :meth:`missing`),
-        found by stepping each key's places, in view order, up to the
-        furthest any is at, so no candidate one key excludes is ever met
-        with it: ``(ID=A, Ref=X)`` against rows of ``(A, Y)`` and ``(B, X)``
-        reads each key's places once, never each row half the keys allow."""
-        steps: list[Iterator[int]] = [
-            heapq.merge(*(self.by[k].get(x, []) for x in values), self.missing(k))
-            for k, values in ids.items()
-            if k in self.by
-        ]
-        if not steps:
+        found by leaping from the place one key allows to the first place
+        at or after it the next one allows (:meth:`_allowed`, a binary
+        search), keys that allow fewest first, until all allow one, so no
+        candidate one key excludes is ever met with it and none is stepped
+        over one by one: ``(ID=A, Ref=X)`` against rows of ``(A, Y)`` and
+        ``(B, X)`` leaps once for each row the keys part, and many rows
+        each its own ``id`` beside one ``ref`` they share, each looked up
+        in turn, leap once each, never along every row the shared ``ref``
+        allows before it."""
+        keys = sorted(
+            (k for k in ids if k in self.by),
+            key=lambda k: (
+                sum(len(self.by[k].get(x, ())) for x in ids[k])
+                + len(self.view)
+                - self.shown[k]
+            ),
+        )
+        if not keys:
             return bool(self.view)
-        at = [next(step, None) for step in steps]
-        while None not in at:
-            top = max(at)  # type: ignore[type-var]
-            if all(i == top for i in at):
+        at = 0
+        agreed = 0  # how many keys in a row allow ``at``
+        j = 0
+        while True:
+            got = self._allowed(keys[j], ids[keys[j]], at)
+            if got is None:
+                return False
+            if got != at:
+                at, agreed = got, 0
+            agreed += 1
+            if agreed == len(keys):
                 return True
-            for j, step in enumerate(steps):
-                while at[j] is not None and at[j] < top:  # type: ignore[operator]
-                    at[j] = next(step, None)
-        return False
+            j = (j + 1) % len(keys)
+
+    def _allowed(self, k: str, values: frozenset[str], at: int) -> int | None:
+        """The first place at or after ``at`` key ``k`` allows for a record
+        showing ``values`` of it (:meth:`meets_any`): one holding one of
+        them, or none of ``k`` (:meth:`missing`), each found by a binary
+        search of its places, ``None`` when none is."""
+        best: int | None = None
+        by = self.by[k]
+        for x in values:
+            places = by.get(x)
+            if places:
+                i = bisect.bisect_left(places, at)
+                if i < len(places) and (best is None or places[i] < best):
+                    best = places[i]
+        runs = self.runs[k]
+        # The run of those showing ``k`` holding ``at``, if any: the first
+        # place none of them holds is where it ends.
+        i = bisect.bisect_right(runs, [at, len(self.view) + 1]) - 1
+        free = runs[i][1] if i >= 0 and runs[i][0] <= at < runs[i][1] else at
+        if free < len(self.view) and (best is None or free < best):
+            best = free
+        return best
 
     def partners(
         self, ids: Mapping[str, frozenset[str]]
@@ -2659,8 +2698,9 @@ def _restored_records(
     digests that are none (``null``, ``[]``, ``"invalid"``) or a view
     holding no candidate (``[[]]``); and rows that are no list of rows
     (``null``), or a row whose commit or control is not as logged (a
-    ``null`` selector or commit, :func:`_is_locator`), every write then, as
-    which ones they were is not known."""
+    ``null`` selector or commit, :func:`_is_locator`) or that names no
+    write restored (commit ``7`` of two), every write then, as which ones
+    they were is not known."""
     keys = [m["write_record_salt"] for m in summaries if "write_record_salt" in m]
     valid = [x for x in keys if _is_hex(x, 32)]
     run = valid[-1] if valid else None
@@ -2670,6 +2710,7 @@ def _restored_records(
                                w.container))
         for w in writes
     ]  # fmt: skip
+    known = set(every)
     logged: dict[tuple[str, ...], list[list[_Ids]] | None] = {}
     own: Any = keys[0] if keys else None  # a salt logged after the rows it digests
     for summary in summaries:
@@ -2678,7 +2719,10 @@ def _restored_records(
         if "write_records" not in summary:
             continue
         rows = summary["write_records"]
-        if not isinstance(rows, list) or not all(_is_locator(row, 6) for row in rows):
+        if not isinstance(rows, list) or not all(
+            _is_locator(row, 6) and tuple(str(x) for x in row[:5]) in known
+            for row in rows
+        ):
             logged.update(dict.fromkeys(every))
             continue
         for row in rows:
@@ -2719,7 +2763,9 @@ def _digests_well_formed(payload: Any) -> bool:
     views, each a list of candidates, each key a digest with a list of one
     digest or more (``{}`` a record showing no identity); an older WAL's one
     list of candidates, each value a list of one digest or more under a
-    plain key. An older one's plain map holds none. A candidate whose
+    plain key. An older one's plain map holds none, each key a ``str`` not
+    empty and each value a list of ``str`` (``{"id": [null]}`` names no
+    record ``"None"``). A candidate whose
     digests are none (``null``, ``[]``, ``"invalid"``) is not shaped as one,
     never read as one left out, nor is a view holding no candidate (``[[]]``),
     never read as no view logged."""
@@ -2728,7 +2774,14 @@ def _digests_well_formed(payload: Any) -> bool:
         return isinstance(v, list) and bool(v) and all(_is_hex(x, 64) for x in v)
 
     if isinstance(payload, Mapping):
-        return all(isinstance(v, list) and v for v in payload.values())
+        return all(
+            isinstance(k, str)
+            and k.strip()
+            and isinstance(v, list)
+            and v
+            and all(isinstance(x, str) for x in v)
+            for k, v in payload.items()
+        )
     if not isinstance(payload, list):
         return False
     if payload and all(isinstance(c, Mapping) for c in payload):
@@ -2757,15 +2810,18 @@ def _logged_views(payload: Any, salt: str) -> list[list[_Ids]]:
     ) -> _Ids | None:
         # A candidate of no key (``{}``: a record showing no identity) is
         # one, kept as the running process keeps it; one not shaped as a
-        # candidate is none, never read as that one.
+        # candidate is none, never read as that one, nor is an empty key, nor
+        # a key or value no ``str`` is (``null`` read as ``"None"``).
         if not isinstance(c, Mapping) or not all(
-            isinstance(v, list) and v for v in c.values()
+            isinstance(k, str)
+            and k.strip()
+            and isinstance(v, list)
+            and v
+            and all(isinstance(x, str) for x in v)
+            for k, v in c.items()
         ):
             return None
-        return {
-            key(str(k)): frozenset(value(str(k), str(x)) for x in v)
-            for k, v in c.items()
-        }
+        return {key(k): frozenset(value(k, x) for x in v) for k, v in c.items()}
 
     def digest(k: str) -> str:
         return _key_digest(salt, k)
@@ -5239,10 +5295,15 @@ class TransducerV3Hooks:
             tuple(str(x) for x in m)
             for m in listed("contradicted_writes", lambda m: _is_locator(m, 5))[0]
         }
+        restored: set[tuple[str, ...]] = set()
         for w in ep.writes:
             at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
+            restored.add(tuple(str(x) for x in at))
             if tuple(str(x) for x in at) in marked:
                 w.contradicted, w.read_back, w.confirmed = True, False, False
+        # One naming no write restored (commit ``7`` of two) stood against
+        # one, which is not known: every write contradicted.
+        broken = broken or not marked <= restored
         # Each value it showed there as its digest, in its own view (one
         # before any this process shows: :func:`_restored_views`), so two
         # values that differed never restore as one echoing the other
@@ -5252,11 +5313,25 @@ class TransducerV3Hooks:
         digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
 
         def value(m: Any) -> bool:
-            # A label, a place and a digest, then the view it was shown in.
-            return isinstance(m, list) and texts(m[0:-1], 3) and _is_index(m[-1])
+            # A label, a place and a digest, then the view it was shown in:
+            # a label or a place, never neither (none is logged so).
+            return (
+                isinstance(m, list)
+                and texts(m[0:-1], 3)
+                and _is_index(m[-1])
+                and (m[0], m[1]) != ("", "")
+            )
 
+        places = listed(
+            "contradicted_fields", lambda m: texts(m, 2) and (m[0], m[1]) != ("", "")
+        )[0]
         values, whole = listed("contradicted_values", value)
-        if not whole:
+        # A value at a place no field names (``["", ""]`` for ``Mode``) stood
+        # against a write, which is not known: every write contradicted,
+        # never the value dropped.
+        at_fields = {(m[0], m[1]) for m in places}
+        if not whole or any((m[0], m[1]) not in at_fields for m in values):
+            broken = True
             values = []
         views = _restored_views(m[3] for m in values)
         for m in values:
@@ -5271,7 +5346,7 @@ class TransducerV3Hooks:
             digests.setdefault(at, []).append((marker, views[m[3]]))
         ep.reopened_fields = [
             (m[0], m[1], v, view)
-            for m in listed("contradicted_fields", lambda m: texts(m, 2))[0]
+            for m in places
             for v, view in digests.get((m[0], m[1]), [(_RestoredDigest(), 0)])
         ]
         # An older WAL logged what the record showed, values and all
