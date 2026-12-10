@@ -601,20 +601,25 @@ class CheckpointStore:
         and without blocking."""
         from openadapt_flow.private_file import read_regular_file
 
-        with self._at(path) as handle:
-            if handle is None:
-                try:
+        try:
+            # An absent directory on the way (a fresh run's approval history)
+            # holds no record: None, as for an absent file.
+            with self._at(path) as handle:
+                if handle is None:
                     os.lstat(path)
-                except FileNotFoundError:
-                    return None
-                return read_regular_file(path)
-            try:
+                    return read_regular_file(path)
                 return read_regular_file(Path(path.name), dir_fd=handle)
-            except FileNotFoundError:
-                return None
+        except FileNotFoundError:
+            return None
 
     def _remove(self, path: Path, *, files_only: bool = True) -> None:
         """Remove ``path`` if it is there (a regular file only, by default)."""
+        try:
+            self._remove_present(path, files_only=files_only)
+        except FileNotFoundError:
+            return  # nothing there, nor a directory on the way to it
+
+    def _remove_present(self, path: Path, *, files_only: bool) -> None:
         with self._at(path) as handle:
             if handle is None:
                 if path.is_file() if files_only else path.exists():

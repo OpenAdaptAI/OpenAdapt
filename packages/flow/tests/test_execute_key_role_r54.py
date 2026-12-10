@@ -114,7 +114,10 @@ def test_the_resume_promotes_before_it_consumes_the_pause(tmp_path, home):
     assert not candidate.exists()
     # Unsigned until the ledger projection settles (R55).
     assert _refusals(run, home) == ("settlement_pending", "settlement_pending")
-    receipt_record.settle_resumed_report(run)
+    receipt_record.settle_resumed_report(
+        run,
+        report_sha256=receipt_record._sha256_tag((run / "report.json").read_bytes()),
+    )
     receipt_record.write_receipt_record(run, home=home)
     offline_seal.seal_run(run, home=home)
     digest = __import__("hashlib").sha256((run / "report.json").read_bytes())
@@ -329,8 +332,8 @@ def test_a_run_replaced_before_the_hold_refuses(tmp_path, monkeypatch):
     moved: list[Path] = []
 
     @contextlib.contextmanager
-    def take(path: Path):
-        with original(path):
+    def take(path: Path, sealed: bool):
+        with original(path, sealed):
             moved.append(_swap(path))
             yield
 

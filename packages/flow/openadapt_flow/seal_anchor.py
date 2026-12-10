@@ -511,10 +511,15 @@ def load_anchor(seal_path: Path) -> Optional[dict[str, Any]]:
 
 
 def _load_anchor_file(path: Path) -> Optional[dict[str, Any]]:
+    """The anchor file at ``path``: through its sealed set in an encrypted
+    run, else a regular file only, opened without following a link or
+    blocking (a FIFO there never stalls a reader holding the run's lock);
+    anything else there is unreadable."""
     from openadapt_flow.offline_seal import loads_strict
+    from openadapt_flow.receipt_record import read_in_run
 
     try:
-        data = loads_strict(path.read_text(encoding="utf-8"))
+        data = loads_strict(read_in_run(path).decode("utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -605,15 +610,14 @@ def submit_hashedrekord(
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Publish ``payload`` as ``path`` whole, owner-only, through the handle
-    a receipt lock holds on its directory when this thread holds one."""
-    from openadapt_flow.private_file import write_private_atomically
-    from openadapt_flow.receipt_record import held_directory
+    """Publish ``payload`` as ``path`` whole, owner-only
+    (:func:`~.receipt_record.publish_file`): inside the run's sealed set
+    when it is encrypted, so the run stays verifiable, else through the
+    handle a receipt lock holds on its directory when this thread holds one."""
+    from openadapt_flow.receipt_record import publish_file
 
     data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    write_private_atomically(
-        path.parent, path.name, data, dir_fd=held_directory(path.parent)
-    )
+    publish_file(path, data)
 
 
 def _anchor_artifact(

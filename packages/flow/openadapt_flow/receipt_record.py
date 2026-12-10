@@ -711,18 +711,11 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     attended rejection) saves that report under the same hold."""
     from openadapt_flow import sealed_set
 
-    # A run this thread holds is found by the name given before that name is
-    # resolved: a held name turned into a link to another run refuses here,
-    # never resolved to (and locked as) that other run.
+    # A run this thread holds is found by what the name given reaches on
+    # disk (its device and inode, the kernel resolving every link and
+    # ``..`` in turn), never by a lexical spelling; a name a hold was taken
+    # by that now reaches another directory refuses (``run_replaced``).
     entry = _reentered(Path(run_dir))
-    if entry is None:
-        sealed_set.sealed_root(Path(run_dir) / LOCK_FILE)  # before any resolution
-        pinned = Path(os.path.realpath(os.fspath(run_dir)))
-        key = _run_identity(pinned)
-        held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
-        entry = held.get(key) or _held_at(pinned)
-        if entry is not None:
-            _check_pinned(entry[1], entry[2])  # nothing read by a name that left
     if entry is not None:
         entry[0] += 1
         try:
@@ -730,31 +723,75 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
         finally:
             entry[0] -= 1
         return
-    # Sealed or plaintext is decided once, here, and every locked write reads
-    # it from the hold: a name switched between a sealed run and a plaintext
-    # directory meanwhile never picks how bytes are written through the
-    # handle on the run held.
+    sealed_set.sealed_root(Path(run_dir) / LOCK_FILE)  # before any resolution
+    pinned = Path(os.path.realpath(os.fspath(run_dir)))
+    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
+    # Sealed or plaintext is decided once, on the directory the handle
+    # holds, and the lock is chosen by it: a name switched between a sealed
+    # run and a plaintext directory meanwhile refuses, and every locked
+    # write reads the mode from the hold, never re-classified.
+    with _pin_directory(pinned) as handle:
+        sealed = _classify_pinned(pinned, handle)
+        with _take_receipt_lock(pinned, sealed):
+            if _classify_pinned(pinned, handle) != sealed:
+                raise ReceiptRecordError(
+                    "run_replaced", f"{pinned} changed sealed or plaintext"
+                )
+            key = _run_identity(pinned, handle)
+            held[key] = [1, pinned, handle, sealed, {_spelling(Path(run_dir))}]
+            try:
+                yield pinned
+            finally:
+                del held[key]
+
+
+def _spelling(given: Path) -> str:
+    """``given`` as the caller spelled it, made absolute but never collapsed
+    (``link/..`` is not ``.`` when ``link`` is a link)."""
+    raw = os.fspath(given)
+    return os.path.normcase(
+        raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
+    )
+
+
+def _classify_pinned(pinned: Path, handle: Optional[int]) -> bool:
+    """Whether the run the handle holds is written through a sealed set,
+    classified by its name and checked, before and after, to be about that
+    very directory (``run_replaced`` once the name is another)."""
+    from openadapt_flow import sealed_set
+
+    _check_pinned(pinned, handle)
     sealed = sealed_set.is_sealed_path(pinned) or bool(sealed_set.active_writer(pinned))
-    with _pin_directory(pinned) as handle, _take_receipt_lock(pinned):
-        held[key] = [1, pinned, handle, sealed]
-        try:
-            _check_pinned(pinned, handle)
-            yield pinned
-        finally:
-            del held[key]
+    _check_pinned(pinned, handle)
+    return sealed
 
 
 def _reentered(given: Path) -> Optional[list[Any]]:
-    """This thread's hold on the run ``given`` names, found with its parent
-    resolved but its last name kept (a link there is never followed to find
-    the hold), checked to still be the directory the hold pinned
-    (``run_replaced`` once it is another, a link to a sibling included)."""
-    raw = os.path.abspath(os.fspath(given))
-    kept = Path(os.path.realpath(os.path.dirname(raw))) / os.path.basename(raw)
-    entry = _held_at(kept) or _held_at(Path(raw))
-    if entry is not None:
-        _check_pinned(Path(raw), entry[2])
-    return entry
+    """This thread's hold on the directory ``given`` reaches on disk (its
+    device and inode, matched against each hold's open handle), else None.
+    A name a hold was taken by, or the run it pinned, that now reaches
+    another directory (a parent or the run retargeted, the run renamed
+    away) refuses (``run_replaced``), never locked as that other run."""
+    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
+    if not held:
+        return None
+    try:
+        found: Optional[os.stat_result] = os.stat(given)
+    except OSError:
+        found = None
+    for entry in held.values():
+        if found is not None and _run_identity(entry[1], entry[2]) == (
+            found.st_dev,
+            found.st_ino,
+        ):
+            return entry
+    spelling = _spelling(given)
+    for entry in held.values():
+        if spelling in entry[4] or spelling == _spelling(entry[1]):
+            raise ReceiptRecordError(
+                "run_replaced", f"{given} is no longer the run directory locked"
+            )
+    return None
 
 
 def _held_at(pinned: Path) -> Optional[list[Any]]:
@@ -872,25 +909,26 @@ def unlink_in_run(path: Path) -> None:
         pass
 
 
-def _run_identity(run: Path) -> Any:
-    """``run``'s device and inode while it exists, else its case-folded
-    path."""
+def _run_identity(run: Path, handle: Optional[int] = None) -> Any:
+    """``run``'s device and inode (through ``handle`` when given) while it
+    exists, else its case-folded path."""
     try:
-        found = os.stat(run)
+        found = os.stat(run) if handle is None else os.fstat(handle)
     except OSError:
         return os.path.normcase(os.fspath(run))
     return (found.st_dev, found.st_ino)
 
 
 @contextmanager
-def _take_receipt_lock(run: Path) -> Iterator[None]:
+def _take_receipt_lock(run: Path, sealed: bool) -> Iterator[None]:
     from openadapt_flow import sealed_set
     from openadapt_flow.sealed_maintenance import file_lock, mutation_lock
 
     # An encrypted run's writes go through its sealed writer, which takes the
     # set's own lock per write: receipts serialize on the side lock alone. A
     # plaintext run's is taken with it (whose directory lock is POSIX only).
-    if sealed_set.is_sealed_path(run) or sealed_set.active_writer(run):
+    # ``sealed`` is the hold's own classification, never taken again here.
+    if sealed:
         with sealed_set.side_lock(run, "receipt"):
             yield
         return
@@ -951,7 +989,11 @@ SETTLEMENT_BARRIER = ".settlement.pending"
 
 
 def publish_resumed_report(
-    run: Path, candidate: Path, complete: Callable[[Path], None]
+    run: Path,
+    candidate: Path,
+    complete: Callable[[Path], None],
+    *,
+    attempt: Optional[str] = None,
 ) -> None:
     """Settle a durable resume: raise its :data:`SETTLEMENT_BARRIER`, install
     its terminal ``candidate`` as ``report.json`` (:func:`promote_report`),
@@ -961,24 +1003,108 @@ def publish_resumed_report(
     between the two; a crash between them leaves the pause, which refuses
     signing (``restartable_run``). The barrier stays (refusing signing,
     ``settlement_pending``) after a failed commit or a crash, until
-    :func:`settle_resumed_report` lowers it."""
+    :func:`settle_resumed_report` lowers it. It names the run held (device
+    and inode), the continuation ``attempt`` (bound later by
+    :func:`rebind_settlement` when not known here) and the SHA-256 of the
+    report installed, so it is lowered only for that report."""
     with receipt_lock(run) as pinned:
-        publish_file(pinned / SETTLEMENT_BARRIER, b"{}\n")
+        digest = _sha256_tag(read_in_run(pinned / candidate.name))
+        publish_file(pinned / SETTLEMENT_BARRIER, _barrier(pinned, attempt, digest))
         promote_report(pinned, candidate)
         complete(pinned)
 
 
-def settle_resumed_report(run: Path) -> None:
+def _sha256_tag(raw: bytes) -> str:
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _barrier(pinned: Path, attempt: Optional[str], report_sha256: str) -> bytes:
+    """A settlement barrier's bytes: the run held, its attempt, its report."""
+    run = list(_run_identity(pinned, held_directory(pinned)))
+    record = {"run": run, "attempt": attempt, "report_sha256": report_sha256}
+    return (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _check_settlement(
+    pinned: Path, attempts: Sequence[Optional[str]], report_sha256: str, now: str
+) -> None:
+    """Refuse (``settlement_mismatch``) unless the held run's barrier names
+    this run (device and inode), one of ``attempts`` and ``report_sha256``,
+    and ``report.json`` is now the report whose digest is ``now``: a report
+    saved meanwhile by another writer is never settled as this one."""
+    try:
+        record = json.loads(read_in_run(pinned / SETTLEMENT_BARRIER))
+        report = _sha256_tag(read_in_run(pinned / "report.json"))
+    except (OSError, ValueError) as exc:
+        raise ReceiptRecordError("settlement_mismatch", str(exc)) from exc
+    held = list(_run_identity(pinned, held_directory(pinned)))
+    if (
+        not isinstance(record, dict)
+        or record.get("run") != held
+        or record.get("attempt") not in attempts
+        or record.get("report_sha256") != report_sha256
+        or report != now
+    ):
+        raise ReceiptRecordError(
+            "settlement_mismatch",
+            "the settlement barrier or report.json is not the report settled",
+        )
+
+
+def rebind_settlement(
+    run: Path,
+    *,
+    attempt: str,
+    report_sha256: str,
+    previous_sha256: Optional[str] = None,
+) -> None:
+    """Bind a raised :data:`SETTLEMENT_BARRIER` to its continuation
+    ``attempt`` (once the terminal commit names it), or, with
+    ``previous_sha256``, move it from that report to its fail-closed
+    ``FAILED`` correction ``report_sha256``, which must be ``report.json``
+    now (``settlement_mismatch`` otherwise; the barrier is kept)."""
+    with receipt_lock(run) as pinned:
+        _check_settlement(
+            pinned, (None, attempt), previous_sha256 or report_sha256, report_sha256
+        )
+        publish_file(
+            pinned / SETTLEMENT_BARRIER, _barrier(pinned, attempt, report_sha256)
+        )
+
+
+def settle_resumed_report(
+    run: Path, *, report_sha256: str, attempt: Optional[str] = None
+) -> None:
     """Lower a durable resume's :data:`SETTLEMENT_BARRIER` (under
     :func:`receipt_lock`) once its pause is consumed and its final report's
-    ledger projection or fail-closed correction is bound."""
+    ledger projection or fail-closed correction is bound: only when the
+    barrier names the run held, ``attempt`` and ``report_sha256``, and
+    ``report.json`` is still that report (``settlement_mismatch`` otherwise,
+    the barrier kept and signing still refused)."""
     from openadapt_flow import sealed_set
 
     with receipt_lock(run) as pinned:
+        _check_settlement(pinned, (attempt,), report_sha256, report_sha256)
         if held_sealed(pinned):
             sealed_set.unlink(pinned / SETTLEMENT_BARRIER, missing_ok=True)
         else:
             unlink_in_run(pinned / SETTLEMENT_BARRIER)
+
+
+def read_in_run(path: Path) -> bytes:
+    """``path``, a file of a run, read through its sealed set when the run
+    is encrypted (as the hold bound it), else from a regular file only,
+    without following a link or blocking, through the handle
+    :func:`receipt_lock` holds on the run when this thread holds it."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.private_file import read_regular_file
+
+    if held_sealed(path.parent):
+        return sealed_set.read_bytes(path)
+    handle = held_directory(path.parent)
+    if handle is None:
+        return read_regular_file(path)
+    return read_regular_file(Path(path.name), dir_fd=handle)
 
 
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
@@ -1716,6 +1842,7 @@ def after_run_notes(
     include_receipt: bool = True,
     demo: bool = False,
     expected_report_sha256: Optional[str] = None,
+    written_here: bool = False,
 ) -> list[str]:
     """Return the legacy Seal note and, when requested, the signed receipt note.
 
@@ -1724,7 +1851,9 @@ def after_run_notes(
     not written (nor opened); the receipt carries the demo key. Nor does
     :func:`openadapt_flow.offline_seal.seal_run` write it over such a report
     or one whose receipt another key signed. ``expected_report_sha256``: the
-    Seal covers only those exact report bytes (see ``seal_run``).
+    Seal covers only those exact report bytes, with ``written_here`` only as
+    written by this invocation in the folder the Seal's hold pins (see
+    ``seal_run``).
     """
     from openadapt_flow.offline_seal import ManifestUnreadable, seal_after_run
 
@@ -1744,7 +1873,11 @@ def after_run_notes(
     notes = []
     if not demo:
         notes.append(
-            seal_after_run(folder, expected_report_sha256=expected_report_sha256)
+            seal_after_run(
+                folder,
+                expected_report_sha256=expected_report_sha256,
+                written_here=written_here,
+            )
         )
     if include_receipt:
         notes.append(receipt_after_run(folder, synthetic=demo))
@@ -1757,8 +1890,10 @@ def post_command_notes(args: Any) -> list[str]:
     Only over report bytes this process wrote (:mod:`openadapt_flow.report_writes`):
     a command refused before it dispatched anything wrote none, so it never
     signs a report another process wrote into the same folder meanwhile. The
-    Seal is bound to the digest checked here, so a report replaced after this
-    check is never sealed. ``--demo-app`` never gets the Seal key, refused or not.
+    Seal is bound to the digest checked here, and checked again under its
+    hold to be this invocation's in the directory held, so a report or
+    folder replaced after this check (byte-identical bytes in another
+    directory included) is never sealed. ``--demo-app`` never gets the Seal key, refused or not.
     """
     from openadapt_flow import report_writes
 
@@ -1777,6 +1912,7 @@ def post_command_notes(args: Any) -> list[str]:
         include_receipt=False,
         demo=demo,
         expected_report_sha256=hashlib.sha256(raw).hexdigest(),
+        written_here=True,
     )
 
 
@@ -1931,6 +2067,7 @@ def _with_anchor(
 
     from openadapt_types import receipt as r
 
+    from openadapt_flow.offline_seal import sealed_set_is_file
     from openadapt_flow.seal_anchor import (
         anchor_path,
         load_anchor,
@@ -1938,7 +2075,7 @@ def _with_anchor(
     )
 
     path = anchor_path(run_dir / RECEIPT_FILE)
-    if not path.is_file():
+    if not sealed_set_is_file(path):  # in an encrypted run, inside its set
         return result
     anchor = load_anchor(run_dir / RECEIPT_FILE)
     for check in result.signers:

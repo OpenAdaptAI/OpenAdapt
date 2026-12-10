@@ -630,6 +630,7 @@ def seal_run(
     allow_unredacted: bool = False,
     expected_report_sha256: Optional[str] = None,
     signer_factory: Optional[Callable[[], "SealSigner"]] = None,
+    written_here: bool = False,
 ) -> LocalSealV1:
     """Write ``run_dir/seal.json`` over the exact bytes of ``report.json``.
 
@@ -650,6 +651,10 @@ def seal_run(
     app: only the demo key signs those. ``expected_report_sha256``: the bytes
     read here must be exactly those (``report_changed`` otherwise), so a report
     another process replaced after the caller checked it is never sealed.
+    ``written_here``: those bytes must also be ones this invocation wrote in
+    the very directory the lock holds (:mod:`~.report_writes`, by device and
+    inode), checked under the hold (``report_changed`` otherwise), so a
+    folder swapped in with byte-identical report bytes is never sealed.
     ``signer_factory`` opens the key only once the run is known to be
     sealable by it (``signer`` given wins), so a refused run never opens or
     makes one. A durable manifest that can't be read refuses
@@ -676,6 +681,12 @@ def seal_run(
         if raw != before[0]:
             raise LocalSealError(
                 "report_changed", "report.json changed while waiting for the run"
+            )
+        from openadapt_flow import report_writes
+
+        if written_here and not report_writes.written_here(pinned, raw):
+            raise LocalSealError(
+                "report_changed", "report.json is not in the folder this run wrote"
             )
         return _seal_locked(
             pinned,
@@ -810,9 +821,10 @@ def _seal_locked(
             raise LocalSealError(
                 "already_sealed", "seal.json names another authorization"
             )
+        from openadapt_flow import sealed_set
         from openadapt_flow.seal_anchor import anchor_path
 
-        if anchor_path(seal_path).exists():
+        if sealed_set.exists(anchor_path(seal_path)):  # inside an encrypted set
             raise LocalSealError(
                 "already_anchored", "an anchored Seal is public and is never replaced"
             )
@@ -1075,11 +1087,12 @@ def seal_after_run(
     env: Optional[Mapping[str, str]] = None,
     *,
     expected_report_sha256: Optional[str] = None,
+    written_here: bool = False,
 ) -> Optional[str]:
     """CLI hook: seal a finished run by default. Never raises, never changes the exit code.
 
     Returns a one-line status for stderr, or ``None`` when there is nothing to do.
-    ``expected_report_sha256`` goes to :func:`seal_run`.
+    ``expected_report_sha256`` and ``written_here`` go to :func:`seal_run`.
     """
     if run_dir is None or not mode_enabled(env):
         return None
@@ -1095,6 +1108,7 @@ def seal_after_run(
             home=home,
             signer_factory=lambda: signer_for(home, env=env),
             expected_report_sha256=expected_report_sha256,
+            written_here=written_here,
         )
     except LocalSealError as exc:
         if exc.code in ("synthetic_run", "receipt_signed_elsewhere"):

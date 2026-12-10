@@ -667,6 +667,12 @@ class ContinuationCoordinator:
                     }
                 )
             )
+        from openadapt_flow.receipt_record import rebind_settlement
+
+        # The barrier now names this attempt: only it lowers the barrier.
+        rebind_settlement(
+            self.run_dir, attempt=token.attempt_id, report_sha256=report_sha256
+        )
 
     def settle_terminal_projection(
         self, token: ContinuationToken, *, report_sha256: str
@@ -693,8 +699,11 @@ class ContinuationCoordinator:
             raise ContinuationBusy(str(exc)) from exc
         from openadapt_flow.receipt_record import settle_resumed_report
 
-        # Completed and projected: only now is report.json signable.
-        settle_resumed_report(self.run_dir)
+        # Completed and projected: only now is report.json signable, and only
+        # while it is still the report this attempt projected.
+        settle_resumed_report(
+            self.run_dir, report_sha256=report_sha256, attempt=token.attempt_id
+        )
 
     def correct_terminal_projection_failure(
         self,
@@ -727,6 +736,19 @@ class ContinuationCoordinator:
         corrected_report_sha256 = (
             "sha256:" + hashlib.sha256(corrected_report_json).hexdigest()
         )
+        from openadapt_flow.receipt_record import (
+            rebind_settlement,
+            settle_resumed_report,
+        )
+
+        # The barrier follows the correction (report.json must be it now)
+        # before the correction is bound; it is lowered only for it.
+        rebind_settlement(
+            self.run_dir,
+            attempt=token.attempt_id,
+            report_sha256=corrected_report_sha256,
+            previous_sha256=original_report_sha256,
+        )
         try:
             self.authority.correct_terminal_projection_failure(
                 manifest,
@@ -736,10 +758,12 @@ class ContinuationCoordinator:
             )
         except (OSError, StateDiverged) as exc:
             raise ContinuationBusy(str(exc)) from exc
-        from openadapt_flow.receipt_record import settle_resumed_report
-
         # Completed and its fail-closed correction bound: only now signable.
-        settle_resumed_report(self.run_dir)
+        settle_resumed_report(
+            self.run_dir,
+            report_sha256=corrected_report_sha256,
+            attempt=token.attempt_id,
+        )
         return corrected_report_sha256
 
     def release(self, token: ContinuationToken) -> None:

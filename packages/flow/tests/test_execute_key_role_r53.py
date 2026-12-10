@@ -254,8 +254,8 @@ def _retarget_on_lock(monkeypatch, alias: Path, second: Path) -> None:
     original = receipt_record._take_receipt_lock
 
     @contextlib.contextmanager
-    def take(run: Path):
-        with original(run):
+    def take(run: Path, sealed: bool):
+        with original(run, sealed):
             alias.unlink()
             alias.symlink_to(second, target_is_directory=True)
             yield

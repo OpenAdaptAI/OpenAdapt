@@ -173,9 +173,24 @@ def run_lock_path(run_dir: Path | str, purpose: str) -> Path:
     A run inside an enclosing sealed set (a run of a sealed bundle) has its
     lock beside the outermost such set instead, named by the run's device
     and inode: a lock file in the enclosing set would be a file its index
-    doesn't record, and fail its verification."""
+    doesn't record, and fail its verification.
+
+    A run whose outermost sealed set (itself included) is rooted at a volume
+    (``/``, ``D:\\``, a UNC share) has no directory beside that set to hold
+    a lock every process finds: it refuses
+    (:class:`~.sealed_set.SealedSetError`) before any lock is made, never
+    one inside the set nor one under a process's own temporary directory
+    (a service and a CLI with different ``TMP`` would take two)."""
+    from openadapt_flow import sealed_set
+
     real = Path(os.path.realpath(os.fspath(run_dir)))
     outer = _outermost_enclosing_set(real)
+    if outer is None and real.parent == real:
+        outer = real  # a volume root: nothing beside it, sealed or not
+    if outer is not None and outer.parent == outer:
+        raise sealed_set.SealedSetError(
+            f"no run lock outside the volume-root sealed set {outer} for {real}"
+        )
     if outer is None:
         return real.parent / f".{real.name}.{purpose}.lock"
     try:
@@ -184,39 +199,7 @@ def run_lock_path(run_dir: Path | str, purpose: str) -> Path:
     except OSError:
         identity = os.fsencode(os.path.normcase(os.fspath(real)))
     digest = hashlib.sha256(identity).hexdigest()[:32]
-    if outer.parent == outer:
-        # A set rooted at a volume (``/``, ``D:\``, a UNC share) has no
-        # directory beside it: the lock goes in a private per-user directory
-        # outside every sealed set, or nowhere.
-        return _external_lock_dir() / f"{digest}.{purpose}.lock"
     return outer.parent / f".{outer.name}.{digest}.{purpose}.lock"
-
-
-def _external_lock_dir() -> Path:
-    """This user's private run-lock directory under the temporary directory,
-    refused (:class:`~.sealed_set.SealedSetError`) when it lies in a sealed
-    set, is a link or another user's."""
-    from openadapt_flow import sealed_set
-
-    owner = os.getuid() if hasattr(os, "getuid") else os.environ.get("USERNAME", "")
-    base = Path(os.path.realpath(tempfile.gettempdir()))
-    directory = base / f"openadapt-run-locks-{owner}"
-    if _outermost_enclosing_set(directory / "lock") is not None or (
-        sealed_set.is_sealed_path(directory)
-    ):
-        raise sealed_set.SealedSetError(
-            f"no run lock outside a sealed set: {directory} lies in one"
-        )
-    try:
-        os.mkdir(directory, 0o700)
-    except FileExistsError:
-        pass
-    found = os.lstat(directory)
-    if not stat.S_ISDIR(found.st_mode) or (
-        hasattr(os, "getuid") and found.st_uid != os.getuid()
-    ):
-        raise sealed_set.SealedSetError(f"{directory} is no private lock directory")
-    return directory
 
 
 def _outermost_enclosing_set(real: Path) -> Path | None:

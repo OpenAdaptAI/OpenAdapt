@@ -7,6 +7,7 @@ import errno
 import os
 import stat
 from pathlib import Path
+from typing import Any
 
 
 def open_binary(
@@ -163,14 +164,9 @@ def _private_security_attributes() -> object:
     Refused (:class:`PrivateFileError`) when it can't be built."""
     try:
         import ntsecuritycon
-        import win32api
-        import win32con
         import win32security
 
-        token = win32security.OpenProcessToken(
-            win32api.GetCurrentProcess(), win32con.TOKEN_QUERY
-        )
-        user = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        user = _current_user_sid()
         dacl = win32security.ACL()
         dacl.AddAccessAllowedAce(
             win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, user
@@ -191,7 +187,103 @@ def _private_security_attributes() -> object:
         ) from exc
 
 
+def _current_user_sid() -> Any:
+    """The current process user's SID (Windows)."""
+    import win32api
+    import win32con
+    import win32security
+
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_QUERY
+    )
+    return win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+
+
+#: ``GetVolumeInformationByHandleW``: the volume keeps the ACLs given.
+_FILE_PERSISTENT_ACLS = 0x8
+
+
+def _volume_persists_acls(descriptor: int) -> bool:
+    """Whether the volume of the open file ``descriptor`` keeps security
+    descriptors (FAT and exFAT drop them silently)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    handle = msvcrt.get_osfhandle(descriptor)  # type: ignore[attr-defined]
+    flags = wintypes.DWORD(0)
+    kernel32 = getattr(ctypes, "windll").kernel32
+    ok = kernel32.GetVolumeInformationByHandleW(
+        wintypes.HANDLE(handle), None, 0, None, None, ctypes.byref(flags), None, 0
+    )
+    return bool(ok) and bool(flags.value & _FILE_PERSISTENT_ACLS)
+
+
+def _handle_dacl(descriptor: int) -> tuple[bool, list[tuple[int, Any]]]:
+    """The open file ``descriptor``'s effective DACL as Windows reports it:
+    whether it is protected (no inherited ACE) and each ACE's type and SID
+    (no DACL at all is unprotected and grants everyone)."""
+    import msvcrt
+
+    import win32security
+
+    found = win32security.GetSecurityInfo(
+        msvcrt.get_osfhandle(descriptor),  # type: ignore[attr-defined]
+        win32security.SE_FILE_OBJECT,
+        win32security.DACL_SECURITY_INFORMATION,
+    )
+    control, _revision = found.GetSecurityDescriptorControl()
+    dacl = found.GetSecurityDescriptorDacl()
+    if dacl is None:
+        return False, []
+    aces = [dacl.GetAce(index) for index in range(dacl.GetAceCount())]
+    protected = bool(control & win32security.SE_DACL_PROTECTED)
+    return protected, [(ace[0][0], ace[2]) for ace in aces]
+
+
+#: ``ACCESS_ALLOWED_ACE_TYPE``.
+_ACCESS_ALLOWED = 0
+
+
+def _require_owner_only(descriptor: int, path: str) -> None:
+    """Refuse (:class:`PrivateFileError`) unless the file just made is
+    private as Windows now enforces it: its volume keeps ACLs, and its
+    effective DACL is protected and allows the current user alone."""
+    try:
+        persists = _volume_persists_acls(descriptor)
+        protected, aces = _handle_dacl(descriptor) if persists else (False, [])
+        user = _current_user_sid()
+    except Exception as exc:  # noqa: BLE001 - unverifiable: not private
+        raise PrivateFileError(
+            errno.EACCES, f"cannot check {path} is owner-only: {exc}"
+        ) from exc
+    if not persists:
+        raise PrivateFileError(errno.EACCES, f"{path}: the volume keeps no ACLs")
+    if (
+        not protected
+        or not aces
+        or any(kind != _ACCESS_ALLOWED or sid != user for kind, sid in aces)
+    ):
+        raise PrivateFileError(errno.EACCES, f"{path}: its DACL is not owner-only")
+
+
 def _create_new_windows(path: str, attributes: object) -> int:
+    """Make ``path`` new with ``attributes`` (:func:`_open_new_windows`)
+    and give a raw-byte descriptor for writing it, once Windows reports it
+    owner-only (:func:`_require_owner_only`); else, before a byte is
+    written, it is closed and removed (:class:`PrivateFileError`)."""
+    descriptor = _open_new_windows(path, attributes)
+    try:
+        _require_owner_only(descriptor, path)
+    except BaseException:
+        os.close(descriptor)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return descriptor
+
+
+def _open_new_windows(path: str, attributes: object) -> int:
     """Make ``path`` new (``CREATE_NEW``, never through a reparse point)
     with ``attributes`` and give a raw-byte descriptor for writing it."""
     import msvcrt

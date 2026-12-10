@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -208,16 +209,14 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> None:
     original, and so is an entry that is no regular file (a link is
     replaced itself, never written through); another complete report is
     refused (``backup_mismatch``), neither overwritten nor left as the only
-    backup. On a later attach the first one's backup is kept (an empty one,
+    backup, and so is a regular file that can't be read (``backup_unreadable``,
+    kept untouched). On a later attach the first one's backup is kept (an empty one,
     which holds no report, is replaced)."""
     from openadapt_flow.receipt_record import publish_file
 
     if publish_file(path, data, overwrite=False):
         return
-    try:
-        existing: Optional[bytes] = _existing_backup(path)
-    except OSError:
-        existing = None  # a link, FIFO or the like: no backup, never followed
+    existing = _existing_backup(path)
     if existing == data:
         return
     if not first:
@@ -236,19 +235,32 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> None:
     )
 
 
-def _existing_backup(path: Path) -> bytes:
-    """The backup at ``path``: a regular file only, read without following a
-    link or blocking, through its sealed set or the run's held handle."""
-    from openadapt_flow import sealed_set
-    from openadapt_flow.private_file import read_regular_file
-    from openadapt_flow.receipt_record import held_directory, held_sealed
+def _existing_backup(path: Path) -> Optional[bytes]:
+    """The backup at ``path``, read without following a link or blocking,
+    through its sealed set or the run's held handle; None when the entry
+    there is no regular file (a link, FIFO or the like: no backup, never
+    followed). A regular file that can't be read (mode ``000``, an I/O
+    error) is a backup this attach can't check: it refuses
+    (``backup_unreadable``) and leaves it untouched."""
+    from openadapt_flow.receipt_record import held_directory, held_sealed, read_in_run
 
-    if held_sealed(path.parent):
-        return sealed_set.read_bytes(path)
-    handle = held_directory(path.parent)
-    if handle is None:
-        return read_regular_file(path)
-    return read_regular_file(Path(path.name), dir_fd=handle)
+    if not held_sealed(path.parent):
+        handle = held_directory(path.parent)
+        try:
+            if handle is None:
+                found = os.lstat(path)
+            else:
+                found = os.stat(path.name, dir_fd=handle, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise CloudSealError("backup_unreadable", str(exc)) from exc
+        if not stat.S_ISREG(found.st_mode):
+            return None
+    try:
+        return read_in_run(path)
+    except OSError as exc:
+        raise CloudSealError("backup_unreadable", f"{path.name}: {exc}") from exc
 
 
 def _complete_report(raw: bytes) -> bool:

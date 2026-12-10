@@ -17,7 +17,6 @@ import json
 import ntpath
 import os
 import shutil
-import stat
 import sys
 import threading
 import types
@@ -135,9 +134,16 @@ def test_a_failed_terminal_commit_leaves_the_run_unsigned(tmp_path, home):
 
 def test_an_encrypted_settlement_barrier_refuses(tmp_path, home, encrypted):
     run = _encrypted_run(tmp_path, "run")
+    digest = receipt_record._sha256_tag(sealed_set.read_bytes(run / "report.json"))
     sealed_set.write_bytes(run / receipt_record.SETTLEMENT_BARRIER, b"{}\n")
     assert _refusals(run, home) == ("settlement_pending", "settlement_pending")
-    receipt_record.settle_resumed_report(run)
+    with pytest.raises(receipt_record.ReceiptRecordError, match="settlement_mismatch"):
+        receipt_record.settle_resumed_report(run, report_sha256=digest)  # names none
+    with receipt_record.receipt_lock(run) as pinned:
+        barrier = receipt_record._barrier(pinned, None, digest)
+        receipt_record.publish_file(pinned / receipt_record.SETTLEMENT_BARRIER, barrier)
+    assert _refusals(run, home) == ("settlement_pending", "settlement_pending")
+    receipt_record.settle_resumed_report(run, report_sha256=digest)
     assert not sealed_set.is_file(run / receipt_record.SETTLEMENT_BARRIER)
 
 
@@ -539,9 +545,9 @@ def test_a_root_sealed_set_refuses_a_lock_inside_it(tmp_path, monkeypatch):
         sealed_maintenance.run_lock_path(tmp_path / "nested-run", "receipt")
 
 
-def test_a_drive_root_sealed_set_locks_outside_it(tmp_path, monkeypatch):
-    import tempfile
-
+def test_a_drive_root_sealed_set_refuses_any_lock(tmp_path, monkeypatch):
+    # R56: no lock under a process's own temporary directory (two processes
+    # with different TMP would take two); a drive-root set refuses.
     from openadapt_flow import sealed_maintenance
 
     run = tmp_path / "nested-run"
@@ -554,15 +560,9 @@ def test_a_drive_root_sealed_set_locks_outside_it(tmp_path, monkeypatch):
         "_outermost_enclosing_set",
         lambda found: outer if found == real else None,
     )
-    temporary = tmp_path / "tmp"
-    temporary.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
-    lock = sealed_maintenance.run_lock_path(run, "receipt")
-    assert not os.fspath(lock).startswith("D:")
-    assert lock.parent.parent == Path(os.path.realpath(temporary))
-    assert lock.parent != real.parent and real not in lock.parents
-    if os.name == "posix":
-        assert stat.S_IMODE(lock.parent.stat().st_mode) == 0o700
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_maintenance.run_lock_path(run, "receipt")
+    assert os.listdir(tmp_path) == ["nested-run"]
 
 
 # 9. P2: anchoring holds the receipt lock against redaction.
