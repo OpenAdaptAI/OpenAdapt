@@ -634,8 +634,8 @@ def _overwrites(new: SavedWrite, old: SavedWrite) -> bool:
 def _int(value: Any) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+    except (TypeError, ValueError, OverflowError):
+        return 0  # ``inf`` (``1e309`` as JSON reads it) too
 
 
 def _container_of(el: Mapping[str, Any]) -> str:
@@ -2283,6 +2283,8 @@ def _on_one_record(
     rows showing ``Zone`` the one ``Mode`` may be on confirms it, whichever
     comes first."""
     records = current_record_parts(text)
+    if not records:
+        return None  # every record history holds: none a write stands on
     memo = _Shared()
     standing = _standing(writes)
     if len(records) < 2:
@@ -2917,6 +2919,8 @@ def _control_ids(
     key: Y}]``), so a later screen of ``(A, Y)`` or ``D`` is still another
     record. ``None`` when no one record holds them all."""
     records = current_record_parts(text)
+    if not records:
+        return None  # every record history holds: none a write stands on
     memo = _Shared()
     places = []
     for w, sib in group:
@@ -5476,7 +5480,13 @@ class TransducerV3Hooks:
             # Whether this commit logged a write or control in no shape it
             # should be: its writes then not known (:attr:`V3EpisodeState.
             # unknown_write_commits`), every write contradicted too.
-            bad = not _wal_summary_known(summary)
+            # A summary logged as no map (``null``, ``[]``) is one not known
+            # too, never the empty one an older writer logged.
+            bad = rec.summary_malformed or not _wal_summary_known(summary)
+            # The latest a write it saved can have been logged: never after
+            # the save itself ran (an older writer logged no seq: ``0``).
+            ran = summary.get("executed_seq")
+            bound = _int(ran) if _is_seq(ran) else 0
             # The control it submitted on, read as a live save reads it.
             logged = {
                 "type": summary.get("type"),
@@ -5526,6 +5536,12 @@ class TransducerV3Hooks:
                     if "executed_seq" in fw
                     else _executed_seq(rec)
                 )
+                if 0 < bound < seq:
+                    # Logged after the save that wrote it ran (``3`` in the
+                    # save at ``1``): a write not known, never one sorted
+                    # after a later save's and superseding it.
+                    bad = True
+                    continue
                 entries.append((seq, rec.commit_index, rec, fw))
             if bad:
                 malformed = True
@@ -5588,7 +5604,9 @@ class TransducerV3Hooks:
         # never verified, never a form named ``['A']`` no screen shows.
         # One logged as no text or flag (``null``: :func:`_wal_summary_known`)
         # is a save not known, ambiguous too.
-        known = _wal_summary_known(summary)
+        known = _wal_summary_known(summary) and not (
+            latest is not None and latest.summary_malformed
+        )
         submitted = _wal_place(summary.get("submitted_form")) if known else None
         ep.submitted_form = submitted or ""
         if latest is not None and (

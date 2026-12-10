@@ -72,9 +72,10 @@ def test_r89_a_block_runs_past_a_nested_archived_record() -> None:
     rows = PLAIN_A.split("\n")
     owners = tf._owners(rows, tf._records(PLAIN_A)[1])
     assert owners[rows.index("  Mode: Active | History:")] == 0
-    # One at the record's indent still ends it.
+    # One at the record's indent never ends it either (R92): ``Mode:
+    # Active`` below the archived ``Y`` is ``A``'s, never left to ``B``.
     top = 'ID: A | Ref: Beta\nHistory:\n{"ID":"Y"}\nMode: Active\nID: B | Zone: Copper7'
-    assert 3 not in tf._records(top)[3].get(0, [])
+    assert tf._records(top)[3].get(0) == [3]
 
 
 def test_r89_live_ends_are_read_in_one_pass() -> None:

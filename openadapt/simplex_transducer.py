@@ -1183,9 +1183,15 @@ class SagaCommitRecord:
     evidence: dict[str, Any] = field(default_factory=dict)
     updated_at: str = field(default_factory=_utc_now_iso)
     idempotency_key: str = ""
+    #: The WAL logged this commit's summary as no map (``null``, ``[]``,
+    #: ``17``): a summary not known, its writes and save never read as the
+    #: empty one an older writer logged (:func:`~openadapt.
+    #: transducer_v3_runtime._wal_summary_known`). Kept across merges and
+    #: restarts.
+    summary_malformed: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out = {
             "run_id": self.run_id,
             "task_id": self.task_id,
             "commit_index": self.commit_index,
@@ -1195,18 +1201,24 @@ class SagaCommitRecord:
             "updated_at": self.updated_at,
             "idempotency_key": self.idempotency_key,
         }
+        if self.summary_malformed:
+            out["action_summary_malformed"] = True
+        return out
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> SagaCommitRecord:
+        summary = data.get("action_summary", {})
         return cls(
             run_id=str(data["run_id"]),
             task_id=str(data["task_id"]),
             commit_index=int(data["commit_index"]),
             state=SagaState(str(data["state"])),
-            action_summary=dict(data.get("action_summary") or {}),
+            action_summary=dict(summary) if isinstance(summary, Mapping) else {},
             evidence=dict(data.get("evidence") or {}),
             updated_at=str(data.get("updated_at") or _utc_now_iso()),
             idempotency_key=str(data.get("idempotency_key") or ""),
+            summary_malformed=not isinstance(summary, Mapping)
+            or data.get("action_summary_malformed") is True,
         )
 
 
@@ -1690,11 +1702,15 @@ class OpaqueCredentialVault:
 
 
 def _executed_seq(rec: SagaCommitRecord) -> int:
-    """When ``rec``'s commit last ran, in the order its episode's saves ran."""
-    try:
-        return int(rec.action_summary.get("executed_seq") or 0)
-    except (TypeError, ValueError):
-        return 0
+    """When ``rec``'s commit last ran, in the order its episode's saves ran.
+    A seq logged as no ``int`` from ``0`` (``1e309`` read as ``inf``,
+    ``NaN``, ``1.5``, ``"2"``) is ``0``, never an ``OverflowError``: the
+    summary is then one not known (:func:`~openadapt.transducer_v3_runtime.
+    _wal_summary_known`)."""
+    seq = rec.action_summary.get("executed_seq")
+    if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+        return seq
+    return 0
 
 
 def _latest_saved(commits: Sequence[SagaCommitRecord]) -> SagaCommitRecord | None:
@@ -1846,6 +1862,7 @@ class WriteAheadSagaLog:
                 evidence=merged_evidence,
                 updated_at=_utc_now_iso(),
                 idempotency_key=resolved_idem_key,
+                summary_malformed=existing is not None and existing.summary_malformed,
             )
             self._append_durable(rec)
             self._records[key] = rec
@@ -1944,6 +1961,7 @@ class WriteAheadSagaLog:
                 evidence=dict(existing.evidence),
                 updated_at=_utc_now_iso(),
                 idempotency_key=existing.idempotency_key,
+                summary_malformed=existing.summary_malformed,
             )
             self._append_durable(rec)
             self._records[key] = rec

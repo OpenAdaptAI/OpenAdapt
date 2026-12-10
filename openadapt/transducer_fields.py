@@ -1135,8 +1135,15 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
     # label read once, however many breaks one note holds (``X (; Type: a;
     # Type: a ...) Dose: x``), never copied.
     scan = [-1, 0, -1]
+    # The first URI not ended before the break read: breaks come in order,
+    # and so do URIs, so each URI is read once over the line, never again
+    # at every break after it.
+    ahead = iter(uris)
+    uri = next(ahead, None)
     for m in _FIELD_BREAK.finditer(line):
-        if m.start() < at or any(a <= m.start() < b for a, b in uris):
+        while uri is not None and uri[1] <= m.start():
+            uri = next(ahead, None)
+        if m.start() < at or (uri is not None and uri[0] <= m.start()):
             continue
         o = opener[m.start()] if opener else -1
         # Space before the label is none of its separators, nor the space
@@ -2107,8 +2114,10 @@ def _history_held(
 def _live_ends(rows: list[str], starts: list[int], past: Collection[int]) -> list[int]:
     """Where the block of each record line of ``starts`` (in order) may run
     to (:func:`_blocks`): the next record's line, but for one history holds
-    (``past``) nested deeper than it (``  History:`` then ``    {"ID":
-    "Y"}`` under ``ID: A``), which never ends it. Read from the last up,
+    (``past``) nested deeper than it or at its indent (``  History:`` then
+    ``    {"ID": "Y"}``, or ``History:`` then ``{"ID": "Y"}``, under ``ID:
+    A``, or ``{"ID": "Y"}`` under ``ID: A | History:``), which never ends
+    it. Read from the last up,
     each archived line kept while one shallower is asked: linear in them."""
     ends = [len(rows)] * len(starts)
     live = len(rows)  # the next record's line history holds none of
@@ -2118,7 +2127,7 @@ def _live_ends(rows: list[str], starts: list[int], past: Collection[int]) -> lis
     for i in range(len(starts) - 1, -1, -1):
         n = starts[i]
         indent = _line_place(rows[n])[0]
-        while deeper and deeper[-1][0] > indent:
+        while deeper and deeper[-1][0] >= indent:
             deeper.pop()
         ends[i] = min(live, deeper[-1][1]) if deeper else live
         if n in past:
@@ -2411,6 +2420,7 @@ def _headings(
     # Whether a line heads history by its header alone once cut
     # (:func:`_bare_history`), each read once.
     bare = _LineTest(rows, _bare_history)
+    history = _LineTest(rows, _heads_history_cut)
     for n, row in enumerate(rows):
         if not row.strip():
             continue
@@ -2418,6 +2428,11 @@ def _headings(
         while open_ and not _nests(open_[-1][:2], (indent, listed)):
             open_.pop()
         if n in found:
+            if run and run[-1] in found and not _value_line(row):
+                # A record right below another's line heading history inline
+                # that starts a field of its own (``ID: Y``) is no value of
+                # that header (:func:`without_history_fields`).
+                run = []
             mine = dict.fromkeys(reversed(run))
             for _i, _l, up, stacked, k in open_:
                 mine.update(dict.fromkeys([up, *reversed(stacked[:k])]))
@@ -2426,25 +2441,36 @@ def _headings(
             if mine:
                 out[n] = list(mine)
             run = []
-            if _heads_history_cut(row):
+            if history(n):
                 # A record's line heading history inline (``ID: A |
-                # History: | Note: x``) holds its block as one alone does.
+                # History: | Note: x``) holds its block as one alone does,
+                # and the line right below it at its indent too (``{"ID":
+                # "Y"}``), as :func:`current_fields` reads it.
                 open_.append((indent, listed, n, [], 0))
+                run = [n]
             continue
         if open_:
             inside[n] = [up for _i, _l, up, _s, _k in open_]
         if _opens_block(row):
-            if run and bare(run[-1]):
-                up = run[-1]
-                if not _nests(_line_place(rows[up]), (indent, listed)):
+            up = run[-1] if run else -1
+            if up >= 0 and history(up):
+                if _nests(_line_place(rows[up]), (indent, listed)):
+                    pass
+                elif bare(up):
                     # Its block closed here holding nothing: stacked over
                     # this one alone when this heads history too, else it
                     # holds nothing (``History:`` over ``Details:``).
                     run.pop()
                     stack = spare.pop(up, [])
                     stack.append(up)
-                    if _heads_history_cut(row):
+                    if history(n):
                         spare[n] = stack
+                elif not history(n):
+                    # One with fields before its header holds nothing here
+                    # either (``Note: x | History:`` over ``Details:``):
+                    # ``Note: x`` stays a field of the text, never history
+                    # over the rows ``Details:`` holds.
+                    run.pop()
             open_.append((indent, listed, n, run, len(run)))
             run.append(n)
         else:
@@ -2458,6 +2484,14 @@ def _headings(
         if mine
     }
     return out, owned
+
+
+def _value_line(row: str) -> bool:
+    """``row``, the next line under a label shown with no value, is that
+    label's value as :func:`without_history_fields` reads one: a JSON
+    object or array whole, else its first field when that is no field
+    itself (:func:`value_below`)."""
+    return _json_whole(row) is not None or value_below(row) is not None
 
 
 def _alone(
@@ -2646,7 +2680,8 @@ def _owners(
     Beta``, then ``  Mode: Active | History:``, is ``A``'s still, never left
     to ``B`` below as no record's): a record history holds (``heads``, the
     headings over each: :func:`_headings`) nested deeper than a plain
-    record never ends it. Read in one pass however many lines ask."""
+    record or at its indent (``{"ID": "Y"}`` under ``ID: A | History:``)
+    never ends it. Read in one pass however many lines ask."""
     if heads is None:
         heads = _headings(rows, found)[0]
     history = _LineTest(rows, _heads_history_cut)
@@ -2665,7 +2700,7 @@ def _owners(
             pairs, paths, _holds = found[n]
             if (
                 plain is not None
-                and indent > plain[1]
+                and indent >= plain[1]
                 and any(history(u) for u in heads.get(n, ()))
             ):
                 pass  # archived in the plain record's block: it goes on
@@ -3117,18 +3152,19 @@ def current_records(text: str) -> list[str]:
     its line blank: ``History:`` then ``  {"ID": "Old"}`` or ``{"ID":
     "Old"}``): what the record is now, never one it was, so a
     record of history names no record a write may be on. ``[text]`` when
-    fewer than two are left. Each is judged by the headings holding its line
-    (:func:`_headings`: ``History:`` over it, its block indented or not,
-    first or last), never by how many lines a reader leaves, so a record of
-    history never stays, and a record naming no identity (``{"Mode":
-    "y"}``) is one still."""
+    one is left, and none when history holds every one: the text whole,
+    every record in it, is never read as one record. Each is judged by the
+    headings holding its line (:func:`_headings`: ``History:`` over it, its
+    block indented or not, first or last), never by how many lines a reader
+    leaves, so a record of history never stays, and a record naming no
+    identity (``{"Mode": "y"}``) is one still."""
     rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [text]
     past = _past(text, rows, found, blocks)
     texts = json_records(text)
     kept = [t for (n, _path), t in zip(places, texts) if n not in past]
-    return kept if len(kept) > 1 else [text]
+    return [text] if len(kept) == 1 else kept
 
 
 def current_record_parts(text: str) -> list[tuple[str, ...]]:
@@ -3138,7 +3174,8 @@ def current_record_parts(text: str) -> list[tuple[str, ...]]:
     shares with the records beside it under a heading or on its line, each
     one string too, and the record's own text, never copied together for
     each record, so reading many records beside a long shared text is
-    linear in the text (``[(text,)]`` when fewer than two are left). A
+    linear in the text (``[(text,)]`` when one is left, none when history
+    holds every one: :func:`current_records`). A
     reader reads a record as the parts together (:func:`~openadapt.
     transducer_v3_runtime._record_ids_in`): what any shows, the record
     shows."""
@@ -3151,7 +3188,7 @@ def current_record_parts(text: str) -> list[tuple[str, ...]]:
         for (n, _path), parts in zip(places, _record_parts(rows, found, places, blocks))
         if n not in past
     ]
-    return kept if len(kept) > 1 else [(text,)]
+    return [(text,)] if len(kept) == 1 else kept
 
 
 def _past(
