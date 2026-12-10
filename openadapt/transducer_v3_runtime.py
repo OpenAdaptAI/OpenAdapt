@@ -2095,12 +2095,16 @@ class _Index:
         candidate shares (``ref``) costs no more than one each candidate
         holds alone."""
         best: tuple[int, str, int] | None = None
-        for k, by in self.by.items():
-            if k in ids:
-                lacking = len(self.view) - len(self.shown[k])
-                n = sum(len(by.get(x, ())) for x in ids[k]) + lacking
-                if best is None or n < best[0]:
-                    best = (n, k, lacking)
+        # The record's own keys alone, never every key the view holds: a view
+        # whose rows each name themselves by another key costs no more.
+        for k, values in ids.items():
+            by = self.by.get(k)
+            if by is None:
+                continue
+            lacking = len(self.view) - len(self.shown[k])
+            n = sum(len(by.get(x, ())) for x in values) + lacking
+            if best is None or n < best[0]:
+                best = (n, k, lacking)
         if best is None:
             return self.view
         _n, k, lacking = best
