@@ -438,7 +438,8 @@ def _check_verify_inputs(args: argparse.Namespace, target: Path) -> None:
             _input_json(target)
         seal = Path(args.seal) if args.seal else None
     if seal is not None:
-        _input_json(seal)
+        # A run's own Seal is read as verify reads it: never through a link.
+        _input_json(seal, follow=not target.is_dir())
         # Optional companions: a missing one is a verdict (exit 1), a broken one an input error.
         # A run's own companions: never followed through a link, and a FIFO
         # or other entry there refuses at once (never a blocking read).

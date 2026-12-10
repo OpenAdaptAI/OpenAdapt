@@ -615,6 +615,16 @@ def test_windows_refuses_a_run_that_cannot_be_pinned(tmp_path, monkeypatch):
         pass
 
 
+def test_windows_checks_refuse_without_pywin32(tmp_path, monkeypatch):
+    for name in ("pywintypes", "win32con", "win32file"):
+        monkeypatch.setitem(sys.modules, name, None)  # import fails
+    with pytest.raises(private_file.PrivateFileError):
+        with private_file.pin_windows_directory(tmp_path):
+            pass
+    with pytest.raises(private_file.PrivateFileError):
+        private_file.open_existing_windows(str(tmp_path / "b.json"), write=True)
+
+
 def test_the_windows_lock_holds_the_pin_and_gives_no_dir_fd(tmp_path, monkeypatch):
     pinned: list[Path] = []
 

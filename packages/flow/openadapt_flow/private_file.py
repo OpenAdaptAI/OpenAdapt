@@ -322,6 +322,20 @@ def _windows_error(exc: Any, path: str) -> OSError:
     return OSError(errno.EIO, str(exc), path)
 
 
+def _win32() -> tuple[Any, Any, Any]:
+    """``pywintypes``, ``win32con`` and ``win32file``; refused
+    (:class:`PrivateFileError`) without them: nothing is opened unchecked."""
+    try:
+        import pywintypes
+        import win32con
+        import win32file
+    except ImportError as exc:
+        raise PrivateFileError(
+            errno.EACCES, "Windows file checks need the OpenAdapt Windows runtime"
+        ) from exc
+    return pywintypes, win32con, win32file
+
+
 def open_existing_windows(path: str, *, write: bool) -> int:
     """Open the existing file ``path`` (Windows) for reading, and writing
     with ``write``, never through a reparse point, and give a raw-byte
@@ -330,11 +344,8 @@ def open_existing_windows(path: str, *, write: bool) -> int:
     link (writing it would change another name's file), or, with ``write``,
     is not owner-only on a volume that keeps ACLs (:func:`_require_owner_only`):
     a restored file that other accounts can read never receives a report."""
+    pywintypes, win32con, win32file = _win32()
     import msvcrt
-
-    import pywintypes
-    import win32con
-    import win32file
 
     access = win32con.GENERIC_READ | (win32con.GENERIC_WRITE if write else 0)
     try:
@@ -378,9 +389,7 @@ def pin_windows_directory(path: Path) -> Iterator[None]:
     replaced, so a name checked once keeps naming it. A directory not there
     yet is held by nothing; one that can't be pinned refuses
     (:class:`PrivateFileError`) rather than be locked unpinned."""
-    import pywintypes
-    import win32con
-    import win32file
+    pywintypes, win32con, win32file = _win32()
 
     try:
         handle = win32file.CreateFile(
