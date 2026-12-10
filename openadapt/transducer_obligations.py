@@ -815,6 +815,19 @@ def _write_verdict(
     written: Sequence[CompiledFieldObligation] = (),
     owned: bool = False,
 ) -> bool | None:
+    """:func:`_write_verdicts`, a fallback label's verdict (``Billing
+    Currency`` for ``Default Currency``) folded: ``True`` when one label
+    proves it."""
+    got = _write_verdicts(ob, text, written, owned)
+    return any(got.values()) if isinstance(got, dict) else got
+
+
+def _write_verdicts(
+    ob: CompiledFieldObligation,
+    text: str,
+    written: Sequence[CompiledFieldObligation] = (),
+    owned: bool = False,
+) -> bool | None | dict[str, bool]:
     """Whether the read-back's field for a written value's label proves it
     (``True``), shows another value (``False``), or ``text`` shows no field
     it reads at all (``None``): one part of a record (:func:`~openadapt.
@@ -839,6 +852,12 @@ def _write_verdict(
     (``owned``), only its own label proves it on any record of it, as the
     whole read-back owns the fields: record A's ``Shipping Status`` never
     stands in for the ``Billing Status`` record B shows.
+
+    A verdict by a fallback label is given by label (:func:`unit_label_key`
+    to whether every value under it is the written one), so the parts of a
+    record (:func:`diff_readback_against_obligations`) are judged as the
+    record whole is: by one label proved on every part showing it, never
+    one part's ``Billing Currency`` and another's ``Payment Currency``.
     """
 
     # Never a field its own label names history, nor the value a history
@@ -897,15 +916,16 @@ def _write_verdict(
     for label, value in lines:
         if _write_field(ob, label) and not any(_write_field(o, label) for o in rivals):
             by_label.setdefault(unit_label_key(label), []).append(value)
-    for values in by_label.values():
+    proved: dict[str, bool] = {}
+    for label, values in by_label.items():
+        proved[label] = True
         for value in values:
             if not _whole_line_value_matches(
                 ob.expected_value, value, strict=True, units=own_units
             ):
+                proved[label] = False
                 break
-        else:
-            return True
-    return False if by_label else None
+    return proved or None
 
 
 def _shows_own_label(ob: CompiledFieldObligation, text: str) -> bool:
@@ -1726,25 +1746,35 @@ def diff_readback_against_obligations(
     )
     # What each part shows, read once: the text records share (one string
     # for all of them) is judged once, never again for each record.
-    proved: dict[tuple[int, int], bool | None] = {}
+    proved: dict[tuple[int, int], bool | None | dict[str, bool]] = {}
 
     def on(o: CompiledFieldObligation, parts: tuple[str, ...]) -> bool:
         # A write is proved on a record when a part of it proves it and none
         # shows its field with another value (:func:`_write_verdict`): the
         # shared ``Billing Currency: EUR`` never stands for a record's own
         # ``"Billing Currency": "USD"``, as the two read together would not.
-        def one(p: str) -> bool | None:
+        # A fallback label (``Billing Currency`` for ``Default Currency``)
+        # proves it only as the record whole would: one label whose every
+        # value on every part is the written one (:func:`_write_verdicts`),
+        # never one part's label and another part's other label.
+        def one(p: str) -> bool | None | dict[str, bool]:
             key = (id(p), id(o))
             if key not in proved:
                 proved[key] = (
-                    _write_verdict(o, p, writes, id(o) in owned)
+                    _write_verdicts(o, p, writes, id(o) in owned)
                     if o.kind == "write" and o.expected_value
                     else _value_in_text(o, p, writes, id(o) in owned)
                 )
             return proved[key]
 
         got = [one(p) for p in parts]
-        return True in got and (o.kind != "write" or False not in got)
+        if o.kind != "write" or True in got or False in got:
+            return True in got and (o.kind != "write" or False not in got)
+        labels: dict[str, bool] = {}
+        for g in got:
+            for label, ok in (g or {}).items():
+                labels[label] = labels.get(label, True) and ok
+        return any(labels.values())
 
     def shown(parts: tuple[str, ...]) -> tuple[bool, int]:
         return all(on(o, parts) for o in identities), sum(

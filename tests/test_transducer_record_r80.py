@@ -445,7 +445,9 @@ def test_r80_a_look_up_yields_one_by_one(monkeypatch: pytest.MonkeyPatch) -> Non
     # Before R80: 256 / 1,024 / 4,096 candidates for 16 / 32 / 64 meets.
     for n, (yielded, meets) in zip((16, 32, 64), got):
         assert meets <= 2 * n and yielded <= 2 * n, (n, yielded, meets)
-    assert got[0][1] > 0, got  # each row met with a candidate it may be
+    # Since R82 no candidate is read nor met one by one: the keys' places
+    # are stepped together (:meth:`rt._Index.meets_any`).
+    assert got == [(0, 0)] * 3, got
 
 
 def test_r80_partners_are_lazy_and_in_view_order() -> None:

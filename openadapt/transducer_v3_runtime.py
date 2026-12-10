@@ -1584,10 +1584,32 @@ def _echo_digest(
     return _ECHO_TAG + _identity_digest(ep.record_salt, _CONTRADICTED, _squash(v))
 
 
-def _restored_view(view: Any) -> int:
-    """A view a WAL logged, as a restart keeps it: below ``0``, where no view
-    this process shows (``1`` on) nor a WAL with none logged (``0``) is."""
-    return -1 - abs(_int(view))
+def _restored_views(views: Iterable[int]) -> dict[int, int]:
+    """Each view a WAL logged, as a restart keeps it: below ``0``, where no
+    view this process shows (``1`` on) nor a WAL with none logged (``0``)
+    is, and each logged view its own, by its signed value: a view a live
+    process showed (``3``) and one an earlier restart restored (``-3``)
+    never restore as one, however many restarts follow, so a value shown on
+    one never echoes one shown on the other."""
+    return {v: -1 - i for i, v in enumerate(sorted(set(views)))}
+
+
+def _is_index(x: Any) -> bool:
+    """``x`` is an index a WAL logs (a commit, a view): an ``int``, never a
+    ``bool`` nor a ``null`` read as one."""
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _is_locator(row: Any, size: int) -> bool:
+    """``row`` is a list of ``size`` naming a saved write as a WAL logs one:
+    its commit (:func:`_is_index`), then its control's text (``str``), so a
+    ``null`` read as ``"None"`` never names one no write is and is skipped."""
+    return (
+        isinstance(row, list)
+        and len(row) == size
+        and _is_index(row[0])
+        and all(isinstance(x, str) for x in row[1:5])
+    )
 
 
 def _newly_shown(
@@ -2323,6 +2345,31 @@ class _Index:
             at = end
         yield from range(at, len(self.view))
 
+    def meets_any(self, ids: Mapping[str, frozenset[str]]) -> bool:
+        """Whether any candidate may be met with ``ids`` (:func:`_meet`):
+        one in the places every key of ``ids`` the view shows allows (those
+        holding one of its values, or none of that key: :meth:`missing`),
+        found by stepping each key's places, in view order, up to the
+        furthest any is at, so no candidate one key excludes is ever met
+        with it: ``(ID=A, Ref=X)`` against rows of ``(A, Y)`` and ``(B, X)``
+        reads each key's places once, never each row half the keys allow."""
+        steps: list[Iterator[int]] = [
+            heapq.merge(*(self.by[k].get(x, []) for x in values), self.missing(k))
+            for k, values in ids.items()
+            if k in self.by
+        ]
+        if not steps:
+            return bool(self.view)
+        at = [next(step, None) for step in steps]
+        while None not in at:
+            top = max(at)  # type: ignore[type-var]
+            if all(i == top for i in at):
+                return True
+            for j, step in enumerate(steps):
+                while at[j] is not None and at[j] < top:  # type: ignore[operator]
+                    at[j] = next(step, None)
+        return False
+
     def partners(
         self, ids: Mapping[str, frozenset[str]]
     ) -> list[Mapping[str, frozenset[str]]]:
@@ -2517,14 +2564,21 @@ def _disprove(
             for p in parts
         )
     ] or [{}]
-    # Each candidate met only with the records that may be it, looked up by
-    # its values (:class:`_Index`): many earlier candidates against many
-    # records shown are judged in time linear in them, never every pair.
+    # Each candidate met only with the records that may be it, every key it
+    # shows narrowing them at once (:meth:`_Index.meets_any`), and judged
+    # once for all candidates showing the same values of the keys the
+    # records show: many earlier candidates against many records shown are
+    # judged in time linear in them, never every pair.
     index = _Index(gone)
-    views = [
-        [c for c in view if all(_meet(c, g) is None for g in index.each(c))]
-        for view in w.record
-    ]
+    met: dict[frozenset[tuple[str, frozenset[str]]], bool] = {}
+
+    def disproved(c: Mapping[str, frozenset[str]]) -> bool:
+        key = frozenset((k, v) for k, v in c.items() if k in index.by)
+        if key not in met:
+            met[key] = index.meets_any(dict(key))
+        return met[key]
+
+    views = [[c for c in view if not disproved(c)] for view in w.record]
     w.record = [] if any(not view for view in views) else views
 
 
@@ -2604,7 +2658,9 @@ def _restored_records(
     one returned, so never kept under a salt this run made; a candidate's
     digests that are none (``null``, ``[]``, ``"invalid"``) or a view
     holding no candidate (``[[]]``); and rows that are no list of rows
-    (``null``), every write then, as which ones they were is not known."""
+    (``null``), or a row whose commit or control is not as logged (a
+    ``null`` selector or commit, :func:`_is_locator`), every write then, as
+    which ones they were is not known."""
     keys = [m["write_record_salt"] for m in summaries if "write_record_salt" in m]
     valid = [x for x in keys if _is_hex(x, 32)]
     run = valid[-1] if valid else None
@@ -2622,9 +2678,7 @@ def _restored_records(
         if "write_records" not in summary:
             continue
         rows = summary["write_records"]
-        if not isinstance(rows, list) or not all(
-            isinstance(row, list) and len(row) == 6 for row in rows
-        ):
+        if not isinstance(rows, list) or not all(_is_locator(row, 6) for row in rows):
             logged.update(dict.fromkeys(every))
             continue
         for row in rows:
@@ -5160,45 +5214,65 @@ class TransducerV3Hooks:
             ep.ambiguous_save_commit = _int(summary.get("ambiguous_save_commit"))
         broken = False
 
-        def listed(key: str) -> list[Any]:
+        def listed(key: str, shaped: Callable[[Any], bool]) -> tuple[list[Any], bool]:
+            # The members shaped as one, and whether all were. One that is
+            # not (``null``, cut short, a ``null`` place) is a marker not
+            # known: every write contradicted, never the rest read as all
+            # there was.
             nonlocal broken
             got = summary.get(key, [])
-            if isinstance(got, list):
-                return got
-            broken = True
-            return []
+            if not isinstance(got, list):
+                broken = True
+                return [], False
+            kept = [m for m in got if shaped(m)]
+            broken = broken or len(kept) < len(got)
+            return kept, len(kept) == len(got)
+
+        def texts(m: Any, size: int) -> bool:
+            return (
+                isinstance(m, list)
+                and len(m) == size
+                and all(isinstance(x, str) for x in m)
+            )
 
         marked = {
             tuple(str(x) for x in m)
-            for m in listed("contradicted_writes")
-            if isinstance(m, list)
+            for m in listed("contradicted_writes", lambda m: _is_locator(m, 5))[0]
         }
         for w in ep.writes:
             at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
             if tuple(str(x) for x in at) in marked:
                 w.contradicted, w.read_back, w.confirmed = True, False, False
         # Each value it showed there as its digest, in its own view (one
-        # before any this process shows: :func:`_restored_view`), so two
+        # before any this process shows: :func:`_restored_views`), so two
         # values that differed never restore as one echoing the other
-        # (:func:`_echoes`); a WAL that logged none restores one marker for
-        # each place, which echoes no other (fail closed).
+        # (:func:`_echoes`); a WAL that logged none, or one member not shaped
+        # as one (``null``: which value it was is not known), restores one
+        # marker for each place, which echoes no other (fail closed).
         digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
-        for m in listed("contradicted_values"):
-            if isinstance(m, list) and len(m) == 4 and isinstance(m[2], str):
-                at = (str(m[0]), str(m[1]))
-                # Only a digest this code logs names a value
-                # (:func:`_is_echo_digest`): one an older WAL logged, untagged,
-                # restores as the bare marker, which echoes nothing
-                # (:func:`_echoes`), as does a digest of nothing (an empty
-                # value) or one not shaped as one.
-                named = _is_echo_digest(m[2])
-                marker = _RestoredDigest(m[2] if named else "")
-                digests.setdefault(at, []).append((marker, _restored_view(m[3])))
+
+        def value(m: Any) -> bool:
+            # A label, a place and a digest, then the view it was shown in.
+            return isinstance(m, list) and texts(m[0:-1], 3) and _is_index(m[-1])
+
+        values, whole = listed("contradicted_values", value)
+        if not whole:
+            values = []
+        views = _restored_views(m[3] for m in values)
+        for m in values:
+            at = (m[0], m[1])
+            # Only a digest this code logs names a value
+            # (:func:`_is_echo_digest`): one an older WAL logged, untagged,
+            # restores as the bare marker, which echoes nothing
+            # (:func:`_echoes`), as does a digest of nothing (an empty
+            # value) or one not shaped as one.
+            named = _is_echo_digest(m[2])
+            marker = _RestoredDigest(m[2] if named else "")
+            digests.setdefault(at, []).append((marker, views[m[3]]))
         ep.reopened_fields = [
-            (str(m[0]), str(m[1]), v, view)
-            for m in listed("contradicted_fields")
-            if isinstance(m, list) and len(m) == 2
-            for v, view in digests.get((str(m[0]), str(m[1])), [(_RestoredDigest(), 0)])
+            (m[0], m[1], v, view)
+            for m in listed("contradicted_fields", lambda m: texts(m, 2))[0]
+            for v, view in digests.get((m[0], m[1]), [(_RestoredDigest(), 0)])
         ]
         # An older WAL logged what the record showed, values and all
         # (``reopened_fields``): what it holds still stands, judged here as a
@@ -5206,8 +5280,10 @@ class TransducerV3Hooks:
         # (:meth:`_persist_reopened`), never as the values.
         legacy = [
             (str(f[0]), str(f[1]), str(f[2]), 0)
-            for f in listed("reopened_fields")
-            if isinstance(f, (list, tuple)) and len(f) in (3, 4)
+            for f in listed(
+                "reopened_fields",
+                lambda f: isinstance(f, (list, tuple)) and len(f) in (3, 4),
+            )[0]
         ]
         ep.reopened_fields += legacy
         live = [

@@ -251,13 +251,42 @@ def _phrase_spans(text: str, folded: str, parts: list[str]) -> list[tuple[int, i
     return found
 
 
+def _occurrences(part: str, folded: str) -> list[int]:
+    """Every place ``part`` starts in ``folded``, overlapping or not, found
+    by one Knuth-Morris-Pratt pass, so a text whose every place begins a
+    near match (``!!!...?!`` against a run of ``!``) is read in time linear
+    in the two, never compared again from each place."""
+    if part not in folded:
+        return []
+    m = len(part)
+    fail = [0] * m
+    j = 0
+    for i in range(1, m):
+        while j and part[i] != part[j]:
+            j = fail[j - 1]
+        if part[i] == part[j]:
+            j += 1
+        fail[i] = j
+    starts = []
+    j = 0
+    for i, ch in enumerate(folded):
+        while j and ch != part[j]:
+            j = fail[j - 1]
+        if ch == part[j]:
+            j += 1
+        if j == m:
+            starts.append(i - m + 1)
+            j = fail[j - 1]
+    return starts
+
+
 def _spans(value: str, text: str) -> list[tuple[int, int]]:
     """Where ``value`` appears in ``text`` as whole tokens, case ignored as
-    :mod:`re` ignores it (``İ`` is ``i``: :func:`_fold`). Only a place a
-    token may start at (:data:`_AFTER_NON_WORD`, :func:`_left_ok`) is
-    compared with a value of one word, so a run of letters is read once,
-    never again from each of its characters; a value of more is found by
-    one pass over the text's runs (:func:`_phrase_spans`)."""
+    :mod:`re` ignores it (``İ`` is ``i``: :func:`_fold`). A value of one
+    word is found by one pass over the text (:func:`_occurrences`), each
+    place then kept where a token may start and end (:data:`_AFTER_NON_WORD`,
+    :func:`_left_ok`, :func:`_right_ok`); a value of more by one pass over
+    the text's runs (:func:`_phrase_spans`)."""
 
     parts = [_fold(p) for p in value.split()]
     if not parts or not text:
@@ -267,9 +296,8 @@ def _spans(value: str, text: str) -> list[tuple[int, int]]:
         return _phrase_spans(text, folded, parts)
     (part,) = parts
     found: list[tuple[int, int]] = []
-    for m in _AFTER_NON_WORD.finditer(text):
-        start = m.start()
-        if not (folded.startswith(part, start) and _left_ok(text, start)):
+    for start in _occurrences(part, folded):
+        if not (_AFTER_NON_WORD.match(text, start) and _left_ok(text, start)):
             continue
         end = start + len(part)
         if _right_ok(text, end):

@@ -469,11 +469,12 @@ def _disprove_meets(monkeypatch: pytest.MonkeyPatch, n: int, overlap: bool) -> i
 def test_r78_contradictions_are_looked_up(
     monkeypatch: pytest.MonkeyPatch, overlap: bool
 ) -> None:
-    # Before R78 (no overlap): 4,096 / 16,384 / 65,536; now 0, and with
-    # every other row read before, one meet for each of those.
+    # Before R78 (no overlap): 4,096 / 16,384 / 65,536; with every other row
+    # read before, one meet for each of those until R82, none since: the
+    # keys' places are stepped together (:meth:`rt._Index.meets_any`).
     counts = [_disprove_meets(monkeypatch, n, overlap) for n in (64, 128, 256)]
     _linear(counts, 64)
-    assert counts == ([32, 64, 128] if overlap else [0, 0, 0]), counts
+    assert counts == [0, 0, 0], counts
 
 
 @pytest.mark.parametrize("n", [4096, 4097, 5000])

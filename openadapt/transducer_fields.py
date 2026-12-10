@@ -2095,7 +2095,12 @@ def _lead(row: str) -> str:
     row a history block holds (``History:`` then ``  {"ID": "A", ...,
     "Owner": {...}}``) stays history, never brought out to the record's
     current lines."""
-    return row.removesuffix(row.lstrip())
+    return row[: _LEAD_SPACE.match(row).end()]  # type: ignore[union-attr]
+
+
+#: The space a line starts with, as :meth:`str.lstrip` strips it (``\s`` is
+#: what :meth:`str.isspace` reads): read to its end alone, never the rest.
+_LEAD_SPACE = re.compile(r"\s*")
 
 
 class _OneRecord:
@@ -2120,6 +2125,9 @@ class _OneRecord:
         self.records = set(records)
         self.kept: dict[tuple[int, ...], tuple[list[int], list[str]]] = {}
         self.own: dict[tuple[int, ...], str | None] = {}
+        # What each object keeps of its own, its identity named as the
+        # record's (:meth:`apart`): read once.
+        self.as_record: dict[tuple[int, ...], EnvelopePart] = {}
 
     def line(self, path: tuple[int, ...]) -> str:
         """The line with only the record at ``path``, as :func:`_project`
@@ -2157,8 +2165,7 @@ class _OneRecord:
         the line does (:func:`_json_ids`): a key on the way naming history,
         an object on the way keeping another object beside the one below
         it, a record holding an identity below it, or one naming none of
-        its own below an object that names one, which is then the record's
-        own (:func:`_record_chain`)."""
+        its own that holds one deeper in it."""
         down: list[tuple[tuple[int, ...], _Pairs, int]] = []
         at: tuple[int, ...] = ()
         node = self.pairs
@@ -2176,15 +2183,24 @@ class _OneRecord:
         record = _without_history_keys(record)
         if len(_record_chain(record)) != 1:
             return None
+        # Whether the record's identity is found yet, walking up: a record
+        # naming none of its own (``{"Mode": ...}``) and holding none below
+        # it is the deepest object above it naming one, whose identity is
+        # then the record's own (:func:`_json_ids`), shared as such
+        # (:attr:`as_record`), never copied into each record's line.
         named = bool(_own_ids(record))
+        if not named and _json_id_leaves(record, ""):
+            return None
         fields: list[str] = []
         for at, node, i in reversed(down):
             shown = "{" + f"{json.dumps(node[i][0])}: {shown}" + "}"
             if at in self.records:
                 continue  # a sub-entity's parent: none of its own
             own = self._own(at, node)
-            if own is None or (isinstance(own, EnvelopePart) and own.ids and not named):
+            if own is None:
                 return None
+            if isinstance(own, EnvelopePart) and own.ids and not named:
+                own, named = self.as_record[at], True
             if own:
                 fields.append(own)
         return shown, fields
@@ -2215,8 +2231,15 @@ class _OneRecord:
             for key in reversed(wrap):
                 out = "{" + f"{key}: {out}" + "}"
             ids: dict[str, set[str]] = {}
+            mine: dict[str, set[str]] = {}
             for key, value in _own_ids(_without_history_keys(kept)):
                 ids.setdefault(f"{ENVELOPE}{above}{key}", set()).add(value)
+                # As the record (:func:`_json_ids`): by its path, and its own.
+                mine.setdefault(f"{above}{key}", set()).add(value)
+                mine.setdefault(f"{PRIMARY}{key}", set()).add(value)
+            self.as_record[at] = EnvelopePart(
+                out, {k: frozenset(v) for k, v in mine.items()}
+            )
             out = EnvelopePart(out, {k: frozenset(v) for k, v in ids.items()})
         self.own[at] = out
         return out
@@ -2376,13 +2399,16 @@ def _record_lines(
     below = _owned_lines(owned)
     out = []
     alone: dict[int, _OneRecord] = {}
+    leads: dict[int, str] = {}
     for n, path in places:
         pairs, paths, holds = found[n]
         if len(paths) == 1:
             own = {n: rows[n]}
         else:
             one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds, paths))
-            own = {n: _lead(rows[n]) + one.line(path)}
+            if n not in leads:
+                leads[n] = _lead(rows[n])  # read once for every record on it
+            own = {n: leads[n] + one.line(path)}
         own.update((m, rows[m]) for m in blocks.get(n, ()))
         ups = heads.get(n, [])
         own.update((up, rows[up]) for up in ups)
@@ -2421,30 +2447,56 @@ def _record_parts(
     found: _Found,
     places: list[tuple[int, tuple[int, ...]]],
     blocks: Mapping[int, list[int]],
+    past: Collection[int] = (),
 ) -> list[tuple[str, ...]]:
     """Each record of ``found`` (at ``places``) as the parts it is read from
-    (:func:`current_record_parts`): the text no record holds, what the
-    headings holding it hold beside it (``Results:`` over ``  Seen by: x``
-    and many records), what the objects on the way down to it on its line
-    keep of their own (``{"Notice": ...}`` beside many sibling records:
+    (:func:`current_record_parts`): the text no record holds, the headings
+    holding it with what they hold beside it (``Results:`` over ``  Seen
+    by: x`` and many records), what the objects on the way down to it on its
+    line keep of their own (``{"Notice": ...}`` beside many sibling records:
     :meth:`_OneRecord.apart`), each the same string for every record that
     shares it, and its own text: what records share is never copied into
-    each, so reading many of them is linear in the text."""
+    each, so reading many of them is linear in the text. A record a history
+    block holds (``past``: :func:`_past`) is read as its line is, whole,
+    with what it holds and the headings over it, one part every record on
+    it shares (all of it history), so no field an archived line keeps (``History:`` then ``  {"Ref": "Beta", "x":
+    {...}, "y": {...}}`` then ``    Zone: Copper7``) is ever read apart
+    from the heading that makes it history."""
     heads, owned = _held(rows, found, blocks)
     below = _owned_lines(owned)
     common = _joined(rows, _shared_lines(rows, found, blocks), {})
     groups: dict[tuple[int, ...], str] = {}
     alone: dict[int, _OneRecord] = {}
     below_line: dict[int, str] = {}
+    leads: dict[int, str] = {}
     out: list[tuple[str, ...]] = []
     for n, path in places:
         pairs, paths, holds = found[n]
-        parts = [common]
         ups = heads.get(n, [])
+        if n in past:
+            if n not in below_line:
+                # Its line whole, every record on it alike (all of it
+                # history), with what it holds and the headings over it.
+                mine = set(ups)
+                own = {n: rows[n]}
+                own.update((m, rows[m]) for m in blocks.get(n, ()))
+                own.update((up, rows[up]) for up in ups)
+                own.update(
+                    (k, rows[k])
+                    for up in ups
+                    for k in below.get(up, ())
+                    if mine.issuperset(owned[k])
+                )
+                below_line[n] = _joined(rows, [], own)
+            out.append((common, below_line[n]))
+            continue
+        parts = [common]
         key = tuple(ups)
         if key not in groups:
-            # What the headings holding it hold beside it, when each holds
-            # the record too, read as the record's text holds it: with them.
+            # The headings holding it, and what they hold beside it when
+            # each holds the record too, read as the record's text holds
+            # them: one part every record under them shares, a long heading
+            # never copied into each record's own text.
             mine = set(ups)
             held = {
                 k: rows[k]
@@ -2452,11 +2504,7 @@ def _record_parts(
                 for k in below.get(up, ())
                 if mine.issuperset(owned[k])
             }
-            groups[key] = (
-                _joined(rows, [], {**{up: rows[up] for up in ups}, **held})
-                if held
-                else ""
-            )
+            groups[key] = _joined(rows, [], {**{up: rows[up] for up in ups}, **held})
         if groups[key]:
             parts.append(groups[key])
         if len(paths) == 1:
@@ -2464,11 +2512,13 @@ def _record_parts(
             own.update((m, rows[m]) for m in blocks.get(n, ()))
         else:
             one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds, paths))
+            if n not in leads:
+                leads[n] = _lead(rows[n])  # read once for every record on it
             split = one.apart(path)
             if split is None:
-                own = {n: _lead(rows[n]) + one.line(path)}
+                own = {n: leads[n] + one.line(path)}
             else:
-                own = {n: _lead(rows[n]) + split[0]}
+                own = {n: leads[n] + split[0]}
                 parts.extend(split[1])
             # What the line holds below it, every record on it alike: one
             # part they share, never copied into each.
@@ -2478,7 +2528,6 @@ def _record_parts(
                 )
             if below_line[n]:
                 parts.append(below_line[n])
-        own.update((up, rows[up]) for up in ups)
         parts.append(_joined(rows, [], own))
         out.append(tuple(parts))
     return out
@@ -2491,7 +2540,8 @@ def json_record_parts(text: str) -> list[tuple[str, ...]]:
     rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [(text,)]
-    return _record_parts(rows, found, places, blocks)
+    past = _past(text, rows, found, blocks)
+    return _record_parts(rows, found, places, blocks, past)
 
 
 def current_records(text: str) -> list[str]:
