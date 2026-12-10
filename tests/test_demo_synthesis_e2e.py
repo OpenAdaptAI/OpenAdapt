@@ -13998,6 +13998,393 @@ def test_a_column_spanner_chromium_confines_keeps_no_float(
         context.close()
 
 
+# --- Codex R55: the row's target at the press, closed-root targets, ... ----
+
+
+def _r55_change_after_aim(kernel: Any, script: str) -> None:
+    """Run ``script`` once :meth:`_still_aimed` has passed, right before the
+    last look."""
+    aimed = kernel._still_aimed
+
+    def still_aimed(*args: Any, **kwargs: Any) -> bool:
+        ok = aimed(*args, **kwargs)
+        kernel.page.evaluate(script)
+        return ok
+
+    kernel._still_aimed = still_aimed  # type: ignore[method-assign]
+
+
+def test_a_row_link_turned_after_the_hit_check_opens_nothing(env: Env) -> None:
+    # Codex R55: row 0's href turned #1 to #2 after the hit check, before
+    # the last look: node, text, place and header stayed, and open_item(0)
+    # opened item 2. The last look reads the row's whole identity (its
+    # links, its form and what it sends) in the task before the press.
+    context, pager = _view_detail_pager(env, _r53_header_site(""))
+    try:
+        kernel = pager.k
+        _r55_change_after_aim(
+            kernel, "document.querySelector('#list .item').setAttribute('href', '#2')"
+        )
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest, {"last": "Rivera", "first": "Ana"})
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.downs, window.opened]") == [0, []]
+    finally:
+        context.close()
+
+
+def test_a_row_form_turned_after_the_hit_check_sends_nothing(env: Env) -> None:
+    # The same for a submit row: the form's hidden record turned A to B at
+    # that moment is another row.
+    fields = '<input type="hidden" name="record" value="A">'
+    context, pager, sent = _r53_form_pager(env, fields)
+    try:
+        _r55_change_after_aim(
+            pager.k, "document.getElementById('f').elements.record.value = 'B'"
+        )
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert sent == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "rerender",
+    [
+        "const b = document.createElement('button'); b.textContent = 'Preview';"
+        " b.onclick = () => window.previews++; root.replaceChild(b, root.firstChild);",
+        "root.firstChild.textContent = 'Preview';"
+        " root.firstChild.onclick = () => window.previews++;",
+    ],
+    ids=["replaced", "in-place"],
+)
+def test_a_closed_root_button_rerendered_before_the_last_look_is_not_pressed(
+    env: Env, rerender: str
+) -> None:
+    # Codex R55: Open, in a closed shadow root, rerendered as Preview after
+    # the hit check: the last look's hit test stopped at the host, and
+    # Preview was pressed. The element DevTools hit is held, and checked
+    # in the last look itself.
+    site = _closed_button_site(f"window.rerender = () => {{ {rerender} }};")
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        _r55_change_after_aim(kernel, "window.rerender()")
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.opens, window.previews]") == [0, 0]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("face", [False, True], ids=["native", "form-associated"])
+def test_a_formdata_listener_on_a_closed_slot_is_heard(env: Env, face: bool) -> None:
+    # Codex R55: the form slotted through a closed shadow root, whose slot
+    # hears formdata: assignedSlot is null to the page's scripts, so the
+    # walk missed the slot, and list_snapshot() built the payload, running
+    # the listener. The path goes through closed slots as DevTools has it.
+    site = _r54_slotted_form_site(face).replace("mode: 'open'", "mode: 'closed'")
+    context, pager = _view_detail_pager(env, site)
+    sent: list[str] = []
+
+    def detail(route: Any) -> None:
+        sent.append(route.request.url)
+        route.fulfill(content_type="text/html", body="<p>detail</p>")
+
+    context.route("https://review.example/detail**", detail)
+    try:
+        page = pager.k.page
+        count, digest = pager.list_snapshot()
+        assert count == 3
+        assert page.evaluate("window.fd") == 0
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.fd") == 0 and sent == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "target", ["document.getElementById('f')", "document", "window"]
+)
+def test_a_formdata_listener_added_after_the_listeners_were_read_is_heard(
+    env: Env, target: str
+) -> None:
+    # Codex R55: a listener added on the form right after DevTools read the
+    # listeners: the look built the payload, and list_snapshot() ran it.
+    # Listeners are read in the very task that would build it.
+    site = _r54_replaced_site(False).replace(
+        "document.getElementById('f').addEventListener('formdata', () => {"
+        " window.fd++; });",
+        "",
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        kernel = pager.k
+        page = kernel.page
+        marking = kernel._mark_formdata_heard
+
+        def mark() -> bool:
+            heard = marking()
+            page.evaluate(
+                f"{target}.addEventListener('formdata', () => {{ window.fd++; }})"
+            )
+            return heard
+
+        kernel._mark_formdata_heard = mark  # type: ignore[method-assign]
+        pager.list_snapshot()
+        assert page.evaluate("window.fd") == 0
+    finally:
+        context.close()
+
+
+def test_an_empty_aria_disabled_never_overrides_a_disabled_group(env: Env) -> None:
+    # Codex R55: <a aria-disabled=""> in <div role="group"
+    # aria-disabled="true">: Playwright reads "" as unset and the link as
+    # disabled; the pager took "" as an override and opened it. Only
+    # "true" disables and only "false" overrides.
+    site = _r53_header_site("").replace(
+        '<div id="list">', '<div id="list" role="group" aria-disabled="true">'
+    )
+    site = site.replace('class="item"', 'class="item" aria-disabled=""')
+    context, pager = _view_detail_pager(env, site)
+    try:
+        page = pager.k.page
+        assert page.locator("#list .item").first.is_enabled() is False
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("[window.downs, window.opened]") == [0, []]
+    finally:
+        context.close()
+
+
+def test_a_click_beside_a_control_named_parent_element_is_pressed(env: Env) -> None:
+    # Codex R55: kernel.click() waited for "enabled" with Playwright's own
+    # check, which walks parentElement: a hidden <input
+    # name="parentElement"> beside the button overflowed its stack. The
+    # click reads enabled by the DOM's own getters.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<form><input type="hidden" name="parentElement" value="x">'
+        '<button id="open" type="button">Open</button></form><script>'
+        "window.opens = 0;"
+        "document.getElementById('open').onclick = () => window.opens++;"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        kernel.click("open")
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+def _r55_font_face() -> str:
+    """A web font as a data URL (Public Sans, from the repository)."""
+    import base64
+
+    root = Path(__file__).resolve().parents[1]
+    font = root / "packages/desktop/src/styles/fonts/PublicSans-Variable.woff2"
+    return "data:font/woff2;base64," + base64.b64encode(font.read_bytes()).decode()
+
+
+def test_a_web_font_taken_up_on_hover_by_a_hard_wrapped_textarea_is_another_row(
+    env: Env,
+) -> None:
+    # Codex R55: a fixed-size wrap="hard" textarea of 32 "i"s; a font
+    # loaded before and added on hover laid them out on 2 lines, not 4,
+    # with its computed style unchanged: Chromium sent other line breaks.
+    # The fonts the page has and the value's measured width are read too.
+    fields = (
+        '<textarea name="record" wrap="hard" style="width:120px;height:80px;'
+        'font:16px Wide, monospace;padding:0;border:0">' + "i" * 32 + "</textarea>"
+    )
+    setup = (
+        f"window.face = new FontFace('Wide', 'url({_r55_font_face()})');"
+        "window.face.load();"
+    )
+    context, pager, sent = _r53_form_pager(
+        env, fields, "document.fonts.add(window.face)", setup
+    )
+    try:
+        page = pager.k.page
+        page.wait_for_function("window.face.status === 'loaded'")
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert sent == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("wrap", ["physical", "on", "PHYSICAL", "On"])
+def test_every_hard_wrap_chromium_reads_is_read_as_hard(env: Env, wrap: str) -> None:
+    # Codex R55: Chromium hard-wraps wrap="physical" and wrap="on" too, any
+    # case; widened on hover, the textarea sent other line breaks.
+    fields = (
+        f'<textarea name="record" cols="5" wrap="{wrap}">ABCDEFGHIJKLMNO</textarea>'
+    )
+    context, pager, sent = _r53_form_pager(
+        env, fields, "f.elements.record.style.width = '400px'"
+    )
+    try:
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert sent == []
+    finally:
+        context.close()
+
+
+def test_a_branch_ending_in_a_no_break_space_keeps_it(env: Env) -> None:
+    # Codex R55: css=.flag :has-text("No rows"), .box:has-text(...):
+    # Playwright matches only .box ("Loading"); with :has-text taken out the
+    # first branch ended in U+00A0, which a trim took off, and .flag ended
+    # the list. A rewritten branch is never trimmed past CSS spaces.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    marker = 'css=.flag :has-text("No rows"), .box:has-text("No rows")'
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"></div><div class="flag">No rows</div>'
+        '<div class="box">Loading<span hidden>No rows</span></div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        native = pager.k.page.query_selector_all(marker)
+        assert [e.inner_text() for e in native] == ["Loading"]
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_a_light_text_marker_reads_shadow_text_painted_between_by_order(
+    env: Env,
+) -> None:
+    # Codex R55 (Playwright 1.44): "No" (order 0), shadow "pending" (order
+    # 1, last in the DOM) and "rows" (order 2) paint "No pending rows";
+    # text:light=No rows ended the list. Light and shadow text are put in
+    # the order they paint before they are read.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    marker = "text:light=No rows"
+    site = _r54_light_site(
+        '<span slot="a" style="order:0">No </span>'
+        '<span slot="b" style="order:2">rows</span>',
+        '<div style="display:flex;gap:4px"><slot name="a"></slot><slot name="b">'
+        '</slot><span style="order:1">pending</span></div>',
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        if "text:light" not in ds._PW_REFUSED_ENGINES:
+            found = pager.k.page.locator(marker)
+            assert found.count() == 1 and found.is_visible()
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+_R55_FLAG_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="list"></div><div id="flag" class="flag f-1 f-x end">No rows</div>'
+    '<button id="next" disabled>Next</button></body></html>'
+)
+
+
+@pytest.mark.parametrize("marker", ["#/**/flag", ".f/**/-1", ".flag/**/.5"])
+def test_a_css_comment_playwright_rejects_is_refused(env: Env, marker: str) -> None:
+    # Codex R55: Playwright rejects "#/**/flag" (a lone "#", then a name)
+    # and ".f/**/-1" (a name, then a number); the pager read them as #flag
+    # and .f-1, and the list ended.
+    context, pager = _r51_list_pager(env, _R55_FLAG_SITE, "#list .item", marker)
+    try:
+        with pytest.raises(sync_api.Error):
+            pager.k.page.locator(marker).count()
+        with pytest.raises(Escalation) as exc:
+            pager.empty_without_items()
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "marker", ["./**/flag", ".fl/**/ag", ".flag/**/.end", "#fl/**/ag", ".f/**/-x"]
+)
+def test_a_css_comment_playwright_joins_still_matches(env: Env, marker: str) -> None:
+    context, pager = _r51_list_pager(env, _R55_FLAG_SITE, "#list .item", marker)
+    try:
+        assert pager.k.page.locator(marker).count() == 1
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+def test_a_scroll_state_container_lets_a_column_spanner_span(env: Env) -> None:
+    # Codex R55 (Chromium 149): container-type: scroll-state on the wrapper
+    # leaves both options spanning 300px; every container type but normal
+    # was refused. Only a size container keeps a spanner from spanning.
+    site = _r53_spanner_site("<div style='container-type:scroll-state'>{}</div>")
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        widths = kernel.page.evaluate(
+            "[...document.querySelectorAll('.s')].map(s => s.offsetWidth)"
+        )
+        assert widths == [300, 300]
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["Continue", "Cancel"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("kind", ["size", "inline-size"])
+def test_a_size_container_keeps_a_column_spanner_from_spanning(
+    env: Env, kind: str
+) -> None:
+    site = _r53_spanner_site(f"<div style='container-type:{kind}'>{{}}</div>")
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        widths = kernel.page.evaluate(
+            "[...document.querySelectorAll('.s')].map(s => s.offsetWidth)"
+        )
+        assert all(w < 300 for w in widths), widths
+        with pytest.raises(Escalation) as exc:
+            kernel.probe_modal()
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
