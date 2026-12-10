@@ -17,7 +17,7 @@ import json
 import os
 import stat
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Final, Literal, Optional
 
 from openadapt_types.oracle import OracleChannel, OracleTier, tier_of
 from openadapt_types.process_capability import _digest_payload
@@ -51,8 +51,10 @@ CERTIFICATE_FILE = "certificate.json"
 #: real; a marker on a real contract only moves it to the key nobody pins.
 SYNTHETIC_APP_FILE = "synthetic_app.json"
 #: The validation-context key :meth:`RewardBundle.load` passes its one read
-#: of :data:`SYNTHETIC_APP_FILE` under.
-_MARKER_CONTEXT = "synthetic_marker"
+#: of :data:`SYNTHETIC_APP_FILE` under, with the directory it read it in: an
+#: object no caller's context can name, so ``model_validate`` with a context
+#: of its own never stands in for the marker.
+_LOAD_MARKER_TOKEN: Final = object()
 #: ``environment_id`` of a synthetic reward bundle (``write_bundle``'s
 #: default). A contract naming it is about a synthetic app, marker or not.
 SYNTHETIC_ENVIRONMENT_ID = "environment_synthetic"
@@ -532,7 +534,7 @@ class RewardBundle(_Strict):
                 "oracle": oracle,
                 "certificate": certificate,
             },
-            context={_MARKER_CONTEXT: marker},
+            context={_LOAD_MARKER_TOKEN: (base, marker)},
         )
 
     @model_validator(mode="after")
@@ -541,14 +543,20 @@ class RewardBundle(_Strict):
         # is classified the same way, so its worker can't sign with the
         # ordinary key. The marker is checked whatever else says synthetic:
         # one that is there but no regular file, or cannot be read, is
-        # refused. load() passes the one read it made.
+        # refused. load() passes the one read it made, for the directory it
+        # made it in; anything else reads the marker here.
         context = info.context if isinstance(info.context, dict) else {}
-        if _MARKER_CONTEXT in context:
-            marker = bool(context[_MARKER_CONTEXT])
+        observed = context.get(_LOAD_MARKER_TOKEN)
+        directory = Path(self.directory).expanduser().resolve()
+        if (
+            isinstance(observed, tuple)
+            and len(observed) == 2
+            and observed[0] == directory
+            and isinstance(observed[1], bool)
+        ):
+            marker = observed[1]
         else:
-            marker = _synthetic_marker_present(
-                Path(self.directory) / SYNTHETIC_APP_FILE
-            )
+            marker = _synthetic_marker_present(directory / SYNTHETIC_APP_FILE)
         if not self.synthetic_app and (
             marker or is_synthetic_environment_id(self.contract.environment_id)
         ):

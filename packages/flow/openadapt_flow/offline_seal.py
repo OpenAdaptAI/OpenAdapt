@@ -45,6 +45,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import json
 import os
@@ -369,6 +370,50 @@ def _legacy_marker_present(marker: Path) -> bool:
     return True
 
 
+def recorded_in_index(path: Path) -> bool:
+    """Whether the authenticated index of the sealed set ``path`` lies in
+    lists it, there or not: a partial restore can drop a file the index still
+    names, and that file gone is not "no such file". False outside a sealed
+    set. A set that can't be opened raises :class:`ManifestUnreadable`: it
+    may record the file."""
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
+
+    try:
+        root, rel, writer = sealed_set.resolve(path)
+        if writer is not None:
+            return writer.recorded(rel)
+        if root is None:
+            return False
+        return sealed_set.open_set(root).recorded(rel)
+    except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
+        raise ManifestUnreadable(str(path)) from exc
+
+
+def read_regular_file(path: Path) -> bytes:
+    """``path``'s bytes, from a regular file only. It is opened without
+    following a symlink and without blocking (a FIFO with no writer would
+    stall the reader, which holds the run's lock), and checked through the
+    open descriptor before a byte is read: a FIFO, socket, device, directory
+    or symlink raises ``OSError``."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        chunks = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def run_is_synthetic(
     run_dir: Path | str,
     report_bytes: Optional[bytes] = None,
@@ -382,7 +427,8 @@ def run_is_synthetic(
     given), the legacy ``.synthetic_app`` marker (a link counts), or the
     durable manifest's ``synthetic_app``, which is written when the run starts
     and so holds for a paused run whose report was never saved. An absent
-    manifest says no; the report and the marker still decide. A manifest that
+    manifest says no; the report and the marker still decide, unless the
+    sealed set's authenticated index records one, which gone is unreadable. A manifest that
     is there but can't be read, decrypted or validated raises
     :class:`ManifestUnreadable`: it may be the only record that the run was
     synthetic, so it never stands for "not synthetic". ``manifest``: one the
@@ -416,6 +462,10 @@ def run_is_synthetic(
     if manifest is not None:
         return bool(getattr(manifest, "synthetic_app", False))
     if not present:
+        if any(recorded_in_index(p) for p in (path, Path(f"{path}{ENC_SUFFIX}"))):
+            # The authenticated index says the run had a manifest (a partial
+            # restore, say): gone is not "no manifest".
+            raise ManifestUnreadable(str(path))
         return False  # no manifest here: the report and the marker decided
     try:
         manifest = store.read_manifest()
@@ -624,9 +674,52 @@ def seal_run(
     makes one. A durable manifest that can't be read refuses
     (``manifest_unreadable``); a run with no report, ``report_missing``.
     """
-    from openadapt_flow.receipt_record import report_bytes_or_refuse
+    from openadapt_flow.receipt_record import receipt_lock
+    from openadapt_flow.sealed_maintenance import MaintenanceError
 
     run_dir = Path(run_dir)
+    # Read and classified once before the lock, so a refused run never waits
+    # for it, and again under it: what is sealed is what is there then.
+    before = _sealable_report(run_dir, expected_report_sha256)
+    with contextlib.ExitStack() as stack:
+        try:
+            # The receipt writer's own lock: no receipt is written between
+            # the check of it below and the Seal's publication, and a receipt
+            # writer checks a Seal published here against its own signer.
+            stack.enter_context(receipt_lock(run_dir))
+        except MaintenanceError as exc:
+            raise LocalSealError("run_busy", str(exc)) from exc
+        except OSError as exc:  # the run's lock can't be taken (EACCES)
+            raise LocalSealError("run_lock_unreadable", str(exc)) from exc
+        raw, report, digest = _sealable_report(run_dir, expected_report_sha256)
+        if raw != before[0]:
+            raise LocalSealError(
+                "report_changed", "report.json changed while waiting for the run"
+            )
+        return _seal_locked(
+            run_dir,
+            raw,
+            report,
+            digest,
+            home=home,
+            now=now,
+            enqueue=enqueue,
+            signer=signer,
+            authorization=authorization,
+            replace_unanchored=replace_unanchored,
+            allow_unredacted=allow_unredacted,
+            signer_factory=signer_factory,
+        )
+
+
+def _sealable_report(
+    run_dir: Path, expected_report_sha256: Optional[str]
+) -> tuple[bytes, dict[str, Any], str]:
+    """The run's report bytes, their parse and digest, once they are known to
+    be sealable by a machine key: one report, readable, the expected bytes
+    where given, and a run not on a synthetic app."""
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
     report_path = run_dir / "report.json"
     try:
         refuse_two_reports(report_path)
@@ -657,31 +750,7 @@ def seal_run(
         raise LocalSealError(exc.code, str(exc)) from exc
     if synthetic:
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
-    from openadapt_flow.receipt_record import receipt_lock
-    from openadapt_flow.sealed_maintenance import MaintenanceError
-
-    with contextlib.ExitStack() as stack:
-        try:
-            # The receipt writer's own lock: no receipt is written between
-            # the check of it below and the Seal's publication, and a receipt
-            # writer checks a Seal published here against its own signer.
-            stack.enter_context(receipt_lock(run_dir))
-        except MaintenanceError as exc:
-            raise LocalSealError("run_busy", str(exc)) from exc
-        return _seal_locked(
-            run_dir,
-            raw,
-            report,
-            digest,
-            home=home,
-            now=now,
-            enqueue=enqueue,
-            signer=signer,
-            authorization=authorization,
-            replace_unanchored=replace_unanchored,
-            allow_unredacted=allow_unredacted,
-            signer_factory=signer_factory,
-        )
+    return raw, report, digest
 
 
 def _seal_locked(
@@ -710,10 +779,18 @@ def _seal_locked(
     if not allow_unredacted:
         _refuse_unredacted(report)
     seal_path = run_dir / SEAL_FILE
-    if seal_path.exists():
+    try:
+        # A Seal the sealed index records that is gone (a partial restore)
+        # may be another key's: it is never taken for none.
+        indexed_gone = not _on_disk(seal_path) and recorded_in_index(seal_path)
+    except ManifestUnreadable as exc:
+        raise LocalSealError("existing_seal_unreadable", str(seal_path)) from exc
+    if indexed_gone:
+        raise LocalSealError("existing_seal_unreadable", f"{seal_path} is gone")
+    if _on_disk(seal_path):
         try:
             existing = LocalSealV1.model_validate(
-                loads_strict(seal_path.read_text(encoding="utf-8"))
+                loads_strict(read_regular_file(seal_path).decode("utf-8"))
             )
         except Exception as exc:
             raise LocalSealError("existing_seal_unreadable", str(seal_path)) from exc
@@ -724,13 +801,12 @@ def _seal_locked(
                 "already_sealed", "seal.json covers different report bytes"
             )
         if same_ref:
-            if authorization is not None:
-                # A retry under an authorization still opens the key it would
-                # sign with, so one out of the authorization's scope refuses,
-                # and returns only a Seal that key signed and that verifies.
-                if signer is None:
-                    signer = signer_factory() if signer_factory else signer_for(home)
-                _check_stored_seal(existing, digest, signer)
+            # A retry still opens the key it would sign with (the receipt's,
+            # where there is one), so it returns only a Seal that key signed
+            # and that verifies: never another key's, nor a damaged one.
+            if signer is None:
+                signer = signer_factory() if signer_factory else signer_for(home)
+            _check_stored_seal(existing, digest, signer)
             return existing
         if not replace_unanchored:
             raise LocalSealError(
@@ -839,7 +915,7 @@ def _check_receipt_provenance(
         # A link to nowhere is not "no receipt": something was put there.
         raise LocalSealError("receipt_unreadable", f"{path} is a dangling link")
     try:
-        raw = path.read_bytes() if reader is None else reader.read_bytes(rel)
+        raw = read_regular_file(path) if reader is None else reader.read_bytes(rel)
         envelope = loads_strict(raw.decode("utf-8"))
     except (
         OSError,

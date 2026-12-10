@@ -383,7 +383,12 @@ class _Lock:
     inside it is reached through the lock directory opened from there."""
 
     def __init__(
-        self, path: Path, dir_fd: int | None = None, *, held_fd: int | None = None
+        self,
+        path: Path,
+        dir_fd: int | None = None,
+        *,
+        held_fd: int | None = None,
+        held_stat: tuple[int, int, int] | None = None,
     ) -> None:
         self.path = Path(path)
         self.dir_fd = dir_fd if _LOCK_AT else None
@@ -391,15 +396,24 @@ class _Lock:
         #: The lock directory itself held open (:meth:`hold`): what is inside
         #: it is reached only through that one directory.
         self.held_fd = held_fd
+        #: Where it cannot be held open (Windows), the device, inode and
+        #: modification time :meth:`hold` saw at the name, which the name
+        #: must still show before anything in it is removed.
+        self.held_stat = held_stat
 
     @contextlib.contextmanager
     def hold(self) -> Iterator[_Lock]:
         """This lock directory opened once, and what is inside it reached
         through that one descriptor, so a newer lock made at the same name
         meanwhile is never touched. Where directories cannot be opened by
-        name (Windows), this lock, read by name."""
+        name (Windows), this lock, read by name, with the identity the name
+        showed now, which :meth:`is_held_generation` compares."""
         if not _LOCK_AT:
-            yield self
+            found = os.lstat(self.path)
+            yield _Lock(
+                self.path,
+                held_stat=(found.st_dev, found.st_ino, found.st_mtime_ns),
+            )
             return
         fd = os.open(
             self.name,
@@ -412,14 +426,60 @@ class _Lock:
             os.close(fd)
 
     def is_held_generation(self) -> bool:
-        """Whether the name still names the directory :meth:`hold` opened;
-        one that cannot be looked at is not known to."""
-        if self.held_fd is None:
-            return True
+        """Whether the name still names the directory :meth:`hold` opened
+        (or, where none is held open, still shows the identity it saw); one
+        that cannot be looked at, or a lock never held, is not known to."""
         try:
-            return os.path.samestat(self.lstat(), os.fstat(self.held_fd))
+            if self.held_fd is not None:
+                return os.path.samestat(self.lstat(), os.fstat(self.held_fd))
+            if self.held_stat is not None:
+                found = self.lstat()
+                return (found.st_dev, found.st_ino, found.st_mtime_ns) == (
+                    self.held_stat
+                )
         except OSError:
             return False
+        return False
+
+    def _changed_by_us(self) -> None:
+        """After a change of our own inside a lock held by name, the
+        modification time it now shows is the one held, while the name still
+        names the same directory."""
+        if self.held_stat is None:
+            return
+        try:
+            found = self.lstat()
+        except OSError:
+            return
+        if (found.st_dev, found.st_ino) == self.held_stat[:2]:
+            self.held_stat = (found.st_dev, found.st_ino, found.st_mtime_ns)
+
+    def clear_held(self) -> None:
+        """:func:`_clear_unowned` on the lock directory :meth:`hold` holds:
+        what is inside it is reached only through it (or, by name, only
+        while the name still shows it), and its name is removed only if,
+        checked just before, it still names it, so a newer lock made at the
+        name meanwhile is never touched."""
+        if not self.is_held_generation():
+            return
+        try:
+            entries = self.listdir()
+        except OSError:
+            return
+        if any(name.startswith(_OWNER_PREFIX) for name in entries):
+            return
+        with contextlib.suppress(OSError):
+            self.chmod(0o700)
+        for name in _PLACEHOLDERS:
+            if name not in entries:
+                continue
+            if not self.is_held_generation():
+                return
+            self.remove_placeholder(name)
+            self._changed_by_us()
+        if self.is_held_generation():
+            with contextlib.suppress(OSError):
+                self.rmdir()  # fails if a holder filled it meanwhile
 
     def mkdir(self) -> None:
         os.mkdir(self.name, 0o700, dir_fd=self.dir_fd)
@@ -428,6 +488,9 @@ class _Lock:
         return os.lstat(self.name, dir_fd=self.dir_fd)
 
     def chmod(self, mode: int) -> None:
+        if self.held_fd is not None:
+            os.fchmod(self.held_fd, mode)  # the directory held, never a newer one
+            return
         os.chmod(self.name, mode, dir_fd=self.dir_fd)
 
     def rmdir(self) -> None:
@@ -573,6 +636,7 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
         # set, whatever the umask left it (a 0777 umask makes it 000, where
         # no owner can be recorded), and a failure to is raised.
         lock.chmod(0o700)
+        made = lock.lstat()  # the directory we made, to tell a newer one by
     except BaseException:
         with contextlib.suppress(OSError):
             lock.rmdir()
@@ -587,7 +651,7 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
         # owner file (if any was made) and lock are removed, never stranded.
         with contextlib.suppress(OSError):
             lock.unlink(token)
-        if _held_by_other(lock, token):
+        if _held_by_other(lock, token, made):
             return None
         _clear_unowned(lock_dir, dir_fd=dir_fd)
         raise
@@ -612,7 +676,7 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
             # Denied in a lock another holder has made since evicting us:
             # contention. Denied in the lock we just made, which nobody else
             # holds, is raised (and our lock removed below), never retried.
-            if not _held_by_other(lock, token):
+            if not _held_by_other(lock, token, made):
                 raise
             alone = False
         if alone:
@@ -631,15 +695,19 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
         raise
 
 
-def _held_by_other(lock: _Lock, token: str) -> bool:
-    """Whether ``lock`` holds another owner file than ``token``; a lock that
-    cannot be listed (another user's) is held too."""
+def _held_by_other(lock: _Lock, token: str, made: os.stat_result) -> bool:
+    """Whether another holder is seen in ``lock``, the lock we made (``made``
+    its ``lstat`` then): its name now names another directory, or holds
+    another owner file than ``token``. Only what is seen counts: a lock that
+    cannot be listed (``EACCES``) is not known to be another's, so a denial
+    in our own lock is raised (and the lock removed), never waited on as
+    contention."""
     try:
+        if not os.path.samestat(lock.lstat(), made):
+            return True  # evicted, and the name taken by a newer lock
         entries = lock.listdir()
-    except FileNotFoundError:
-        return False
     except OSError:
-        return True
+        return False
     return any(n.startswith(_OWNER_PREFIX) and n != token for n in entries)
 
 
@@ -683,8 +751,23 @@ def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
     lock with no owner file still there past the stale window was left by a
     publisher that stopped between creating it and recording its owner.
     True when the lock cannot be inspected (another user's, say): it is
-    held, as far as anyone can tell."""
-    lock = _Lock(lock_dir, dir_fd)
+    held, as far as anyone can tell.
+
+    The lock directory is held (:meth:`_Lock.hold`) for the whole judgement:
+    everything in it is read and removed through it, and its name is removed
+    only while it still names it, so a newer lock made at the name meanwhile
+    is never touched."""
+    try:
+        with _Lock(lock_dir, dir_fd).hold() as lock:
+            return _break_held_stale_lock(lock)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # released meanwhile
+    except OSError:
+        return True  # cannot be opened to inspect: held
+
+
+def _break_held_stale_lock(lock: _Lock) -> bool:
+    """:func:`_break_stale_lock` on the lock directory ``lock`` holds."""
     try:
         entries = lock.listdir()
     except (FileNotFoundError, NotADirectoryError):
@@ -700,13 +783,16 @@ def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
         except OSError:
             return True  # what is in it cannot be told: held
         if legacy:
-            return _break_legacy_lock(lock_dir, dir_fd=dir_fd)
+            try:
+                return _break_held_legacy_lock(lock)
+            except OSError:
+                return True  # what is in it cannot be told: held
         try:
             age = time.time() - lock.mtime()
         except FileNotFoundError:
             return False
         if age > _STALE_PUBLISH_LOCK_S:
-            _clear_unowned(lock_dir, dir_fd=dir_fd)
+            lock.clear_held()
         return False
     for name in owners:
         try:
@@ -719,11 +805,14 @@ def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
             continue  # cleared by another waiter meanwhile
         with contextlib.suppress(OSError):
             lock.chmod(0o700)  # a dead holder left it read-only
+        if not lock.is_held_generation():
+            return False  # replaced meanwhile: a newer lock, not ours
         try:
             lock.unlink(name)
         except FileNotFoundError:
             continue  # cleared by another waiter meanwhile
-        _clear_unowned(lock_dir, dir_fd=dir_fd)
+        lock._changed_by_us()
+        lock.clear_held()
     return False
 
 
@@ -743,14 +832,14 @@ def _break_legacy_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
     still names the one inspected."""
     try:
         with _Lock(lock_dir, dir_fd).hold() as lock:
-            return _break_held_legacy_lock(lock, lock_dir, dir_fd)
+            return _break_held_legacy_lock(lock)
     except (FileNotFoundError, NotADirectoryError):
         return False  # released meanwhile
     except OSError:
         return True  # cannot be opened to inspect: held
 
 
-def _break_held_legacy_lock(lock: _Lock, lock_dir: Path, dir_fd: int | None) -> bool:
+def _break_held_legacy_lock(lock: _Lock) -> bool:
     """:func:`_break_legacy_lock` on the lock directory ``lock`` holds open."""
     found: dict[str, int | None] = {}
     try:
@@ -784,13 +873,15 @@ def _break_held_legacy_lock(lock: _Lock, lock_dir: Path, dir_fd: int | None) -> 
             return False
     try:
         for name in _PLACEHOLDERS:
+            if not lock.is_held_generation():
+                return False  # replaced meanwhile: a newer lock, not ours
             if lock.is_file_at(name):
                 with contextlib.suppress(FileNotFoundError):
                     lock.unlink(name)
+                lock._changed_by_us()
     except OSError:
         return True
-    if lock.is_held_generation():
-        _clear_unowned(lock_dir, dir_fd=dir_fd)
+    lock.clear_held()
     return False
 
 

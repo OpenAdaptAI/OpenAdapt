@@ -1776,15 +1776,28 @@ def write_bytes(
 def side_lock(path: Path | str, purpose: str) -> Iterator[None]:
     """A lock for one operation on ``path`` that also writes through the
     sealed set (whose writer takes the set's own lock for each write, and
-    can't be nested inside it): a private folder per path and purpose."""
+    can't be nested inside it): a private folder per physical directory and
+    purpose, so every name for one directory (``/var`` and ``/private/var``,
+    a symlink, another case on a case-insensitive disk) takes the same lock."""
     from openadapt_flow import at_rest
 
-    digest = hashlib.sha256(os.fsencode(_abs(path))).hexdigest()[:32]
+    digest = hashlib.sha256(_physical_identity(path)).hexdigest()[:32]
     lock_dir = at_rest._home() / "locks" / f"{purpose}-{digest}"
     at_rest._private_dir(lock_dir.parent)
     at_rest._private_dir(lock_dir)
     with mutation_lock(lock_dir):
         yield
+
+
+def _physical_identity(path: Path | str) -> bytes:
+    """What names ``path``'s directory whatever path reaches it: its device
+    and inode while it exists, else its resolved, case-folded path."""
+    resolved = os.path.normcase(os.path.realpath(_abs(path)))
+    try:
+        found = os.stat(resolved)
+    except FileNotFoundError:
+        return os.fsencode(resolved)
+    return f"{found.st_dev}:{found.st_ino}".encode("ascii")
 
 
 def replace_bytes(path: Path | str, data: bytes) -> None:

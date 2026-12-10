@@ -709,20 +709,33 @@ def _refuse_other_seal(run_dir: Path, digest: str, chosen: "SealSigner") -> None
         SEAL_FILE,
         LocalSealError,
         LocalSealV1,
+        ManifestUnreadable,
         _check_stored_seal,
         loads_strict,
+        read_regular_file,
+        recorded_in_index,
     )
 
     path = run_dir / SEAL_FILE
     try:
         os.lstat(path)
     except FileNotFoundError:
+        # Gone is "no Seal" only where the sealed index never recorded one
+        # (a partial restore can drop another key's Seal).
+        try:
+            recorded = recorded_in_index(path)
+        except ManifestUnreadable as exc:
+            raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
+        if recorded:
+            raise ReceiptRecordError("existing_seal_unreadable", f"{path} is gone")
         return
     except OSError as exc:
         raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
     try:
+        # Only a regular file is read, without blocking: a FIFO there would
+        # stall this writer under the run's lock.
         seal = LocalSealV1.model_validate(
-            loads_strict(path.read_text(encoding="utf-8"))
+            loads_strict(read_regular_file(path).decode("utf-8"))
         )
     except (OSError, ValueError, RecursionError) as exc:
         raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
@@ -734,6 +747,18 @@ def _refuse_other_seal(run_dir: Path, digest: str, chosen: "SealSigner") -> None
         _check_stored_seal(seal, digest, chosen)
     except LocalSealError as exc:
         raise ReceiptRecordError("sealed_elsewhere", str(exc)) from exc
+
+
+def _read_existing(path: Path) -> bytes:
+    """A receipt file already in the run, read for comparison: through its
+    sealed set, or, in plaintext, from a regular file only and without
+    blocking (a FIFO there would stall the writer under the run's lock)."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import read_regular_file
+
+    if sealed_set.is_sealed_path(path):
+        return sealed_set.read_bytes(path)
+    return read_regular_file(path)
 
 
 def _write_locked(
@@ -850,14 +875,26 @@ def _write_locked(
     out = run_dir / RECEIPT_FILE
     private = run_dir / PRIVATE_FILE
     legacy = None
-    if sealed_set.is_file(out):
+    present = sealed_set.is_file(out)
+    if not present:
+        from openadapt_flow.offline_seal import recorded_in_index
+
         try:
-            existing = r.loads_strict(sealed_set.read_bytes(out))
+            # A receipt the sealed index records that is gone (a partial
+            # restore) is never re-signed as if the run had none.
+            recorded = recorded_in_index(out)
+        except ManifestUnreadable as exc:
+            raise ReceiptRecordError("receipt_unreadable", str(out)) from exc
+        if recorded:
+            raise ReceiptRecordError("receipt_unreadable", f"{out} is gone")
+    if present:
+        try:
+            existing = r.loads_strict(_read_existing(out))
             if r.is_receipt_envelope(existing):
                 checked = r.verify_receipt(
                     existing,
                     registry,
-                    openings=r.loads_strict(sealed_set.read_bytes(private)),
+                    openings=r.loads_strict(_read_existing(private)),
                 )
                 if (
                     not checked.ok
@@ -890,7 +927,7 @@ def _write_locked(
                 write_public_card(
                     run_dir,
                     existing,
-                    r.loads_strict(sealed_set.read_bytes(private))["openings"],
+                    r.loads_strict(_read_existing(private))["openings"],
                 )
                 return existing, synthetic
         except (OSError, ValueError) as exc:
