@@ -447,21 +447,50 @@ def rename_no_replace(source: str, target: str, *, dir_fd: int | None = None) ->
     ``renameatx_np(RENAME_EXCL)`` on macOS, a rename (which never replaces)
     on Windows. Elsewhere, or where the file system lacks it, it refuses
     (``OSError``) rather than check and then replace."""
-    import ctypes
-    import sys
-
     if _windows():
         os.rename(source, target)
         return
+    _rename_flagged(source, target, dir_fd, linux=1, darwin=0x4)
+
+
+def rename_exchange(source: str, target: str, *, dir_fd: int | None = None) -> None:
+    """Swap the entries ``source`` and ``target`` (both in ``dir_fd``'s
+    directory, when given) atomically: ``renameat2(RENAME_EXCHANGE)`` on
+    Linux, ``renameatx_np(RENAME_SWAP)`` on macOS. Elsewhere (Windows), or
+    where the file system lacks it, ``OSError`` (``ENOTSUP``, ``ENOSYS``,
+    ``EINVAL``); either name missing, ``FileNotFoundError``."""
+    if _windows():
+        raise OSError(errno.ENOTSUP, "no atomic exchange here", target)
+    _rename_flagged(source, target, dir_fd, linux=2, darwin=0x2)
+
+
+#: What :func:`rename_exchange` raises where it isn't supported.
+NO_EXCHANGE = frozenset(
+    code
+    for code in (
+        getattr(errno, name, None)
+        for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL")
+    )
+    if code is not None
+)
+
+
+def _rename_flagged(
+    source: str, target: str, dir_fd: int | None, *, linux: int, darwin: int
+) -> None:
+    """``renameat2`` (Linux) or ``renameatx_np`` (macOS) with a flag."""
+    import ctypes
+    import sys
+
     if sys.platform == "linux":
-        name, flag, here = "renameat2", 1, -100
+        name, flag, here = "renameat2", linux, -100
     elif sys.platform == "darwin":
-        name, flag, here = "renameatx_np", 0x4, -2
+        name, flag, here = "renameatx_np", darwin, -2
     else:
-        raise OSError(errno.ENOTSUP, "no atomic no-replace rename here", target)
+        raise OSError(errno.ENOTSUP, "no flagged atomic rename here", target)
     operation = getattr(ctypes.CDLL(None, use_errno=True), name, None)
     if operation is None:
-        raise OSError(errno.ENOTSUP, "no atomic no-replace rename here", target)
+        raise OSError(errno.ENOTSUP, "no flagged atomic rename here", target)
     operation.argtypes = (
         ctypes.c_int,
         ctypes.c_char_p,
@@ -485,6 +514,7 @@ def write_private_atomically(
     mode: int = 0o600,
     overwrite: bool = True,
     before_replace: Optional[Callable[[], None]] = None,
+    exchange: Optional[Callable[[str, int | None], None]] = None,
 ) -> bool:
     """Publish ``data`` as ``name`` in ``directory`` whole or not at all.
 
@@ -502,7 +532,16 @@ def write_private_atomically(
     through it, so a directory renamed away and replaced at its name
     meanwhile is never written into. ``before_replace`` runs once the bytes
     are staged and fsynced, right before they take the name: when it raises,
-    the temporary file is removed and the name is left as it is."""
+    the temporary file is removed and the name is left as it is.
+
+    With ``exchange`` (and ``overwrite``) the bytes take the name by an
+    atomic swap (:func:`rename_exchange`), and ``exchange`` is then given
+    the temporary name (and the ``dir_fd`` it is in), which holds the very
+    file the swap displaced: when
+    it raises, the two are swapped back (the displaced file at its name
+    again, losslessly) and it propagates; else the displaced file is
+    removed. Where no swap is supported it falls back to ``os.replace``
+    (``before_replace`` is then the last check)."""
     if dir_fd is not None and os.open not in os.supports_dir_fd:
         dir_fd = None
     base = Path(".") if dir_fd is not None else Path(directory)
@@ -521,7 +560,9 @@ def write_private_atomically(
                 os.fchmod(handle.fileno(), mode)
         if before_replace is not None:
             before_replace()
-        if overwrite:
+        if overwrite and exchange is not None:
+            published = _exchange(temporary, final, dir_fd, exchange)
+        if overwrite and not published:
             os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             published = True
         else:
@@ -541,11 +582,34 @@ def write_private_atomically(
                 except FileExistsError:
                     pass
     finally:
-        if not published or not overwrite:
+        if not published or not overwrite or exchange is not None:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=dir_fd)
     _fsync_directory(directory, dir_fd)
     return published
+
+
+def _exchange(
+    temporary: str,
+    final: str,
+    dir_fd: int | None,
+    check: Callable[[str, int | None], None],
+) -> bool:
+    """Swap ``temporary`` into ``final`` and run ``check`` on the file it
+    displaced (now at ``temporary``); swap back when ``check`` raises.
+    False where no swap is supported (nothing changed)."""
+    try:
+        rename_exchange(temporary, final, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in NO_EXCHANGE:
+            return False
+        raise
+    try:
+        check(temporary, dir_fd)
+    except BaseException:
+        rename_exchange(temporary, final, dir_fd=dir_fd)
+        raise
+    return True
 
 
 def _fsync_directory(directory: Path, dir_fd: int | None) -> None:

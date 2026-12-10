@@ -766,10 +766,30 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
                 )
             _check_pinned(pinned, handle, key)
         sealed = _classify_pinned(pinned, handle, key)
+        if late and sealed and not isinstance(key, tuple):
+            # A sealed run that arrived after both looks found nothing is
+            # never held by its name alone: pinned through its handle now
+            # and checked to be the run identified, or refused.
+            key = _run_identity(pinned)
+            if not isinstance(key, tuple):
+                raise ReceiptRecordError(
+                    "run_replaced", f"{pinned} came and went before it was pinned"
+                )
+            handle = late[0]()
+            if _run_identity(pinned, handle) != key:
+                raise ReceiptRecordError(
+                    "run_replaced", f"{pinned} changed before it was pinned"
+                )
+            sealed = _classify_pinned(pinned, handle, key)
         with _take_receipt_lock(pinned, sealed, handle, key):
             if _classify_pinned(pinned, handle, key) != sealed:
                 raise ReceiptRecordError(
                     "run_replaced", f"{pinned} changed sealed or plaintext"
+                )
+            if not isinstance(key, tuple) and os.path.lexists(pinned):
+                # Held as missing: a run there now arrived unpinned.
+                raise ReceiptRecordError(
+                    "run_replaced", f"{pinned} arrived after it was locked"
                 )
             held[key] = [1, pinned, handle, sealed, {_spelling(Path(run_dir))}, key]
             try:
@@ -946,6 +966,8 @@ def publish_file(
     mode: int = 0o600,
     overwrite: bool = True,
     before_replace: Optional[Callable[[], None]] = None,
+    expected: Optional[bytes] = None,
+    exchange: Optional[Callable[[str, Optional[int]], None]] = None,
 ) -> bool:
     """Publish ``data`` as ``path``, a file of a run, whole or not at all
     (:func:`~.private_file.write_private_atomically`): through the run's
@@ -958,20 +980,38 @@ def publish_file(
     ``before_replace`` runs right before the bytes take the name (staged and
     fsynced first in plaintext; inside the sealed writer's mutation lock,
     right before the file and index are committed, when encrypted); when it
-    raises, nothing is published."""
+    raises, nothing is published.
+
+    Encrypted, the set's directory must still be the run this thread's
+    :func:`receipt_lock` holds, checked inside the writer's hold before
+    anything is staged and again right before the index is written
+    (``run_replaced``: nothing is written into a run put at its name), and
+    ``expected`` replaces only a file still holding exactly those bytes
+    (False otherwise). In plaintext ``exchange`` swaps the bytes in and
+    checks the file displaced, swapping it back when the check raises
+    (:func:`~.private_file.write_private_atomically`)."""
     from openadapt_flow import sealed_set
     from openadapt_flow.private_file import write_private_atomically
 
     handle = held_directory(path.parent)
     if held_sealed(path.parent):
+        entry = _held_at(path.parent)
+        identity = entry[5] if entry is not None else None
         # Never plaintext; the checks run inside the set's mutation lock.
-        return sealed_set.write_bytes(
-            path,
-            data,
-            sealed_only=True,
-            before_replace=before_replace,
-            overwrite=overwrite,
-        )
+        try:
+            return sealed_set.write_bytes(
+                path,
+                data,
+                sealed_only=True,
+                before_replace=before_replace,
+                overwrite=overwrite,
+                expected=expected,
+                root_identity=identity if isinstance(identity, tuple) else None,
+            )
+        except sealed_set.SealedSetReplaced as exc:
+            raise ReceiptRecordError("run_replaced", str(exc)) from exc
+    if expected is not None:
+        raise ValueError("expected bytes are checked in an encrypted run only")
     return write_private_atomically(
         path.parent,
         path.name,
@@ -980,6 +1020,7 @@ def publish_file(
         mode=mode,
         overwrite=overwrite,
         before_replace=before_replace,
+        exchange=exchange,
     )
 
 

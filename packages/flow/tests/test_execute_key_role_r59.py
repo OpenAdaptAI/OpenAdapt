@@ -179,7 +179,9 @@ def test_the_backup_check_runs_after_the_report_is_staged(tmp_path, monkeypatch)
     monkeypatch.setattr(private_file, "_create_private", create)
     monkeypatch.setattr(cloud_seal, "_require_kept", kept)
     cloud_seal.attach_receipt(run, {"execution_id": "e1"}, "e1")
-    assert order[-2:] == ["stage report", "check"]
+    staged = len(order) - 1 - order[::-1].index("stage report")
+    # Checked once staged, and again once swapped in where swaps exist.
+    assert order[staged + 1 :] in (["check"], ["check", "check"])
 
 
 # 3. P2: the candidate is checked and terminal_prepared recorded in one hold.

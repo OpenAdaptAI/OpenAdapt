@@ -13,10 +13,11 @@ import hashlib
 import os
 import stat
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from openadapt_flow.private_file import open_binary
 
@@ -26,10 +27,13 @@ class MaintenanceError(ValueError):
 
 
 @contextmanager
-def _root_directory_lock(root: Path, deadline: float) -> Iterator[None]:
-    """Pin/lock the root inode across header replacement on the proven backend."""
+def _root_directory_lock(
+    root: Path, deadline: float
+) -> Iterator[Optional[tuple[int, int]]]:
+    """Pin/lock the root inode across header replacement on the proven
+    backend; gives the device and inode it pinned (None off POSIX)."""
     if os.name != "posix":
-        yield
+        yield None
         return
     import fcntl
 
@@ -58,7 +62,7 @@ def _root_directory_lock(root: Path, deadline: float) -> Iterator[None]:
                 raise MaintenanceError("source_directory_ancestry_changed")
 
         revalidate()
-        yield
+        yield (original.st_dev, original.st_ino)
         revalidate()
     finally:
         try:
@@ -90,13 +94,55 @@ def lock_root() -> Path:
     return root
 
 
+#: The mutation locks this thread holds: canonical root -> [depth, the
+#: device and inode pinned].
+_HELD = threading.local()
+
+
 @contextmanager
 def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
-    """Kernel-released, no-follow lock; a stale lock file is not ownership."""
+    """Kernel-released, no-follow lock; a stale lock file is not ownership.
+
+    Reentrant in one thread for one canonical root: a hold taken inside
+    another (rotation or retention opening the set, which recovers an
+    interrupted write under this lock) checks the root is still the
+    directory pinned (``source_directory_replaced``) and never waits on
+    its own lock; the outermost hold alone releases it."""
     root = Path(os.path.normcase(os.path.realpath(root)))
-    with named_lock(os.fsencode(root), wait_s=wait_s) as deadline:
-        with _root_directory_lock(root, deadline):
+    held: dict[Path, list[Any]] = _HELD.__dict__.setdefault("roots", {})
+    entry = held.get(root)
+    if entry is not None:
+        _same_directory(root, entry[1])
+        entry[0] += 1
+        try:
             yield
+        finally:
+            entry[0] -= 1
+            _same_directory(root, entry[1])
+        return
+    with named_lock(os.fsencode(root), wait_s=wait_s) as deadline:
+        with _root_directory_lock(root, deadline) as identity:
+            held[root] = [1, identity]
+            try:
+                yield
+            finally:
+                del held[root]
+
+
+def _same_directory(root: Path, identity: object) -> None:
+    """Refuse (``source_directory_replaced``) unless ``root`` is still the
+    directory whose device and inode are ``identity`` (None: unpinned)."""
+    if identity is None:
+        return
+    try:
+        current = root.lstat()
+    except OSError as exc:
+        raise MaintenanceError("source_directory_replaced") from exc
+    if (
+        not stat.S_ISDIR(current.st_mode)
+        or (current.st_dev, current.st_ino) != identity
+    ):
+        raise MaintenanceError("source_directory_replaced")
 
 
 @contextmanager

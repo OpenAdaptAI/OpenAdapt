@@ -58,11 +58,14 @@ def _explicit(key: str) -> None:
 def _verified(
     root: Path, key: str
 ) -> tuple[sealed_set.SealedSet, tuple[RetentionTarget, ...], RetentionTarget]:
-    disk = _tree(root)
-    if sealed_set.HEADER not in disk:
+    if sealed_set.HEADER not in _tree(root):
         raise RotationError("sealed_set_required")
-    header = _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER])
+    # Opened first: a write cut off in the set is recovered (under its
+    # mutation lock, reentrant for a commit that holds it) before the
+    # inventory is taken, so dry run and commit see the same directory.
     opened = sealed_set.SealedSet.open(root, key)
+    disk = _tree(root)
+    header = _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER])
     index = sealed_set._open_index(root, opened._header, opened._key)
     if sealed_set._canonical(index) != sealed_set._canonical(opened._files):
         raise RotationError("inventory_not_finalized")

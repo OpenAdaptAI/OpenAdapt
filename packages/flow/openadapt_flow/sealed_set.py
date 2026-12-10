@@ -104,6 +104,11 @@ class SealedSetError(ValueError):
     """A sealed set is malformed, incomplete or was changed after sealing."""
 
 
+class SealedSetReplaced(SealedSetError):
+    """The directory a write was bound to is no longer at the set's path (a
+    run renamed away and another put at its name): nothing was written."""
+
+
 class SealedSetKeyError(SealedSetError):
     """A sealed set was found but no key was configured to open it."""
 
@@ -518,9 +523,11 @@ def _disk_files(root: Path) -> list[str]:
 
 
 #: What an interrupted write leaves beside a file of the set: the spare a
-#: :meth:`SealedSetWriter.commit` keeps of the file it replaces, and the
+#: :meth:`SealedSetWriter.commit` keeps of the file it replaces (or, for a
+#: file the set did not hold, a marker holding :data:`_NEW_ENTRY`), and the
 #: staging file of :func:`_atomic_write`. Neither is ever a file of the set.
 _SPARE: Final = re.compile(r"\.(.+)\.[0-9a-f]{12}\.rollback")
+_NEW_ENTRY: Final = b"OPENADAPT-SEALED-NEW-ENTRY/1\n"
 _STAGED: Final = re.compile(r"\.(.+)\.[0-9a-f]{12}\.tmp")
 
 #: ``os.link`` errors of a file system without hard links (FAT, exFAT, some
@@ -549,9 +556,11 @@ def _recover_leftovers(
     authenticated ``indexed`` entry still names, beside a file it no longer
     matches (cut off before the index was written), is renamed back over
     that file; one the file beside it already supersedes (cut off after) is
-    removed. A spare neither matches, or with no indexed file beside it (an
-    unfinished set has no index), refuses (:class:`SealedSetError`), as does
-    a directory that can't be changed."""
+    removed. A new-entry marker whose file the index does not name (a first
+    insertion cut off before the index) is removed with that file; one the
+    index names is removed alone. A spare neither matches, or with no
+    indexed file beside it (an unfinished set has no index), refuses
+    (:class:`SealedSetError`), as does a directory that can't be changed."""
     by_physical = {
         _physical(rel, e["codec"]): e  # type: ignore[arg-type]
         for rel, e in (indexed or {}).items()
@@ -572,6 +581,11 @@ def _recover_leftovers(
                 if _sha256(_read_entry(live)) == entry["sha256"]:
                     os.unlink(root / rel)  # committed: the spare is stale
                     continue
+            if entry is None and _read_entry(root / rel) == _NEW_ENTRY:
+                with suppress(FileNotFoundError):
+                    os.unlink(live)  # never indexed: the insertion is undone
+                os.unlink(root / rel)
+                continue
             if (
                 entry is not None
                 and _sha256(_read_entry(root / rel)) == entry["sha256"]
@@ -599,8 +613,12 @@ def _keep_spare(original: Path, spare: Path) -> None:
     except OSError as exc:
         if exc.errno not in _NO_HARD_LINKS:
             raise
-    data = _read_entry(original)
-    descriptor = _create_private(os.fspath(spare), None)
+    _write_new_private(spare, _read_entry(original))
+
+
+def _write_new_private(path: Path, data: bytes) -> None:
+    """Make ``path`` exclusively, owner-only, holding ``data``, fsynced."""
+    descriptor = _create_private(os.fspath(path), None)
     try:
         view = memoryview(data)
         while view:
@@ -609,9 +627,22 @@ def _keep_spare(original: Path, spare: Path) -> None:
     except BaseException:
         os.close(descriptor)
         with suppress(FileNotFoundError):
-            os.unlink(spare)
+            os.unlink(path)
         raise
     os.close(descriptor)
+
+
+def _require_root(root: Path, identity: Optional[tuple[int, int]]) -> None:
+    """Refuse (:class:`SealedSetReplaced`) unless ``root`` is still the
+    directory whose device and inode are ``identity`` (None: unbound)."""
+    if identity is None:
+        return
+    try:
+        found = os.lstat(root)
+    except OSError as exc:
+        raise SealedSetReplaced(f"{root} is gone: {exc}") from exc
+    if not stat.S_ISDIR(found.st_mode) or (found.st_dev, found.st_ino) != identity:
+        raise SealedSetReplaced(f"{root} is no longer the directory written to")
 
 
 # -- header ------------------------------------------------------------------
@@ -1425,8 +1456,11 @@ class SealedSetWriter:
         self._header_revision = _sha256(raw)
 
     @contextmanager
-    def _mutation(self) -> Iterator[None]:
+    def _mutation(
+        self, root_identity: Optional[tuple[int, int]] = None
+    ) -> Iterator[None]:
         with self._lock, mutation_lock(self.root):
+            _require_root(self.root, root_identity)
             try:
                 current = _sha256(_read_entry(self.root / HEADER))
             except OSError as exc:
@@ -1456,20 +1490,58 @@ class SealedSetWriter:
         *,
         before_write: Optional[Callable[[], None]] = None,
         overwrite: bool = True,
+        expected: Optional[bytes] = None,
+        root_identity: Optional[tuple[int, int]] = None,
     ) -> bool:
         """Seal ``data`` as ``rel``; a structural file stays plaintext.
         ``before_write`` runs inside the set's mutation lock, right before
         the bytes are written; when it raises, nothing is. With
-        ``overwrite=False`` a file the set already holds is kept (False),
-        checked in the same hold."""
+        ``overwrite=False`` a file the set already holds, or one already on
+        disk at its name, is kept (False); with ``expected`` only a file
+        holding exactly those bytes is replaced (False otherwise); both
+        checked in the same hold (:meth:`_keeps_existing`). With
+        ``root_identity`` the set's directory must still be the one with
+        that device and inode (:class:`SealedSetReplaced`)."""
         entry = self._classified(rel)
-        with self._mutation():
-            if not overwrite and rel in self._codecs:
+        with self._mutation(root_identity):
+            if self._keeps_existing(rel, entry, overwrite, expected):
                 return False
             if before_write is not None:
                 before_write()
             self._write_locked(rel, data, entry)
         return True
+
+    def _keeps_existing(
+        self, rel: str, entry: FileKind, overwrite: bool, expected: Optional[bytes]
+    ) -> bool:
+        """Whether a write of ``rel`` must keep what is there (inside the
+        mutation lock). A file the set holds is kept with ``overwrite=False``
+        or when it no longer holds ``expected``; a name the set does not
+        hold is written only once nothing is on disk at it (another writer
+        resumed on this set wrote it first, or, on a case-insensitive disk,
+        it is another case of a file the set holds): kept with
+        ``overwrite=False``, refused (:class:`SealedSetError`) otherwise,
+        never written over or removed."""
+        if rel in self._codecs:
+            if not overwrite:
+                return True
+            return expected is not None and self.read_bytes(rel) != expected
+        if expected is not None:
+            return True  # nothing there to hold the bytes expected
+        codecs: tuple[Codec, ...] = (
+            ("set", "plain") if not overwrite else (self._codec_for(entry),)
+        )
+        for codec in codecs:
+            physical = _physical(rel, codec)
+            if os.path.lexists(self.root / physical):
+                if not overwrite:
+                    return True
+                raise SealedSetError(
+                    f"refusing to write {rel} in {self.root}: {physical} is "
+                    "already on disk outside this writer (another writer's, or "
+                    "another case of a file the set holds)"
+                )
+        return False
 
     def _write_locked(self, rel: str, data: bytes, entry: FileKind) -> None:
         old = self._codecs.get(rel)
@@ -1492,56 +1564,85 @@ class SealedSetWriter:
         *,
         before_commit: Optional[Callable[[], None]] = None,
         overwrite: bool = True,
+        expected: Optional[bytes] = None,
+        root_identity: Optional[tuple[int, int]] = None,
     ) -> Optional[str]:
         """Write ``rel`` and finalize the set in one mutation-lock hold,
         whole or not at all: ``before_commit`` runs first, inside the lock
         (when it raises nothing is written); the file ``rel`` replaces is
         kept under a second name until the new index is written
-        (:func:`_keep_spare`), and put back by a rename when the write or
-        the index fails (``ENOSPC``), so the index on disk always
-        authenticates the bytes beside it and a retry starts from the set as
-        it was. A process cut off in between leaves that spare, which the
-        next open or writer recovers (:func:`_recover_leftovers`). With
-        ``overwrite=False`` a file the set already holds is kept (None),
-        checked in the same hold: the header is the one this writer read,
-        so no write since is missed."""
+        (:func:`_keep_spare`), and a file the set did not hold gets a
+        new-entry marker there instead (:data:`_NEW_ENTRY`). When the write
+        or the index fails (``ENOSPC``, an interrupt) before the index is
+        on disk, the spare is renamed back (the new file removed), so the
+        index on disk always authenticates the bytes beside it and a retry
+        starts from the set as it was; a rollback that can't finish leaves
+        the spare, never removed. Once the index is on disk the new file
+        stays, whatever is raised after. A process cut off in between leaves
+        the spare or marker, which the next open or writer recovers
+        (:func:`_recover_leftovers`). ``overwrite``, ``expected`` and
+        ``root_identity`` are checked in the same hold as in :meth:`write`
+        (None when a file is kept); ``root_identity`` again right before the
+        index is written."""
         entry = self._classified(rel)
-        with self._mutation():
-            if not overwrite and rel in self._codecs:
+        with self._mutation(root_identity):
+            if self._keeps_existing(rel, entry, overwrite, expected):
                 return None
             if before_commit is not None:
                 before_commit()
             old = self._codecs.get(rel)
             codecs, hashes = dict(self._codecs), dict(self._hashes)
             original = None if old is None else self.root / _physical(rel, old)
-            spare: Optional[Path] = None
-            if original is not None:
-                spare = original.with_name(
-                    f".{original.name}.{secrets.token_hex(6)}.rollback"
-                )
-                _keep_spare(original, spare)
             written = self.root / _physical(rel, self._codec_for(entry))
+            beside = written if original is None else original
+            spare = beside.with_name(f".{beside.name}.{secrets.token_hex(6)}.rollback")
+            if original is None:
+                spare.parent.mkdir(parents=True, exist_ok=True)
+                _write_new_private(spare, _NEW_ENTRY)
+            else:
+                _keep_spare(original, spare)
+            revision, settled = self._header_revision, False
             try:
                 self._write_locked(rel, data, entry)
-                transient = frozenset(
-                    () if spare is None else (spare.relative_to(self.root).as_posix(),)
+                digest = self._finalize_locked(
+                    transient=frozenset((spare.relative_to(self.root).as_posix(),)),
+                    root_identity=root_identity,
                 )
-                return self._finalize_locked(transient=transient)
+                settled = True
+                return digest
             except BaseException:
-                if original is not None and written != original:
-                    with suppress(FileNotFoundError):
-                        os.unlink(written)
-                if spare is not None and original is not None:
-                    os.replace(spare, original)
-                elif original is None:
-                    with suppress(FileNotFoundError):
-                        os.unlink(written)
+                published = self._index_published(revision)
+                if published is None:
+                    raise  # the header can't be read: everything stays
+                if published:
+                    settled = True  # the new file is the one indexed
+                    raise
                 self._codecs, self._hashes = codecs, hashes
+                if original is None or written != original:
+                    with suppress(FileNotFoundError):
+                        os.unlink(written)
+                if original is not None:
+                    os.replace(spare, original)
+                settled = True
                 raise
             finally:
-                if spare is not None:
+                if settled:
                     with suppress(FileNotFoundError):
                         os.unlink(spare)
+
+    def _index_published(self, revision: str) -> Optional[bool]:
+        """Whether the header on disk is no longer the one this writer read
+        (``revision``): the index :meth:`commit` wrote is published, and
+        this writer now holds it. None when the header can't be read."""
+        try:
+            current = _sha256(_read_entry(self.root / HEADER))
+        except OSError:
+            return None
+        if current == revision:
+            return False
+        self._header_revision = current
+        self._indexed = frozenset({**self._gone, **self._codecs})
+        return True
 
     @staticmethod
     def _codec_for(entry: FileKind) -> Codec:
@@ -1647,11 +1748,16 @@ class SealedSetWriter:
             return self._finalize_locked(adopt_external=adopt_external)
 
     def _finalize_locked(
-        self, *, adopt_external: bool = False, transient: frozenset[str] = frozenset()
+        self,
+        *,
+        adopt_external: bool = False,
+        transient: frozenset[str] = frozenset(),
+        root_identity: Optional[tuple[int, int]] = None,
     ) -> str:
         """:meth:`finalize` inside the mutation lock. ``transient`` names the
         files this writer itself keeps for a rollback (:meth:`commit`), never
-        part of the set."""
+        part of the set; ``root_identity`` is checked right before the index
+        is written (:func:`_require_root`)."""
         if adopt_external:
             self._adopt_external()
         expected = {_physical(rel, c): rel for rel, c in self._codecs.items()}
@@ -1689,6 +1795,7 @@ class SealedSetWriter:
         self._header["set_digest"] = digest
         if self._new and isinstance(self._key, V3Key) and self.kind != "bundle":
             self._close_bucket()
+        _require_root(self.root, root_identity)
         self._write_header()
         # A later finalize on this writer keeps what this one published.
         self._indexed = frozenset(indexed)
@@ -2105,6 +2212,8 @@ def write_bytes(
     sealed_only: bool = False,
     before_replace: Optional[Callable[[], None]] = None,
     overwrite: bool = True,
+    expected: Optional[bytes] = None,
+    root_identity: Optional[tuple[int, int]] = None,
 ) -> bool:
     """Write ``path``; sealed if it lies in an active writer or a sealed set.
 
@@ -2115,10 +2224,17 @@ def write_bytes(
     A finished set's file and index are replaced whole or not at all
     (:meth:`SealedSetWriter.commit`). With ``overwrite=False`` an existing
     file is kept (False): in a sealed set checked inside the writer's own
-    mutation-lock hold, never by a look before it.
+    mutation-lock hold, never by a look before it. In a sealed set,
+    ``expected`` replaces only a file holding exactly those bytes (False
+    otherwise), and ``root_identity`` (the device and inode of the set's
+    directory the caller holds) refuses a set whose directory is another
+    by then (:class:`SealedSetReplaced`), before the writer opens it and
+    inside its hold.
     """
     root, rel = _locate(path)
     if root is None:
+        if expected is not None or root_identity is not None:
+            raise PermissionError(f"{path} is not in a sealed set; not written")
         if sealed_only:
             raise PermissionError(f"{path} is not in a sealed set; not written")
         if before_replace is not None:
@@ -2136,12 +2252,25 @@ def write_bytes(
     with _STATE_LOCK:
         writer = _WRITERS.get(root)
     if writer is not None:
-        return writer.write(rel, data, before_write=before_replace, overwrite=overwrite)
+        return writer.write(
+            rel,
+            data,
+            before_write=before_replace,
+            overwrite=overwrite,
+            expected=expected,
+            root_identity=root_identity,
+        )
+    _require_root(Path(root), root_identity)
     kind = header_kind(root)
     passphrase = _require_passphrase(Path(root), kind, key)
     resumed = SealedSetWriter(root, kind, passphrase, resume=True)
     committed = resumed.commit(
-        rel, data, before_commit=before_replace, overwrite=overwrite
+        rel,
+        data,
+        before_commit=before_replace,
+        overwrite=overwrite,
+        expected=expected,
+        root_identity=root_identity,
     )
     return committed is not None
 

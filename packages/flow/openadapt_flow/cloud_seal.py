@@ -192,12 +192,16 @@ def _attach_receipt_locked(
     # Staged owner-only before its first byte (whatever the umask), fsynced,
     # then renamed over report.json through the run's held handle, once the
     # backup kept is checked, right before that rename, to be still there as
-    # kept: one gone meanwhile leaves report.json as it is.
+    # kept: one gone meanwhile leaves report.json as it is. In plaintext the
+    # rename is a swap where the platform has one, and the backup is
+    # checked again once report.json is swapped in: one changed or made
+    # readable by others in between swaps the original report back.
     data = json.dumps(report, indent=2, sort_keys=False) + "\n"
     publish_file(
         report_path,
         data.encode("utf-8"),
         before_replace=lambda: _require_kept(backup, kept),
+        exchange=lambda _name, _fd: _require_kept(backup, kept),
     )
     return report_path
 
@@ -245,7 +249,12 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> _Kept:
                 "backup_mismatch",
                 f"{path.name} holds another report than the unattached report.json",
             )
-    publish_file(path, data)
+    # Only over the very bytes examined, checked in the sealed writer's own
+    # hold: a backup a restore published since is kept.
+    if not publish_file(path, data, expected=existing):
+        raise CloudSealError(
+            "backup_unreadable", f"{path.name} changed while it was repaired"
+        )
     return _kept(path, data)
 
 
@@ -348,10 +357,14 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
     never writes into that file (a name linked to it meanwhile would get
     the report): the whole original is staged in a fresh owner-only file
     and renamed over the backup only if, right before, the backup is still
-    the file opened, its only name and not mode ``000``, holding still the
-    very bytes examined (``backup_unreadable`` otherwise; a file restored at
-    its name, linked to it or written into meanwhile, a completed restore,
-    is left as it is). Nothing about the file opened changes before keep,
+    the file opened, unchanged (:func:`_same_file`), its only name and not
+    mode ``000``, holding still the very bytes examined; where the platform
+    can, the rename is an atomic swap, and the file it displaced is checked
+    to be that very file still, swapped back otherwise
+    (``backup_unreadable``; a file restored at its name, linked to it or
+    written into meanwhile, a completed restore, is left as it is, even one
+    put there between that check and the rename). Nothing about the file
+    opened changes before keep,
     repair or refuse is decided: a backup refused or repaired keeps its
     mode; only one kept (the same report) that others may read is made
     owner-only (``backup_unreadable`` when it can't be)."""
@@ -373,11 +386,14 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
                     f"{path.name} holds another report than the unattached report.json",
                 )
 
+        def unchanged() -> bool:
+            return _same_file(os.fstat(descriptor), found)
+
         def still_sole() -> None:
             _check_still_named(path, descriptor)
             # On Windows no other handle may write it while it is open
             # (opened sharing read only).
-            if _read_from_start(descriptor) != existing:
+            if not unchanged() or _read_from_start(descriptor) != existing:
                 raise CloudSealError(
                     "backup_unreadable", f"{path.name} was written while repaired"
                 )
@@ -387,7 +403,28 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
             if _windows():  # its open handle shares no delete: let it go
                 os.close(open_fd.pop())
 
-        publish_file(path, data, before_replace=still_sole)
+        def displaced(name: str, handle: Optional[int]) -> None:
+            # The file the swap took from the backup's name: the one opened,
+            # unchanged but for the rename's change time, its only name.
+            try:
+                old = os.stat(name, dir_fd=handle, follow_symlinks=False)
+                opened = os.fstat(descriptor)
+                same = (
+                    os.path.samestat(old, opened)
+                    and os.path.samestat(old, found)
+                    and (old.st_size, old.st_mtime_ns)
+                    == (found.st_size, found.st_mtime_ns)
+                    and old.st_nlink == 1
+                    and _read_from_start(descriptor) == existing
+                )
+            except OSError:
+                same = False
+            if not same:
+                raise CloudSealError(
+                    "backup_unreadable", f"{path.name} was restored while repaired"
+                )
+
+        publish_file(path, data, before_replace=still_sole, exchange=displaced)
         if open_fd and os.fstat(descriptor).st_nlink != 0:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} was linked while it was repaired"
