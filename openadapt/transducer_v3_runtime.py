@@ -48,7 +48,6 @@ from openadapt.transducer_fields import (
     _PAREN_FILL,
     _VALUE,
     COMBINING_MARKS,
-    FIELD_BARRIER,
     TAB_FIELD,
     _field_spans,
     _json_line,
@@ -60,6 +59,7 @@ from openadapt.transducer_fields import (
     element_fields_against,
     flat_parens,
     fold_outside_uris,
+    holds_reader_mark,
     json_element_fields,
     json_fields,
     json_nested_fields,
@@ -68,6 +68,7 @@ from openadapt.transducer_fields import (
     mask_uris,
     mask_uris_but,
     names_history,
+    next_filled,
     on_record,
     record_ids,
     shows_whole_uri,
@@ -639,8 +640,21 @@ def _int(value: Any) -> int:
 def _container_of(el: Mapping[str, Any]) -> str:
     """The form or frame a control is in: its own ``form`` first, which no
     ``container`` it also reports overrides (a button with ``form="B"`` in
-    container ``A`` submits form B)."""
-    return str(el.get("form") or el.get("container") or el.get("frame") or "")
+    container ``A`` submits form B). As places compare: space around it no
+    part of it (``" #form "`` is ``#form``), so a write and a field shown in
+    one form are in one place live and after a restart, whatever spelling a
+    screen or the WAL kept."""
+    for key in ("form", "container", "frame"):
+        place = _place(el.get(key))
+        if place:
+            return place
+    return ""
+
+
+def _place(value: Any) -> str:
+    """A form or frame as places compare: its text, space around it no part
+    of it (``" #form "`` is ``#form``)."""
+    return str(value or "").strip()
 
 
 def _norm_label(label: str) -> str:
@@ -788,7 +802,7 @@ def _field_entries(
                 if label_key(unquoted_label(tab["label"])) == want:
                     value = tab["value"]
                     if not value.strip() and not row[b:].strip():
-                        nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
+                        nxt = next_filled(rows, n + 1)
                         span = value_below(nxt)
                         value = nxt[span[0] : span[1]] if span else ""
                     out.append((unquoted_label(tab["label"]).strip(), _squash(value)))
@@ -796,7 +810,7 @@ def _field_entries(
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
             rest = row[b:]
             lead = row[:a]
-            out += _part_entries(part, want, rest, rows[n + 1 :], bare, lead)
+            out += _part_entries(part, want, rest, (rows, n + 1), bare, lead)
     # One inside an array's element is another record's: it stands against
     # the record's own field, never in for one (:func:`~openadapt.
     # transducer_fields.element_fields_against`), a reopened control of it
@@ -808,7 +822,7 @@ def _part_entries(
     part: str,
     want: str,
     rest: str,
-    below: Sequence[str],
+    below: tuple[Sequence[str], int],
     bare: bool,
     lead: str = "",
 ) -> list[tuple[str, str]]:
@@ -816,7 +830,9 @@ def _part_entries(
     (:func:`label_key`) that ``part``, one field of a line its space
     squashed, shows (:func:`_field_entries`), ``rest`` the rest of its line,
     ``lead`` what comes before it on that line, and ``below`` the lines
-    under it."""
+    under it, as all of them and where those under it start (never a copy
+    of the rest for each field)."""
+    rows, after = below
     out: list[tuple[str, str]] = []
     # Never a field inside a URL (``Link: https://example.test/item;
     # version=2`` shows no ``version``).
@@ -857,8 +873,8 @@ def _part_entries(
             # ``Start`` then ``2026-12-11T08:45:00Z``), as the obligation
             # matcher reads it; with none there, or a blank line first, it
             # is a heading (``Zone``, a blank line, then prose).
-            span = value_below(below[0]) if below else None
-            nxt = below[0] if below else ""
+            nxt = rows[after] if after < len(rows) else ""
+            span = value_below(nxt) if nxt else None
             if span:
                 value = nxt[span[0] : span[1]]
                 out.append((unquoted_label(part[at:end]), _squash(value)))
@@ -882,7 +898,7 @@ def _part_entries(
             # that line as shown, tabs and all (:func:`~openadapt.
             # transducer_fields.value_below`: ``Albion`` of ``\u2022 Albion
             # | Ref\tN7``), as the obligation matcher reads it.
-            nxt = next((r for r in below if r.strip()), "")
+            nxt = next_filled(rows, after)
             alone = not (part[m.end() :] + rest).strip()
             span = value_below(nxt) if alone else None
             value = nxt[span[0] : span[1]] if span else ""
@@ -1759,11 +1775,12 @@ def _pins_in(text: str, pins: Mapping[str, str]) -> tuple[frozenset[str], bool]:
         pin = _norm_text(value)
         label = _norm_text(str(key).replace("_", " "))
         url = url_key(str(value))
-        # What parts two fields' values (:data:`~openadapt.transducer_fields.
-        # FIELD_BARRIER`) is the reader's, never text a screen shows: a pin
-        # holding it (``\x00``) shows nowhere, never read off the barrier
-        # between ``Mode: Active`` and ``Zone: Copper7``.
-        barred = FIELD_BARRIER in str(value)
+        # What the reader writes into the text (:data:`~openadapt.
+        # transducer_fields.READER_MARKS`) is never text a screen shows: a
+        # pin holding it (``\x00``, ``\x01``) shows nowhere, never read off
+        # the barrier between ``Mode: Active`` and ``Zone: Copper7`` nor the
+        # mask over ``urn:x:A``.
+        barred = holds_reader_mark(str(value))
         if url:
             # A URL pin stands alone, its path, query and fragment in their
             # own case (``https://a.test/Case`` is not ``https://a.test/case``,
@@ -1955,8 +1972,8 @@ def _verbatim_in(w: SavedWrite, text: str) -> bool:
     """``w``'s value shows in ``text`` (its current fields: :func:`_reading`)
     where no field of its own does: whole, never under a field naming its
     own (:func:`_read_back_in`)."""
-    if FIELD_BARRIER in w.value:
-        return False  # the reader's own barrier, never a value shown
+    if holds_reader_mark(w.value):
+        return False  # the reader's own barrier or mask, never a value shown
     value = _norm_text(w.value)
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
@@ -5273,7 +5290,7 @@ class TransducerV3Hooks:
                 on_record=bool(fw.get("on_record", False)),
                 dom_id=str(fw.get("dom_id") or ""),
                 selector=str(fw.get("selector") or ""),
-                container=str(fw.get("container") or ""),
+                container=_place(fw.get("container")),
                 off_record=bool(fw.get("off_record", False)),
                 named=fw.get("named") is True,
                 label=str(fw.get("label") or ""),
@@ -5346,8 +5363,10 @@ class TransducerV3Hooks:
                 and all(isinstance(x, str) for x in m)
             )
 
+        # Each write's place as places compare (:func:`_place`), as each
+        # write restores its own.
         marked = {
-            tuple(str(x) for x in m)
+            (*(str(x) for x in m[:4]), _place(m[4]))
             for m in listed("contradicted_writes", lambda m: _is_locator(m, 5))[0]
         }
         restored: set[tuple[str, ...]] = set()

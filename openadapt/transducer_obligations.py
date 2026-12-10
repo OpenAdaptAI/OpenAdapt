@@ -38,6 +38,7 @@ from openadapt.transducer_fields import (
     element_fields_against,
     field_match,
     history_header,
+    holds_reader_mark,
     iso_span,
     iter_uri_spans,
     json_element_fields,
@@ -51,6 +52,7 @@ from openadapt.transducer_fields import (
     mask_uris,
     names_a_field,
     names_history,
+    next_filled,
     quoted_empty,
     shows_whole_uri,
     split_lines,
@@ -635,6 +637,11 @@ def _value_in_text(
 
     if not ob.expected_value:
         return False
+    if holds_reader_mark(ob.expected_value):
+        # What the reader writes into the text (a barrier, a URI's mask) is
+        # never a value shown: ``Ref = "\x00"`` is never read off ``Mode:``
+        # blanked.
+        return False
     if ob.kind == "write":
         return _write_value_proven(ob, text, written, owned)
     if ob.kind == "record_identity":
@@ -730,7 +737,7 @@ def _field_parts(
                 # reader isolates it (:func:`~openadapt.transducer_fields.
                 # value_below`: ``Albion`` of ``\u2022 Albion | Ref\tN7``),
                 # never that whole line flattened.
-                nxt = next((ln for ln in shown[n + 1 :] if ln.strip()), "")
+                nxt = next_filled(shown, n + 1)
                 span = value_below(nxt)
                 value = _squash(nxt[span[0] : span[1]]) if span else ""
             out.append((_squash(unquoted_label(m.group("label"))), value))
@@ -1362,6 +1369,20 @@ def _unlabeled(
     lines = []
     below = False  # a field above left its value to this line
     rows = split_lines(text)
+    ahead = 0  # the next non-empty line, each found once whatever asks
+
+    def shown_below(n: int) -> str | None:
+        # The value the next non-empty line shows (:func:`~openadapt.
+        # transducer_fields.value_below`), read only for a label left with
+        # none, never a copy of the lines after each one.
+        nonlocal ahead
+        ahead = max(ahead, n + 1)
+        while ahead < len(rows) and not rows[ahead].strip():
+            ahead += 1
+        nxt = rows[ahead] if ahead < len(rows) else ""
+        span = value_below(nxt)
+        return nxt[span[0] : span[1]].strip() if span else None
+
     for n, line in enumerate(rows):
         if below and line.strip():
             below = False
@@ -1385,12 +1406,9 @@ def _unlabeled(
             ]
             lines.append("".join(FIELD_BARRIER + v for vs in kept for v in vs))
             continue
-        nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
-        span = value_below(nxt)
-        shown_below = nxt[span[0] : span[1]].strip() if span else None
         if layouts and blank is not None and not field_match(line):
             m = _BARE_LABEL.match(line)
-            if m and m["label"].strip() and blank(m["label"].strip(), shown_below):
+            if m and m["label"].strip() and blank(m["label"].strip(), shown_below(n)):
                 below = True
                 lines.append(_blank(line, 0, len(line)))
                 continue
@@ -1403,7 +1421,7 @@ def _unlabeled(
             label, value = m["label"].strip(), m["value"]
             # A label ending its line with no value shows the one below it
             # (``Delivery Note:`` then ``Albion``).
-            shown = value if value.strip() else shown_below if b == len(line) else ""
+            shown = value if value.strip() else shown_below(n) if b == len(line) else ""
             if blank is None or blank(label, shown):
                 line = _blank(line, a, b)
                 below = not value.strip() and b == len(line)
