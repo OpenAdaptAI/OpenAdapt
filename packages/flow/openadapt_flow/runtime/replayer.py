@@ -2214,11 +2214,9 @@ class Replayer(
             # stale pre-resume report.
             if self._durable_continuation_guard is not None:
                 assert durable_run is not None
-                candidate = finalized.save(
-                    run_dir, filename=".report.terminal-candidate.json"
-                )
-                report_sha256 = self._durable_continuation_guard.prepare_terminal(
-                    candidate
+                guard = self._durable_continuation_guard  # fences the bytes saved
+                candidate, report_sha256 = guard.prepare_terminal(
+                    run_dir, finalized.report_bytes()
                 )
                 # Installed, then the pause consumed, in one receipt-lock hold
                 # bound to this attempt and the exact candidate prepared.

@@ -7,7 +7,7 @@ import errno
 import os
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def open_binary(
@@ -96,6 +96,8 @@ __all__ = [
     "PrivateFileAclError",
     "PrivateFileError",
     "open_binary",
+    "open_existing_windows",
+    "pin_windows_directory",
     "rename_no_replace",
     "windows_descriptor_has_private_acl",
     "write_private_atomically",
@@ -303,6 +305,110 @@ def _open_new_windows(path: str, attributes: object) -> int:
     return msvcrt.open_osfhandle(  # type: ignore[attr-defined,no-any-return]
         handle.Detach(), os.O_WRONLY | getattr(os, "O_BINARY", 0)
     )
+
+
+#: ``GetFileInformationByHandle``: its attributes and its number of links.
+_INFO_ATTRIBUTES, _INFO_LINKS = 0, 7
+
+
+def _windows_error(exc: Any, path: str) -> OSError:
+    """A ``pywintypes.error`` from opening ``path`` as the ``OSError``
+    Python would raise (not found, access denied)."""
+    code = getattr(exc, "winerror", None)
+    if code in (2, 3):
+        return FileNotFoundError(errno.ENOENT, "no such file", path)
+    if code == 5:
+        return PermissionError(errno.EACCES, "access denied", path)
+    return OSError(errno.EIO, str(exc), path)
+
+
+def open_existing_windows(path: str, *, write: bool) -> int:
+    """Open the existing file ``path`` (Windows) for reading, and writing
+    with ``write``, never through a reparse point, and give a raw-byte
+    descriptor. Refused (:class:`PrivateFileError`, nothing read or written)
+    when it is a reparse point (a symlink or junction), has more than one
+    link (writing it would change another name's file), or, with ``write``,
+    is not owner-only on a volume that keeps ACLs (:func:`_require_owner_only`):
+    a restored file that other accounts can read never receives a report."""
+    import msvcrt
+
+    import pywintypes
+    import win32con
+    import win32file
+
+    access = win32con.GENERIC_READ | (win32con.GENERIC_WRITE if write else 0)
+    try:
+        handle = win32file.CreateFile(
+            path,
+            access,
+            win32con.FILE_SHARE_READ,
+            None,
+            win32con.OPEN_EXISTING,
+            win32con.FILE_ATTRIBUTE_NORMAL | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    except pywintypes.error as exc:
+        raise _windows_error(exc, path) from exc
+    try:
+        info = win32file.GetFileInformationByHandle(handle)
+    except BaseException:
+        handle.Close()
+        raise
+    if info[_INFO_ATTRIBUTES] & _REPARSE_POINT or info[_INFO_LINKS] != 1:
+        handle.Close()
+        raise PrivateFileError(errno.EACCES, f"{path}: a link, or not its only name")
+    flags = (os.O_RDWR if write else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
+    descriptor: int = msvcrt.open_osfhandle(  # type: ignore[attr-defined]
+        handle.Detach(), flags
+    )
+    if write:
+        try:
+            _require_owner_only(descriptor, path)
+        except BaseException:
+            os.close(descriptor)
+            raise
+    return descriptor
+
+
+@contextlib.contextmanager
+def pin_windows_directory(path: Path) -> Iterator[None]:
+    """Hold the directory ``path`` open (Windows) for the whole context,
+    never through a reparse point, sharing read and write but not delete:
+    while it is held the directory can't be renamed away, removed or
+    replaced, so a name checked once keeps naming it. A directory not there
+    yet is held by nothing; one that can't be pinned refuses
+    (:class:`PrivateFileError`) rather than be locked unpinned."""
+    import pywintypes
+    import win32con
+    import win32file
+
+    try:
+        handle = win32file.CreateFile(
+            os.fspath(path),
+            win32con.GENERIC_READ,
+            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+            None,
+            win32con.OPEN_EXISTING,
+            win32file.FILE_FLAG_BACKUP_SEMANTICS
+            | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    except pywintypes.error as exc:
+        if not isinstance(_windows_error(exc, os.fspath(path)), FileNotFoundError):
+            raise PrivateFileError(
+                errno.EACCES, f"{path}: the run directory can't be pinned: {exc}"
+            ) from exc
+        handle = None
+    if handle is None:
+        yield
+        return
+    try:
+        info = win32file.GetFileInformationByHandle(handle)
+        if info[_INFO_ATTRIBUTES] & _REPARSE_POINT:
+            raise PrivateFileError(errno.EACCES, f"{path} is a link, not a directory")
+        yield
+    finally:
+        handle.Close()
 
 
 def _create_private(path: str, dir_fd: int | None) -> int:

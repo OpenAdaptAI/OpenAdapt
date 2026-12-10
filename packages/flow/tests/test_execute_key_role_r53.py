@@ -242,7 +242,9 @@ def test_the_cloud_attach_backup_never_writes_through_a_link(tmp_path):
     (run / "report.json").write_text(json.dumps({"execution_outcome": "VERIFIED"}))
     elsewhere = tmp_path / "elsewhere.json"
     (run / "report.pre-seal.json").symlink_to(elsewhere)
-    cloud_seal.attach_receipt(run, {"execution_id": "e1"}, "e1")
+    # R58: a link there refuses (never followed, never replaced).
+    with pytest.raises(cloud_seal.CloudSealError, match="backup_unreadable"):
+        cloud_seal.attach_receipt(run, {"execution_id": "e1"}, "e1")
     assert not elsewhere.exists()
 
 

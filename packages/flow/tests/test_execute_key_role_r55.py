@@ -391,14 +391,14 @@ def test_a_resume_never_completes_in_a_replacement(tmp_path, monkeypatch):
     resumed = RunReport.model_validate({**REPORT, "workflow_name": "resumed"})
     candidate = resumed.save(run, filename=receipt_record.TERMINAL_CANDIDATE)
     complete = _durable(run, admitted)  # the controller's store: by name
-    real_promote = receipt_record.promote_report
+    real_save = receipt_record.save_report_bytes
     moved: list[Path] = []
 
-    def promote_then_replaced(pinned: Path, path: Path) -> None:
-        real_promote(pinned, path)
+    def promote_then_replaced(pinned: Path, path: Path, data: bytes) -> None:
+        real_save(pinned, path, data)  # report.json installed (R58: as bytes)
         moved.append(_replace_with_copy(run))
 
-    monkeypatch.setattr(receipt_record, "promote_report", promote_then_replaced)
+    monkeypatch.setattr(receipt_record, "save_report_bytes", promote_then_replaced)
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         receipt_record.publish_resumed_report(
             run,

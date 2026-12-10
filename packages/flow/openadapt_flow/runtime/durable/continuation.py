@@ -596,19 +596,28 @@ class ContinuationCoordinator:
             record = self._validate_owned(token)
             self._write(record.model_copy(update={"phase": "reconciliation_required"}))
 
-    def prepare_terminal(self, token: ContinuationToken, report_path: Path) -> str:
-        """Fence one exact persisted report before consuming its pause."""
+    def prepare_terminal(
+        self,
+        token: ContinuationToken,
+        report_path: Path,
+        *,
+        expected_report_sha256: str,
+    ) -> str:
+        """Fence one exact persisted report before consuming its pause:
+        ``expected_report_sha256``, the digest of the bytes the replayer
+        saved. A candidate that is no longer those bytes (another writer's,
+        saved over it meanwhile) refuses (``settlement_mismatch``) before
+        anything is fenced or the pause consumed."""
 
         manifest = self.store.read_manifest()
         if manifest is None:
             raise ContinuationBusy(
                 "the durable manifest disappeared at terminal commit"
             )
-        from openadapt_flow import sealed_set
+        from openadapt_flow.receipt_record import require_candidate
 
-        report_sha256 = (
-            "sha256:" + hashlib.sha256(sealed_set.read_bytes(report_path)).hexdigest()
-        )
+        require_candidate(report_path, expected_report_sha256)
+        report_sha256 = expected_report_sha256
         try:
             self.authority.prepare_terminal(
                 manifest,
@@ -715,8 +724,10 @@ class ContinuationCoordinator:
         """Save and bind the one allowed fail-closed terminal report
         correction, ``corrected_report_json``: these exact bytes are written
         as ``report.json`` and their digest is what is bound and settled,
-        never a re-read of the file (a report saved over it meanwhile, even
-        one newline apart, refuses with ``settlement_mismatch``)."""
+        never a re-read of the file. A ``report.json`` that is no longer the
+        original refuses before a byte is written, and one saved over the
+        correction meanwhile after (``settlement_mismatch``, even one newline
+        apart; the barrier kept)."""
 
         # Validate the owner before the external mutation. The local lease is
         # the continuation capability and must still name this exact attempt.
@@ -730,25 +741,18 @@ class ContinuationCoordinator:
                 "the durable manifest disappeared after terminal completion"
             )
         from openadapt_flow.receipt_record import (
-            rebind_settlement,
-            save_report_bytes,
+            correct_resumed_report,
             settle_resumed_report,
         )
 
-        save_report_bytes(
-            self.run_dir, self.run_dir / "report.json", corrected_report_json
-        )
-        corrected_report_sha256 = (
-            "sha256:" + hashlib.sha256(corrected_report_json).hexdigest()
-        )
-        # The barrier follows the correction (report.json must be these
-        # bytes now) before the correction is bound; it is lowered only for
-        # them.
-        rebind_settlement(
+        # Checked (report.json still the original), written and the barrier
+        # moved to the correction in one receipt-lock hold, before the
+        # correction is bound; it is lowered only for these bytes.
+        corrected_report_sha256 = correct_resumed_report(
             self.run_dir,
             attempt=token.attempt_id,
-            report_sha256=corrected_report_sha256,
-            previous_sha256=original_report_sha256,
+            original_sha256=original_report_sha256,
+            corrected=corrected_report_json,
         )
         try:
             self.authority.correct_terminal_projection_failure(
@@ -854,8 +858,17 @@ class ContinuationGuard:
             external_delivery=external_delivery,
         )
 
-    def prepare_terminal(self, report_path: Path) -> str:
-        return self.coordinator.prepare_terminal(self.token, report_path)
+    def prepare_terminal(self, run_dir: Path, report_json: bytes) -> tuple[Path, str]:
+        """Save ``report_json`` as the terminal candidate and fence the
+        digest of those exact bytes (never a re-read of the candidate)."""
+        from openadapt_flow.receipt_record import TERMINAL_CANDIDATE, save_report_bytes
+
+        candidate = Path(run_dir) / TERMINAL_CANDIDATE
+        save_report_bytes(Path(run_dir), candidate, report_json)
+        digest = "sha256:" + hashlib.sha256(report_json).hexdigest()
+        return candidate, self.coordinator.prepare_terminal(
+            self.token, candidate, expected_report_sha256=digest
+        )
 
     def publish_terminal(
         self,

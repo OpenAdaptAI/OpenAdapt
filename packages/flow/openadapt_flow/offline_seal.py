@@ -847,6 +847,14 @@ def _seal_locked(
             raise LocalSealError(
                 "already_anchored", "an anchored Seal is public and is never replaced"
             )
+    from openadapt_flow.seal_anchor import anchor_path
+
+    # With or without a seal.json: a partial restore that brought back the
+    # report and its Seal's public anchor, never the Seal, is public too.
+    if anchor_present(anchor_path(seal_path)):
+        raise LocalSealError(
+            "already_anchored", "an anchored Seal is public and is never replaced"
+        )
     if signer is None:
         # Only now, with the run known to be this key's to seal.
         signer = signer_factory() if signer_factory else signer_for(home)
@@ -1332,6 +1340,23 @@ def _report_is_file(path: Path) -> bool:
         return path.is_file()
 
 
+def _anchor_readable(
+    seal_path: Path, found: LocalSealVerification
+) -> LocalSealVerification:
+    """``found``, unless an anchor is at ``seal_path``'s anchor name that
+    can't be read as a regular file (a FIFO, a link, a directory, one gone
+    though its sealed index records it): never skipped because no anchor
+    was required. It is read without following a link or blocking."""
+    from openadapt_flow.seal_anchor import anchor_path, load_anchor
+
+    if not anchor_present(anchor_path(seal_path)):
+        return found
+    anchor = load_anchor(seal_path)
+    if anchor is not None and anchor.get("schema") != "unreadable":
+        return found
+    return dataclasses.replace(found, ok=False, reason="anchor_malformed")
+
+
 def verify_run(
     run_dir: Path,
     registry: Sequence[SealPublicKey],
@@ -1359,7 +1384,8 @@ def verify_run(
     """
     run_dir = Path(run_dir)
     try:
-        seal = loads_strict((run_dir / SEAL_FILE).read_text(encoding="utf-8"))
+        # A regular file only, read without following a link or blocking.
+        seal = loads_strict(read_regular_file(run_dir / SEAL_FILE).decode("utf-8"))
     except FileNotFoundError:
         return LocalSealVerification(False, reason="unsigned")
     except (OSError, ValueError):
@@ -1381,6 +1407,8 @@ def verify_run(
         if result.reason == "subject_mismatch":
             continue
         found = dataclasses.replace(result, subject_file=name)
+        if not require_anchor and found.ok:
+            found = _anchor_readable(run_dir / SEAL_FILE, found)
         if require_anchor:
             found = check_anchor(
                 seal,

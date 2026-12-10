@@ -722,6 +722,9 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     # (``run_replaced``) while that context is active.
     entry = _reentered(Path(run_dir))
     if entry is not None:
+        # The path given back is the hold's: it must still name the run held
+        # (renamed away and another put at its name refuses, ``run_replaced``).
+        _check_pinned(entry[1], entry[2], entry[5])
         spelling = _spelling(Path(run_dir))
         bound = spelling not in entry[4]
         entry[4].add(spelling)
@@ -740,16 +743,17 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     # run and a plaintext directory meanwhile refuses, and every locked
     # write reads the mode from the hold, never re-classified.
     with _pin_directory(pinned) as handle:
-        sealed = _classify_pinned(pinned, handle)
-        with _take_receipt_lock(pinned, sealed, handle):
-            if _classify_pinned(pinned, handle) != sealed:
+        # The identity taken now is the hold's: every later check (before
+        # the lock file is made, after locking, on reentry) compares the
+        # name against it, never against a fresh look at the pinned path
+        # (which, without a handle, is whatever is at that name now).
+        key = _run_identity(pinned, handle)
+        sealed = _classify_pinned(pinned, handle, key)
+        with _take_receipt_lock(pinned, sealed, handle, key):
+            if _classify_pinned(pinned, handle, key) != sealed:
                 raise ReceiptRecordError(
                     "run_replaced", f"{pinned} changed sealed or plaintext"
                 )
-            # The identity taken now is the hold's: reentry compares a name
-            # against it, never against a fresh look at the pinned path
-            # (which, without a handle, is whatever is at that name now).
-            key = _run_identity(pinned, handle)
             held[key] = [1, pinned, handle, sealed, {_spelling(Path(run_dir))}, key]
             try:
                 yield pinned
@@ -766,15 +770,16 @@ def _spelling(given: Path) -> str:
     )
 
 
-def _classify_pinned(pinned: Path, handle: Optional[int]) -> bool:
-    """Whether the run the handle holds is written through a sealed set,
-    classified by its name and checked, before and after, to be about that
-    very directory (``run_replaced`` once the name is another)."""
+def _classify_pinned(pinned: Path, handle: Optional[int], identity: Any = None) -> bool:
+    """Whether the run the handle holds (without one, the run whose device
+    and inode are ``identity``) is written through a sealed set, classified
+    by its name and checked, before and after, to be about that very
+    directory (``run_replaced`` once the name is another)."""
     from openadapt_flow import sealed_set
 
-    _check_pinned(pinned, handle)
+    _check_pinned(pinned, handle, identity)
     sealed = sealed_set.is_sealed_path(pinned) or bool(sealed_set.active_writer(pinned))
-    _check_pinned(pinned, handle)
+    _check_pinned(pinned, handle, identity)
     return sealed
 
 
@@ -818,7 +823,17 @@ def _held_at(pinned: Path) -> Optional[list[Any]]:
 @contextmanager
 def _pin_directory(run: Path) -> Iterator[Optional[int]]:
     """An open handle on the run directory ``run`` (POSIX; None elsewhere,
-    or when it isn't there yet), never through a link."""
+    or when it isn't there yet), never through a link. On Windows the run
+    is held open instead without delete sharing
+    (:func:`~.private_file.pin_windows_directory`), so it can't be renamed
+    away or replaced for the whole hold; that handle is no ``dir_fd``, so
+    None is given."""
+    from openadapt_flow.private_file import _windows, pin_windows_directory
+
+    if _windows():
+        with pin_windows_directory(run):
+            yield None
+        return
     directory = getattr(os, "O_DIRECTORY", 0)
     handle: Optional[int] = None
     if os.name == "posix" and directory:
@@ -941,7 +956,7 @@ def _run_identity(run: Path, handle: Optional[int] = None) -> Any:
 
 @contextmanager
 def _take_receipt_lock(
-    run: Path, sealed: bool, handle: Optional[int] = None
+    run: Path, sealed: bool, handle: Optional[int] = None, identity: Any = None
 ) -> Iterator[None]:
     from openadapt_flow import sealed_set
     from openadapt_flow.sealed_maintenance import file_lock, mutation_lock
@@ -956,6 +971,11 @@ def _take_receipt_lock(
         with sealed_set.side_lock(run, "receipt"):
             yield
         return
+    if handle is None and _classify_pinned(run, None, identity):
+        # No handle to make it through (Windows, where the run is pinned
+        # against renames instead): the name is checked to still be the
+        # plaintext run classified right before the lock file is made by it.
+        raise ReceiptRecordError("run_replaced", f"{run} changed sealed or plaintext")
     with file_lock(run / LOCK_FILE, dir_fd=handle), mutation_lock(run):
         yield
 
@@ -1021,8 +1041,8 @@ def publish_resumed_report(
     report_sha256: str,
 ) -> None:
     """Settle a durable resume: raise its :data:`SETTLEMENT_BARRIER`, install
-    its terminal ``candidate`` as ``report.json`` (:func:`promote_report`),
-    then ``complete`` (consume the pause, in the run pinned), in one
+    its terminal ``candidate`` as ``report.json`` (the verified bytes read
+    once, never the candidate re-read or renamed), then ``complete`` (consume the pause, in the run pinned), in one
     :func:`receipt_lock` hold. The pause is never cleared while the
     pre-resume report is still ``report.json``, and no Seal or receipt reads
     between the two; a crash between them leaves the pause, which refuses
@@ -1034,18 +1054,40 @@ def publish_resumed_report(
     report. A candidate that is no longer those bytes refuses
     (``settlement_mismatch``) before anything is installed or consumed: the
     pause stays and ``report.json`` is untouched."""
+    from openadapt_flow import sealed_set
+
     _require_attempt(attempt)
     with receipt_lock(run) as pinned:
-        if _sha256_tag(read_in_run(pinned / candidate.name)) != report_sha256:
-            raise ReceiptRecordError(
-                "settlement_mismatch",
-                f"{candidate.name} is not the terminal report prepared",
-            )
+        # Read once: these verified bytes are what is installed, never the
+        # candidate's name again (a file restored there meanwhile).
+        data = require_candidate(pinned / candidate.name, report_sha256)
         publish_file(
             pinned / SETTLEMENT_BARRIER, _barrier(pinned, attempt, report_sha256)
         )
-        promote_report(pinned, candidate)
+        save_report_bytes(pinned, pinned / "report.json", data)
+        if held_sealed(pinned):
+            sealed_set.unlink(pinned / candidate.name, missing_ok=True)
+        else:
+            unlink_in_run(pinned / candidate.name)
         complete(pinned)
+
+
+def require_candidate(candidate: Path, report_sha256: str) -> bytes:
+    """``candidate``'s bytes, read once under :func:`receipt_lock`, refused
+    (``settlement_mismatch``) unless their digest is ``report_sha256``: a
+    terminal candidate another writer saved over the one prepared is never
+    fenced or installed."""
+    with receipt_lock(candidate.parent) as pinned:
+        try:
+            data = read_in_run(pinned / candidate.name)
+        except OSError as exc:
+            raise ReceiptRecordError("settlement_mismatch", str(exc)) from exc
+    if _sha256_tag(data) != report_sha256:
+        raise ReceiptRecordError(
+            "settlement_mismatch",
+            f"{candidate.name} is not the terminal report prepared",
+        )
+    return data
 
 
 def _require_attempt(attempt: Optional[str]) -> None:
@@ -1113,6 +1155,30 @@ def rebind_settlement(
         publish_file(
             pinned / SETTLEMENT_BARRIER, _barrier(pinned, attempt, report_sha256)
         )
+
+
+def correct_resumed_report(
+    run: Path, *, attempt: str, original_sha256: str, corrected: bytes
+) -> str:
+    """Install ``corrected``, a durable resume's fail-closed ``FAILED``
+    correction, as ``report.json`` and move its :data:`SETTLEMENT_BARRIER`
+    to it, in one :func:`receipt_lock` hold, and give its digest. Before a
+    byte is written the barrier must name ``attempt`` and
+    ``original_sha256`` and ``report.json`` still be that report: one saved
+    over it meanwhile (even one newline apart) refuses
+    (``settlement_mismatch``), left as it is with the barrier kept."""
+    _require_attempt(attempt)
+    corrected_sha256 = _sha256_tag(corrected)
+    with receipt_lock(run) as pinned:
+        _check_settlement(pinned, attempt, original_sha256, original_sha256)
+        save_report_bytes(pinned, pinned / "report.json", corrected)
+        rebind_settlement(
+            pinned,
+            attempt=attempt,
+            report_sha256=corrected_sha256,
+            previous_sha256=original_sha256,
+        )
+    return corrected_sha256
 
 
 def settle_resumed_report(run: Path, *, report_sha256: str, attempt: str) -> None:

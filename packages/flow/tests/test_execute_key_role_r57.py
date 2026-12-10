@@ -358,10 +358,10 @@ def test_a_sealed_set_swapped_in_before_locking_gets_no_lock_file(
     moved = tmp_path / "run-moved"
     original = receipt_record._take_receipt_lock
 
-    def swap_then_take(path: Path, sealed: bool, handle=None):  # type: ignore[no-untyped-def]
+    def swap_then_take(path: Path, sealed: bool, *rest):  # type: ignore[no-untyped-def]
         os.rename(run, moved)
         os.rename(source, run)  # a finished sealed set at the run's name
-        return original(path, sealed, handle)
+        return original(path, sealed, *rest)
 
     monkeypatch.setattr(receipt_record, "_take_receipt_lock", swap_then_take)
     before = sorted(os.listdir(source))

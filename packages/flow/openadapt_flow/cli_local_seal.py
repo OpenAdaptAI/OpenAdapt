@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -57,20 +58,47 @@ def _starts(raw: bytes) -> str:
     return head[:40]
 
 
-def _input_bytes(path: Path) -> bytes:
-    """The bytes of an input file; refuses a missing, unreadable or empty one."""
+def _input_bytes(path: Path, *, follow: bool = True) -> bytes:
+    """The bytes of an input file; refuses a missing, unreadable or empty
+    one. It is opened without blocking and checked through the open
+    descriptor to be a regular file before a byte is read, so a FIFO (or a
+    device) refuses at once instead of hanging; with ``follow=False`` (a
+    run's own files) a symbolic link refuses too."""
     path = Path(path)
-    if not path.exists():
+    if not path.exists() and not (not follow and path.is_symlink()):
         raise InputError(f"{path}: no such file")
     if path.is_dir():
         raise InputError(f"{path} is a folder, not a file")
     try:
-        raw = path.read_bytes()
+        raw = _read_regular(path, follow=follow)
     except OSError as exc:
         raise InputError(f"{path} can't be read ({exc.strerror or exc})") from exc
     if not raw.strip():
         raise InputError(f"{path} is empty")
     return raw
+
+
+def _read_regular(path: Path, *, follow: bool) -> bytes:
+    """``path``'s bytes, from a regular file only, opened without blocking
+    (and, unless ``follow``, without following a link)."""
+    import errno
+    import stat
+
+    from openadapt_flow.private_file import read_regular_file
+
+    if not follow:
+        return read_regular_file(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        chunks = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _looks_like_web_page(raw: bytes) -> bool:
@@ -104,11 +132,11 @@ def _input_report(path: Path) -> Any:
         raise InputError(f"{path} is not valid JSON: {exc}") from exc
 
 
-def _input_json(path: Path) -> Any:
+def _input_json(path: Path, *, follow: bool = True) -> Any:
     """Parse an input file as JSON (repeated keys refused), or explain in one line."""
     from openadapt_flow.offline_seal import loads_strict
 
-    raw = _input_bytes(path)
+    raw = _input_bytes(path, follow=follow)
     try:
         return loads_strict(raw)
     except UnicodeDecodeError as exc:
@@ -412,8 +440,10 @@ def _check_verify_inputs(args: argparse.Namespace, target: Path) -> None:
     if seal is not None:
         _input_json(seal)
         # Optional companions: a missing one is a verdict (exit 1), a broken one an input error.
-        if args.require_anchor and anchor_path(seal).exists():
-            _input_json(anchor_path(seal))
+        # A run's own companions: never followed through a link, and a FIFO
+        # or other entry there refuses at once (never a blocking read).
+        if args.require_anchor and os.path.lexists(anchor_path(seal)):
+            _input_json(anchor_path(seal), follow=False)
         if getattr(args, "require_timestamp", False) and timestamp_path(seal).exists():
             _input_json(timestamp_path(seal))
     if args.authorization:
