@@ -293,6 +293,7 @@ def _read_only_win32(
         GENERIC_READ=0x80000000,
         GENERIC_WRITE=0x40000000,
         FILE_SHARE_READ=1,
+        FILE_SHARE_DELETE=4,
         OPEN_EXISTING=3,
         FILE_ATTRIBUTE_NORMAL=0x80,
     )

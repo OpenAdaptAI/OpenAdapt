@@ -166,15 +166,16 @@ def attach_receipt(
 def _attach_receipt_locked(
     run_dir: Path, receipt: Mapping[str, Any], execution_id: str
 ) -> Path:
-    from openadapt_flow.receipt_record import held_sealed, read_in_run
+    from openadapt_flow.receipt_record import held_sealed, read_in_run_with_stat
 
     report_path = Path(run_dir) / "report.json"
     # Through the run's sealed set when it is encrypted, else a regular file
     # only, read without blocking: a FIFO there would stall this attach, and
-    # every signer waiting on the run's lock.
-    raw = read_in_run(report_path)
-    # The file read (plaintext): the one report.json's swap must displace.
-    read_as = None if held_sealed(report_path.parent) else _backup_entry(report_path)
+    # every signer waiting on the run's lock. In plaintext the file read, as
+    # the very descriptor that read it saw it (never a second look by name),
+    # is the one report.json's swap must displace.
+    raw, read_as = read_in_run_with_stat(report_path)
+    sealed = held_sealed(report_path.parent)
     report = json.loads(raw.decode("utf-8"))
     if not isinstance(report, dict) or report.get("execution_outcome") != "VERIFIED":
         raise CloudSealError("local_not_verified")
@@ -199,7 +200,10 @@ def _attach_receipt_locked(
     # Staged owner-only before its first byte (whatever the umask), fsynced,
     # then renamed over report.json through the run's held handle, once the
     # backup kept is checked, right before that rename, to be still there as
-    # kept: one gone meanwhile leaves report.json as it is. In plaintext the
+    # kept: one gone meanwhile leaves report.json as it is. Encrypted, only
+    # a report.json still holding the bytes read is replaced, checked in the
+    # sealed writer's own hold (a report committed since, a FAILED one
+    # included, is kept: ``report_replaced``). In plaintext the
     # rename is a swap, and once report.json is in place the file it
     # displaced must be the report read (a restore renamed in right before
     # the swap is swapped back, ``report_replaced``) and the backup is
@@ -215,10 +219,11 @@ def _attach_receipt_locked(
         _require_kept(backup, kept)
 
     try:
-        publish_file(
+        published = publish_file(
             report_path,
             data.encode("utf-8"),
             before_replace=lambda: _require_kept(backup, kept),
+            expected=raw if sealed else None,
             exchange=displaced,
         )
     except OSError as exc:
@@ -228,6 +233,10 @@ def _attach_receipt_locked(
             "backup_unreadable",
             "report.json can't be replaced here without an atomic swap",
         ) from exc
+    if not published:
+        raise CloudSealError(
+            "report_replaced", "report.json was replaced while it was attached"
+        )
     return report_path
 
 
@@ -547,7 +556,8 @@ def _owner_only(path: Path, descriptor: int, found: os.stat_result) -> None:
 def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
     """The plaintext backup at ``path`` opened read-only on POSIX (through
     the run's held handle, without following a link or blocking; on Windows
-    never through a reparse point and sharing read only,
+    never through a reparse point, sharing delete only while its own
+    staging link is removed and held sharing read only from then on,
     :func:`~.private_file.open_existing_windows`), checked and read from
     that descriptor, with what it is; its mode is never changed here (a
     repair never writes through it). Refused (``backup_unreadable``), left
@@ -564,6 +574,7 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
         drop_staging_links,
         open_binary,
         open_existing_windows,
+        reopen_sharing_read_windows,
         require_sole_name_windows,
     )
     from openadapt_flow.receipt_record import held_directory
@@ -584,11 +595,13 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
 
     descriptor: Optional[int] = None
     try:
+        # Windows: read-write first, so no other handle writes it while it
+        # is held; POSIX: read-only (nothing is written through it).
+        writable = _windows()
         try:
-            # Windows: read-write first, so no other handle writes it while
-            # it is held; POSIX: read-only (nothing is written through it).
-            descriptor = opened(_windows())
+            descriptor = opened(writable)
         except PermissionError:
+            writable = False
             descriptor = opened(False)
         found = os.fstat(descriptor)
         if not stat.S_ISREG(found.st_mode):
@@ -597,8 +610,15 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
             drop_staging_links(path.parent, path.name, descriptor, dir_fd=handle)
             found = os.fstat(descriptor)
         if _windows():
-            # One name now, as the handle reports it, before a byte is read.
+            # One name now, as the handle reports it, before a byte is read;
+            # then held by a handle sharing read alone (the one that removed
+            # its staging link shared delete), the very file reopened.
             require_sole_name_windows(descriptor, os.fspath(path))
+            shared, descriptor = descriptor, None
+            descriptor = reopen_sharing_read_windows(
+                shared, os.fspath(path), write=writable
+            )
+            found = os.fstat(descriptor)
         if found.st_nlink != 1 or not found.st_mode & 0o777:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} is linked elsewhere or mode 000"

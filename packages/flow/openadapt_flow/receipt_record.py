@@ -1385,15 +1385,22 @@ def read_in_run(path: Path) -> bytes:
     is encrypted (as the hold bound it), else from a regular file only,
     without following a link or blocking, through the handle
     :func:`receipt_lock` holds on the run when this thread holds it."""
+    return read_in_run_with_stat(path)[0]
+
+
+def read_in_run_with_stat(path: Path) -> tuple[bytes, Optional[os.stat_result]]:
+    """:func:`read_in_run`, and in plaintext the file as the descriptor
+    that read it saw it (None encrypted): the identity of the very bytes
+    read, never of a file renamed over ``path`` since."""
     from openadapt_flow import sealed_set
-    from openadapt_flow.private_file import read_regular_file
+    from openadapt_flow.private_file import read_regular_file_with_stat
 
     if held_sealed(path.parent):
-        return sealed_set.read_bytes(path)
+        return sealed_set.read_bytes(path), None
     handle = held_directory(path.parent)
     if handle is None:
-        return read_regular_file(path)
-    return read_regular_file(Path(path.name), dir_fd=handle)
+        return read_regular_file_with_stat(path)
+    return read_regular_file_with_stat(Path(path.name), dir_fd=handle)
 
 
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:

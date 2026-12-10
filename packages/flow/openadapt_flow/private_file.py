@@ -100,6 +100,7 @@ __all__ = [
     "open_existing_windows",
     "pin_windows_directory",
     "rename_no_replace",
+    "reopen_sharing_read_windows",
     "require_sole_name_windows",
     "windows_descriptor_has_private_acl",
     "write_private_atomically",
@@ -113,6 +114,15 @@ def read_regular_file(path: Path, *, dir_fd: int | None = None) -> bytes:
     open descriptor before a byte is read: a FIFO, socket, device, directory
     or symlink raises ``OSError``. With ``dir_fd`` (POSIX) ``path`` is a
     name in that open directory."""
+    return read_regular_file_with_stat(path, dir_fd=dir_fd)[0]
+
+
+def read_regular_file_with_stat(
+    path: Path, *, dir_fd: int | None = None
+) -> tuple[bytes, os.stat_result]:
+    """:func:`read_regular_file`, and the file as the very descriptor that
+    read it saw it (``os.fstat``), never a second look by name: a file
+    renamed over ``path`` meanwhile is never taken for the one read."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     # Where open can't refuse a link itself (Windows), the name is looked at
@@ -131,7 +141,7 @@ def read_regular_file(path: Path, *, dir_fd: int | None = None) -> bytes:
         chunks = []
         while chunk := os.read(fd, 1 << 16):
             chunks.append(chunk)
-        return b"".join(chunks)
+        return b"".join(chunks), found
     finally:
         os.close(fd)
 
@@ -359,16 +369,23 @@ def open_existing_windows(
     can read is never kept as a backup nor receives a report. With
     ``allow_extra_links`` a file with more names is opened, for a caller
     that removes its own staging links and then requires one name
-    (:func:`require_sole_name_windows`) before a byte is read."""
+    (:func:`require_sole_name_windows`) before a byte is read; it is then
+    opened sharing delete too (never write), as Windows renames or removes
+    a name of a file only when every handle open on it shares delete, and
+    the caller opens it again sharing read alone before holding it
+    (:func:`reopen_sharing_read_windows`)."""
     pywintypes, win32con, win32file = _win32()
     import msvcrt
 
     access = win32con.GENERIC_READ | (win32con.GENERIC_WRITE if write else 0)
+    share = win32con.FILE_SHARE_READ
+    if allow_extra_links:
+        share |= win32con.FILE_SHARE_DELETE
     try:
         handle = win32file.CreateFile(
             path,
             access,
-            win32con.FILE_SHARE_READ,
+            share,
             None,
             win32con.OPEN_EXISTING,
             win32con.FILE_ATTRIBUTE_NORMAL | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
@@ -407,6 +424,27 @@ def require_sole_name_windows(descriptor: int, path: str) -> None:
     handle = msvcrt.get_osfhandle(descriptor)  # type: ignore[attr-defined]
     if win32file.GetFileInformationByHandle(handle)[_INFO_LINKS] != 1:
         raise PrivateFileError(errno.EACCES, f"{path}: not its only name")
+
+
+def reopen_sharing_read_windows(descriptor: int, path: str, *, write: bool) -> int:
+    """Close ``descriptor`` (Windows, opened sharing delete with
+    ``allow_extra_links``) and open ``path`` again sharing read alone, one
+    name required (:func:`open_existing_windows`); refused
+    (:class:`PrivateFileError`) unless it is the very file closed (its
+    volume and file index): a file put at ``path`` in between is never
+    taken for it. Windows can't narrow an open handle's sharing, and an
+    open sharing read alone fails while another handle on the file writes
+    or shares less, so the first handle is closed first."""
+    before = os.fstat(descriptor)
+    os.close(descriptor)
+    again = open_existing_windows(path, write=write)
+    try:
+        if not os.path.samestat(os.fstat(again), before):
+            raise PrivateFileError(errno.EACCES, f"{path}: replaced while reopened")
+    except BaseException:
+        os.close(again)
+        raise
+    return again
 
 
 @contextlib.contextmanager
@@ -598,10 +636,12 @@ def write_private_atomically(
         if before_replace is not None:
             before_replace()
         if overwrite and exchange is not None:
-            _swap_in(temporary, final, dir_fd, exchange, kept)
+            _swap_in(temporary, final, dir_fd, exchange, kept, data)
             published = True
         elif overwrite and after_replace is not None:
-            _swap_in(temporary, final, dir_fd, lambda _n, _f: after_replace(), kept)
+            _swap_in(
+                temporary, final, dir_fd, lambda _n, _f: after_replace(), kept, data
+            )
             published = True
         elif overwrite:
             os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -698,8 +738,9 @@ def _swap_in(
     dir_fd: int | None,
     check: Callable[[str, int | None], None],
     kept: list[str],
+    data: bytes,
 ) -> None:
-    """Swap ``temporary`` in at ``final`` atomically and run ``check`` on the
+    """Swap ``temporary`` (staged with ``data``) in at ``final`` atomically and run ``check`` on the
     file it displaced (now at ``temporary``), swapped back when ``check``
     raises (:func:`_swap_back`). Where no swap is supported nothing is
     replaced (``OSError``): no other step checks the very file a replace
@@ -715,7 +756,7 @@ def _swap_in(
     try:
         check(temporary, dir_fd)
     except BaseException:
-        _swap_back(temporary, final, dir_fd, staged, kept)
+        _swap_back(temporary, final, dir_fd, staged, kept, data)
         raise
     kept.remove(temporary)
     with contextlib.suppress(FileNotFoundError):
@@ -728,16 +769,22 @@ def _swap_back(
     dir_fd: int | None,
     staged: os.stat_result,
     kept: list[str],
+    data: bytes,
 ) -> None:
     """Undo :func:`_swap_in`'s swap: the displaced file back at ``final``,
     and what was at ``final`` to ``temporary``, removed only when it is the
-    file staged (``staged``). Anything else there (a restore renamed over
-    ``final`` after the swap) is swapped right back to ``final``, and the
-    displaced file stays at ``temporary`` (in ``kept``): neither removed."""
+    file staged (``staged``) still holding exactly the bytes staged
+    (``data``). Anything else there (a restore renamed over ``final`` after
+    the swap, or one written into the staged file in place at ``final``) is
+    swapped right back to ``final``, and the displaced file stays at
+    ``temporary`` (in ``kept``): neither removed."""
     rename_exchange(temporary, final, dir_fd=dir_fd)
     try:
-        ours = os.path.samestat(
-            os.stat(temporary, dir_fd=dir_fd, follow_symlinks=False), staged
+        ours = (
+            os.path.samestat(
+                os.stat(temporary, dir_fd=dir_fd, follow_symlinks=False), staged
+            )
+            and read_regular_file(Path(temporary), dir_fd=dir_fd) == data
         )
     except OSError:
         ours = False

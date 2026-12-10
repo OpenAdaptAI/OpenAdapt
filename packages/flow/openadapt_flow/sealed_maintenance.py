@@ -120,7 +120,10 @@ def _root_directory_lock(
                 time.sleep(0.02)
 
         def revalidate() -> None:
-            current = root.lstat()
+            try:
+                current = root.lstat()
+            except OSError as exc:  # gone: moved away, nothing at its name
+                raise MaintenanceError("source_directory_replaced") from exc
             if not stat.S_ISDIR(current.st_mode) or (
                 current.st_dev,
                 current.st_ino,

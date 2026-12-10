@@ -15,7 +15,6 @@ import subprocess
 import sys
 import textwrap
 import time
-import types
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +29,7 @@ from openadapt_flow import (  # noqa: E402
     sealed_set,
 )
 
-from .test_execute_key_role_r58 import _attach_run, _FakeHandle  # noqa: E402
+from .test_execute_key_role_r58 import _attach_run  # noqa: E402
 from .test_execute_key_role_r60 import _attach, _spares  # noqa: E402
 from .test_execute_key_role_r63 import _RESTORED, _bundle, _raced  # noqa: E402
 from .test_execute_key_role_r65 import (  # noqa: E402
@@ -309,48 +308,12 @@ def test_a_proven_staging_link_is_still_removed(tmp_path):
 
 def _linked_win32(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
     """A pywin32 double opening ``target`` (a real descriptor) whose
-    ``GetFileInformationByHandle`` reports its real number of links."""
+    ``GetFileInformationByHandle`` reports its real number of links, and
+    that keeps Windows' sharing rules (R67): a name of a file open without
+    ``FILE_SHARE_DELETE`` is never renamed or removed."""
+    from .test_execute_key_role_r67 import _sharing_win32
 
-    class PyWinError(Exception):
-        winerror = 5
-
-    def create(path, access, share, attrs, disposition, flags, template):  # type: ignore[no-untyped-def]
-        if access & 0x40000000:
-            raise PyWinError()  # read-write denied: read-only next
-        return _FakeHandle(os.open(target, os.O_RDONLY))
-
-    def information(handle: Any) -> tuple[int, ...]:
-        fd = handle.fd if isinstance(handle, _FakeHandle) else handle
-        return (0, 0, 0, 0, 0, 0, 0, os.fstat(fd).st_nlink)
-
-    modules = {
-        "win32con": types.SimpleNamespace(
-            GENERIC_READ=0x80000000,
-            GENERIC_WRITE=0x40000000,
-            FILE_SHARE_READ=1,
-            OPEN_EXISTING=3,
-            FILE_ATTRIBUTE_NORMAL=0x80,
-        ),
-        "win32file": types.SimpleNamespace(
-            CreateFile=create,
-            GetFileInformationByHandle=information,
-            FILE_FLAG_OPEN_REPARSE_POINT=0x200000,
-        ),
-        "msvcrt": types.SimpleNamespace(
-            open_osfhandle=lambda raw, _f: raw, get_osfhandle=lambda fd: fd
-        ),
-        "pywintypes": types.SimpleNamespace(error=PyWinError),
-    }
-    for name, module in modules.items():
-        monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setattr(private_file, "_require_owner_only", lambda *_a: None)
-    real = private_file._windows
-
-    def windows() -> bool:
-        here = sys._getframe(1).f_code.co_name in ("opened", "_open_backup")
-        return here or real()
-
-    monkeypatch.setattr(private_file, "_windows", windows)
+    _sharing_win32(monkeypatch, target)
 
 
 @_POSIX
