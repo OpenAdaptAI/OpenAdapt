@@ -11,10 +11,11 @@ fields here.
 from __future__ import annotations
 
 import bisect
+import heapq
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 
 
@@ -1372,30 +1373,99 @@ IDENTITY_WORDS = frozenset(
 def record_ids(text: str) -> dict[str, frozenset[str]]:
     """Each value ``text``, one record's (:func:`json_records`), shows under
     a label naming a record's identity alone (:data:`IDENTITY_WORDS`:
-    ``ID``, ``Record ID``, ``Key``), by the label as labels compare
-    (:func:`label_key`), its spaces squashed and its case kept: a JSON key
-    at any depth (:func:`json_nested_fields`) or a field of a line, the
+    ``ID``, ``Record ID``, ``Key``), keyed by where it sits: a field of a
+    line by its label as labels compare (:func:`label_key`), its value on
+    the line below when its line shows none (``ID:`` then ``A``), as every
+    field reader reads one (:func:`value_below`); a JSON key by its path of
+    labels from the record (:func:`_json_ids`: ``id`` of ``{"ID": "A"}``,
+    ``owner.id`` of ``{"Owner": {"ID": "S"}}``), a scalar alone (never an
+    object nor array spelled out). Spaces squashed and case kept; the
     record as it is now (:func:`current_fields`, no history field read).
-    Two records showing one such label with no value in common are two
-    records (``ID: A`` and ``ID: B``)."""
+    Two records showing one such key with no value in common are two
+    records (``ID: A`` and ``ID: B``), whatever other key they share
+    (:func:`ids_conflict`)."""
     out: dict[str, set[str]] = {}
-    for line in split_lines(without_history_fields(current_fields(text))):
-        pairs = json_fields(line)
-        if pairs is not None:
-            pairs += json_nested_fields(line) or []
-        else:
-            pairs = [
-                (m["label"], m["value"])
-                for part in split_fields(line)
-                for m in [field_match(part)]
-                if m is not None
-            ]
-        for k, v in pairs:
-            label = label_key(unquoted_label(k)).strip(" :")
-            value = " ".join(str(v).split())
-            if value and label and set(label.split()) <= IDENTITY_WORDS:
-                out.setdefault(label, set()).add(value)
+    rows = split_lines(without_history_fields(current_fields(text)))
+    for n, line in enumerate(rows):
+        for k, v in _line_ids(line, rows, n):
+            out.setdefault(k, set()).add(v)
     return {k: frozenset(v) for k, v in out.items()}
+
+
+def ids_conflict(
+    one: Mapping[str, Collection[str]], other: Mapping[str, Collection[str]]
+) -> bool:
+    """``one`` and ``other``, record identities (:func:`record_ids`), are two
+    records: a key both show holds no value in common (``id`` ``A`` against
+    ``B``), whatever other key they share (``owner.id`` ``S``)."""
+    return any(k in other and not set(v) & set(other[k]) for k, v in one.items())
+
+
+def _identity_key(label: str) -> str:
+    """``label`` as an identity key compares it (:func:`label_key`), else
+    ``""`` when it names no record's identity alone (:data:`IDENTITY_WORDS`)."""
+    key = label_key(unquoted_label(label)).strip(" :")
+    return key if key and set(key.split()) <= IDENTITY_WORDS else ""
+
+
+def _line_ids(line: str, rows: Sequence[str] = (), n: int = 0) -> list[tuple[str, str]]:
+    """``(key, value)`` of each identity ``line`` shows (:func:`record_ids`):
+    a JSON object's by path (:func:`_json_ids`), none of an array's, a
+    field's by label, its value on the next non-empty line of ``rows``
+    after ``n`` when its line ends with none (``ID:`` then ``A``)."""
+    pairs = _json_whole(line)
+    if isinstance(pairs, _Pairs):
+        return list(_json_ids(pairs))
+    if pairs is not None:
+        return []
+    out = []
+    parts = split_fields(line)
+    for i, part in enumerate(parts):
+        m = field_match(part)
+        key = _identity_key(m["label"]) if m is not None else ""
+        if not key:
+            continue
+        value = m["value"]
+        if not value.strip() and not quoted_empty(value) and i == len(parts) - 1:
+            nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
+            span = value_below(nxt) if _json_whole(nxt) is None else None
+            value = nxt[span[0] : span[1]] if span else ""
+        value = " ".join(value.split())
+        if value and not quoted_empty(value):
+            out.append((key, value))
+    return out
+
+
+def _json_ids(pairs: _Pairs) -> Iterator[tuple[str, str]]:
+    """``(path, value)`` of each scalar identity a JSON object holds, at any
+    depth, a key naming history and all it holds never, nor an array's
+    element (each a record of its own): its path the labels of the keys
+    down to it from the record (:func:`_identity_key` for the last one), a
+    wrapper of one object and no identity of its own passed through
+    (``{"record": {"ID": "A"}}`` holds ``id`` ``A``, as ``{"ID": "A"}``
+    does), an object or array never a value (``record`` holds no
+    ``{"ID": "A"}``)."""
+    node = _without_history_keys(pairs)
+    inner = _inner_objects(node)
+    while len(inner) == 1 and not any(
+        _identity_key(str(k)) and not isinstance(v, (_Pairs, list)) for k, v in node
+    ):
+        node = inner[0][1]
+        inner = _inner_objects(node)
+    yield from _json_id_leaves(node, "")
+
+
+def _json_id_leaves(node: _Pairs, path: str) -> Iterator[tuple[str, str]]:
+    """:func:`_json_ids` below ``path``, the labels down to ``node``."""
+    for k, v in node:
+        if isinstance(v, _Pairs):
+            down = label_key(unquoted_label(str(k))).strip(" :")
+            yield from _json_id_leaves(v, f"{path}{down}.")
+        elif not isinstance(v, list) and v is not None:
+            key = _identity_key(str(k))
+            value = " ".join(_json_text(v).split())
+            if key and value:
+                yield f"{path}{key}", value
 
 
 def _inner_objects(pairs: _Pairs) -> list[tuple[int, _Pairs]]:
@@ -1507,13 +1577,49 @@ def _records(text: str) -> tuple[list[str], _Found, list[tuple[int, tuple[int, .
     never again for each record projected out of it (:func:`_project`)."""
     rows = split_lines(text)
     found: _Found = {}
+    plain = _identified_rows(rows)
     for n, row in enumerate(rows):
         pairs = _json_pairs(row)
         if pairs is not None:
             paths = list(_record_paths(pairs))
             found[n] = (pairs, paths, _holding(paths))
+        elif n in plain:
+            found[n] = (_Pairs(), [()], {()})
     places = [(n, path) for n, (_p, paths, _h) in found.items() for path in paths]
     return rows, found, places
+
+
+def _identified_rows(rows: list[str]) -> set[int]:
+    """The lines of ``rows`` that are records of their own, as a JSON object
+    on its line is: each a row of two fields or more, one naming the
+    record's identity (:func:`_line_ids`: ``ID: A | Ref: Beta | Mode:
+    Active``), when two of them name two records (:func:`ids_conflict`:
+    ``ID: A`` and ``ID: B``); none when no two do, so the lines of one
+    record stay that record's whole."""
+    ids: dict[int, dict[str, set[str]]] = {}
+    for n, row in enumerate(rows):
+        if _json_whole(row) is not None or len(_field_spans(row)) < 2:
+            continue
+        mine: dict[str, set[str]] = {}
+        for k, v in _line_ids(without_history_fields(current_fields(row))):
+            mine.setdefault(k, set()).add(v)
+        if mine:
+            ids[n] = mine
+    # Two rows name two records when, under one key, their values part:
+    # each row's values read once by key, a row of one value against the
+    # others of one value by a look-up (``ID: A`` then ``ID: B``).
+    by_key: dict[str, list[set[str]]] = {}
+    for mine in ids.values():
+        for k, v in mine.items():
+            by_key.setdefault(k, []).append(v)
+    for groups in by_key.values():
+        singles = {next(iter(v)) for v in groups if len(v) == 1}
+        many = [v for v in groups if len(v) > 1] + [{v} for v in singles]
+        if len(singles) > 1 or any(
+            not a & b for i, a in enumerate(many) for b in many[:i]
+        ):
+            return set(ids)
+    return set()
 
 
 def _record_row(
@@ -1593,7 +1699,9 @@ def _heads_below(line: str) -> bool:
     return _history_heading(line) if m is None else not m["value"].strip()
 
 
-def _headings(rows: list[str], found: _Found) -> dict[int, list[int]]:
+def _headings(
+    rows: list[str], found: _Found
+) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
     """The headings (:func:`_heads_below`) that hold each line of ``found``,
     by its place: those right above it, blank lines between them or not
     (``History`` then ``{"Dose": "9"}``, ``Audit log:`` then ``History:``
@@ -1606,8 +1714,13 @@ def _headings(rows: list[str], found: _Found) -> dict[int, list[int]]:
     heading's around it, with the headings stacked right above each. A
     record's line gone takes them with it, but for one another kept line
     is held by too (:func:`_alone`), none left to take the line after it
-    as what it holds."""
+    as what it holds. With them, by its place, each other line in the
+    block of a heading holding a record, the headings whose blocks it is in
+    and that hold one (``History`` for ``  Mode: Active`` beside ``
+    {"ID": "Old"}``): such a line is what those headings hold, gone with
+    them (:func:`_owned_lines`)."""
     out: dict[int, list[int]] = {}
+    inside: dict[int, list[int]] = {}
     # Each heading whose block is open: its indent, whether it is listed,
     # its line, and the headings stacked right above it (``run[:k]``).
     open_: list[tuple[int, bool, int, list[int], int]] = []
@@ -1630,12 +1743,23 @@ def _headings(rows: list[str], found: _Found) -> dict[int, list[int]]:
             if mine:
                 out[n] = list(mine)
             run = []
-        elif _heads_below(row):
+            continue
+        if open_:
+            inside[n] = [up for _i, _l, up, _s, _k in open_]
+        if _heads_below(row):
             open_.append((indent, listed, n, run, len(run)))
             run.append(n)
         else:
             run = []
-    return out
+    holding = {up for ups in out.values() for up in ups}
+    owned = {
+        n: mine
+        for n, ups in inside.items()
+        if n not in holding
+        for mine in [[up for up in ups if up in holding]]
+        if mine
+    }
+    return out, owned
 
 
 def _alone(
@@ -1648,7 +1772,7 @@ def _alone(
     with all it holds (:func:`_project`); what no record holds (text
     around them, the keys beside and above sibling objects) stays."""
     out = list(rows)
-    heads = _headings(rows, found)
+    heads, owned = _headings(rows, found)
     held: set[int] = set()
     gone: set[int] = set()
     for n, (pairs, paths, holds) in found.items():
@@ -1657,6 +1781,9 @@ def _alone(
         (held if mine else gone).update(heads.get(n, []))
     for up in gone - held:
         out[up] = ""
+    for n, ups in owned.items():
+        if not held.issuperset(ups):
+            out[n] = ""  # what a heading gone held goes with it
     return "\n".join(out)
 
 
@@ -1674,24 +1801,64 @@ def json_records(text: str) -> list[str]:
     rows, found, places = _records(text)
     if len(places) < 2:
         return [text]
-    heads = _headings(rows, found)
-    shared = [("" if n in found else row) for n, row in enumerate(rows)]
-    for up in (up for ups in heads.values() for up in ups):
-        shared[up] = ""
+    heads, owned = _headings(rows, found)
+    gone = set(found) | {up for ups in heads.values() for up in ups} | set(owned)
+    # The lines every record's text keeps, read once: what no record, no
+    # heading holding one, nor what such a heading holds is, a blank line
+    # none (a run of left-out lines is one: :func:`_joined`).
+    shared = [n for n, row in enumerate(rows) if n not in gone and row.strip()]
+    below = _owned_lines(owned)
     out = []
     alone: dict[int, _OneRecord] = {}
     for n, path in places:
         pairs, paths, holds = found[n]
-        own = list(shared)
         if len(paths) == 1:
-            own[n] = rows[n]
+            own = {n: rows[n]}
         else:
             one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds))
-            own[n] = one.line(path)
-        for up in heads.get(n, []):
-            own[up] = rows[up]
-        out.append("\n".join(own))
+            own = {n: one.line(path)}
+        ups = heads.get(n, [])
+        own.update((up, rows[up]) for up in ups)
+        mine = set(ups)
+        own.update(
+            (k, rows[k])
+            for up in ups
+            for k in below.get(up, ())
+            if mine.issuperset(owned[k])
+        )
+        out.append(_joined(rows, shared, own))
     return out
+
+
+def _owned_lines(owned: dict[int, list[int]]) -> dict[int, list[int]]:
+    """Each line of ``owned`` (:func:`_headings`) by every heading holding
+    it: what a record's text takes back with the headings holding it, when
+    each heading holding that line holds the record too (``History`` then
+    ``  Mode: Active`` with ``  {"ID": "Old"}``, never with ``{"ID":
+    "A"}`` below the block)."""
+    out: dict[int, list[int]] = {}
+    for n, ups in owned.items():
+        for up in ups:
+            out.setdefault(up, []).append(n)
+    return out
+
+
+def _joined(rows: list[str], shared: list[int], own: dict[int, str]) -> str:
+    """The lines at ``shared`` (in order) and ``own`` (by place) joined in
+    place, each run of lines between them left out (blank lines, other
+    records) written as one empty line: a record's text is as long as what
+    it keeps, never one line for each sibling record it leaves out
+    (``{"ID": 0}`` ... ``{"ID": 3999}``), while a label alone on its line
+    takes the same next non-empty line as its value and a blank line still
+    ends what a field holds below it."""
+    lines: list[str] = []
+    last = -1
+    for n in heapq.merge(shared, sorted(own)):
+        if n > last + 1 and lines:
+            lines.append("")
+        lines.append(own[n] if n in own else rows[n])
+        last = n
+    return "\n".join(lines)
 
 
 def on_record(text: str, shows: Callable[[str], bool]) -> str:

@@ -350,6 +350,18 @@ def label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     return _label_names_obligation(ob, label)
 
 
+def history_apart(label: str, other: str) -> bool:
+    """``label`` and ``other`` name one field but for words naming history
+    that one holds and the other does not, either way (``Balance`` and
+    ``Previous Balance``, ``Old Status`` and ``Status``): one is the other's
+    history, so neither ever stands for the other, by label or by value."""
+
+    words = set(re.findall(r"[a-z]+", label.lower()))
+    others = set(re.findall(r"[a-z]+", other.lower()))
+    apart = words ^ others
+    return bool(words & others) and bool(apart & HISTORY_WORDS)
+
+
 def _abbreviated_label(label: str) -> str:
     """``Claim No.`` / ``Claim #`` read as ``claim number``."""
 
@@ -739,7 +751,8 @@ def _write_field(ob: CompiledFieldObligation, label: str) -> bool:
     ``ob``'s written value from: its own (:func:`_own_write_label`), or one
     sharing a word with its label (``Note`` for ``Delivery Note``,
     ``Billing Currency`` for ``Default Currency``), never its history
-    (``Previous Weight (Mg)``) nor one naming another unit or note anywhere
+    (``Previous Weight (Mg)``), nor its current field when its own label
+    names history (``Balance`` for ``Previous Balance``), nor one naming another unit or note anywhere
     in it, in any case (``Weight (mg)`` or ``Weight (mg) per shipment`` for
     ``Weight (Mg)``). The same fields never show a fallback identity
     (:func:`_not_identity_field`): what they show is the value written."""
@@ -747,7 +760,10 @@ def _write_field(ob: CompiledFieldObligation, label: str) -> bool:
         return True
     wanted = set().union(*(_label_tokens(lb) for lb in _bind_labels(ob)))
     words = _label_tokens(label)
-    if not wanted & words or (words - _label_tokens(ob.label or "")) & HISTORY_WORDS:
+    # A word naming history on either side alone (``Balance`` for
+    # ``Previous Balance``, ``Previous Balance`` for ``Balance``) is
+    # another field: its history, or what is current beside it.
+    if not wanted & words or (words ^ _label_tokens(ob.label or "")) & HISTORY_WORDS:
         return False
     notes = _label_notes(ob.label or "")
     return not notes or _label_notes(label) in (set(), notes)
@@ -772,7 +788,8 @@ def _write_value_proven(
 
     One field proves one write: a field under another write's own label
     (``written``: ``Shipping Status`` beside ``Billing Status``) is that
-    write's, never the shared-word fallback of this one, and once the whole
+    write's, never the shared-word fallback of this one, nor is a shorter
+    label two writes share a word with (``Status`` for both), and once the whole
     read-back (of which ``text`` is one record) shows this write's own label
     (``owned``), only its own label proves it on any record of it, as the
     whole read-back owns the fields: record A's ``Shipping Status`` never
@@ -822,13 +839,18 @@ def _write_value_proven(
     # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
     # against ``Weight (Mg): 5``, whichever comes first, and so does an empty
     # one (``Zone<tab>| Rack: x`` shows ``Zone`` empty). A field another
-    # write owns by its own label is never this one's.
-    rivals = [o for o in written if o is not ob and o.kind == "write"]
+    # write may read too, by its own label or a shared word (``Status`` for
+    # ``Shipping Status`` and ``Billing Status``), has no one owner, and is
+    # never this one's.
+    mine = unit_label_key(ob.label or "")
+    rivals = [
+        o
+        for o in written
+        if o is not ob and o.kind == "write" and unit_label_key(o.label or "") != mine
+    ]
     by_label: dict[str, list[str]] = {}
     for label, value in lines:
-        if _write_field(ob, label) and not any(
-            _own_write_label(o, label) for o in rivals
-        ):
+        if _write_field(ob, label) and not any(_write_field(o, label) for o in rivals):
             by_label.setdefault(unit_label_key(label), []).append(value)
     for values in by_label.values():
         for value in values:

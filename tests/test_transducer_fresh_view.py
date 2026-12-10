@@ -16455,8 +16455,8 @@ def test_r68_json_records_reads_each_line_once_per_record() -> None:
     records = json_records(text)
     elapsed = time.perf_counter() - start
     assert len(records) == n
-    assert records[7].split("\n")[8] == '{"ID":"R7","Dose":"7"}'
-    assert sum(1 for row in records[7].split("\n") if row) == 2
+    # The siblings left out are one empty line, never one line each (R71).
+    assert records[7].split("\n") == ["Ref: Beta", "", '{"ID":"R7","Dose":"7"}']
     assert elapsed < 1.5
 
 

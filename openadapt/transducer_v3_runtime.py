@@ -49,6 +49,7 @@ from openadapt.transducer_fields import (
     element_fields_against,
     flat_parens,
     fold_outside_uris,
+    ids_conflict,
     json_element_fields,
     json_fields,
     json_nested_fields,
@@ -97,6 +98,7 @@ from openadapt.transducer_obligations import (
     build_micro_handoff,
     evaluate_readback_with_completeness,
     field_values_only,
+    history_apart,
     is_multi_record_list_view,
     label_names_obligation,
     mark_drafted_from_action,
@@ -1625,24 +1627,27 @@ def _one_record(
     reads: Sequence[tuple[SavedWrite, Collection[str]]],
     text: str,
     others: Sequence[tuple[SavedWrite, Collection[str]]] = (),
-) -> str | None:
-    """One JSON record of ``text`` alone, with the text no record holds
-    (:func:`~openadapt.transducer_fields.json_records`), reads back every
-    write of ``reads``, each with its siblings' labels (:func:`_read_back_in`):
-    ``{"ID": "A01", "Ref": "Beta", "Mode": "Active"}`` then ``{"ID": "B02",
-    "Ref": "Beta", "Zone": "Copper7"}`` reads back ``Mode`` and ``Zone``
-    each, never both on one record. So does every saved write of ``others``
-    (one confirmed already, by an earlier view or its own control) whose own
-    field ``text`` shows: the record that reads back ``Zone`` must show
-    ``Mode`` too. A write whose own field ``text`` shows anywhere
-    (:func:`_located`) reads back on that record by its own field alone
-    (:func:`_read_back_own`), never by another field's value there
-    (``"Mode": "Active"`` for a ``Zone`` that another record shows). A text
-    of fewer than two records is that one. The record that does, else
-    ``None``."""
+    fits: Callable[[str], dict[str, frozenset[str]] | None] = lambda _t: {},
+) -> dict[str, frozenset[str]] | None:
+    """What ``fits`` reads of the first record of ``text`` (one JSON record
+    or identified row alone, with the text no record holds: :func:`~
+    openadapt.transducer_fields.json_records`) that reads back every write
+    of ``reads``, each with its siblings' labels (:func:`_read_back_in`),
+    and that ``fits`` takes (not ``None``): ``{"ID": "A01", "Ref": "Beta",
+    "Mode": "Active"}`` then ``{"ID": "B02", "Ref": "Beta", "Zone":
+    "Copper7"}`` reads back ``Mode`` and ``Zone`` each, never both on one
+    record. So does every saved write of ``others`` (one confirmed already,
+    by an earlier view or its own control) whose own field ``text`` shows:
+    the record that reads back ``Zone`` must show ``Mode`` too. A write
+    whose own field ``text`` shows anywhere (:func:`_located`) reads back on
+    that record by its own field alone (:func:`_read_back_own`), never by
+    another field's value there (``"Mode": "Active"`` for a ``Zone`` that
+    another record shows). Every record is tried, in any order, so a record
+    ``fits`` refuses (another record's ID) never hides one it takes. A text
+    of fewer than two records is that one; ``None`` when none does."""
     records = json_records(text)
     if len(records) < 2:
-        return text
+        return fits(text)
     mine = {id(w) for w, _siblings in reads}
     stands = [(w, siblings, _located(w, text, siblings)) for w, siblings in reads]
     stands += [
@@ -1650,17 +1655,15 @@ def _one_record(
         for w, siblings in others
         if id(w) not in mine and _located(w, text, siblings)
     ]
-    return next(
-        (
-            record
-            for record in records
-            if all(
-                (_read_back_own if located else _read_back_in)(w, record, siblings)
-                for w, siblings, located in stands
-            )
-        ),
-        None,
-    )
+    for record in records:
+        if all(
+            (_read_back_own if located else _read_back_in)(w, record, siblings)
+            for w, siblings, located in stands
+        ):
+            ids = fits(record)
+            if ids is not None:
+                return ids
+    return None
 
 
 def _on_one_record(
@@ -1668,22 +1671,23 @@ def _on_one_record(
     text: str,
     writes: Sequence[SavedWrite],
 ) -> dict[str, frozenset[str]] | None:
-    """The record identity (:func:`_record_ids_of`) of the one record of
-    ``text`` that reads back every write of ``reads`` (:func:`_one_record`),
-    else ``None``; ``None`` too when that record is explicitly other than
-    one a standing write was confirmed or read back on
-    (:func:`_other_record`): two screens never pool one record's ``Mode``
-    with another's ``Zone``, as one screen showing both rows never does."""
-    record = _one_record(reads, text, _standing(writes))
-    if record is None:
-        return None
-    ids = _record_ids_of(record, writes)
+    """The record identity (:func:`_record_ids_of`) of a record of ``text``
+    that reads back every write of ``reads`` (:func:`_one_record`) and is
+    not explicitly other than one a standing write was confirmed or read
+    back on (:func:`_other_record`), else ``None``: two screens never pool
+    one record's ``Mode`` with another's ``Zone``, as one screen showing
+    both rows never does, and of two rows showing ``Zone`` the one of the
+    record ``Mode`` was confirmed on confirms it, whichever comes first."""
     mine = {id(w) for w, _siblings in reads}
-    if _other_record(
-        ids, writes, lambda w, sib: id(w) in mine or _read_back_own(w, record, sib)
-    ):
-        return None
-    return ids
+
+    def fits(record: str) -> dict[str, frozenset[str]] | None:
+        ids = _record_ids_of(record, writes)
+        other = _other_record(
+            ids, writes, lambda w, sib: id(w) in mine or _read_back_own(w, record, sib)
+        )
+        return None if other else ids
+
+    return _one_record(reads, text, _standing(writes), fits)
 
 
 def _record_ids_of(
@@ -1693,7 +1697,48 @@ def _record_ids_of(
     transducer_fields.record_ids`: ``ID: A``), but under a label a saved
     write is typed into, which is a value, never an identity (``Code``)."""
     typed = {_norm_label(_write_label(w)) for w in writes}
-    return {k: v for k, v in record_ids(text).items() if k not in typed}
+    return {
+        k: v for k, v in record_ids(text).items() if k.rsplit(".", 1)[-1] not in typed
+    }
+
+
+def _screen_ids(
+    text: str,
+    writes: Sequence[SavedWrite],
+    again: Callable[[SavedWrite, set[str]], bool],
+) -> dict[str, frozenset[str]] | None:
+    """The record identity a screen's text gives a write its reopened
+    control confirms: of one record, its own (:func:`_record_ids_of`); of
+    several (:func:`~openadapt.transducer_fields.json_records`), what the
+    records not explicitly other than one a standing write was confirmed on
+    (:func:`_other_record`) share, each key they all show with any value
+    one of them shows (``id`` ``B`` or ``C`` of rows ``B`` and ``C``), so a
+    later screen of ``D`` is still another record. ``None`` when this one
+    is (``ID: B`` after ``ID: A``), or every record of it is."""
+    records = json_records(text)
+    fit = [
+        ids
+        for ids in (_record_ids_of(t, writes) for t in records)
+        if not _other_record(ids, writes, again)
+    ]
+    if not fit:
+        return None
+    keys = set(fit[0]).intersection(*fit[1:])
+    return {k: frozenset().union(*(ids[k] for ids in fit)) for k in keys}
+
+
+def _merged_ids(
+    known: Mapping[str, frozenset[str]], seen: Mapping[str, frozenset[str]]
+) -> dict[str, frozenset[str]]:
+    """A write's record identity (:attr:`SavedWrite.record`) once ``seen``,
+    the identity of a record it was confirmed or read back on again, joins
+    ``known``: every key either shows, a key both show with the values both
+    hold (``id`` ``A`` kept by a read-back that shows ``Ref`` alone), else,
+    when they part (a write shown again on another record), the newer."""
+    out = dict(known)
+    for k, v in seen.items():
+        out[k] = (known[k] & v) or v if k in known else v
+    return out
 
 
 def _other_record(
@@ -1702,16 +1747,46 @@ def _other_record(
     again: Callable[[SavedWrite, set[str]], bool],
 ) -> bool:
     """A standing write confirmed or read back on a record (its
-    :attr:`SavedWrite.record`) that shows an identity label of ``ids`` with
-    no value in common (``ID: A`` against this ``ID: B``), and that this
-    record does not show ``again`` (read back or reopened here too): this is
-    another record, and what it shows never joins what that one showed."""
+    :attr:`SavedWrite.record`) that shows an identity key of ``ids`` with
+    no value in common (:func:`~openadapt.transducer_fields.ids_conflict`:
+    ``ID: A`` against this ``ID: B``, whatever ``Owner.ID`` both share),
+    and that this record does not show ``again`` (read back or reopened
+    here too): this is another record, and what it shows never joins what
+    that one showed."""
     return any(
         (w.confirmed or w.read_back)
-        and any(k in ids and not v & ids[k] for k, v in w.record.items())
+        and ids_conflict(w.record, ids)
         and not again(w, siblings)
         for w, siblings in _standing(writes)
     )
+
+
+def _restored_records(
+    writes: Sequence[SavedWrite], summaries: Sequence[Mapping[str, Any]]
+) -> None:
+    """Give each write rebuilt from the WAL the record identity it was
+    confirmed or read back on (:meth:`TransducerV3Hooks.record_markers`),
+    by its commit and control, as each of ``summaries`` (in the order their
+    saves ran) logged it last; a summary logging none (an older WAL), or a
+    row not shaped as one, leaves it as it is."""
+    logged: dict[tuple[str, ...], dict[str, frozenset[str]]] = {}
+    for summary in summaries:
+        rows = summary.get("write_records")
+        for row in rows if isinstance(rows, list) else []:
+            if not (isinstance(row, list) and len(row) == 6):
+                continue
+            if not isinstance(row[5], Mapping):
+                continue
+            logged[tuple(str(x) for x in row[:5])] = {
+                str(k): frozenset(str(x) for x in v)
+                for k, v in row[5].items()
+                if isinstance(v, list) and v
+            }
+    for w in writes:
+        at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
+        ids = logged.get(tuple(str(x) for x in at))
+        if ids:
+            w.record = ids
 
 
 def _standing(writes: Sequence[SavedWrite]) -> list[tuple[SavedWrite, set[str]]]:
@@ -4033,6 +4108,16 @@ class TransducerV3Hooks:
                 if new.in_form and _overwrites(new, w):
                     w.superseded, w.confirmed = True, False
             ep.writes.append(new)
+        # The record each write was confirmed or read back on, as logged
+        # last (:meth:`record_markers`); an older WAL logged none.
+        _restored_records(
+            ep.writes,
+            [
+                rec.action_summary
+                for rec in sorted(state.saga_commits, key=_executed_seq)
+                if isinstance(rec.action_summary, Mapping)
+            ],
+        )
         # What stood against verification when the save that ran last was
         # logged (``Dose: 50``, ``Notes: Rejected``) still stands until another
         # save or screen replaces it. The WAL names the write or field only.
@@ -4111,7 +4196,9 @@ class TransducerV3Hooks:
         rec = _latest_saved(owner.wal.commits_for(state.run_id, state.task_id))
         if rec is None:
             return
-        markers = owner.vault.redact(self.contradiction_markers(state))
+        markers = owner.vault.redact(
+            {**self.contradiction_markers(state), **self.record_markers(state)}
+        )
         if any(rec.action_summary.get(k) != v for k, v in markers.items()):
             owner.wal.annotate(state.run_id, state.task_id, rec.commit_index, markers)
 
@@ -4559,15 +4646,6 @@ class TransducerV3Hooks:
         # siblings' labels: confirmed together below, or none.
         by_text: list[tuple[SavedWrite, set[str]]] = []
 
-        @functools.cache
-        def screen_ids() -> dict[str, frozenset[str]]:
-            # The record identity this screen's text shows, read once: none
-            # when it holds two JSON records or more (which is the form's
-            # is not known).
-            if len(json_records(raw_text)) > 1:
-                return {}
-            return _record_ids_of(raw_text, ep.writes)
-
         def reopened_here(o: SavedWrite, sib: set[str]) -> bool:
             # Shown again on this screen: its own control holds its value,
             # or the text its own field.
@@ -4577,6 +4655,12 @@ class TransducerV3Hooks:
                 and all(_value_is(v, o.value, _unit_source(o)) for v in mine)
                 or _read_back_own(o, raw_text, sib)
             )
+
+        @functools.cache
+        def screen_ids() -> dict[str, frozenset[str]] | None:
+            # The record identity this screen gives a write its reopened
+            # control confirms, read once (:func:`_screen_ids`).
+            return _screen_ids(raw_text, ep.writes, reopened_here)
 
         for w in ep.writes:
             if w.superseded or not w.in_form or not w.value.strip():
@@ -4659,12 +4743,10 @@ class TransducerV3Hooks:
                 # field's control never confirms it, nor a form of a record
                 # explicitly other than the one a write it joins was confirmed
                 # on (``ID: B`` after ``ID: A``: :func:`_other_record`).
-                here = screen_ids() if shown else {}
-                w.confirmed = bool(shown) and not _other_record(
-                    here, ep.writes, reopened_here
-                )
-                if w.confirmed:
-                    w.record = here or w.record
+                here = screen_ids() if shown else None
+                w.confirmed = here is not None
+                if here is not None:
+                    w.record = _merged_ids(w.record, here)
             elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(
                 w, raw_text, siblings
             ):
@@ -4679,7 +4761,7 @@ class TransducerV3Hooks:
         if ids is not None:
             for w, _siblings in by_text:
                 w.confirmed = True
-                w.record = ids or w.record
+                w.record = _merged_ids(w.record, ids)
         self._persist_reopened(state, ep)
         if pins and not refused:
             self._admit_reopened_record(state, ep, back)
@@ -4902,7 +4984,7 @@ class TransducerV3Hooks:
             for w, _siblings in reads:
                 w.contradicted = False
                 w.read_back = w.read_back or bool(pins)
-                w.record = ids or w.record
+                w.record = _merged_ids(w.record, ids)
         self._persist_reopened(state, ep)
 
     def names_another_record(self, result: Any) -> bool:
@@ -5066,14 +5148,41 @@ class TransducerV3Hooks:
         if ob.kind == "write" and self._field_contradicted(ob, ep, text):
             return False
         fields = _confirmed_fields(ep.writes)
-        own = [v for label, v in fields if label and label_names_obligation(ob, label)]
         # A write to another obligation's own field is that one's alone
-        # (``Shipping Status = Active`` never meets ``Billing Status``).
+        # (``Shipping Status = Active`` never meets ``Billing Status``), and
+        # a shorter label another write's names too (``Status`` for both)
+        # has no one owner: it meets neither, as its own or by value.
         others = {_norm_label(o.label) for o in ep.obligations if o is not ob}
+        rivals = [
+            o
+            for o in ep.obligations
+            if o is not ob
+            and o.kind == "write"
+            and _norm_label(o.label) != _norm_label(ob.label)
+        ]
+
+        def shared(label: str) -> bool:
+            return bool(label) and any(label_names_obligation(o, label) for o in rivals)
+
+        own = [
+            v
+            for label, v in fields
+            if label
+            and label_names_obligation(ob, label)
+            and (_norm_label(label) == _norm_label(ob.label) or not shared(label))
+        ]
+        # Never by value a write whose label is the obligation's but for a
+        # word naming history, either way (``Balance`` for ``Previous
+        # Balance``): one is the other's history.
+        rest = [
+            v
+            for label, v in fields
+            if _norm_label(label) not in others
+            and not shared(label)
+            and not history_apart(label, ob.label or "")
+        ]
         return value_in_confirmed_writes(
-            ob.expected_value,
-            own or [v for label, v in fields if _norm_label(label) not in others],
-            pins if ob.kind != "write" else (),
+            ob.expected_value, own or rest, pins if ob.kind != "write" else ()
         )
 
     @staticmethod
@@ -5200,6 +5309,21 @@ class TransducerV3Hooks:
             ],
             "contradicted_fields": sorted([label, place] for label, place in fields),
         }
+
+    def record_markers(self, state: EpisodeState) -> dict[str, Any]:
+        """The record identity (:attr:`SavedWrite.record`) each saved write
+        was confirmed or read back on, by its commit and control, for the
+        WAL: a restart confirms nothing on a record explicitly other than
+        the one a write verified before it was (``ID: B`` after ``ID: A``),
+        as the running process does not (:func:`_restored_records`)."""
+        return {
+            "write_records": [
+                [w.commit_index, w.field_key, w.dom_id, w.selector, w.container,
+                 {k: sorted(v) for k, v in sorted(w.record.items())}]
+                for w in self.ep(state).writes
+                if w.record and w.in_form and not w.superseded
+            ]
+        }  # fmt: skip
 
     def has_contradiction(self, state: EpisodeState, text: str = "") -> bool:
         """A field to write (:meth:`has_contradicted_obligation`) or a saved
