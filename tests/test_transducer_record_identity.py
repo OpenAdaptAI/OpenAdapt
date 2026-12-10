@@ -138,11 +138,14 @@ def test_r71_an_older_wal_without_write_records_still_restores() -> None:
     w = SavedWrite("input|mode", "Active", 1)
     assert _restored_records([w], [{"write_records": "junk"}, {}], "t") is None
     assert w.record == []
-    row = [1, "input|mode", "", "", "", [{"id": ["d1"]}, {"id": ["d2"]}]]
-    logged = {"write_records": [row], "write_record_salt": "s"}
-    assert _restored_records([w], [logged], "t") == "s"
-    key = _key_digest("s", "id")  # the plain key a later WAL never logs
-    assert w.record == [[{key: frozenset({"d1"})}, {key: frozenset({"d2"})}]]
+    # A salt and digests shaped as logged (R79: one shaped otherwise is
+    # none this run computes, and fails closed).
+    salt, d1, d2 = "5a" * 16, "d1" * 32, "d2" * 32
+    row = [1, "input|mode", "", "", "", [{"id": [d1]}, {"id": [d2]}]]
+    logged = {"write_records": [row], "write_record_salt": salt}
+    assert _restored_records([w], [logged], "t") == salt
+    key = _key_digest(salt, "id")  # the plain key a later WAL never logs
+    assert w.record == [[{key: frozenset({d1})}, {key: frozenset({d2})}]]
 
 
 # -- 2: a shortened label proves a write only when it is that one's alone ----

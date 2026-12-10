@@ -2258,18 +2258,50 @@ def current_records(text: str) -> list[str]:
     rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [text]
+    past = _past(text, rows, found, blocks)
+    texts = json_records(text)
+    kept = [t for (n, _path), t in zip(places, texts) if n not in past]
+    return kept if len(kept) > 1 else [text]
+
+
+def current_record_parts(text: str) -> list[tuple[str, ...]]:
+    """:func:`current_records` of ``text``, each record as the parts it is
+    read from: the text no record holds (one string, the same object for
+    every record, so a reader judges it once) and the record's own text,
+    never the two copied together for each record, so reading many records
+    beside a long shared text is linear in the text (``[(text,)]`` when
+    fewer than two are left). A reader reads a record as the parts together
+    (:func:`~openadapt.transducer_v3_runtime._record_ids_in`): what either
+    shows, the record shows."""
+    rows, found, places, blocks = _records(text)
+    if len(places) < 2:
+        return [(text,)]
+    past = _past(text, rows, found, blocks)
+    shared, owns = _record_lines(rows, found, places, blocks)
+    common = _joined(rows, shared, {})
+    kept = [
+        (common, _joined(rows, [], own))
+        for (n, _path), own in zip(places, owns)
+        if n not in past
+    ]
+    return kept if len(kept) > 1 else [(text,)]
+
+
+def _past(
+    text: str, rows: list[str], found: _Found, blocks: Mapping[int, list[int]]
+) -> set[int]:
+    """The lines of the records of ``found`` a history block holds
+    (:func:`current_records`): a heading naming history over it
+    (:func:`_headings`), or, read as :func:`record_ids` reads a record, a
+    row a history field above takes as its value, when its lines stay put."""
     heads, _owned = _held(rows, found, blocks)
     past = {
         n for n, ups in heads.items() if any(_history_heading(rows[u]) for u in ups)
     }
-    # Read as :func:`record_ids` reads a record too: a row a history field
-    # above takes as its value is no record now, when its lines stay put.
     now = split_lines(without_history_fields(current_fields(text)))
     if len(now) == len(rows):
         past.update(n for n in found if not now[n].strip())
-    texts = json_records(text)
-    kept = [t for (n, _path), t in zip(places, texts) if n not in past]
-    return kept if len(kept) > 1 else [text]
+    return past
 
 
 #: What a divider alone on its line is drawn with, one of them repeated.
@@ -2332,7 +2364,11 @@ def _joined(rows: list[str], shared: list[int], own: dict[int, str]) -> str:
     return "\n".join(lines)
 
 
-def on_record(text: str, shows: Callable[[str, str], bool]) -> str | None:
+def on_record(
+    text: str,
+    shows: Callable[[str, str], bool],
+    read: Callable[[str], str] = lambda t: t,
+) -> str | None:
     """``text`` as the record ``shows`` reads (a pinned identity) is shown:
     when it holds two JSON records or more (:func:`json_records`: ``{"ID":
     "A01", "Ref": "Beta"}`` then ``{"Name": "Other", "Dose": "5"}``,
@@ -2348,21 +2384,29 @@ def on_record(text: str, shows: Callable[[str, str], bool]) -> str | None:
     ``shows`` is given the text no record holds (one string, the same object
     for every record, so it is judged once) and each record's own text,
     never the two copied together for each record: judging many records
-    beside a long shared text is linear in the text."""
+    beside a long shared text is linear in the text. Each is given as
+    ``read`` reads it (what is current of it, history left out), while what
+    is kept is ``text``'s own lines (a field it names history and a write
+    names too, ``Previous Balance``, stays); a record a history block holds
+    (:func:`_past`) is never judged, and gone."""
     rows, found, places, blocks = _records(text)
-    if len(places) < 2:
-        return text if shows("", text) else None
+    past = _past(text, rows, found, blocks) if len(places) > 1 else set()
+    now = [at for at in places if at[0] not in past]
+    if len(now) < 2:
+        return text if shows("", read(text)) else None
     shared, owns = _record_lines(rows, found, places, blocks)
-    common = _joined(rows, shared, {})
+    common = read(_joined(rows, shared, {}))
     kept = {
-        at for at, own in zip(places, owns) if shows(common, _joined(rows, [], own))
+        at
+        for at, own in zip(places, owns)
+        if at[0] not in past and shows(common, read(_joined(rows, [], own)))
     }
-    if len(kept) == len(places):
+    if len(kept) == len(now):
         return text
     # A record ``shows`` does not find is a sub-entity of one it finds when
     # a place above it on its line is kept: a look-up for each, never every
     # kept record read again.
-    if any(at not in kept and not _below_another(at, kept) for at in places):
+    if any(at not in kept and not _below_another(at, kept) for at in now):
         return None
     return _alone(rows, found, kept, blocks)
 

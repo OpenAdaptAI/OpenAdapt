@@ -1706,14 +1706,15 @@ def diff_readback_against_obligations(
         )
 
     own = max(records, key=shown) if len(records) > 1 else text
-    # A sub-entity's own identity (``Owner``'s ``ID: S02`` beside ``A01``)
-    # names no record beside the one it is of: an identity is read against
-    # the records the text shows beside each other alone (:func:`~openadapt.
+    # A sub-entity (``Owner`` of ``A01``) is no record beside the one it is
+    # of: its own identity (``ID: S02``) never stands against the pin, nor
+    # its own field (``Owner``'s ``Mode: Inactive``) against the record's
+    # write (``Mode: Active``). Every value is read against the records the
+    # text shows beside each other alone (:func:`~openadapt.
     # transducer_fields.without_sub_entities`), as the runtime reads a pin.
     beside = without_sub_entities(text) if len(records) > 1 else text
     for ob in required:
-        whole = beside if ob.kind == "record_identity" else text
-        if _value_in_text(ob, whole, writes) and (
+        if _value_in_text(ob, beside, writes) and (
             own == text or _value_in_text(ob, own, writes, id(ob) in owned)
         ):
             ob.status = ObligationStatus.VERIFIED

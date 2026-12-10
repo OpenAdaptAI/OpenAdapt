@@ -54,6 +54,7 @@ from openadapt.transducer_obligations import (
 from openadapt.transducer_v3_runtime import (
     _PLAN_KEYS,
     _PLAN_SUBMIT_TYPES,
+    LoggedDigest,
     TransducerV3Hooks,
     _plan_submit,
     _submit_control,
@@ -1477,7 +1478,9 @@ class OpaqueCredentialVault:
         return callback(secret)
 
     def redact(self, value: Any) -> Any:
-        """Scrub any raw vault secret values from strings or nested containers."""
+        """Scrub any raw vault secret values from strings or nested containers,
+        their keys too, but a salt or digest the WAL logs (:class:`~openadapt.
+        transducer_v3_runtime.LoggedDigest`), which holds no secret."""
         with self._lock:
             items = list(self._secrets.items())
         if not items:
@@ -1488,7 +1491,9 @@ class OpaqueCredentialVault:
         """:meth:`redact` of every string ``value`` holds but a mapping's
         keys: what a WAL record logs keeps its schema (``contradicted_fields``
         stays itself whatever secret a vault holds), so a restart reads back
-        what the running process wrote."""
+        what the running process wrote. Only for what the code itself names
+        (its markers, its rows): a caller's own mapping (an action's
+        ``raw_action``) is :meth:`redact`-ed, keys and all."""
         with self._lock:
             items = list(self._secrets.items())
         if not items:
@@ -1498,6 +1503,8 @@ class OpaqueCredentialVault:
     def _redact_inner(
         self, value: Any, items: list[tuple[str, str]], keys: bool = True
     ) -> Any:
+        if isinstance(value, LoggedDigest):
+            return value  # random or SHA-256 hex: no secret, read back as is
         if isinstance(value, str):
             return self._redact_text(value, items)
         if isinstance(value, dict):
@@ -4906,12 +4913,14 @@ class SimplexTransducer:
                     return leased
                 self._v3.note_commit(state, action, observation)
                 fp = _commit_fingerprint(action, observation=observation)
-                # Only the values logged are redacted, never a key: a
-                # restart reads the WAL by its keys (:meth:`OpaqueCredentialVault.
-                # redact_values`).
+                # Of what the code names, only the values logged are
+                # redacted, never a key: a restart reads the WAL by its keys
+                # (:meth:`OpaqueCredentialVault.redact_values`). The action's
+                # own ``raw_action`` is the caller's, its keys too: redacted
+                # whole, as a reopen step's is.
                 safe_summary = {
                     "type": _action_type_str(action),
-                    "raw_action": self.vault.redact_values(_action_raw_dict(action)),
+                    "raw_action": self.vault.redact(_action_raw_dict(action)),
                     "field_writes": self.vault.redact_values(
                         self._v3.field_writes_for(state, commit_index)
                     ),

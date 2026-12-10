@@ -159,16 +159,39 @@ def _right_ok(text: str, end: int) -> bool:
     return True
 
 
-def _same_char(a: str, b: str) -> bool:
-    """``a`` and ``b`` are one character, case ignored."""
-    return a == b or a.lower() == b.lower() or a.upper() == b.upper()
+#: Characters :mod:`re` matches as one, case ignored, beyond a shared
+#: lowercase (``re._casefix``): ``i`` and dotless ``ı``, ``s`` and long
+#: ``ſ``, ``µ`` and ``μ``, Greek and Cyrillic letter variants, and two
+#: ligatures, each read as the first of its group.
+_CASE_GROUPS = (
+    "i\u0131", "s\u017f", "\u00b5\u03bc", "\u0345\u03b9\u1fbe", "\u0390\u1fd3",
+    "\u03b0\u1fe3", "\u03b2\u03d0", "\u03b5\u03f5", "\u03b8\u03d1", "\u03ba\u03f0",
+    "\u03c0\u03d6", "\u03c1\u03f1", "\u03c2\u03c3", "\u03c6\u03d5", "\u0432\u1c80",
+    "\u0434\u1c81", "\u043e\u1c82", "\u0441\u1c83", "\u0442\u1c84\u1c85",
+    "\u044a\u1c86", "\u0463\u1c87", "\u1c88\ua64b", "\u1e61\u1e9b", "\ufb05\ufb06",
+)  # fmt: skip
+_CASE_PEER = {ch: group[0] for group in _CASE_GROUPS for ch in group}
+
+#: Where a token may start: the text's start, or past a character no word
+#: holds (:func:`_left_ok` reads the rest).
+_AFTER_NON_WORD = re.compile(r"(?<!\w)")
 
 
-def _phrase_end(text: str, parts: list[str], start: int) -> int:
-    """Where ``parts``, the words of a value, end when they appear in
-    ``text`` from ``start`` (case ignored, any run of spaces between each
-    two), else ``-1``: compared as strings, never compiled as a pattern,
-    so no value is kept in :mod:`re`'s cache."""
+def _fold(text: str) -> str:
+    """``text`` with each character as :mod:`re` compares it, case ignored:
+    its simple lowercase (``İ`` is ``i``), then the first of its group in
+    :data:`_CASE_GROUPS`. One character for each, so a place in it is the
+    same place in ``text``."""
+    if text.isascii():
+        return text.lower()
+    return "".join(_CASE_PEER.get(low, low) for low in (ch.lower()[0] for ch in text))
+
+
+def _phrase_end(text: str, folded: str, parts: list[str], start: int) -> int:
+    """Where ``parts``, the words of a value (:func:`_fold`), end when they
+    appear in ``text`` (``folded``) from ``start``, any run of spaces
+    between each two, else ``-1``: compared as strings, never compiled as a
+    pattern, so no value is kept in :mod:`re`'s cache."""
     at = start
     for k, part in enumerate(parts):
         if k:
@@ -178,29 +201,30 @@ def _phrase_end(text: str, parts: list[str], start: int) -> int:
             if gap == at:
                 return -1
             at = gap
-        if at + len(part) > len(text):
+        if not folded.startswith(part, at):
             return -1
-        for a, b in zip(part, text[at : at + len(part)]):
-            if not _same_char(a, b):
-                return -1
         at += len(part)
     return at
 
 
 def _spans(value: str, text: str) -> list[tuple[int, int]]:
-    """Where ``value`` appears in ``text`` as whole tokens (case ignored)."""
+    """Where ``value`` appears in ``text`` as whole tokens, case ignored as
+    :mod:`re` ignores it (``İ`` is ``i``: :func:`_fold`). Only a place a
+    token may start at (:data:`_AFTER_NON_WORD`, :func:`_left_ok`) is
+    compared with the value, so a run of letters is read once, never again
+    from each of its characters."""
 
-    parts = value.split()
+    parts = [_fold(p) for p in value.split()]
     if not parts or not text:
         return []
-    first = parts[0][0]
-    low, up = first.lower(), first.upper()
+    folded = _fold(text)
     found: list[tuple[int, int]] = []
-    for start, ch in enumerate(text):
-        if ch != first and ch.lower() != low and ch.upper() != up:
+    for m in _AFTER_NON_WORD.finditer(text):
+        start = m.start()
+        if not (folded.startswith(parts[0], start) and _left_ok(text, start)):
             continue
-        end = _phrase_end(text, parts, start)
-        if end > start and _left_ok(text, start) and _right_ok(text, end):
+        end = _phrase_end(text, folded, parts, start)
+        if end > start and _right_ok(text, end):
             found.append((start, end))
     return found
 

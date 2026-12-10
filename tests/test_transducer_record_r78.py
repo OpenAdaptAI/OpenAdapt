@@ -223,11 +223,12 @@ def test_r78_a_second_restart_never_makes_an_echo(
 
 def test_r78_a_bare_marker_is_digested_as_none() -> None:
     ep = rt.V3EpisodeState()
-    for v in (rt._CONTRADICTED, f"{rt._CONTRADICTED}:", "", "  "):
+    for v in (rt._RestoredDigest(), rt._RestoredDigest(""), "", "  "):
         assert rt._echo_digest(ep, "mode", rt._TEXT, v, 1) == ""
         assert rt._echo_digest(ep, "mode", "#m", v, 1) == ""
-    # A restored digest is kept as it was, never digested again.
-    assert rt._echo_digest(ep, "mode", rt._TEXT, f"{rt._CONTRADICTED}:ab", 1) == "ab"
+    # A restored digest is kept as it was, never digested again (told by
+    # its type since R79, never its text).
+    assert rt._echo_digest(ep, "mode", rt._TEXT, rt._RestoredDigest("ab"), 1) == "ab"
 
 
 def test_r78_an_r77_digest_of_nothing_restores_as_none(tmp_path: Path) -> None:

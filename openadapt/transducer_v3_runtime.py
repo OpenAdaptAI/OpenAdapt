@@ -32,7 +32,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 
 from openadapt._evidence import Verdict, evaluate_field, infer_kind
 from openadapt.transducer_cow_container import run_probes, synthesize_probes
@@ -53,7 +53,7 @@ from openadapt.transducer_fields import (
     _json_whole,
     _Pairs,
     current_fields,
-    current_records,
+    current_record_parts,
     element_fields_against,
     flat_parens,
     fold_outside_uris,
@@ -1119,6 +1119,45 @@ _TEXT = "\x00text"
 _CONTRADICTED = "\x00contradicted"
 
 
+class _RestoredDigest(str):
+    """A field's value a restart restored from the WAL: the salted digest it
+    logged (:func:`_echo_digest`), ``""`` when it logged none, read as
+    :data:`_CONTRADICTED` (with the digest), which no write's value is.
+    Told apart by its type, never by what its text starts with, so every
+    value a screen shows is digested, whatever it reads (``\x00contradicted:x``
+    too), and only a restored one keeps its digest as logged."""
+
+    digest: str
+
+    def __new__(cls, digest: str = "") -> _RestoredDigest:
+        marker = f"{_CONTRADICTED}:{digest}" if digest else _CONTRADICTED
+        self = super().__new__(cls, marker)
+        self.digest = digest
+        return self
+
+    def __reduce__(self) -> tuple[Any, tuple[str]]:
+        return (type(self), (self.digest,))
+
+
+class LoggedDigest(str):
+    """A salt or salted digest the WAL logs (:meth:`TransducerV3Hooks.
+    record_markers`, :meth:`TransducerV3Hooks.contradiction_markers`):
+    random or SHA-256 hex, holding nothing a screen showed nor any secret,
+    so a vault never redacts it (:meth:`~openadapt.simplex_transducer.
+    OpaqueCredentialVault.redact`): a restart reads back the very digests
+    the running process compares, whatever a secret holds (``0``)."""
+
+
+def _is_hex(x: Any, size: int) -> bool:
+    """``x`` is ``size`` lowercase hex digits, as a salt
+    (:attr:`V3EpisodeState.record_salt`: 32) or a digest (64) is logged."""
+    return (
+        isinstance(x, str)
+        and len(x) == size
+        and all(c in "0123456789abcdef" for c in x)
+    )
+
+
 #: A ``Label:`` at the start of a line or field, for the label it shows,
 #: with or without a space after its separator (``Status:Cancelled``).
 _SHOWN_LABEL = re.compile(
@@ -1457,15 +1496,22 @@ def _echoes(shown: str, said: str, label: str = "") -> bool:
     echo anything, so a restart never clears what the running process kept
     (``""`` never echoes ``""`` live either, nor ``.`` an empty text: a
     value is something more than the period a sentence may end with)."""
-    if shown.startswith(_CONTRADICTED) or said.startswith(_CONTRADICTED):
+    if isinstance(shown, _RestoredDigest) or isinstance(said, _RestoredDigest):
         return (
-            shown == said
-            and shown.startswith(f"{_CONTRADICTED}:")
-            and (len(shown) > len(_CONTRADICTED) + 1)
+            isinstance(shown, _RestoredDigest)
+            and isinstance(said, _RestoredDigest)
+            and bool(shown.digest)
+            and shown.digest == said.digest
         )
-    if not (_squash(shown).rstrip(".") and _squash(said).rstrip(".")):
+    if not (_said(shown) and _said(said)):
         return False
     return _value_is(shown, said, label)
+
+
+def _said(v: str) -> bool:
+    """``v`` says something: more than spaces and the period a sentence may
+    end with (``.``), as :func:`_echoes` and :func:`_echo_digest` read it."""
+    return bool(_squash(v).rstrip("."))
 
 
 def _echo_digest(ep: V3EpisodeState, label: str, place: str, v: str, view: int) -> str:
@@ -1474,15 +1520,17 @@ def _echo_digest(ep: V3EpisodeState, label: str, place: str, v: str, view: int) 
     with the episode's salt (:func:`_identity_digest`), never the value. A
     control's value is digested as the text it echoes in its view reads
     (:func:`_echoes`), so a restart's markers echo exactly where the values
-    did. An empty value echoes nothing live, so it is digested as none:
-    ``""``, a marker that echoes nothing restored either. A marker a restart
-    restored keeps its digest as logged, never digested again, and one
-    naming none (:data:`_CONTRADICTED` alone) is digested as none still,
-    however many checkpoints and restarts follow: two of them never come
-    back as one digest echoing the other."""
-    if v.startswith(_CONTRADICTED):
-        return v[len(_CONTRADICTED) + 1 :] if v.startswith(f"{_CONTRADICTED}:") else ""
-    if not _squash(v):
+    did. A value saying nothing (:func:`_said`: ``""``, ``.``) echoes
+    nothing live, so it is digested as none: ``""``, a marker that echoes
+    nothing restored either. A marker a restart restored
+    (:class:`_RestoredDigest`) keeps its digest as logged, never digested
+    again, and one naming none is digested as none still, however many
+    checkpoints and restarts follow: two of them never come back as one
+    digest echoing the other. Every value shown live is digested, whatever
+    its text starts with."""
+    if isinstance(v, _RestoredDigest):
+        return v.digest
+    if not _said(v):
         return ""
     if place != _TEXT:
         v = next(
@@ -1581,16 +1629,29 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     it, never the one around it (``(urn:example:P)``). Of two JSON records
     or more (``{"ID": "A01", ...}`` then ``{"ID": "B02", ...}``), every one
     shows the pins, or the text shows another record too."""
-    text = without_history_fields(current_fields(text))
-    if not _norm_text(text):
-        return False
-    # Of two JSON records or more on it (``{"ID": "A01", "Ref": "Beta"}``
-    # then ``{"ID": "B02", "Dose": "5"}``), each shows the pinned record, or
-    # it shows another beside it, and which one a value is saved on is not
-    # known (:func:`~openadapt.transducer_fields.on_record`); a sub-entity
-    # of the pinned record is no record beside it, and its own identity is
-    # never read against the pin (``Owner``'s ``ID: S02`` beside ``A01``).
-    return on_record(text, _pin_check(pins)) is not None
+    return _pinned(text, pins) is not None
+
+
+def _current(text: str) -> str:
+    """What ``text`` shows now: no history section, nor a field its own label
+    names history (:func:`_shows_pins`)."""
+    return without_history_fields(current_fields(text))
+
+
+def _pinned(text: str, pins: Mapping[str, str]) -> str | None:
+    """``text`` as the record the pins are on reads (:func:`_on_pins`), or
+    ``None`` when no record shows them (:func:`_shows_pins`). Of two JSON
+    records or more on it (``{"ID": "A01", "Ref": "Beta"}`` then ``{"ID":
+    "B02", "Dose": "5"}``), each shows the pinned record, or it shows
+    another beside it, and which one a value is saved on is not known
+    (:func:`~openadapt.transducer_fields.on_record`); a sub-entity of the
+    pinned record is no record beside it, and its own identity is never
+    read against the pin (``Owner``'s ``ID: S02`` beside ``A01``). Each
+    record is judged on what is current of it (:func:`_current`), a record
+    a history block holds never, while what is kept is ``text``'s own."""
+    if not _norm_text(_current(text)):
+        return None
+    return on_record(text, _pin_check(pins), _current)
 
 
 def _pin_check(pins: Mapping[str, str]) -> Callable[[str, str], bool]:
@@ -1690,15 +1751,14 @@ def _on_pins(text: str, pins: Mapping[str, str]) -> str:
     gone (:func:`~openadapt.transducer_fields.on_record`), so a write only
     its sub-entity shows (``Mode`` of ``Owner`` in ``{"ID": "A", "Ref":
     "Beta", "Owner": {"ID": "S", "Mode": "Active"}}``) is never read back
-    on the record the pin names. It is read from the text the pins were
-    checked on, history left out (a row of ``History:`` never brings back
-    the whole text), and is ``""`` when no record shows them: never the
-    text as it came. Nothing left out, it is ``text`` as it is."""
-    now = without_history_fields(current_fields(text))
-    on = on_record(now, _pin_check(pins))
-    if on is None:
-        return ""
-    return text if on is now else on
+    on the record the pin names. The records are judged on what is current
+    of them (a row of ``History:`` never brings back the whole text), while
+    what is kept is ``text``'s own, so a field the record names history
+    that a write names too (``Previous Balance: 5``) is read back as it is
+    with a sub-entity beside it as without (:func:`_pinned`); ``""`` when
+    no record shows them: never the text as it came. Nothing left out, it
+    is ``text`` as it is."""
+    return _pinned(text, pins) or ""
 
 
 def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
@@ -1718,13 +1778,29 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     this write's field at all. What a history header shows on its line
     (``Previous: | Status: Active``,
     :func:`~openadapt.transducer_fields.current_fields`) is never read."""
-    value = _norm_text(w.value)
+    return _read_back_parts(w, (text,), siblings)
+
+
+class _Reading(NamedTuple):
+    """What one part of a record's text (:func:`~openadapt.transducer_fields.
+    current_record_parts`) shows of a write (:func:`_read_back_in`): the
+    part as its current fields read (``""`` when it shows nothing), whether
+    every value its own field shows there is the write's (``None`` when it
+    shows that field nowhere), and whether only a sibling's field shows it."""
+
+    text: str
+    own: bool | None
+    sibling: bool
+
+
+def _reading(w: SavedWrite, text: str, siblings: Collection[str]) -> _Reading:
+    """:class:`_Reading` of ``text`` for ``w``."""
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     # A heading its own label names (``Previous Balance:`` then ``  9``) is
     # its own field, never a history block (:func:`_record_now`).
     text = current_fields(text, keep=label)
-    if not value or not _norm_text(text):
-        return False
+    if not _norm_text(text):
+        return _Reading("", None, False)
     # Never a field its own label names history, nor the value a history
     # label alone on its line leaves to the line below it (``Previous
     # Entry:`` then ``{"Dose": "5"}``), read before its own field binds, as
@@ -1732,15 +1808,73 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     # field alone (:func:`_record_now`).
     bound = _record_now(text, label)
     own = _own_entries(bound, label, siblings)
-    if label and not own and _field_entries(bound, label, nested=True):
-        return False  # only a sibling's field shows: never this one read back
     if own:
         # Its own field, with or without a separator, perhaps in another
         # format (``12/16/2026``): every value it shows must be it, a unit
         # in the case its label was saved in (:func:`_unit_source`).
         # The value as saved, its case kept: ``123 mg`` is not ``123 Mg``.
         unit = w.label if _norm_label(w.label) == _norm_label(label) else ""
-        return _all_are(own, _squash(w.value), unit.strip() or _usual_units(label))
+        units = unit.strip() or _usual_units(label)
+        return _Reading(text, _all_are(own, _squash(w.value), units), False)
+    sibling = bool(label and _field_entries(bound, label, nested=True))
+    return _Reading(text, None, sibling)
+
+
+class _Shared:
+    """What a reader made of each part of the records one call reads
+    (:func:`~openadapt.transducer_fields.current_record_parts`), by the part
+    object itself and what was asked of it: the text the records share is
+    read once for the call, never again for each record. Held for one call
+    alone: no screen's text outlives it."""
+
+    def __init__(self) -> None:
+        self._got: dict[tuple[int, Any], tuple[str, Any]] = {}
+
+    def get(self, part: str, key: Any, make: Callable[[], Any]) -> Any:
+        hit = self._got.get((id(part), key))
+        if hit is None or hit[0] is not part:
+            hit = (part, make())
+            self._got[(id(part), key)] = hit
+        return hit[1]
+
+
+def _read_back_parts(
+    w: SavedWrite,
+    parts: Sequence[str],
+    siblings: Collection[str] = (),
+    memo: _Shared | None = None,
+) -> bool:
+    """:func:`_read_back_in` of the record ``parts`` make together: where
+    any part shows ``w``'s own field, every value each shows there must be
+    it; else no part may show it under a sibling's label alone, and one
+    must show the value elsewhere."""
+    if not _norm_text(w.value):
+        return False
+    memo = memo or _Shared()
+    key = ("reading", id(w), frozenset(siblings))
+    readings = [
+        (p, r)
+        for p in parts
+        for r in [memo.get(p, key, lambda p=p: _reading(w, p, siblings))]
+        if r.text
+    ]
+    owns = [r.own for _p, r in readings if r.own is not None]
+    if owns:
+        return all(owns)
+    if any(r.sibling for _p, r in readings):
+        return False  # only a sibling's field shows: never this one read back
+    return any(
+        memo.get(p, ("verbatim", id(w)), lambda r=r: _verbatim_in(w, r.text))
+        for p, r in readings
+    )
+
+
+def _verbatim_in(w: SavedWrite, text: str) -> bool:
+    """``w``'s value shows in ``text`` (its current fields: :func:`_reading`)
+    where no field of its own does: whole, never under a field naming its
+    own (:func:`_read_back_in`)."""
+    value = _norm_text(w.value)
+    label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
     # history: Ships Monday``): a field whose label holds its own is not it,
     # nor any field its own label names history (``Previous URL:`` for a
@@ -1799,13 +1933,14 @@ _Ids = dict[str, frozenset[str]]
 
 def _one_record(
     reads: Sequence[tuple[SavedWrite, Collection[str]]],
-    records: Sequence[str],
+    records: Sequence[Sequence[str]],
     text: str,
     others: Sequence[tuple[SavedWrite, Collection[str]]] = (),
+    memo: _Shared | None = None,
 ) -> list[int]:
     """The place of each of ``records`` (the records of ``text`` as each
-    reads alone, with the text no record holds: :func:`~openadapt.
-    transducer_fields.current_records`) that reads back every write of
+    reads alone, with the text no record holds, each as its parts: :func:`~
+    openadapt.transducer_fields.current_record_parts`) that reads back every write of
     ``reads``, each with its siblings' labels (:func:`_read_back_in`):
     ``{"ID": "A01", "Ref": "Beta", "Mode": "Active"}`` then ``{"ID": "B02",
     "Ref": "Beta", "Zone": "Copper7"}`` reads back ``Mode`` and ``Zone``
@@ -1816,7 +1951,9 @@ def _one_record(
     anywhere (:func:`_located`) reads back on that record by its own field
     alone (:func:`_read_back_own`), never by another field's value there
     (``"Mode": "Active"`` for a ``Zone`` that another record shows). Every
-    record is tried, so the order rows come in never decides which."""
+    record is tried, so the order rows come in never decides which, the
+    text they share read once (``memo``)."""
+    memo = memo or _Shared()
     mine = {id(w) for w, _siblings in reads}
     stands = [(w, siblings, _located(w, text, siblings)) for w, siblings in reads]
     stands += [
@@ -1828,7 +1965,9 @@ def _one_record(
         i
         for i, record in enumerate(records)
         if all(
-            (_read_back_own if located else _read_back_in)(w, record, siblings)
+            (_read_back_own_parts if located else _read_back_parts)(
+                w, record, siblings, memo
+            )
             for w, siblings, located in stands
         )
     ]
@@ -1849,22 +1988,24 @@ def _on_one_record(
     ``Mode`` on one row and ``Zone`` on another never makes it, and of two
     rows showing ``Zone`` the one ``Mode`` may be on confirms it, whichever
     comes first."""
-    records = current_records(text)
+    records = current_record_parts(text)
+    memo = _Shared()
     standing = _standing(writes)
     if len(records) < 2:
         places = [0]
     else:
-        places = _one_record(reads, records, text, standing)
+        places = _one_record(reads, records, text, standing, memo)
     group = [(w, sib, places) for w, sib in reads]
-    return _on_records(group, records, writes, salt, scoped)
+    return _on_records(group, records, writes, salt, scoped, memo)
 
 
 def _on_records(
     group: Sequence[tuple[SavedWrite, Collection[str], Sequence[int]]],
-    records: Sequence[str],
+    records: Sequence[Sequence[str]],
     writes: Sequence[SavedWrite],
     salt: str,
     scoped: Callable[[SavedWrite], bool] = lambda _w: True,
+    shared: _Shared | None = None,
 ) -> list[tuple[SavedWrite, list[_Ids]]] | None:
     """Each write of ``group``, shown on ``records`` at the places it holds
     (by its siblings' labels), with the record identity of each of them
@@ -1889,9 +2030,13 @@ def _on_records(
     # each record is met only with the candidates sharing its identity,
     # never every one again, so many rows are judged in linear time.
     memo = _Views()
+    # The text the records share read once for the call (``shared``).
+    parts = shared or _Shared()
     for i in sorted(common):
-        ids[i] = _record_ids_of(records[i], writes, salt)
-        shown[i] = [w for w, sib in again if _read_back_own(w, records[i], sib)]
+        ids[i] = _record_ids_in(records[i], writes, salt, parts)
+        shown[i] = [
+            w for w, sib in again if _read_back_own_parts(w, records[i], sib, parts)
+        ]
         here = [(w, [ids[i]]) for w in [*(g[0] for g in group), *shown[i]]]
         if not _consistent(here, writes, memo):
             del ids[i]
@@ -1926,6 +2071,46 @@ def _record_ids_of(text: str, writes: Sequence[SavedWrite], salt: str) -> _Ids:
         for k, v in record_ids(text).items()
         if k.rsplit(".", 1)[-1] not in typed
     }
+
+
+def _record_ids_in(
+    parts: Sequence[str],
+    writes: Sequence[SavedWrite],
+    salt: str,
+    memo: _Shared | None = None,
+) -> _Ids:
+    """:func:`_record_ids_of` of the record ``parts`` make together
+    (:func:`~openadapt.transducer_fields.current_record_parts`): each key
+    either shows, with every value each shows under it, the text the
+    records share read once (``memo``)."""
+    memo = memo or _Shared()
+    out: dict[str, frozenset[str]] = {}
+    for p in parts:
+        got = memo.get(p, ("ids", salt), lambda p=p: _record_ids_of(p, writes, salt))
+        for k, v in got.items():
+            out[k] = out[k] | v if k in out else v
+    return out
+
+
+def _located_parts(
+    w: SavedWrite, parts: Sequence[str], siblings: Collection[str], memo: _Shared
+) -> bool:
+    """:func:`_located` in any of the record ``parts``, each read once."""
+    key = ("located", id(w), frozenset(siblings))
+    return any(memo.get(p, key, lambda p=p: _located(w, p, siblings)) for p in parts)
+
+
+def _read_back_own_parts(
+    w: SavedWrite,
+    parts: Sequence[str],
+    siblings: Collection[str] = (),
+    memo: _Shared | None = None,
+) -> bool:
+    """:func:`_read_back_own` of the record ``parts`` make together."""
+    memo = memo or _Shared()
+    return _located_parts(w, parts, siblings, memo) and _read_back_parts(
+        w, parts, siblings, memo
+    )
 
 
 def _identity_digest(salt: str, key: str, value: str) -> str:
@@ -2078,11 +2263,18 @@ class _Index:
     def missing(self, k: str) -> list[int]:
         """The candidates that show no value of ``k``: any of them may be met
         with a record whatever it shows under ``k`` (:func:`_meet`). Read
-        once for each key looked up by."""
-        if k not in self._missing:
-            at = self.shown[k]
-            self._missing[k] = [i for i in range(len(self.view)) if i not in at]
-        return self._missing[k]
+        once for each key looked up by, and kept only for a key at least as
+        many show as do not (:meth:`partners`), so all kept are never more
+        than the keys the candidates show: a view whose rows each show a key
+        of their own keeps none, never each row's complement for each."""
+        hit = self._missing.get(k)
+        if hit is not None:
+            return hit
+        at = self.shown[k]
+        out = [i for i in range(len(self.view)) if i not in at]
+        if len(out) <= len(at):
+            self._missing[k] = out
+        return out
 
     def partners(
         self, ids: Mapping[str, frozenset[str]]
@@ -2110,6 +2302,11 @@ class _Index:
         _n, k, lacking = best
         by = self.by[k]
         at = {i for x in ids[k] for i in by.get(x, ())}
+        if lacking > len(self.shown[k]):
+            # Most candidates lack it: every one but those holding another
+            # value of it, read in view order, never kept.
+            shown = self.shown[k]
+            return [c for i, c in enumerate(self.view) if i in at or i not in shown]
         if lacking:
             at.update(self.missing(k))
         return [self.view[i] for i in sorted(at)]
@@ -2248,14 +2445,20 @@ def _disprove(
 ) -> None:
     """Take from ``w``'s views (:attr:`SavedWrite.record`) every record
     ``text`` shows ``w``'s own field with another value on (``shows_other``
-    of each of its :func:`~openadapt.transducer_fields.current_records`):
+    of each of its :func:`~openadapt.transducer_fields.current_record_parts`):
     each candidate that record may be (:func:`_meet`), every one when no
     record of it does (its own control, reopened, shows another value), so
     a later match on another record (``ID: B``) never brings back the one
     disproved (``ID: A``). A view left with no candidate leaves no record
     ``w`` was seen on: its views are none, as a write never seen is."""
+    memo = _Shared()
     gone = [
-        _record_ids_of(r, writes, salt) for r in current_records(text) if shows_other(r)
+        _record_ids_in(parts, writes, salt, memo)
+        for parts in current_record_parts(text)
+        if any(
+            memo.get(p, ("other", id(shows_other)), lambda p=p: shows_other(p))
+            for p in parts
+        )
     ] or [{}]
     # Each candidate met only with the records that may be it, looked up by
     # its values (:class:`_Index`): many earlier candidates against many
@@ -2301,22 +2504,25 @@ def _control_ids(
     """Each write of ``group``, its reopened control showing its value,
     with the record identity of each record of ``text`` it may be on
     (:func:`_on_records`): of one record, its own; of several (:func:`~
-    openadapt.transducer_fields.current_records`, never one a history
+    openadapt.transducer_fields.current_record_parts`, never one a history
     block holds), those showing its own field with its value when one
     shows that field (``Mode`` on ``A``, never on ``B`` showing ``Zone``
     alone), else every one, each row whole (``[{id: A, key: X}, {id: B,
     key: Y}]``), so a later screen of ``(A, Y)`` or ``D`` is still another
     record. ``None`` when no one record holds them all."""
-    records = current_records(text)
+    records = current_record_parts(text)
+    memo = _Shared()
     places = []
     for w, sib in group:
-        showing = [i for i, r in enumerate(records) if _located(w, r, sib)]
+        showing = [i for i, r in enumerate(records) if _located_parts(w, r, sib, memo)]
         if len(records) > 1 and showing:
-            showing = [i for i in showing if _read_back_own(w, records[i], sib)]
+            showing = [
+                i for i in showing if _read_back_own_parts(w, records[i], sib, memo)
+            ]
         else:
             showing = list(range(len(records)))
         places.append((w, sib, showing))
-    return _on_records(places, records, writes, salt, scoped)
+    return _on_records(places, records, writes, salt, scoped, memo)
 
 
 def _restored_records(
@@ -2331,7 +2537,11 @@ def _restored_records(
     plain keys and values made digests under ``salt`` when none was
     logged, so its record still stands; views logged as none (a write
     disproved: :func:`_disprove`) are none. A summary salted otherwise, or
-    a row not shaped as one, leaves it as it is."""
+    a row not shaped as one, leaves it as it is. A salt or digest not
+    shaped as one (:func:`_is_hex`: redacted, cut short) compares as none
+    this run computes, so the write it was logged for is contradicted, its
+    views none, until a screen shows it again (fail closed), and that salt
+    is never this run's."""
     logged_salt = next(
         (
             x
@@ -2340,8 +2550,9 @@ def _restored_records(
         ),
         None,
     )
+    broken_salt = logged_salt is not None and not _is_hex(logged_salt, 32)
     salt = logged_salt or salt
-    logged: dict[tuple[str, ...], list[list[_Ids]]] = {}
+    logged: dict[tuple[str, ...], list[list[_Ids]] | None] = {}
     for summary in summaries:
         own = summary.get("write_record_salt")
         if own is not None and own != logged_salt:
@@ -2350,15 +2561,51 @@ def _restored_records(
         for row in rows if isinstance(rows, list) else []:
             if not (isinstance(row, list) and len(row) == 6):
                 continue
+            at = tuple(str(x) for x in row[:5])
+            if broken_salt or not _digests_well_formed(row[5]):
+                logged[at] = None
+                continue
             views = _logged_views(row[5], salt)
             if views or row[5] == []:
-                logged[tuple(str(x) for x in row[:5])] = views
+                logged[at] = views
     for w in writes:
         at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
         key = tuple(str(x) for x in at)
-        if key in logged:
-            w.record = logged[key]
-    return logged_salt
+        if key not in logged:
+            continue
+        views = logged[key]
+        if views is None:
+            w.record = []
+            w.contradicted, w.read_back, w.confirmed = True, False, False
+        else:
+            w.record = views
+    return None if broken_salt else logged_salt
+
+
+def _digests_well_formed(payload: Any) -> bool:
+    """Every digest a WAL row's views hold (:func:`_logged_views`) is one
+    (:func:`_is_hex`): each key and value of a list of views, each value of
+    an older WAL's one list of candidates; an older one's plain map holds
+    none."""
+    if not isinstance(payload, list):
+        return True
+    if all(isinstance(c, Mapping) for c in payload):
+        return all(
+            _is_hex(x, 64)
+            for c in payload
+            for v in c.values()
+            if isinstance(v, list)
+            for x in v
+        )
+    return all(
+        _is_hex(k, 64) and all(_is_hex(x, 64) for x in v)
+        for view in payload
+        if isinstance(view, list)
+        for c in view
+        if isinstance(c, Mapping)
+        for k, v in c.items()
+        if isinstance(v, list)
+    )
 
 
 def _logged_views(payload: Any, salt: str) -> list[list[_Ids]]:
@@ -4838,14 +5085,15 @@ class TransducerV3Hooks:
                 at = (str(m[0]), str(m[1]))
                 # A digest of nothing (an empty value) restores as the bare
                 # marker, which echoes nothing (:func:`_echoes`).
-                named = m[2] and m[2] not in nothing
-                marker = f"{_CONTRADICTED}:{m[2]}" if named else _CONTRADICTED
+                # One not shaped as a digest (64 hex digits) names none.
+                named = _is_hex(m[2], 64) and m[2] not in nothing
+                marker = _RestoredDigest(m[2] if named else "")
                 digests.setdefault(at, []).append((marker, _restored_view(m[3])))
         ep.reopened_fields = [
             (str(m[0]), str(m[1]), v, view)
             for m in summary.get("contradicted_fields") or []
             if isinstance(m, list) and len(m) == 2
-            for v, view in digests.get((str(m[0]), str(m[1])), [(_CONTRADICTED, 0)])
+            for v, view in digests.get((str(m[0]), str(m[1])), [(_RestoredDigest(), 0)])
         ]
         # An older WAL logged what the record showed, values and all
         # (``reopened_fields``): what it holds still stands, judged here as a
@@ -6063,9 +6311,16 @@ class TransducerV3Hooks:
         controlled = _obligation_controlled(
             exact, ep.reopened_fields, _obligation_scope(ob, ep)
         )
+        # A sub-entity's own field (``Owner``'s ``Mode: Inactive``) is never
+        # the record's: ``text`` is read as the records it shows beside each
+        # other (:func:`~openadapt.transducer_fields.without_sub_entities`),
+        # as the obligations are confirmed on it (:func:`~openadapt.
+        # transducer_obligations.diff_readback_against_obligations`).
+        record = without_sub_entities(text) if text else text
         groups: dict[tuple[str, str], list[tuple[str, str, int]]] = {
             ("", ""): [
-                (lb, v, -1) for lb, v in _own_entries(text, exact, siblings, controlled)
+                (lb, v, -1)
+                for lb, v in _own_entries(record, exact, siblings, controlled)
             ]
         }
         for label, place, v, view in ep.reopened_fields:
@@ -6112,10 +6367,15 @@ class TransducerV3Hooks:
             # beside the text's ``Inactive``) apart, as the running process
             # does (:func:`_with_echoes_gone`), and logs neither.
             "contradicted_values": sorted(
-                [label, place, _echo_digest(ep, label, place, v, view), view]
+                [
+                    label,
+                    place,
+                    LoggedDigest(_echo_digest(ep, label, place, v, view)),
+                    view,
+                ]
                 for (label, place), shown in fields.items()
                 for v, view in shown
-            ),
+            ),  # fmt: skip
         }
 
     def record_markers(
@@ -6133,14 +6393,20 @@ class TransducerV3Hooks:
         ep = self.ep(state)
         rows = [
             [w.commit_index, w.field_key, w.dom_id, w.selector, w.container,
-             [[{k: sorted(v) for k, v in sorted(c.items())} for c in view]
+             [[{LoggedDigest(k): sorted(map(LoggedDigest, v))
+                for k, v in sorted(c.items())} for c in view]
               for view in w.record]]
             for w in ep.writes
             if w.in_form and not w.superseded
         ]  # fmt: skip
         # Each key and value a digest (:func:`_record_ids_of`), with the
-        # salt a restart compares by: nothing a screen showed is logged.
-        salt = {"write_record_salt": ep.record_salt} if rows and not salted else {}
+        # salt a restart compares by: nothing a screen showed is logged, and
+        # none of them is redacted (:class:`LoggedDigest`).
+        salt = (
+            {"write_record_salt": LoggedDigest(ep.record_salt)}
+            if rows and not salted
+            else {}
+        )
         return {"write_records": rows, **salt}
 
     def has_contradiction(self, state: EpisodeState, text: str = "") -> bool:

@@ -186,10 +186,11 @@ def test_r77_an_empty_value_echoes_nothing_live_or_restored(tmp_path: Path) -> N
 
 
 def test_r77_only_two_digests_echo() -> None:
-    marker = f"{rt._CONTRADICTED}:1f"
-    assert rt._echoes(marker, marker)
-    assert not rt._echoes(rt._CONTRADICTED, rt._CONTRADICTED)
-    assert not rt._echoes(f"{rt._CONTRADICTED}:", f"{rt._CONTRADICTED}:")
+    # Restored markers are told by their type (R79), never their text.
+    marker = rt._RestoredDigest("1f")
+    assert rt._echoes(marker, rt._RestoredDigest("1f"))
+    assert not rt._echoes(rt._RestoredDigest(), rt._RestoredDigest())
+    assert not rt._echoes(rt._RestoredDigest(""), rt._RestoredDigest(""))
     assert not rt._echoes("", "")
     ep = rt.V3EpisodeState()
     assert rt._echo_digest(ep, "mode", rt._TEXT, "", 1) == ""
