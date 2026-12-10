@@ -159,32 +159,50 @@ def _right_ok(text: str, end: int) -> bool:
     return True
 
 
-def _phrase_regex(value: str) -> Optional[re.Pattern[str]]:
-    parts = value.split()
-    if not parts:
-        return None
-    return re.compile(r"\s+".join(re.escape(p) for p in parts), re.IGNORECASE)
+def _same_char(a: str, b: str) -> bool:
+    """``a`` and ``b`` are one character, case ignored."""
+    return a == b or a.lower() == b.lower() or a.upper() == b.upper()
+
+
+def _phrase_end(text: str, parts: list[str], start: int) -> int:
+    """Where ``parts``, the words of a value, end when they appear in
+    ``text`` from ``start`` (case ignored, any run of spaces between each
+    two), else ``-1``: compared as strings, never compiled as a pattern,
+    so no value is kept in :mod:`re`'s cache."""
+    at = start
+    for k, part in enumerate(parts):
+        if k:
+            gap = at
+            while gap < len(text) and text[gap].isspace():
+                gap += 1
+            if gap == at:
+                return -1
+            at = gap
+        if at + len(part) > len(text):
+            return -1
+        for a, b in zip(part, text[at : at + len(part)]):
+            if not _same_char(a, b):
+                return -1
+        at += len(part)
+    return at
 
 
 def _spans(value: str, text: str) -> list[tuple[int, int]]:
     """Where ``value`` appears in ``text`` as whole tokens (case ignored)."""
 
-    pattern = _phrase_regex(value)
-    if pattern is None or not text:
+    parts = value.split()
+    if not parts or not text:
         return []
+    first = parts[0][0]
+    low, up = first.lower(), first.upper()
     found: list[tuple[int, int]] = []
-    pos = 0
-    while True:
-        m = pattern.search(text, pos)
-        if m is None:
-            return found
-        if (
-            m.end() > m.start()
-            and _left_ok(text, m.start())
-            and _right_ok(text, m.end())
-        ):
-            found.append((m.start(), m.end()))
-        pos = m.start() + 1
+    for start, ch in enumerate(text):
+        if ch != first and ch.lower() != low and ch.upper() != up:
+            continue
+        end = _phrase_end(text, parts, start)
+        if end > start and _left_ok(text, start) and _right_ok(text, end):
+            found.append((start, end))
+    return found
 
 
 # --- normalization by kind (after Flow's readback_values) -------------------

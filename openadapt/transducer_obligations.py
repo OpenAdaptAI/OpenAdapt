@@ -58,6 +58,7 @@ from openadapt.transducer_fields import (
     uris_of,
     value_below,
     without_history_fields,
+    without_sub_entities,
 )
 from openadapt.transducer_quantity import (
     _PRODUCT,
@@ -1427,12 +1428,15 @@ def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:
     shown, any field for a fallback identity,
     and any identity-bearing field (:data:`_IDENTITY_WORDS`) for one it did,
     showing one of its URIs in another case (``ID: urn:example:abc`` beside
-    ``Note: urn:example:ABC``) names another record."""
+    ``Note: urn:example:ABC``) names another record. A sub-entity's own
+    identity (``Owner``'s ``ID: S02`` beside ``A01``) names none: it is read
+    without them (:func:`~openadapt.transducer_fields.without_sub_entities`)."""
 
     want = ob.expected_value
     if not want:
         return False
     own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
+    text = without_sub_entities(text)
     parts = _field_parts(without_history_fields(current_fields(text)), nested=True)
     mine = [v for label, v in parts if own and _identity_label_tokens(label) == own]
     if mine:
@@ -1702,8 +1706,14 @@ def diff_readback_against_obligations(
         )
 
     own = max(records, key=shown) if len(records) > 1 else text
+    # A sub-entity's own identity (``Owner``'s ``ID: S02`` beside ``A01``)
+    # names no record beside the one it is of: an identity is read against
+    # the records the text shows beside each other alone (:func:`~openadapt.
+    # transducer_fields.without_sub_entities`), as the runtime reads a pin.
+    beside = without_sub_entities(text) if len(records) > 1 else text
     for ob in required:
-        if _value_in_text(ob, text, writes) and (
+        whole = beside if ob.kind == "record_identity" else text
+        if _value_in_text(ob, whole, writes) and (
             own == text or _value_in_text(ob, own, writes, id(ob) in owned)
         ):
             ob.status = ObligationStatus.VERIFIED

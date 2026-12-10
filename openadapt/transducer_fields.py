@@ -1628,17 +1628,33 @@ def _sub_entities(node: _Pairs) -> list[int]:
     object holding nothing of its own but what names it (``{"Ref": "Beta",
     "data": {"ID": "A", ...}}``, ``{"ID": "E", "a": {"ID": "A"}, "b":
     {"ID": "B"}}``) is an envelope, no record: what it wraps is the record,
-    or each sibling it holds is (:func:`_json_ids`)."""
+    or each sibling it holds is (:func:`_json_ids`). A child holding one at
+    any depth below objects naming none (``Owner`` of ``{"ID": "A", ...,
+    "Owner": {"Details": {"ID": "S"}}}``: :func:`_names_below`) is one
+    too: no wrapper hides where a record ends."""
     if not _own_ids(node):
         return []
     subs = [
         i
         for i, child in _inner_objects(node)
-        if not _identity_key(str(node[i][0])) and _own_ids(child)
+        if not _identity_key(str(node[i][0])) and _names_below(child)
     ]
     held = set(subs)
     own = any(j not in held and not _own_ids(_Pairs([kv])) for j, kv in enumerate(node))
     return subs if own else []
+
+
+def _names_below(node: _Pairs) -> bool:
+    """``node``, a JSON object, or an object it holds at any depth (never
+    under a key naming history: :func:`_inner_objects`), names an identity
+    of its own (:func:`_own_ids`): read once for each object, by a stack."""
+    todo = [node]
+    while todo:
+        at = todo.pop()
+        if _own_ids(at):
+            return True
+        todo.extend(v for _i, v in _inner_objects(at))
+    return False
 
 
 def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
@@ -2177,6 +2193,20 @@ def json_records(text: str) -> list[str]:
     rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [text]
+    shared, owns = _record_lines(rows, found, places, blocks)
+    return [_joined(rows, shared, own) for own in owns]
+
+
+def _record_lines(
+    rows: list[str],
+    found: _Found,
+    places: list[tuple[int, tuple[int, ...]]],
+    blocks: Mapping[int, list[int]],
+) -> tuple[list[int], list[dict[int, str]]]:
+    """The lines every record of ``found`` (at ``places``) keeps, by place,
+    and what each keeps of its own, by place (:func:`json_records`): the
+    shared lines read once, never copied into each record's text by
+    :func:`on_record`, which judges them once."""
     heads, owned = _held(rows, found, blocks)
     gone = set(found) | {up for ups in heads.values() for up in ups} | set(owned)
     gone.update(m for ms in blocks.values() for m in ms)
@@ -2210,8 +2240,8 @@ def json_records(text: str) -> list[str]:
             for k in below.get(up, ())
             if mine.issuperset(owned[k])
         )
-        out.append(_joined(rows, shared, own))
-    return out
+        out.append(own)
+    return shared, out
 
 
 def current_records(text: str) -> list[str]:
@@ -2302,35 +2332,65 @@ def _joined(rows: list[str], shared: list[int], own: dict[int, str]) -> str:
     return "\n".join(lines)
 
 
-def on_record(text: str, shows: Callable[[str], bool]) -> str | None:
+def on_record(text: str, shows: Callable[[str, str], bool]) -> str | None:
     """``text`` as the record ``shows`` reads (a pinned identity) is shown:
     when it holds two JSON records or more (:func:`json_records`: ``{"ID":
     "A01", "Ref": "Beta"}`` then ``{"Name": "Other", "Dose": "5"}``,
     ``{"a": {...}, "b": {...}}``), ``None`` when any record ``shows`` does
     not find in the text without the others stands beside the ones it finds,
-    which one a value is on not known; else ``text`` as it is. A sub-entity
-    of a record it finds (``Owner`` of ``{"ID": "A", "Mode": ..., "Owner":
-    {"ID": "S"}}``: :func:`_sub_entities`) names no other record beside it,
-    but is a record of its own: when ``shows`` does not find it alone it is
-    gone, all it holds with it, so a write it alone shows is never proved
-    by the pin its parent shows."""
+    which one a value is on not known; else ``text`` as it is, or ``None``
+    when ``shows`` does not find the one record it holds. A sub-entity of a
+    record it finds (``Owner`` of ``{"ID": "A", "Mode": ..., "Owner": {"ID":
+    "S"}}``: :func:`_sub_entities`) names no other record beside it, but is
+    a record of its own: when ``shows`` does not find it alone it is gone,
+    all it holds with it, so a write it alone shows is never proved by the
+    pin its parent shows, nor its own identity read against its parent's.
+    ``shows`` is given the text no record holds (one string, the same object
+    for every record, so it is judged once) and each record's own text,
+    never the two copied together for each record: judging many records
+    beside a long shared text is linear in the text."""
     rows, found, places, blocks = _records(text)
     if len(places) < 2:
-        return text
-    texts = json_records(text)
-    kept = {at for at, t in zip(places, texts) if shows(t)}
+        return text if shows("", text) else None
+    shared, owns = _record_lines(rows, found, places, blocks)
+    common = _joined(rows, shared, {})
+    kept = {
+        at for at, own in zip(places, owns) if shows(common, _joined(rows, [], own))
+    }
     if len(kept) == len(places):
         return text
     # A record ``shows`` does not find is a sub-entity of one it finds when
     # a place above it on its line is kept: a look-up for each, never every
     # kept record read again.
-    if any(
-        at not in kept
-        and not any((at[0], at[1][:k]) in kept for k in range(len(at[1])))
-        for at in places
-    ):
+    if any(at not in kept and not _below_another(at, kept) for at in places):
         return None
     return _alone(rows, found, kept, blocks)
+
+
+def _below_another(
+    at: tuple[int, tuple[int, ...]], places: Collection[tuple[int, tuple[int, ...]]]
+) -> bool:
+    """A record's place ``at`` sits below another of ``places`` on its line:
+    a look-up for each place above it."""
+    n, path = at
+    for k in range(len(path)):
+        if (n, path[:k]) in places:
+            return True
+    return False
+
+
+def without_sub_entities(text: str) -> str:
+    """``text`` with every sub-entity (:func:`_sub_entities`) gone, all it
+    holds with it: what the records a screen shows beside each other name,
+    a sub-entity's own identity never one of them (``ID`` ``S`` of
+    ``{"ID": "A", "Mode": ..., "Owner": {"ID": "S"}}`` names no record the
+    screen shows beside ``A``)."""
+    rows, found, places, blocks = _records(text)
+    every = set(places)
+    keep = {at for at in places if not _below_another(at, every)}
+    if len(keep) == len(places):
+        return text
+    return _alone(rows, found, keep, blocks)
 
 
 #: Reads one JSON value at a place in a text, a masked URI's characters

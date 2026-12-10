@@ -491,5 +491,6 @@ def test_r76_repeated_read_backs_meet_linearly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     counts = [_read_back_meets(monkeypatch, n) for n in (64, 128, 256, 512)]
-    # 24 meets a row: before R76, 9,600 / 68,096 / 136,704 / 535,552.
-    assert counts == [1536, 3072, 6144, 12288], counts
+    # 18 meets a row and 6 more since R78 searches depth first (24 a row
+    # before): before R76, 9,600 / 68,096 / 136,704 / 535,552.
+    assert counts == [18 * n + 6 for n in (64, 128, 256, 512)], counts

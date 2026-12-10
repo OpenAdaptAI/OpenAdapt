@@ -1484,18 +1484,33 @@ class OpaqueCredentialVault:
             return value
         return self._redact_inner(value, items)
 
-    def _redact_inner(self, value: Any, items: list[tuple[str, str]]) -> Any:
+    def redact_values(self, value: Any) -> Any:
+        """:meth:`redact` of every string ``value`` holds but a mapping's
+        keys: what a WAL record logs keeps its schema (``contradicted_fields``
+        stays itself whatever secret a vault holds), so a restart reads back
+        what the running process wrote."""
+        with self._lock:
+            items = list(self._secrets.items())
+        if not items:
+            return value
+        return self._redact_inner(value, items, keys=False)
+
+    def _redact_inner(
+        self, value: Any, items: list[tuple[str, str]], keys: bool = True
+    ) -> Any:
         if isinstance(value, str):
             return self._redact_text(value, items)
         if isinstance(value, dict):
             return {
-                self._redact_inner(k, items): self._redact_inner(v, items)
+                (self._redact_inner(k, items) if keys else k): self._redact_inner(
+                    v, items, keys
+                )
                 for k, v in value.items()
             }
         if isinstance(value, list):
-            return [self._redact_inner(v, items) for v in value]
+            return [self._redact_inner(v, items, keys) for v in value]
         if isinstance(value, tuple):
-            return tuple(self._redact_inner(v, items) for v in value)
+            return tuple(self._redact_inner(v, items, keys) for v in value)
         return value
 
     def _redact_text(self, value: str, items: list[tuple[str, str]]) -> str:
@@ -4891,16 +4906,19 @@ class SimplexTransducer:
                     return leased
                 self._v3.note_commit(state, action, observation)
                 fp = _commit_fingerprint(action, observation=observation)
+                # Only the values logged are redacted, never a key: a
+                # restart reads the WAL by its keys (:meth:`OpaqueCredentialVault.
+                # redact_values`).
                 safe_summary = {
                     "type": _action_type_str(action),
-                    "raw_action": self.vault.redact(_action_raw_dict(action)),
-                    "field_writes": self.vault.redact(
+                    "raw_action": self.vault.redact_values(_action_raw_dict(action)),
+                    "field_writes": self.vault.redact_values(
                         self._v3.field_writes_for(state, commit_index)
                     ),
                     # Nothing on screen yet speaks for this save (a retry's
                     # earlier screens included); a write an earlier screen
                     # contradicted still stands against it.
-                    **self.vault.redact(self._v3.contradiction_markers(state)),
+                    **self.vault.redact_values(self._v3.contradiction_markers(state)),
                 }
                 if self._v3.commit_off_record(state, commit_index):
                     # Saved on a screen of another record: a restart never
@@ -4917,7 +4935,7 @@ class SimplexTransducer:
                 # (an outer plan's, its ``raw_action`` empty), so a restart
                 # tells ``#save-draft`` from ``#publish``.
                 selector, dom_id = _submit_control(action)
-                safe_summary["submit_control"] = self.vault.redact(
+                safe_summary["submit_control"] = self.vault.redact_values(
                     {"selector": selector, "dom_id": dom_id}
                 )
                 # A Save two forms share, typed values or not: a restart

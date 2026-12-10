@@ -39,6 +39,7 @@ from openadapt.transducer_fields import (
     shows_whole_uri,
     uris_of,
     without_history_fields,
+    without_sub_entities,
 )
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
@@ -317,8 +318,32 @@ def has_whole_token(value: str, text: str) -> bool:
         # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``
         # part of ``1,123 Mg`` (:func:`quantity_count`).
         return quantity_count(value, text) > 0
-    token = re.compile(rf"(?<![\w.-]){re.escape(want)}(?![\w-]|\.\w)")
-    return token.search(_norm(text)) is not None
+    return _token_in(want, _norm(text))
+
+
+def _word(ch: str) -> bool:
+    """``ch`` is a word character, as ``\\w`` reads one."""
+    return ch.isalnum() or ch == "_"
+
+
+def _token_in(want: str, text: str) -> bool:
+    """``want`` appears in ``text`` with no word character, ``.`` or ``-``
+    right before it, nor a word character, ``-``, or ``.`` then a word
+    character right after it: compared as strings, never compiled as a
+    pattern, so no value is kept in :mod:`re`'s cache."""
+    at = text.find(want)
+    while at >= 0:
+        end = at + len(want)
+        before = text[at - 1] if at else ""
+        after, then = text[end : end + 1], text[end + 1 : end + 2]
+        if not (
+            (before and (_word(before) or before in ".-"))
+            or (after and (_word(after) or after == "-"))
+            or (after == "." and then and _word(then))
+        ):
+            return True
+        at = text.find(want, at + 1)
+    return False
 
 
 def value_in_confirmed_writes(
@@ -393,7 +418,12 @@ def evaluate_reopened_record(
     # holds, never in a label (``Batch ID: B`` shows no ``Batch``), but a
     # heading before a label naming its value's key (``Ada Quill DOB:
     # 1959-08-03``): :func:`~openadapt.transducer_obligations.field_values_only`.
-    current = without_history_fields(current_fields(readback_text or ""))
+    # A sub-entity's own identity (``Owner``'s ``ID: S02`` beside ``A01``)
+    # names no record beside the one it is of (:func:`~openadapt.
+    # transducer_fields.without_sub_entities`), nor shows a pin for it.
+    current = without_history_fields(
+        current_fields(without_sub_entities(readback_text or ""))
+    )
     # Values as they compare, a URI in its own case (:func:`_norm_value`):
     # ``Batch ID: urn:demo:x`` is another record than ``urn:demo:X``.
     shown = field_values_only(
