@@ -3092,15 +3092,39 @@ def _end_watch(page: Any) -> None:
 
 
 def _let_go(handles: Iterable[Any]) -> None:
-    """Dispose of each browser handle in ``handles`` (None skipped): a look
-    that only reads leaves none behind in the browser, however often it is
-    taken. One whose page or document already went is gone anyway."""
+    """Dispose of each browser handle in ``handles`` (None, and any value
+    that is no handle, a marker a look returned, skipped): a look that only
+    reads leaves none behind in the browser, however often it is taken.
+    One whose page or document already went is gone anyway."""
     from playwright.sync_api import Error as PlaywrightError
 
     for handle in handles:
-        if handle is not None:
+        if callable(getattr(handle, "dispose", None)):
             with contextlib.suppress(PlaywrightError):
                 handle.dispose()
+
+
+@contextlib.contextmanager
+def _watched(page: Any) -> Iterator[list[Any]]:
+    """The page watched (:data:`_WATCH_JS`) for the queries in the block,
+    which put each handle they make in the list given, as they make it:
+    however the block ends, a query refused halfway too, the watch ends,
+    its setters put back, and every handle made is let go."""
+    made: list[Any] = []
+    try:
+        page.evaluate(_WATCH_JS)
+        yield made
+    finally:
+        _end_watch(page)
+        _let_go(made)
+
+
+def _let_go_aim(aimed: Any) -> None:
+    """Let go of the element hit and the chain a point aimed at holds
+    (:meth:`PlaywrightAnchorKernel._aim`, :data:`Aimed`); nothing for
+    none."""
+    if aimed is not None:
+        _let_go(aimed[2:4])
 
 
 class PlaywrightAnchorKernel:
@@ -3158,7 +3182,9 @@ class PlaywrightAnchorKernel:
         self.pointer_at: tuple[float, float] | None = None
         #: Where :attr:`pointer_at` is on the control and what was hit there
         #: before the pointer came (:meth:`_lock_on`): the press there checks
-        #: it is still the one hit, in the same elements and frames.
+        #: it is still the one hit, in the same elements and frames. Its
+        #: handles are let go as it is replaced or cleared (:meth:`_rest_at`,
+        #: :meth:`_pointer_moved`).
         self.pointer_hit: Any = None
         #: The DevTools session on :attr:`page` (:meth:`_devtools`), and the
         #: page it is on.
@@ -3342,6 +3368,19 @@ class PlaywrightAnchorKernel:
         if _origin_of(self.page.url) != self.bound_origin:
             raise Escalation("CROSS_ORIGIN", "the page left the authorized origin")
 
+    def _rest_at(self, point: tuple[float, float], aimed: Aimed) -> None:
+        """The pointer rests at ``point``, aimed at ``aimed``: the aim held
+        before it is let go."""
+        if self.pointer_hit is not aimed:
+            _let_go_aim(self.pointer_hit)
+        self.pointer_at, self.pointer_hit = point, aimed
+
+    def _pointer_moved(self) -> None:
+        """The pointer may have moved off where a pager left it: nothing is
+        pressed there, and the aim held for it is let go."""
+        _let_go_aim(self.pointer_hit)
+        self.pointer_at, self.pointer_hit = None, None
+
     def _still_home(self, left_before: int) -> None:
         """Halt if the page left the authorized origin since ``left_before``."""
         if self._left_origin != left_before:
@@ -3402,13 +3441,16 @@ class PlaywrightAnchorKernel:
         for attempt in range(3):
             left = self._left_origin
             handle = self._handle(anchor_id)
-            self.pointer_at = None
+            self._pointer_moved()
             try:
                 return action(self._bind(handle, left))
             except PlaywrightError as exc:
                 self._still_home(left)
                 if attempt == 2 or "not attached" not in str(exc):
                     raise
+            finally:
+                # The action is done with it: no handle outlives the step.
+                _let_go([handle])
         raise AssertionError("unreachable")
 
     # -- dialogs ------------------------------------------------------------
@@ -3425,10 +3467,18 @@ class PlaywrightAnchorKernel:
         return actual or "about:blank"
 
     def _visible_modal(self) -> Any:
-        for modal in self.page.query_selector_all(self.catalog.modal_selector):
-            if modal.is_visible():
-                return modal
-        return None
+        """The first dialog shown, for the caller to let go of; every other
+        one found is let go here."""
+        found = self.page.query_selector_all(self.catalog.modal_selector)
+        shown = None
+        try:
+            for modal in found:
+                if modal.is_visible():
+                    shown = modal
+                    break
+        finally:
+            _let_go(m for m in found if m is not shown)
+        return shown
 
     def probe_modal(self) -> ModalSnapshot | None:
         """The dialog on screen, None for none: only what of it shows,
@@ -3446,8 +3496,12 @@ class PlaywrightAnchorKernel:
         if root is None:
             self._still_home(left)
             return None
-        root = self._bind(root, left)
-        shown, options = self._modal_nodes(root)
+        try:
+            root = self._bind(root, left)
+            shown, options = self._modal_nodes(root)
+        finally:
+            _let_go([root])
+        _let_go(button for button, _text in options)
         # Each option is its own control, however close its neighbor: a
         # button's box includes its padding, so two buttons 10 px apart
         # would read as one label.
@@ -3482,7 +3536,6 @@ class PlaywrightAnchorKernel:
         (its ``::before`` and ``::after`` text included), read in that same
         look: a "Do not " ``::before`` makes another option. With no dialog
         probed, or two options reading ``option``, ``OPTION_MISSING``."""
-        from playwright.sync_api import Error as PlaywrightError
 
         approved, self._probed_modal = self._probed_modal, None
         self.require_origin()
@@ -3490,6 +3543,25 @@ class PlaywrightAnchorKernel:
         root = self._visible_modal()
         if root is None:
             raise Escalation("OPTION_MISSING", "the dialog closed")
+        options: list[tuple[Any, str]] = []
+        try:
+            self._choose(root, left, option, approved, options)
+        finally:
+            _let_go([root, *(button for button, _text in options)])
+        self.settle()
+
+    def _choose(
+        self,
+        root: Any,
+        left: int,
+        option: str,
+        approved: Any,
+        options: list[tuple[Any, str]],
+    ) -> None:
+        """:meth:`choose_modal_option` on dialog ``root``, the options it
+        reads put in ``options`` for the caller to let go of."""
+        from playwright.sync_api import Error as PlaywrightError
+
         # An approved answer is for the dialog as taught: not for one that
         # now carries an error, nor while an error shows behind it.
         if self.error_banner_visible(in_modal=True):
@@ -3501,7 +3573,8 @@ class PlaywrightAnchorKernel:
         # options, only what shows, where it is drawn): one that turned
         # "Discard changes?" since, or turns it as the pointer comes, is
         # another dialog.
-        shown, options = self._modal_nodes(root)
+        shown, read = self._modal_nodes(root)
+        options.extend(read)
         if _modal_layout(shown) != approved:
             raise Escalation("DIALOG_CHANGED", "the dialog is not the approved one")
         matches = [button for button, text in options if text == option]
@@ -3511,13 +3584,12 @@ class PlaywrightAnchorKernel:
             raise Escalation("OPTION_MISSING", "approved option not on screen")
         # The answer's click takes the pointer away from any control a pager
         # left it on.
-        self.pointer_at = None
+        self._pointer_moved()
         try:
             self._answer(self._bind(matches[0], left), option, root, approved)
         except PlaywrightError:
             self._still_home(left)
             raise
-        self.settle()
 
     def _modal_nodes(self, root: Any) -> tuple[list[_ModalNode], list[tuple[Any, str]]]:
         """Dialog ``root``'s prompt, title and option nodes that show, as
@@ -3527,14 +3599,26 @@ class PlaywrightAnchorKernel:
         one task. A ``hidden`` "Discard changes?" beside "Save changes?" is
         no part of it, so the two trading places is another dialog; a
         ``display: contents`` warning is. ``STALE_PAGE`` for text that
-        cannot be read."""
+        cannot be read. The caller lets go of the option elements returned;
+        every other handle the read takes is let go here."""
         nodes = root.query_selector_all(
             f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
         )
-        options = root.query_selector_all(self.catalog.modal_option_selector)
-        self._mark_closed_hidden()
-        got = self.page.evaluate(_MODAL_READ_JS, [nodes, options, root])
+        try:
+            options = root.query_selector_all(self.catalog.modal_option_selector)
+        except BaseException:
+            _let_go(nodes)
+            raise
+        try:
+            self._mark_closed_hidden()
+            got = self.page.evaluate(_MODAL_READ_JS, [nodes, options, root])
+        except BaseException:
+            _let_go(options)
+            raise
+        finally:
+            _let_go(nodes)
         if got == _UNREADABLE:
+            _let_go(options)
             raise Escalation("STALE_PAGE", "the dialog shows text that cannot be read")
         shown = []
         for read in got[0]:
@@ -3556,7 +3640,8 @@ class PlaywrightAnchorKernel:
                     )
                 )
         shown = _reading_order(shown)
-        read = zip(options, (" ".join(str(t or "").split()) for t in got[1]))
+        read = list(zip(options, (" ".join(str(t or "").split()) for t in got[1])))
+        _let_go(el for el, text in read if not text)
         return shown, [(el, text) for el, text in read if text]
 
     def _answer(
@@ -3581,7 +3666,16 @@ class PlaywrightAnchorKernel:
         for state in ("visible", "enabled", "stable"):
             button.wait_for_element_state(state, timeout=self.timeout_ms)
         button.scroll_into_view_if_needed(timeout=self.timeout_ms)
-        aimed = self._lock_on(button, self._aim(button))
+        at = self._aim(button)
+        try:
+            self._answer_at(button, option, root, prompt, self._lock_on(button, at))
+        finally:
+            _let_go_aim(at)
+
+    def _answer_at(
+        self, button: Any, option: str, root: Any, prompt: Any, aimed: Aimed
+    ) -> None:
+        """:meth:`_answer` once the point on ``button`` is locked on."""
         if not aimed[2].evaluate(_HIT_PRESSABLE_JS, button):
             raise Escalation("STALE_PAGE", "the control does not take a press")
         with self._gone_is_stale():
@@ -3596,11 +3690,15 @@ class PlaywrightAnchorKernel:
                 raise Escalation(
                     "STALE_PAGE", "the dialog option changed as the pointer came"
                 )
-            if root is not None and (
-                not root.evaluate("e => e.isConnected")
-                or _modal_layout(self._modal_nodes(root)[0]) != prompt
-            ):
+            if root is not None and not root.evaluate("e => e.isConnected"):
                 raise Escalation("STALE_PAGE", "the dialog changed as the pointer came")
+            if root is not None:
+                shown, options = self._modal_nodes(root)
+                _let_go(button for button, _text in options)
+                if _modal_layout(shown) != prompt:
+                    raise Escalation(
+                        "STALE_PAGE", "the dialog changed as the pointer came"
+                    )
             if self.error_banner_visible(in_modal=True):
                 self.rejections += 1
                 raise Escalation("ERROR_BANNER", "an error message is on screen")
@@ -3743,11 +3841,20 @@ class PlaywrightAnchorKernel:
         ``controls``, on no other control inside it. ``STALE_PAGE`` for a
         control with no point of its own in view."""
         found = handle.evaluate_handle(_AIM_JS, [int(skip), bool(controls)])
-        x, y = (found.get_property(i).json_value() for i in ("0", "1"))
-        hit = found.get_property("2").as_element()
-        if x is None or hit is None:
-            raise Escalation("STALE_PAGE", "the control is covered")
-        return float(x), float(y), hit, found.get_property("3")
+        made: list[Any] = []
+        kept: list[Any] = []
+        try:
+            x, y = found.evaluate("f => [f[0], f[1]]")
+            made.append(found.get_property("2"))
+            hit = made[-1].as_element()
+            if x is None or hit is None:
+                raise Escalation("STALE_PAGE", "the control is covered")
+            kept = [hit, found.get_property("3")]
+            return float(x), float(y), kept[0], kept[1]
+        finally:
+            # Only the element hit and the chain are the caller's to let go
+            # of (:func:`_let_go_aim`).
+            _let_go([found, *(h for h in made if h not in kept)])
 
     def _lock_on(
         self, handle: Any, at: tuple[float, float, Any, Any], controls: bool = False
@@ -3965,7 +4072,7 @@ class PlaywrightAnchorKernel:
         arrival changed (a list row's link, another row) is not the page the
         press was meant for.
         """
-        self.pointer_at = None
+        self._pointer_moved()
         # A table row is pressed on no other control in it (:data:`_AIM_JS`),
         # one inside a closed shadow root too, as DevTools hits it: a point
         # on one is passed for the next. A control is pressed on whatever of
@@ -3983,14 +4090,36 @@ class PlaywrightAnchorKernel:
             handle.scroll_into_view_if_needed(timeout=self.timeout_ms)
             skip = 0
             while True:
-                aimed = self._lock_on(
-                    handle, self._aim(handle, skip, controls), controls
-                )
-                if not controls or not _closed_control(aimed[7]):
-                    break
+                mine = self._aim(handle, skip, controls)
+                try:
+                    aimed = self._lock_on(handle, mine, controls)
+                    if not controls or not _closed_control(aimed[7]):
+                        break
+                except BaseException:
+                    _let_go_aim(mine)
+                    raise
+                # A point passed over: its handles go with it.
+                _let_go_aim(mine)
                 skip += 1
-        else:
-            aimed = self._lock_on(handle, at)
+            try:
+                return self._click_at(handle, anchor_id, aimed, row, controls, recheck)
+            finally:
+                # Aimed here, its handles are this click's alone.
+                _let_go_aim(mine)
+        return self._click_at(
+            handle, anchor_id, self._lock_on(handle, at), row, controls, recheck
+        )
+
+    def _click_at(
+        self,
+        handle: Any,
+        anchor_id: str,
+        aimed: Aimed,
+        row: Any,
+        controls: bool,
+        recheck: Callable[[], None] | None,
+    ) -> Any:
+        """:meth:`_click_now` once the point is locked on (``aimed``)."""
         # Disabled before the pointer comes, from the element hit up to the
         # page's root: never hovered, whatever its hover would clear.
         if not aimed[2].evaluate(_HIT_PRESSABLE_JS, row or handle):
@@ -4113,12 +4242,16 @@ class PlaywrightAnchorKernel:
                 rows = table.query_selector_all("tbody tr")
                 if 0 <= int(index) < len(rows) or waited >= self.timeout_ms:
                     break
+                _let_go(rows)
                 self.page.wait_for_timeout(50)
                 waited += 50
-            if not 0 <= int(index) < len(rows):
-                raise Escalation("STALE_PAGE", "the table row is not on screen")
-            target = rows[int(index)]
-            return self._click_now(target, anchor_id, row=target)
+            try:
+                if not 0 <= int(index) < len(rows):
+                    raise Escalation("STALE_PAGE", "the table row is not on screen")
+                target = rows[int(index)]
+                return self._click_now(target, anchor_id, row=target)
+            finally:
+                _let_go(rows)
 
         self._step(
             lambda: self._act(anchor_id, row),
@@ -4136,7 +4269,10 @@ class PlaywrightAnchorKernel:
     def is_visible(self, anchor_id: str) -> bool:
         def check() -> bool:
             handle = self._handle(anchor_id, wait=False)
-            return handle is not None and handle.is_visible()
+            try:
+                return handle is not None and handle.is_visible()
+            finally:
+                _let_go([handle])
 
         return self._step(check)
 
@@ -5621,12 +5757,16 @@ _WATCH_KEY = "openadapt:watch"
 #: between a Playwright query and that read, even changed back, makes the
 #: query's elements no account of the page. A form control's state set by
 #: script (``.checked``, ``.value``, ``.selected``, ``.selectedIndex``,
-#: ``.indeterminate``, ``.disabled``, a form's ``reset()``) fires neither:
-#: each such setter is watched while the watch lasts, as are the focus
-#: moving and the URL's fragment (``:focus``, ``:target``), and every
-#: control's state is compared with what it was when the watch began
-#: (``state()``), so a checkbox checked by script between two queries,
-#: and checked back, is a change all the same.
+#: ``.indeterminate``, ``.disabled``, a form's ``reset()``, a validity set
+#: by ``setCustomValidity()`` or ``ElementInternals.setValidity()``) fires
+#: neither: each such setter or method is watched while the watch lasts,
+#: any call a change even when undone at once, as are the focus moving
+#: and the URL's fragment (``:focus``, ``:target``), and every control's
+#: state, its validity and the state pseudo-classes it matches
+#: (``:valid``, ``:in-range``, ``:required``, ...) too, is compared with
+#: what it was when the watch began (``state()``), so a checkbox checked
+#: by script between two queries, and checked back, is a change all the
+#: same.
 _WATCH_JS = (
     "() => {"
     f"const key = Symbol.for({json.dumps(_WATCH_KEY)});"
@@ -5639,12 +5779,19 @@ _WATCH_JS = (
   for (let i = 0; i < roots.length; i++) {
     for (const e of roots[i].querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
   }
+  const STATES = [':valid', ':invalid', ':in-range', ':out-of-range', ':required',
+    ':read-only'];
+  const states = e => STATES.map(p => { try { return e.matches(p); } catch (x) { return null; } });
   w.state = () => {
     const out = [];
     for (const r of roots) {
-      for (const e of r.querySelectorAll('input, select, textarea, option, button, fieldset')) {
+      for (const e of r.querySelectorAll(
+        'input, select, textarea, option, button, fieldset, object, output')) {
+        const v = e.validity;
         out.push([e.checked, e.indeterminate, e.selected, e.disabled,
-          typeof e.value === 'string' ? e.value : null]);
+          typeof e.value === 'string' ? e.value : null,
+          v ? v.valid : null, typeof e.validationMessage === 'string'
+            ? e.validationMessage : null, e.willValidate, ...states(e)]);
       }
     }
     let a = document.activeElement;
@@ -5667,13 +5814,16 @@ _WATCH_JS = (
   };
   const watched = {
     HTMLInputElement: ['checked', 'value', 'indeterminate', 'disabled', 'valueAsNumber',
-      'valueAsDate', 'stepUp', 'stepDown', 'setRangeText'],
-    HTMLSelectElement: ['value', 'selectedIndex', 'disabled'],
+      'valueAsDate', 'stepUp', 'stepDown', 'setRangeText', 'setCustomValidity'],
+    HTMLSelectElement: ['value', 'selectedIndex', 'disabled', 'setCustomValidity'],
     HTMLOptionElement: ['selected', 'disabled'],
-    HTMLTextAreaElement: ['value', 'disabled', 'setRangeText'],
-    HTMLButtonElement: ['disabled', 'value'],
-    HTMLFieldSetElement: ['disabled'],
+    HTMLTextAreaElement: ['value', 'disabled', 'setRangeText', 'setCustomValidity'],
+    HTMLButtonElement: ['disabled', 'value', 'setCustomValidity'],
+    HTMLFieldSetElement: ['disabled', 'setCustomValidity'],
+    HTMLObjectElement: ['setCustomValidity'],
+    HTMLOutputElement: ['value', 'setCustomValidity'],
     HTMLFormElement: ['reset'],
+    ElementInternals: ['setValidity', 'setFormValue'],
   };
   for (const [cls, names] of Object.entries(watched)) {
     for (const n of names) hook(window[cls] && window[cls].prototype, n);
@@ -5981,9 +6131,45 @@ def _selector_says(selector: str) -> list[list[Any]] | None:
     return says
 
 
+def _engine_of(name: str) -> str:
+    """Selector part engine ``name`` (:func:`_selector_parts`) as what it
+    asks is read: any case, and ``css:light`` (CSS outside shadow roots)
+    as ``css``: ``css:light=main:has(span:text-is("x"))`` asks what
+    ``main:has(span:text-is("x"))`` does. Only for reading what a part asks
+    of text, never for matching it here."""
+    return name.lower().removesuffix(":light")
+
+
+def _pseudo_at(css: str, i: int) -> tuple[str, int]:
+    """The pseudo-class named at ``css[i]`` (a colon), as CSS and
+    Playwright read it: its escapes decoded (``:text\\-is`` and
+    ``:t\\65xt-is`` are ``:text-is``) and lowercased (``:TEXT-IS`` is
+    too), and the index just past its name."""
+    name: list[str] = []
+    j = i + 1
+    while j < len(css):
+        c = css[j]
+        if c == "\\" and j + 1 < len(css):
+            hexed = re.match(r"[0-9a-fA-F]{1,6}[ \t\r\n\f]?", css[j + 1 : j + 8])
+            if hexed:
+                code = int(hexed.group(0).strip(), 16)
+                name.append(chr(code) if 0 < code <= 0x10FFFF else "\ufffd")
+                j += 1 + len(hexed.group(0))
+            else:
+                name.append(css[j + 1])
+                j += 2
+        elif c.isalnum() or c in "-_" or ord(c) > 0x7F:
+            name.append(c)
+            j += 1
+        else:
+            break
+    return "".join(name).lower(), j
+
+
 def _part_says(name: str, body: str) -> list[list[Any]] | None:
     """What one selector part (:func:`_selector_parts`) asks of its
     element's text, branch by branch (:func:`_selector_says`), or None."""
+    name = _engine_of(name)
     if name in ("text", "internal:text"):
         ask = _text_query(body, name == "internal:text")
         return None if ask is None else [[None, [ask]]]
@@ -6071,9 +6257,11 @@ def _css_text_branches(css: str) -> list[tuple[str, list[tuple[str, str]]]]:
             if "".join(bare).strip(_JS_TRIM) and rest[:1] not in ("", ","):
                 found.clear()
         elif depth == 0 and c == ":":
-            name = next((n for n in names if css.startswith(f"{n}(", i + 1)), None)
-            arg = _call_argument(css, i + 1 + len(name) + 1) if name else None
-            if name and arg is not None:
+            name, after = _pseudo_at(css, i)
+            arg = None
+            if name in names and css[after : after + 1] == "(":
+                arg = _call_argument(css, after + 1)
+            if arg is not None:
                 found.append((name, arg[0]))
                 i = arg[1]
                 continue
@@ -6105,7 +6293,8 @@ def _top_text_pseudos(css: str, nested: bool = False) -> int:
         elif c == ")":
             depth = max(0, depth - 1)
         elif (depth == 0 or nested) and c == ":":
-            count += any(css.startswith(f"{n}(", i + 1) for n in names)
+            name, after = _pseudo_at(css, i)
+            count += name in names and css[after : after + 1] == "("
         i += 1
     return count
 
@@ -6131,7 +6320,10 @@ def _nested_text_ask(name: str, body: str) -> bool:
     asks something of the text of an element other than the one it
     returns: a text pseudo-class inside a CSS function (``:has()``,
     ``:is()``, ``:where()``, ``:not()``), or a nesting engine that names
-    text at all. What that element paints is not read here."""
+    text at all. What that element paints is not read here. The engine
+    and every pseudo-class are read in any case, ``css:light`` as ``css``
+    (:func:`_engine_of`, :func:`_pseudo_at`)."""
+    name = _engine_of(name)
     if name == "css":
         css = body.strip(_JS_TRIM)
         return _top_text_pseudos(css, nested=True) > _top_text_pseudos(css)
@@ -6201,6 +6393,7 @@ def _text_steps(selector: str) -> list[tuple[str, list[list[Any]]]] | None:
         name, body, _start, _capture = parts[at]
         if _nested_text_ask(name, body):
             return None
+        name = _engine_of(name)
         if name == "css":
             pseudos = _top_text_pseudos(body.strip(_JS_TRIM))
             if not pseudos:
@@ -7125,9 +7318,10 @@ _MODAL_READ_JS = (
   // it: an empty 140px ::before puts an ::after's "From" 140px further in.
   // Set apart (absolute, fixed, floated), two that do not fit on one line,
   // text that wraps in its own box or line (wraps), an empty box of some
-  // size on a line of its own, or the other box or a child floated with
-  // some size (it pushes the line aside, block or inline), it is past
-  // knowing: Unreadable.
+  // size on a line of its own, or the other box, or any element inside the
+  // element or a ::before or ::after of one, however deep (in a display:
+  // contents wrapper too), floated with some size (it pushes the line
+  // aside, block or inline), it is past knowing: Unreadable.
   const alonePlace = (el, which, q, s, text, ps) => {
     const px = (st, k) => parseFloat(st[k]) || 0;
     const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
@@ -7137,30 +7331,42 @@ _MODAL_READ_JS = (
       - cl);
     const apart = st => /^(absolute|fixed)$/.test(st.position) || st.float !== 'none';
     if (apart(ps)) throw new Unreadable('generated text set apart');
-    // A floated box of some size beside it, the other generated box or a
-    // child, pushes the line's text aside as far down as it reaches,
-    // whatever either box's display: an empty 140px ::before floated left
-    // puts a block ::after's "From" 140px further in, past knowing here.
-    for (const w of ['::before', '::after']) {
-      if (w === which) continue;
-      const st = getComputedStyle(el, w);
+    // A floated box of some size beside it, the other generated box, an
+    // element anywhere inside, or a generated box of one, pushes the
+    // line's text aside as far down as it reaches, whatever either box's
+    // display: an empty 140px ::before floated left, the element's own or a
+    // display: contents wrapper's, puts a block ::after's "From" 140px
+    // further in, past knowing here.
+    const floatedPseudo = (n, w) => {
+      const st = getComputedStyle(n, w);
       if (st.display === 'none' || /^(none|normal)$/.test(st.content)
-          || st.float === 'none') continue;
-      const t = pseudoText(el, w, '').trim();
-      if (t || textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right') > 0
-          || parseFloat(st.width) > 0 || parseFloat(st.height) > 0) {
+          || st.float === 'none') return false;
+      const t = pseudoText(n, w, '').trim();
+      return !!t || textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right') > 0
+        || parseFloat(st.width) > 0 || parseFloat(st.height) > 0;
+    };
+    for (const w of ['::before', '::after']) {
+      if (w !== which && floatedPseudo(el, w)) {
         throw new Unreadable('floated generated box beside the text');
       }
     }
-    for (const c of flatKids(el)) {
+    const inside = [...flatKids(el)];
+    while (inside.length) {
+      const c = inside.shift();
       if (c.nodeType !== 1) continue;
       const cs = getComputedStyle(c);
-      if (cs.display === 'none' || cs.float === 'none') continue;
-      const r = c.getBoundingClientRect();
-      if (r.width > 0 || r.height > 0
-          || sides(cs, 'Left') + sides(cs, 'Right') > 0) {
-        throw new Unreadable('floated box beside the generated text');
+      if (cs.display === 'none') continue;
+      if (cs.float !== 'none') {
+        const r = c.getBoundingClientRect();
+        if (r.width > 0 || r.height > 0
+            || sides(cs, 'Left') + sides(cs, 'Right') > 0) {
+          throw new Unreadable('floated box beside the generated text');
+        }
       }
+      if (floatedPseudo(c, '::before') || floatedPseudo(c, '::after')) {
+        throw new Unreadable('floated generated box beside the generated text');
+      }
+      inside.push(...flatKids(c));
     }
     const inner = (t, st, w) => st.display === 'inline' ? 0 : placed(t, st, w);
     if (!/^inline/.test(ps.display)) {
@@ -7311,7 +7517,13 @@ _MOVED = "openadapt:moved"
 #: and each element in it, in its open shadow roots too, in document order,
 #: with where each ``href``, ``action``, ``formaction`` or ``src`` leads
 #: from the document's base as it is now: a relative ``href="1"`` that
-#: leads elsewhere once the page's ``<base>`` changes is another row.
+#: leads elsewhere once the page's ``<base>`` changes is another row. An
+#: element with a form (``.form``: an ancestor ``<form>`` or one named by
+#: ``form="id"``, outside the row or not) carries where that form sends it:
+#: its action resolved, its method, target and enctype, and the element's
+#: own ``formaction``/``formmethod``/``formtarget``/``formenctype``: a
+#: submit row whose form's action turns ``/second`` on hover is another
+#: row.
 #: Which elements match, which show, their order and what each is all come
 #: from this one task. A selector only Playwright parses, or a list of
 #: them matching in two trees (whose order may not be Playwright's), takes
@@ -7324,7 +7536,7 @@ _ROWS_JS = (
     + _LOOK_JS
     + _TAKE_WATCH_JS
     + """
-  const KEEP = /^(id|name|href|xlink:href|action|formaction|src|value|title|for|aria-label|data-.*)$/;
+  const KEEP = /^(id|name|href|xlink:href|action|formaction|formmethod|formtarget|formenctype|formnovalidate|form|src|value|title|for|aria-label|data-.*)$/;
   const LINK = /^(href|xlink:href|action|formaction|src)$/;
   const leads = (n, v) => {
     try {
@@ -7332,6 +7544,31 @@ _ROWS_JS = (
     } catch (e) {
       return null;
     }
+  };
+  // The form's own attributes, read past any control named "action" or
+  // "getAttribute" in it, which a form's properties give in their place.
+  const attr = Element.prototype.getAttribute;
+  const FORM_OF = ['HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement',
+    'HTMLTextAreaElement', 'HTMLFieldSetElement', 'HTMLObjectElement',
+    'HTMLOutputElement', 'HTMLLabelElement', 'HTMLLegendElement', 'HTMLOptionElement']
+    .map(c => window[c] && Object.getOwnPropertyDescriptor(window[c].prototype, 'form'))
+    .filter(d => d && d.get);
+  const formOf = n => {
+    for (const d of FORM_OF) {
+      try {
+        const f = d.get.call(n);
+        return f instanceof HTMLFormElement ? f : null;
+      } catch (e) {
+        // Not this kind of element.
+      }
+    }
+    return null;
+  };
+  const sends = f => {
+    const action = attr.call(f, 'action');
+    return [action ? leads(f, action) : f.ownerDocument.URL,
+      ...['method', 'target', 'enctype', 'novalidate', 'id', 'name']
+        .map(a => attr.call(f, a))];
   };
   const identity = row => {
     const said = [];
@@ -7344,6 +7581,8 @@ _ROWS_JS = (
         if (LINK.test(a.name)) attrs.push(['.' + a.name, leads(n, a.value)]);
       }
       if (typeof n.value === 'string') attrs.push(['.value', n.value]);
+      const form = formOf(n);
+      if (form) attrs.push(['.form', sends(form)]);
       said.push([n.localName, attrs]);
     }
     return said;
@@ -8755,26 +8994,29 @@ class _PlaywrightPager:
 
         k._mark_closed_hidden()
         got = run(_SHOWN_JS, [selector, None, pick])
-        if marked(got, _NOT_CSS):
-            # A selector only Playwright parses, or orders its own way: the
-            # elements it finds now, in its order, each still checked for
-            # being shown in the task that reads it, the page watched from
-            # before that query: any change between them (a box checked by
-            # script) is no account of it.
-            k.page.evaluate(_WATCH_JS)
-            raw = k.page.query_selector_all(selector)
-            try:
-                found = [k._bind(h, left) for h in raw]
-                got = run(_SHOWN_JS, [selector, found, pick])
-            finally:
-                _end_watch(k.page)
-                _let_go(raw)
-        k._still_home(left)
-        if marked(got, _MOVED):
+        try:
+            if marked(got, _NOT_CSS):
+                # A selector only Playwright parses, or orders its own way:
+                # the elements it finds now, in its order, each still checked
+                # for being shown in the task that reads it, the page watched
+                # from before that query: any change between them (a box
+                # checked by script) is no account of it.
+                _let_go([got])
+                got = None
+                with _watched(k.page) as made:
+                    made.extend(k.page.query_selector_all(selector))
+                    found = [k._bind(h, left) for h in made]
+                    got = run(_SHOWN_JS, [selector, found, pick])
+            k._still_home(left)
+            if marked(got, _MOVED):
+                raise Escalation("STALE_PAGE", "the page changed while it was read")
+            if marked(got, _UNREADABLE):
+                raise Escalation(
+                    "STALE_PAGE", "the page shows text that cannot be read"
+                )
+        except BaseException:
             _let_go([got])
-            raise Escalation("STALE_PAGE", "the page changed while it was read")
-        if marked(got, _UNREADABLE):
-            raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
+            raise
         return got
 
     def _visible(self, anchor_id: str) -> list[tuple[str, bool]]:
@@ -8790,11 +9032,20 @@ class _PlaywrightPager:
         ]
 
     def _shown_element(self, anchor_id: str) -> Any:
-        """The anchor's first shown element, origin-checked, or None."""
-        element = self._look(anchor_id, pick=True).as_element()
-        if element is None:
-            return None
-        return self.k._bind(element, self.k._left_origin)
+        """The anchor's first shown element, origin-checked, or None; the
+        caller lets go of it (:func:`_let_go`)."""
+        got = self._look(anchor_id, pick=True)
+        element = got.as_element()
+        try:
+            if element is None:
+                return None
+            return self.k._bind(element, self.k._left_origin)
+        except BaseException:
+            _let_go([got])
+            raise
+        finally:
+            if element is None:
+                _let_go([got])
 
     def _text(self, anchor_id: str) -> str:
         shown = self._visible(anchor_id)
@@ -9083,14 +9334,13 @@ class _PlaywrightPager:
         k._mark_closed_hidden()
         got = k.page.evaluate(_FIELDS_JS, [sels, None, every])
         if got == _NOT_CSS:
-            k.page.evaluate(_WATCH_JS)
-            raws = [k.page.query_selector_all(sel) for sel in sels]
-            try:
+            with _watched(k.page) as made:
+                raws = []
+                for sel in sels:
+                    raws.append(k.page.query_selector_all(sel))
+                    made.extend(raws[-1])
                 found = [[k._bind(h, left) for h in raw] for raw in raws]
                 got = k.page.evaluate(_FIELDS_JS, [sels, found, every])
-            finally:
-                _end_watch(k.page)
-                _let_go(h for raw in raws for h in raw)
         k._still_home(left)
         if got == _MOVED:
             raise Escalation("STALE_DETAIL", "the fields changed while they were read")
@@ -9154,17 +9404,26 @@ class _PlaywrightPager:
         handle = self._shown_element(anchor_id)
         if handle is None:
             raise Escalation("STALE_PAGE", "the control is not on screen")
-        handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
-        aimed = k._lock_on(handle, k._aim(handle))
-        # Disabled before the pointer comes: never hovered (a hover could
-        # clear it).
-        if not aimed[2].evaluate(_HIT_PRESSABLE_JS, handle):
-            raise Escalation("STALE_PAGE", "the control does not take a press")
-        point = aimed[4], aimed[5]
-        with k._gone_is_stale():
-            k.page.mouse.move(*point)
-        k.pointer_at, k.pointer_hit = point, aimed
-        return point
+        at = None
+        try:
+            handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
+            at = k._aim(handle)
+            aimed = k._lock_on(handle, at)
+            # Disabled before the pointer comes: never hovered (a hover could
+            # clear it).
+            if not aimed[2].evaluate(_HIT_PRESSABLE_JS, handle):
+                raise Escalation("STALE_PAGE", "the control does not take a press")
+            point = aimed[4], aimed[5]
+            # The aim held before goes as the pointer leaves it.
+            k._pointer_moved()
+            with k._gone_is_stale():
+                k.page.mouse.move(*point)
+            k._rest_at(point, aimed)
+            at = None
+            return point
+        finally:
+            _let_go([handle])
+            _let_go_aim(at)
 
     def _takes_press_unhovered(self, anchor_id: str) -> bool:
         """Whether the anchor's first shown element, the pointer not on it,
@@ -9180,46 +9439,58 @@ class _PlaywrightPager:
         handle = self._shown_element(anchor_id)
         if handle is None:
             return True
+        at = None
         try:
-            at = k._aim(handle)
-        except Escalation:
-            return bool(handle.evaluate(_ALL_PRESSABLE_JS))
-        try:
-            k._lock_on(handle, at)
-        except Escalation:
-            return False
-        return bool(
-            handle.evaluate(_PRESSABLE_JS) and at[2].evaluate(_HIT_PRESSABLE_JS, handle)
-        )
+            try:
+                at = k._aim(handle)
+            except Escalation:
+                return bool(handle.evaluate(_ALL_PRESSABLE_JS))
+            try:
+                k._lock_on(handle, at)
+            except Escalation:
+                return False
+            return bool(
+                handle.evaluate(_PRESSABLE_JS)
+                and at[2].evaluate(_HIT_PRESSABLE_JS, handle)
+            )
+        finally:
+            _let_go([handle])
+            _let_go_aim(at)
 
     def _still_under(
         self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
-    ) -> Any:
-        """The anchor's first shown element, still where the pointer rests
-        on it and still taking a press; ``STALE_PAGE`` when it moved, went,
+    ) -> None:
+        """Whether the anchor's first shown element is still where the
+        pointer rests on it and still takes a press, its handle let go once
+        asked; ``STALE_PAGE`` when it moved, went,
         faded to nothing, or another element is hit there than before the
         pointer came (:data:`_STILL_HIT_JS`), or the pointer was moved off
         it (a dialog answered), and ``disabled`` when it no longer takes a
         press."""
         if self.k.pointer_at != point:
             raise Escalation("STALE_PAGE", "the pointer was moved off the control")
+        handle = None
         with self.k._gone_is_stale():
-            handle = self._shown_element(anchor_id)
-            hit = self.k.pointer_hit[2]
-            if handle is None or not self.k._still_aimed(handle, self.k.pointer_hit):
-                raise Escalation(
-                    "STALE_PAGE", "the control is no longer where the pointer rests"
-                )
-            # Playwright takes aria-disabled from the DOM parent, not the
-            # slot a control renders in: both are asked, and so is the
-            # element hit.
-            if (
-                not handle.is_enabled()
-                or not handle.evaluate(_PRESSABLE_JS)
-                or not hit.evaluate(_HIT_PRESSABLE_JS, handle)
-            ):
-                raise Escalation(disabled, "the control does not take a press")
-        return handle
+            try:
+                handle = self._shown_element(anchor_id)
+                hit = self.k.pointer_hit[2]
+                if handle is None or not self.k._still_aimed(
+                    handle, self.k.pointer_hit
+                ):
+                    raise Escalation(
+                        "STALE_PAGE", "the control is no longer where the pointer rests"
+                    )
+                # Playwright takes aria-disabled from the DOM parent, not the
+                # slot a control renders in: both are asked, and so is the
+                # element hit.
+                if (
+                    not handle.is_enabled()
+                    or not handle.evaluate(_PRESSABLE_JS)
+                    or not hit.evaluate(_HIT_PRESSABLE_JS, handle)
+                ):
+                    raise Escalation(disabled, "the control does not take a press")
+            finally:
+                _let_go([handle])
 
     def _press_in_place(
         self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
@@ -9295,9 +9566,15 @@ class _PlaywrightPager:
                 # The hover would come onto a control that does not take a
                 # press: never hovered, the item skipped unread either way.
                 return
-            self._move_onto(aimed)
+            try:
+                self._move_onto(aimed)
+            finally:
+                _let_go_aim(aimed)
 
-        self.k._step(enter, settle=True)
+        try:
+            self.k._step(enter, settle=True)
+        finally:
+            _let_go([handle])
 
     def _entry(self, handle: Any) -> Aimed:
         """The point the pointer enters body ``handle`` at, checked before
@@ -9309,9 +9586,14 @@ class _PlaywrightPager:
         entered elsewhere."""
         k = self.k
         handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
-        aimed = k._lock_on(handle, k._aim(handle))
-        if not aimed[2].evaluate(_HIT_PRESSABLE_JS, handle):
-            raise Escalation("STALE_PAGE", "the body does not take the pointer")
+        at = k._aim(handle)
+        try:
+            aimed = k._lock_on(handle, at)
+            if not aimed[2].evaluate(_HIT_PRESSABLE_JS, handle):
+                raise Escalation("STALE_PAGE", "the body does not take the pointer")
+        except BaseException:
+            _let_go_aim(at)
+            raise
         return aimed
 
     def _leave(self, handle: Any) -> None:
@@ -9319,7 +9601,7 @@ class _PlaywrightPager:
         across a scroll would never enter the item now there, whose copy
         control shows only as the pointer enters."""
         k = self.k
-        k.pointer_at = None
+        k._pointer_moved()
         off = handle.evaluate(_OFF_POINT_JS)
         # A body filling the viewport covers every point in it: the pointer
         # leaves it only by leaving the viewport (Chromium sends
@@ -9349,13 +9631,20 @@ class _PlaywrightPager:
             handle = self._shown_element(self.a["body_anchor"])
             if handle is None:
                 raise Escalation("STALE_PAGE", "the body is not on screen")
-            # Off the body first, as point_at_body does: a Copy shown on the
-            # body, as that move left it, is checked next, in view or not:
-            # brought onto the body, the pointer may enter it there.
-            self._leave(handle)
-            if not self._takes_press_unhovered(self.a["copy_anchor"]):
-                raise Escalation("STALE_PAGE", "the control does not take a press")
-            self._move_onto(self._entry(handle))
+            try:
+                # Off the body first, as point_at_body does: a Copy shown on
+                # the body, as that move left it, is checked next, in view or
+                # not: brought onto the body, the pointer may enter it there.
+                self._leave(handle)
+                if not self._takes_press_unhovered(self.a["copy_anchor"]):
+                    raise Escalation("STALE_PAGE", "the control does not take a press")
+                aimed = self._entry(handle)
+                try:
+                    self._move_onto(aimed)
+                finally:
+                    _let_go_aim(aimed)
+            finally:
+                _let_go([handle])
             self.k.settle()
             shown = self.page_digest()
             at = self._point_at(self.a["copy_anchor"])
@@ -9452,22 +9741,19 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             if not keep:
                 return k.page.evaluate(_ROWS_JS, [selector, found, False]), None
             got = k.page.evaluate_handle(_ROWS_JS, [selector, found, True])
-            head = got.get_property("0")
             try:
-                return [head.json_value(), None], got
-            finally:
-                _let_go([head])
+                return [got.evaluate("g => g[0]"), None], got
+            except BaseException:
+                _let_go([got])
+                raise
 
         read, got = look(None)
         if read[0] == _NOT_CSS:
             _let_go([got])
-            k.page.evaluate(_WATCH_JS)
-            raw = k.page.query_selector_all(selector)
-            try:
-                read, got = look([k._bind(h, left) for h in raw])
-            finally:
-                _end_watch(k.page)
-                _let_go(raw)
+            got = None
+            with _watched(k.page) as made:
+                made.extend(k.page.query_selector_all(selector))
+                read, got = look([k._bind(h, left) for h in made])
         rows = read[0]
         try:
             k._still_home(left)
@@ -9530,10 +9816,13 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 # what a person clicks, and the click reaches the row.
                 found = items[int(index)].evaluate_handle(_CLICK_TARGET_JS, skip)
                 held.append(found)
-                target = found.get_property("0").as_element()
-                hit = found.get_property("3").as_element()
-                chain = found.get_property("4")
-                held.extend([target, hit, chain])
+                props = [found.get_property(i) for i in ("0", "3", "4")]
+                held.extend(props)
+                target, hit, chain = (
+                    props[0].as_element(),
+                    props[1].as_element(),
+                    props[2],
+                )
                 if target is None or hit is None:
                     raise Escalation(
                         "STALE_PAGE", "the list item shows nothing to click"

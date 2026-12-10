@@ -3687,6 +3687,50 @@ def test_every_text_pseudo_class_of_each_branch_is_asked(
     assert _selector_says(selector) == says
 
 
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'main:has(span:TEXT-IS("No rows"))',
+        'main:HAS(span:Has-Text("No rows"))',
+        'main:has(span:text\\-is("No rows"))',
+        'main:has(span:t\\65xt-is("No rows"))',
+        'css:light=main:has(span:text-is("No rows"))',
+        'main >> css:light=div:has(p:TEXT-MATCHES("No rows"))',
+    ],
+    ids=["upper", "mixed", "escaped", "hex-escaped", "css-light", "chained-light"],
+)
+def test_a_nested_text_ask_in_any_case_or_engine_is_never_read(selector: str) -> None:
+    # Codex R49: :TEXT-IS and css:light= slipped past the nested-text
+    # refusal, which looked for lowercase names and the css engine alone.
+    # Playwright reads pseudo-classes in any case, escaped or not, and
+    # css:light as CSS: so is each read here, and none is held.
+    from openadapt.demo_synthesis import _css_marker_branches, _text_steps
+
+    assert _text_steps(selector) is None
+    assert _css_marker_branches(selector) is None
+
+
+@pytest.mark.parametrize(
+    ("selector", "says"),
+    [
+        ('main:HAS-TEXT("No rows")', [[None, [["contains", "No rows", ""]]]]),
+        ('main:Text-Is("No rows")', [[None, [["runs", "No rows", ""]]]]),
+        ('css:light=main:text-is("No rows")', [[None, [["runs", "No rows", ""]]]]),
+    ],
+    ids=["upper-has-text", "mixed-text-is", "css-light"],
+)
+def test_a_text_pseudo_class_is_asked_in_any_case_or_light_engine(
+    selector: str, says: list[list[object]]
+) -> None:
+    # Codex R49: the same ask in another case, or under css:light, is the
+    # same ask: its paint is checked as the lowercase css one's is.
+    from openadapt.demo_synthesis import _selector_says, _text_steps
+
+    assert _selector_says(selector) == says
+    steps = _text_steps(selector)
+    assert steps is not None and [s for _p, s in steps] == [says]
+
+
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
     # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
     # the ops': its name is screen text, shifted with the record's ID, while

@@ -11345,6 +11345,397 @@ def test_read_only_list_looks_leave_no_browser_handles(env: Env, item: str) -> N
         context.close()
 
 
+# --- Codex R49: validity, form destinations, nested floats, cleanup ----------
+
+
+def _live_handles(page: Any) -> Any:
+    """A count of the JSHandles and ElementHandles Playwright holds for
+    ``page``'s connection, live now."""
+    from playwright._impl._js_handle import JSHandle
+
+    objects = page._impl_obj._connection._objects
+    return lambda: sum(isinstance(o, JSHandle) for o in list(objects.values()))
+
+
+def _watch_left(page: Any) -> Any:
+    """Whether a fallback watch, or one of its hooked setters, is left on
+    ``page``."""
+    return page.evaluate(
+        "() => !!document[Symbol.for('openadapt:watch')]"
+        " || !String(Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"
+        " 'checked').set).includes('[native code]')"
+        " || !String(HTMLInputElement.prototype.setCustomValidity)"
+        ".includes('[native code]')"
+    )
+
+
+_VALIDITY_SITE = (
+    '<!doctype html><html><body><h1 id="header">Alpha</h1><div id="list"></div>'
+    '<div id="detail"><p class="opt"><input class="v"><span class="h">Alpha</span>'
+    '<span class="t">A</span> <span class="s">Closed</span></p>'
+    '<p class="opt"><input class="v"><span class="h">Beta</span>'
+    '<span class="t">B</span> <span class="s">Open</span></p></div>'
+    '<button id="next" disabled>Next</button><script>'
+    "window.pick = n => document.querySelectorAll('#detail input.v')"
+    ".forEach((c, i) => c.setCustomValidity(i === n ? '' : 'Not this one'));"
+    "pick(0);</script></body></html>"
+)
+
+
+def _validity_pager(env: Env) -> tuple[Any, Any]:
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    context = env.browser.new_context()
+    kernel = _site_kernel(
+        context,
+        _VALIDITY_SITE,
+        ("item", "next", "nextd", "header", "dhead", "title", "status"),
+        {
+            "item": "#list .item",
+            "next": "#next:not([disabled])",
+            "nextd": "#next[disabled]",
+            "dhead": "#detail >> .opt:has(input:valid) .h",
+            "title": "#detail >> .opt:has(input:valid) .t",
+            "status": "#detail >> .opt:has(input:valid) .s",
+        },
+    )
+    pager = _PlaywrightListDetailPager(
+        kernel,
+        item_anchor="item",
+        next_anchor="next",
+        next_disabled_anchor="nextd",
+        identity_anchor="header",
+        detail_identity_anchor="dhead",
+        detail_ready_anchor="title",
+        empty_anchor=None,
+        fields={"title": "title", "status": "status"},
+    )
+    return context, pager
+
+
+@pytest.mark.parametrize("how", ["between", "and-back"])
+def test_a_validity_set_by_script_between_queries_is_no_one_instant(
+    env: Env, how: str
+) -> None:
+    # Codex R49: setCustomValidity() made Beta :valid while the header was
+    # queried and Alpha again right after: no node, input or watched setter
+    # recorded it, and Beta's fields came back under Alpha. The call is
+    # watched, and each control's validity is part of its state.
+    context, pager = _validity_pager(env)
+    try:
+        assert pager.read_detail_snapshot() == (
+            "Alpha",
+            {"title": "A", "status": "Closed"},
+        )
+        page = pager.k.page
+        query = page.query_selector_all
+        calls: list[int] = []
+
+        def flipping(sel: str) -> Any:
+            calls.append(1)
+            if how == "and-back" and len(calls) == 1:
+                page.evaluate("pick(1)")
+            found = query(sel)
+            if len(calls) == 1:
+                page.evaluate(f"pick({0 if how == 'and-back' else 1})")
+            return found
+
+        page.query_selector_all = flipping  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            pager.read_detail_snapshot()
+        assert exc.value.code in ("STALE_PAGE", "STALE_DETAIL")
+        assert not _watch_left(page)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("where", ["ancestor", "form-attribute"])
+def test_a_row_whose_form_sends_elsewhere_once_hovered_is_never_pressed(
+    env: Env, where: str
+) -> None:
+    # Codex R49: each row a submit button of <form action="/first">; the
+    # row's pointerover set this.form.action to /second: nothing in the
+    # row changed, the digest passed and /second? opened. Where a row's
+    # form sends it (action, method, target, enctype) is part of the row.
+    rows = "".join(
+        f'<button class="item" name="n" value="{n}"{attr} style="display:block">'
+        "View detail</button>"
+        for n in (1, 2, 3)
+        for attr in [' form="f"' if where == "form-attribute" else ""]
+    )
+    if where == "ancestor":
+        lists = f'<form id="f" action="/first"><div id="list">{rows}</div></form>'
+    else:
+        lists = f'<form id="f" action="/first"></form><div id="list">{rows}</div>'
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f'{lists}<div id="detail" hidden><span id="title"></span>'
+        '<span id="status"></span><button id="back">Back</button></div>'
+        '<button id="next" disabled>Next</button><script>'
+        "document.querySelector('.item').addEventListener('pointerover',"
+        " function () { this.form.action = '/second'; }, {once: true});"
+        "</script></body></html>"
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert pager.k.page.url == "https://review.example/"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "floated",
+    [
+        "b{display:contents}b i{float:left;width:140px;height:15px}",
+        'b{display:contents}b::before{content:"";float:left;width:140px;height:15px}',
+    ],
+    ids=["descendant", "wrapper-pseudo"],
+)
+def test_a_float_nested_beside_generated_text_is_never_read_past(
+    env: Env, floated: str
+) -> None:
+    # Codex R49: a float inside a display:contents wrapper, or a floated
+    # ::before on the wrapper itself, pushed "From" right of "To": only
+    # the button's own children were looked at, and a, which shows "To
+    # From", was read "From To" and pressed. Every element inside it, and
+    # its generated boxes, is looked at.
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left;"
+        "width:300px;height:24px;position:relative}"
+        f"{floated}button::after{{display:block}}"
+        '#a::after{content:"From"}#b::after{content:"To"}'
+        ".m{position:absolute;left:83px;top:0}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><b><i></i></b><span class="m">To</span>'
+        "</button> "
+        '<button id="b" class="option"><b><i></i></b><span class="m">From</span>'
+        "</button>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        with pytest.raises(Escalation):
+            kernel.probe_modal()
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'main:has(span:TEXT-IS("No rows"))',
+        'main:HAS(span:Has-Text("No rows"))',
+        'main:has(span:text\\-is("No rows"))',
+        'css:light=main:has(span:text-is("No rows"))',
+    ],
+    ids=["upper", "mixed", "escaped", "css-light"],
+)
+def test_a_nested_text_ask_in_any_case_or_engine_never_ends_on_hidden_text(
+    env: Env, marker: str
+) -> None:
+    # Codex R49: :TEXT-IS and css:light= slipped past the nested-text
+    # refusal (it looked for lowercase names and the css engine alone), and
+    # a page painting "Loading" beside a hidden "No rows" ended empty.
+    from openadapt.demo_synthesis import (
+        _PlaywrightListDetailPager,
+        collect_list_and_detail,
+    )
+
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        "<main>Loading<span hidden>No rows</span></main>"
+        '<div id="list"></div><button id="next" disabled>Next</button>'
+        "</body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "nextd", "header", "title", "empty"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "nextd": "#next[disabled]",
+                "empty": marker,
+            },
+        )
+        assert kernel.page.locator(marker).count() == 1
+        pager = _PlaywrightListDetailPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="nextd",
+            identity_anchor="header",
+            detail_identity_anchor="header",
+            detail_ready_anchor="title",
+            empty_anchor="empty",
+            fields={"title": "title"},
+        )
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("pick", [False, "any", True])
+def test_a_page_change_found_by_a_read_only_look_halts_stale(
+    env: Env, pick: Any
+) -> None:
+    # Codex R49: a box checked during a fallback header query came back
+    # as the "moved" marker, a string, which the look then disposed of as
+    # a handle: AttributeError, not STALE_PAGE. Every look halts STALE_PAGE.
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            _CHECKED_ROWS_SITE,
+            ("item", "next", "nextd", "header", "dhead", "title"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "nextd": "#next[disabled]",
+                "dhead": "#detail >> .opt:has(input:checked) .t",
+                "title": "#detail .t",
+            },
+        )
+        pager = _PlaywrightListDetailPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="nextd",
+            identity_anchor="header",
+            detail_identity_anchor="dhead",
+            detail_ready_anchor="title",
+            empty_anchor=None,
+            fields={"title": "title"},
+        )
+        page = kernel.page
+        handles = _live_handles(page)
+        before = handles()
+        query = page.query_selector_all
+
+        def flipping(sel: str) -> Any:
+            found = query(sel)
+            page.evaluate("pick(1)")
+            return found
+
+        page.query_selector_all = flipping  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            pager._look("dhead", pick=pick)
+        assert exc.value.code == "STALE_PAGE"
+        assert handles() == before
+        assert not _watch_left(page)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("look", ["fields", "rows", "look", "empty"])
+def test_a_failing_fallback_query_ends_the_watch_and_lets_every_handle_go(
+    env: Env, look: str
+) -> None:
+    # Codex R49: a valid field selector, then one Playwright refuses: the
+    # second query threw before the try, leaving the first query's handles,
+    # the document watch and the wrapped checkbox setter behind. The watch
+    # is guarded from the moment it is set: whatever query fails, every
+    # handle goes, the watch ends and every setter is put back.
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    bad = "#detail >> .t:nope("
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            _CHECKED_ROWS_SITE,
+            ("item", "next", "nextd", "header", "title", "status", "empty"),
+            {
+                "item": "#list >> .item" if look != "rows" else bad,
+                "next": "#next:not([disabled])",
+                "nextd": "#next[disabled]",
+                "title": "#detail >> .opt .t" if look != "look" else bad,
+                "status": bad,
+                "empty": bad,
+            },
+        )
+        pager = _PlaywrightListDetailPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="nextd",
+            identity_anchor="header",
+            detail_identity_anchor="header",
+            detail_ready_anchor="title",
+            empty_anchor="empty",
+            fields={"title": "title", "status": "status"},
+        )
+        page = kernel.page
+        handles = _live_handles(page)
+        before = handles()
+        with pytest.raises(Exception):  # noqa: B017 - Playwright refuses it
+            if look == "fields":
+                pager.read_detail()
+            elif look == "rows":
+                pager.list_snapshot()
+            elif look == "look":
+                pager._look("title", pick=False)
+            else:
+                pager.empty_without_items()
+        assert handles() == before
+        assert not _watch_left(page)
+    finally:
+        context.close()
+
+
+def test_twenty_pointings_at_next_hold_no_more_browser_handles(env: Env) -> None:
+    # Codex R49: each point_at_next() left seven handles behind (0 to 140
+    # over 20). The aim's handles are let go as it is replaced: only the
+    # one the pointer rests on is held.
+    site = _scroll_site("").replace(' style="display:none">Next', ">Next")
+    context, pager = _scroll_pager(env, site)
+    try:
+        handles = _live_handles(pager.k.page)
+        pager.point_at_next()
+        held = handles()
+        for _ in range(20):
+            pager.point_at_next()
+        assert handles() <= held
+    finally:
+        context.close()
+
+
+def test_open_and_back_cycles_hold_no_more_browser_handles(env: Env) -> None:
+    # Codex R49: three open/back cycles left 6, 12, then 18 handles. Each
+    # press lets go of every handle it took: none grows cycle to cycle.
+    context, pager = _view_detail_pager(env)
+    try:
+        handles = _live_handles(pager.k.page)
+        before = handles()
+        counts = []
+        for i in range(3):
+            _count, digest = pager.list_snapshot()
+            pager.open_item(i, digest)
+            assert pager.read_detail()["title"] == f"Item {i + 1}"
+            pager.back()
+            counts.append(handles())
+        assert counts == [before] * 3
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
