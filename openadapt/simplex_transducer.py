@@ -8,12 +8,14 @@ imports and lazy optional bridges to ``openadapt_types``,
 
 from __future__ import annotations
 
+import bisect
 import copy
 import enum
 import hashlib
 import inspect
 import json
 import os
+import random
 import re
 import struct
 import sys
@@ -23,6 +25,7 @@ import time
 import uuid
 import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +39,8 @@ from openadapt.transducer_fact_ledger import (
     is_non_gui_modality,
     verifier_passed,
 )
+from openadapt.transducer_fields import casefold_spans as _casefold_spans
+from openadapt.transducer_fields import literal_spans
 from openadapt.transducer_fresh_view import (
     FetchObserver,
     SaveEvidenceVerdict,
@@ -47,7 +52,13 @@ from openadapt.transducer_obligations import (
     MicroHandoffTicket,
 )
 from openadapt.transducer_v3_runtime import (
+    _PLAN_KEYS,
+    _PLAN_SUBMIT_TYPES,
+    LoggedDigest,
     TransducerV3Hooks,
+    _plan_submit,
+    _submit_control,
+    canonical_plan,
     observation_state_prefix,
     with_screen_flags,
 )
@@ -316,6 +327,11 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+#: The ``action_summary`` key an older WAL logged reopened values under: read
+#: once on restore, never merged into a row written since.
+_LEGACY_REOPENED = "reopened_fields"
+
+
 def _canonical_json_bytes(payload: Any) -> bytes:
     return json.dumps(
         payload,
@@ -351,6 +367,57 @@ def _extract_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _has_attr_or_key(obj: Any, name: str) -> bool:
+    """``obj`` carries ``name`` at all, even as ``None``."""
+    if isinstance(obj, Mapping):
+        return name in obj
+    return hasattr(obj, name)
+
+
+def _readback_text(result: Any) -> str:
+    """A verifier result's or frame's read-back text, or ``""``."""
+    if result is None or isinstance(result, (bool, str)):
+        return ""
+    return str(_extract_attr_or_key(result, "readback_text", "") or "")
+
+
+def _scope_items(value: Any, item: type) -> list[Any] | None:
+    """``value`` as a list when it is a list, tuple or set whose every element
+    is exactly of type ``item`` (an ``int`` index is never a float or a bool),
+    else ``None``."""
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (Sequence, AbstractSet)
+    ):
+        return None
+    items = list(value)
+    return items if all(type(i) is item for i in items) else None
+
+
+def _named_commits(
+    result: Any, commits: Sequence[SagaCommitRecord] = ()
+) -> list[int] | None:
+    """The commits a verifier result or frame names in
+    ``verified_commit_indices``, else by idempotency key in ``verified_keys``
+    (the keys of ``commits`` it names, none when it names no logged key), or
+    ``None`` when it names none either way. A malformed scope (a bare string,
+    a float index ``1.9``, an explicit ``null``) names no commit: it is never
+    read as unscoped, nor rounded to another commit."""
+    if result is None or isinstance(result, (bool, str)):
+        return None
+    if _has_attr_or_key(result, "verified_commit_indices"):
+        named = _extract_attr_or_key(result, "verified_commit_indices", None)
+        return _scope_items(named, int) or []
+    if _has_attr_or_key(result, "verified_keys"):
+        keys = _extract_attr_or_key(result, "verified_keys", None)
+        wanted = set(_scope_items(keys, str) or [])
+        return [
+            c.commit_index
+            for c in commits
+            if c.idempotency_key and c.idempotency_key in wanted
+        ]
+    return None
+
+
 def _action_type_str(action: Any) -> str:
     raw = _extract_attr_or_key(action, "type", "")
     if isinstance(raw, enum.Enum):
@@ -377,31 +444,113 @@ def _quantize_coord(val: Any) -> Any:
     return int(f // 40)
 
 
+#: What in a ``raw_action`` names what a click hits: a locator, a target's
+#: name or text, or its box. Anything else it carries (its ``type``,
+#: ``is_commit``, ``button``, ``modifiers``, ``click_count``, ``delay``,
+#: ``timeout``, ``force``) is how it is sent, never where; its own point
+#: (``x``/``y``) is kept with it and never hides the action's. A bare role
+#: (``button``) names no one target: many controls share it.
+_RAW_TARGET_KEYS = frozenset(
+    "selector dom_id id target target_name target_node_id node_id element "
+    "element_id ref locator xpath css aria_label name label text value url "
+    "href coordinates bbox".split()
+)
+
+
+def _names_target(value: Any) -> bool:
+    """``value`` names a target: it is none of ``None``, a blank string, or
+    an empty mapping or list."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value not in (None, {}, [])
+
+
+#: The locators an action may carry outside its ``raw_action`` that name the
+#: control a click hits (``selector``, ``dom_id``): never what may differ per
+#: step or page (``id``, ``url``, ``value``), which would make every save a
+#: new commit, nor what the fingerprint reads anyway (``target_name``).
+_OUTER_TARGET_KEYS = (
+    frozenset(
+        "selector dom_id node_id element_id xpath css locator ref aria_label "
+        "target".split()
+    )
+    - _VOLATILE_FINGERPRINT_KEYS
+)
+
+
+#: :data:`_RAW_TARGET_KEYS` and a target's role: one left empty (``""``,
+#: ``None``) is read as one never given.
+_TARGET_KEYS = _RAW_TARGET_KEYS | {"target_role", "role"}
+
+
+#: What a flat action (no ``raw_action``) carries about itself rather than
+#: what it hits: its ``type``, which the fingerprint reads apart, its
+#: ``is_commit`` flag and an empty ``raw_action``.
+_ENVELOPE_KEYS = frozenset({"type", "is_commit", "raw_action"})
+
+
+def _blank_none(value: Any) -> Any:
+    """``value``, or ``None`` for a blank string: an empty target
+    (``target_name: ""``) is one never given."""
+    return None if isinstance(value, str) and not value.strip() else value
+
+
 def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     """Compute a deterministic content fingerprint for a commit action."""
     raw = _action_raw_dict(action)
+    nested = _extract_attr_or_key(action, "raw_action", None)
+    flat = isinstance(action, Mapping) and not (isinstance(nested, Mapping) and nested)
+    if flat:
+        # A flat action, with ``raw_action={}`` or none, is one action: its
+        # own fields but its envelope (``type``, ``is_commit``).
+        raw = {k: v for k, v in action.items() if k not in _ENVELOPE_KEYS}
     explicit = _extract_attr_or_key(action, "idempotency_key", None) or raw.get(
         "idempotency_key"
     )
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
 
+    is_plan = _action_type_str(action) in _PLAN_SUBMIT_TYPES
+    # A plan's parts are read once, from its one plan (:func:`canonical_plan`),
+    # never as ``raw_action`` happens to hold them; any other action's
+    # ``form_plan``, empty or not, never stands for its target (``x``/``y``).
+    plan_keys = {"form_plan", *(("type", *_PLAN_KEYS) if is_plan else ())}
     filtered_raw: dict[str, Any] = {}
-    for k, v in raw.items():
-        if k in _VOLATILE_FINGERPRINT_KEYS:
+    # A plan is its one plan (:func:`canonical_plan`) and its own fields,
+    # never its ``raw_action``'s envelope (``is_commit``), so a plan given
+    # with ``raw_action={}`` or none is one commit.
+    for k, v in ({} if is_plan else raw).items():
+        if k in _VOLATILE_FINGERPRINT_KEYS or k in plan_keys:
             continue
+        if k in _TARGET_KEYS and not _names_target(v):
+            continue  # an empty target (``selector: ""``) is no target at all
         if k in ("x", "y"):
             filtered_raw[k] = _quantize_coord(v)
         else:
             filtered_raw[k] = v
-    target_node_id = _extract_attr_or_key(action, "target_node_id", None)
-    target_name = _extract_attr_or_key(action, "target_name", None)
-    target_role = _extract_attr_or_key(action, "target_role", None)
+    if not is_plan and isinstance(
+        _extract_attr_or_key(action, "raw_action", None), Mapping
+    ):
+        # A locator on the action itself (``selector: "#save"``) where its
+        # ``raw_action`` names none (``{}``) or another (``button.primary``):
+        # the action's own wins, as the submit control reads it
+        # (``_submit_control``), so ``#draft`` and ``#publish`` are two
+        # controls, and ``#publish`` over ``button.primary`` or
+        # ``button.secondary`` one commit.
+        for k in sorted(_OUTER_TARGET_KEYS):
+            v = _extract_attr_or_key(action, k, None)
+            if _names_target(v):
+                filtered_raw[k] = v
+    target_node_id = _blank_none(_extract_attr_or_key(action, "target_node_id", None))
+    target_name = _blank_none(_extract_attr_or_key(action, "target_name", None))
+    target_role = _blank_none(_extract_attr_or_key(action, "target_role", None))
     text = _extract_attr_or_key(action, "text", None)
     answer = _extract_attr_or_key(action, "answer", None)
     entities = _extract_attr_or_key(action, "entities", None)
 
-    canonical: dict[str, Any] = {"type": _action_type_str(action)}
+    canonical: dict[str, Any] = {
+        "type": "fill_form" if is_plan else _action_type_str(action)
+    }
     state_prefix = observation_state_prefix(observation)
     if state_prefix:
         canonical["state"] = state_prefix
@@ -417,13 +566,37 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
         canonical["answer"] = answer
     if entities is not None:
         canonical["entities"] = entities
+    if is_plan:
+        # The plan a fill-and-submit carries, nested on its ``raw_action`` or
+        # the action itself, or flat on either, one way
+        # (:func:`canonical_plan`): two plans saving other values are two
+        # commits, one plan given two ways one.
+        canonical["form_plan"] = canonical_plan(action)
+
+    has_semantic_payload = (
+        "form_plan" in canonical
+        or any(
+            # A target the action names, never an empty one (``target_name:
+            # ""``), stands for the point a click hits.
+            _names_target(canonical.get(k))
+            for k in ("target_node_id", "target_name", "text", "answer", "entities")
+        )
+        or any(
+            # A raw target (``selector``, ``dom_id``, ``text``), never how it
+            # is sent (``type``, ``is_commit``, ``button``) or an empty value,
+            # stands for the point a click hits.
+            k in _RAW_TARGET_KEYS and _names_target(v)
+            for k, v in filtered_raw.items()
+        )
+    )
+    if flat and has_semantic_payload:
+        # A flat action's own point (``x``/``y``) is where it was clicked,
+        # never which control: a locator (``selector: "#publish"``) names
+        # it, so the button moved is one commit.
+        filtered_raw.pop("x", None)
+        filtered_raw.pop("y", None)
     if filtered_raw:
         canonical["raw"] = filtered_raw
-
-    has_semantic_payload = any(
-        k in canonical
-        for k in ("target_node_id", "target_name", "text", "answer", "entities")
-    ) or bool({k for k in filtered_raw if k not in ("is_commit", "x", "y")})
     if not has_semantic_payload:
         x = _extract_attr_or_key(action, "x", None)
         y = _extract_attr_or_key(action, "y", None)
@@ -1010,9 +1183,15 @@ class SagaCommitRecord:
     evidence: dict[str, Any] = field(default_factory=dict)
     updated_at: str = field(default_factory=_utc_now_iso)
     idempotency_key: str = ""
+    #: The WAL logged this commit's summary as no map (``null``, ``[]``,
+    #: ``17``): a summary not known, its writes and save never read as the
+    #: empty one an older writer logged (:func:`~openadapt.
+    #: transducer_v3_runtime._wal_summary_known`). Kept across merges and
+    #: restarts.
+    summary_malformed: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out = {
             "run_id": self.run_id,
             "task_id": self.task_id,
             "commit_index": self.commit_index,
@@ -1022,18 +1201,24 @@ class SagaCommitRecord:
             "updated_at": self.updated_at,
             "idempotency_key": self.idempotency_key,
         }
+        if self.summary_malformed:
+            out["action_summary_malformed"] = True
+        return out
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> SagaCommitRecord:
+        summary = data.get("action_summary", {})
         return cls(
             run_id=str(data["run_id"]),
             task_id=str(data["task_id"]),
             commit_index=int(data["commit_index"]),
             state=SagaState(str(data["state"])),
-            action_summary=dict(data.get("action_summary") or {}),
+            action_summary=dict(summary) if isinstance(summary, Mapping) else {},
             evidence=dict(data.get("evidence") or {}),
             updated_at=str(data.get("updated_at") or _utc_now_iso()),
             idempotency_key=str(data.get("idempotency_key") or ""),
+            summary_malformed=not isinstance(summary, Mapping)
+            or data.get("action_summary_malformed") is True,
         )
 
 
@@ -1174,6 +1359,95 @@ class TransducerReceipt:
         )
 
 
+class _Rope:
+    """Text edited anywhere, as views ``(text, start, end)`` of strings held
+    in a balanced tree (a treap keyed by position), so reading or replacing
+    a span copies only that span and walks one path of the tree: edits far
+    apart cost no more than edits side by side, never the distance between
+    them, and never the text's length."""
+
+    __slots__ = ("_rng", "root")
+
+    def __init__(self, text: str) -> None:
+        # Fixed priorities: the same text always builds the same tree.
+        self._rng = random.Random(0)
+        self.root: list[Any] | None = self._node(text, 0, len(text)) if text else None
+
+    @property
+    def size(self) -> int:
+        return self.root[6] if self.root else 0
+
+    def _node(self, s: str, a: int, b: int) -> list[Any]:
+        # [text, start, end, priority, left, right, size]
+        return [s, a, b, self._rng.random(), None, None, b - a]
+
+    @staticmethod
+    def _fix(t: list[Any]) -> list[Any]:
+        t[6] = (t[4][6] if t[4] else 0) + (t[2] - t[1]) + (t[5][6] if t[5] else 0)
+        return t
+
+    def _split(
+        self, t: list[Any] | None, k: int
+    ) -> tuple[list[Any] | None, list[Any] | None]:
+        """``t`` as the tree of its first ``k`` characters and the rest."""
+        if t is None:
+            return None, None
+        left = t[4][6] if t[4] else 0
+        own = t[2] - t[1]
+        if k <= left:
+            lo, t[4] = self._split(t[4], k)
+            return lo, self._fix(t)
+        if k >= left + own:
+            t[5], hi = self._split(t[5], k - left - own)
+            return self._fix(t), hi
+        # Inside this view: two views of the same string, nothing copied.
+        cut = t[1] + k - left
+        tail = self._node(t[0], cut, t[2])
+        tail[3], tail[5] = t[3], t[5]
+        t[2], t[5] = cut, None
+        return self._fix(t), self._fix(tail)
+
+    @classmethod
+    def _merge(cls, a: list[Any] | None, b: list[Any] | None) -> list[Any] | None:
+        if a is None or b is None:
+            return a or b
+        if a[3] > b[3]:
+            a[5] = cls._merge(a[5], b)
+            return cls._fix(a)
+        b[4] = cls._merge(a, b[4])
+        return cls._fix(b)
+
+    def slice(self, lo: int, hi: int) -> str:
+        """The text from ``lo`` to ``hi``."""
+        out: list[str] = []
+
+        def walk(t: list[Any] | None, lo: int, hi: int) -> None:
+            if t is None or hi <= 0 or lo >= t[6]:
+                return
+            left = t[4][6] if t[4] else 0
+            own = t[2] - t[1]
+            if lo < left:
+                walk(t[4], lo, hi)
+            a, b = max(lo - left, 0), min(hi - left, own)
+            if a < b:
+                out.append(t[0][t[1] + a : t[1] + b])
+            if hi > left + own:
+                walk(t[5], lo - left - own, hi - left - own)
+
+        walk(self.root, lo, hi)
+        return "".join(out)
+
+    def replace(self, lo: int, hi: int, text: str) -> None:
+        """The text from ``lo`` to ``hi`` replaced with ``text``."""
+        head, rest = self._split(self.root, lo)
+        _gone, tail = self._split(rest, hi - lo)
+        mid = self._node(text, 0, len(text)) if text else None
+        self.root = self._merge(self._merge(head, mid), tail)
+
+    def __str__(self) -> str:
+        return self.slice(0, self.size)
+
+
 class OpaqueCredentialVault:
     """Holds secrets behind opaque ``vault://<key_name>`` handles.
 
@@ -1216,35 +1490,278 @@ class OpaqueCredentialVault:
         return callback(secret)
 
     def redact(self, value: Any) -> Any:
-        """Scrub any raw vault secret values from strings or nested containers."""
+        """Scrub any raw vault secret values from strings or nested containers,
+        their keys too, each read as JSON writes it (``{93827164: ...}`` as
+        ``"93827164"``, a number as its digits): a caller's own data, every
+        string of it redacted, a :class:`~openadapt.transducer_v3_runtime.
+        LoggedDigest` it hands in too."""
         with self._lock:
             items = list(self._secrets.items())
         if not items:
             return value
         return self._redact_inner(value, items)
 
-    def _redact_inner(self, value: Any, items: list[tuple[str, str]]) -> Any:
+    def redact_values(self, value: Any) -> Any:
+        """:meth:`redact` of every string ``value`` holds but a mapping's
+        keys and a salt or digest the WAL logs (:class:`~openadapt.
+        transducer_v3_runtime.LoggedDigest`: random or SHA-256 hex, holding
+        no secret): what a WAL record logs keeps its schema
+        (``contradicted_fields`` stays itself whatever secret a vault holds),
+        so a restart reads back what the running process wrote. Only for
+        what the code itself names (its markers, its rows): a caller's own
+        mapping (an action's ``raw_action``) is :meth:`redact`-ed, keys,
+        numbers and digests all."""
+        with self._lock:
+            items = list(self._secrets.items())
+        if not items:
+            return value
+        return self._redact_inner(value, items, owned=False)
+
+    def _redact_inner(
+        self, value: Any, items: list[tuple[str, str]], owned: bool = True
+    ) -> Any:
+        """``value`` redacted: a caller's own (``owned``), each key and
+        scalar as JSON writes it, or the code's, its keys, numbers and
+        digests (:class:`~openadapt.transducer_v3_runtime.LoggedDigest`)
+        kept."""
         if isinstance(value, str):
-            out = value
-            for key_name, secret in items:
-                if secret and secret in out:
-                    out = out.replace(secret, f"{self.HANDLE_PREFIX}{key_name}")
-            return out
+            if not owned and isinstance(value, LoggedDigest):
+                return value  # random or SHA-256 hex: no secret, read back as is
+            # The text JSON writes, a ``str`` enum's value too (``Active``,
+            # never ``Mode.ACTIVE``).
+            return self._redact_text(str.__str__(value), items)
         if isinstance(value, dict):
             return {
-                self._redact_inner(k, items): self._redact_inner(v, items)
+                (self._redact_key(k, items) if owned else k): self._redact_inner(
+                    v, items, owned
+                )
                 for k, v in value.items()
             }
         if isinstance(value, list):
-            return [self._redact_inner(v, items) for v in value]
+            return [self._redact_inner(v, items, owned) for v in value]
         if isinstance(value, tuple):
-            return tuple(self._redact_inner(v, items) for v in value)
+            return tuple(self._redact_inner(v, items, owned) for v in value)
+        if owned and (value is None or isinstance(value, (bool, int, float))):
+            # Written as its JSON text (``93827164``): that text redacted,
+            # the value kept as it is when no secret is in it.
+            shown = json.dumps(value)
+            clean = self._redact_text(shown, items)
+            return value if clean == shown else clean
         return value
+
+    def _redact_key(self, key: Any, items: list[tuple[str, str]]) -> Any:
+        """A caller's mapping key redacted as the WAL writes it: a number,
+        ``True``, ``False`` or ``None`` as JSON names it (``"93827164"``,
+        ``"true"``), an enum as its value (``Active`` of a ``str`` enum, ``7``
+        of an ``int`` one), never redacted as the value it was and then
+        written."""
+        if isinstance(key, str):
+            return self._redact_text(str.__str__(key), items)
+        if key is None or isinstance(key, (bool, int, float)):
+            return self._redact_text(json.dumps(key), items)
+        return key
+
+    def _redact_text(self, value: str, items: list[tuple[str, str]]) -> str:
+        """``value`` redacted to a fixed point of :meth:`_redact_once`.
+
+        A handle may end where a secret's rest begins (``vault://key`` then
+        ``ZZ``, where ``keyZZ`` is another secret), and the next pass redacts
+        that rest, so the text written live and again for the WAL is the same
+        and no secret is left whole in it. After the first pass over the whole
+        text, no secret is left outside a handle but one reaching into a
+        handle that pass emitted, so each later pass rescans only a window
+        around those handles, as wide as the longest secret can span (by case
+        folding, three characters to one) plus the longest handle, widened to
+        keep any handle at its edge whole. Each pass that changes the text
+        consumes at least one raw character outside a handle, so the text's
+        length bounds the passes, and each pass reads only its windows: the
+        whole is linear in the text's length, however often a boundary
+        repeats (``aZ`` across ``aZZZZZZZZZZ``).
+        """
+        width = 3 * max(len(s) for _k, s in items) + max(
+            len(self.HANDLE_PREFIX) + len(k) for k, _s in items
+        )
+        # Each handle, found by plain string search (:func:`~openadapt.
+        # transducer_fields.literal_spans`): no pattern of a key is compiled.
+        handles = [
+            f"{self.HANDLE_PREFIX}{k}"
+            for k in sorted((k for k, _s in items), key=len, reverse=True)
+        ]
+
+        first, emitted = self._redact_pass(value, items)
+        text = _Rope(first)
+
+        def whole(at: int, left: bool) -> int:
+            # ``at`` moved out of any handle it falls inside.
+            lo = max(0, at - width)
+            chunk = text.slice(lo, min(text.size, at + width))
+            # Leftmost, the longest of those first, as an alternation of the
+            # handles longest first reads them (``vault://pw2`` over ``pw``).
+            spans = (s for h in handles for s in literal_spans(chunk, h))
+            for a, b in sorted(spans, key=lambda s: (s[0], -s[1])):
+                if lo + a < at < lo + b:
+                    return lo + (a if left else b)
+            return at
+
+        for _ in range(len(first) + len(items) + 2):
+            if not emitted:
+                break
+            windows: list[list[int]] = []
+            for start, end in emitted:
+                lo = whole(max(0, start - width), True)
+                hi = whole(min(text.size, end + width), False)
+                if windows and lo <= windows[-1][1]:
+                    windows[-1][1] = max(windows[-1][1], hi)
+                else:
+                    windows.append([lo, hi])
+            # Right to left, so a window's edit never moves one still to do.
+            done: list[tuple[int, list[tuple[int, int]], int]] = []
+            for lo, hi in reversed(windows):
+                chunk, got = self._redact_pass(text.slice(lo, hi), items)
+                if got:
+                    text.replace(lo, hi, chunk)
+                    done.append((lo, got, len(chunk) - (hi - lo)))
+            emitted, shift = [], 0
+            for lo, got, grew in reversed(done):
+                emitted += [(lo + shift + a, lo + shift + b) for a, b in got]
+                shift += grew
+        return str(text)
+
+    def _redact_once(self, value: str, items: list[tuple[str, str]]) -> str:
+        """One pass of :meth:`_redact_pass`: the text it leaves."""
+        return self._redact_pass(value, items)[0]
+
+    def _redact_pass(
+        self, value: str, items: list[tuple[str, str]]
+    ) -> tuple[str, list[tuple[int, int]]]:
+        """``value`` with every secret outside a handle redacted, and where in
+        that text each run of handles it emitted is."""
+        # One pass over the original text: every span any secret covers,
+        # in any case, is found there first, so a handle already emitted
+        # (``vault://demo-code``) is never searched again, and the output
+        # is built from slices, never a ``re.sub`` template a key could
+        # break (``region\\west``).
+        spans: list[tuple[int, int, str]] = []
+        # A handle already in the text (``form-vault://demo-code``,
+        # redacted once on screen, again for the WAL) stays as it is: no
+        # secret is ever found inside one (``code`` in ``demo-code``).
+        handles = _disjoint(
+            [
+                span
+                for key_name in sorted((k for k, _s in items), key=len, reverse=True)
+                for span in literal_spans(value, f"{self.HANDLE_PREFIX}{key_name}")
+            ]
+        )
+        for key_name, secret in items:
+            # In any case, each character on its own: a screen may show a
+            # secret upper- or lowercased, by Unicode case folding
+            # (``SYNTHΣ9`` for ``Synthσ9``, ``STRASSE9`` for ``Straße9``),
+            # or as its upper or lower case does, one character in another
+            # case than the rest (``Iıdemo9`` for ``ııdemo9``):
+            # :func:`_case_key`. Every occurrence, overlapping ones too
+            # (``aba`` twice in ``ababa``): their union is redacted below.
+            # Found by plain string search alone, never a pattern compiled
+            # of the secret, which :mod:`re` would keep in its cache after
+            # the vault is gone.
+            handle = f"{self.HANDLE_PREFIX}{key_name}"
+            spans += [(a, b, handle) for a, b in _casefold_spans(value, secret)]
+        # A secret reaching into or past a handle (``vault://k`` then
+        # ``XYZ`` of the secret ``kXYZ``) keeps the handle whole and is
+        # redacted outside it: none of its characters is left behind.
+        spans = [(x, y, h) for a, b, h in spans for x, y in _outside(a, b, handles)]
+        out, at = [], 0
+        # Leftmost first, the longest of those. Overlapping spans (``abc``
+        # and ``cdefghij`` in ``abcdefghij``) are one: the whole of their
+        # union becomes the handle of each secret that reaches past the
+        # rest, so no character of any secret is ever left in the text.
+        ordered = sorted(spans, key=lambda s: (s[0], s[0] - s[1]))
+        emitted: list[tuple[int, int]] = []
+        size = 0
+        i = 0
+        while i < len(ordered):
+            start, end, handle = ordered[i]
+            handles = [handle]
+            i += 1
+            while i < len(ordered) and ordered[i][0] < end:
+                if ordered[i][1] > end:
+                    end = ordered[i][1]
+                    handles.append(ordered[i][2])
+                i += 1
+            run = "".join(dict.fromkeys(handles))
+            size += start - at
+            emitted.append((size, size + len(run)))
+            size += len(run)
+            out += [value[at:start], run]
+            at = end
+        return "".join(out) + value[at:], emitted
 
     def __repr__(self) -> str:
         with self._lock:
             keys = sorted(self._secrets.keys())
         return f"OpaqueCredentialVault(keys={keys!r})"
+
+
+def _executed_seq(rec: SagaCommitRecord) -> int:
+    """When ``rec``'s commit last ran, in the order its episode's saves ran.
+    A seq logged as no ``int`` from ``0`` (``1e309`` read as ``inf``,
+    ``NaN``, ``1.5``, ``"2"``) is ``0``, never an ``OverflowError``: the
+    summary is then one not known (:func:`~openadapt.transducer_v3_runtime.
+    _wal_summary_known`)."""
+    seq = rec.action_summary.get("executed_seq")
+    if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+        return seq
+    return 0
+
+
+def _latest_saved(commits: Sequence[SagaCommitRecord]) -> SagaCommitRecord | None:
+    """The record of the save that ran last: the latest ``executed_seq``,
+    then the highest commit index, so a legacy WAL that records no order
+    (every seq 0) picks its last commit. What the record showed since is
+    logged on this record and read back from it after a restart, so both
+    pick the same one."""
+    return max(commits, key=lambda c: (_executed_seq(c), c.commit_index), default=None)
+
+
+def _last_executed_commit(commits: Sequence[SagaCommitRecord]) -> int:
+    """The commit the WAL shows ran last (a retry of commit 1 after commit 2
+    is commit 1), or 0 when no record carries the order."""
+    latest = max(commits, key=_executed_seq, default=None)
+    return latest.commit_index if latest is not None and _executed_seq(latest) else 0
+
+
+def _outside(
+    start: int, end: int, holes: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The non-empty pieces of ``[start, end)`` outside every ``hole``,
+    ``holes`` sorted, apart and not touching (:func:`_disjoint`): found by
+    bisection, so each span reads only the holes inside it, never all of
+    them."""
+    pieces = []
+    i = bisect.bisect_right(holes, (start, end)) - 1
+    i = max(i, 0)
+    while i < len(holes) and holes[i][1] <= start:
+        i += 1
+    at = start
+    while i < len(holes) and holes[i][0] < end:
+        hs, he = holes[i]
+        if hs > at:
+            pieces.append((at, hs))
+        at = max(at, he)
+        i += 1
+    if at < end:
+        pieces.append((at, end))
+    return pieces
+
+
+def _disjoint(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``spans`` sorted, each overlapping or touching run of them one."""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
 
 
 class WriteAheadSagaLog:
@@ -1326,6 +1843,8 @@ class WriteAheadSagaLog:
             merged_summary = dict(existing.action_summary if existing else {})
             if action_summary:
                 merged_summary.update(action_summary)
+            # An older WAL's raw reopened values are never written again.
+            merged_summary.pop(_LEGACY_REOPENED, None)
             merged_evidence = dict(existing.evidence if existing else {})
             if evidence:
                 merged_evidence.update(evidence)
@@ -1343,6 +1862,7 @@ class WriteAheadSagaLog:
                 evidence=merged_evidence,
                 updated_at=_utc_now_iso(),
                 idempotency_key=resolved_idem_key,
+                summary_malformed=existing is not None and existing.summary_malformed,
             )
             self._append_durable(rec)
             self._records[key] = rec
@@ -1413,6 +1933,40 @@ class WriteAheadSagaLog:
             idempotency_key=idempotency_key,
         )
 
+    def annotate(
+        self,
+        run_id: str,
+        task_id: str,
+        commit_index: int,
+        action_summary: Mapping[str, Any],
+    ) -> SagaCommitRecord | None:
+        """Merge ``action_summary`` into a logged commit's record, its state
+        unchanged (what the record showed since the commit ran)."""
+        key = (run_id, task_id, commit_index)
+        with self._lock:
+            existing = self._records.get(key)
+            if existing is None:
+                return None
+            rec = SagaCommitRecord(
+                run_id=run_id,
+                task_id=task_id,
+                commit_index=commit_index,
+                state=existing.state,
+                action_summary={
+                    k: v
+                    for k, v in {**existing.action_summary, **action_summary}.items()
+                    # An older WAL's raw reopened values are never written again.
+                    if k != _LEGACY_REOPENED
+                },
+                evidence=dict(existing.evidence),
+                updated_at=_utc_now_iso(),
+                idempotency_key=existing.idempotency_key,
+                summary_malformed=existing.summary_malformed,
+            )
+            self._append_durable(rec)
+            self._records[key] = rec
+            return rec
+
     def get(
         self, run_id: str, task_id: str, commit_index: int
     ) -> SagaCommitRecord | None:
@@ -1451,11 +2005,11 @@ class WriteAheadSagaLog:
         matched.sort(key=lambda item: item.commit_index)
         return matched
 
-    def resume_point(self, run_id: str, task_id: str) -> int:
-        """Return the first commit index ``k >= 1`` not yet ``VERIFIED``."""
+    def resume_point(self, run_id: str, task_id: str, start: int = 1) -> int:
+        """Return the first commit index ``k >= start`` not yet ``VERIFIED``."""
         commits = self.commits_for(run_id, task_id)
         by_idx = {rec.commit_index: rec for rec in commits}
-        k = 1
+        k = max(1, start)
         while k in by_idx and by_idx[k].state is SagaState.VERIFIED:
             k += 1
         return k
@@ -1684,6 +2238,10 @@ class EpisodeState:
     receipts: list[TransducerReceipt] = field(default_factory=list)
     step_count: int = 0
     next_commit_index: int = 1
+    # The commit the latest save ran as, a retry of a pending one included
+    # (0: none this process): after a retry of commit 1 the cursor is past a
+    # verified commit 2, but the save that just ran is commit 1.
+    last_executed_commit_index: int = 0
     pending_verification: bool = False
     verification_subgoal_issued: bool = False
     last_reopen_steps: list[dict[str, Any]] = field(default_factory=list)
@@ -1704,9 +2262,11 @@ class EpisodeState:
     route_depth: int = 0
     # (start, end, result) of the latest check the runtime timed itself.
     last_check: Any = field(default=None, repr=False)
-    # Latest commit index a fresh-view read-back verified (0: none), the
-    # verdict that did, and why the last read-back was refused.
+    # Latest commit index a fresh-view read-back verified (0: none), every
+    # commit one covered (since its latest save), the verdict that did, and
+    # why the last read-back was refused.
     save_evidence_commit: int = 0
+    save_evidence_commits: set[int] = field(default_factory=set)
     save_evidence: Any = field(default=None, repr=False)
     save_evidence_refusal: str = ""
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -1865,6 +2425,9 @@ class SimplexTransducer:
                 # Recover resume point from WAL if prior commits exist.
                 state.saga_commits = self.wal.commits_for(run_id, task_id)
                 state.loaded_from_cold_wal = bool(state.saga_commits)
+                state.last_executed_commit_index = _last_executed_commit(
+                    state.saga_commits
+                )
                 state.next_commit_index = self.wal.resume_point(run_id, task_id)
                 for k, v in self.pinned.items():
                     redacted = str(self.vault.redact(str(v)))
@@ -2319,7 +2882,7 @@ class SimplexTransducer:
                     if se in item.entities:
                         anchored = True
                         break
-                    if len(se) >= 3 and re.search(rf"\b{re.escape(se)}\b", text_low):
+                    if len(se) >= 3 and literal_spans(text_low, se, words=True):
                         anchored = True
                         break
                 if not anchored and req_norm:
@@ -2329,9 +2892,7 @@ class SimplexTransducer:
                             break
                 if not anchored and instr_low:
                     for ent in item.entities:
-                        if len(ent) >= 3 and re.search(
-                            rf"\b{re.escape(ent)}\b", instr_low
-                        ):
+                        if len(ent) >= 3 and literal_spans(instr_low, ent, words=True):
                             anchored = True
                             break
                 # For file-path items, anchor paths that either share a token with
@@ -2414,6 +2975,10 @@ class SimplexTransducer:
         if _extract_attr_or_key(action, "is_commit", False) is True:
             return True
         if raw.get("is_commit") is True:
+            return True
+        # A fill-and-submit with a submit control, by selector or DOM id, in
+        # its plan wherever the action carries it, saves the form it fills.
+        if _action_type_str(action) in _PLAN_SUBMIT_TYPES and any(_plan_submit(action)):
             return True
         # 2. Attached wire / OS mutation signals
         if _extract_attr_or_key(action, "wire_mutation", False) is True:
@@ -2684,8 +3249,8 @@ class SimplexTransducer:
                 if len(existing) >= 3
             ):
                 return True
-            if len(ent_low) >= 3 and re.search(
-                rf"\b{re.escape(ent_low)}\b", in_scope_corpus
+            if len(ent_low) >= 3 and literal_spans(
+                in_scope_corpus, ent_low, words=True
             ):
                 return True
             return False
@@ -2719,8 +3284,7 @@ class SimplexTransducer:
                     if _is_in_scope_entity(pn_low):
                         continue
                     if pn_low in src.entities or (
-                        len(pn_low) >= 3
-                        and re.search(rf"\b{re.escape(pn_low)}\b", src_low)
+                        len(pn_low) >= 3 and literal_spans(src_low, pn_low, words=True)
                     ):
                         if pn not in matched_ents:
                             matched_ents.append(pn)
@@ -2737,8 +3301,8 @@ class SimplexTransducer:
                                 matched_ents.append(src_ent)
                             if src.container_id not in matched_cids:
                                 matched_cids.append(src.container_id)
-                    elif len(ent_low) >= 3 and re.search(
-                        rf"\b{re.escape(ent_low)}\b", seg_low
+                    elif len(ent_low) >= 3 and literal_spans(
+                        seg_low, ent_low, words=True
                     ):
                         if src_ent not in matched_ents:
                             matched_ents.append(src_ent)
@@ -2942,6 +3506,33 @@ class SimplexTransducer:
         commit_index: int,
         reason: str,
     ) -> TransducerReceipt:
+        if outcome == ReceiptOutcome.VERIFIED.value and self._v3.has_contradiction(
+            state
+        ):
+            # Nor over a field the record shows with another value than the
+            # one to write or the one saved, whichever path claims it (facts
+            # proven across views, a cached verification).
+            outcome, oracle_tier = "COMPLETED_UNVERIFIED", 0
+            observed_effect_strength = None
+            effect_passed = postcondition_passed = False
+            delivery_uncertain = True
+            reason = (
+                "VERIFIED withheld: the record shows a field to write, or a saved "
+                f"value, as another value. Withheld claim: {reason}"
+            )
+        unseen = self._v3.unseen_writes(state)
+        if outcome == ReceiptOutcome.VERIFIED.value and unseen:
+            # Every path that claims VERIFIED ends here: a value typed into a
+            # saved form and never read back as saved on the pinned record
+            # withholds it, whichever commit saved it.
+            outcome, oracle_tier = "COMPLETED_UNVERIFIED", 0
+            observed_effect_strength = None
+            effect_passed = postcondition_passed = False
+            delivery_uncertain = True
+            reason = (
+                f"VERIFIED withheld: {len(unseen)} value(s) typed into a saved form "
+                f"were not read back as saved. Withheld claim: {reason}"
+            )
         if (
             outcome == ReceiptOutcome.VERIFIED.value
             and self._save_gate_applies(state)
@@ -3057,12 +3648,19 @@ class SimplexTransducer:
         Returns ``(verified, reason, observed_effect_strength)``.
         """
         original = frame
+        if _extract_attr_or_key(frame, "verified", True) is not True:
+            # A refusal (``False``, ``"false"``, ``0``, ``None``) verifies
+            # nothing, whatever status or scope it carries.
+            return False, "The verification frame refuses verification.", None
         if not isinstance(frame, Mapping):
             # Support object attributes too
             frame = {
                 "is_editable": _extract_attr_or_key(frame, "is_editable", None),
                 "editable": _extract_attr_or_key(frame, "editable", None),
-                "is_toast": _extract_attr_or_key(frame, "is_toast", False),
+                "is_toast": bool(
+                    _extract_attr_or_key(frame, "is_toast", False)
+                    or _extract_attr_or_key(frame, "toast", False)
+                ),
                 "has_delta": _extract_attr_or_key(frame, "has_delta", None),
                 "delta": _extract_attr_or_key(frame, "delta", None),
                 "record_status": _extract_attr_or_key(frame, "record_status", None),
@@ -3076,7 +3674,7 @@ class SimplexTransducer:
             # Carried in the observation, not returned by a timed check: no
             # observed separate session, so the screen's flags always apply.
             frame = with_screen_flags(frame, observation)
-        is_toast = bool(frame.get("is_toast", False))
+        is_toast = bool(frame.get("is_toast") or frame.get("toast"))
         if is_toast:
             return (
                 False,
@@ -3123,11 +3721,14 @@ class SimplexTransducer:
                 "verified",
                 "reason",
                 "verified_commit_indices",
+                "verified_keys",
             ):
                 if key not in evidence:
                     value = _extract_attr_or_key(original, key, None)
-                    if value is not None:
-                        evidence[key] = value
+                    if value is not None or (
+                        key.startswith("verified_") and _has_attr_or_key(original, key)
+                    ):
+                        evidence[key] = value  # an explicit null scope names none
             self._relink_check(state, original, evidence)
             verdict = self._admit_save_evidence(state, evidence)
             if not verdict.ok:
@@ -3213,47 +3814,65 @@ class SimplexTransducer:
         evidence: the highest of the result's ``verified_commit_indices`` when
         it names them, else the latest."""
 
+        if self._v3.names_another_record(result):
+            # Another record's read-back is never fresh evidence of this save,
+            # so it covers no commit for a later screen either.
+            verdict = SaveEvidenceVerdict(
+                False, "the read-back does not show the pinned record"
+            )
+            self._record_save_evidence(state, verdict)
+            return verdict
         verdict = evaluate_save_evidence(
             self._v3.ep(state).obligations,
             result,
             self._observed_fetches(state, result),
             agent_session=self._agent_session(),
         )
-        named = (
-            result.get("verified_commit_indices")
-            if isinstance(result, Mapping)
-            else None
-        )
-        known = {c.commit_index for c in state.saga_commits}
-        indices = (
-            [i for i in named if not isinstance(i, bool) and i in known]
-            if isinstance(named, Sequence) and not isinstance(named, (str, bytes))
-            else []
-        )
-        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+        named = self._named_commit_ids(state, result)
+        if named is not None:
             # Named commits only, never one the log doesn't have.
-            self._record_save_evidence(state, verdict, max(indices, default=0))
+            known = {c.commit_index for c in state.saga_commits}
+            indices = [i for i in named if i in known]
+            self._record_save_evidence(state, verdict, indices)
         else:
             self._record_save_evidence(state, verdict)
         return verdict
+
+    @classmethod
+    def _scope_names(cls, state: EpisodeState, result: Any, commit_idx: int) -> bool:
+        """``result`` speaks for ``commit_idx``: it names no scope, or its
+        scope names that commit. An explicit scope that names none (``[]``,
+        ``null``) verifies nothing, never the latest commit by default."""
+        named = cls._named_commit_ids(state, result)
+        return named is None or commit_idx in named
+
+    @staticmethod
+    def _named_commit_ids(state: EpisodeState, result: Any) -> list[int] | None:
+        """The logged commits ``result`` names, by index or idempotency key,
+        or ``None`` when it names none (:func:`_named_commits`)."""
+        return _named_commits(result, state.saga_commits)
 
     def _record_save_evidence(
         self,
         state: EpisodeState,
         verdict: SaveEvidenceVerdict,
-        commit_index: int | None = None,
+        commit_indices: Collection[int] | None = None,
     ) -> None:
-        """Record a fresh-view verdict: a passing one covers ``commit_index``,
-        or the latest commit when none is given (:meth:`_save_evidence_covers`);
-        a refusal is kept as the reason."""
+        """Record a fresh-view verdict: a passing one covers exactly the
+        commits ``commit_indices``, or the latest commit when none are given
+        (:meth:`_save_evidence_covers`); a refusal is kept as the reason."""
 
         with state._lock:
             if verdict.ok:
-                state.save_evidence_commit = (
-                    self._latest_commit_index(state)
-                    if commit_index is None
-                    else max(state.save_evidence_commit, commit_index)
-                )
+                if commit_indices is None:
+                    latest = self._latest_commit_index(state)
+                    state.save_evidence_commit = latest
+                    state.save_evidence_commits.add(latest)
+                else:
+                    state.save_evidence_commit = max(
+                        [state.save_evidence_commit, *commit_indices]
+                    )
+                    state.save_evidence_commits.update(commit_indices)
                 state.save_evidence = verdict
                 state.save_evidence_refusal = ""
             else:
@@ -3263,22 +3882,38 @@ class SimplexTransducer:
         """A Rung 2 / Rung 3 verifier result counts: the verifier passed and,
         for a save, its read-back passes the fresh-view save check."""
 
+        if self._v3.names_another_record(result):
+            return False  # its text does not show the pinned record
         if not self._save_gate_applies(state):
-            return verifier_passed(result)
-        return self._admit_save_evidence(state, result).ok
+            ok = verifier_passed(result)
+        else:
+            ok = self._admit_save_evidence(state, result).ok
+        if ok:
+            self._v3.mark_read_back(
+                state, _readback_text(result), self._named_commit_ids(state, result)
+            )
+        return ok
 
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
-        """Fresh-view evidence was admitted after the latest commit."""
+        """Fresh-view evidence admitted after the latest commit covers that
+        very commit: a read scoped to commit 2 never covers a retry of
+        commit 1, though 2 is the higher index."""
 
-        return state.save_evidence_commit >= self._latest_commit_index(state)
+        return self._latest_commit_index(state) in state.save_evidence_commits
 
     @staticmethod
     def _latest_commit_index(state: EpisodeState) -> int:
-        """The latest commit, from the WAL as well as the counter: after a
-        restart ``next_commit_index`` is the first unverified commit, so a
-        verified commit 1 and a pending commit 2 resume at 2, yet the latest
-        save is commit 2."""
+        """The latest save: the commit the last save this process ran as, a
+        retry included (as at the step cap), so DONE and the fresh-view check
+        speak for the same commit; a retry of commit 1 leaves the WAL's
+        highest index at a later commit already verified. With no save run
+        here yet, from the WAL as well as the counter: after a restart
+        ``next_commit_index`` is the first unverified commit, so a verified
+        commit 1 and a pending commit 2 resume at 2, yet the latest save is
+        commit 2."""
 
+        if state.last_executed_commit_index:
+            return state.last_executed_commit_index
         logged = [c.commit_index for c in state.saga_commits]
         return max([max(1, state.next_commit_index - 1), *logged])
 
@@ -3336,6 +3971,7 @@ class SimplexTransducer:
                 remaining_steps = self.config.min_budget_for_ui_reopen
 
         commit_idx = self._latest_commit_index(state)
+        budget = int(remaining_steps) >= self.config.min_budget_for_ui_reopen
         has_unverified_work = bool(state.unverified_obligations()) or (
             state.pending_verification
         )
@@ -3344,8 +3980,16 @@ class SimplexTransducer:
         )
         if gated is not None:
             return gated
-        if self._facts.verified_commit_hold(state, commit_idx) is not None:
-            return action
+        if self._facts.holds_verified_commit(state, commit_idx):
+            # Every value typed into a saved form, by any commit, must be read
+            # back before the earlier verification is released again.
+            typed = self._v3._typed_values_gate(
+                state, observation, task, history, budget, commit_idx, action
+            )
+            if typed is not None:
+                return typed
+            if self._facts.verified_commit_hold(state, commit_idx) is not None:
+                return action
 
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
@@ -3353,8 +3997,20 @@ class SimplexTransducer:
                 state, self.rung3_verifier(observation, task, state), observation
             )
             ok = self._admit_verifier_result(state, res)
-            if ok:
-                self._mark_verified(state, commit_idx, tier=2)
+            if ok and self._scope_names(state, res, commit_idx):
+                typed = self._v3._typed_values_gate(
+                    state, observation, task, history, budget, commit_idx, action,
+                    _readback_text(res), self._named_commit_ids(state, res),
+                )  # fmt: skip
+                if typed is not None:
+                    return typed
+                text = _readback_text(res)
+                refused = self._done_refused(
+                    state, observation, task, history, budget, commit_idx, action, text
+                )
+                if refused is not None:
+                    return refused
+                self._mark_verified(state, commit_idx, tier=2, readback_text=text)
                 self._emit_receipt(
                     state=state,
                     outcome=ReceiptOutcome.VERIFIED.value,
@@ -3376,8 +4032,20 @@ class SimplexTransducer:
                 state, self.rung2_verifier(observation, task, state), observation
             )
             ok = self._admit_verifier_result(state, res)
-            if ok:
-                self._mark_verified(state, commit_idx, tier=1)
+            if ok and self._scope_names(state, res, commit_idx):
+                typed = self._v3._typed_values_gate(
+                    state, observation, task, history, budget, commit_idx, action,
+                    _readback_text(res), self._named_commit_ids(state, res),
+                )  # fmt: skip
+                if typed is not None:
+                    return typed
+                text = _readback_text(res)
+                refused = self._done_refused(
+                    state, observation, task, history, budget, commit_idx, action, text
+                )
+                if refused is not None:
+                    return refused
+                self._mark_verified(state, commit_idx, tier=1, readback_text=text)
                 self._emit_receipt(
                     state=state,
                     outcome=ReceiptOutcome.VERIFIED.value,
@@ -3403,11 +4071,30 @@ class SimplexTransducer:
                         ok, reason, strength = self._evaluate_verification_frame(
                             frame, state
                         )
-                        if ok and strength is not None:
+                        if (
+                            ok
+                            and strength is not None
+                            and self._scope_names(state, frame, commit_idx)
+                        ):
+                            typed = self._frame_typed_gate(
+                                state, frame, observation, task, history, budget,
+                                commit_idx, action,
+                            )  # fmt: skip
+                            if typed is not None:
+                                return typed
                             tier: Literal[0, 1, 2, 3] = (
                                 1 if strength == "independent_session" else 0
                             )
-                            self._mark_verified(state, commit_idx, tier=tier)
+                            text = _readback_text(frame)
+                            refused = self._done_refused(
+                                state, observation, task, history, budget,
+                                commit_idx, action, text,
+                            )  # fmt: skip
+                            if refused is not None:
+                                return refused
+                            self._mark_verified(
+                                state, commit_idx, tier=tier, readback_text=text
+                            )
                             self._emit_receipt(
                                 state=state,
                                 outcome=ReceiptOutcome.VERIFIED.value,
@@ -3429,9 +4116,25 @@ class SimplexTransducer:
             ok, reason, strength = self._evaluate_verification_frame(
                 verif_frame, state, observation
             )
-            if ok and strength is not None:
+            if (
+                ok
+                and strength is not None
+                and self._scope_names(state, verif_frame, commit_idx)
+            ):
+                typed = self._frame_typed_gate(
+                    state, verif_frame, observation, task, history, budget,
+                    commit_idx, action,
+                )  # fmt: skip
+                if typed is not None:
+                    return typed
                 tier = 1 if strength == "independent_session" else 0
-                self._mark_verified(state, commit_idx, tier=tier)
+                text = _readback_text(verif_frame)
+                refused = self._done_refused(
+                    state, observation, task, history, budget, commit_idx, action, text
+                )
+                if refused is not None:
+                    return refused
+                self._mark_verified(state, commit_idx, tier=tier, readback_text=text)
                 reopen_steps = _extract_attr_or_key(observation, "reopen_steps", None)
                 if isinstance(reopen_steps, list):
                     self._compile_reopen_path(state, observation, reopen_steps)
@@ -3528,14 +4231,85 @@ class SimplexTransducer:
         )
         return action
 
+    def _frame_typed_gate(
+        self,
+        state: EpisodeState,
+        frame: Any,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        budget: bool,
+        commit_idx: int,
+        action: Any,
+    ) -> Any | None:
+        """The typed-values gate for an admitted verification frame: its own
+        read-back of the pinned record counts, for the commits it names; one
+        that does not show the pinned record never verifies."""
+        return self._v3._typed_values_gate(
+            state, observation, task, history, budget, commit_idx, action,
+            _readback_text(frame), self._named_commit_ids(state, frame),
+        )  # fmt: skip
+
+    def _verification_refused(
+        self, state: EpisodeState, commit_index: int, readback_text: str = ""
+    ) -> str:
+        """Why ``commit_index`` may not be verified on ``readback_text`` (or
+        on what the record already showed), or ``""`` when nothing refuses."""
+        if any(w.commit_index == commit_index for w in self._v3.unseen_writes(state)):
+            return "a value this commit saved was never read back as saved"
+        if commit_index in self._v3.off_record_commits(state):
+            return "it was saved on a screen showing another record"
+        if self._v3.has_contradiction(state, readback_text):
+            return (
+                "the record shows a field to write, or a saved value, as another value"
+            )
+        return ""
+
+    def _done_refused(
+        self,
+        state: EpisodeState,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        budget: bool,
+        commit_idx: int,
+        action: Any,
+        readback_text: str,
+    ) -> Any | None:
+        """Hold, then release DONE unverified, when the commit may not be
+        verified (:meth:`_verification_refused`): no attached check's pass
+        stands over a field the record shows with another value."""
+        held = self._v3._contradiction_gate(
+            state, observation, task, history, budget, commit_idx, action,
+            {"readback_text": readback_text},
+        )  # fmt: skip
+        if held is not None:
+            return held
+        why = self._verification_refused(state, commit_idx, readback_text)
+        if not why:
+            return None
+        self._v3._release_unverified(state, commit_idx, f"Not verified: {why}.")
+        return action
+
     def _mark_verified(
-        self, state: EpisodeState, commit_index: int, *, tier: int
-    ) -> None:
+        self,
+        state: EpisodeState,
+        commit_index: int,
+        *,
+        tier: int,
+        readback_text: str = "",
+    ) -> bool:
+        """Mark ``commit_index`` verified; whether its WAL commit moved to
+        ``VERIFIED`` here. ``readback_text``, the read-back it is verified
+        on, may refuse it (:meth:`_verification_refused`)."""
         if self._save_gate_applies(state) and not self._save_evidence_covers(state):
             # Every path that verifies a save goes through here: without a
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
-            return
+            return False
+        if self._verification_refused(state, commit_index, readback_text):
+            return False
+        transitioned = False
         with state._lock:
             state.pending_verification = False
             for ob in state.accrued_obligations:
@@ -3557,11 +4331,15 @@ class SimplexTransducer:
                     SagaState.VERIFIED,
                     evidence={"tier": tier},
                 )
+                transitioned = True
                 state.saga_commits = self.wal.commits_for(state.run_id, state.task_id)
+                # Never back: verifying commit 2 before commit 1 must not send
+                # the next distinct save onto commit 1's record.
                 state.next_commit_index = self.wal.resume_point(
-                    state.run_id, state.task_id
+                    state.run_id, state.task_id, start=state.next_commit_index
                 )
         self._lease.on_verified(state)
+        return transitioned
 
     def _check_stream_disconnect(
         self, state: EpisodeState, observation: Any
@@ -3627,22 +4405,12 @@ class SimplexTransducer:
         res: Any, pending_records: list[SagaCommitRecord]
     ) -> list[int]:
         if isinstance(res, Mapping):
-            explicit_indices = res.get("verified_commit_indices")
-            if isinstance(explicit_indices, Sequence) and not isinstance(
-                explicit_indices, (str, bytes)
-            ):
+            if res.get("verified", True) is not True:
+                return []  # a refusal verifies nothing, whatever it names
+            named = _named_commits(res, pending_records)
+            if named is not None:
                 pending_set = {rec.commit_index for rec in pending_records}
-                return [int(i) for i in explicit_indices if int(i) in pending_set]
-            explicit_keys = res.get("verified_keys")
-            if isinstance(explicit_keys, Sequence) and not isinstance(
-                explicit_keys, (str, bytes)
-            ):
-                key_set = {str(k) for k in explicit_keys}
-                return [
-                    rec.commit_index
-                    for rec in pending_records
-                    if rec.idempotency_key and rec.idempotency_key in key_set
-                ]
+                return [i for i in named if i in pending_set]
             if res.get("verified") is True:
                 return [rec.commit_index for rec in pending_records]
             return []
@@ -3653,12 +4421,27 @@ class SimplexTransducer:
     @staticmethod
     def _frame_indices(frame: Any, pending: list[SagaCommitRecord]) -> list[int]:
         """The pending commits a verification frame covers: those it names in
-        ``verified_commit_indices``, or every pending one when it names none."""
-        named = _extract_attr_or_key(frame, "verified_commit_indices", None)
-        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
-            wanted = {i for i in named if not isinstance(i, bool)}
-            return [rec.commit_index for rec in pending if rec.commit_index in wanted]
+        ``verified_commit_indices`` or ``verified_keys``, or every pending one
+        when it names none."""
+        named = _named_commits(frame, pending)
+        if named is not None:
+            return [rec.commit_index for rec in pending if rec.commit_index in named]
         return [rec.commit_index for rec in pending]
+
+    def _typed_values_read_back(
+        self, state: EpisodeState, res: Any, matched: list[int]
+    ) -> list[int]:
+        """The commits in ``matched`` (admitted on ``res``) whose saved form
+        values are all read back, on a saved screen or in ``res``'s own
+        read-back of the pinned record; none when ``res`` reads another one."""
+        if not matched or self._v3.names_another_record(res):
+            return []
+        self._v3.mark_read_back(state, _readback_text(res), matched)
+        if self._v3.has_contradicted_obligation(state, _readback_text(res)):
+            return []  # a value to write shows another value, here or reopened
+        unseen = {w.commit_index for w in self._v3.unseen_writes(state)}
+        unseen |= self._v3.off_record_commits(state)
+        return [idx for idx in matched if idx not in unseen]
 
     def _reconcile_pending_commits(
         self,
@@ -3682,9 +4465,12 @@ class SimplexTransducer:
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
                     matched = []
+            matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
-                self._mark_verified(state, idx, tier=2)
-                verified_indices.append(idx)
+                if self._mark_verified(
+                    state, idx, tier=2, readback_text=_readback_text(res)
+                ):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
@@ -3695,9 +4481,12 @@ class SimplexTransducer:
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
                     matched = []
+            matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
-                self._mark_verified(state, idx, tier=1)
-                verified_indices.append(idx)
+                if self._mark_verified(
+                    state, idx, tier=1, readback_text=_readback_text(res)
+                ):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.reopen_executor is not None:
@@ -3712,9 +4501,16 @@ class SimplexTransducer:
                         )
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
-                            for idx in self._frame_indices(frame, pending):
-                                self._mark_verified(state, idx, tier=tier)
-                                verified_indices.append(idx)
+                            for idx in self._typed_values_read_back(
+                                state, frame, self._frame_indices(frame, pending)
+                            ):
+                                if self._mark_verified(
+                                    state,
+                                    idx,
+                                    tier=tier,
+                                    readback_text=_readback_text(frame),
+                                ):
+                                    verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
                             )
@@ -3737,9 +4533,16 @@ class SimplexTransducer:
                         self._compile_reopen_path(
                             state, observation, state.last_reopen_steps
                         )
-                    for idx in self._frame_indices(verif_frame, pending):
-                        self._mark_verified(state, idx, tier=tier)
-                        verified_indices.append(idx)
+                    for idx in self._typed_values_read_back(
+                        state, verif_frame, self._frame_indices(verif_frame, pending)
+                    ):
+                        if self._mark_verified(
+                            state,
+                            idx,
+                            tier=tier,
+                            readback_text=_readback_text(verif_frame),
+                        ):
+                            verified_indices.append(idx)
 
         return verified_indices
 
@@ -4059,7 +4862,9 @@ class SimplexTransducer:
                     else commit_index
                 )
                 with state._lock:
-                    state.next_commit_index = self.wal.resume_point(run_id, task_id)
+                    state.next_commit_index = self.wal.resume_point(
+                        run_id, task_id, start=state.next_commit_index
+                    )
                 if skip_attempts >= max(1, self.config.max_repairs_per_commit):
                     return self._abstain_action(
                         state,
@@ -4106,7 +4911,11 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
-                unscoped = self._v3.unscoped_resume_duplicate(state, task, action)
+                # A fill-and-submit's own fields are part of the form it saves:
+                # the duplicate checks judge them before the save is released.
+                unscoped = self._v3.unscoped_resume_duplicate(
+                    state, task, action, observation
+                )
                 if unscoped is not None:
                     return self._abstain_action(
                         state,
@@ -4119,7 +4928,7 @@ class SimplexTransducer:
                         ),
                         commit_index=unscoped,
                     )
-                dup = self._v3.duplicate_of(state, task, action)
+                dup = self._v3.duplicate_of(state, task, action, observation)
                 if dup is not None:
                     ep = self._v3.ep(state)
                     if dup in ep.duplicate_warned:
@@ -4149,15 +4958,58 @@ class SimplexTransducer:
                 leased = self._lease.gate(state, action, observation, task)
                 if leased is not action:
                     return leased
-                self._v3.note_commit(state, action)
+                self._v3.note_commit(state, action, observation)
                 fp = _commit_fingerprint(action, observation=observation)
+                # Of what the code names, only the values logged are
+                # redacted, never a key: a restart reads the WAL by its keys
+                # (:meth:`OpaqueCredentialVault.redact_values`). The action's
+                # own ``raw_action`` is the caller's, its keys too: redacted
+                # whole, as a reopen step's is.
                 safe_summary = {
                     "type": _action_type_str(action),
                     "raw_action": self.vault.redact(_action_raw_dict(action)),
-                    "field_writes": self.vault.redact(
+                    "field_writes": self.vault.redact_values(
                         self._v3.field_writes_for(state, commit_index)
                     ),
+                    # Nothing on screen yet speaks for this save (a retry's
+                    # earlier screens included); a write an earlier screen
+                    # contradicted still stands against it.
+                    **self.vault.redact_values(self._v3.contradiction_markers(state)),
                 }
+                if self._v3.commit_off_record(state, commit_index):
+                    # Saved on a screen of another record: a restart never
+                    # verifies it either, typed values or not.
+                    safe_summary["off_record"] = True
+                # The form it submitted, typed into or not, so a restart
+                # judges only that form's fields for a save-only commit; ``""``
+                # when not known, so a retry never keeps a form an earlier run
+                # of this commit logged.
+                safe_summary["submitted_form"] = self.vault.redact(
+                    self._v3.submitted_form(state)
+                )
+                # The control it submitted on, however the action carried it
+                # (an outer plan's, its ``raw_action`` empty), so a restart
+                # tells ``#save-draft`` from ``#publish``.
+                selector, dom_id = _submit_control(action)
+                safe_summary["submit_control"] = self.vault.redact_values(
+                    {"selector": selector, "dom_id": dom_id}
+                )
+                # A Save two forms share, typed values or not: a restart
+                # never verifies it either, until another form's own Save
+                # runs. Logged ``False`` too, so a retry that is no longer
+                # ambiguous replaces what an earlier run of it logged; an
+                # earlier one still standing (a file write since) is named.
+                bare = self._v3.ambiguous_save(state)
+                safe_summary["ambiguous_save"] = bare == commit_index
+                safe_summary["ambiguous_save_commit"] = (
+                    bare if bare != commit_index else 0
+                )
+                # The order saves ran in, a retry included, so a restart knows
+                # which commit ran last (:func:`_last_executed_commit`).
+                safe_summary["executed_seq"] = 1 + max(
+                    (_executed_seq(c) for c in self.wal.commits_for(run_id, task_id)),
+                    default=0,
+                )
                 existing_rec = self.wal.get(run_id, task_id, commit_index)
                 if existing_rec is None:
                     self.wal.record_intent(
@@ -4200,7 +5052,18 @@ class SimplexTransducer:
                     state.dirty_fields.clear()
                     state.pending_verification = True
                     state.verification_subgoal_issued = False
-                    state.next_commit_index = commit_index + 1
+                    state.last_executed_commit_index = commit_index
+                    # A read admitted before this save (of a later commit,
+                    # before a retry of this one) does not cover it.
+                    state.save_evidence_commit = min(
+                        state.save_evidence_commit, commit_index - 1
+                    )
+                    state.save_evidence_commits.discard(commit_index)
+                    # Past any later commit already verified (before a
+                    # restart), so the next distinct save is not refused as it.
+                    state.next_commit_index = self.wal.resume_point(
+                        run_id, task_id, start=commit_index + 1
+                    )
             return action
 
         # Non-commit action (navigation / typing / reopen step)

@@ -64,6 +64,8 @@ class FormSubmitPlan:
     fields: list[FormFieldWrite]
     submit_selector: str = ""
     target_url: str = ""
+    #: The submit control's DOM id, when the plan names it by that alone.
+    submit_dom_id: str = ""
 
 
 @dataclass
@@ -143,7 +145,7 @@ def validate_form_plan(
     # empty field, so it is refused. A plan with no submit writes nothing durable
     # (clearing a search box before typing a new query, say); the save that
     # follows is its own commit and gets its own checks.
-    if plan.submit_selector:
+    if plan.submit_selector or plan.submit_dom_id:
         for name in blank:
             problems.append(f"{name}: blank value")
     for name in missing:
@@ -160,7 +162,8 @@ def validate_form_plan(
 
 
 def expand_form_plan_to_steps(plan: FormSubmitPlan) -> list[dict[str, Any]]:
-    """Fill steps in order, then one commit click (when a submit selector is set)."""
+    """Fill steps in order, then one commit click (when a submit selector or
+    DOM id is set, the click naming its DOM id when it has one)."""
     steps: list[dict[str, Any]] = [
         {
             "action": "fill",
@@ -171,16 +174,17 @@ def expand_form_plan_to_steps(plan: FormSubmitPlan) -> list[dict[str, Any]]:
         }
         for fw in plan.fields
     ]
-    if plan.submit_selector:
-        steps.append(
-            {
-                "action": "click",
-                "selector": plan.submit_selector,
-                "value": "",
-                "field_name": "",
-                "is_commit": True,
-            }
-        )
+    if plan.submit_selector or plan.submit_dom_id:
+        click: dict[str, Any] = {
+            "action": "click",
+            "selector": plan.submit_selector,
+            "value": "",
+            "field_name": "",
+            "is_commit": True,
+        }
+        if plan.submit_dom_id:
+            click["dom_id"] = plan.submit_dom_id
+        steps.append(click)
     return steps
 
 

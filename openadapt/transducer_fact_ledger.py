@@ -22,13 +22,29 @@ import hashlib
 import json
 import re
 import threading
+from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from openadapt.transducer_quantity import (
+    _PROSE_UNITS,
+    _SIGN,
+    _UNIT,
+    _is_unit,
+    _quantities,
+    _unit_as_compared,
+    spaced_quantities,
+    uri_list,
+)
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
-from openadapt.transducer_v3_runtime import observation_state_prefix
+from openadapt.transducer_v3_runtime import (
+    _plan_fields,
+    _plan_submit,
+    _unit_label,
+    observation_state_prefix,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt.simplex_transducer import (
@@ -368,12 +384,196 @@ class MonotoneFactLedger:
             return self._verified_commit is not None
 
 
+#: The mark of an unkeyed field's slot (:func:`_slotted`), never in a key.
+_SLOT_MARK = "\x1a"
+
+
+def _slotted(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Field -> the last value typed into it, of ``(field, value)`` pairs in
+    typing order. Each value typed into a focused field no source names
+    (key ``""``, :func:`_field_value`) keeps a slot of its own, in order
+    (``UTC-5`` then ``unchanged`` are two fields), never the one before it:
+    every such field's numbers, dates and signs are compared."""
+    out: dict[str, str] = {}
+    unkeyed = 0
+    for f, v in pairs:
+        if not f:
+            f, unkeyed = f"{_SLOT_MARK}{unkeyed}", unkeyed + 1
+        out[f] = v
+    return out
+
+
 def _semantic_tokens(text: str) -> frozenset[str]:
-    return frozenset(
-        tok
-        for tok in (t.lower() for t in _TOKEN_RE.findall(text or ""))
-        if tok not in _LATCH_STOPWORDS
+    """``text``'s words, lowercased but for a unit after a number (``5 Mg``,
+    ``5Mg``), whose case is kept as :func:`~openadapt.transducer_v3_runtime.
+    _norm_value` keeps it: ``5 mg`` after ``5 Mg`` is other content. Each
+    field's value (:func:`_field_value`) is one token of its own, the last
+    value typed into each field: see :meth:`FormCommitLatch.match`."""
+    pairs = _slotted(_FIELD_VALUE_RE.findall(text or ""))
+    text = _FIELD_VALUE_RE.sub(" ", text or "")
+    raw = _TOKEN_RE.findall(text)
+    out = set()
+    for i, tok in enumerate(raw):
+        low = tok.lower()
+        if low in _LATCH_STOPWORDS:
+            continue
+        glued = re.fullmatch(r"\d+(\D+)", tok)
+        unit = glued.group(1) if glued else tok if i and raw[i - 1].isdigit() else ""
+        cased = _is_unit(unit) and unit.lower() not in _PROSE_UNITS
+        out.add(tok if unit and cased else low)
+    # Each number and its whole unit, compound ones too, its case kept
+    # (``5 mg/dL`` is not ``5 mg/dl``): see :meth:`FormCommitLatch.match`.
+    out.update(_QUANTITY_TOKEN + q for q in _quantity_list(text))
+    # Each URI as URIs compare, its path, query, fragment or URN's NSS in
+    # its own case (``https://a.test/Case`` is not ``https://a.test/case``,
+    # ``urn:example:ABC`` not ``urn:example:abc``), held to as a quantity
+    # is: see :meth:`FormCommitLatch.match`.
+    out.update(_QUANTITY_TOKEN + u for u in uri_list(text))
+    out.update(f"{_FIELD_TOKEN}{f}{_VALUE_MARK}{v}" for f, v in pairs.items())
+    return frozenset(out)
+
+
+def _punctuation_literal(text: str) -> str:
+    """``text`` on one line when it holds no letter or digit (``/``, ``/!``),
+    else ``""``: such a submit has no word to compare, so it is read exactly
+    (:meth:`FormCommitLatch.match`)."""
+    squashed = " ".join(str(text or "").split())
+    return "" if any(ch.isalnum() for ch in squashed) else squashed
+
+
+#: The mark of a quantity token (:func:`_quantity_list`), never a word's start.
+_QUANTITY_TOKEN = "\x1d"
+
+#: The mark of a field's value token (:func:`_field_value`).
+_FIELD_TOKEN = "\x1c"
+
+#: What :func:`_field_value` wraps a field and its value in.
+_FIELD_MARK, _VALUE_MARK = "\x1e", "\x1f"
+_FIELD_VALUE_RE = re.compile("\x1e([^\x1e\x1f]*)\x1f([^\x1e]*)\x1e")
+
+
+def _quantity_list(text: str) -> list[str]:
+    """Every ``number unit`` in ``text``, each time it is there, read as
+    every check reads one (:func:`~openadapt.transducer_quantity._quantities`:
+    a compound unit whole, ``123 mmol/L/day``; a currency sign before or
+    after its amount, ``123 \u20ac``, ``\u20ac123``; a fraction, ``1/2 mg``),
+    the number's sign and thousands groups and the unit's case kept:
+    ``\u2212123 Mg`` is neither ``\u2212123 mg`` nor ``123 Mg``, and ``123
+    Mmol/L/day`` is not ``123 mmol/L/day``."""
+    return [f"{n} {_unit_as_compared(u)}" for n, u in _quantities(text)]
+
+
+def _quantity_tokens(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(t for t in tokens if t.startswith(_QUANTITY_TOKEN))
+
+
+def _field_tokens(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(t for t in tokens if t.startswith(_FIELD_TOKEN))
+
+
+def _field_values(tokens: frozenset[str]) -> dict[str, str]:
+    """Field -> the value typed into it, from its field tokens."""
+    return dict(
+        t[len(_FIELD_TOKEN) :].split(_VALUE_MARK, 1)
+        for t in _field_tokens(tokens)
+        if _VALUE_MARK in t
     )
+
+
+def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    union = a | b
+    return len(a & b) / len(union) if union else 1.0
+
+
+#: A number, date or quantity in a value, read whole: its sign, even right
+#: after a letter (``UTC-5``, ``1e-5``, ``A-5``), every component of a date,
+#: time or grouped number in order (``2026-12-09``, ``12/09/2026``,
+#: ``1,123``, ``10:30``), and the unit after it, if any (``\u2212123 Mg``,
+#: ``5 %``, ``37 \u00b0C``, ``.5 mg``). A number inside a word with no sign
+#: (``PA1468922``) is none.
+_STRUCTURED_RE = re.compile(
+    rf"(?:(?<![\w.])|(?<=[^\W\d_])(?={_SIGN}[\d.]))"
+    rf"({_SIGN}?(?:\d+(?:[-/.:,]\d+)*|\.\d+))"
+    rf"(?:[^\S\n]*({_UNIT})(?![\w/%\u00b0]))?"
+)
+
+
+def _structured(text: str) -> tuple[str, ...]:
+    """Every number, date and quantity in ``text`` (:data:`_STRUCTURED_RE`),
+    in order, each exactly as shown but for spacing: ``2026-12-09`` is not
+    ``2026-09-12``, ``-5`` is not ``+5``, and ``5 Mg`` is not ``5 mg``."""
+    out = []
+    for m in _STRUCTURED_RE.finditer(text):
+        unit = m.group(2) or ""
+        known = _is_unit(unit)
+        shown = _unit_as_compared(unit)
+        out.append(f"{m.group(1)} {shown}" if unit and known else m.group(1))
+    return tuple(out)
+
+
+def _same_field_value(old: str, new: str, similarity: float) -> bool:
+    """One field's value submitted again: the same numbers, dates and
+    quantities in the same order, each exactly (``2026-12-09`` is not
+    ``2026-09-12``, ``-5`` is not ``+5``, ``5 Mg`` is not ``5 mg``:
+    :func:`_structured`), and words that overlap by at least ``similarity``
+    in any order (``Yesterday, package arrived.`` for ``Package arrived
+    yesterday.``). Compared field by field, so two fields' values swapped
+    (``5`` and ``7``) are never the same."""
+    if old == new:
+        return True
+    if not any(ch.isalnum() for ch in old + new):
+        # Punctuation alone (``/``) has no words to overlap: exactly that,
+        # never ``/!``.
+        return old.strip() == new.strip()
+    if _structured(old) != _structured(new):
+        return False
+    if Counter(_quantity_list(old)) != Counter(_quantity_list(new)):
+        return False
+    if uri_list(old) != uri_list(new):
+        # ``https://a.test/Case`` is not ``https://a.test/case``, nor
+        # ``urn:example:ABC`` ``urn:example:abc``, and their order is kept:
+        # ``Move urn:example:ABC to urn:example:abc`` is not ``Move
+        # urn:example:abc to urn:example:ABC``.
+        return False
+    return _jaccard(_semantic_tokens(old), _semantic_tokens(new)) >= similarity
+
+
+def _field_value(source: Any, value: Any) -> str:
+    """The value typed into the field ``source`` names (its label, DOM id
+    and selector), bound to that field; for a source that names none (a bare
+    ``type``), bound to the focused field, its key empty, so its numbers,
+    dates and signs are compared in order too (:func:`_same_field_value`:
+    ``-5`` typed there after ``+5`` is other content). The label as labels compare, its unit's case kept
+    (``weight (Mg)``), and the value with its case kept (``5 Mg``), so
+    swapping two fields' values, or a unit's case, is other content."""
+    raw = _get(source, "raw_action")
+    raw = raw if isinstance(raw, Mapping) else {}
+
+    def first(*names: str) -> str:
+        for name in names:
+            got = _get(source, name)
+            got = raw.get(name) if not _has_value(got) else got
+            if _has_value(got):
+                return str(got)
+        return ""
+
+    label = first("label", "field_name", "name")
+    # Its DOM id with its selector: two fields at one ``.input`` are two.
+    dom_id = first("dom_id")
+    at = first("selector", "target_name")
+
+    def bare(text: str) -> str:
+        return re.sub("[\x1e\x1f]", " ", text)
+
+    field_key = (
+        bare(f"{_unit_label(label)}|{dom_id}|{at}") if label or at or dom_id else ""
+    )
+    # Its case kept, a unit's anywhere in it (``Arrived, 5 Mg``): words
+    # compare in any case (:func:`_same_field_value`), a unit never. Each
+    # quantity spaced one way (``123Mg`` reads ``123 Mg``), as every check
+    # reads it.
+    shown = bare(spaced_quantities(str(value)))
+    return f"{_FIELD_MARK}{field_key}{_VALUE_MARK}{shown}{_FIELD_MARK}"
 
 
 def _token_hash(tokens: frozenset[str]) -> str:
@@ -381,17 +581,30 @@ def _token_hash(tokens: frozenset[str]) -> str:
 
 
 def submit_control_key(action: Any) -> str:
-    """Stable identity of the control a submit acts on, without screen state."""
+    """Stable identity of the control a submit acts on, without screen state:
+    for a fill-and-submit, the submit control its plan names
+    (:func:`~openadapt.transducer_v3_runtime._plan_submit`), so a plan sent
+    to ``#save-draft`` and one sent to ``#publish`` are two controls,
+    whichever plan kind sends it (``fill_form`` or ``form_plan``), and a
+    DOM id the plan names its one control, whatever selector reaches it. A
+    selector or DOM id keeps its case (``#save`` is not ``#SAVE``)."""
+    kind = _get(action, "type", "")
+    kind = str(getattr(kind, "value", kind) or "").strip().lower()
+    selector, dom_id = _plan_submit(action)
+    if dom_id:
+        # One DOM id is one control however it is selected (``#save``,
+        # ``[id=save]``).
+        return f"dom_id={dom_id}|type=fill_form"
+    if selector:
+        return f"submit={selector}|dom_id=|type=fill_form"
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     for name in ("target_node_id", "selector", "target_name", "control", "field"):
         value = _get(action, name) or raw.get(name)
         if _has_value(value):
             role = _get(action, "target_role") or raw.get("target_role") or ""
-            return f"{name}={value}|role={role}".lower()
-    kind = _get(action, "type", "")
-    kind = getattr(kind, "value", kind)
-    return f"type={kind}".lower()
+            return f"{name}={value}|role={str(role).lower()}"
+    return f"type={kind}"
 
 
 def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> str:
@@ -399,17 +612,26 @@ def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> s
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     parts: list[str] = []
+    # Each value bound to the field it went into (:func:`_field_value`), so
+    # two fields' values swapped are never the same content.
     for name in ("text", "value", "answer"):
         value = _get(action, name)
         if value is None:
             value = raw.get(name)
         if _has_value(value):
-            parts.append(str(value))
+            parts += [spaced_quantities(value), _field_value(action, value)]
+    # A fill-and-submit plan's own field values (``5 mg``) are what it types:
+    # the one plan it carries (:func:`~openadapt.transducer_v3_runtime.
+    # _plan_fields`), never flat fields a nested plan shadows. A ``fields``
+    # that is no list (``3`` on a click) holds none.
+    for f in _plan_fields(action):
+        if _has_value(f.get("value")):
+            parts += [spaced_quantities(f["value"]), _field_value(f, f["value"])]
     for key in sorted(dirty_fields or {}):
         value = (dirty_fields or {})[key]
         if _has_value(value):
-            parts.append(str(value))
-    return " ".join(parts)
+            parts += [spaced_quantities(value), _field_value({"name": key}, value)]
+    return " ".join(p for p in parts if p)
 
 
 @dataclass(frozen=True)
@@ -421,6 +643,8 @@ class LatchedSubmit:
     tokens: frozenset[str]
     step_index: int
     commit_index: int
+    #: The submit's text when it holds no letter or digit (``/``), else ``""``.
+    literal: str = ""
 
 
 @dataclass
@@ -473,6 +697,7 @@ class FormCommitLatch:
             tokens=tokens,
             step_index=int(step_index),
             commit_index=int(commit_index),
+            literal=_punctuation_literal(text),
         )
         with self._lock:
             self._pending.append((entry, frame_digest))
@@ -508,6 +733,7 @@ class FormCommitLatch:
             tokens=tokens,
             step_index=int(step_index),
             commit_index=int(commit_index),
+            literal=_punctuation_literal(text),
         )
         with self._lock:
             self._latched.setdefault(control_key, []).append(entry)
@@ -516,14 +742,31 @@ class FormCommitLatch:
     def match(self, control_key: str, text: str) -> LatchedSubmit | None:
         tokens = _semantic_tokens(text)
         digest = _token_hash(tokens)
+        literal = _punctuation_literal(text)
         with self._lock:
             for entry in self._latched.get(control_key, ()):
+                if entry.literal != literal:
+                    # Punctuation alone holds no word to compare (``/``
+                    # then ``/!``): it is that text exactly, or other.
+                    continue
+                if _quantity_tokens(entry.tokens) != _quantity_tokens(tokens):
+                    # Another number or unit (``5 Mg`` now ``5 mg``) is other
+                    # content, however long the text unchanged beside it.
+                    continue
+                old, new = _field_values(entry.tokens), _field_values(tokens)
+                if old.keys() != new.keys() or not all(
+                    _same_field_value(v, new[f], self.similarity)
+                    for f, v in old.items()
+                ):
+                    # Each field is judged against its own earlier value: one
+                    # holding another value (two siblings' values swapped, a
+                    # note's quantity changed) is another form, whatever the
+                    # words share; one whose words are only reordered is not.
+                    continue
                 if entry.semantic_hash == digest:
                     return entry
-                union = entry.tokens | tokens
-                if union and len(entry.tokens & tokens) / len(union) >= (
-                    self.similarity
-                ):
+                rest = entry.tokens - _field_tokens(entry.tokens)
+                if _jaccard(rest, tokens - _field_tokens(tokens)) >= self.similarity:
                     return entry
             return None
 
@@ -689,14 +932,18 @@ class FactLedgerHooks:
                 state.form_latch.note_typed(typed)
             return
         digest = frame_digest(observation)
-        commit_idx = max(1, state.next_commit_index - 1)
+        commit_idx = state.last_executed_commit_index or max(
+            1, state.next_commit_index - 1
+        )
         state.fact_ledger.invalidate_on_mutation(
             state.step_count, commit_index=commit_idx, frame_digest=digest
         )
         earlier = state.form_latch.drain_typed()
         state.form_latch.observe_submit(
             submit_control_key(action),
-            " ".join([submit_text(action), *earlier]),
+            # Typed first, the submit's own values last: the last value
+            # typed into a field is the one it submits (:func:`_semantic_tokens`).
+            " ".join([*earlier, submit_text(action)]),
             step_index=state.step_count,
             commit_index=commit_idx,
             frame_digest=digest,
@@ -719,10 +966,10 @@ class FactLedgerHooks:
             if isinstance(raw, Mapping) and raw.get("allow_duplicate") is True:
                 return action
             v3 = getattr(owner, "_v3", None)
-            if v3 is not None and v3.repeat_allowed(state, task, action):
+            if v3 is not None and v3.repeat_allowed(state, task, action, observation):
                 return action  # the task names this content again: not a re-submit
             key = submit_control_key(action)
-            text = " ".join([submit_text(action), *state.form_latch.typed()])
+            text = " ".join([*state.form_latch.typed(), submit_text(action)])
             hit = state.form_latch.match(key, text)
             if hit is None:
                 return action
@@ -762,16 +1009,14 @@ class FactLedgerHooks:
     def verified_commit_hold(
         self, state: EpisodeState, commit_idx: int
     ) -> TransducerReceipt | None:
-        """Re-issue VERIFIED for a commit already verified with no change since."""
-        owner = self.owner
-        ledger = state.fact_ledger
-        prior = ledger.verified_commit()
-        if (
-            prior is None
-            or not ledger.has_verified_commit_without_subsequent_mutation()
-            or prior.commit_index != commit_idx
-            or not owner.wal.is_commit_verified(state.run_id, state.task_id, commit_idx)
-        ):
+        """Re-issue VERIFIED for a commit already verified with no change since,
+        unless a value typed into a saved form, by any commit, is unseen, or
+        a screen since shows a field to write with another value."""
+        prior = state.fact_ledger.verified_commit()
+        if prior is None or not self.holds_verified_commit(state, commit_idx):
+            return None
+        v3 = self.owner._v3
+        if v3.unseen_writes(state) or v3.has_contradiction(state):
             return None
         return self._emit_verified(
             state,
@@ -781,6 +1026,19 @@ class FactLedgerHooks:
                 f"Commit {commit_idx} was verified at step {prior.verified_step} "
                 "and no state-changing action ran since."
             ),
+        )
+
+    def holds_verified_commit(self, state: EpisodeState, commit_idx: int) -> bool:
+        """``commit_idx`` was verified and nothing state-changing ran since."""
+        ledger = state.fact_ledger
+        prior = ledger.verified_commit()
+        return (
+            prior is not None
+            and ledger.has_verified_commit_without_subsequent_mutation()
+            and prior.commit_index == commit_idx
+            and self.owner.wal.is_commit_verified(
+                state.run_id, state.task_id, commit_idx
+            )
         )
 
     def facts_gate(
@@ -800,9 +1058,20 @@ class FactLedgerHooks:
         owner = self.owner
         ledger = state.fact_ledger
         if not ledger.unproven_facts(required):
-            if owner._save_gate_applies(state):
-                # Facts proven across views are not a fresh read of the save.
+            if owner._save_gate_applies(state) or owner.config.attached_verifier_only:
+                # Facts proven across views are not a fresh read of the save,
+                # nor an attached verifier's verdict.
                 return None
+            if owner._v3.release_off_record(state, commit_idx):
+                return action
+            why = owner._verification_refused(state, commit_idx)
+            if why:
+                # Facts proven across views never stand over a field the
+                # record shows with another value, nor an unseen write.
+                owner._v3._release_unverified(
+                    state, commit_idx, f"Not verified: {why}."
+                )
+                return action
             owner._mark_verified(state, commit_idx, tier=0)
             self._emit_verified(
                 state,
@@ -870,7 +1139,16 @@ class FactLedgerHooks:
         run_id, task_id = owner._resolve_ids(observation, task)
         state = owner.get_state(run_id, task_id)
         self.on_observation(state, observation)
-        commit_idx = max(1, state.next_commit_index - 1)
+        v3 = getattr(owner, "_v3", None)
+        if v3 is not None:
+            # The final screen re-checks every saved write as any other does:
+            # a reopened control or the record's text showing another value
+            # unconfirms it.
+            v3.observe_saved(state, observation, task)
+        # The save that ran last, a retry included; with none run since a
+        # restart, the latest WAL commit, never the resume cursor (the first
+        # unverified commit, behind a pending later one).
+        commit_idx = owner._latest_commit_index(state)
         tampered = self._oracle_tampered(state)
         if tampered:
             return owner._emit_receipt(
@@ -906,7 +1184,6 @@ class FactLedgerHooks:
         # Never promote to VERIFIED at step cap if compiled obligations are still open.
         # The v3 hooks live at ``owner._v3``; each episode's compiled
         # obligations hang off its state (``v3.ep(state)``).
-        v3 = getattr(owner, "_v3", None)
         # With the fresh-view rule on, a save verifies only when a fresh read
         # proves every required obligation, which the checks below enforce.
         if v3 is not None and not owner._save_gate_applies(state):
@@ -969,7 +1246,36 @@ class FactLedgerHooks:
             result = verifier(observation, task, state)
             if v3 is not None:
                 result = v3.flag_check(state, result, observation)
-            if owner._admit_verifier_result(state, result):
+            # A result whose scope does not name this commit (``[]``, ``null``,
+            # another commit) verifies nothing here.
+            if owner._admit_verifier_result(state, result) and owner._scope_names(
+                state, result, commit_idx
+            ):
+                unseen = v3.unseen_writes(state) if v3 is not None else []
+                off_record = v3.off_record_commits(state) if v3 is not None else set()
+                if unseen or off_record:
+                    # No budget left to read them (and a save that went to
+                    # another record never shows here): release unverified.
+                    return owner._emit_receipt(
+                        state=state,
+                        outcome="COMPLETED_UNVERIFIED",
+                        oracle_tier=0,
+                        observed_effect_strength=None,
+                        authorization_passed=True,
+                        identity_passed=True,
+                        postcondition_passed=False,
+                        effect_passed=False,
+                        delivery_uncertain=True,
+                        commit_index=commit_idx,
+                        reason=(
+                            "Step cap reached; a save was made on a screen showing "
+                            "another record than the pinned one."
+                            if off_record
+                            else f"Step cap reached; {len(unseen)} value(s) typed "
+                            f"into a saved form were not read back as saved by the "
+                            f"{label} check."
+                        ),
+                    )
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,

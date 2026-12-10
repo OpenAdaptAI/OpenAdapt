@@ -70,7 +70,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Literal, Optional
+from typing import Hashable, Iterable, Iterator, Literal, Optional, Sequence
 
 __all__ = [
     "EvidenceKind",
@@ -159,32 +159,135 @@ def _right_ok(text: str, end: int) -> bool:
     return True
 
 
-def _phrase_regex(value: str) -> Optional[re.Pattern[str]]:
-    parts = value.split()
-    if not parts:
-        return None
-    return re.compile(r"\s+".join(re.escape(p) for p in parts), re.IGNORECASE)
+#: Characters :mod:`re` matches as one, case ignored, beyond a shared
+#: lowercase (``re._casefix``): ``i`` and dotless ``ı``, ``s`` and long
+#: ``ſ``, ``µ`` and ``μ``, Greek and Cyrillic letter variants, and two
+#: ligatures, each read as the first of its group.
+_CASE_GROUPS = (
+    "i\u0131", "s\u017f", "\u00b5\u03bc", "\u0345\u03b9\u1fbe", "\u0390\u1fd3",
+    "\u03b0\u1fe3", "\u03b2\u03d0", "\u03b5\u03f5", "\u03b8\u03d1", "\u03ba\u03f0",
+    "\u03c0\u03d6", "\u03c1\u03f1", "\u03c2\u03c3", "\u03c6\u03d5", "\u0432\u1c80",
+    "\u0434\u1c81", "\u043e\u1c82", "\u0441\u1c83", "\u0442\u1c84\u1c85",
+    "\u044a\u1c86", "\u0463\u1c87", "\u1c88\ua64b", "\u1e61\u1e9b", "\ufb05\ufb06",
+)  # fmt: skip
+_CASE_PEER = {ch: group[0] for group in _CASE_GROUPS for ch in group}
+
+#: Where a token may start: the text's start, or past a character no word
+#: holds (:func:`_left_ok` reads the rest).
+_AFTER_NON_WORD = re.compile(r"(?<!\w)")
+
+
+def _fold(text: str) -> str:
+    """``text`` with each character as :mod:`re` compares it, case ignored:
+    its simple lowercase (``İ`` is ``i``), then the first of its group in
+    :data:`_CASE_GROUPS`. One character for each, so a place in it is the
+    same place in ``text``."""
+    if text.isascii():
+        return text.lower()
+    return "".join(_CASE_PEER.get(low, low) for low in (ch.lower()[0] for ch in text))
+
+
+#: A run of characters no space is: a token as :meth:`str.split` reads one
+#: (``\s`` is what :meth:`str.isspace` reads, as :func:`_spans` reads a gap).
+_CHUNK = re.compile(r"\S+")
+
+
+def _phrase_spans(text: str, folded: str, parts: list[str]) -> list[tuple[int, int]]:
+    """Where ``parts``, the words of a value (:func:`_fold`), two or more,
+    appear in ``text`` (``folded``) as whole tokens, any run of spaces
+    between each two: the first ending a run of characters no space is
+    (:data:`_CHUNK`) where a token may start, each between them a whole run,
+    the last starting one where a token may end. The runs between are found
+    by one pass over the text's runs (Knuth-Morris-Pratt over each run's
+    number), never compared again from each place one starts, so a value
+    repeating a word (``a a ... a b``) beside a text repeating it is read in
+    time linear in the two, every place found, overlapping or not; compared
+    as strings, never compiled as a pattern, so no value is kept in
+    :mod:`re`'s cache."""
+    runs = [(m.start(), m.end()) for m in _CHUNK.finditer(text)]
+    numbers: dict[str, int] = {}
+    seq = [numbers.setdefault(folded[a:b], len(numbers)) for a, b in runs]
+    middle = [numbers.get(p, -1) for p in parts[1:-1]]
+    if -1 in middle:
+        return []
+    first, last = parts[0], parts[-1]
+    k = len(middle)
+    # Each place the runs between the first word and the last start at.
+    starts: Iterable[int] = _matches(middle, seq) if k else range(1, len(seq))
+    found: list[tuple[int, int]] = []
+    for at in starts:
+        if at < 1 or at + k >= len(runs):
+            continue
+        a, b = runs[at - 1]
+        start = b - len(first)
+        if start < a or not folded.startswith(first, start):
+            continue
+        if not (_AFTER_NON_WORD.match(text, start) and _left_ok(text, start)):
+            continue
+        tail = runs[at + k][0]
+        end = tail + len(last)
+        if folded.startswith(last, tail) and _right_ok(text, end):
+            found.append((start, end))
+    return found
+
+
+def _occurrences(part: str, folded: str) -> Iterator[int]:
+    """Every place ``part`` starts in ``folded``, overlapping or not, found
+    by one Knuth-Morris-Pratt pass (:func:`_matches`), so a text whose every
+    place begins a near match (``!!!...?!`` against a run of ``!``) is read
+    in time linear in the two, never compared again from each place. Each
+    is yielded as it is found, never kept: a reader that drops most of them
+    (a run of ``a`` against ``a``, none a whole token) holds one at a time."""
+    if part in folded:
+        yield from _matches(part, folded)
+
+
+def _matches(pattern: Sequence[Hashable], seq: Iterable[Hashable]) -> Iterator[int]:
+    """Every place ``pattern`` (not empty) starts in ``seq``, overlapping or
+    not, by one Knuth-Morris-Pratt pass, each yielded as it is found."""
+    m = len(pattern)
+    fail = [0] * m
+    j = 0
+    for i in range(1, m):
+        while j and pattern[i] != pattern[j]:
+            j = fail[j - 1]
+        if pattern[i] == pattern[j]:
+            j += 1
+        fail[i] = j
+    j = 0
+    for i, x in enumerate(seq):
+        while j and x != pattern[j]:
+            j = fail[j - 1]
+        if x == pattern[j]:
+            j += 1
+        if j == m:
+            yield i - m + 1
+            j = fail[j - 1]
 
 
 def _spans(value: str, text: str) -> list[tuple[int, int]]:
-    """Where ``value`` appears in ``text`` as whole tokens (case ignored)."""
+    """Where ``value`` appears in ``text`` as whole tokens, case ignored as
+    :mod:`re` ignores it (``İ`` is ``i``: :func:`_fold`). A value of one
+    word is found by one pass over the text (:func:`_occurrences`), each
+    place then kept where a token may start and end (:data:`_AFTER_NON_WORD`,
+    :func:`_left_ok`, :func:`_right_ok`); a value of more by one pass over
+    the text's runs (:func:`_phrase_spans`)."""
 
-    pattern = _phrase_regex(value)
-    if pattern is None or not text:
+    parts = [_fold(p) for p in value.split()]
+    if not parts or not text:
         return []
+    folded = _fold(text)
+    if len(parts) > 1:
+        return _phrase_spans(text, folded, parts)
+    (part,) = parts
     found: list[tuple[int, int]] = []
-    pos = 0
-    while True:
-        m = pattern.search(text, pos)
-        if m is None:
-            return found
-        if (
-            m.end() > m.start()
-            and _left_ok(text, m.start())
-            and _right_ok(text, m.end())
-        ):
-            found.append((m.start(), m.end()))
-        pos = m.start() + 1
+    for start in _occurrences(part, folded):
+        if not (_AFTER_NON_WORD.match(text, start) and _left_ok(text, start)):
+            continue
+        end = start + len(part)
+        if _right_ok(text, end):
+            found.append((start, end))
+    return found
 
 
 # --- normalization by kind (after Flow's readback_values) -------------------
