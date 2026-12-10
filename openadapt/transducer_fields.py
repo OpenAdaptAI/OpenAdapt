@@ -1133,9 +1133,12 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
         # Space before the label is none of its separators, nor the space
         # after a list mark: a leading tab only indents it (``\tNote (test:
         # A) (inner; Dose: 9) Text: x``, ``-\tNote (test: A) ...``).
-        head = flat[at:o]
-        if o >= at and not re.search(r"[:=\t]", head[_LEAD_MARK.match(head).end() :]):
-            continue  # inside a note of the label it is part of
+        # Read only when the note opens in this field: one opened before it,
+        # or outside any (``-1``), never copies the rest of the line.
+        if o >= at:
+            head = flat[at:o]
+            if not re.search(r"[:=\t]", head[_LEAD_MARK.match(head).end() :]):
+                continue  # inside a note of the label it is part of
         spans.append((at, m.start()))
         at = m.end()
     return [*spans, (at, len(line))]
@@ -1874,7 +1877,7 @@ def _archived(text: str, rows: list[str], found: _Found) -> set[int]:
     lines: _Found = {
         n: found.get(n) or (_Pairs(), [()], {()})
         for n, row in enumerate(rows)
-        if row.strip() and (n in found or not _takes_next(row))
+        if row.strip() and (n in found or not _opens_block(row))
     }
     heads, _owned = _headings(rows, lines)
     history = _LineTest(rows, _heads_history)  # each heading read once
@@ -2367,8 +2370,13 @@ def _headings(
     blank lines, up to a line that is neither, so every row of ``History``
     then ``  {"ID": "Old1"}`` then ``  {"ID": "Old2", ...}`` is its, not
     the first alone, nested blocks each their own heading's and every
-    heading's around it, with the headings stacked right above each. A
-    record's line gone takes them with it, but for one another kept line
+    heading's around it, with the headings stacked right above each, but
+    for a history heading alone whose block holds nothing (``History:``
+    stacked many times): held by the first record the heading below it
+    holds alone, never copied into each, as it only ever goes with that
+    heading. A line opens a block as :func:`current_fields` reads one
+    (:func:`_opens_block`: ``History: | Note: archived`` as ``History:``
+    alone). A record's line gone takes them with it, but for one another kept line
     is held by too (:func:`_alone`), none left to take the line after it
     as what it holds. With them, by its place, each other line in the
     block of a heading holding a record, the headings whose blocks it is in
@@ -2381,6 +2389,12 @@ def _headings(
     # its line, and the headings stacked right above it (``run[:k]``).
     open_: list[tuple[int, bool, int, list[int], int]] = []
     run: list[int] = []  # the headings right above the line read, in order
+    # A history heading alone whose block holds nothing, stacked right above
+    # the next heading (``History:`` stacked many times): held by the first
+    # record that heading holds alone, by that heading's line, never copied
+    # into every record below. Such a heading only ever goes with the one it
+    # is stacked over, and one gone beside it kept holds nothing that reads.
+    spare: dict[int, list[int]] = {}
     for n, row in enumerate(rows):
         if not row.strip():
             continue
@@ -2391,13 +2405,21 @@ def _headings(
             mine = dict.fromkeys(reversed(run))
             for _i, _l, up, stacked, k in open_:
                 mine.update(dict.fromkeys([up, *reversed(stacked[:k])]))
+            for up in [up for up in mine if up in spare]:
+                mine.update(dict.fromkeys(spare.pop(up)))
             if mine:
                 out[n] = list(mine)
             run = []
             continue
         if open_:
             inside[n] = [up for _i, _l, up, _s, _k in open_]
-        if _takes_next(row):
+        if _opens_block(row):
+            if run and _history_heading(rows[run[-1]]):
+                up = run[-1]
+                if not _nests(_line_place(rows[up]), (indent, listed)):
+                    # Its block closed here: stacked over this one alone.
+                    run.pop()
+                    spare.setdefault(n, spare.pop(up, [])).append(up)
             open_.append((indent, listed, n, run, len(run)))
             run.append(n)
         else:
@@ -2572,7 +2594,7 @@ def _history_tops(rows: list[str], heads: Mapping[int, list[int]]) -> set[int]:
         at = _line_place(row)
         while open_ and not _nests(open_[-1][0], at):
             open_.pop()
-        if not _takes_next(row):
+        if not _opens_block(row):
             continue
         inside = bool(open_) and open_[-1][1]
         history = _heads_history_cut(row)
@@ -3010,6 +3032,16 @@ def _takes_next(line: str) -> bool:
     if m is None:
         return _heads_below(line)
     return not m["value"].strip() and not quoted_empty(m["value"])
+
+
+def _opens_block(line: str) -> bool:
+    """``line`` is a heading over the lines below it, as :func:`current_fields`
+    reads one: it ends in a label shown with no value (:func:`_takes_next`),
+    or heads history once cut after its first history header
+    (:func:`_heads_history_cut`: ``History: | Note: archived`` holds what
+    is below it as ``History:`` alone does, whatever field follows), the
+    one test every reader of headings and blocks asks."""
+    return _takes_next(line) or _heads_history_cut(line)
 
 
 _T = TypeVar("_T")

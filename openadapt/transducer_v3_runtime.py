@@ -1685,6 +1685,34 @@ def _is_index(x: Any) -> bool:
     return isinstance(x, int) and not isinstance(x, bool)
 
 
+#: The properties of a write a WAL logs (:meth:`TransducerV3Hooks.
+#: field_writes_for`) as text, and those it logs as ``True`` or ``False``.
+_WAL_WRITE_TEXTS = ("dom_id", "selector", "container", "label")
+_WAL_WRITE_FLAGS = ("in_form", "on_record", "off_record", "named", "seen", "ambiguous")
+
+
+def _wal_write_known(fw: Any) -> bool:
+    """``fw`` is a write as a WAL logs one (:meth:`TransducerV3Hooks.
+    field_writes_for`): a map whose field key is text, never empty, whose
+    value is text, and each other property of it logged (an older writer
+    left some out) in its own shape: a control, form or label as text, a
+    flag as ``True`` or ``False``, a seq as an index. One logged in no shape
+    it should be (``"value": null``, ``"in_form": []``, ``"off_record":
+    "no"``) is a write not known: never read as a value of nothing, nor a
+    write outside the form or off the record, which no check reads."""
+    if not isinstance(fw, Mapping):
+        return False
+    key = fw.get("field_key")
+    return (
+        isinstance(key, str)
+        and bool(key.strip())
+        and isinstance(fw.get("value"), str)
+        and all(k not in fw or isinstance(fw[k], str) for k in _WAL_WRITE_TEXTS)
+        and all(k not in fw or isinstance(fw[k], bool) for k in _WAL_WRITE_FLAGS)
+        and ("executed_seq" not in fw or _is_index(fw["executed_seq"]))
+    )
+
+
 def _is_locator(row: Any, size: int) -> bool:
     """``row`` is a list of ``size`` naming a saved write as a WAL logs one:
     its commit (:func:`_is_index`, never below ``0``), then its control's
@@ -1831,7 +1859,10 @@ def _pins_in(text: str, pins: Mapping[str, str]) -> tuple[frozenset[str], bool]:
     """The keys of ``pins`` whose value ``text`` shows whole, and whether it
     shows a pinned field's own label with another value (``Name: Echo Co``
     for ``Delta Co``) anywhere: what :func:`_shows_pins` reads of one part
-    of a record's text."""
+    of a record's text. A value it shows holding what the reader writes
+    into a text (``{"Memo": "Beta\\u0000B"}``) is shown as none
+    (:func:`_marked_closed`), never parted at the mark into a pin."""
+    text = _marked_closed(text)
     if not _norm_text(text):
         return frozenset(), False
     values = field_values_only(text, pins, lambda v, p: _is_pin(v, str(p)))
@@ -5423,13 +5454,14 @@ class TransducerV3Hooks:
                 if isinstance(control, Mapping)
                 else None
             )
-            # One logged as no map (``["#save"]``), or a ``raw_action`` read
-            # in its place that is none (``[]``), is a control not known,
-            # never read as none submitted.
+            # One logged as no map (``["#save"]``, or ``null`` logged in its
+            # place: an older writer left the key out), or a ``raw_action``
+            # read in its place that is none (``[]``), is a control not
+            # known, never read as none submitted.
             raw = summary.get("raw_action")
             if (
                 (submit is not None and None in submit)
-                or (control is not None and submit is None)
+                or ("submit_control" in summary and submit is None)
                 or (
                     control is None and raw is not None and not isinstance(raw, Mapping)
                 )
@@ -5440,26 +5472,19 @@ class TransducerV3Hooks:
                 if isinstance(control, Mapping)
                 else _submit_control(logged)
             )
-            # Writes logged as no list (``17``), or one that is no map or
-            # whose key is no text (``[]``, ``0``, ``None``, ``" "``), are
+            # Writes logged as no list (``17``, or ``null`` logged in their
+            # place: an older writer left the key out), or one in no shape
+            # a write is logged in (:func:`_wal_write_known`: a key that is
+            # no text, a ``null`` value, ``in_form`` logged as ``[]``), are
             # writes not known: every write contradicted, never one skipped
             # as nothing logged, nor a ``TypeError``.
-            writes = summary.get("field_writes")
-            if writes is not None and not isinstance(writes, list):
+            writes = summary.get("field_writes", [])
+            if not isinstance(writes, list):
                 bad, writes = True, []
-            for fw in writes or []:
-                key = fw.get("field_key") if isinstance(fw, Mapping) else None
-                if not (isinstance(key, str) and key.strip()):
+            for fw in writes:
+                if not _wal_write_known(fw):
                     bad = True
                     continue
-                # A write's control, form, value or label logged as no
-                # text is one not known (:func:`_wal_place`): every write
-                # contradicted, never a place read off its ``str``.
-                if any(
-                    _wal_place(fw.get(k)) is None
-                    for k in ("dom_id", "selector", "container", "value", "label")
-                ):
-                    bad = True
                 seq = (
                     _int(fw["executed_seq"])
                     if "executed_seq" in fw
@@ -5640,17 +5665,21 @@ class TransducerV3Hooks:
         # no field nor value known: it stands against every write in its
         # place (every place, when that is no text too), never as a field
         # named ``"None"`` no write is.
-        legacy: list[tuple[str, str, str, int]] = []
-        unknown: list[str] = []
+        # Each row once, however many times it is logged: no copy of one
+        # stands against every write again (``[null, "#form", "Pending"]``
+        # logged once for each write restores one marker for each, never
+        # one for each write for each copy).
+        legacy: dict[tuple[str, str, str, int], None] = {}
+        unknown: dict[str, None] = {}
         for f in listed(
             "reopened_fields",
             lambda f: isinstance(f, (list, tuple)) and len(f) in (3, 4),
         )[0]:
             place = _wal_place(f[1]) or ""
             if isinstance(f[0], str) and isinstance(f[2], str):
-                legacy.append((f[0], place, f[2], 0))
+                legacy[f[0], place, f[2], 0] = None
             else:
-                unknown.append(place)
+                unknown[place] = None
         ep.reopened_fields += legacy
         live = [
             w for w in ep.writes if not w.superseded and w.in_form and w.value.strip()
