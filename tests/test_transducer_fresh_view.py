@@ -16804,8 +16804,9 @@ def test_r70_a_history_heading_holds_every_row_of_its_block(via: str) -> None:
     ("text", "verified"),
     [
         ("Ref: Beta\nHistory\n"
-         '  {"ID":"Old1"}\n  Audit log:\n    {"ID":"Old2","Mode":"Active",'
-         '"Zone":"Copper7"}\n{"ID":"A","Mode":"Active"}\n{"ID":"B","Zone":"Copper7"}',
+         '  {"ID":"Old1"}\n  Audit log:\n    {"ID":"Old2"}\n    {"ID":"Old3",'
+         '"Mode":"Active","Zone":"Copper7"}\n{"ID":"A","Mode":"Active"}\n'
+         '{"ID":"B","Zone":"Copper7"}',
          False),
         ("Ref: Beta\nHistory\n"
          '  {"ID":"Old1"}\n  {"ID":"Old2"}\n'
@@ -16985,3 +16986,29 @@ def test_r70_the_whole_response_owns_a_field_on_every_record() -> None:
     assert not _r44_ok(obs, split)
     assert _r44_ok(obs, '{"ID":"A","Ref":"Beta","Status":"Active"}\n{"ID":"B"}')
     assert _r44_ok(obs, '{"ID":"A","Ref":"Beta","Billing Status":"Active"}\n{"ID":"B"}')
+
+
+@pytest.mark.parametrize(
+    ("second", "verified"),
+    [("ID: B | Ref: Beta", False), ("ID: A | Ref: Beta", True), ("Ref: Beta", True)],
+)
+@pytest.mark.parametrize("first_by", ["control", "text"])
+def test_r70_a_reopened_form_never_pools_two_record_ids(
+    second: str, verified: bool, first_by: str
+) -> None:
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r69_run(f"r70-ctl-{first_by}-{second}", prompt, fields)
+    if first_by == "control":
+        _r69_view(tr, task, "ID: A | Ref: Beta", [fields[0]])
+        _r69_view(
+            tr,
+            task,
+            second.replace("|", "| Zone: Copper7 |", 1)
+            if "ID" in second
+            else f"{second}\nZone: Copper7",
+        )
+    else:
+        _r69_view(tr, task, "ID: A | Ref: Beta | Mode: Active")
+        _r69_view(tr, task, second, [fields[1]])
+    assert (_claim(tr, state) == "VERIFIED") is verified

@@ -576,7 +576,7 @@ def _value_in_text(
     ob: CompiledFieldObligation,
     text: str,
     written: Sequence[CompiledFieldObligation] = (),
-    full: str | None = None,
+    owned: bool = False,
 ) -> bool:
     """True only when ``text`` proves the value (the shared strict matcher).
 
@@ -589,16 +589,16 @@ def _value_in_text(
     :func:`_value_located`. ``written`` are the instruction's other
     obligations, whose writes never prove a fallback identity
     (:func:`_identity_proven`), nor a write of another label
-    (:func:`_write_value_proven`). ``text`` may be one record of ``full``,
-    the whole read-back (:func:`~openadapt.transducer_fields.json_records`):
-    a field ``full`` shows under a write's own label owns it on every
-    record of it.
+    (:func:`_write_value_proven`). ``text`` may be one record of the whole
+    read-back (:func:`~openadapt.transducer_fields.json_records`); ``owned``
+    says the whole read-back shows a write's own label, which then owns it
+    on every record of it (:func:`_shows_own_label`).
     """
 
     if not ob.expected_value:
         return False
     if ob.kind == "write":
-        return _write_value_proven(ob, text, written, full)
+        return _write_value_proven(ob, text, written, owned)
     if ob.kind == "record_identity":
         return _identity_proven(ob, text, written)
     if ob.kind == "identifier" and _other_ids_with_prefix(ob, text):
@@ -757,7 +757,7 @@ def _write_value_proven(
     ob: CompiledFieldObligation,
     text: str,
     written: Sequence[CompiledFieldObligation] = (),
-    full: str | None = None,
+    owned: bool = False,
 ) -> bool:
     """A written value is proven by the read-back's field for its label.
 
@@ -773,8 +773,8 @@ def _write_value_proven(
     One field proves one write: a field under another write's own label
     (``written``: ``Shipping Status`` beside ``Billing Status``) is that
     write's, never the shared-word fallback of this one, and once the whole
-    read-back ``full`` (of which ``text`` is one record) shows this write's
-    own label, only its own label proves it on any record of it, as the
+    read-back (of which ``text`` is one record) shows this write's own label
+    (``owned``), only its own label proves it on any record of it, as the
     whole read-back owns the fields: record A's ``Shipping Status`` never
     stands in for the ``Billing Status`` record B shows.
     """
@@ -817,17 +817,17 @@ def _write_value_proven(
     proven = _bound_write_proven(ob, text, own_units)
     if proven is not None:
         return proven
-    if full is not None and full != text and _shows_own_label(ob, full):
+    if owned:
         return False  # the whole read-back shows it under its own label
     # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
     # against ``Weight (Mg): 5``, whichever comes first, and so does an empty
     # one (``Zone<tab>| Rack: x`` shows ``Zone`` empty). A field another
     # write owns by its own label is never this one's.
-    owned = [o for o in written if o is not ob and o.kind == "write"]
+    rivals = [o for o in written if o is not ob and o.kind == "write"]
     by_label: dict[str, list[str]] = {}
     for label, value in lines:
         if _write_field(ob, label) and not any(
-            _own_write_label(o, label) for o in owned
+            _own_write_label(o, label) for o in rivals
         ):
             by_label.setdefault(unit_label_key(label), []).append(value)
     for values in by_label.values():
@@ -1633,16 +1633,24 @@ def diff_readback_against_obligations(
     # "Ready"}``), while what any record shows still stands against it.
     identities = [o for o in required if o.kind == "record_identity"]
 
+    # Which writes the whole read-back shows under their own label, read
+    # once: each is then proven on a record by that label alone.
+    records = json_records(text)
+    owned = (
+        {id(o) for o in required if o.kind == "write" and _shows_own_label(o, text)}
+        if len(records) > 1
+        else set()
+    )
+
     def shown(record: str) -> tuple[bool, int]:
         return all(_value_in_text(o, record, writes) for o in identities), sum(
-            _value_in_text(o, record, writes, full=text) for o in required
+            _value_in_text(o, record, writes, id(o) in owned) for o in required
         )
 
-    records = json_records(text)
     own = max(records, key=shown) if len(records) > 1 else text
     for ob in required:
         if _value_in_text(ob, text, writes) and (
-            own == text or _value_in_text(ob, own, writes, full=text)
+            own == text or _value_in_text(ob, own, writes, id(ob) in owned)
         ):
             ob.status = ObligationStatus.VERIFIED
             ob.observed_value = ob.expected_value

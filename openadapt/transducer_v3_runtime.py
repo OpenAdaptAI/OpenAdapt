@@ -1668,28 +1668,50 @@ def _on_one_record(
     text: str,
     writes: Sequence[SavedWrite],
 ) -> dict[str, frozenset[str]] | None:
-    """The record identity (:func:`~openadapt.transducer_fields.record_ids`)
-    of the one record of ``text`` that reads back every write of ``reads``
-    (:func:`_one_record`), else ``None``; ``None`` too when a saved write
-    already confirmed or read back on an explicitly other record (``ID:
-    A`` then this one's ``ID: B``, :attr:`SavedWrite.record`) is not read
-    back on this one: two screens never pool one record's ``Mode`` with
-    another's ``Zone``, as one screen showing both rows never does. A label
-    a saved write is typed into is a value, never an identity (``Code``)."""
+    """The record identity (:func:`_record_ids_of`) of the one record of
+    ``text`` that reads back every write of ``reads`` (:func:`_one_record`),
+    else ``None``; ``None`` too when that record is explicitly other than
+    one a standing write was confirmed or read back on
+    (:func:`_other_record`): two screens never pool one record's ``Mode``
+    with another's ``Zone``, as one screen showing both rows never does."""
     record = _one_record(reads, text, _standing(writes))
     if record is None:
         return None
-    typed = {_norm_label(_write_label(w)) for w in writes}
-    ids = {k: v for k, v in record_ids(record).items() if k not in typed}
+    ids = _record_ids_of(record, writes)
     mine = {id(w) for w, _siblings in reads}
-    for w, siblings in _standing(writes):
-        if id(w) in mine or not (w.confirmed or w.read_back) or not w.record:
-            continue
-        if any(k in ids and not v & ids[k] for k, v in w.record.items()) and not (
-            _read_back_own(w, record, siblings)
-        ):
-            return None
+    if _other_record(
+        ids, writes, lambda w, sib: id(w) in mine or _read_back_own(w, record, sib)
+    ):
+        return None
     return ids
+
+
+def _record_ids_of(
+    text: str, writes: Sequence[SavedWrite]
+) -> dict[str, frozenset[str]]:
+    """The record identity ``text`` shows (:func:`~openadapt.
+    transducer_fields.record_ids`: ``ID: A``), but under a label a saved
+    write is typed into, which is a value, never an identity (``Code``)."""
+    typed = {_norm_label(_write_label(w)) for w in writes}
+    return {k: v for k, v in record_ids(text).items() if k not in typed}
+
+
+def _other_record(
+    ids: Mapping[str, frozenset[str]],
+    writes: Sequence[SavedWrite],
+    again: Callable[[SavedWrite, set[str]], bool],
+) -> bool:
+    """A standing write confirmed or read back on a record (its
+    :attr:`SavedWrite.record`) that shows an identity label of ``ids`` with
+    no value in common (``ID: A`` against this ``ID: B``), and that this
+    record does not show ``again`` (read back or reopened here too): this is
+    another record, and what it shows never joins what that one showed."""
+    return any(
+        (w.confirmed or w.read_back)
+        and any(k in ids and not v & ids[k] for k, v in w.record.items())
+        and not again(w, siblings)
+        for w, siblings in _standing(writes)
+    )
 
 
 def _standing(writes: Sequence[SavedWrite]) -> list[tuple[SavedWrite, set[str]]]:
@@ -4536,6 +4558,26 @@ class TransducerV3Hooks:
         # The writes this screen's text alone confirms, each with its
         # siblings' labels: confirmed together below, or none.
         by_text: list[tuple[SavedWrite, set[str]]] = []
+
+        @functools.cache
+        def screen_ids() -> dict[str, frozenset[str]]:
+            # The record identity this screen's text shows, read once: none
+            # when it holds two JSON records or more (which is the form's
+            # is not known).
+            if len(json_records(raw_text)) > 1:
+                return {}
+            return _record_ids_of(raw_text, ep.writes)
+
+        def reopened_here(o: SavedWrite, sib: set[str]) -> bool:
+            # Shown again on this screen: its own control holds its value,
+            # or the text its own field.
+            mine = shows.get(id(o), set())
+            return (
+                bool(mine)
+                and all(_value_is(v, o.value, _unit_source(o)) for v in mine)
+                or _read_back_own(o, raw_text, sib)
+            )
+
         for w in ep.writes:
             if w.superseded or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
@@ -4614,8 +4656,15 @@ class TransducerV3Hooks:
                 # The field itself is on screen in a reopened form: only an exact
                 # match there confirms it, and a different value there is never
                 # overruled by page text elsewhere. Another form's or another
-                # field's control never confirms it.
-                w.confirmed = bool(shown)
+                # field's control never confirms it, nor a form of a record
+                # explicitly other than the one a write it joins was confirmed
+                # on (``ID: B`` after ``ID: A``: :func:`_other_record`).
+                here = screen_ids() if shown else {}
+                w.confirmed = bool(shown) and not _other_record(
+                    here, ep.writes, reopened_here
+                )
+                if w.confirmed:
+                    w.record = here or w.record
             elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(
                 w, raw_text, siblings
             ):
