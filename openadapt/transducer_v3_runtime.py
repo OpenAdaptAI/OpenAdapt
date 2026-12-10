@@ -1138,9 +1138,13 @@ def _text_fields(
     reads it. An array's element showing a field a reopened control of the
     record shows (``controls``, remembered or on this screen: ``Dose``
     beside ``[{"Dose": "9"}]``) stands against it too, as a saved write's
-    own control does (:func:`_contradicts`)."""
+    own control does (:func:`_contradicts`), one under a shorter or longer
+    label that names the same field (``Status`` beside ``[{"Order Status":
+    "Failed"}]``) in the obligation's own form alone
+    (:func:`_obligation_controlled`)."""
     exact = {_norm_label(ob.label) for ob in ep.obligations}
-    controlled = _control_labels(ep.reopened_fields, controls)
+    fields = [*ep.reopened_fields, *controls]
+    scopes = [_obligation_scope(ob, ep) for ob in ep.obligations]
     writes = [ob for ob in ep.obligations if ob.kind == "write"]
     shorter = {
         label
@@ -1159,16 +1163,133 @@ def _text_fields(
         for label in exact | shorter
         if label
         for shown, v in _field_entries(
-            _record_now(text, label), label, nested=True, control=label in controlled
+            _record_now(text, label),
+            label,
+            nested=True,
+            control=any(
+                _obligation_controlled(label, fields, scope) for scope in scopes
+            ),
         )
     ]
 
 
-def _control_labels(*fields: Iterable[tuple[str, str, str, int]]) -> set[str]:
-    """The labels (:func:`_norm_label`) each remembered or shown field of
-    ``fields`` that a reopened control showed holds, never the record's
-    text's (:data:`_TEXT`)."""
-    return {_norm_label(f[0]) for group in fields for f in group if f[1] != _TEXT}
+def _controls_show(
+    label: str,
+    forms: Collection[str],
+    fields: Iterable[tuple[str, str, str, int]],
+    names: Callable[[str], bool],
+) -> bool:
+    """A reopened control of the record, one of ``fields`` (remembered or on
+    this screen, never the record's text's, :data:`_TEXT`), shows the field
+    ``label`` reads: under ``label``, or under a label either holds all the
+    words of (``Status`` for ``Order Status``, ``Order Status`` for
+    ``Status``) that ``names`` the same field (labels as :func:`_norm_label`
+    reads them), in one of ``forms`` (any, with none) or reporting no form:
+    form B's ``Dose`` says nothing of form A's. An array's element showing
+    that field then stands against it (:func:`_field_entries`)."""
+    words = set(_norm_label(label).split())
+    if not words:
+        return False
+    for shown, place, _value, _view in fields:
+        if place == _TEXT or (forms and place and place not in forms):
+            continue
+        own_label = _norm_label(shown)
+        own = set(own_label.split())
+        if own and (own <= words or words <= own) and names(own_label):
+            return True
+    return False
+
+
+def _saved_forms(typed: Sequence[SavedWrite], ep: V3EpisodeState) -> set[str]:
+    """The forms the saved writes to one field (``typed``) went to, the one
+    scope every reader of that field's controls takes: none when a Save two
+    forms share saved one of them (it may be in either), else theirs, else
+    the form the latest save submitted when nothing was typed into it."""
+    if any(w.ambiguous for w in typed):
+        return set()
+    if typed:
+        return {w.container for w in typed if w.container}
+    return {ep.submitted_form} if ep.submitted_form else set()
+
+
+def _latest_forms(ep: V3EpisodeState) -> set[str]:
+    """The forms the latest save's writes went to, each known; none when one
+    reports no form or a Save two forms share saved it."""
+    saved = [w for w in ep.writes if w.in_form and not w.superseded]
+    latest = max((w.commit_index for w in saved), default=None)
+    last = [w for w in saved if w.commit_index == latest]
+    if any(w.ambiguous or not w.container for w in last):
+        return set()
+    return {w.container for w in last}
+
+
+def _obligation_scope(
+    ob: CompiledFieldObligation, ep: V3EpisodeState
+) -> tuple[Callable[[str], bool], set[str]]:
+    """Which labels (:func:`_norm_label`) name the obligation ``ob``'s
+    field, and the forms a reopened control of it is read in, for an
+    array's element to stand against it (:func:`_controls_show`). A label
+    names it when it is its own, or one that names it (:func:`~openadapt.
+    transducer_obligations.label_names_obligation`) and is no other
+    obligation's own label (``Order``, beside ``Order Status``). The forms
+    are those of its saved writes (:func:`_saved_forms`), or, with nothing
+    typed into it and a Save that reports no form, those the latest save's
+    writes went to (:func:`_latest_forms`): form B's ``Dose`` never makes
+    an array's ``Dose`` stand against a save of form A's ``Comment``. Read
+    once for each obligation, never again for each label or control."""
+    exact = _norm_label(ob.label)
+    others = {_norm_label(o.label) for o in ep.obligations if o is not ob}
+
+    def names(label: str) -> bool:
+        return label == exact or (
+            bool(label) and label not in others and label_names_obligation(ob, label)
+        )
+
+    typed = [
+        w
+        for w in ep.writes
+        if w.in_form and not w.superseded and names(_norm_label(_write_label(w)))
+    ]
+    forms = _saved_forms(typed, ep)
+    if not forms and not typed:
+        forms = _latest_forms(ep)
+    return names, forms
+
+
+def _obligation_controlled(
+    label: str,
+    fields: Iterable[tuple[str, str, str, int]],
+    scope: tuple[Callable[[str], bool], set[str]],
+) -> bool:
+    """``label``, read on the record's text, names an obligation's field and
+    a reopened control of ``fields`` shows that field in its forms, both by
+    its ``scope`` (:func:`_obligation_scope`, :func:`_controls_show`):
+    ``Status`` beside the text's ``Order Status``, never a ``Dose`` in a
+    form nothing of it was saved in."""
+    names, forms = scope
+    norm = _norm_label(label)
+    return names(norm) and _controls_show(norm, forms, fields, names)
+
+
+def _write_controlled(
+    w: SavedWrite,
+    writes: Sequence[SavedWrite],
+    fields: Iterable[tuple[str, str, str, int]],
+) -> bool:
+    """A reopened control of ``fields`` (remembered or on this screen) shows
+    ``w``'s field (:func:`_controls_show`), in the form it was saved in (any,
+    for one a Save two forms share saved), under its label or a shorter or
+    longer one that is no other saved write's own: an array's element
+    showing it stands against it (``[{"Dose": "9"}]``: :func:`_contradicts`),
+    a write named in the instruction or not."""
+    own = _norm_label(_write_label(w))
+    others = {
+        _norm_label(_write_label(o))
+        for o in writes
+        if o is not w and o.in_form and not o.superseded
+    } - {own}
+    forms = set() if w.ambiguous or not w.container else {w.container}
+    return _controls_show(own, forms, fields, lambda c: c == own or c not in others)
 
 
 def _text_read_again(
@@ -1447,19 +1568,63 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     return _whole_token(value, _norm_text(rest))
 
 
-def _one_record(reads: Sequence[tuple[SavedWrite, Collection[str]]], text: str) -> bool:
+def _one_record(
+    reads: Sequence[tuple[SavedWrite, Collection[str]]],
+    text: str,
+    others: Sequence[tuple[SavedWrite, Collection[str]]] = (),
+) -> bool:
     """One JSON record of ``text`` alone, with the text no record holds
     (:func:`~openadapt.transducer_fields.json_records`), reads back every
     write of ``reads``, each with its siblings' labels (:func:`_read_back_in`):
     ``{"ID": "A01", "Ref": "Beta", "Mode": "Active"}`` then ``{"ID": "B02",
     "Ref": "Beta", "Zone": "Copper7"}`` reads back ``Mode`` and ``Zone``
-    each, never both on one record. A text of fewer than two records is
-    that one."""
+    each, never both on one record. So does every saved write of ``others``
+    (one confirmed already, by an earlier view or its own control) whose own
+    field ``text`` shows: the record that reads back ``Zone`` must show
+    ``Mode`` too. A write whose own field ``text`` shows anywhere
+    (:func:`_located`) reads back on that record by its own field alone
+    (:func:`_read_back_own`), never by another field's value there
+    (``"Mode": "Active"`` for a ``Zone`` that another record shows). A text
+    of fewer than two records is that one."""
     records = json_records(text)
-    return len(records) < 2 or any(
-        all(_read_back_in(w, record, siblings) for w, siblings in reads)
+    if len(records) < 2:
+        return True
+    mine = {id(w) for w, _siblings in reads}
+    stands = [(w, siblings, _located(w, text, siblings)) for w, siblings in reads]
+    stands += [
+        (w, siblings, True)
+        for w, siblings in others
+        if id(w) not in mine and _located(w, text, siblings)
+    ]
+    return any(
+        all(
+            (_read_back_own if located else _read_back_in)(w, record, siblings)
+            for w, siblings, located in stands
+        )
         for record in records
     )
+
+
+def _standing(writes: Sequence[SavedWrite]) -> list[tuple[SavedWrite, set[str]]]:
+    """Each saved write that stands on the record, with its siblings'
+    labels (:func:`_sibling_labels`): typed into a saved form, not
+    superseded, not saved on another record nor by a Save two forms share,
+    not contradicted, confirmed or not. Every one whose own field a text
+    shows stands in its one-record check (:func:`_one_record`)."""
+    return [
+        (w, _sibling_labels(w, writes))
+        for w in writes
+        if w.in_form
+        and w.value.strip()
+        and not (w.superseded or w.off_record or w.ambiguous or w.contradicted)
+    ]
+
+
+def _located(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
+    """``text`` shows ``w``'s own field, by its label (:func:`_own_entries`),
+    whatever value it holds."""
+    label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
+    return bool(label and _own_entries(text, label, siblings))
 
 
 def _read_back_own(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
@@ -4324,7 +4489,8 @@ class TransducerV3Hooks:
                     _unit_source(w),
                     _squash(w.value),
                     siblings,
-                    control=bool(shown),
+                    control=bool(shown)
+                    or _write_controlled(w, ep.writes, ep.reopened_fields),
                 )
             ):
                 # Its own control, reopened, shows another value, or the
@@ -4368,7 +4534,7 @@ class TransducerV3Hooks:
                 by_text.append((w, siblings))
         # Every write its text alone shows, on one JSON record of it, never
         # one record's ``Mode`` and another's ``Zone`` (:func:`_one_record`).
-        if by_text and _one_record(by_text, raw_text):
+        if by_text and _one_record(by_text, raw_text, _standing(ep.writes)):
             for w, _siblings in by_text:
                 w.confirmed = True
         self._persist_reopened(state, ep)
@@ -4509,7 +4675,7 @@ class TransducerV3Hooks:
         ]
         # Read back on one JSON record of it, every one, or none is
         # (:func:`_one_record`), as :meth:`mark_read_back` reads them.
-        if reads and _one_record(reads, readback_text):
+        if reads and _one_record(reads, readback_text, _standing(writes)):
             read = {id(w) for w, _siblings in reads}
             unseen = [w for w in unseen if id(w) not in read]
         return unknown + unseen
@@ -4568,7 +4734,12 @@ class TransducerV3Hooks:
             # Each write's own field read on the read-back as shown, its own
             # label never a history heading (``Previous Balance:`` then ``
             # 9``: :func:`_record_now`), as :func:`_read_back_in` reads it.
-            if _contradicts(readback_text, _unit_source(w), w.value, siblings):
+            # A reopened control of it, remembered, makes an array's element
+            # showing its field stand against it (:func:`_write_controlled`).
+            control = _write_controlled(w, ep.writes, ep.reopened_fields)
+            if _contradicts(
+                readback_text, _unit_source(w), w.value, siblings, control=control
+            ):
                 # The record shows its own field with another value (``Notes:
                 # Rejected``): that is saved now, whatever scope the read-back
                 # names and whatever an earlier screen confirmed.
@@ -4585,7 +4756,7 @@ class TransducerV3Hooks:
         # Read back: by a pinned record's read-back, as saved; by any, as no
         # longer contradicted; every write on one JSON record of it, never
         # each on its own (:func:`_one_record`).
-        if reads and _one_record(reads, readback_text):
+        if reads and _one_record(reads, readback_text, _standing(ep.writes)):
             for w, _siblings in reads:
                 w.contradicted = False
                 w.read_back = w.read_back or bool(pins)
@@ -4817,19 +4988,14 @@ class TransducerV3Hooks:
         # A later save of another form never scopes a field typed into one:
         # the forms its own writes went to alone do. A control that reports
         # no form is judged wherever it is.
+        # Saved by a Save two forms share: it may be in either form, so it
+        # scopes the field to none (:func:`_saved_forms`).
         typed = [
             w
             for w in ep.writes
             if w.in_form and not w.superseded and names(_write_label(w))
         ]
-        if any(w.ambiguous for w in typed):
-            # Saved by a Save two forms share: it may be in either form, so
-            # it scopes the field to none.
-            forms: set[str] = set()
-        elif typed:
-            forms = {w.container for w in typed if w.container}
-        else:
-            forms = {ep.submitted_form} if ep.submitted_form else set()
+        forms = _saved_forms(typed, ep)
         # Another obligation's field whose label is this one's but for its
         # unit's case (``Weight (mg)`` beside ``Weight (Mg)``) is its own,
         # never this one's, as for a saved write (:func:`_own_entries`).
@@ -4839,8 +5005,12 @@ class TransducerV3Hooks:
             if o is not ob and _unit_case_sibling(o.label, ob.label)
         }
         # An array's element showing the field stands against a reopened
-        # control of it (:func:`_control_labels`), as for a saved write.
-        controlled = exact in _control_labels(ep.reopened_fields)
+        # control of it in its own form, under its label or a shorter or
+        # longer one naming it (:func:`_obligation_controlled`), as for a
+        # saved write.
+        controlled = _obligation_controlled(
+            exact, ep.reopened_fields, _obligation_scope(ob, ep)
+        )
         groups: dict[tuple[str, str], list[tuple[str, str]]] = {
             ("", ""): _own_entries(text, exact, siblings, controlled)
         }

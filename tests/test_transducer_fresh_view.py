@@ -16470,3 +16470,302 @@ def test_r68_an_action_verb_before_a_unicode_lowercase_word_starts_a_clause(
     assert _r58_writes("Check the Alerts box and Open émile the Sync box.") == [
         ("Alerts", "1")
     ]
+
+
+def _r69_run(
+    name: str, instruction: str, fields: list[tuple[str, ...]]
+) -> tuple[SimplexTransducer, Any, dict[str, Any]]:
+    """Save each ``(selector, label, value[, form])`` of ``fields`` on the
+    record with Ref ``Beta``; returns the transducer, its state and its task."""
+    plan = {"fields": [{"selector": f[0], "name": f[1], "value": f[2]} for f in fields],
+            "submit_selector": "#save", "submit_dom_id": ""}  # fmt: skip
+    commit = {"type": "fill_form", "is_commit": True, "raw_action": {"form_plan": plan}}
+    tr = SimplexTransducer(
+        _Agent([commit] + [{"type": "click"}] * 6),
+        pinned={"ref": "Beta"},
+    )
+    task = {**_task(name), "instruction": instruction}
+    save = {"selector": "#save", "tag": "button", "text": "Save", "id": "save"}
+    inputs = [
+        _input(f[0], f[1], "", **({"form": f[3]} if len(f) > 3 else {})) for f in fields
+    ]
+    tr.act(_screen(*inputs, save, text="Ref: Beta"), task)
+    return tr, tr.get_state("r", name), task
+
+
+def _r69_view(
+    tr: SimplexTransducer,
+    task: dict[str, Any],
+    text: str,
+    reopened: list[tuple[str, ...]] = (),  # type: ignore[assignment]
+) -> None:
+    dom = [
+        _input(
+            f[0], f[1], f[2], reopened=True, **({"form": f[3]} if len(f) > 3 else {})
+        )
+        for f in reopened
+    ]
+    dom.append({"selector": "#save", "tag": "button", "text": "Save", "id": "save"})
+    raw = {"dom_elements": dom, "readback_text": text}
+    tr.act({"url": "https://app.test", "raw_observation": raw}, task)
+
+
+R69_MODE_ZONE = (
+    "Open the record with Ref 'Beta' and set Mode to '{mode}' and set Zone"
+    " to '{zone}'. Save it."
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"),
+    [
+        ('{"ID":"A","Ref":"Beta","Mode":"Active"}\n'
+         '{"ID":"B","Ref":"Beta","Zone":"Active"}', False),
+        ('{"ID":"A","Ref":"Beta","Mode":"Active","Zone":"Active"}\n'
+         '{"ID":"B","Ref":"Beta"}', True),
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("via", ["screen", "read_back"])
+def test_r69_one_json_field_never_reads_back_two_writes_of_one_value(
+    text: str, verified: bool, via: str
+) -> None:
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Active")
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Active")]
+    tr, state, task = _r69_run(f"r69-same-{via}-{verified}", prompt, fields)
+    if via == "screen":
+        _r69_view(tr, task, text)
+        assert (_claim(tr, state) == "VERIFIED") is verified
+        return
+    assert (tr._v3.unseen_writes(state, text) == []) is verified
+    tr._v3.mark_read_back(state, text)
+    writes = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert len(writes) == 2 and all(w.read_back is verified for w in writes)
+
+
+R69_TWO_ROWS = (
+    '{"ID":"A","Ref":"Beta","Mode":"Active"}\n{"ID":"B","Ref":"Beta","Zone":"Copper7"}'
+)
+R69_ONE_ROW = '{"ID":"A","Ref":"Beta","Mode":"Active","Zone":"Copper7"}'
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"), [(R69_TWO_ROWS, False), (R69_ONE_ROW, True)]
+)
+def test_r69_an_already_confirmed_write_stands_in_the_one_record_check(
+    text: str, verified: bool
+) -> None:
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r69_run(f"r69-confirmed-{verified}", prompt, fields)
+    _r69_view(tr, task, '{"ID":"A","Ref":"Beta","Mode":"Active"}')
+    _r69_view(tr, task, text)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+    assert (tr._v3.unseen_writes(state, text) == []) is verified
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"), [(R69_TWO_ROWS, False), (R69_ONE_ROW, True)]
+)
+def test_r69_a_control_confirmed_write_stands_in_the_one_record_check(
+    text: str, verified: bool
+) -> None:
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r69_run(f"r69-control-{verified}", prompt, fields)
+    _r69_view(tr, task, text, [("#m", "Mode", "Active")])
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"),
+    [
+        ("Ref: Beta\nPrevious Notes:\nCall at 10:30 RefToken42", False),
+        ("Ref: Beta\nNotes: RefToken42\nPrevious Notes:\nCall at 10:30 x", True),
+    ],
+)
+def test_r69_a_clock_time_below_a_history_label_is_its_value(
+    text: str, verified: bool
+) -> None:
+    from openadapt.transducer_fields import starts_field
+
+    assert not starts_field("Call at 10:30 RefToken42")
+    assert not starts_field("Call at 2026-12-10T08:45 RefToken42")
+    assert starts_field("Room 10: Booked") and starts_field("Call at: 10:30")
+    prompt = "Open the record with Ref 'Beta' and set Notes to 'RefToken42'. Save it."
+    tr, state, task = _r69_run(
+        f"r69-clock-{verified}", prompt, [("#n", "Notes", "RefToken42")]
+    )
+    _r69_view(tr, task, text)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+R69_ORDER_PROMPT = (
+    "Open the record with Ref 'Beta' and set Order Status to 'Ready'. Save it."
+)
+
+
+@pytest.mark.parametrize(
+    ("control", "element", "shown", "verified"),
+    [
+        ("Status", "Order Status", "Failed", False),
+        ("Order Status", "Status", "Failed", False),
+        ("Status", "Order Status", "Ready", True),
+        ("Order Status", "Status", "Ready", True),
+    ],
+)
+def test_r69_an_array_element_stands_against_a_shorter_or_longer_control(
+    control: str, element: str, shown: str, verified: bool
+) -> None:
+    tr, state, task = _r69_run(
+        f"r69-order-{control}-{shown}", R69_ORDER_PROMPT, [("#c", "Comment", "Ready")]
+    )
+    controls = [("#c", "Comment", "Ready"), ("#s", control, "Ready")]
+    _r69_view(tr, task, f'Ref: Beta\n[{{"{element}":"{shown}"}}]', controls)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize(("shown", "verified"), [("9", False), ("5", True)])
+@pytest.mark.parametrize("via", ["screen", "mark_read_back"])
+def test_r69_an_array_element_stands_against_an_extra_write_s_control(
+    shown: str, verified: bool, via: str
+) -> None:
+    prompt = "Open the record with Ref 'Beta' and set Mode to 'Active'. Save it."
+    fields = [("#m", "Mode", "Active"), ("#d", "Dose", "5")]
+    tr, state, task = _r69_run(f"r69-extra-{via}-{shown}", prompt, fields)
+    _r69_view(tr, task, "Ref: Beta", fields)
+    text = f'Ref: Beta\n[{{"Dose":"{shown}"}}]'
+    if via == "screen":
+        _r69_view(tr, task, text)
+    else:
+        tr._v3.mark_read_back(state, text)
+    (dose,) = [w for w in tr._v3.ep(state).writes if w.value == "5"]
+    assert dose.contradicted is not verified
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize("other", [[], [("#o", "Dose", "5", "b")]])
+def test_r69_a_control_on_an_unrelated_form_never_scopes_an_array_element(
+    other: list[tuple[str, ...]],
+) -> None:
+    tr, state, task = _r69_run(
+        f"r69-form-{len(other)}", R66_PROMPT, [("#c", "Comment", "5", "a")]
+    )
+    controls = [("#c", "Comment", "5", "a"), *other]
+    _r69_view(tr, task, 'Ref: Beta\n[{"Dose":"9"}]', controls)
+    assert _claim(tr, state) == "VERIFIED"
+
+
+def test_r69_a_dropped_record_takes_its_history_heading_with_it() -> None:
+    from openadapt.transducer_fields import json_records
+
+    text = 'Ref: Beta\nHistory\n{"Dose":"9"}\n{"Ref":"Beta","Dose":"5"}'
+    current = json_records(text)[1]
+    assert "History" not in current and '{"Ref":"Beta","Dose":"5"}' in current
+    assert "History" in json_records(text)[0]
+    assert _r66_verified(text)
+    assert _r66_verified(text.replace("History", "Audit log:\nHistory:"))
+    assert _r66_rejected('Ref: Beta\nHistory\n{"Ref":"Beta","Dose":"5"}\n{"Dose":"9"}')
+
+
+def _r69_line_events(monkeypatch: pytest.MonkeyPatch, run: Any) -> int:
+    """How many lines of :mod:`openadapt.transducer_fields` ``run()`` runs."""
+    import sys
+
+    from openadapt import transducer_fields
+
+    source = transducer_fields.__file__
+    events = [0]
+
+    def trace(frame: Any, event: str, _arg: Any) -> Any:
+        if frame.f_code.co_filename != source:
+            return None
+        if event == "line":
+            events[0] += 1
+        return trace
+
+    sys.settrace(trace)
+    try:
+        run()
+    finally:
+        sys.settrace(None)
+    return events[0]
+
+
+def test_r69_a_single_line_envelope_projects_each_record_in_linear_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from openadapt.transducer_fields import json_records
+
+    def cost(n: int) -> int:
+        text = json.dumps({f"r{i}": {"Code": i} for i in range(n)})
+        return _r69_line_events(monkeypatch, lambda: json_records(text))
+
+    costs = [cost(n) for n in (8, 16, 32)]
+    # n records of n siblings each: doubling n at most quadruples the work
+    # (with slack), never the eightfold of reading every path per sibling.
+    assert costs[1] <= 5 * costs[0] and costs[2] <= 5 * costs[1]
+
+
+def test_r69_possessives_inside_parentheses_read_the_line_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openadapt import transducer_fields
+
+    flat = transducer_fields.flat_parens
+    read = [0]
+
+    def counting(text: str) -> str:
+        read[0] += len(text)
+        return flat(text)
+
+    monkeypatch.setattr(transducer_fields, "flat_parens", counting)
+
+    def cost(n: int) -> tuple[int, int, int]:
+        read[0] = 0
+        note = "'See (" + " ".join(["users' guide"] * n) + ")"
+        assert transducer_fields._open_quotes(note) == {"'"}
+        lines = _r69_line_events(
+            monkeypatch, lambda: transducer_fields._open_quotes(note)
+        )
+        return read[0], len(note), lines
+
+    costs = [cost(n) for n in (4, 8, 16)]
+    # The parentheses are flattened once over the line, never again for
+    # each possessive inside them, and each word ahead is read once.
+    assert all(chars <= 2 * size for chars, size, _l in costs)
+    assert costs[1][2] <= 2 * costs[0][2] + 40 and costs[2][2] <= 2 * costs[1][2] + 40
+
+
+@pytest.mark.parametrize(
+    ("note", "left_open"),
+    [
+        ("'See (the users' guide (v2: x)) Ref:", {"'"}),
+        ("'See (users' guide) more (v2: x) Ref:", set()),
+        ("'See (users' (a) users' (b) guide)", {"'"}),
+        ("'See (x users') (y users') guide", set()),
+        ("'See (users' \"Ref (v2)\": x)", set()),
+        ("'See (users' guide\u2028 Ref: x)", {"'"}),
+        ("'See (users' (:x) guide)", {"'"}),
+        ("'Ref(=x users' (:x)\tCode", set()),
+    ],
+)
+def test_r69_a_possessive_inside_a_note_reads_as_before(
+    note: str, left_open: set[str]
+) -> None:
+    from openadapt.transducer_fields import _open_quotes
+
+    assert _open_quotes(note) == left_open
+
+
+@pytest.mark.parametrize(("dose", "verified"), [("9", False), ("", False), ("5", True)])
+def test_r69_another_form_s_control_still_stands_against_the_field_to_write(
+    dose: str, verified: bool
+) -> None:
+    tr, state, task = _r69_run(
+        f"r69-other-form-{dose}", R66_PROMPT, [("#c", "Comment", "5", "a")]
+    )
+    controls = [("#c", "Comment", "5", "a"), ("#o", "Dose", dose, "b")]
+    _r69_view(tr, task, "Ref: Beta", controls)
+    assert (_claim(tr, state) == "VERIFIED") is verified

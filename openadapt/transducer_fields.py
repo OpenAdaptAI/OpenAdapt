@@ -10,10 +10,11 @@ fields here.
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from datetime import datetime
 
 
@@ -534,32 +535,132 @@ _AFTER_QUOTE = re.compile(r"[^\S\n]+(\S)")
 
 class _LabelScan:
     """A text read for a label ahead of each of its quotes, once: its URIs
-    masked (:func:`mask_uris`) and its notes in parentheses flattened
-    (:func:`flat_parens`) over all of it, and whether a label's end follows
-    each word kept as it is read (:func:`_label_follows`), so a text with
-    many possessives reads each word once."""
+    masked (:func:`mask_uris`), its notes in parentheses flattened once over
+    all of it (:func:`flat_parens`), the pairs each line holds found once
+    for a quote inside a note (:class:`_ParenView`), and whether a label's
+    end follows each word kept as it is read (:func:`_label_follows`), so a
+    text with many possessives, inside notes or not, reads each word once.
+    None of it is read before a quote asks."""
 
     def __init__(self, text: str) -> None:
         self.raw = text
-        self.masked = mask_uris(text)
-        self.text = flat_parens(self.masked)
-        self.memo: dict[int, bool] = {}
+        self.masked = ""
+        self.flat: _ParenView | None = None
+        self.lines: _ParenView | None = None
+        # Whether a label's end follows each word, by where the words are
+        # filled up to (:meth:`ahead`): one read once is never read again.
+        self.memos: dict[int, dict[int, bool]] = {}
 
     def ahead(self, i: int) -> tuple[re.Match[str] | None, bool]:
         """What follows the quote at ``i`` (:data:`_AFTER_QUOTE`) and
         whether a label's end does (:func:`_label_follows`), read on its
         line from there. One inside a note in parentheses (``'See (the
         users' guide)``) reads its own line from there alone, that note
-        open there, never flattened as one note around it."""
-        if self.text[i] != _PAREN_FILL:
-            after = _AFTER_QUOTE.match(self.text, i + 1)
+        open there, never flattened as one note around it: as
+        :func:`flat_parens` shows the rest of its line alone, each pair
+        opened after it filled up to an opener no pair closes
+        (:class:`_ParenView`)."""
+        if self.flat is None:
+            self.masked = mask_uris(self.raw)
+            self.flat = _ParenView(flat_parens(self.masked))
+        flat = self.flat
+        if flat.text[i] != _PAREN_FILL:
+            after = _AFTER_QUOTE.match(flat.text, i + 1)
+            memo = self.memos.setdefault(-1, {})
             return after, after is not None and _label_follows(
-                self.text, i + 1, self.memo
+                flat, i + 1, len(flat.text), memo=memo
             )
+        if self.lines is None:
+            self.lines = _ParenView(self.masked, LINE_BREAKS)
         stop = _LINE_BREAK.search(self.masked, i + 1)
-        rest = flat_parens(self.masked[i + 1 : stop.start() if stop else None])
-        after = _AFTER_QUOTE.match(rest)
-        return after, after is not None and _label_follows(rest)
+        end = stop.start() if stop else len(self.masked)
+        limit = min(self.lines.loose_after(i), end)
+        after = _AFTER_QUOTE.match(self.masked, i + 1, end)
+        memo = self.memos.setdefault(limit, {})
+        return after, after is not None and _label_follows(
+            self.lines, i + 1, end, limit, memo
+        )
+
+
+class _ParenView:
+    """A text read from any place on as :func:`flat_parens` shows the rest
+    of its line alone: what each pair of parentheses opened from there
+    holds shown as :data:`_PAREN_FILL`, a closer whose opener is before it
+    kept, and none filled past an opener no pair closes, as one left open
+    keeps :func:`flat_parens` from filling any after it. With no
+    ``breaks``, ``text`` is already as read (:func:`flat_parens` over all
+    of it) and nothing more is filled. The pairs are found once, each
+    opener's closer (a pair never across a character of ``breaks``), and
+    read from wherever a word starts, never a line flattened again for each
+    quote."""
+
+    def __init__(self, text: str, breaks: str = "") -> None:
+        self.text = text
+        self.close: dict[int, int] = {}
+        self.loose: list[int] = []  # each opener no pair closes
+        stack: list[int] = []
+        for i, ch in enumerate(text if breaks else ""):
+            if ch == "(":
+                stack.append(i)
+            elif ch == ")" and stack:
+                self.close[stack.pop()] = i
+            elif ch in breaks:
+                self.loose += stack
+                stack.clear()
+        self.loose = sorted(self.loose + stack)
+        self.opens = sorted(self.close)
+
+    def loose_after(self, at: int) -> int:
+        """Where the first opener no pair closes after ``at`` is, else the
+        text's end: no pair past it is filled when read from ``at``."""
+        k = bisect.bisect_right(self.loose, at)
+        return self.loose[k] if k < len(self.loose) else len(self.text)
+
+    def word(self, at: int, limit: int) -> str:
+        """The text from ``at`` up to its first space, as read from there:
+        each pair of parentheses opened before ``limit`` filled, one place
+        for each character."""
+        out: list[str] = []
+        text, close = self.text, self.close
+        while at < len(text):
+            c = close.get(at) if at < limit else None
+            if c is not None:
+                out.append("(" + _PAREN_FILL * (c - at - 1) + ")")
+                at = c + 1
+                continue
+            if text[at].isspace():
+                break
+            out.append(text[at])
+            at += 1
+        return "".join(out)
+
+    def note(self, at: int, end: int, limit: int) -> int | None:
+        """Where a note in parentheses at ``at`` ends (:data:`_LABEL_NOTE`),
+        read from there: a filled pair's closer, else one read as shown;
+        else ``None``."""
+        c = self.close.get(at) if at < limit else None
+        if c is not None:
+            return c + 1
+        m = _LABEL_NOTE.match(self.text, at, end)
+        return m.end() if m else None
+
+    def closer(self, at: int, end: int, limit: int, a: str, b: str) -> int:
+        """Where the first ``a``, ``b``, line break or masked URI from
+        ``at`` is, read from there (none inside a pair of parentheses
+        filled up to ``limit``), when it is ``b``; else ``-1``."""
+        stops = re.compile(f"[{re.escape(a + b)}\n{URI_MASK}]")
+        opens, bound = self.opens, min(limit, end)
+        k = bisect.bisect_left(opens, at)
+        while at < end:
+            o = opens[k] if k < len(opens) and opens[k] < bound else end
+            m = stops.search(self.text, at, o)
+            if m:
+                return m.start() if m.group() == b else -1
+            if o >= end:
+                break
+            at = self.close[o] + 1
+            k = bisect.bisect_left(opens, at, k)
+        return -1
 
 
 def _possessive(scan: _LabelScan, i: int, words: bool) -> bool:
@@ -599,34 +700,43 @@ _LABEL_END = re.compile(r"\t|[^\S\n]*[:=]")
 _LABEL_GAP = re.compile(r"[^\S\n]+")
 
 
-def _label_follows(text: str, at: int = 0, memo: dict[int, bool] | None = None) -> bool:
-    """``text`` from ``at``, what follows a quote on its line (read on
-    :func:`flat_parens`), is space and then a field's label before its
-    separator (``'tag' Ref:``, ``'tag' Customer Ref =``, ``'tag' Ref<tab>x``,
-    ``'Settings' Customer Order (Local) Reference Code:``): words and
-    symbols in any mix, apart or side by side (``# Units``, ``%Complete``,
-    ``Ref #1``, ``\u2605 \u2606``), notes in parentheses among them past
-    the first, or anything but a quote or line break in one pair of quotes
-    (``\u201c% Complete\u201d``, ``"Ref #"``), as :func:`_label_shown`
-    reads a label, none inside a masked URI. Read word by word, each
-    character once, never by a pattern that may try a text's words many
-    ways: it takes as long as the line is, however it ends. ``memo`` keeps
-    whether a label's end follows each word past the first, by where it
-    starts, for every lookahead on one text (:class:`_LabelScan`): a word
-    read once is never read again."""
+def _label_follows(
+    view: _ParenView,
+    at: int,
+    end: int,
+    limit: int = 0,
+    memo: dict[int, bool] | None = None,
+) -> bool:
+    """``view``'s text from ``at`` up to ``end``, what follows a quote on
+    its line (read as :class:`_ParenView` shows it from there, as
+    :func:`flat_parens` would), is space and then a field's label before
+    its separator (``'tag' Ref:``, ``'tag' Customer Ref =``, ``'tag'
+    Ref<tab>x``, ``'Settings' Customer Order (Local) Reference Code:``):
+    words and symbols in any mix, apart or side by side (``# Units``,
+    ``%Complete``, ``Ref #1``, ``\u2605 \u2606``), notes in parentheses
+    among them past the first, or anything but a quote or line break in one
+    pair of quotes (``\u201c% Complete\u201d``, ``"Ref #"``), as
+    :func:`_label_shown` reads a label, none inside a masked URI. Read word
+    by word, each character once, never by a pattern that may try a text's
+    words many ways: it takes as long as the line is, however it ends.
+    Each pair of parentheses opened before ``limit`` is filled. ``memo``
+    keeps whether a label's end follows each word past the first, by where
+    it starts, for every lookahead on one text filled up to one ``limit``
+    (:class:`_LabelScan`): a word reads the same from wherever such a
+    lookahead started, so one read once is never read again."""
     memo = {} if memo is None else memo
-    gap = _LABEL_GAP.match(text, at)
+    text = view.text
+    gap = _LABEL_GAP.match(text, at, end)
     if gap is None:
         return False
     at = gap.end()
     for a, b in _LABEL_QUOTE_PAIRS:
-        if not text.startswith(a, at):
+        if not text.startswith(a, at, end):
             continue
         # The first quote, line break or masked URI after it, which must be
         # its closer: read up to there alone.
-        stop = re.compile(f"[{re.escape(a + b)}\n{URI_MASK}]").search(text, at + 1)
-        close = stop.start() if stop and stop.group() == b else -1
-        if close > at + 1 and _LABEL_END.match(text, close + 1):
+        close = view.closer(at + 1, end, limit, a, b)
+        if close > at + 1 and _LABEL_END.match(text, close + 1, end):
             return True
     first = True
     seen: list[int] = []  # where each word past the first read starts
@@ -638,17 +748,24 @@ def _label_follows(text: str, at: int = 0, memo: dict[int, bool] | None = None) 
         if not first:
             seen.append(at)
         # One word of it: symbols, a word, or symbols and then a word
-        # (``%Complete``); past the first, a note in parentheses too.
-        symbols = _LABEL_SYMBOLS.match(text, at)
-        end = symbols.end() if symbols else at
-        word = _LABEL_TOKEN.match(text, end)
-        end = word.end() if word else end
-        note = None if first else _LABEL_NOTE.match(text, at)
-        ends = [e for e in (end, note.end() if note else at) if e > at]
-        if any(_LABEL_END.match(text, e) for e in ends):
+        # (``%Complete``); past the first, a note in parentheses too. Up to
+        # where it ends, what follows is as shown (a space, a separator, an
+        # opener's ``(``), but the inside of a note it opens.
+        word = view.word(at, limit)
+        symbols = _LABEL_SYMBOLS.match(word)
+        size = symbols.end() if symbols else 0
+        token = _LABEL_TOKEN.match(word, size)
+        size = token.end() if token else size
+        note = None if first else view.note(at, end, limit)
+        ends = [
+            e
+            for e in (at + size, note)
+            if e is not None and e > at and word[e - at : e - at + 1] != _PAREN_FILL
+        ]
+        if any(_LABEL_END.match(text, e, end) for e in ends):
             found = True
             break
-        gap = next((g for e in ends if (g := _LABEL_GAP.match(text, e))), None)
+        gap = next((g for e in ends if (g := _LABEL_GAP.match(text, e, end))), None)
         if gap is None:
             break
         at, first = gap.end(), False
@@ -1284,34 +1401,65 @@ def _record_paths(
 
 
 def _project(
-    pairs: _Pairs, keep: set[tuple[int, ...]], found: set[tuple[int, ...]]
+    pairs: _Pairs,
+    keep: set[tuple[int, ...]],
+    holds: set[tuple[int, ...]],
+    at: tuple[int, ...] = (),
 ) -> _Pairs:
-    """``pairs``, a JSON object's, with only the records at ``keep`` of
-    those at ``found`` (:func:`_record_paths`): each object on the way down
-    to a kept one keeps its own scalars and the one key on that way, never
-    another record, nor any object that holds one, key, scalars and all
-    (``{"a": {"Ref": "Beta", "r": {...}, "s": {...}}, "b": {...}}`` keeps
-    no ``Ref`` for ``b``); what holds no record (a history key's object)
-    stays."""
-    if () in keep:
+    """``pairs``, a JSON object's at ``at``, with only the records at
+    ``keep`` of those :func:`_record_paths` found, ``holds`` every place
+    on the way down to one of them, itself too (:func:`_holding`): each
+    object on the way down to a kept one keeps its own scalars and the one
+    key on that way, never another record, nor any object that holds one,
+    key, scalars and all (``{"a": {"Ref": "Beta", "r": {...}, "s":
+    {...}}, "b": {...}}`` keeps no ``Ref`` for ``b``); what holds no record
+    (a history key's object) stays. ``keep`` is read as the places on the
+    way down to it too, once, so each key is judged by a look-up, never by
+    reading every record's place again."""
+    return _projected(pairs, keep, _holding(keep), holds, at)
+
+
+def _holding(paths: Iterable[tuple[int, ...]]) -> set[tuple[int, ...]]:
+    """Every place on the way down to each of ``paths``, each of them too:
+    whether a key holds one of them is one look-up."""
+    out: set[tuple[int, ...]] = set()
+    for path in paths:
+        at: tuple[int, ...] = ()
+        out.add(at)
+        for i in path:
+            at = (*at, i)
+            out.add(at)
+    return out
+
+
+def _projected(
+    pairs: _Pairs,
+    keep: set[tuple[int, ...]],
+    kept: set[tuple[int, ...]],
+    holds: set[tuple[int, ...]],
+    at: tuple[int, ...],
+) -> _Pairs:
+    """:func:`_project` with ``kept`` every place on the way down to a
+    record of ``keep`` (:func:`_holding`)."""
+    if at in keep:
         return pairs
     out = []
     for i, (k, v) in enumerate(pairs):
         if isinstance(v, _Pairs):
-            below_keep = {p[1:] for p in keep if p[0] == i}
-            below_found = {p[1:] for p in found if p[0] == i}
-            if below_keep:
-                out.append((k, _project(v, below_keep, below_found)))
+            path = (*at, i)
+            if path in kept:
+                out.append((k, _projected(v, keep, kept, holds, path)))
                 continue
-            if below_found:
+            if path in holds:
                 continue  # another record, or an object holding one
         out.append((k, v))
     return _Pairs(out)
 
 
-#: Each line holding JSON records, by its place: its object and where each
-#: record it holds sits (:func:`_record_paths`).
-_Found = dict[int, tuple[_Pairs, list[tuple[int, ...]]]]
+#: Each line holding JSON records, by its place: its object, where each
+#: record it holds sits (:func:`_record_paths`) and every place on the way
+#: down to one (:func:`_holding`).
+_Found = dict[int, tuple[_Pairs, list[tuple[int, ...]], set[tuple[int, ...]]]]
 
 
 def _records(text: str) -> tuple[list[str], _Found, list[tuple[int, tuple[int, ...]]]]:
@@ -1319,27 +1467,71 @@ def _records(text: str) -> tuple[list[str], _Found, list[tuple[int, tuple[int, .
     by its line (:data:`_Found`) and every record's place, line and path, in
     order: every JSON object on a line of its own is one, whatever keys it
     holds, or each of the sibling objects it holds below its keys
-    (:func:`_record_paths`)."""
+    (:func:`_record_paths`). Where they sit is read once for each object,
+    never again for each record projected out of it (:func:`_project`)."""
     rows = split_lines(text)
     found: _Found = {}
     for n, row in enumerate(rows):
         pairs = _json_pairs(row)
         if pairs is not None:
-            found[n] = (pairs, list(_record_paths(pairs)))
-    places = [(n, path) for n, (_p, paths) in found.items() for path in paths]
+            paths = list(_record_paths(pairs))
+            found[n] = (pairs, paths, _holding(paths))
+    places = [(n, path) for n, (_p, paths, _h) in found.items() for path in paths]
     return rows, found, places
 
 
 def _record_row(
-    row: str, pairs: _Pairs, paths: list[tuple[int, ...]], keep: set[tuple[int, ...]]
+    row: str,
+    pairs: _Pairs,
+    paths: list[tuple[int, ...]],
+    holds: set[tuple[int, ...]],
+    keep: set[tuple[int, ...]],
 ) -> str:
-    """``row``, a line holding the records at ``paths``, with only those at
-    ``keep`` (:func:`_project`): blank with none, as it is with all."""
+    """``row``, a line holding the records at ``paths`` (every place on the
+    way down to one ``holds``), with only those at ``keep``
+    (:func:`_project`): blank with none, as it is with all."""
     if not keep:
         return ""
     if len(keep) == len(paths):
         return row
-    return _json_line(_project(pairs, keep, set(paths)))
+    return _json_line(_project(pairs, keep, holds))
+
+
+def _heads_below(line: str) -> bool:
+    """``line`` is a heading alone on its line that takes the next non-empty
+    line as what it holds: a label with no value (``Notes:``, ``Audit
+    log:``, ``Zone<tab>``) or a bare one naming history (``History``,
+    :func:`_history_heading`), never a JSON object or array."""
+    if (
+        not line.strip()
+        or len(_field_spans(line)) != 1
+        or _json_whole(line) is not None
+    ):
+        return False
+    m = field_match(line)
+    return _history_heading(line) if m is None else not m["value"].strip()
+
+
+def _headings(rows: list[str], found: _Found) -> dict[int, list[int]]:
+    """The headings above each line of ``found`` (:func:`_heads_below`) that
+    hold it, by its place: those right above it, blank lines between them
+    or not (``History`` then ``{"Dose": "9"}``, ``Audit log:`` then
+    ``History:`` then it). A record's line gone takes them with it, none
+    left to take the line after it as what it holds."""
+    out: dict[int, list[int]] = {}
+    for n in found:
+        up, mine = n - 1, []
+        while (
+            up >= 0
+            and up not in found
+            and (not rows[up].strip() or _heads_below(rows[up]))
+        ):
+            if rows[up].strip():
+                mine.append(up)
+            up -= 1
+        if mine:
+            out[n] = mine
+    return out
 
 
 def _alone(
@@ -1347,34 +1539,46 @@ def _alone(
 ) -> str:
     """``rows`` joined again with only the records of ``found`` whose place
     ``keep`` holds: every other JSON object on a line of its own gone,
-    line and all, and every other sibling object on a kept one gone, with
-    all it holds (:func:`_project`); what no record holds (text around
-    them, the keys beside and above sibling objects) stays."""
+    line and all, with each heading holding it (:func:`_headings`), and
+    every other sibling object on a kept one gone, with all it holds
+    (:func:`_project`); what no record holds (text around them, the keys
+    beside and above sibling objects) stays."""
     out = list(rows)
-    for n, (pairs, paths) in found.items():
+    heads = _headings(rows, found)
+    for n, (pairs, paths, holds) in found.items():
         mine = {p for p in paths if (n, p) in keep}
-        out[n] = _record_row(rows[n], pairs, paths, mine)
+        out[n] = _record_row(rows[n], pairs, paths, holds, mine)
+        if not mine:
+            for up in heads.get(n, []):
+                out[up] = ""
     return "\n".join(out)
 
 
 def json_records(text: str) -> list[str]:
     """``text`` as each JSON record it holds reads alone (:func:`_records`:
     every JSON object on a line of its own, or each sibling object one holds
-    below its keys), the others gone (:func:`_alone`), so a value of one
-    never stands in for another's: ``{"ID": "A01", "Dose": "5"}`` then
-    ``{"ID": "B02", "Mode": "Ready"}`` reads as two texts, each with one
-    write; ``[text]`` when it holds fewer than two. The lines no record
+    below its keys), the others gone (:func:`_alone`), each with the
+    headings holding it (:func:`_headings`: ``History`` then ``{"Dose":
+    "9"}`` never left to take the next record as what it holds), so a value
+    of one never stands in for another's: ``{"ID": "A01", "Dose": "5"}``
+    then ``{"ID": "B02", "Mode": "Ready"}`` reads as two texts, each with
+    one write; ``[text]`` when it holds fewer than two. The lines no record
     holds are read once, every record's text that and its own line alone,
     as long to read as the text is for each record."""
     rows, found, places = _records(text)
     if len(places) < 2:
         return [text]
+    heads = _headings(rows, found)
     shared = [("" if n in found else row) for n, row in enumerate(rows)]
+    for up in (up for ups in heads.values() for up in ups):
+        shared[up] = ""
     out = []
     for n, path in places:
-        pairs, paths = found[n]
+        pairs, paths, holds = found[n]
         own = list(shared)
-        own[n] = _record_row(rows[n], pairs, paths, {path})
+        own[n] = _record_row(rows[n], pairs, paths, holds, {path})
+        for up in heads.get(n, []):
+            own[up] = rows[up]
         out.append("\n".join(own))
     return out
 
@@ -1614,6 +1818,9 @@ _HISTORY_LABEL_WORDS = HISTORY_WORDS | {"was"}
 #: :data:`_LABEL_AHEAD` at the start of a line: a line that starts a field.
 _STARTS_FIELD = re.compile(_LABEL_AHEAD, re.I)
 
+#: A time or an ISO-8601 date and time anywhere in a text (:data:`_TIME`).
+_TIME_IN = re.compile(_TIME)
+
 
 def value_below(line: str) -> tuple[int, int] | None:
     """Where ``line``, the next non-empty line under a ``Label:`` shown with
@@ -1646,12 +1853,18 @@ def starts_field(line: str) -> bool:
     names a field (:func:`names_a_field`: ``Note\tAlbion``,
     ``\u20acAmount: N7``, ``\u20acAmount=N7``, ``#Units\tQ8``), never a
     time (``10:30``) nor a URI (``https://a.test``, masked:
-    :func:`mask_uris`), nor a value line of a label above it."""
+    :func:`mask_uris`), nor a value line of a label above it. A label
+    never holds the start of a time, as none :data:`_LABEL_AHEAD` reads
+    does (:data:`_IN_LABEL`): ``Call at 10:30 RefToken42`` is a value, its
+    ``:`` between digits no separator."""
     if _STARTS_FIELD.match(line):
         return True
     a, b = _field_spans(line)[0]
-    m = field_match(mask_uris(line[a:b]))
-    return bool(m and names_a_field(unquoted_label(m["label"]).strip()))
+    part = mask_uris(line[a:b])
+    m = field_match(part)
+    if m is None or any(t.start() < m.end("label") for t in _TIME_IN.finditer(part)):
+        return False
+    return names_a_field(unquoted_label(m["label"]).strip())
 
 
 #: Space and a list mark before a value (``\u2022 ``, ``1. ``, ``2) ``).
