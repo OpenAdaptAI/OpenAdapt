@@ -8253,16 +8253,33 @@ _EMPTY_ALONE_JS = (
   // UNPLACED, it parts every two pieces of the scope's text it is not
   // under (shadow "Pending" set by order: 1 between "No " and "rows").
   // Only content none or normal makes no box: any other, "" too, makes
-  // one, which draws when shown (displayed, visible, above opacity 0) and
-  // it holds text or an image, or its box paints (a background, an SVG
-  // background reading "Pending", a border, a shadow or an outline) at a
-  // size not 0 (one not set, auto, may be any) or past its box.
+  // one, which draws when shown (displayed, visible, above opacity 0, no
+  // opacity(0) filter on it or on a box around it) and it holds text (a
+  // string or attr() with some, a quote, a counter) or an image, or its
+  // box paints (a background, an SVG background reading "Pending", a
+  // border, a shadow or an outline) at a size not 0 (one not set, auto,
+  // may be any) or past its box. Content of strings, attr() and
+  // no-open-quote or no-close-quote alone is all a script can read the
+  // text of: open-quote with quotes "Pending" "End" draws "Pending".
   const DRAWN = /^(input|textarea|select|img|svg|canvas|video|meter|progress|iframe|object|embed)$/;
   const UNPLACED = {};
+  const fadedUp = e => {
+    for (let p = e; p; p = flatParent(p)) {
+      const s = getComputedStyle(p);
+      if (s.display !== 'contents' && (parseFloat(s.opacity) <= 0 || filterZero(s.filter))) {
+        return true;
+      }
+    }
+    return false;
+  };
   const generated = (e, w) => {
     const s = getComputedStyle(e, w), c = s.content;
     if (!c || c === 'none' || c === 'normal' || s.display === 'none'
-        || s.visibility !== 'visible' || !(parseFloat(s.opacity) > 0)) return false;
+        || s.visibility !== 'visible' || !(parseFloat(s.opacity) > 0)
+        || filterZero(s.filter) || fadedUp(e)) return false;
+    const rest = c.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'/g, ' ').split('/')[0]
+      .replace(/\\battr\\([^)]*\\)|\\bno-(open|close)-quote\\b/gi, ' ');
+    if (rest.trim()) return true;
     let text;
     try {
       text = contentText(e, c);
@@ -8283,10 +8300,7 @@ _EMPTY_ALONE_JS = (
     if (getComputedStyle(e).visibility !== 'visible') return null;
     if (e.checkVisibility && !e.checkVisibility({checkOpacity: true,
       checkVisibilityCSS: true})) return null;
-    const drawn = DRAWN.test(e.localName) || ['::before', '::after'].some(w => {
-      const c = getComputedStyle(e, w).content;
-      return !!c && c !== 'none' && c !== 'normal' && (c !== '""' || generated(e, w));
-    });
+    const drawn = DRAWN.test(e.localName) || ['::before', '::after'].some(w => generated(e, w));
     const r = e.getBoundingClientRect();
     return drawn && r.width > 0 && r.height > 0 ? [r, r] : null;
   };
@@ -8315,7 +8329,7 @@ _EMPTY_ALONE_JS = (
         if (!byParent.has(entry.parent)) byParent.set(entry.parent, []);
         byParent.get(entry.parent).push(entry);
         if (c.nodeType === 3 && seenText(c) && shownText(c).trim()) {
-          apart.push({i: entry.i, box: boxOf(c)});
+          apart.push({i: entry.i, box: boxOf(c), text: true});
         } else if (c.nodeType === 1) {
           const drawn = drawsApart(c);
           if (drawn === UNPLACED) {
@@ -8345,10 +8359,14 @@ _EMPTY_ALONE_JS = (
     return lo;
   };
   // Every placed entry of scope's apart (one with a box) in the order it
-  // paints, sorted once per scope in a look: by line (boxes by their top,
-  // one starting above the bottom of the line so far, less 1px, joins it),
-  // then across it as scope's direction reads (a row-reverse flex box, a
-  // flex order or a float puts "rows" before "No "), then by walk order.
+  // paints, sorted once per scope in a look: by line, then across it as
+  // scope's direction reads (a row-reverse flex box, a flex order or a
+  // float puts "rows" before "No "), then by walk order. Lines are made of
+  // text alone (text boxes by their top, one starting above the bottom of
+  // the line so far, less 1px, joins it); any other box takes the line it
+  // starts in, else the first it reaches, never joining two: a 90px SVG
+  // beside "No", "Pending" and "rows" in three 30px grid rows leaves them
+  // three lines.
   // ``keyOf`` places any box among them; ``loose`` holds the walk indices
   // of the entries with no place (UNPLACED, or text with no box), which
   // part any two pieces they are not under.
@@ -8362,14 +8380,16 @@ _EMPTY_ALONE_JS = (
       else loose.push(x.i);
     }
     const lines = [], lineAt = new Map();
-    for (const x of [...placed].sort((p, q) => p.box[0].top - q.box[0].top)) {
+    for (const x of placed.filter(p => p.text).sort((p, q) => p.box[0].top - q.box[0].top)) {
       const b = x.box[0], line = lines[lines.length - 1];
       if (line && b.top < line.bottom - 1) line.bottom = Math.max(line.bottom, b.bottom);
       else lines.push({top: b.top, bottom: b.bottom});
       lineAt.set(b, lines.length - 1);
     }
-    // A box's line: its own, or the last line starting at or above it (a
-    // half step past it when it starts below that line).
+    // A box's line: its own, or the last line starting at or above it
+    // where it starts within that line, else the next where it reaches
+    // into that one (an input 2px taller than the text beside it), else a
+    // half step before the next.
     const lineOf = b => {
       if (lineAt.has(b)) return lineAt.get(b);
       let lo = 0, hi = lines.length;
@@ -8378,7 +8398,8 @@ _EMPTY_ALONE_JS = (
         if (lines[mid].top <= b.top) lo = mid + 1;
         else hi = mid;
       }
-      return lo === 0 ? -0.5 : b.top < lines[lo - 1].bottom - 1 ? lo - 1 : lo - 0.5;
+      if (lo > 0 && b.top < lines[lo - 1].bottom - 1) return lo - 1;
+      return lo < lines.length && lines[lo].top + 1 < b.bottom ? lo : lo - 0.5;
     };
     const keyOf = (b, i) => [lineOf(b), rtl ? -b.right : b.left, i];
     const sorted = placed.map(x => ({i: x.i, key: keyOf(x.box[0], x.i)}))
@@ -11027,7 +11048,11 @@ _PRESSABLE_JS = (
 #: reads it (``explicitRole(el)``: tokens split at spaces alone, so
 #: ``"img\tbutton button"`` is a ``button``), and as the browser reads it
 #: (``shownRole(el)``: split at any ASCII whitespace and in any case, as
-#: ARIA has it, so that one is an ``img``).
+#: ARIA has it, so that one is an ``img``; every concrete role Chromium
+#: knows, WAI-ARIA 1.3's, Graphics-ARIA's and DPUB-ARIA's too, so
+#: ``role="graphics-symbol button"`` and ``role="image button"`` are
+#: images; ``sectionheader`` and ``sectionfooter`` too, which Chromium 125
+#: still reads past, where the walk takes the control around it).
 _EXPLICIT_ROLE_JS = """
   const VALID_ROLES = new Set(['alert', 'alertdialog', 'application', 'article', 'banner',
     'blockquote', 'button', 'caption', 'cell', 'checkbox', 'code', 'columnheader',
@@ -11043,8 +11068,18 @@ _EXPLICIT_ROLE_JS = """
     'tooltip', 'tree', 'treegrid', 'treeitem']);
   const explicitRole = e => (domAttr(e, 'role') || '').split(' ').map(r => r.trim())
     .find(r => VALID_ROLES.has(r)) || null;
+  const SHOWN_ROLES = new Set([...VALID_ROLES, 'comment', 'graphics-document',
+    'graphics-object', 'graphics-symbol', 'image', 'sectionfooter', 'sectionheader',
+    'suggestion',
+    ...['abstract', 'acknowledgments', 'afterword', 'appendix', 'backlink', 'biblioentry',
+      'bibliography', 'biblioref', 'chapter', 'colophon', 'conclusion', 'cover', 'credit',
+      'credits', 'dedication', 'endnote', 'endnotes', 'epigraph', 'epilogue', 'errata',
+      'example', 'footnote', 'foreword', 'glossary', 'glossref', 'index', 'introduction',
+      'noteref', 'notice', 'pagebreak', 'pagefooter', 'pageheader', 'pagelist', 'part',
+      'preface', 'prologue', 'pullquote', 'qna', 'subtitle', 'tip', 'toc']
+      .map(r => 'doc-' + r)]);
   const shownRole = e => (domAttr(e, 'role') || '').toLowerCase().split(/[ \\t\\n\\f\\r]+/)
-    .find(r => VALID_ROLES.has(r)) || null;
+    .find(r => SHOWN_ROLES.has(r)) || null;
 """
 
 #: An element's ARIA role as Playwright's ``getAriaRole`` reads it, by
@@ -11054,9 +11089,11 @@ _EXPLICIT_ROLE_JS = """
 #: ``link``, a ``<tr>`` a ``row``, a ``<td>`` in a grid a ``gridcell``, an
 #: ``<input>`` but a hidden one a form control's role, a ``<th>`` as the
 #: Playwright installed here places it: :func:`_pw_places_headers`); ``none`` and
-#: ``presentation`` read as the tag's role too (Playwright keeps it for a
-#: focusable element or one with a global ARIA attribute, as
-#: ``aria-disabled`` is). ``ROLES``: the roles aria-disabled disables.
+#: ``presentation`` read as the tag's role only on a focusable element or
+#: one with a global ARIA attribute (``aria-disabled`` is none), and a
+#: row, row group, cell or list item in a presentational table or list is
+#: presentational too, as Playwright's getImplicitAriaRole has it.
+#: ``ROLES``: the roles aria-disabled disables.
 _ARIA_ROLE_JS = (
     """
   const ROLES = new Set(['application', 'button', 'composite', 'gridcell', 'group',
@@ -11123,12 +11160,85 @@ _ARIA_ROLE_JS = (
     tr: () => 'row', td: e => (inGrid(e) ? 'gridcell' : 'cell'), th: headerRole,
     input: e => (String(inputType.call(e)).toLowerCase() === 'hidden' ? null : 'textbox'),
   };
+  // Playwright's conflict resolution: a none or presentation role holds
+  // unless the element is focusable (natively, never natively disabled,
+  // or by a tabindex) or has a global ARIA attribute (aria-disabled is
+  // none: ARIA 1.2 deprecates it as global).
+  const LABEL_OFF = ['caption', 'code', 'deletion', 'emphasis', 'generic', 'insertion',
+    'paragraph', 'presentation', 'strong', 'subscript', 'superscript'];
+  const GLOBAL = [['aria-atomic'], ['aria-busy'], ['aria-controls'], ['aria-current'],
+    ['aria-describedby'], ['aria-details'], ['aria-dropeffect'], ['aria-flowto'],
+    ['aria-grabbed'], ['aria-hidden'], ['aria-keyshortcuts'], ['aria-label', LABEL_OFF],
+    ['aria-labelledby', LABEL_OFF], ['aria-live'], ['aria-owns'], ['aria-relevant'],
+    ['aria-roledescription', ['generic']]];
+  const tagOf = e => (typeof e.tagName === 'string' ? e.tagName.toUpperCase()
+    : e instanceof HTMLFormElement ? 'FORM' : '');
+  // Natively disabled as the Playwright installed reads it (tag: the tag
+  // name as it reads it): a button, input, select, textarea, option or
+  // optgroup (no form-associated element) disabled itself or in a disabled
+  // fieldset, any of its legends too before 1.52 (from 1.52 the nearest
+  // one's first legend is not), an option in a disabled optgroup from 1.54.
+  const nativelyDisabled = (e, tag) => {
+    if (!['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tag)) {
+      return false;
+    }
+    const near = sel => Element.prototype.closest.call(e, sel);
+    if (domHasAttr(e, 'disabled')) return true;
+    if (PW.at154 && tag === 'OPTION' && near('optgroup[disabled]')) return true;
+    if (PW.at152) {
+      const set = near('fieldset[disabled]');
+      const legend = set && Element.prototype.querySelector.call(set, ':scope > legend');
+      return !!set && !(legend && Node.prototype.contains.call(legend, e));
+    }
+    for (let n = e; n; n = domParentElement(n)) {
+      if (String(n.tagName).toUpperCase() === 'FIELDSET' && domHasAttr(n, 'disabled')) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const hiddenOf = domGet(HTMLElement, 'hidden');
+  const focusable = e => {
+    const tag = tagOf(e);
+    if (nativelyDisabled(e, !PW.at154 ? e.tagName : tag)) return false;
+    if (['BUTTON', 'DETAILS', 'SELECT', 'TEXTAREA'].includes(tag)) return true;
+    if (tag === 'A' || tag === 'AREA') return domHasAttr(e, 'href');
+    if (tag === 'INPUT') return !hiddenOf.call(e);
+    return !Number.isNaN(Number(String(domAttr(e, 'tabindex'))));
+  };
+  const keepsRole = (e, role) => focusable(e)
+    || GLOBAL.some(([a, off]) => !(off && off.includes(role || '')) && domHasAttr(e, a));
+  // A table's rows, row groups and cells, a list's items, a dl's terms and
+  // definitions take a none or presentation role their owner holds, as
+  // Playwright's getImplicitAriaRole has it: <tr aria-disabled="true"> in
+  // <table role="presentation"> is presentational, aria-disabled and all.
+  const INHERITS = {DD: ['DL', 'DIV'], DIV: ['DL'], DT: ['DL', 'DIV'], LI: ['OL', 'UL'],
+    TBODY: ['TABLE'], TD: ['TR'], TFOOT: ['TABLE'], TH: ['TR'], THEAD: ['TABLE'],
+    TR: ['THEAD', 'TBODY', 'TFOOT', 'TABLE']};
+  const implicitRole = e => {
+    const role = Object.prototype.hasOwnProperty.call(IMPLICIT, e.localName)
+      ? IMPLICIT[e.localName](e) : null;
+    if (!role) return null;
+    for (let n = e; n;) {
+      const parent = domParentElement(n) || domHost(domParentNode(n)) || null;
+      const owners = INHERITS[tagOf(n)];
+      if (!owners || !parent || !owners.includes(tagOf(parent))) break;
+      const held = explicitRole(parent);
+      if ((held === 'none' || held === 'presentation') && !keepsRole(parent, held)) {
+        return held;
+      }
+      n = parent;
+    }
+    return role;
+  };
   const ariaRole = e => {
     const own = explicitRole(e);
-    if (own && own !== 'none' && own !== 'presentation') return own;
-    const implicit = Object.prototype.hasOwnProperty.call(IMPLICIT, e.localName)
-      ? IMPLICIT[e.localName](e) : null;
-    return implicit || own;
+    if (!own) return implicitRole(e);
+    if (own === 'none' || own === 'presentation') {
+      const implicit = implicitRole(e);
+      if (keepsRole(e, implicit)) return implicit;
+    }
+    return own;
   };
 """
 )
@@ -11183,30 +11293,8 @@ _ENABLED_JS = (
     }
   }
   if (!PW.at150 && el instanceof HTMLLabelElement) el = control.call(el) || el;
-  // Natively disabled as the Playwright installed reads it: a button,
-  // input, select, textarea, option or optgroup (no form-associated
-  // element) disabled itself or in a disabled fieldset, any of its
-  // legends too before 1.52 (from 1.52 the nearest one's first legend is
-  // not), an option in a disabled optgroup from 1.54. Whatever it reads,
-  // the press asks :disabled itself (_HIT_PRESSABLE_JS).
-  const tagName = el.tagName;
-  const tag = !PW.at154 ? tagName : typeof tagName === 'string' ? tagName.toUpperCase()
-    : el instanceof HTMLFormElement ? 'FORM' : '';
-  if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(tag)) {
-    if (domHasAttr(el, 'disabled')) return false;
-    if (PW.at154 && tag === 'OPTION' && closest(el, 'optgroup[disabled]')) return false;
-    if (PW.at152) {
-      const set = closest(el, 'fieldset[disabled]');
-      const legend = set && Element.prototype.querySelector.call(set, ':scope > legend');
-      if (set && !(legend && Node.prototype.contains.call(legend, el))) return false;
-    } else {
-      for (let e = el; e; e = domParentElement(e)) {
-        if (String(e.tagName).toUpperCase() === 'FIELDSET' && domHasAttr(e, 'disabled')) {
-          return false;
-        }
-      }
-    }
-  }
+  // Whatever it reads, the press asks :disabled itself (_HIT_PRESSABLE_JS).
+  if (nativelyDisabled(el, !PW.at154 ? el.tagName : tagOf(el))) return false;
   if (ROLE_FIRST && !ROLES.has(ariaRole(el) || '')) return true;
   for (let e = el; e; e = domParentElement(e) || domHost(domParentNode(e)) || null) {
     const own = ROLE_FIRST || ROLES.has(ariaRole(e) || '') ? domAriaDisabled(e) : null;
@@ -11314,9 +11402,11 @@ _HOLD_HIT_JS = (
   const inner = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText').get;
   const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get;
   const style = getComputedStyle;
-  // The control the hit is in: the nearest interactive one up from it,
-  // across the shadow roots it is in (a <span> in an <x-icon>'s open root
-  // in a button is the button's): a native control, a link, or an element
+  // The control the hit is in: the nearest interactive one up the flat
+  // tree from it, through the slot it renders in and across the shadow
+  // roots it is in (a <span> in an <x-icon>'s open root in a button is the
+  // button's, and so is a <span> slotted into an <x-icon> whose open root
+  // holds <button><slot></slot></button>): a native control, a link, or an element
   // whose role, its first valid token as the browser reads it, is
   // interactive; never a role="img", "presentation", "none", "generic" or
   // "text" inside one: a <span role="img"> in <button aria-label="Open">
@@ -11325,8 +11415,7 @@ _HOLD_HIT_JS = (
   // never taken).
   const INTERACTIVE = /^(button|link|menuitem|menuitemcheckbox|menuitemradio|tab|option|checkbox|radio|switch|treeitem|gridcell|combobox|listbox|slider|spinbutton|textbox|searchbox|scrollbar)$/;
   const control = () => {
-    for (let e = hit; e && domNodeType(e) === 1;
-         e = domParentElement(e) || domHost(domParentNode(e))) {
+    for (let e = hit; e && domNodeType(e) === 1; e = domFlatUp(e)) {
       if (domMatches(e, 'button, a[href], input, select, textarea, summary')
           || INTERACTIVE.test(shownRole(e) || '')) {
         return e;
@@ -11385,12 +11474,15 @@ _HOLD_HIT_JS = (
     const c = control();
     return JSON.stringify([c === hit, label(c, new Set())]);
   };
+  // Held as the very control, the same object, not one that reads alike:
+  // a button replaced by its clone holding the same <span>+</span> and
+  // "Open" is another button.
   const connected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
-  const found = at(), held = said();
+  const found = at(), held = said(), aimed = control();
   doc[Symbol.for('"""
     + _HELD_HIT_KEY
     + """')] = (px, py) => px === x && py === y && connected.call(hit)
-    && connected.call(found) && at() === found && said() === held;
+    && connected.call(found) && at() === found && control() === aimed && said() === held;
   return true;
 }"""
 )

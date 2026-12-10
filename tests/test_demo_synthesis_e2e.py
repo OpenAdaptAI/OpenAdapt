@@ -15958,6 +15958,365 @@ def test_an_empty_marker_beside_many_two_piece_wrappers_reads_in_n_log_n(
     assert took[6400] < 12 * max(took[800], 0.02), took
 
 
+# --- Codex R60: a control found through the slot it renders in and held ---
+# --- as the very object, every role Chromium knows, quotes and filters ----
+# --- on generated content, lines made of text alone, and Playwright's ------
+# --- presentational tables --------------------------------------------------
+
+_R60_COUNTERS = (
+    "window.downs = 0; window.clicks = 0;"
+    "window.addEventListener('mousedown', () => window.downs++, true);"
+    "window.addEventListener('click', () => window.clicks++, true);"
+)
+
+_R60_ICON = (
+    "customElements.define('x-icon', class extends HTMLElement { constructor() {"
+    " super(); this.attachShadow({mode: 'open'}).innerHTML = '<button"
+    ' aria-label="Open" style="padding:0;border:0;display:block"><slot></slot>'
+    "</button>'; } });"
+)
+
+
+def _r60_slotted_icon_site(relabel: bool) -> str:
+    """A closed root holding an <x-icon> whose light <span>+</span> its
+    open root slots into <button aria-label="Open">: relabelled Preview on
+    pointerenter with ``relabel``."""
+    change = (
+        "host.addEventListener('pointerenter', () => root.firstChild.shadowRoot"
+        ".querySelector('button').setAttribute('aria-label', 'Preview'));"
+        if relabel
+        else ""
+    )
+    return _closed_button_site(
+        _R60_COUNTERS + change,
+        '<x-icon style="display:inline-block"><span style="display:inline-block;'
+        'width:40px;height:20px">+</span></x-icon>',
+    ).replace("<script>", "<script>" + _R60_ICON, 1)
+
+
+@pytest.mark.parametrize("relabel", [True, False], ids=["relabelled", "kept"])
+def test_a_span_slotted_into_a_relabelled_button_is_read_through_its_slot(
+    env: Env, relabel: bool
+) -> None:
+    # Codex R60: a <span>+</span> in a closed root, slotted by its
+    # <x-icon>'s open root into <button aria-label="Open"><slot>: the walk
+    # up skipped the slot, never reached the button, and relabelled Preview
+    # on pointerenter it took a mousedown and a click. The walk follows the
+    # flat tree; kept "Open", the button opens once.
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context, _r60_slotted_icon_site(relabel), ("header", "open"), {}
+        )
+        page = kernel.page
+        if relabel:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.opens]") == [1, 1]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["replaced", "kept"])
+def test_a_button_replaced_by_its_clone_keeping_its_icon_is_not_pressed(
+    env: Env, replace: bool
+) -> None:
+    # Codex R60: on pointerenter a closed-root <button aria-label="Open">
+    # is replaced by its shallow clone (its own click handler), its
+    # <span>+</span> moved in: the same span hit, the same label read, and
+    # the clone took the click. The control is held as the very object.
+    swap = (
+        "host.addEventListener('pointerenter', () => {"
+        " const old = root.firstChild; const twin = old.cloneNode(false);"
+        " twin.onclick = () => window.previews++;"
+        " twin.appendChild(old.firstChild); old.replaceWith(twin); });"
+        if replace
+        else ""
+    )
+    site = _closed_button_site(
+        _R60_COUNTERS + swap,
+        '<button aria-label="Open" style="padding:0;border:0"><span'
+        ' style="display:inline-block;width:40px;height:20px">+</span></button>',
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if replace:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate(
+                "[window.downs, window.clicks, window.opens, window.previews]"
+            ) == [0, 0, 0, 0]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.opens, window.previews]") == [1, 0]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("relabel", [True, False], ids=["relabelled", "kept"])
+@pytest.mark.parametrize(
+    "role", ["graphics-symbol button", "image button", "doc-noteref button"]
+)
+def test_a_span_of_an_aria_1_3_or_graphics_role_reads_its_button_whole(
+    env: Env, role: str, relabel: bool
+) -> None:
+    # Codex R60: <span role="graphics-symbol button"> (or "image button")
+    # in a closed-root <button aria-label="Open">: the browser reads a
+    # graphics-symbol (an image), but its role was not known and the span
+    # read as the button, so the button relabelled Preview on pointerenter
+    # took a mousedown and a click. Every concrete role Chromium knows is
+    # known; kept "Open", the button opens once.
+    change = (
+        "host.addEventListener('pointerenter', () =>"
+        " root.firstChild.setAttribute('aria-label', 'Preview'));"
+        if relabel
+        else ""
+    )
+    site = _closed_button_site(
+        _R60_COUNTERS + change,
+        f'<button aria-label="Open" style="padding:0;border:0"><span role="{role}"'
+        ' style="display:inline-block;width:40px;height:20px">+</span></button>',
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if relabel:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'content: open-quote; quotes: "Pending" "End"; order: 1',
+        "content: counter(n); counter-reset: n 7; order: 1",
+    ],
+    ids=["open-quote", "counter"],
+)
+def test_a_quote_or_counter_separator_parts_the_marker(
+    env: Env, marker: str, rule: str
+) -> None:
+    # Codex R60: ::before { content: open-quote; quotes: "Pending" "End";
+    # order: 1 } between "No " and "rows" draws "Pending", but only strings
+    # were read as its text, and the list ended empty. Content other than
+    # strings, attr() and no-open-quote / no-close-quote draws.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'content: ""; order: 1; width: 60px; height: 20px;'
+        f' background: url("{_R59_PENDING_SVG}") no-repeat; filter: opacity(0)',
+        'content: "Pending"; order: 1; filter: opacity(0%)',
+        "content: no-open-quote; order: 1",
+        'content: "" attr(data-none); order: 1',
+    ],
+    ids=["filtered-svg", "filtered-text", "no-open-quote", "empty-attr"],
+)
+def test_a_separator_that_draws_nothing_leaves_the_list_empty(
+    env: Env, rule: str
+) -> None:
+    # Codex R60: the R59 60x20 SVG-background separator under filter:
+    # opacity(0) paints nothing, yet it parted "No rows" and the empty list
+    # halted. A pseudo-element filtered to nothing, or one whose content
+    # draws no text, leaves the list empty: [].
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+def _r60_grid_site(svg: str) -> str:
+    """Light "No " and "rows" (rows 1 and 3 of a grid of three 30px rows),
+    slotted beside shadow "Pending" (row 2, indented 5px) and ``svg`` in
+    the second column."""
+    return _r54_light_site(
+        '<span style="display:contents"><span style="grid-row:1;grid-column:1">No'
+        ' </span><span style="grid-row:3;grid-column:1">rows</span></span>',
+        '<div style="display:grid;grid-template-rows:30px 30px 30px;'
+        'grid-template-columns:100px 40px"><slot></slot><span style="grid-row:2;'
+        f'grid-column:1;padding-left:5px">Pending</span>{svg}</div>',
+    )
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+@pytest.mark.parametrize(
+    "svg",
+    [
+        '<svg style="grid-row:1 / 4;grid-column:2" width="40" height="90"></svg>',
+        "",
+    ],
+    ids=["tall-svg", "no-svg"],
+)
+def test_a_tall_svg_beside_three_text_rows_leaves_them_three_lines(
+    env: Env, marker: str, svg: str
+) -> None:
+    # Codex R60: a 90px SVG across three 30px grid rows of "No ", shadow
+    # "Pending" (indented 5px) and "rows" joined them into one line, read
+    # across: "No " and "rows" (both at 0px) ran together before
+    # "Pending", and the list ended empty with []. Lines are made of text
+    # alone: "Pending" parts them, with or without the SVG.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(env, _r60_grid_site(svg), "#list .item", marker)
+    try:
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_a_tall_svg_beside_one_text_row_still_reads_it_whole(env: Env) -> None:
+    # "No " and "rows" on one grid row, the SVG across all three: one line,
+    # nothing between them, the list empty.
+    site = _r54_light_site(
+        '<span style="display:contents"><span style="grid-row:1;grid-column:1">No'
+        ' </span><span style="grid-row:1;grid-column:2">rows</span></span>',
+        '<div style="display:grid;grid-template-rows:30px 30px 30px;'
+        'grid-template-columns:30px 40px 40px"><slot></slot><svg style="grid-row:1 / 4;'
+        'grid-column:3" width="40" height="90"></svg></div>',
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        '<table role="presentation"><tr id="t" aria-disabled="true"><td>Open</td>'
+        "</tr></table>",
+        '<table role="none"><tr id="t" aria-disabled="true"><td>Open</td></tr></table>',
+        '<table role="presentation"><tr aria-disabled="true"><td id="t">Open</td>'
+        "</tr></table>",
+        '<table role="none"><tr aria-disabled="true"><th id="t">Open</th>'
+        "<td>x</td></tr></table>",
+        '<table role="presentation" aria-label="x"><tr id="t" aria-disabled="true">'
+        "<td>Open</td></tr></table>",
+        '<table role="presentation" tabindex="0"><tr id="t" aria-disabled="true">'
+        "<td>Open</td></tr></table>",
+        '<table role="presentation" aria-describedby="h"><tr id="t"'
+        ' aria-disabled="true"><td>Open</td></tr></table>',
+        '<table><tr id="t" aria-disabled="true"><td>Open</td></tr></table>',
+        '<table><tr role="none" id="t" aria-disabled="true"><td>Open</td></tr></table>',
+        '<table role="grid"><tr><td id="t" aria-disabled="true">Open</td></tr></table>',
+    ],
+    ids=[
+        "presentation-row",
+        "none-row",
+        "presentation-cell",
+        "none-header",
+        "label-kept-presentational",
+        "focusable-table",
+        "global-attribute-table",
+        "plain-row",
+        "row-none",
+        "grid-cell",
+    ],
+)
+def test_the_enabled_wait_reads_presentational_tables_as_playwright(
+    env: Env, element: str
+) -> None:
+    # Codex R60: <tr aria-disabled="true"> in <table role="presentation">
+    # is presentational to Playwright (1.44 and 1.61): is_enabled() true,
+    # click() lands; the wait read the row's own role and timed out. The
+    # wait takes the none or presentation role a table holds onto its row
+    # groups, rows and cells (unless it is focusable or has a global ARIA
+    # attribute), and a none or presentation role on the element only
+    # where it is not focusable and has none, as getAriaRole does.
+    from openadapt.demo_synthesis import _ENABLED_JS
+
+    site = (
+        f'<!doctype html><html><body><h1 id="header">H</h1>{element}'
+        "<script>window.clicks = 0; document.getElementById('t')"
+        ".addEventListener('click', () => window.clicks++);</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "t"), {})
+        kernel.timeout_ms = 1500
+        page = kernel.page
+        handle = page.query_selector("#t")
+        assert handle is not None
+        enabled = page.locator("#t").is_enabled()
+        assert handle.evaluate(_ENABLED_JS) is enabled
+        if enabled:
+            page.locator("#t").click(timeout=3000)
+            assert page.evaluate("window.clicks") == 1
+        else:
+            with pytest.raises(Exception):  # noqa: B017 - the enabled wait times out
+                kernel.click("t")
+            assert page.evaluate("window.clicks") == 0
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
