@@ -3081,8 +3081,11 @@ def _origin_of(url: str) -> str:
 #: root (up through the slot a light-DOM node renders in), is a control of
 #: its own (:func:`_is_control`), and whether it takes a press (False only
 #: for such a control, or a closed disabled fieldset, that is disabled: a
-#: row is pressed beside it, nothing on it).
-FlatHit = tuple[int, str, bool, bool]
+#: row is pressed beside it, nothing on it), and what holds it there
+#: (:func:`_hit_held`): the nodes from it up the flat tree, and the role,
+#: name and description Chromium gives the control, with the text laid out
+#: in each node they come from.
+FlatHit = tuple[int, str, bool, bool, Any]
 
 #: A point locked on before the pointer comes (``_lock_on``): ``(x, y, hit,
 #: chain, px, py, offsets, node)``, ``node`` what DevTools hits there
@@ -3931,8 +3934,11 @@ class PlaywrightAnchorKernel:
         last look before the press (:data:`_HOLD_HIT_JS`): the page's scripts
         hit only its host there, so a button put in its place, or one whose
         "Open" turns "Preview" in place, a moment before the press, would
-        be pressed. Whether one is held; ``STALE_PAGE`` where DevTools does
-        not answer."""
+        be pressed. Only the closed roots around the hit and in its control
+        are read (:func:`_closed_roots_held`), never one beside them; the
+        nodes up from the hit and what Chromium names the control are held
+        with the hit itself (:func:`_hit_held`). Whether one is held;
+        ``STALE_PAGE`` where DevTools does not answer."""
         from playwright.sync_api import Error as PlaywrightError
 
         devtools = self._devtools()
@@ -3943,35 +3949,23 @@ class PlaywrightAnchorKernel:
                 found = devtools.send(
                     "DOM.resolveNode", {"backendNodeId": node[0], "objectGroup": group}
                 )
-                # Every closed shadow root DevTools finds in the hit's own
-                # document: the walk up from the hit crosses the slot a node
-                # renders in inside one (_HOLD_HIT_JS). One attached after
-                # this is a root pushed, which halts the press (_press_here).
+                # The closed shadow roots around the hit (the walk up from it
+                # crosses the slot a node renders in inside one) and in the
+                # control it is in (its label), never one beside them: a
+                # click beside 512 empty closed hosts resolves none of them.
+                # One attached after this is a root pushed, which halts the
+                # press (_press_here); one attached while detached and put
+                # in place of a box around the hit is another chain
+                # (_hit_held).
                 root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
                     "root"
                 ]
                 sent = self._roots_pushed
-                closed: dict[int, list[int]] = {}
-                home = None
-                stack = [(root, root["backendNodeId"])]
-                while stack:
-                    at, doc = stack.pop()
-                    if at["backendNodeId"] == node[0]:
-                        home = doc
-                    for shadow in at.get("shadowRoots", []):
-                        if shadow.get("shadowRootType") == "closed":
-                            closed.setdefault(doc, []).append(shadow["backendNodeId"])
-                        stack.append((shadow, doc))
-                    stack.extend((child, doc) for child in at.get("children", []))
-                    stack.extend((p, doc) for p in at.get("pseudoElements", []))
-                    if "contentDocument" in at:
-                        inner = at["contentDocument"]
-                        stack.append((inner, inner["backendNodeId"]))
                 roots = [
                     devtools.send(
                         "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
                     )["object"]["objectId"]
-                    for key in closed.get(home, [])
+                    for key in _closed_roots_held(root, node[0])
                 ]
                 held = devtools.send(
                     "Runtime.callFunctionOn",
@@ -4543,11 +4537,13 @@ class PlaywrightAnchorKernel:
         checked after it: a button that comes over the row while the list
         is read takes no press. Last of all, one task reads all of it again
         (:meth:`_last_look`), list ``header`` and the row's ``identity``
-        too, nothing asked of the browser between it and the press but
-        whether DevTools pushed a shadow root as it read: a button put over
-        the control, a header a hover turns, a row's link turned, while
-        the rest is checked, or a closed root attached as it read, halts
-        (``STALE_PAGE``, ``WRONG_RECORD``)."""
+        too, then what DevTools hits there once more (the nodes up from the
+        hit, the control's name and description: :func:`_hit_held`), nothing
+        asked of the browser after it but whether DevTools pushed a shadow
+        root as it read: a button put over the control, a header a hover
+        turns, a row's link turned, while the rest is checked, a component
+        put in place of a box around the hit, or a closed root attached as
+        it read, halts (``STALE_PAGE``, ``WRONG_RECORD``)."""
         hit = aimed[2]
         if recheck is not None:
             recheck()
@@ -4601,14 +4597,18 @@ class PlaywrightAnchorKernel:
         links, its form and what it sends), else ``STALE_PAGE``; then
         ``header``'s check, given the text of each shown match of its
         selector read in that same task (``STALE_PAGE`` for a header that
-        task cannot read). Any shadow root DevTools pushed while the look
+        task cannot read). What DevTools hits at the point is read once more
+        after the look, the last read before the press (:meth:`_node_at`):
+        the same nodes from the hit up the flat tree and the control named
+        and described as before (:func:`_hit_held`), else ``STALE_PAGE``. Any
+        shadow root DevTools pushed while the look
         read, for any control or row, whatever its form (a closed root
         attached, its slot hearing what the press would send, or taking
         the row), halts ``STALE_PAGE`` too (:meth:`_roots_now`), as does
         any pushed since ``roots``, the count read before the point was
         checked (:meth:`_press_here`): a closed root attached right after
         the whole document was sent is never taken into the count."""
-        x, y, hit, chain, px, py, offsets, _node = aimed
+        x, y, hit, chain, px, py, offsets, node = aimed
         aim = [hit, chain, row, x, y, px, py, offsets, controls]
         heard = self._devtools() is not None
         whole = identity is not None
@@ -4631,6 +4631,16 @@ class PlaywrightAnchorKernel:
             _LAST_LOOK_JS,
             [aim, row, header[0] if header else None, heard, whole, self._held],
         )
+        # What DevTools hits there, read again once the look is done: the
+        # same nodes from the hit up the flat tree, and the control named and
+        # described as before (_hit_held). A component put in place of a box
+        # around the hit, its closed root attached while it was detached
+        # (none pushed), or a label turned in a way no script reads, as the
+        # look ran, halts.
+        if self._node_at(handle, x, y, px, py, offsets) != node:
+            raise Escalation(
+                "STALE_PAGE", "the control is no longer where the pointer rests"
+            )
         if roots is not None and self._roots_now() != roots:
             raise Escalation(
                 "STALE_PAGE", "the page's shadow roots changed as the press was read"
@@ -4880,9 +4890,10 @@ class PlaywrightAnchorKernel:
 #: a text's.
 #: Whether text set in a computed style ``s`` puts any ink on the screen
 #: (``inked``): a fill (``-webkit-text-fill-color``, which follows
-#: ``color``) that is not clear, a shadow of a color that is not, or a
-#: stroke wider than 0 in one. "Save" in a clear color shows only by its
-#: shadow: that shadow gone, nothing of it shows. ``clearInk``: whether a
+#: ``color``) that is not clear, a shadow of a color that is not, a
+#: stroke wider than 0 in one, or emphasis marks (``text-emphasis``) in
+#: one. "Save" in a clear color shows only by its shadow, or by the red
+#: dots set over it: those gone, nothing of it shows. ``clearInk``: whether a
 #: computed color is clear (alpha 0). One rule for what text shows and for
 #: what a hover may change of it.
 _INK_JS = r"""
@@ -4892,7 +4903,9 @@ _INK_JS = r"""
     /(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^)]*\)|transparent/g) || [];
   const inked = s => !clearInk(s.webkitTextFillColor || s.color)
     || (s.textShadow !== 'none' && inkColors(s.textShadow).some(c => !clearInk(c)))
-    || (parseFloat(s.webkitTextStrokeWidth) > 0 && !clearInk(s.webkitTextStrokeColor));
+    || (parseFloat(s.webkitTextStrokeWidth) > 0 && !clearInk(s.webkitTextStrokeColor))
+    || (!/^(none)?$/.test(s.textEmphasisStyle || s.webkitTextEmphasisStyle || '')
+      && !clearInk(s.textEmphasisColor || s.webkitTextEmphasisColor));
 """
 
 _FILTER_HIDES_JS = r"""
@@ -5195,8 +5208,8 @@ _BODY_CLIPS_JS = """
 """
 
 #: Text that cannot be read (``Unreadable``, a CSS counter's value), CSS
-#: escapes undone (``unescapeCss``) and the text a CSS ``content`` value
-#: shows (``contentText``), for every reader of generated text: the page's
+#: escapes undone (``unescapeCss``), a CSS ``content`` value token by token
+#: (``contentTokens``) and the text it shows (``contentText``), for every reader of generated text: the page's
 #: scripts (:data:`_LOOK_JS`) and DevTools in a closed shadow root
 #: (:data:`_TEXT_SHOWN_JS`).
 _CONTENT_TEXT_JS = r"""
@@ -5205,24 +5218,30 @@ _CONTENT_TEXT_JS = r"""
   // Text shown that cannot be read here (a CSS counter's value): whoever
   // reads it halts rather than take the rest as all the screen shows.
   class Unreadable extends Error {}
-  // The text shown by a CSS ``content`` value: its strings and attr()
-  // values. Images and other functions (url(), gradients) show no text,
-  // and an unquoted "/" starts the alternative text, not shown. A
-  // counter's value is not read here: Unreadable, never left out.
-  const contentText = (el, c) => {
-    let out = '';
+  // A CSS ``content`` value token by token, up to an unquoted "/" (the
+  // alternative text, not shown): each string ({str}, escapes undone), each
+  // function ({fn, args}: url(), a gradient, attr(), counter()) and each
+  // keyword ({ident}: open-quote, no-close-quote). What is inside a string
+  // is never a function: "url(test)" is text.
+  const contentTokens = c => {
+    const out = [];
     for (let i = 0; i < c.length;) {
       const ch = c[i];
       if (ch === '/') break;
       if (ch === '"' || ch === "'") {
         let j = i + 1;
         while (j < c.length && c[j] !== ch) j += c[j] === '\\' ? 2 : 1;
-        out += unescapeCss(c.slice(i + 1, j));
+        out.push({str: unescapeCss(c.slice(i + 1, j))});
         i = j + 1;
         continue;
       }
       const fn = /^(-?[-\w]+)\(/.exec(c.slice(i));
-      if (!fn) { i++; continue; }
+      if (!fn) {
+        const id = /^-?[-\w]+/.exec(c.slice(i));
+        if (id) out.push({ident: id[0].toLowerCase()});
+        i += id ? id[0].length : 1;
+        continue;
+      }
       let j = i + fn[0].length, level = 1, q = null;
       for (; j < c.length && level; j++) {
         const d = c[j];
@@ -5232,12 +5251,23 @@ _CONTENT_TEXT_JS = r"""
         else if (d === '(') level++;
         else if (d === ')') level--;
       }
-      if (/^counters?$/i.test(fn[1])) throw new Unreadable('counter() text');
-      if (fn[1].toLowerCase() === 'attr') {
-        const name = /^\s*([-\w]+)/.exec(c.slice(i + fn[0].length, j - 1));
+      out.push({fn: fn[1].toLowerCase(), args: c.slice(i + fn[0].length, j - 1)});
+      i = j;
+    }
+    return out;
+  };
+  // The text shown by a CSS ``content`` value: its strings and attr()
+  // values. Images and other functions (url(), gradients) show no text. A
+  // counter's value is not read here: Unreadable, never left out.
+  const contentText = (el, c) => {
+    let out = '';
+    for (const t of contentTokens(c)) {
+      if ('str' in t) out += t.str;
+      else if (/^counters?$/.test(t.fn || '')) throw new Unreadable('counter() text');
+      else if (t.fn === 'attr') {
+        const name = /^\s*([-\w]+)/.exec(t.args);
         if (name) out += el.getAttribute(name[1]) || '';
       }
-      i = j;
     }
     return out;
   };
@@ -5277,6 +5307,13 @@ _PAINTS_JS = r"""
       && !clear(s[`border${k}Color`]))
     || (!!s.borderImageSource && s.borderImageSource !== 'none')
     || paintsOutside(s) || (s.textDecorationLine || 'none') !== 'none';
+  // Whether a computed shadow list (box-shadow, text-shadow) paints: one
+  // layer of it in a color that is not clear ("0 0 1px transparent" draws
+  // nothing). A layer whose color cannot be read is taken to paint.
+  const shadowInk = v => !!v && v !== 'none' && v.split(/,(?![^(]*\))/).some(layer => {
+    const c = layer.match(/(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^)]*\)|transparent/);
+    return !c || !clear(c[0]);
+  });
   // Whether style s paints past its box, so even a box of no size paints:
   // a shadow (spread 200px around a 0x0 box), an outline, or a border image
   // set past the box by an outset above 0 on some side (a bare number is
@@ -5290,7 +5327,7 @@ _PAINTS_JS = r"""
         ? n * (parseFloat(s[`border${k}Width`]) || 0) > 0 : n > 0;
     });
   };
-  const paintsOutside = s => (!!s.boxShadow && s.boxShadow !== 'none')
+  const paintsOutside = s => shadowInk(s.boxShadow)
     || (!!s.borderImageSource && s.borderImageSource !== 'none' && outsetPast(s))
     || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
   // Whether el's ::before or ::after box (which) is laid out in its lines,
@@ -8279,14 +8316,14 @@ _EMPTY_ALONE_JS = (
   // DOM but set between "No" and "rows" by a flex order parts them all
   // the same, as does a box that paints something other than text there
   // (drawsApart: an <input type="button" value="pending">, an image, a
-  // ::before). Each by its first box (one with none kept after the one
-  // before it), by line, then across it as scope's direction reads.
-  // What shows apart from n's own is read once per scope in a look
-  // (leaves), and sorted there once in the order it paints (ranked): 800
-  // display: contents wrappers in one box walk it once, not once each;
-  // and whether any shows between two of n's own is two binary searches
-  // (painted), never a look at each: 6,400 wrappers of two pieces each
-  // ("Item <b>X</b>") read in O(n log n).
+  // ::before). Each by where its boxes sit (one with none kept where the
+  // one before it ends), by line, then across it as scope's direction
+  // reads. What shows apart from n's own is read once per scope in a look
+  // (leaves), and held there once, each box as one interval among the
+  // lines (ranked): 800 display: contents wrappers in one box walk it
+  // once, not once each; and whether any shows between two of n's own is
+  // a few binary searches (painted), never a look at each: 6,400 wrappers
+  // of two pieces each ("Item <b>X</b>") read in O(n log n).
   // A display: contents element has no box, but its ::before or ::after
   // content renders in the box around it, where a flex or grid order may
   // set it anywhere among the rest, at a place no script can measure:
@@ -8320,24 +8357,94 @@ _EMPTY_ALONE_JS = (
     const size = paintedSize(s);
     const sized = ['width', 'height'].every((d, k) => !/^[\\d.]+px$/.test(s[d])
       || size[k] > 0);
-    if (/\\b(url|image|image-set|[\\w-]*gradient)\\(/i.test(c) || paintsOutside(s)
+    // Read token by token (contentTokens): a url() or gradient draws, one
+    // inside a string ("url(test)") is text.
+    const tokens = contentTokens(c);
+    if (tokens.some(t => IMAGE_FN.test(t.fn || '')) || paintsOutside(s)
         || (paintsBox(s) && sized)) return true;
     // Text alone from here: it draws only in ink (inked, at a font size
-    // above 0); open-quote and close-quote only with quotes that hold
-    // some (not none, not all "").
+    // above 0), and only where some token draws a glyph that is not space.
     if (!inked(s) || !(parseFloat(s.fontSize) > 0)) return false;
-    const quoted = s.quotes !== 'none'
-      && s.quotes.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'/g,
-        q => q.length > 2 ? 'q' : ' ').trim() !== '';
-    const rest = c.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'/g, ' ').split('/')[0]
-      .replace(/\\battr\\([^)]*\\)|\\bno-(open|close)-quote\\b/gi, ' ')
-      .replace(/\\b(open|close)-quote\\b/gi, quoted ? '$&' : ' ');
-    if (rest.trim()) return true;
-    try {
-      return !!contentText(e, c).trim();
-    } catch (err) {
-      return true;
+    return quoteText(e, w, s, tokens).some(t => t === null || !!t.trim());
+  };
+  // The text each token of e's ``w`` content draws, null where it cannot
+  // be read (a counter's digits, a function not known here): each string,
+  // each attr() value, and each quote as the depth it is set at takes it
+  // from its quotes (quoteDepth): open-quote draws the pair of that depth
+  // (the last pair past them), close-quote the pair of the depth it
+  // closes, and nothing at depth 0; the no- forms draw nothing. quotes
+  // "" "End" open with nothing at any depth.
+  const IMAGE_FN = /^(-webkit-)?(url|image|image-set|cross-fade|element|[\\w-]*gradient)$/;
+  const quoteText = (e, w, s, tokens) => {
+    const pairs = [];
+    if (s.quotes === 'auto') pairs.push(['\\u201c', '\\u201d'], ['\\u2018', '\\u2019']);
+    else if (s.quotes !== 'none') {
+      const q = contentTokens(s.quotes).filter(t => 'str' in t).map(t => t.str);
+      for (let k = 0; k + 1 < q.length; k += 2) pairs.push([q[k], q[k + 1]]);
     }
+    const pair = d => pairs[Math.min(d, pairs.length - 1)];
+    let depth = null;
+    const at = () => (depth === null ? (depth = quoteDepth(e, w)) : depth);
+    return tokens.map(t => {
+      if ('str' in t) return t.str;
+      if (t.fn === 'attr') {
+        const name = /^\\s*([-\\w]+)/.exec(t.args);
+        return name ? e.getAttribute(name[1]) || '' : '';
+      }
+      if (/^counters?$/.test(t.fn || '')) {
+        const style = t.args.split(',').map(a => a.trim()).pop();
+        return /^none$/i.test(style) && t.args.includes(',') ? '' : null;
+      }
+      if (t.fn) return null;
+      if (t.ident === 'open-quote' || t.ident === 'no-open-quote') {
+        const d = at();
+        depth = d + 1;
+        return t.ident === 'open-quote' && pairs.length ? pair(d)[0] : '';
+      }
+      if (t.ident === 'close-quote' || t.ident === 'no-close-quote') {
+        const d = at();
+        if (d === 0) return '';
+        depth = d - 1;
+        return t.ident === 'close-quote' && pairs.length ? pair(d - 1)[1] : '';
+      }
+      return null;
+    });
+  };
+  // The quote depth at which e's ``w`` content starts: every open-quote
+  // and no-open-quote laid out before it in the flat tree raises it, every
+  // close-quote and no-close-quote lowers it but never below 0 (the
+  // nesting the page's quotes take). The page is walked once per look,
+  // only when a quote is asked of.
+  let depths = null;
+  const quoteDepth = (e, w) => {
+    if (!depths) {
+      depths = new Map();
+      let d = 0;
+      const step = (el, which) => {
+        depths.set(el, Object.assign(depths.get(el) || {}, {[which]: d}));
+        const ps = getComputedStyle(el, which), pc = ps.content;
+        if (!pc || pc === 'none' || pc === 'normal' || ps.display === 'none') return;
+        for (const t of contentTokens(pc)) {
+          if (/^(no-)?open-quote$/.test(t.ident || '')) d++;
+          else if (/^(no-)?close-quote$/.test(t.ident || '') && d > 0) d--;
+        }
+      };
+      const stack = [[document.documentElement, false]];
+      while (stack.length) {
+        const [el, done] = stack.pop();
+        if (done) {
+          step(el, '::after');
+          continue;
+        }
+        if (getComputedStyle(el).display === 'none') continue;
+        step(el, '::before');
+        stack.push([el, true]);
+        const kids = [...flatKids(el)].filter(k => k.nodeType === 1);
+        for (let k = kids.length - 1; k >= 0; k--) stack.push([kids[k], false]);
+      }
+    }
+    const got = depths.get(e);
+    return got && got[w] !== undefined ? got[w] : 0;
   };
   const drawsApart = e => {
     if (skipped(e) || unseen(e) || slotUnseen(e) || cutOut(e)) return null;
@@ -8349,14 +8456,17 @@ _EMPTY_ALONE_JS = (
       checkVisibilityCSS: true})) return null;
     const drawn = DRAWN.test(e.localName) || ['::before', '::after'].some(w => generated(e, w));
     const r = e.getBoundingClientRect();
-    return drawn && r.width > 0 && r.height > 0 ? [r, r] : null;
+    return drawn && r.width > 0 && r.height > 0 ? [r] : null;
   };
+  // Every box a node is laid out in, each line of wrapped text its own:
+  // "Status Pending" wrapped onto two rows sits on both.
   const placedBox = new Map();
   const boxOf = n => {
     if (!placedBox.has(n)) {
-      const b = boxes(n);
-      placedBox.set(n, b && b.map(r => ({top: r.top, bottom: r.bottom, left: r.left,
-        right: r.right})));
+      range.selectNodeContents(n);
+      const rs = [...range.getClientRects()].filter(r => r.width > 0 || r.height > 0)
+        .map(r => ({top: r.top, bottom: r.bottom, left: r.left, right: r.right}));
+      placedBox.set(n, rs.length ? rs : null);
     }
     return placedBox.get(n);
   };
@@ -8405,91 +8515,172 @@ _EMPTY_ALONE_JS = (
     }
     return lo;
   };
-  // Every placed entry of scope's apart (one with a box) in the order it
-  // paints, sorted once per scope in a look: by line, then across it as
-  // scope's direction reads (a row-reverse flex box, a flex order or a
-  // float puts "rows" before "No "), then by walk order. Lines are made of
-  // text alone, the shortest boxes first: one crossing no line (by more
-  // than 1px) starts one, one crossing a single line joins it, and one
-  // crossing two or more joins none, so no tall box ever bridges two: an
+  // Lines made of text alone, the shortest boxes first: one crossing no
+  // line (by more than 1px) starts one, held to its own band for good;
+  // one crossing a single line joins it, never stretching it; one
+  // crossing two or more joins none. No box ever bridges two lines: an
   // 80px/90px "1" beside "No", "Pending" and "rows" in three 30px grid
-  // rows leaves them three lines (near-linear where text is of one
-  // height, each line then put last). Any box not in a line (a 90px SVG, the
-  // tall "1") sits on every line it crosses, each found by two binary
-  // searches: a 100x60 image across two rows parts "No " from "rows" on
-  // the second; one crossing none, a half step before the next.
-  // ``keyOf`` places any box among them (on the first line it crosses);
-  // ``loose`` holds the walk indices of the entries with no place
-  // (UNPLACED, or text with no box), which part any two pieces they are
-  // not under.
+  // rows leaves them three, and a "1" crossing the rows of "No " and
+  // "Pending", then a taller "2" crossing "Pending" and "rows", leave "No "
+  // and "rows" two lines apart. The lines crossed are counted by two
+  // Fenwick trees (tops, bottoms), the one joined found by its rank:
+  // O(n log n), no line ever spliced into place.
+  const makeLines = rects => {
+    const num = (a, b) => a - b;
+    const height = r => r.bottom - r.top;
+    const order = [...rects].sort((p, q) => height(p) - height(q) || p.top - q.top);
+    const tops = [...new Set(rects.map(r => r.top))].sort(num);
+    const bottoms = [...new Set(rects.map(r => r.bottom))].sort(num);
+    const fenwick = n => {
+      const t = new Array(n + 1).fill(0);
+      return {
+        add: i => { for (i++; i <= n; i += i & -i) t[i]++; },
+        // How many are set at indices below i.
+        below: i => { let c = 0; for (; i > 0; i -= i & -i) c += t[i]; return c; },
+        // The index of the k-th set (from 0).
+        kth: k => {
+          let at = 0;
+          for (let step = 1 << Math.floor(Math.log2(n)); step; step >>= 1) {
+            if (at + step <= n && t[at + step] <= k) { at += step; k -= t[at]; }
+          }
+          return at;
+        },
+      };
+    };
+    const byTop = fenwick(tops.length), byBottom = fenwick(bottoms.length);
+    const atTop = new Map(), lines = [], lineOf = new Map();
+    for (const r of order) {
+      // Lines this one crosses by more than 1px: past those whose bottom is
+      // within 1px of its top, before those whose top is within 1px of its
+      // bottom.
+      const k0 = byBottom.below(countBefore(bottoms, r.top + 1, num, true));
+      const k1 = byTop.below(countBefore(tops, r.bottom - 1, num));
+      if (k1 <= k0) {
+        const line = {top: r.top, bottom: r.bottom}, ti = countBefore(tops, r.top, num);
+        byTop.add(ti);
+        byBottom.add(countBefore(bottoms, r.bottom, num));
+        if (!atTop.has(ti)) atTop.set(ti, []);
+        atTop.get(ti).push(line);
+        lines.push(line);
+        lineOf.set(r, line);
+      } else if (k1 - k0 === 1) {
+        const ti = byTop.kth(k0);
+        lineOf.set(r, atTop.get(ti)[k0 - byTop.below(ti)]);
+      }
+    }
+    lines.sort((p, q) => p.top - q.top || p.bottom - q.bottom);
+    lines.forEach((line, k) => { line.k = k; });
+    return {lines, lineOf};
+  };
+  // Where a box sits among the lines, as an interval: on lines s0 to s1
+  // (its own line; else every one it crosses; else, crossing none, a half
+  // step before the next), across lo to hi as scope's direction reads.
+  const placer = ({lines, lineOf}, rtl) => {
+    const fromLine = top => countBefore(lines, top, (l, t) => (l.bottom - 1 <= t ? -1 : 1));
+    const toLine = bottom => countBefore(lines, bottom, (l, b) => (l.top + 1 < b ? -1 : 1));
+    return b => {
+      const lo = rtl ? -b.right : b.left, hi = rtl ? -b.left : b.right;
+      const line = lineOf.get(b);
+      if (line) return {s0: line.k, s1: line.k, lo, hi};
+      const k0 = fromLine(b.top), k1 = toLine(b.bottom);
+      return k1 > k0 ? {s0: k0, s1: k1 - 1, lo, hi} : {s0: k0 - 0.5, s1: k0 - 0.5, lo, hi};
+    };
+  };
+  // Boxes placed as intervals (placer), each held once however many lines
+  // it crosses, counted by where they lie against two pieces of text: an
+  // n / 40 1px SVGs across n lines are n / 40 intervals, never one entry
+  // a line. Counts are binary searches over sorted ends, by line and
+  // across it, and, for boxes across many lines on a piece's own line,
+  // over Fenwick trees of sorted ends (O(log^2 n)).
+  const boxIndex = ps => {
+    const num = (a, b) => a - b;
+    const cnt = (list, v, eq) => (list ? countBefore(list, v, num, eq) : 0);
+    const sorted = (list, f) => list.map(f).sort(num);
+    const grouped = (list, key, val) => {
+      const m = new Map();
+      for (const x of list) {
+        if (!m.has(x[key])) m.set(x[key], []);
+        m.get(x[key]).push(x[val]);
+      }
+      for (const v of m.values()) v.sort(num);
+      return m;
+    };
+    const tall = ps.filter(x => x.s0 < x.s1), flat = ps.filter(x => x.s0 === x.s1);
+    const s0s = sorted(ps, x => x.s0), s1s = sorted(ps, x => x.s1);
+    const loAt = grouped(ps, 's0', 'lo'), hiAt = grouped(ps, 's1', 'hi');
+    const flatLo = grouped(flat, 's0', 'lo'), flatHi = grouped(flat, 's0', 'hi');
+    // How many tall boxes have key below k (or at it, with kEq) and val
+    // below v (or at it, with vEq), built once asked.
+    const dominance = {};
+    const dom = (key, val) => {
+      const name = key + val;
+      if (!dominance[name]) {
+        const pts = tall.map(x => [x[key], x[val]]).sort((p, q) => p[0] - q[0]);
+        const keys = pts.map(x => x[0]), bit = [null];
+        for (let i = 1; i <= pts.length; i++) {
+          bit.push(pts.slice(i - (i & -i), i).map(x => x[1]).sort(num));
+        }
+        dominance[name] = (k, kEq, v, vEq) => {
+          let c = 0;
+          for (let i = cnt(keys, k, kEq); i > 0; i -= i & -i) c += cnt(bit[i], v, vEq);
+          return c;
+        };
+      }
+      return dominance[name];
+    };
+    // Those set on line k (to it from before, with lo < x) or, past it,
+    // at the end of line k (from it on, with hi > y).
+    const startsAt = (k, x) => cnt(loAt.get(k), x);
+    const endsAt = (k, y) => {
+      const list = hiAt.get(k);
+      return list ? list.length - cnt(list, y, true) : 0;
+    };
+    return {
+      count: ps.length,
+      // Before a piece starting at x on line k: on a line above, or on
+      // its line starting before it.
+      before: (k, x) => cnt(s0s, k) + startsAt(k, x),
+      // After a piece ending at y on line k: on a line below, or on its
+      // line ending past it.
+      after: (k, y) => ps.length - cnt(s1s, k, true) + endsAt(k, y),
+      // Between a piece ending at y on line ka and one starting at x on
+      // a later line kb: on a line between (or across from one to the
+      // other), past y on ka, or before x on kb.
+      across: (ka, y, kb, x) => cnt(s0s, kb) - cnt(s1s, ka, true) + endsAt(ka, y)
+        + startsAt(kb, x),
+      // Between a piece ending at y and one starting at x on line k:
+      // across k, reaching past y and starting before x (a box whose
+      // left edge sits 1px before "No " but reaches past it into the gap
+      // to "rows" is between them). With x before y (the two overlap),
+      // across their middle.
+      on: (k, y, x) => {
+        if (x < y) y = x = (x + y) / 2;
+        const spanLo = dom('s0', 'lo')(k, true, x, false) - dom('s1', 'lo')(k, false, x, false);
+        const spanHi = dom('s0', 'hi')(k, true, y, true) - dom('s1', 'hi')(k, false, y, true);
+        return cnt(flatLo.get(k), x) - cnt(flatHi.get(k), y, true)
+          + (tall.length ? spanLo - spanHi : 0);
+      },
+    };
+  };
+  // Every placed entry of scope's apart (one with a box), each box of it
+  // (each line of wrapped text) placed among the lines as an interval
+  // (placer) and held in one index (boxIndex); ``place`` places any box
+  // among them; ``loose`` holds the walk indices of the entries with no
+  // place (UNPLACED, or text with no box), which part any two pieces they
+  // are not under.
   const ranked = scope => {
     const got = leaves(scope);
     if (got.ranked) return got.ranked;
     const rtl = getComputedStyle(scope).direction === 'rtl';
-    const placed = [], loose = [];
+    const loose = [], frags = [];
     for (const x of got.apart) {
-      if (x.box) placed.push(x);
-      else loose.push(x.i);
+      if (!x.box) loose.push(x.i);
+      else for (const b of x.box) frags.push([b, !!x.text]);
     }
-    // Lines sorted by top, apart but for 1px: the first a box from top to
-    // bottom crosses, and the first past it.
-    const lines = [], lineAt = new Map();
-    const fromLine = top => {
-      let lo = 0, hi = lines.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (lines[mid].bottom - 1 <= top) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo;
-    };
-    const toLine = bottom => {
-      let lo = 0, hi = lines.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (lines[mid].top + 1 < bottom) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo;
-    };
-    const height = b => b.bottom - b.top;
-    const texts = placed.filter(p => p.text).map(p => p.box[0])
-      .sort((p, q) => height(p) - height(q) || p.top - q.top);
-    for (const b of texts) {
-      const k0 = fromLine(b.top), k1 = toLine(b.bottom);
-      if (k1 <= k0) {
-        const line = {top: b.top, bottom: b.bottom};
-        lines.splice(k0, 0, line);
-        lineAt.set(b, line);
-      } else if (k1 - k0 === 1) {
-        const line = lines[k0];
-        line.top = Math.min(line.top, b.top);
-        line.bottom = Math.max(line.bottom, b.bottom);
-        lineAt.set(b, line);
-      }
-    }
-    lines.forEach((line, k) => { line.k = k; });
-    // A box's lines: its own, else every one it crosses, else a half step
-    // before the next.
-    const linesOf = b => {
-      if (lineAt.has(b)) return [lineAt.get(b).k];
-      const k0 = fromLine(b.top), k1 = toLine(b.bottom);
-      if (k1 > k0) return Array.from({length: k1 - k0}, (_, k) => k0 + k);
-      return [k0 - 0.5];
-    };
-    const keyOf = (b, i) => [linesOf(b)[0], rtl ? -b.right : b.left, i];
-    const sorted = [];
-    for (const x of placed) {
-      const b = x.box[0], across = rtl ? -b.right : b.left;
-      for (const k of linesOf(b)) sorted.push({i: x.i, key: [k, across, x.i]});
-    }
-    sorted.sort((p, q) => cmpKey(p.key, q.key));
-    const posOf = new Map();
-    sorted.forEach((x, k) => {
-      if (!posOf.has(x.i)) posOf.set(x.i, []);
-      posOf.get(x.i).push(k);
-    });
-    got.ranked = {keyOf, sorted, posOf, loose};
+    const place = placer(makeLines(frags.filter(f => f[1]).map(f => f[0])), rtl);
+    const placedOf = x => (x.box || []).filter(b => b.right > b.left && b.bottom > b.top)
+      .map(place);
+    got.ranked = {place, placedOf, loose, index: boxIndex(got.apart.flatMap(placedOf))};
     return got.ranked;
   };
   const cmpKey = (p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2];
@@ -8507,7 +8698,7 @@ _EMPTY_ALONE_JS = (
   };
   const painted = (n, scope) => {
     const {at, apart, byParent} = leaves(scope);
-    const {keyOf, sorted, posOf, loose} = ranked(scope);
+    const {place, placedOf, loose, index} = ranked(scope);
     const deep = new Set(), own = [], spans = [];
     // What is under n: the walk index spans of its children, joined where
     // they meet (one span for siblings walked in a row).
@@ -8522,18 +8713,24 @@ _EMPTY_ALONE_JS = (
     const mine = i => spans.some(([a, b]) => i >= a && i < b);
     const first = spans.length ? apartFrom(apart, spans[0][0]) : apart.length;
     const past = spans.length ? apartFrom(apart, spans[spans.length - 1][1]) : first;
-    // Each of n's own by its first box, one with none kept after the one
-    // before it (the nearest shown apart before it, for the first).
+    // Each of n's own placed among the lines (place) from where its first
+    // box starts to where its last ends (a piece wrapped onto two lines
+    // ends on the second), one with none kept where the one before it ends
+    // (the nearest shown apart before it, for the first); sorted by where
+    // it starts.
     let prev = null;
     if (own.length && !boxOf(own[0].c)) {
       for (let k = apartFrom(apart, own[0].i) - 1; k >= 0 && !prev; k--) {
-        if (!mine(apart[k].i) && apart[k].box) prev = apart[k].box[0];
+        const box = apart[k].box;
+        if (!mine(apart[k].i) && box) prev = place(box[box.length - 1]);
       }
     }
     for (const o of own) {
       const box = boxOf(o.c);
-      prev = box ? box[0] : prev;
-      o.key = prev ? keyOf(prev, o.i) : null;
+      o.start = box ? place(box[0]) : prev;
+      prev = box ? place(box[box.length - 1]) : prev;
+      o.end = prev;
+      o.key = o.start ? [o.start.s0, o.start.lo, o.i] : null;
     }
     // One with no box at all paints before every one with one.
     const order = (p, q) => !p.key || !q.key
@@ -8543,28 +8740,29 @@ _EMPTY_ALONE_JS = (
     // own (or before the first, after the last) is all a read takes of it,
     // as any run of them parts n's text once. One with no place, not
     // under n, falls between any two. The rest are counted by where they
-    // sort, n's own taken out: what lies between two of n's own is found
-    // by two binary searches, never by looking at each.
+    // lie (boxIndex), every box of them as one interval, those under n
+    // counted alike and taken out: what lies between two of n's own is a
+    // few binary searches, never a look at each.
     const underLoose = spans.reduce((t, [a, b]) => t + countBefore(loose, b, (v, w) => v - w)
       - countBefore(loose, a, (v, w) => v - w), 0);
     const looseOut = loose.length > underLoose;
-    const minePos = [];
+    const mineBoxes = [];
     let mineCount = 0;
     for (let k = first; k < past; k++) {
       if (!mine(apart[k].i)) continue;
       mineCount++;
-      if (posOf.has(apart[k].i)) minePos.push(...posOf.get(apart[k].i));
+      mineBoxes.push(...placedOf(apart[k]));
     }
-    minePos.sort((p, q) => p - q);
-    const byKey = (x, key) => cmpKey(x.key, key);
+    const ours = boxIndex(mineBoxes);
+    const shows = count => count(index) - count(ours) > 0;
     const between = (a, b) => {
       if (looseOut) return true;
-      const lo = !a || !a.key ? 0 : countBefore(sorted, a.key, byKey, true);
-      const hi = !b ? sorted.length : !b.key ? 0 : countBefore(sorted, b.key, byKey);
-      if (hi <= lo) return false;
-      const ours = countBefore(minePos, hi, (v, w) => v - w)
-        - countBefore(minePos, lo, (v, w) => v - w);
-      return hi - lo > ours;
+      if (b && !b.start) return false;
+      if (!b) return shows(a.end ? ix => ix.after(a.end.s1, a.end.hi) : ix => ix.count);
+      if (!a || !a.end) return shows(ix => ix.before(b.start.s0, b.start.lo));
+      const ka = a.end.s1, kb = b.start.s0, y = a.end.hi, x = b.start.lo;
+      if (ka === kb) return shows(ix => ix.on(ka, y, x));
+      return ka < kb && shows(ix => ix.across(ka, y, kb, x));
     };
     const others = apart.length > mineCount;
     const got = [];
@@ -10802,6 +11000,7 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
             shown = nodes[key]
             break
         key = up.get(key)
+    aimed = shown["backendNodeId"]
     styles: dict[int, tuple[bool, bool, str, str]] = {}
     control_box: list[float] = []
     in_closed: dict[int, bool] = {}
@@ -10937,12 +11136,13 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
 
     try:
         text = _flat_text(shown, nodes, style)
+        held = _hit_held(devtools, nodes, up, hit, aimed)
     except unanswered + (ValueError,):
         return None
     # A disabled control inside a closed shadow root (disabled, in a
     # disabled fieldset, inert or aria-disabled) is a hit that takes no
     # press: a row is pressed beside it.
-    pressless = (hit, text, True, False) if control else None
+    pressless = (hit, text, True, False, held) if control else None
     aria: bool | None = None
     key = hit
     below: int | None = None
@@ -10970,7 +11170,7 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
                     # A disabled fieldset inside a closed shadow root is a
                     # group of controls that take no press: passed over too.
                     if pressless is None and key in closed:
-                        return hit, text, True, False
+                        return hit, text, True, False, held
                     return pressless
             # Only "true" or "false" (any case) says; "" is unset.
             said = attrs.get("aria-disabled", "").lower()
@@ -11003,7 +11203,131 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
         below, key = key, up.get(key)
     if aria is True:
         return pressless
-    return hit, text, control, True
+    return hit, text, control, True, held
+
+
+def _closed_roots_held(root: Any, hit: int) -> list[int]:
+    """The closed shadow roots (``backendNodeId``) of DevTools document
+    ``root`` the hold of ``hit`` reads (:data:`_HOLD_HIT_JS`): each one the
+    hit renders in, up the flat tree (the slot a node renders in, in a
+    closed root too) to its document, and each one inside the control it is
+    in (:func:`_is_control`; the hit itself with none), whose label it may
+    hold. None beside them: the walk never resolves a sibling component's
+    root."""
+    nodes: dict[int, Any] = {}
+    up: dict[int, int] = {}
+    stack: list[tuple[Any, int | None]] = [(root, None)]
+    while stack:
+        node, parent = stack.pop()
+        key = node["backendNodeId"]
+        nodes[key] = node
+        slot = node.get("assignedSlot")
+        if slot:
+            up[key] = slot["backendNodeId"]
+        elif parent is not None:
+            up[key] = parent
+        for kid in (
+            node.get("shadowRoots", [])
+            + node.get("children", [])
+            + node.get("pseudoElements", [])
+        ):
+            stack.append((kid, key))
+        if "contentDocument" in node:
+            stack.append((node["contentDocument"], key))
+    closed = lambda n: n.get("shadowRootType") == "closed"  # noqa: E731
+    found: list[int] = []
+    if hit not in nodes:
+        return found
+    control: int | None = None
+    key: int | None = hit
+    while key is not None and nodes[key].get("nodeType") != 9:
+        if closed(nodes[key]):
+            found.append(key)
+        if control is None and _is_control(nodes[key]):
+            control = key
+        key = up.get(key)
+    below = [nodes[hit if control is None else control]]
+    while below:
+        node = below.pop()
+        for shadow in node.get("shadowRoots", []):
+            if closed(shadow) and shadow["backendNodeId"] not in found:
+                found.append(shadow["backendNodeId"])
+        below.extend(node.get("shadowRoots", []) + node.get("children", []))
+    return found
+
+
+def _hit_held(
+    devtools: Any, nodes: dict[int, Any], up: dict[int, int], hit: int, aimed: int
+) -> tuple[Any, ...]:
+    """What holds DevTools' hit ``hit`` where it is, for the press to find
+    again: every node from it up the flat tree (``up``: the slot it renders
+    in, in a closed shadow root too, each shadow root and host, each frame),
+    and what Chromium makes of the control ``aimed`` (the hit with none)
+    for assistive technology (:func:`_accessible`). A component put in place
+    of a box around the hit, its closed root attached while it was detached
+    (so DevTools pushed none), holding a button the hit now renders in, is
+    another chain; a label that turns in a way no script reads is another
+    name."""
+    chain: list[int] = []
+    key: int | None = hit
+    while key is not None:
+        chain.append(key)
+        key = up.get(key)
+    # The element the control is: a hit on ::before text, or on text, is its
+    # element's.
+    key = aimed
+    while key in up and (
+        nodes[key].get("pseudoType") or nodes[key].get("nodeType") != 1
+    ):
+        key = up[key]
+    return tuple(chain), _accessible(devtools, key)
+
+
+def _accessible(devtools: Any, key: int) -> tuple[Any, ...]:
+    """What Chromium makes of DevTools node ``key`` for assistive
+    technology: its role, its name and its description as the browser
+    computes them (``Accessibility.getPartialAXTree``: a ``<label for>``,
+    an IDREF holding a no-break space, ``ariaLabelledByElements``,
+    ``aria-describedby``, a quote whose depth a ``no-open-quote`` before it
+    moves, through closed shadow roots), and the text laid out in it and in
+    each node its name and description come from
+    (``DOMSnapshot.captureSnapshot``: a counter drawn in a labelling span,
+    which the name leaves out, turned 1 to 2 is another label)."""
+    found = devtools.send(
+        "Accessibility.getPartialAXTree",
+        {"backendNodeId": key, "fetchRelatives": False},
+    )["nodes"]
+    ax = next((n for n in found if n.get("backendDOMNodeId") == key), {})
+    value = lambda field: (ax.get(field) or {}).get("value")  # noqa: E731
+    sources = [key]
+    related = [p.get("value") or {} for p in ax.get("properties", [])]
+    for source in (ax.get("name") or {}).get("sources", []):
+        related += [source.get("attributeValue") or {}]
+        related += [source.get("nativeSourceValue") or {}]
+    for held in related:
+        sources += [n["backendDOMNodeId"] for n in held.get("relatedNodes", [])]
+    snapshot = devtools.send("DOMSnapshot.captureSnapshot", {"computedStyles": []})
+    strings = snapshot["strings"]
+    laid: dict[int, list[str]] = {k: [] for k in sources}
+    for doc in snapshot["documents"]:
+        ids, parents = doc["nodes"]["backendNodeId"], doc["nodes"]["parentIndex"]
+        layout = doc["layout"]
+        for at, text in zip(layout["nodeIndex"], layout["text"]):
+            if text < 0:
+                continue
+            # Each node it is laid out under that a name comes from.
+            node = at
+            while node >= 0:
+                if ids[node] in laid:
+                    laid[ids[node]].append(strings[text])
+                node = parents[node]
+    return (
+        ax.get("ignored"),
+        value("role"),
+        value("name"),
+        value("description"),
+        tuple((k, tuple(laid[k])) for k in sources),
+    )
 
 
 #: Whether ``el``, pressed at ``[x, y]`` in its own document, ``[px, py]``
@@ -11542,14 +11866,18 @@ _HOLD_HIT_JS = (
   // counters and the element's, and each attribute its attr() names: an
   // open-quote whose quotes "Open" "End" turn "Preview" "End" keeps its
   // content), each one's own text, aria-label, title, alt and value, and
-  // the whole label of each element its aria-labelledby names, looked up
-  // in the root of the element that names it (a slotted <span
-  // aria-labelledby="lbl"> names the "lbl" beside it, never one in the
-  // button's root; that one's own aria-label, alt, generated text and
-  // text too), each read once: an <img alt> in the button, or the
-  // aria-label of the element that labels it, turned "Preview" is another
-  // label.
-  const ATTRS = ['aria-label', 'title', 'alt', 'aria-labelledby'];
+  // the whole label of each element its aria-labelledby or
+  // aria-describedby names (split at ASCII whitespace alone, as IDREFs
+  // are: an id holding a no-break space is one), looked up in the root of
+  // the element that names it (a slotted <span aria-labelledby="lbl">
+  // names the "lbl" beside it, never one in the button's root; that one's
+  // own aria-label, alt, generated text and text too), each element its
+  // ariaLabelledByElements or ariaDescribedByElements holds, and each
+  // <label> of it (a <label for> beside a blank button), each read once:
+  // an <img alt> in the button, or the aria-label of the element that
+  // labels it, turned "Preview" is another label. Chromium's own name and
+  // description of the control are held besides (_hit_held).
+  const ATTRS = ['aria-label', 'title', 'alt', 'aria-labelledby', 'aria-describedby'];
   const kids = domGet(Node, 'childNodes');
   const nodeText = domGet(Node, 'nodeValue');
   const whole = c => {
@@ -11586,11 +11914,14 @@ _HOLD_HIT_JS = (
       own.map(e => [drawn(e, '::before'), drawn(e, '::after'),
         ...COUNTERS.map(k => style(e)[k]),
         ...ATTRS.map(a => domAttr(e, a)), typeof e.value === 'string' ? e.value : null,
-        (domAttr(e, 'aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => {
-          const root = rootOf(e);
-          const n = root.getElementById ? root.getElementById(id) : null;
-          return n ? label(n, seen) : null;
-        })])];
+        ...['aria-labelledby', 'aria-describedby'].map(a => (domAttr(e, a) || '')
+          .split(/[\\t\\n\\f\\r ]+/).filter(Boolean).map(id => {
+            const root = rootOf(e);
+            const n = root.getElementById ? root.getElementById(id) : null;
+            return n ? label(n, seen) : null;
+          })),
+        ...['ariaLabelledByElements', 'ariaDescribedByElements', 'labels']
+          .map(k => [...(e[k] || [])].map(n => label(n, seen)))])];
   };
   const said = () => {
     const c = control();

@@ -16636,6 +16636,496 @@ def test_generated_text_that_draws_ink_parts_the_marker(env: Env, rule: str) -> 
         context.close()
 
 
+# --- Codex R62: the control held by what Chromium names it and the nodes ---
+# --- around the hit, lines no staircase joins, boxes held as intervals, ----
+# --- and generated text read by the ink each token draws -------------------
+
+#: A closed root's <x-wrap> holding <span>+</span> put out of place, once,
+#: by a new <x-wrap>, its closed root (attached while it is detached, so
+#: DevTools pushes none) holding <button aria-label="Shut"> whose slot
+#: takes the very <span>.
+_R62_REPLACED_WRAP = (
+    "if (window.replaced) return; window.replaced = true;"
+    " const old = root.firstChild; const w = document.createElement('x-wrap');"
+    " const r = w.attachShadow({mode: 'closed'});"
+    ' r.innerHTML = \'<button aria-label="Shut" style="padding:0;border:0;'
+    "display:block\"><slot></slot></button>';"
+    " r.firstChild.onclick = () => window.previews++;"
+    " w.appendChild(old.firstChild); old.replaceWith(w);"
+)
+
+_R62_SPAN = '<span style="display:inline-block;width:40px;height:20px">+</span>'
+_R62_BUTTON = 'style="padding:0;border:0;width:140px;height:25px;font:16px monospace"'
+
+#: Each case: the closed root's content, a script run with the counters,
+#: the change, and whether it runs on pointerenter (else after the hit
+#: check, right before the last look).
+_R62_RELABELLED = {
+    # Finding 1: an ancestor replaced by a new closed-root component.
+    "replaced-ancestor": (
+        f"<x-wrap>{_R62_SPAN}</x-wrap>",
+        "",
+        _R62_REPLACED_WRAP,
+        False,
+    ),
+    # Finding 2a: the visible <label for> beside a blank button turns.
+    "label-for": (
+        f'<button id="act" {_R62_BUTTON}></button><label for="act">One</label>',
+        "",
+        "root.querySelector('label').textContent = 'Two';",
+        False,
+    ),
+    # Finding 2b: an id holding a no-break space, one IDREF.
+    "nbsp-idref": (
+        f'<button aria-labelledby="x&#160;y" {_R62_BUTTON}>+</button>'
+        '<span hidden id="x&#160;y">One</span>',
+        "",
+        "root.getElementById('x\\u00a0y').textContent = 'Two';",
+        False,
+    ),
+    # Finding 2c: ariaLabelledByElements, the label turned on pointerenter.
+    "reflected-label": (
+        f"<button {_R62_BUTTON}>+</button><span hidden>One</span>",
+        "root.firstChild.ariaLabelledByElements = [root.lastChild];",
+        "root.lastChild.textContent = 'Two';",
+        True,
+    ),
+    # Finding 3a: a no-open-quote before the button (set out of flow: the
+    # button never moves) raises its quote depth: "Open" turns "Shut".
+    "quote-depth": (
+        '<section style="display:contents"><i style="position:absolute"></i>'
+        f"<button {_R62_BUTTON}></button></section>"
+        '<style>section { quotes: "Open" "End" "Shut" "End" }'
+        " button::after { content: open-quote }"
+        " i.on::before { content: no-open-quote }</style>",
+        "",
+        "root.querySelector('i').className = 'on';",
+        False,
+    ),
+    # Finding 3b: the counter a labelling span draws turns 1 to 2.
+    "label-counter": (
+        f'<section style="counter-reset: n 1"><button aria-labelledby="label"'
+        f' {_R62_BUTTON}>+</button><span id="label">Row</span></section>'
+        "<style>#label::after { content: counter(n) }</style>",
+        "",
+        "root.firstChild.style.counterReset = 'n 2';",
+        False,
+    ),
+    # Finding 8: the description turned on pointerenter.
+    "description": (
+        f'<button aria-describedby="d" {_R62_BUTTON}>Open</button>'
+        '<span hidden id="d">One</span>',
+        "",
+        "root.getElementById('d').textContent = 'Two';",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "kept"])
+@pytest.mark.parametrize("case", sorted(_R62_RELABELLED))
+def test_a_control_chromium_names_or_places_otherwise_at_the_press_is_not_pressed(
+    env: Env, case: str, changed: bool
+) -> None:
+    # Codex R62: a closed-root ancestor replaced by a new component (its
+    # closed root attached while detached, so DevTools pushed none), a
+    # <label for> beside a blank button, an IDREF holding a no-break space,
+    # ariaLabelledByElements, a quote depth moved by a no-open-quote before
+    # the button, a counter in a labelling span and an aria-describedby
+    # each turned between the hit check and the press: the button took a
+    # mousedown and a click. The press holds the nodes DevTools finds
+    # around the hit and the role, name and description Chromium gives the
+    # control, with the text laid out in each node they come from, and
+    # checks them again right before the press; kept, it opens once.
+    content, setup, change, on_enter = _R62_RELABELLED[case]
+    script = setup
+    if changed and on_enter:
+        script += f"host.addEventListener('pointerenter', () => {{ {change} }});"
+    elif changed:
+        script += f"window.change = () => {{ {change} }};"
+    site = _closed_button_site(_R60_COUNTERS + script, content)
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if case == "reflected-label" and not page.evaluate(
+            "'ariaLabelledByElements' in Element.prototype"
+        ):
+            pytest.skip("this Chromium has no ariaLabelledByElements")
+        if changed and not on_enter:
+            _r55_change_after_aim(kernel, "window.change()")
+        if changed:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate(
+                "[window.downs, window.clicks, window.opens, window.previews]"
+            ) == [0, 0, 0, 0]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.clicks]") == [1, 1]
+    finally:
+        context.close()
+
+
+def _r62_hosts_site(n: int) -> str:
+    """A light-DOM Open button beside ``n`` empty hosts, each with a closed
+    shadow root."""
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<button id="open">Open</button>' + '<div class="h"></div>' * n + "<script>"
+        "window.opens = 0;"
+        " document.getElementById('open').onclick = () => window.opens++;"
+        " for (const h of document.querySelectorAll('.h'))"
+        " h.attachShadow({mode: 'closed'});</script></body></html>"
+    )
+
+
+def test_a_click_beside_many_closed_roots_resolves_only_its_own(env: Env) -> None:
+    # Codex R62: an ordinary light-DOM click beside 0, 128 and 512 empty
+    # hosts with closed roots issued 1, 129 and 513 DOM.resolveNode calls:
+    # the hold resolved every closed root in the document. Only the closed
+    # roots around the hit (and in its control) are resolved.
+    resolved: dict[int, int] = {}
+    for n in (0, 128, 512):
+        context = env.browser.new_context()
+        try:
+            kernel = _site_kernel(context, _r62_hosts_site(n), ("header", "open"), {})
+            devtools = kernel._devtools()
+            real = devtools.send
+            calls: Counter[str] = Counter()
+
+            def send(method: str, params: Any = None, real: Any = real) -> Any:
+                calls[method] += 1
+                return real(method, params)
+
+            devtools.send = send
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+            resolved[n] = calls["DOM.resolveNode"]
+        finally:
+            context.close()
+    assert resolved[512] == resolved[0] <= 5, resolved
+    assert resolved[128] == resolved[0], resolved
+
+
+def _r62_placed_site(spans: list[tuple[str, int, int, int, bool]]) -> str:
+    """Spans set absolutely, each ``(text, left, top, font size, light)``:
+    light ones in a display: contents span slotted into a shadow box that
+    holds the rest."""
+
+    def span(text: str, left: int, top: int, size: int) -> str:
+        return (
+            f'<span style="position:absolute;left:{left}px;top:{top}px;'
+            f'font:{size}px/{size}px monospace;white-space:pre">{text}</span>'
+        )
+
+    light = "".join(span(t, x, y, s) for t, x, y, s, lit in spans if lit)
+    shadow = "".join(span(t, x, y, s) for t, x, y, s, lit in spans if not lit)
+    return _r54_light_site(
+        f'<span style="display:contents">{light}</span>',
+        '<div style="position:relative;height:120px;width:400px"><slot></slot>'
+        f"{shadow}</div>",
+    )
+
+
+#: Codex R62's staircase: "1" crosses the lines of "No " and "Pending",
+#: "2" those of "Pending" and "rows", each taller than the one before.
+_R62_STAIRCASE = [
+    ("No ", 0, 0, 10, True),
+    ("Pending", 40, 20, 18, False),
+    ("rows", 0, 50, 26, True),
+    ("1", 230, 6, 16, False),
+    ("2", 260, 33, 22, False),
+]
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+def test_successively_taller_glyphs_never_join_three_text_rows(
+    env: Env, marker: str
+) -> None:
+    # Codex R62: "1" crossing the rows of "No " and "Pending" stretched the
+    # first line over "Pending", and a taller "2" crossing "Pending" and
+    # "rows" stretched it over "rows": "No " and "rows" read together, and
+    # the list ended empty with []. A line keeps the band of the text that
+    # started it: no box ever stretches it.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r62_placed_site(_R62_STAIRCASE)
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        # The staircase as built: each glyph crosses the two rows it bridges.
+        boxes = pager.k.page.evaluate(
+            "(() => { const host = document.getElementById('host');"
+            " const r = document.createRange(); const out = {};"
+            " const all = [...host.querySelectorAll('span span'),"
+            " ...host.shadowRoot.querySelectorAll('span')];"
+            " for (const s of all) { r.selectNodeContents(s);"
+            " const b = r.getBoundingClientRect(); out[s.textContent.trim()] ="
+            " [b.top, b.bottom]; } return out; })()"
+        )
+        for glyph, a, b in (("1", "No", "Pending"), ("2", "Pending", "rows")):
+            assert boxes[glyph][0] < boxes[a][1] - 1, boxes
+            assert boxes[glyph][1] > boxes[b][0] + 1, boxes
+            assert boxes[a][1] < boxes[b][0], boxes
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_one_text_row_beside_a_taller_glyph_still_reads_whole(env: Env) -> None:
+    # The same "No " and "rows" on one row, a taller "1" beside them on it:
+    # "No rows" reads together and the list is empty.
+    site = _r62_placed_site(
+        [("No ", 0, 10, 14, True), ("rows", 40, 10, 14, True), ("1", 230, 0, 30, False)]
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+def _r62_grid_site(between: str) -> str:
+    """R61's two 30px grid rows, light "No " and "rows" in row 2's outer
+    columns, ``between`` in the shadow grid."""
+    return _r54_light_site(
+        '<span style="display:contents"><span style="grid-row:2;grid-column:1">No'
+        ' </span><span style="grid-row:2;grid-column:3">rows</span></span>',
+        '<div style="display:grid;grid-template-rows:30px 30px;'
+        f'grid-template-columns:100px 100px 100px"><slot></slot>{between}</div>',
+    )
+
+
+_R62_PENDING_WIDE = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200'"
+    " height='60'%3E%3Ctext x='102' y='47' font-size='14'%3EPending%3C/text%3E"
+    "%3C/svg%3E"
+)
+
+_R62_SEPARATORS = {
+    # Finding 5: "Status Pending" wrapped in a 70px cell across both rows.
+    "wrapped-text": '<span style="grid-row:1 / 3;grid-column:2;width:70px;'
+    'font:16px/30px monospace">Status Pending</span>',
+    # Finding 6: a 200x60 image across columns 1 and 2, its left edge 1px
+    # before "No ", drawing "Pending" between "No " and "rows".
+    "wide-image": '<img width="200" height="60" style="grid-row:1 / 3;'
+    f'grid-column:1 / 3;transform:translateX(-1px)" src="{_R62_PENDING_WIDE}">',
+}
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+@pytest.mark.parametrize("case", sorted(_R62_SEPARATORS))
+def test_a_separator_across_rows_parts_the_marker_on_each(
+    env: Env, case: str, marker: str
+) -> None:
+    # Codex R62: "Status Pending" wrapped onto both rows was placed by its
+    # first line alone, "Status"; a 200x60 SVG whose left edge sits 1px
+    # before "No " sorted before it, its reach across the gap to "rows"
+    # never seen: "No rows" read together and the list ended empty with
+    # []. Every line of text is placed, and a box parts two pieces where
+    # it reaches into the gap between them.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(
+        env, _r62_grid_site(_R62_SEPARATORS[case]), "#list .item", marker
+    )
+    try:
+        if case == "wrapped-text":
+            assert (
+                pager.k.page.evaluate(
+                    "(() => { const r = document.createRange(); r.selectNodeContents("
+                    "document.getElementById('host').shadowRoot.querySelector("
+                    "'span').firstChild); return r.getClientRects().length; })()"
+                )
+                == 2
+            )
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        '<svg width="6" height="60" style="grid-row:1 / 3;grid-column:1;'
+        'transform:translateX(-8px)"><rect width="6" height="60"/></svg>',
+        '<svg width="20" height="60" style="grid-row:1 / 3;grid-column:3;'
+        'justify-self:end"><rect width="20" height="60"/></svg>',
+    ],
+    ids=["left-margin", "right-margin"],
+)
+def test_a_box_across_rows_beside_the_marker_leaves_it_whole(
+    env: Env, beside: str
+) -> None:
+    # A box across both rows in the margin left of "No " (x 0 to 6, "No "
+    # from 8) or past "rows" reaches into no gap between them: "No rows"
+    # reads together, the list empty.
+    context, pager = _r51_list_pager(
+        env, _r62_grid_site(beside), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+#: Counts, in the page, every element any sort takes and every element a
+#: splice that inserts moves.
+_R62_WORK = (
+    "(() => { const w = window.__work = {sorted: 0, shifted: 0};"
+    " const sort = Array.prototype.sort, splice = Array.prototype.splice;"
+    " Array.prototype.sort = function (...a) { w.sorted += this.length;"
+    " return sort.apply(this, a); };"
+    " Array.prototype.splice = function (start, del, ...items) {"
+    " if (items.length) w.shifted += Math.max(0, this.length - start);"
+    " return splice.call(this, start, del, ...items); }; })()"
+)
+
+
+def _r62_lines_site(n: int, spanning: bool) -> str:
+    """ "No rows" over ``n`` text lines, each shorter than the one above
+    (each inserted before every line already made, shortest first), and
+    with ``spanning`` ``n / 40`` 1px SVGs across all of them, right of
+    the marker."""
+    lines = "".join(
+        f'<div style="font:{10 + (n - i) * 0.0005:.4f}px/16px monospace">line {i}</div>'
+        for i in range(n)
+    )
+    svgs = (
+        "".join(
+            f'<svg width="1" height="{16 * n}" style="position:absolute;top:0;'
+            f'left:{300 + 2 * k}px"><rect width="1" height="{16 * n}"/></svg>'
+            for k in range(n // 40)
+        )
+        if spanning
+        else ""
+    )
+    return _r54_light_site(
+        '<span style="display:contents"><span>No </span><span>rows</span></span>',
+        f'<div style="position:relative"><slot></slot>{lines}{svgs}</div>',
+    )
+
+
+@pytest.mark.parametrize("spanning", [False, True], ids=["lines", "spanning-boxes"])
+def test_lines_of_mixed_heights_and_boxes_across_them_read_in_n_log_n(
+    env: Env, spanning: bool
+) -> None:
+    # Codex R62: lines made shortest first were spliced into place, moving
+    # 160k, 640k and 2.56M entries for 800, 1,600 and 3,200 lines of
+    # mixed height; and n / 40 1px SVGs across n lines were set on every
+    # line, 16.8k, 65.6k and 259.2k sort entries. Lines are made with no
+    # splice, and a box across many lines is held once, as an interval.
+    work: dict[int, dict[str, int]] = {}
+    for n in (800, 1600, 3200):
+        context, pager = _r51_list_pager(
+            env, _r62_lines_site(n, spanning), "#list .item", "text=No rows"
+        )
+        try:
+            pager.k.page.evaluate(_R62_WORK)
+            assert pager.empty_without_items() is True
+            work[n] = pager.k.page.evaluate("window.__work")
+        finally:
+            context.close()
+    assert all(w["shifted"] == 0 for w in work.values()), work
+    # Twice the lines in far under four (quadratic) times the sorting.
+    assert work[3200]["sorted"] < 2.6 * work[1600]["sorted"], work
+    assert work[1600]["sorted"] < 2.6 * work[800]["sorted"], work
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'content: open-quote; quotes: "" "End"; order: 1',
+        'content: close-quote; quotes: "Start" "End"; order: 1',
+        'content: "url(test)"; color: transparent; order: 1',
+        'content: "Pending"; color: transparent; box-shadow: 0 0 1px transparent;'
+        " order: 1",
+    ],
+    ids=["empty-open-quote", "close-quote-at-depth-0", "quoted-url", "clear-shadow"],
+)
+def test_generated_text_whose_tokens_draw_no_ink_leaves_the_list_empty(
+    env: Env, rule: str
+) -> None:
+    # Codex R62: an open-quote whose quotes open with "", a close-quote at
+    # quote depth 0, a quoted "url(test)" in a clear color and clear text
+    # with a clear box-shadow each draw nothing, yet parted "No rows" and
+    # the empty list halted. Content is read token by token (strings never
+    # taken for functions), each quote at its depth, and a shadow paints
+    # only in a color that is not clear.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'content: "Pending"; color: transparent; text-emphasis: filled dot red;'
+        " order: 1",
+        'content: "Pending"; color: transparent; box-shadow: 0 0 1px red; order: 1',
+        'content: open-quote; quotes: "Start" "End"; order: 1',
+    ],
+    ids=["emphasis-marks", "painted-shadow", "open-quote"],
+)
+def test_generated_text_whose_tokens_draw_ink_parts_the_marker(
+    env: Env, rule: str
+) -> None:
+    # Codex R62: clear "Pending" drawing red emphasis dots painted 49
+    # pixels between "No " and "rows", yet the list was taken as empty.
+    # Emphasis marks in a color that is not clear are ink.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
