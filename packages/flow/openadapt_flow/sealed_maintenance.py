@@ -26,6 +26,46 @@ class MaintenanceError(ValueError):
     """Maintenance could not preserve an exact source or durable publication."""
 
 
+#: The lock descriptors this process holds open (a lock file's, a root
+#: directory's). A child forked inside a hold inherits copies of them, which
+#: would keep its parent's locks taken after the parent dies: the child
+#: closes its copies as it starts (:func:`_drop_inherited_locks`).
+_LOCK_FDS: set[int] = set()
+
+
+def _open_lock(path: Path | str, flags: int, *args: Any, **kwargs: Any) -> int:
+    """Open a lock descriptor (:func:`open_binary`) and track it."""
+    descriptor = open_binary(path, flags, *args, **kwargs)
+    _LOCK_FDS.add(descriptor)
+    return descriptor
+
+
+def _close_lock(descriptor: int, opener: int) -> None:
+    """Close a lock descriptor this process (``opener``) opened. In a child
+    forked inside the hold it was closed as the child started, and its
+    number may now be another file's: left alone."""
+    if opener != os.getpid():
+        return
+    _LOCK_FDS.discard(descriptor)
+    os.close(descriptor)
+
+
+def _drop_inherited_locks() -> None:
+    """In a child just forked: close every inherited lock descriptor, never
+    unlocking it (a ``flock`` is its open description's, which the parent
+    still holds: unlocking would release the parent's lock), and forget the
+    parent's holds. The parent's lock then stays taken while it lives and
+    is released by the kernel the moment it exits, so a child that
+    outlives it can take the lock."""
+    for descriptor in list(_LOCK_FDS):
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+    _LOCK_FDS.clear()
+    _HELD.__dict__.clear()
+
+
 @contextmanager
 def _root_directory_lock(
     root: Path, deadline: float
@@ -37,7 +77,8 @@ def _root_directory_lock(
         return
     import fcntl
 
-    descriptor = open_binary(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    descriptor = _open_lock(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    opener = os.getpid()
     owner: Optional[int] = None
     try:
         original = os.fstat(descriptor)
@@ -69,7 +110,7 @@ def _root_directory_lock(
             if _owns(owner):
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
-            os.close(descriptor)
+            _close_lock(descriptor, opener)
 
 
 def _owns(owner: Optional[int]) -> bool:
@@ -108,6 +149,9 @@ def lock_root() -> Path:
 #: never takes its parent's for its own.
 _HELD = threading.local()
 
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_inherited_locks)
+
 
 def _hold_key(root: Path) -> tuple[object, ...]:
     """Who holds ``root``'s lock in this thread: this process and the
@@ -129,7 +173,9 @@ def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
     write under this lock) checks the root is still the directory pinned
     (``source_directory_replaced``) and never waits on its own lock; the
     outermost hold alone releases it. A child forked inside a hold waits
-    for the lock like any other process."""
+    for the lock like any other process, and holds none of its parent's
+    descriptors (:func:`_drop_inherited_locks`): once the parent exits, the
+    child takes the lock."""
     root = Path(os.path.normcase(os.path.realpath(root)))
     held: dict[tuple[object, ...], list[Any]] = _HELD.__dict__.setdefault("roots", {})
     key = _hold_key(root)
@@ -190,7 +236,8 @@ def file_lock(
     meanwhile never gets a lock file."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     name: Path | str = path if dir_fd is None else path.name
-    descriptor = open_binary(name, flags, 0o600, dir_fd=dir_fd)
+    descriptor = _open_lock(name, flags, 0o600, dir_fd=dir_fd)
+    opener = os.getpid()
     owner: Optional[int] = None  # the process that took the lock
 
     def lstat() -> os.stat_result:
@@ -244,7 +291,7 @@ def file_lock(
 
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
-            os.close(descriptor)
+            _close_lock(descriptor, opener)
 
 
 def run_lock_path(run_dir: Path | str, purpose: str) -> Path:

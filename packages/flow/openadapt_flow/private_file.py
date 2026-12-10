@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -516,7 +517,6 @@ def write_private_atomically(
     before_replace: Optional[Callable[[], None]] = None,
     exchange: Optional[Callable[[str, int | None], None]] = None,
     after_replace: Optional[Callable[[], None]] = None,
-    original: Optional[bytes] = None,
 ) -> bool:
     """Publish ``data`` as ``name`` in ``directory`` whole or not at all.
 
@@ -549,17 +549,17 @@ def write_private_atomically(
     completed restore) would be lost, and no second name is ever made.
 
     With ``after_replace`` (and ``overwrite``) instead, a check of something
-    else than the file displaced runs once the bytes take the name (by a
-    swap, swapped back when it raises, :func:`_replace_checked`); where no
-    swap is supported ``before_replace`` runs again, the bytes replace the
-    file, and when the check raises ``original`` (the bytes the caller read
-    from the file replaced) is put back whole."""
-    if after_replace is not None and original is None:
-        raise ValueError("a check after the replace needs the original bytes")
+    else than the file displaced runs once the bytes take the name, by a
+    swap, swapped back when it raises (:func:`_replace_checked`): until the
+    check passes the file replaced stays whole on disk under the temporary
+    name, so a process cut off right after the swap still leaves it, and a
+    failed check puts back only that very file, never recreating a name
+    moved away meanwhile. Where no swap is supported nothing is replaced
+    (``OSError``, :data:`NO_EXCHANGE`)."""
     if dir_fd is not None and os.open not in os.supports_dir_fd:
         dir_fd = None
     base = Path(".") if dir_fd is not None else Path(directory)
-    temporary = os.fspath(base / f".{name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    temporary = os.fspath(base / _staging_name(name))
     final = os.fspath(base / name)
     descriptor = _create_private(temporary, dir_fd)
     published = False
@@ -579,14 +579,7 @@ def write_private_atomically(
             _swap_in(temporary, final, dir_fd, exchange, kept)
             published = True
         elif overwrite and after_replace is not None:
-            _replace_checked(
-                temporary,
-                final,
-                dir_fd,
-                (before_replace, after_replace),
-                (original or b"", mode),
-                kept,
-            )
+            _replace_checked(temporary, final, dir_fd, after_replace, kept)
             published = True
         elif overwrite:
             os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -618,6 +611,38 @@ def write_private_atomically(
                 os.unlink(temporary, dir_fd=dir_fd)
     _fsync_directory(directory, dir_fd)
     return published
+
+
+def _staging_name(name: str) -> str:
+    """A fresh staging name for ``name`` (:func:`write_private_atomically`)."""
+    return f".{name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+
+
+def drop_staging_links(
+    directory: Path, name: str, descriptor: int, *, dir_fd: int | None = None
+) -> None:
+    """Remove the staging names of ``name`` in ``directory`` (``dir_fd``,
+    when given) that are links to the very file open as ``descriptor``: a
+    publication with ``overwrite=False`` links its staging file to ``name``
+    and only then unlinks it, so a process cut off in between leaves the
+    complete file with a second name, its own staging one. Only a name of
+    :func:`_staging_name`'s shape for ``name``, on the file opened, is ever
+    removed; any other link stays (the file's link count then still says
+    so). For a caller holding the lock every publication of ``name`` takes,
+    so no live publication's staging file is removed."""
+    pattern = re.compile(rf"\.{re.escape(name)}\.\d+\.[0-9a-f]{{16}}\.tmp")
+    opened = os.fstat(descriptor)
+    where: Any = dir_fd if dir_fd is not None else os.fspath(directory)
+    for entry in os.listdir(where):
+        if not pattern.fullmatch(entry):
+            continue
+        target = entry if dir_fd is not None else os.path.join(directory, entry)
+        try:
+            found = os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+            if os.path.samestat(found, opened):
+                os.unlink(target, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
 
 
 def _swap_in(
@@ -663,52 +688,18 @@ def _replace_checked(
     temporary: str,
     final: str,
     dir_fd: int | None,
-    checks: tuple[Optional[Callable[[], None]], Callable[[], None]],
-    restore: tuple[bytes, int],
+    check: Callable[[], None],
     kept: list[str],
 ) -> None:
-    """Put ``temporary`` at ``final`` and run the second of ``checks`` (of
-    something else than the file displaced), undone when it raises: by an
-    atomic swap (swapped back) where there is one; elsewhere the first of
-    ``checks`` runs again, ``temporary`` replaces ``final`` and, when the
-    check raises, ``restore``'s bytes (the original) are written back whole
-    with its mode (:func:`_put_back`). No second name is ever made."""
-    recheck, check = checks
-    try:
-        rename_exchange(temporary, final, dir_fd=dir_fd)
-    except OSError as exc:
-        if exc.errno not in NO_EXCHANGE:
-            raise
-    else:
-        _check_swapped(temporary, final, dir_fd, lambda _n, _f: check(), kept)
-        return
-    if recheck is not None:
-        recheck()
-    os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-    try:
-        check()
-    except BaseException:
-        _put_back(final, *restore, dir_fd)
-        raise
-
-
-def _put_back(final: str, original: bytes, mode: int, dir_fd: int | None) -> None:
-    """Write ``original`` back as ``final`` whole: staged owner-only,
-    fsynced, given ``mode``, then renamed over it."""
-    name = Path(final).name
-    staged = os.fspath(Path(final).with_name(f".{name}.{os.urandom(8).hex()}.tmp"))
-    descriptor = _create_private(staged, dir_fd)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(original)
-            handle.flush()
-            os.fsync(handle.fileno())
-            if mode != 0o600 and os.name == "posix":
-                os.fchmod(handle.fileno(), mode)
-        os.replace(staged, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(staged, dir_fd=dir_fd)
+    """Swap ``temporary`` in at ``final`` atomically and run ``check`` (of
+    something else than the file displaced), swapped back when it raises
+    (:func:`_check_swapped`). Where no swap is supported nothing is replaced
+    (``OSError``): a plain replace would leave the file it replaced nowhere
+    on disk until the check passes (lost to a crash in between) and, when
+    the check fails, could only write it back by name, recreating a file
+    moved away meanwhile."""
+    rename_exchange(temporary, final, dir_fd=dir_fd)
+    _check_swapped(temporary, final, dir_fd, lambda _n, _f: check(), kept)
 
 
 def _fsync_directory(directory: Path, dir_fd: int | None) -> None:

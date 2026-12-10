@@ -237,7 +237,7 @@ def test_an_exit_during_a_repair_without_a_swap_leaves_a_retry_free(tmp_path):
     assert backup.read_bytes() == raw
 
 
-def test_a_report_published_without_a_swap_needs_no_second_name(tmp_path, monkeypatch):
+def test_a_report_without_a_swap_refuses_with_no_second_name(tmp_path, monkeypatch):
     run, raw = _attach_run(tmp_path)
     links: list[str] = []
     real_link = os.link
@@ -252,10 +252,11 @@ def test_a_report_published_without_a_swap_needs_no_second_name(tmp_path, monkey
         lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "x")),
     )
     monkeypatch.setattr(os, "link", link)
-    assert _attach(run) == cloud_seal.AttachResult(True, "attached", "e1")
+    # R65: never replaced without an atomic swap; refused, untouched.
+    assert _attach(run) == cloud_seal.AttachResult(False, "backup_unreadable", "e1")
     assert not [n for n in links if n.endswith(".displaced.tmp")]
     assert (run / "report.pre-seal.json").read_bytes() == raw
-    assert json.loads((run / "report.json").read_bytes())["execute_receipt"] == RECEIPT
+    assert (run / "report.json").read_bytes() == raw
     assert _displaced(run) == [] and _spares(run) == []
 
 

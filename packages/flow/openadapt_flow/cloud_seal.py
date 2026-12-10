@@ -191,6 +191,7 @@ def _attach_receipt_locked(
     kept = _keep_once(backup, raw, first=first)
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
+    from openadapt_flow.private_file import NO_EXCHANGE
     from openadapt_flow.receipt_record import publish_file
 
     # Staged owner-only before its first byte (whatever the umask), fsynced,
@@ -198,16 +199,25 @@ def _attach_receipt_locked(
     # backup kept is checked, right before that rename, to be still there as
     # kept: one gone meanwhile leaves report.json as it is. In plaintext the
     # backup is checked again once report.json is in place: one changed or
-    # made readable by others in between puts the original report back (a
-    # swap back where the platform has one, else the bytes read above).
+    # made readable by others in between swaps the original report back.
+    # Without an atomic swap nothing is replaced: a plain replace would
+    # leave the original nowhere on disk until that check passes, and a
+    # failed check could only write it back by name.
     data = json.dumps(report, indent=2, sort_keys=False) + "\n"
-    publish_file(
-        report_path,
-        data.encode("utf-8"),
-        before_replace=lambda: _require_kept(backup, kept),
-        after_replace=lambda: _require_kept(backup, kept),
-        original=raw,
-    )
+    try:
+        publish_file(
+            report_path,
+            data.encode("utf-8"),
+            before_replace=lambda: _require_kept(backup, kept),
+            after_replace=lambda: _require_kept(backup, kept),
+        )
+    except OSError as exc:
+        if exc.errno not in NO_EXCHANGE:
+            raise
+        raise CloudSealError(
+            "backup_unreadable",
+            "report.json can't be replaced here without an atomic swap",
+        ) from exc
     return report_path
 
 
@@ -382,9 +392,10 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
     the report): the whole original is staged in a fresh owner-only file
     and renamed over the backup only if, right before, the backup is still
     the file opened, unchanged (:func:`_same_file`), its only name and not
-    mode ``000``, holding still the very bytes examined; where the platform
-    can, the rename is an atomic swap, and the file it displaced is checked
-    to be that very file still, swapped back otherwise
+    mode ``000``, holding still the very bytes examined; the rename is an
+    atomic swap (refused, ``backup_unreadable``, where there is none, on
+    Windows too), and the file it displaced is checked to be that very file
+    still, swapped back otherwise
     (``backup_unreadable``; a file restored at its name, linked to it or
     written into meanwhile, a completed restore, is left as it is, even one
     put there between that check and the rename). Nothing about the file
@@ -392,11 +403,10 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
     repair or refuse is decided: a backup refused or repaired keeps its
     mode; only one kept (the same report) that others may read is made
     owner-only (``backup_unreadable`` when it can't be)."""
-    from openadapt_flow.private_file import NO_EXCHANGE, _windows
+    from openadapt_flow.private_file import NO_EXCHANGE
     from openadapt_flow.receipt_record import _sha256_tag, publish_file
 
     descriptor, existing, found = _open_backup(path)
-    open_fd: list[int] = [descriptor]
     try:
         if not first:
             # As read through this descriptor: one emptied or cut off since
@@ -428,8 +438,6 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
             # Still its name once read: a restore renamed over it while it
             # was read leaves the descriptor on the file it replaced.
             _check_still_named(path, descriptor)
-            if _windows():  # its open handle shares no delete: let it go
-                os.close(open_fd.pop())
 
         def displaced(name: str, handle: Optional[int]) -> None:
             # The file the swap took from the backup's name: the one opened,
@@ -453,16 +461,11 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
                     "backup_unreadable", f"{path.name} was restored while repaired"
                 )
 
-        # Windows has no swap, and its handle is let go before the rename:
-        # ``still_sole`` there is the last check. Elsewhere without a swap
-        # nothing checks the very file a rename would displace: refused.
+        # Without a swap (Windows included) nothing checks the very file a
+        # rename would displace, so a restore renamed in right before it
+        # would be lost: refused, the backup left as it is.
         try:
-            publish_file(
-                path,
-                data,
-                before_replace=still_sole,
-                exchange=None if _windows() else displaced,
-            )
+            publish_file(path, data, before_replace=still_sole, exchange=displaced)
         except OSError as exc:
             if exc.errno not in NO_EXCHANGE:
                 raise
@@ -470,14 +473,13 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
                 "backup_unreadable",
                 f"{path.name} can't be repaired here without an atomic swap",
             ) from exc
-        if open_fd and os.fstat(descriptor).st_nlink != 0:
+        if os.fstat(descriptor).st_nlink != 0:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} was linked while it was repaired"
             )
         return _kept(path, data)
     finally:
-        if open_fd:
-            os.close(open_fd.pop())
+        os.close(descriptor)
 
 
 def _read_from_start(descriptor: int) -> bytes:
@@ -519,9 +521,13 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
     (a link, a directory, a FIFO), a file with more than one link (writing
     it would change another name's file), one of mode ``000`` (even for a
     process that may open it anyway), one that is not owner-only on Windows,
-    and one that can't be read."""
+    and one that can't be read. A second name that is only the backup's own
+    staging file, left by a first attach cut off between linking it and
+    removing it, is removed first (:func:`~.private_file.drop_staging_links`):
+    any other link still refuses."""
     from openadapt_flow.private_file import (
         _windows,
+        drop_staging_links,
         open_binary,
         open_existing_windows,
     )
@@ -548,6 +554,9 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
         found = os.fstat(descriptor)
         if not stat.S_ISREG(found.st_mode):
             raise CloudSealError("backup_unreadable", f"{path.name} is no regular file")
+        if found.st_nlink > 1:
+            drop_staging_links(path.parent, path.name, descriptor, dir_fd=handle)
+            found = os.fstat(descriptor)
         if found.st_nlink != 1 or not found.st_mode & 0o777:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} is linked elsewhere or mode 000"

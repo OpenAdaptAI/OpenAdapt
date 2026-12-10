@@ -119,12 +119,12 @@ def test_a_run_replaced_as_the_header_is_written_is_untouched(
     before = _tree(second)
     real, swapped = sealed_set.SealedSetWriter._write_header, []
 
-    def write_header(self, root_identity=None):  # type: ignore[no-untyped-def]
+    def write_header(self, root_identity=None, *args):  # type: ignore[no-untyped-def]
         if root_identity is not None and not swapped:
             swapped.append(True)
             run.rename(tmp_path / "moved")
             second.rename(run)
-        return real(self, root_identity)
+        return real(self, root_identity, *args)
 
     monkeypatch.setattr(sealed_set.SealedSetWriter, "_write_header", write_header)
     with pytest.raises((receipt_record.ReceiptRecordError, ValueError)):
@@ -170,19 +170,18 @@ def test_a_widened_backup_refuses_a_report_without_a_swap(tmp_path, monkeypatch,
     assert _spares(run) == []
 
 
-def test_no_swap_and_no_hard_links_still_publishes_a_checked_report(
-    tmp_path, monkeypatch
-):
-    # R64: a report's check is of its backup, not of the file it replaces,
-    # so it needs no second name: published, the backup checked after.
+def test_no_swap_and_no_hard_links_refuses_a_report_unreplaced(tmp_path, monkeypatch):
+    # R65: a report is never replaced without an atomic swap (a crash
+    # between the replace and its check would lose the original); refused
+    # before report.json is touched.
     run, raw = _attach_run(tmp_path)
     _no_exchange(monkeypatch)
     monkeypatch.setattr(
         os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EPERM, "x"))
     )
-    assert _attach(run).attached
+    assert _attach(run) == cloud_seal.AttachResult(False, "backup_unreadable", "e1")
     assert (run / "report.pre-seal.json").read_bytes() == raw
-    assert json.loads((run / "report.json").read_bytes())["execute_receipt"] == RECEIPT
+    assert (run / "report.json").read_bytes() == raw
     assert _spares(run) == []
 
 

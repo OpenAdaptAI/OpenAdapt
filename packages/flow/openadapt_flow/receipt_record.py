@@ -680,6 +680,17 @@ def write_receipt_record(
 _HELD = threading.local()
 
 
+def _forget_inherited_holds() -> None:
+    """In a child just forked: forget the parent's receipt-lock holds (the
+    lock descriptors themselves are closed by
+    :func:`~.sealed_maintenance._drop_inherited_locks`)."""
+    _HELD.__dict__.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_inherited_holds)
+
+
 def _held() -> dict[Any, list[Any]]:
     """This thread's receipt-lock holds in this process alone: a child
     forked inside a hold inherits the thread's table, never its holds (it
@@ -978,7 +989,6 @@ def publish_file(
     expected: Optional[bytes] = None,
     exchange: Optional[Callable[[str, Optional[int]], None]] = None,
     after_replace: Optional[Callable[[], None]] = None,
-    original: Optional[bytes] = None,
 ) -> bool:
     """Publish ``data`` as ``path``, a file of a run, whole or not at all
     (:func:`~.private_file.write_private_atomically`): through the run's
@@ -1001,9 +1011,9 @@ def publish_file(
     (False otherwise). In plaintext ``exchange`` swaps the bytes in and
     checks the file displaced, swapping it back when the check raises
     (nothing is replaced where there is no swap); ``after_replace`` checks
-    something else once the bytes take the name, undone when it raises
-    (``original``, the bytes read from ``path``, written back where there
-    is no swap) (:func:`~.private_file.write_private_atomically`)."""
+    something else once the bytes take the name by a swap, swapped back
+    when it raises (nothing is replaced where there is no swap either)
+    (:func:`~.private_file.write_private_atomically`)."""
     from openadapt_flow import sealed_set
     from openadapt_flow.private_file import write_private_atomically
 
@@ -1043,7 +1053,6 @@ def publish_file(
         before_replace=before_replace,
         exchange=exchange,
         after_replace=after_replace,
-        original=original,
     )
 
 
