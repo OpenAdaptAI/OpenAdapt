@@ -174,7 +174,7 @@ def test_a_backup_removed_while_it_is_read_refuses(tmp_path, monkeypatch):
     backup = run / "report.pre-seal.json"
     backup.write_bytes(raw)
     found = os.stat(backup)
-    kept = ((found.st_dev, found.st_ino), _tag(raw))
+    kept = (found, _tag(raw))
     real_read = cloud_seal._read_kept
 
     def read_then_removed(path: Path, identity):  # type: ignore[no-untyped-def]

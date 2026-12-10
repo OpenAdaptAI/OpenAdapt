@@ -342,7 +342,7 @@ def test_a_kept_windows_backup_is_rechecked_owner_only(tmp_path, monkeypatch):
     backup = run / "report.pre-seal.json"
     backup.write_bytes(raw)
     found = os.stat(backup)
-    kept = ((found.st_dev, found.st_ino), _tag(raw))
+    kept = (found, _tag(raw))
     with receipt_record.receipt_lock(run):
         _read_only_win32(monkeypatch, backup)
         checked = _dacl_checker(monkeypatch, owner_only=True)

@@ -750,6 +750,11 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
         # name against it, never against a fresh look at the pinned path
         # (which, without a handle, is whatever is at that name now).
         key = _run_identity(pinned, handle)
+        if late and not isinstance(key, tuple):
+            # Still missing when identified; one there now (a sealed run
+            # renamed into place included) is pinned and identified through
+            # its handle below, never held by its name alone.
+            key = _run_identity(pinned)
         if late and isinstance(key, tuple):
             # Made after the first pin found nothing: pinned now (on POSIX
             # its handle is the hold's), and checked to be the run
@@ -947,7 +952,9 @@ def publish_file(
     sealed set when it is encrypted, once the run is checked to be the one
     locked; in plaintext through the handle :func:`receipt_lock` holds on
     it, so a run renamed away and replaced meanwhile is never written into.
-    With ``overwrite=False`` an existing file is kept (False).
+    With ``overwrite=False`` an existing file is kept (False), checked as
+    the bytes take the name (in a sealed run inside the writer's own
+    mutation-lock hold), never by a look before it.
     ``before_replace`` runs right before the bytes take the name (staged and
     fsynced first in plaintext; inside the sealed writer's mutation lock,
     right before the file and index are committed, when encrypted); when it
@@ -957,13 +964,14 @@ def publish_file(
 
     handle = held_directory(path.parent)
     if held_sealed(path.parent):
-        if not overwrite and sealed_set.is_file(path):
-            return False
-        # Never plaintext; the check runs inside the set's mutation lock.
-        sealed_set.write_bytes(
-            path, data, sealed_only=True, before_replace=before_replace
+        # Never plaintext; the checks run inside the set's mutation lock.
+        return sealed_set.write_bytes(
+            path,
+            data,
+            sealed_only=True,
+            before_replace=before_replace,
+            overwrite=overwrite,
         )
-        return True
     return write_private_atomically(
         path.parent,
         path.name,
