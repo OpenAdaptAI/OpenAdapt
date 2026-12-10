@@ -31,13 +31,12 @@ from openadapt.transducer_fields import (
     HISTORY_WORDS,
     URI_MASK,
     _field_spans,
-    _names_history,
     _own_uri_end,
     _replace_uris,
     current_fields,
     field_match,
     history_header,
-    iso_datetime,
+    iso_span,
     iter_uri_spans,
     json_field_leaves,
     json_fields,
@@ -453,17 +452,27 @@ def _bound_field(
     if label:
         lines = []
         for line in text.split("\n"):
-            if _iso_part(line):
-                # An ISO-8601 date and time alone on its line is a value
-                # whole after any list mark (``\u2022 2026-W50-5T08:45:00Z``
-                # below ``Start``), as every field reader reads one
-                # (:func:`~openadapt.transducer_fields.value_below`).
-                mark = re.match(rf"[ \t]*{_LIST_MARK}", line)
-                line = " " * (mark.end() if mark else 0) + line[mark.end() :]
+            iso = iso_span(line)
+            if iso:
+                # An ISO-8601 date and time first on its line is a value
+                # whole after any list mark (``\u2022 2026-W50-5T08:45:00Z``,
+                # ``1. 2026-W50-5T08:45:00Z | Mode: Live`` below ``Start``),
+                # as every field reader reads one (:func:`~openadapt.
+                # transducer_fields.iso_span`): it ends where its field
+                # does, the ``,`` or ``;`` after it a ``|`` the matcher
+                # ends any value at (``2026-W50-5T08:45:00Z, Mode: Live``).
+                a, b = iso
+                spans = _field_spans(line)
+                nxt = spans[1][0] if len(spans) > 1 else len(line)
+                line = (
+                    " " * a + line[a:b] + re.sub(r"[,;]", "|", line[b:nxt]) + line[nxt:]
+                )
             pairs = json_fields(line)
             if pairs is not None:
                 # A JSON object is read as JSON: each top-level key its own
-                # field, what a string holds no field of its own.
+                # field, and each nested inside its value, at any depth,
+                # what a string holds no field of its own.
+                pairs += json_nested_fields(line) or []
                 whole += [v for k, v in pairs if key(k) == key(label)]
                 lines.append(_blank(line, 0, len(line)))
                 continue
@@ -715,15 +724,19 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     never verifies against ``Dose: 50 mg``.
     """
 
-    if not _names_history(ob.label or ""):
-        # Never a field its own label names history, nor the value a
-        # history label alone on its line leaves to the line below it
-        # (``Previous Entry:`` then ``{"Dose": "5"}``), read before any
-        # write binds: :func:`~openadapt.transducer_fields.
-        # without_history_fields`), what a history header or heading holds
-        # read out first (:func:`~openadapt.transducer_fields.current_fields`).
-        text = without_history_fields(current_fields(text))
-    lines = _field_parts(text)
+    # Never a field its own label names history, nor the value a history
+    # label alone on its line leaves to the line below it (``Previous
+    # Entry:`` then ``{"Dose": "5"}``), read before any write binds, what a
+    # history header or heading holds read out first (:func:`~openadapt.
+    # transducer_fields.current_fields`); a label naming history itself
+    # (``Previous Balance``) keeps its own field and no other history
+    # (:func:`~openadapt.transducer_fields.without_history_fields`), as the
+    # runtime reads a write.
+    text = without_history_fields(current_fields(text), keep=ob.label or "")
+    # A key nested inside a JSON object's value is a field too, at any depth
+    # (``{"Record": {"Dose": "50"}}``), as every write and identity check
+    # reads one (:func:`_field_parts`).
+    lines = _field_parts(text, nested=True)
     # The units the obligation's own label names (``Mg`` of ``Weight
     # (Mg)``), which a field matched by a shorter label must show too.
     own_units = _label_units(ob.label or "")
@@ -943,7 +956,13 @@ def _identity_proven(
     if identity_contradicted(ob, text):
         return False
     other = _not_identity_field(ob, written)
-    parts = [(lb, v) for lb, v in _field_parts(text) if not (other and other(lb, v))]
+    # Each field nested inside a JSON object's value too (``{"Entry":
+    # {"Ref": "Beta"}}``), as :func:`identity_contradicted` reads them.
+    parts = [
+        (lb, v)
+        for lb, v in _field_parts(text, nested=True)
+        if not (other and other(lb, v))
+    ]
     if other and not ob.fallback:
         text = _unlabeled(text)  # its own fields are ``parts``
     elif other:
@@ -1234,10 +1253,10 @@ def _unlabeled(
 
 def _iso_part(part: str) -> bool:
     """``part``, one field of a line, is one ISO-8601 date and time alone,
-    after any list mark (:func:`~openadapt.transducer_fields.iso_datetime`:
+    after any list mark (:func:`~openadapt.transducer_fields.iso_span`:
     ``2026-12-11T08:45:00Z``, ``- 2026-W50-5T08:45:00Z``): a value whole,
     never a ``Label: value``."""
-    return iso_datetime(re.sub(rf"^[ \t]*{_LIST_MARK}", "", part))
+    return iso_span(part) is not None
 
 
 def _shows_identity(want: str, value: str) -> bool:

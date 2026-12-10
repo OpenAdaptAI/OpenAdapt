@@ -67,6 +67,19 @@ _ACTION_VERBS = (
     r"|click|press|close|cancel|delete|remove|navigate|go|find|search|review"
     r"|print|send|create|toggle|enable|disable|upload|download|log|sign)"
 )
+#: A clause another verb starts after a checkbox's ``and``, never a checkbox
+#: label the same command goes on to: told by its shape, in its own case, as
+#: a verb is written mid-sentence. An action verb in lowercase (``read the
+#: Sync field``, ``read Sync box``, ``compare the Sync field``), one in any
+#: case before a determiner (``Read the Sync field``, ``Open the Orders
+#: box``), or any lowercase word before one (``inspect the Sync box``);
+#: never a label in its own capitals (``Read Receipts box``, ``Open Orders
+#: box``).
+_OTHER_VERB_CLAUSE = (
+    rf"(?-i:(?:{_ACTION_VERBS}|compare)\b"
+    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+(?:the|a|an|this|that|my|your)\b"
+    r"|(?!(?:the|a|an)\b)[a-z]+[^\S\n]+(?:the|a|an|this|that|my|your)\b)"
+)
 #: ``check`` as a verb: never the first word of the noun ``check box``.
 _CHECK = r"check(?![^\S\n]+box\b)"
 # "and the balance exceeds 500" or "and the balance over 500" compares a value;
@@ -207,11 +220,12 @@ _CLAUSE_NOUN = (
 #: its noun and ``and``, ``the`` or none after it (``the Terms and
 #: Conditions`` of ``the Alerts box and the Terms and Conditions box``,
 #: ``Terms and Conditions`` of ``the Alerts box and Terms and Conditions
-#: box``), never a clause of another verb (:data:`_ACTION_VERBS`: ``and
-#: read the Sync field``).
+#: box``, ``Read Receipts`` of ``the Alerts box and Read Receipts box``),
+#: never a clause of another verb (:data:`_OTHER_VERB_CLAUSE`: ``and read
+#: the Sync field``, ``and compare the Sync field``).
 _BOX_LABEL = re.compile(
     rf"\b((?:(?:un)?(?:{_CHECK}|tick)(?:ing)?\s+(?:the\s+)?"
-    rf"|{_BOX_NOUN}[^\S\n]+and[^\S\n]+(?:the[^\S\n]+)?(?!{_ACTION_VERBS}\b)))"
+    rf"|{_BOX_NOUN}[^\S\n]+and[^\S\n]+(?:the[^\S\n]+)?(?!{_OTHER_VERB_CLAUSE})))"
     rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
     rf"(?:[^\S\n]+(?!{_AND_COMMAND}|{_CLAUSE_NOUN}){_BOX_WORD})*)"
     rf"(?=[^\S\n]+{_BOX_NOUN}\b{_BOX_END})",
@@ -411,7 +425,8 @@ def compile_write_obligations(
     # its checkbox noun, right after a checkbox's, ``the`` before it or
     # none, never a clause another verb starts (``read the Sync field``).
     box_rx = re.compile(
-        rf"^(?:the\s+)?(?!{_ACTION_VERBS}\b)(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
+        rf"^(?:the\s+)?(?!{_OTHER_VERB_CLAUSE})"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
         rf"\s+{_BOX_NOUN}\s*$",
         re.I,
     )

@@ -15158,17 +15158,19 @@ def test_r62_a_json_line_below_a_history_label_is_that_fields_value_whole() -> N
 
 
 @pytest.mark.parametrize(
-    ("row", "shown"),
+    ("row", "shown", "proven"),
     [
-        ('{"Note":{"Beta":"x"}}', False),
-        ('{"Note":[{"Beta":"x"}]}', False),
-        ('{"Note":{"Tag":{"Beta":null}}}', False),
-        ('{"Note":{"Tag":"Beta"}}', True),
-        ('{"Note":["x","Beta"]}', True),
+        ('{"Note":{"Beta":"x"}}', False, False),
+        ('{"Note":[{"Beta":"x"}]}', False, False),
+        ('{"Note":{"Tag":{"Beta":null}}}', False, False),
+        # A nested field is a field (R64): ``Tag: Beta`` names it, as a
+        # top-level ``Tag: Beta`` does.
+        ('{"Note":{"Tag":"Beta"}}', True, True),
+        ('{"Note":["x","Beta"]}', True, False),
     ],
 )
 def test_r62_a_nested_json_key_never_shows_the_pinned_record(
-    row: str, shown: bool
+    row: str, shown: bool, proven: bool
 ) -> None:
     from openadapt.transducer_fields import json_fields
     from openadapt.transducer_v3_runtime import _shows_pins
@@ -15180,7 +15182,7 @@ def test_r62_a_nested_json_key_never_shows_the_pinned_record(
     named = compile_write_obligations(
         "Open the record named 'Beta' and set Dose to '5'."
     )
-    assert not _r44_ok(named, text)
+    assert _r44_ok(named, text) is proven
     # A value compared whole keeps its exact JSON spelling.
     assert json_fields('{"Data":[null]}') == [("Data", "[null]")]
 
@@ -15572,3 +15574,207 @@ def test_r63_a_multiword_quoted_prefix_still_reads_the_label_after_it(
         [write], f"{row}\nPhase: Done", ["Done"], {"record": uri}
     ).ok
     assert not value_in_confirmed_writes(uri, ["Title: 'See users' guide urn:demo:X"])
+
+
+def test_r64_a_nested_json_field_is_read_by_every_write_check() -> None:
+    instruction = "Open the record named 'Beta' and set Dose to '5'. Save it."
+    named = compile_write_obligations(instruction)
+    for bad in (
+        'Name: Beta\nDose: 5\n{"Record":{"Dose":"50"}}',
+        'Name: Beta\nDose: 5\n{"A":[{"Record":{"Dose":"50"}}]}',
+    ):
+        tr, state = _reopen_run({"name": "Beta"}, [("5", bad)], instruction)
+        assert _claim(tr, state) != "VERIFIED"
+        assert not _r44_ok(named, bad)
+    for ok in (
+        'Name: Beta\nDose: 5\n{"Record":{"Dose":"5"}}',
+        'Name: Beta\nDose: 5\n{"Record":{"Previous Dose":"50"}}',
+        'Name: Beta\nDose: 5\n{"History":{"Dose":"50"}}',
+    ):
+        tr, state = _reopen_run({"name": "Beta"}, [("5", ok)], instruction)
+        assert _claim(tr, state) == "VERIFIED"
+        assert _r44_ok(named, ok)
+
+
+def test_r64_a_nested_json_identity_field_proves_and_contradicts() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    obs = compile_write_obligations(
+        "Open the record with Ref 'Beta' and set Dose to '5'."
+    )
+    write = CompiledFieldObligation("w", "write", "Dose", "5")
+    text = '{"Entry":{"Ref":"Beta"}}\nDose: 5'
+    assert _shows_pins(text, {"ref": "Beta"})
+    assert _r44_ok(obs, text)
+    assert evaluate_reopened_record(obs, text, ["5"], {"ref": "Beta"}).ok
+    other = 'Ref: Beta\n{"Entry":{"Ref":"Gamma"}}\nDose: 5'
+    assert not _r44_ok(obs, other)
+    assert not evaluate_reopened_record(obs, other, ["5"], {"ref": "Beta"}).ok
+    past = '{"Entry":{"Previous Ref":"Beta"}}\nDose: 5'
+    assert not _r44_ok(obs, past)
+    assert not evaluate_reopened_record([write], past, ["5"], {"ref": "Beta"}).ok
+
+
+@pytest.mark.parametrize(
+    ("prompt", "writes"),
+    [
+        (
+            "Check the Alerts box and Read Receipts box.",
+            [("Alerts", "1"), ("Read Receipts", "1")],
+        ),
+        (
+            "Check the Alerts box and Open Orders box.",
+            [("Alerts", "1"), ("Open Orders", "1")],
+        ),
+        ("Check the Alerts box and compare the Sync field.", [("Alerts", "1")]),
+        ("Check the Alerts box and Read the Sync field.", [("Alerts", "1")]),
+        ("Check the Alerts box and Open the Orders box.", [("Alerts", "1")]),
+        ("Check the Alerts box and Compare the Sync field.", [("Alerts", "1")]),
+        ("Check the Alerts box and inspect the Sync box.", [("Alerts", "1")]),
+        ("Check the Alerts box and read the Sync field.", [("Alerts", "1")]),
+        ("Check the Alerts box and read Sync box.", [("Alerts", "1")]),
+        ("Check the Alerts box and copy the Sync box.", [("Alerts", "1")]),
+        ("Check the Alerts box and Sync box.", [("Alerts", "1"), ("Sync", "1")]),
+    ],
+)
+def test_r64_a_coordinated_checkbox_is_told_from_another_verb(
+    prompt: str, writes: list[tuple[str, str]]
+) -> None:
+    assert _r58_writes(prompt) == writes
+
+
+def test_r64_a_json_object_after_any_space_or_over_many_lines_is_read_whole() -> None:
+    import json
+
+    from openadapt.transducer_fields import split_lines
+
+    named = compile_write_obligations(
+        "Open the record named 'Beta' and set Dose to '5'."
+    )
+    nbsp = ' {"Comment":"x Name: Beta y"} Dose: 5'
+    assert split_lines(nbsp) == [nbsp.split(" Dose")[0], "Dose: 5"]
+    assert not _r44_ok(named, nbsp)
+    pretty = json.dumps({"History": {"Dose": "5", "Name": "Beta"}}, indent=2)
+    assert len(split_lines(pretty)) == 1
+    assert not _r44_ok(named, pretty)
+    assert not _r44_ok(named, f"Name: Beta\n{pretty}")
+    assert not _r44_ok(
+        compile_write_obligations("Set Dose to '5'."), f"Name: Beta\n{pretty}"
+    )
+    shown = json.dumps({"Record": {"Dose": "5", "Name": "Beta"}}, indent=2)
+    assert _r44_ok(named, shown)
+    assert _r44_ok(named, f"{shown}\nNote: x")
+
+
+@pytest.mark.parametrize("key", ["Audit log", "Revisions", "Change log", "Versions"])
+def test_r64_a_json_log_key_is_history_at_any_depth(key: str) -> None:
+    from openadapt.transducer_fields import without_history_fields
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    named = compile_write_obligations(
+        "Open the record named 'Beta' and set Dose to '5'."
+    )
+    write = CompiledFieldObligation("w", "write", "Dose", "5")
+    for text in (
+        f'{{"Record":{{"{key}":[{{"Name":"Beta"}}]}}}}\nDose: 5',
+        f'{{"{key}":[{{"Name":"Beta"}}]}}\nDose: 5',
+    ):
+        assert "Beta" not in without_history_fields(text)
+        assert not _shows_pins(text, {"name": "Beta"})
+        assert not _r44_ok(named, text)
+        assert not evaluate_reopened_record([write], text, ["5"], {"name": "Beta"}).ok
+
+
+def test_r64_history_is_read_alike_by_every_reader() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_own
+
+    w = SavedWrite("input|dose", "RefToken42", 1, confirmed=True)
+    assert not _read_back_own(
+        w, 'Previous Entry:\n{"Dose":"RefToken42"}\nNote: RefToken42'
+    )
+    instruction = "Open the record named 'Beta' and set Dose to '5'. Save it."
+    now = 'Name: Beta\nDose: 5\nPrevious Entry:\n{"Dose":"50"}'
+    tr, state = _reopen_run({"name": "Beta"}, [("5", now)], instruction)
+    assert _claim(tr, state) == "VERIFIED"
+    assert _r44_ok(compile_write_obligations(instruction), now)
+
+
+def test_r64_a_history_named_target_never_reads_another_history_block() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|previous balance", "5", 1, confirmed=True)
+    obs = compile_write_obligations("Set Previous Balance to '5'.")
+    for past in (
+        'Previous Entry:\n{"Previous Balance":"5"}',
+        "Previous Entry:\n  Previous Balance: 5",
+        'History:\n  {"Previous Balance":"5"}',
+    ):
+        assert not _read_back_in(w, past)
+        assert not _r44_ok(obs, past)
+    for shown in ("Previous Balance: 5", '{"Previous Balance":"5"}'):
+        assert _read_back_in(w, shown)
+        assert _r44_ok(obs, shown)
+
+
+def test_r64_a_paren_guard_reads_a_tab_and_only_a_depth_zero_colon() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|dose", "5", 1, confirmed=True)
+    obs = compile_write_obligations("Set Dose to '5'.")
+    bad = "Dose: 5\nReaction\trest (; Dose: 9)"
+    assert not _read_back_in(w, bad)
+    assert not _r44_ok(obs, bad)
+    good = "Dose: 5\nNote (test: A) (inner; Dose: 9) Text: x"
+    assert _read_back_in(w, good)
+    assert _r44_ok(obs, good)
+
+
+def test_r64_field_removal_never_takes_the_json_row_below() -> None:
+    from openadapt.transducer_v3_runtime import _without_fields_naming
+
+    row = '{"Note":"RefToken42"}'
+    assert row in _without_fields_naming(f"Other number: stale\n{row}", "number")
+    assert row in _without_fields_naming(
+        f"Other number: stale\n  more\n{row}", "number"
+    )
+    assert "stale" not in _without_fields_naming(
+        "Other number:\nstale\nNote: x", "number"
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1. 2026-W50-5T08:45:00Z",
+        "2) 2026-W50-5T08:45:00Z",
+        "• 2026-W50-5T08:45:00Z | Mode: Live",
+        "1. 2026-W50-5T08:45:00Z | Mode: Live",
+        "- 2026-W50-5T08:45:00Z; Mode: Live",
+        "2026-W50-5T08:45:00Z, Mode: Live",
+    ],
+)
+def test_r64_a_timestamp_below_its_label_is_read_alike(line: str) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    stamp = "2026-W50-5T08:45:00Z"
+    start = SavedWrite("input|start", stamp, 1, confirmed=True)
+    obs = compile_write_obligations(f"Set Start to '{stamp}'.")
+    text = f"Start\n{line}"
+    assert _read_back_in(start, text)
+    assert _r44_ok(obs, text)
+    other = text.replace("W50-5", "W50-4")
+    assert not _read_back_in(start, other)
+    assert not _r44_ok(obs, other)
+
+
+@pytest.mark.parametrize("label", ["“Ref”", '"Ref"', "★ ☆", "#"])
+def test_r64_a_possessive_lookahead_reads_quoted_and_symbol_labels(
+    label: str,
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    row = f"'Board Settings' {label}: {uri}"
+    assert _shows_pins(row, {"record": uri})
+    assert value_in_confirmed_writes(uri, [row])

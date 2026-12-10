@@ -44,7 +44,6 @@ from openadapt.transducer_fields import (
     _field_spans,
     _json_line,
     _json_pairs,
-    _names_history,
     _Pairs,
     current_fields,
     flat_parens,
@@ -1018,9 +1017,25 @@ def _own_entries(
     """The fields ``text`` shows under ``label`` (:func:`_field_entries`)
     but those shown under a saved unit-case sibling's exact label
     (``siblings``, :func:`_sibling_labels`): ``Weight (Mg): 5`` is never
-    ``Weight (mg)``'s, to contradict it, clear it or read it back."""
-    own = _field_entries(text, label) if label else []
+    ``Weight (mg)``'s, to contradict it, clear it or read it back. Only the
+    record as it is now is read (:func:`_record_now`), a key nested inside
+    a JSON object's value too (``{"Record": {"Dose": "50"}}``), as the
+    obligation matcher reads a written field."""
+    own = _field_entries(_record_now(text, label), label, nested=True) if label else []
     return [e for e in own if _unit_label(e[0]) not in siblings]
+
+
+def _record_now(text: str, label: str) -> str:
+    """``text`` as the record is now, the one reading every write check
+    takes: never what a history header or heading holds
+    (:func:`~openadapt.transducer_fields.current_fields`), nor a field or
+    JSON key naming history, at any depth, nor the value a history label
+    alone on its line leaves to the line below it (``Previous Entry:`` then
+    ``{"Dose": "50"}``: :func:`~openadapt.transducer_fields.
+    without_history_fields`), but ``label``'s own field when its own label
+    names history (``Previous Balance``), never inside another history
+    block (``Previous Entry:`` then ``{"Previous Balance": "5"}``)."""
+    return without_history_fields(current_fields(text), keep=label)
 
 
 def _sibling_labels(w: SavedWrite, writes: Sequence[SavedWrite]) -> set[str]:
@@ -1082,7 +1097,10 @@ def _text_fields(
     ``view``) shows under the label of a field ``ep``'s obligations name, or
     under a shorter label that names one of them (``Status:`` for ``Order
     Status``): :meth:`TransducerV3Hooks._contradicting` judges that one
-    beside the exact labels its own view showed."""
+    beside the exact labels its own view showed. The record as it is now
+    alone, as every write check reads it (:func:`_record_now`): a history
+    block's field (``Previous Entry:`` then ``{"Dose": "50"}``) is never
+    remembered as the field, and a key nested in a JSON object is."""
     exact = {_norm_label(ob.label) for ob in ep.obligations}
     writes = [ob for ob in ep.obligations if ob.kind == "write"]
     shorter = {
@@ -1101,7 +1119,7 @@ def _text_fields(
         (_unit_label(shown), _TEXT, v, view)
         for label in exact | shorter
         if label
-        for shown, v in _field_entries(text, label)
+        for shown, v in _field_entries(_record_now(text, label), label, nested=True)
     ]
 
 
@@ -1309,11 +1327,11 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     # Never a field its own label names history, nor the value a history
     # label alone on its line leaves to the line below it (``Previous
     # Entry:`` then ``{"Dose": "5"}``), read before its own field binds, as
-    # the obligation matcher reads it: :func:`~openadapt.transducer_fields.
-    # without_history_fields`.
-    bound = text if _names_history(label) else without_history_fields(text)
+    # the obligation matcher reads it, a target naming history its own
+    # field alone (:func:`_record_now`).
+    bound = _record_now(text, label)
     own = _own_entries(bound, label, siblings)
-    if label and not own and _field_entries(bound, label):
+    if label and not own and _field_entries(bound, label, nested=True):
         return False  # only a sibling's field shows: never this one read back
     if own:
         # Its own field, with or without a separator, perhaps in another
@@ -1433,9 +1451,13 @@ def _without_fields_naming(text: str, label: str) -> str:
         if not m.group(2).strip() and (line := first.match(text, end)):
             end = line.end()
         # Its value may go on below, inline value or not (``Previous Notes:
-        # Prior entry`` then ``  Ships Monday``).
-        while line := below.match(text, end):
-            end = line.end()
+        # Prior entry`` then ``  Ships Monday``), never into a JSON object on
+        # its own line (``Other number: stale`` then ``{"Note": "x"}``): that
+        # is a record of its own, read as JSON above.
+        while (more := below.match(text, end)) and not any(
+            more.start() < b and a < more.end() for a, b in json_rows
+        ):
+            end = more.end()
         out.append(text[at : m.start()] + "\n")
         at = end
     return "".join(out) + text[at:]
