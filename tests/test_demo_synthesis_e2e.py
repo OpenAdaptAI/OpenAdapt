@@ -10333,16 +10333,18 @@ _VIEW_DETAIL_SITE = (
 )
 
 
-def _view_detail_pager(env: Env) -> tuple[Any, Any]:
+def _view_detail_pager(
+    env: Env, site: str = _VIEW_DETAIL_SITE, item: str = "#list .item"
+) -> tuple[Any, Any]:
     from openadapt.demo_synthesis import _PlaywrightListDetailPager
 
     context = env.browser.new_context()
     kernel = _site_kernel(
         context,
-        _VIEW_DETAIL_SITE,
+        site,
         ("item", "next", "nextd", "header", "title", "status", "back"),
         {
-            "item": "#list .item",
+            "item": item,
             "next": "#next:not([disabled])",
             "nextd": "#next[disabled]",
         },
@@ -10685,6 +10687,320 @@ def test_nth_past_a_step_after_the_text_takes_playwright_s_element(
         False,
         "document.getElementById('m').style.opacity = '1'",
         True,
+    )
+
+
+# --- Codex R47: the list as hovered, one look at rows and fields -------------
+
+
+def test_a_row_that_links_elsewhere_once_hovered_is_never_pressed(env: Env) -> None:
+    # Codex R47: the first "View detail" links to item 3 once the pointer
+    # is on it, and to item 1 again on Back: its text alike, it opened item
+    # 3, and the run read items 3, 2, 3. The whole list, every row's links
+    # too, is checked again with the pointer on the row: nothing opens.
+    site = _VIEW_DETAIL_SITE.replace(
+        "</script>",
+        "const first = list.children[0];"
+        "first.addEventListener('pointerover', () => first.setAttribute('href', '#3'),"
+        " {once: true});"
+        "document.getElementById('back').addEventListener('click', () =>"
+        " first.setAttribute('href', '#1'));</script>",
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        with pytest.raises(Escalation) as exc:
+            _view_details(pager)
+        assert exc.value.code == "STALE_PAGE"
+        assert pager.k.page.evaluate("window.opened") == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("item", ["#list .item", "#list >> .item"])
+def test_rows_are_found_shown_and_read_at_one_instant(env: Env, item: str) -> None:
+    # Codex R47: A and B match .item, only B shown; between finding them and
+    # reading them, .item moved from B to a hidden C and A showed: both
+    # found counted, 2 rows where one ever showed at once. Found, shown and
+    # read in one task, or watched across them: one row, or no list.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"><a id="a" class="item" href="#1" style="display:none">'
+        'View detail</a><a id="b" class="item" href="#2">View detail</a>'
+        '<a id="c" href="#3" style="display:none">View detail</a></div>'
+        '<div id="detail" hidden><span id="title"></span> '
+        '<span id="status">Open</span> <button id="back">Back</button></div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _view_detail_pager(env, site, item)
+    try:
+        page = pager.k.page
+        query = page.query_selector_all
+        move = (
+            "() => { a.style.display = 'block'; b.classList.remove('item');"
+            " c.classList.add('item'); }"
+        )
+
+        def moving(sel: str) -> Any:
+            found = query(sel)
+            page.evaluate(move)
+            return found
+
+        page.query_selector_all = moving  # type: ignore[method-assign]
+        try:
+            count, _digest = pager.list_snapshot()
+        except Escalation as exc:
+            assert exc.code == "STALE_PAGE"
+        else:
+            assert count == 1
+    finally:
+        context.close()
+
+
+def test_rows_told_apart_by_links_in_their_shadow_roots(env: Env) -> None:
+    # Codex R47: each .item host shows "View detail" from its open shadow
+    # root, linking to its own item: the shadow roots went unread, and the
+    # two reversed hashed alike. What a row links to inside them counts.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"><div class="item" data-n="1"></div>'
+        '<div class="item" data-n="2"></div></div>'
+        '<div id="detail" hidden><span id="title"></span> '
+        '<span id="status">Open</span> <button id="back">Back</button></div>'
+        '<button id="next" disabled>Next</button><script>'
+        "for (const d of document.querySelectorAll('.item')) {"
+        " const n = d.dataset.n; d.removeAttribute('data-n');"
+        " d.attachShadow({mode: 'open'}).innerHTML ="
+        " '<a href=\"#' + n + '\">View detail</a>'; }"
+        "window.flip = () => { const list = document.getElementById('list');"
+        " for (const a of [...list.children].reverse()) list.appendChild(a); };"
+        "</script></body></html>"
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        before = pager.list_snapshot()
+        assert before[0] == 2
+        pager.k.page.evaluate("flip()")
+        assert pager.list_snapshot()[1] != before[1]
+    finally:
+        context.close()
+
+
+def test_detail_fields_read_from_two_renders_are_never_one_item(env: Env) -> None:
+    # Codex R47: the detail shows "A n / Closed" as its title is read and
+    # "B n / Open" as its status is: with Closed skipped, the run took A 1,
+    # A 2, A 3, title and status from two items. All fields are read in
+    # one task: a title is only ever kept with its own status.
+    from openadapt.demo_synthesis import _SHOWN_JS, collect_list_and_detail
+
+    site = _VIEW_DETAIL_SITE.replace(
+        "</script>",
+        "window.show = s => { const n = window.opened[window.opened.length - 1];"
+        " document.getElementById('title').textContent = s + ' ' + n;"
+        " document.getElementById('status').textContent ="
+        " s === 'A' ? 'Closed' : 'Open'; };</script>",
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        page = pager.k.page
+        evaluate = page.evaluate
+
+        def rendering(js: str, *args: Any) -> Any:
+            if js == _SHOWN_JS and args and isinstance(args[0], list):
+                which = {"#title": "A", "#status": "B"}.get(args[0][0])
+                if which and not evaluate("document.getElementById('detail').hidden"):
+                    evaluate("s => show(s)", which)
+            return evaluate(js, *args)
+
+        page.evaluate = rendering  # type: ignore[method-assign]
+        try:
+            items = collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                skip_statuses=("closed",),
+                settle_s=0.02,
+            )
+        except Escalation as exc:
+            assert exc.code in ("STALE_DETAIL", "STALE_PAGE")
+        else:
+            assert not any(i["title"].startswith("A ") for i in items), items
+    finally:
+        context.close()
+
+
+# --- Codex R47: floated and wrapped generated text ----------------------------
+
+
+def test_a_floated_generated_box_beside_the_text_is_never_read_past(env: Env) -> None:
+    # Codex R47: an empty ::before floated left, 140px by 15px, pushes an
+    # ::after's "From" (indented 126px) to x=266, right of "To" at 216: read
+    # as 126px in, "From To" pressed a, which shows "To From".
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left;"
+        "width:300px;height:24px;position:relative}"
+        'button::before{content:"";float:left;width:140px;height:15px}'
+        "button::after{display:inline-block;text-indent:126px}"
+        '#a::after{content:"From"}#b::after{content:"To"}'
+        ".m{position:absolute;left:216px;top:0}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><span class="m">To</span></button> '
+        '<button id="b" class="option"><span class="m">From</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        with pytest.raises(Escalation):
+            kernel.probe_modal()
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("display", "content"),
+    [("block", "From East"), ("inline-block", "From-East")],
+    ids=["block-5ch", "hyphen"],
+)
+def test_generated_text_wrapped_in_a_narrow_box_is_never_pressed(
+    env: Env, display: str, content: str
+) -> None:
+    # Codex R47: a block ::after 5ch wide was measured against its button's
+    # 300px, and "From-East" breaks at its hyphen, not only at a space:
+    # either is two lines, in no order the dialog can be read in.
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left;"
+        "width:300px;height:48px;position:relative}"
+        f"button::after{{display:{display};width:5ch}}"
+        f'#a::after{{content:"{content}"}}#b::after{{content:"To"}}'
+        ".m{position:absolute;left:90px;top:0}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><span class="m">West</span></button> '
+        '<button id="b" class="option"><span class="m">Back</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        with pytest.raises(Escalation):
+            kernel.probe_modal()
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+# --- Codex R47: what shows of an empty marker ----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "thin", "wide"),
+    [
+        ("vertical-rl", "width:1px;height:120px", "width:40px;height:120px"),
+        ("horizontal-tb", "width:120px;height:1px", "width:120px;height:40px"),
+    ],
+)
+def test_an_input_too_thin_across_its_line_shows_no_value(
+    env: Env, mode: str, thin: str, wide: str
+) -> None:
+    # Codex R47: a vertical button input 1px wide holds its 18px glyphs on
+    # no pixel, though its 120px height holds the line: across its line the
+    # box must hold the text too. 40px across, it shows.
+    _empty_check(
+        env,
+        f'<input type="button" id="m" value="No rows" style="writing-mode:{mode};'
+        f'{thin};padding:0;font:18px monospace;overflow:hidden;color:red">'
+        "<span>Loading</span>",
+        "text=No rows",
+        ".row",
+        False,
+        f"document.getElementById('m').style.cssText += ';{wide}'",
+        True,
+    )
+
+
+def test_text_is_needs_a_painted_run_right_in_the_marker(env: Env) -> None:
+    # Codex R47: main's own "Empty" is clear; its black "Em" and "pty",
+    # drawn reversed ("ptyEm"), read "Empty" only in DOM order: a run right
+    # in main must paint it. Inked, it does.
+    _empty_check(
+        env,
+        '<main id="m" style="display:flex;flex-direction:row-reverse;'
+        'color:transparent">Empty<i style="color:black">Em</i>'
+        '<i style="color:black">pty</i></main>',
+        'main:text-is("Empty")',
+        ".row",
+        False,
+        "document.getElementById('m').style.color = 'black'",
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("page", "marker"),
+    [
+        (
+            '<main><p id="m" style="color:transparent">No rows'
+            '<i class="tag" style="color:black">Loading</i></p></main>',
+            "main >> text=No rows >> i:is(.tag) >> nth=0",
+        ),
+        (
+            '<main><div id="m" style="color:transparent">No rows'
+            '<p style="color:black">No rows<i>Loading</i></p></div></main>',
+            'main >> text="No rows" >> nth=0 >> i >> nth=0',
+        ),
+    ],
+    ids=["unparsed-step", "two-nth"],
+)
+def test_every_text_step_on_the_path_nth_picks_must_paint(
+    env: Env, page: str, marker: str
+) -> None:
+    # Codex R47: a chain step the page cannot match here (i:is(.tag)) let
+    # the paint check pass unchecked, and nth= dropped let a painted inner
+    # "No rows" vouch for the clear outer one nth=0 picked. Each text step's
+    # element on the path to the marker must paint: no end, until inked.
+    _empty_check(
+        env,
+        page,
+        marker,
+        ".row",
+        False,
+        "document.getElementById('m').style.color = 'black'",
+        True,
+    )
+
+
+def test_a_marker_matching_one_comma_branch_is_a_marker(env: Env) -> None:
+    # Codex R47: <main>No rows</main> matches the first branch of
+    # 'main:has-text("No rows"), main:has-text("Empty")', as Playwright
+    # matched it: both branches were asked of it. Cleared, it is none.
+    _empty_check(
+        env,
+        '<main id="m">No rows</main>',
+        'main:has-text("No rows"), main:has-text("Empty")',
+        ".row",
+        True,
+        "document.getElementById('m').style.color = 'transparent'",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ['.mark:has-text("No rows")', 'xpath=//p[contains(@class, "mark")]'],
+    ids=["css-text", "playwright-only"],
+)
+def test_a_hidden_row_that_is_also_a_marker_vetoes_no_shown_marker(
+    env: Env, marker: str
+) -> None:
+    # Codex R47: a shown "No rows" marker, and a hidden one that is a row
+    # too: the hidden overlap read as a row beside the marker. Only what
+    # shows counts; shown, it is a row.
+    _empty_check(
+        env,
+        '<p class="mark">No rows</p>'
+        '<p id="m" class="mark row" style="display:none">No rows</p>',
+        marker,
+        ".row",
+        True,
+        "document.getElementById('m').style.display = 'block'",
+        False,
     )
 
 

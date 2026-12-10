@@ -4238,6 +4238,55 @@ def test_a_row_whose_identifier_changes_case_as_the_pointer_comes_is_not_pressed
     assert screen.clicks == []
 
 
+# --- Codex R47: the whole list read again once the pointer is on a row -----
+
+
+@pytest.mark.parametrize("changes", [True, False])
+def test_a_list_another_row_of_which_changes_on_hover_is_not_pressed(
+    changes: bool,
+) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    # Row 0 reads as it did once the pointer is on it, but the row below it
+    # turns "Marker A" to "Marker B": another list, so no row of it opens.
+    screen = _FakeScreen()
+    first = screen.png
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), "#fefefe").save(buf, format="PNG")
+    hovered = buf.getvalue()
+    screen.move = lambda x, y: setattr(screen, "png", hovered)  # type: ignore[method-assign]
+
+    def ocr(png: bytes) -> list[Any]:
+        other = "B" if changes and png != first else "A"
+        return [
+            OcrWord(text="Order", x=20, y=70, width=50, height=20),
+            OcrWord(text="Marker", x=20, y=120, width=60, height=20),
+            OcrWord(text=other, x=90, y=120, width=20, height=20),
+        ]
+
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr,
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    count, digest = pager.list_snapshot()
+    assert count == 2
+    if changes:
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert screen.clicks == []
+    else:
+        pager.open_item(0, digest)
+        assert len(screen.clicks) == 1
+
+
 @pytest.mark.parametrize(
     ("inks", "state"),
     [

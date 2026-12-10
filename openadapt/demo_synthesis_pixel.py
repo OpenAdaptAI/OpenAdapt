@@ -1432,8 +1432,10 @@ class PixelAnchorKernel:
         than one control halts ``ANCHOR_AMBIGUOUS``. ``expected_generation``:
         the document the caller meant the click for; a capture of any other
         is sent nothing. ``check``: called with the capture the point is
-        found on, before anything is sent; it halts when that capture is not
-        the screen the caller meant to click (a list that reads otherwise).
+        found on, before anything is sent, and again with the capture taken
+        once the pointer is there, before the press; it halts when either is
+        not the screen the caller meant to click (a list that reads
+        otherwise).
         """
         if not self._can_move() or not callable(
             getattr(self.screen, "click_in_place", None)
@@ -1452,7 +1454,12 @@ class PixelAnchorKernel:
         self._send_move(point, doc)
         self.settle()
         self.require_same_document(doc, "the screen changed page under the pointer")
-        self._still_reads(anchor_id, index, self._capture_of(doc), point, read)
+        hovered = self._capture_of(doc)
+        self._still_reads(anchor_id, index, hovered, point, read)
+        if check is not None:
+            # The capture with the pointer there must still be the screen
+            # meant: a hover that changes another row is another list.
+            check(hovered)
         self.require_same_document(doc, "the screen changed page under it")
         self._send_press_in_place(point, doc)
 
@@ -2314,12 +2321,19 @@ class _PixelListDetailPager(_PixelPager):
     def open_item(self, index: int, digest: str | None = None) -> None:
         """Click row ``index`` on a capture whose list reads as ``digest``
         (:meth:`page_digest`), taken after any dialog is answered, the row's
-        point found on that same capture: a list reordered meanwhile halts
-        ``STALE_PAGE``, nothing clicked."""
+        point found on that same capture, and on the capture taken once the
+        pointer is on the row: a list reordered meanwhile, or another row
+        changed by the hover, halts ``STALE_PAGE``, nothing clicked."""
         anchor = self.a["item_anchor"]
+        meant = [digest]
 
         def same_list(png: bytes) -> None:
-            if digest is not None and self._digest_on(png) != digest:
+            # With no digest given, the list as first read here is the one
+            # meant: the capture once the pointer is on the row must match.
+            now = self._digest_on(png)
+            if meant[0] is None:
+                meant[0] = now
+            elif now != meant[0]:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
 
         self.k._step(
