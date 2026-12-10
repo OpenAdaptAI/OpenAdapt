@@ -190,6 +190,32 @@ for the exact compiled bundle, application, and environment.
 
 </details>
 
+## Citation
+
+If you use OpenAdapt in your research or production systems, please cite the paper:
+
+```bibtex
+@article{abrich2026screenshots,
+  title={Screenshots Are Not State: Transactional Verification and Compilation for GUI Agents},
+  author={Abrich, Richard},
+  journal={arXiv preprint arXiv:2611.39728},
+  year={2026},
+  url={https://arxiv.org/abs/2611.39728}
+}
+```
+
+Or cite the open-source software directly:
+
+```bibtex
+@software{abrich2023openadapt,
+  title={OpenAdapt: Open Source Generative Process Automation},
+  author={Abrich, Richard},
+  year={2023},
+  publisher={MLDSAI Inc.},
+  url={https://github.com/OpenAdaptAI/OpenAdapt}
+}
+```
+
 ## Contributing & License
 
 Launcher, kernel, engine, MCP server, desktop app, and contract changes live in this monorepo.
