@@ -352,10 +352,12 @@ def value_in_confirmed_writes(
 ) -> bool:
     """``expected`` is a pinned identity value, or sits whole inside a value
     the agent wrote and later saw on a saved screen: ``units 1`` is not met
-    by ``units 12``."""
+    by ``units 12``. One holding what the reader writes into the text
+    (:func:`~openadapt.transducer_fields.holds_reader_mark`) is never met:
+    a screen never shows the reader's marks."""
 
     want = _norm(expected)
-    if not want:
+    if not want or holds_reader_mark(expected):
         return False
     # A pin as values compare, a URI in its own case (:func:`_norm_value`):
     # ``urn:example:abc`` is never ``urn:example:ABC``.

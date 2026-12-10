@@ -2367,16 +2367,25 @@ def _alone(
     around them, the keys beside and above sibling objects) stays."""
     out = list(rows)
     heads, owned = _held(rows, found, blocks)
+    before = _before_history(rows, found, heads)
     held: set[int] = set()
     gone: set[int] = set()
+    lines: set[int] = set()  # the lines a record kept is on
     for n, (pairs, paths, holds) in found.items():
         mine = {p for p in paths if (n, p) in keep}
         out[n] = _record_row(rows[n], pairs, paths, holds, mine)
         (held if mine else gone).update(heads.get(n, []))
+        if mine:
+            lines.add(n)
         for m in blocks.get(n, ()) if not mine else ():
             out[m] = ""  # the lines a plain record gone holds go with it
     for up in gone - held:
-        out[up] = ""
+        # The fields before an inline history header stay, the line's own
+        # (:func:`_before_history`), but for those of a record gone.
+        line = _history_cut(rows[up]) if up in before else None
+        owner = before[up][1] if up in before else None
+        kept = owner is None or owner in lines
+        out[up] = _live_prefix(line, "", True) if line is not None and kept else ""
     for n, ups in owned.items():
         if not held.issuperset(ups):
             out[n] = ""  # what a heading gone held goes with it
@@ -2414,7 +2423,7 @@ def _record_lines(
     shared = _shared_lines(rows, found, blocks)
     heads, owned = _held(rows, found, blocks)
     below = _owned_lines(owned)
-    before = _before_history(rows, heads)
+    before = _before_history(rows, found, heads)
     out = []
     alone: dict[int, _OneRecord] = {}
     leads: dict[int, str] = {}
@@ -2437,27 +2446,89 @@ def _record_lines(
             for k in below.get(up, ())
             if mine.issuperset(owned[k])
         )
-        own.update((u, t) for u, t in before.items() if u not in own)
+        own.update(
+            (u, t)
+            for u, (t, owner) in before.items()
+            if u not in own and owner in (None, n)
+        )
         out.append(own)
     return shared, out
 
 
-def _before_history(rows: list[str], heads: Mapping[int, list[int]]) -> dict[int, str]:
+def _before_history(
+    rows: list[str], found: _Found, heads: Mapping[int, list[int]]
+) -> dict[int, tuple[str, int | None]]:
     """The fields before the history header of each line that heads history
     inline (``Previous Balance: 5`` of ``Previous Balance: 5 | History:``:
-    :func:`_heads_history`) and that no other heading holds, by place: the
-    line's own, text no record holds, so every record reads them, those
-    below the block too, as the whole text shows them, while the rows it
-    holds are history. One ending in a label with no value (``Note: |
-    History:``) is none: alone, it would take a line below as its value."""
-    top = {min(ups) for ups in heads.values() if ups}
-    cut = {u: _history_cut(rows[u]) for u in sorted(top)}
-    before = {
-        u: line[: _label_cut(line)[0]]
-        for u, line in cut.items()
-        if line is not None and _inline_history(line)
-    }
-    return {u: t for u, t in before.items() if t.strip() and not _takes_next(t)}
+    :func:`_heads_history`) and that no other heading holds, by place, as
+    :func:`_live_prefix` keeps them, with the record whose block the line
+    sits in (:func:`_owner`), ``None`` for none: the line's own, so the
+    records of that block read them alone (``  Mode: Active | History:``
+    under ``{"ID": "A"}`` is ``A``'s, never ``B``'s below the block), and
+    every record reads those no record holds, those below the block too, as
+    the whole text shows them, while the rows it holds are history."""
+    top = sorted({min(ups) for ups in heads.values() if ups})
+    starts = sorted(found)
+    blocks: dict[int, set[int]] = {}
+    out: dict[int, tuple[str, int | None]] = {}
+    for u in top:
+        line = _history_cut(rows[u])
+        text = "" if line is None else _live_prefix(line)
+        if text.strip():
+            out[u] = (text, _owner(rows, found, starts, u, blocks))
+    return out
+
+
+def _owner(
+    rows: list[str],
+    found: _Found,
+    starts: list[int],
+    u: int,
+    blocks: dict[int, set[int]],
+) -> int | None:
+    """The record of ``found`` (starting at ``starts``) whose block line
+    ``u`` sits in, as :func:`_blocks` reads one but for the headings it
+    leaves out: a plain record's every line up to the next record, a JSON
+    line's those indented past it (:func:`_indented_below`), each read once
+    into ``blocks`` however many lines ask; ``None`` for none."""
+    k = bisect.bisect_left(starts, u)
+    if not k:
+        return None
+    n = starts[k - 1]
+    pairs, paths, _holds = found[n]
+    if not pairs and paths == [()] and _json_pairs(rows[n]) is None:
+        return n  # a plain record holds every line up to the next one
+    if n not in blocks:
+        end = starts[k] if k < len(starts) else len(rows)
+        blocks[n] = set(_indented_below(rows, n, end))
+    return n if u in blocks[n] else None
+
+
+def _live_prefix(line: str, keep: str = "", in_place: bool = False) -> str:
+    """The fields of ``line`` before its first history header
+    (:func:`history_header`: ``Mode: Active`` of ``Mode: Active |
+    History:``), ``line`` when it holds none, the header and what it holds
+    gone: no label shown with no value (:func:`_takes_next`: ``Mode:`` of
+    ``Mode: | History:``) is ever left ending the line, to take a line after
+    the block as its value (``Mode: | History:`` then ``Audit log:`` and its
+    block then ``Active``). Left ``in_place``, on its own line, such a label
+    is shown with no value still, the header's place closed by
+    :data:`FIELD_BARRIER` (``Mode: \x00``), as the line shows it, so a
+    write there is never proved by a value standing alone below; read
+    apart from its line (:func:`_before_history`), it is left out, the
+    fields before it kept (``Mode: Active`` of ``Mode: Active | Note: |
+    History:``): ``""`` when no other field is left."""
+    spans = _field_spans(line)
+    cut = next(
+        (i for i, (a, b) in enumerate(spans) if history_header(line[a:b], keep)),
+        len(spans),
+    )
+    end = cut
+    while end and _takes_next(line[spans[end - 1][0] : spans[end - 1][1]]):
+        end -= 1
+    if in_place and end < cut:
+        return line[: spans[cut - 1][1]].rstrip() + " " + FIELD_BARRIER
+    return line[: spans[end - 1][1]] if end else ""
 
 
 def _shared_lines(
@@ -2523,10 +2594,13 @@ def _record_parts(
     heads, owned = _held(rows, found, blocks)
     below = _owned_lines(owned)
     # The fields before an inline history header (``Previous Balance: 5 |
-    # History:``) are text no record holds (:func:`_before_history`).
-    common = _joined(
-        rows, _shared_lines(rows, found, blocks), _before_history(rows, heads)
-    )
+    # History:``) are text no record holds (:func:`_before_history`), or
+    # the record's whose block that line sits in alone, beside its own line.
+    shared_before: dict[int, str] = {}
+    owned_before: dict[int, dict[int, str]] = {}
+    for u, (t, owner) in _before_history(rows, found, heads).items():
+        (shared_before if owner is None else owned_before.setdefault(owner, {}))[u] = t
+    common = _joined(rows, _shared_lines(rows, found, blocks), shared_before)
     groups: dict[tuple[int, ...], tuple[str, list[int], int]] = {}
     stand_ins: dict[tuple[tuple[int, ...], int, str], str] = {}
     unlabeled: dict[tuple[tuple[int, ...], int], str] = {}
@@ -2539,6 +2613,12 @@ def _record_parts(
     # Where each label line's fields part (:func:`_label_cut`), read once
     # however many rows or subheadings sit below it.
     cut = _LineTest(rows, _label_cut)
+    # The label a line ends in, alone (``Ref:`` of ``Note: x | Ref:``), and
+    # the history header a line heads history by (``History:`` of ``Note:
+    # x | History:`` or ``History: | Ref:``), each at most one string however
+    # many rows below take it, no space after it copied into each.
+    label = _LineTest(rows, lambda row: row[_label_cut(row)[1] :].rstrip())
+    header = _LineTest(rows, _history_label)
     # Each line a heading holding a record holds, by the innermost heading
     # holding it, and each archived heading's part (:func:`_heading_part`).
     inner: dict[int, list[int]] = {}
@@ -2549,17 +2629,20 @@ def _record_parts(
     def archived(ups: list[int]) -> list[str]:
         # The history headings over an archived record, each a part of its
         # own with what it holds, every record under it sharing it, under
-        # the nearest heading above it naming history alone, unless it
-        # names history itself: never every heading above again for each
+        # the nearest heading above it naming history alone, though it
+        # names history itself but for its header alone (``History:`` over
+        # ``  Mode: Active | History:``), so nothing inside the block is
+        # ever read as current: never every heading above again for each
         # (``History:`` stacked many times).
         chain = sorted(ups)
         mine = set(chain)
         out = []
         over: int | None = None  # the nearest heading above naming history
         for u in chain:
-            at = (u, None if history(u) else over)
+            bare = history(u) and rows[u].strip() == header(u).strip()
+            at = (u, None if bare else over)
             if at not in heading_parts:
-                heading_parts[at] = _heading_part(rows, *at, mine, owned, inner, cut)
+                heading_parts[at] = _heading_part(rows, *at, mine, owned, inner, header)
             out.append(heading_parts[at])
             if history(u):
                 over = u
@@ -2624,9 +2707,9 @@ def _record_parts(
         if len(paths) == 1:
             own = {n: rows[n]}
             if bound:
-                up = lines[at - 1]
-                own[up] = rows[up][cut(up)[1] :]
+                own[lines[at - 1]] = label(lines[at - 1])
             own.update((m, rows[m]) for m in blocks.get(n, ()))
+            own.update(owned_before.get(n, {}))
         else:
             # Read apart, the row is a part alone, so it keeps no indent:
             # never one copied into each sibling record on it.
@@ -2641,7 +2724,12 @@ def _record_parts(
             # part they share, never copied into each.
             if n not in below_line:
                 below_line[n] = _joined(
-                    rows, [], {m: rows[m] for m in blocks.get(n, ())}
+                    rows,
+                    [],
+                    {
+                        **{m: rows[m] for m in blocks.get(n, ())},
+                        **owned_before.get(n, {}),
+                    },
                 )
             if below_line[n]:
                 parts.append(below_line[n])
@@ -2657,24 +2745,24 @@ def _heading_part(
     chain: Collection[int],
     owned: Mapping[int, list[int]],
     inner: Mapping[int, list[int]],
-    cut: Callable[[int], tuple[int, int]],
+    header: Callable[[int], str],
 ) -> str:
     """The part of heading ``u`` of ``chain`` (the headings over an archived
     record: :func:`_record_parts`): its line and the lines it holds
     innermost (``inner``) that only headings of ``chain`` down to it hold
     (``owned``), under the label alone of ``over``, the nearest heading
-    above it naming history, at its indent (``History:`` of ``Note: x |
-    History:``), so what it holds stays under the history above it
-    (``History:`` over ``  Results:`` then ``    Mode: Active`` never reads
-    ``Mode`` as current), while a long line one heading holds (``  Note:
+    above it naming history, as the header it heads history by
+    (:func:`_history_label`: ``History:`` of ``Note: x | History:`` or of
+    ``History: | Ref:``, never ``Ref:``), so what it holds stays under the
+    history above it (``History:`` over ``  Results:`` then ``    Mode:
+    Active`` never reads ``Mode`` as current, nor ``History: | Ref:`` over
+    ``  Details:`` then ``    Mode: Active``), while a long line one heading holds (``  Note:
     ...`` under ``History:``) is in that heading's part alone, never copied
     into each subheading's beside it (``  Section1:``, ``  Section2:``), nor
     each heading above copied again into each part below it (``History:``
-    stacked many times). ``cut`` is :func:`_label_cut` of a line by its
-    place, read once for every chain."""
-    text_at = (
-        {} if over is None else {over: _lead(rows[over]) + rows[over][cut(over)[1] :]}
-    )
+    stacked many times). ``header`` is :func:`_history_label` of a line by
+    its place, read once for every chain."""
+    text_at = {} if over is None else {over: header(over)}
     text_at[u] = rows[u]
     text_at.update(
         (k, rows[k])
@@ -2714,6 +2802,16 @@ def _label_cut(line: str) -> tuple[int, int]:
     a, b = spans[-1]
     start = a + len(line[a:b]) - len(line[a:b].lstrip())
     return (spans[-2][1] if len(spans) > 1 else 0), start
+
+
+def _history_label(row: str) -> str:
+    """The history header ``row`` heads history by alone, at its indent
+    (:func:`_history_cut`: ``History:`` of ``Note: x | History:`` or of
+    ``History: | Ref:``), no space after it: what an archived heading's part
+    keeps of a heading above it naming history (:func:`_heading_part`)."""
+    line = _history_cut(row)
+    assert line is not None  # asked only of a line heading history
+    return _lead(row) + line[_label_cut(line)[1] :].rstrip()
 
 
 def _lead_of(
@@ -3231,7 +3329,7 @@ def current_fields(text: str, keep: str = "") -> str:
                         row = lines[up]
                         if row.strip() and not _history_heading(row, keep):
                             if _inline_history(row, keep):
-                                lines[up] = row[: _label_cut(row)[0]]
+                                lines[up] = _live_prefix(row, keep, True)
                             break
                         lines[up] = "" if row.strip() else row
                         up -= 1
@@ -3260,7 +3358,7 @@ def current_fields(text: str, keep: str = "") -> str:
             heading = len(m.group(1).expandtabs())
             listed = bool(m.group(2))
             head = len(lines)
-            kept = line[: spans[cut - 1][1]] if cut else ""
+            kept = _live_prefix(line, keep, True)
         lines.append(line)
     return "\n".join(lines)
 

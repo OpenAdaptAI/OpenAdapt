@@ -956,11 +956,13 @@ def _other_form_contradicts(
     shown = {unit_label_key(lb) for lb in labels}
     rows = []
     for line in text.split("\n"):
-        for a, b in _field_spans(line):
-            m = field_match(line[a:b])
-            if m is not None and unit_label_key(m["label"]) in shown:
-                line = _blank(line, a, b)
-        rows.append(line)
+        gone = [
+            (a, b)
+            for a, b in _field_spans(line)
+            for m in [field_match(line[a:b])]
+            if m is not None and unit_label_key(m["label"]) in shown
+        ]
+        rows.append(_blanked(line, gone))
     scanned = _label_scan_text(ob.expected_value, "\n".join(rows))
     for label in labels:
         if _has_unit_note(label):
@@ -1334,7 +1336,19 @@ def _blank(line: str, a: int, b: int) -> str:
     each other character, so what stands either side of it never reads as
     one run of words (``Copper`` then ``Bay`` is never ``Copper Bay`` nor
     ``Copper | Bay``), nor a URI before it as running on into it."""
-    return line[:a] + (FIELD_BARRIER + " " * (b - a - 1) if b > a else "") + line[b:]
+    return _blanked(line, [(a, b)])
+
+
+def _blanked(line: str, spans: Sequence[tuple[int, int]]) -> str:
+    """``line`` with each of ``spans`` (in order, apart) blanked as
+    :func:`_blank` blanks one, the line built once however many fields on
+    it go (``Mode: Active | Mode: Active | ...``), never again for each."""
+    out, at = [], 0
+    for a, b in spans:
+        if b > a:
+            out += [line[at:a], FIELD_BARRIER, " " * (b - a - 1)]
+            at = b
+    return "".join([*out, line[at:]]) if out else line
 
 
 #: A label alone on its line (``Note``), after any list mark: its value is
@@ -1412,6 +1426,9 @@ def _unlabeled(
                 below = True
                 lines.append(_blank(line, 0, len(line)))
                 continue
+        # Each field's span to blank, the line built once with them all
+        # (:func:`_blanked`), never again for each field on it.
+        gone: list[tuple[int, int]] = []
         for a, b in _field_spans(line):
             m = field_match(line[a:b])
             if not m or _in_uri(line[a:b], m) or _iso_part(line[a:b]):
@@ -1423,13 +1440,13 @@ def _unlabeled(
             # (``Delivery Note:`` then ``Albion``).
             shown = value if value.strip() else shown_below(n) if b == len(line) else ""
             if blank is None or blank(label, shown):
-                line = _blank(line, a, b)
+                gone.append((a, b))
                 below = not value.strip() and b == len(line)
             elif values:
                 keep = heading(label, value) if heading else 0
                 start = a + m.start("label") + keep if keep else a
-                line = _blank(line, start, a + m.start("value"))
-        lines.append(line)
+                gone.append((start, a + m.start("value")))
+        lines.append(_blanked(line, gone))
     return "\n".join(lines)
 
 
@@ -1721,6 +1738,8 @@ class _Fold:
     def __init__(self, parent: _Fold | None, labels: dict[str, bool]) -> None:
         self.parent = parent
         self.labels = labels
+        #: Each run one part longer, by that part (its ``id``), folded once.
+        self.after: dict[int, _Fold] = {}
         #: How many labels the run proves: shown, and the written value on
         #: every part showing it.
         self.proved = parent.proved if parent else 0
@@ -1801,7 +1820,7 @@ def diff_readback_against_obligations(
     # Of each run of parts records share, for each write, the fallback
     # labels proved on them (their every value the written one) and those
     # contradicted: folded once, never again for each record.
-    folded: dict[tuple[int, ...], _Fold] = {}
+    folded: dict[int, dict[int, _Fold]] = {}
     # Each obligation on each record's parts, judged once.
     judged: dict[tuple[int, ...], bool] = {}
 
@@ -1850,12 +1869,16 @@ def diff_readback_against_obligations(
         # never again under each sibling group read before it.
         shares = [g if isinstance(g, dict) else {} for g in got[:-1]]
         order = sorted(range(len(shares)), key=lambda i: -len(shares[i]))
+        # Each run is keyed by the run before it and its one part more
+        # (:attr:`_Fold.after`), never by every part of it again: as many
+        # keys as folds, each of one part, however long the run (history
+        # headings stacked many times over an archived row).
         fold: _Fold | None = None
-        for at, i in enumerate(order):
-            key = (id(o), *(id(parts[j]) for j in order[: at + 1]))
-            if key not in folded:
-                folded[key] = _Fold(fold, shares[i])
-            fold = folded[key]
+        for i in order:
+            after = fold.after if fold else folded.setdefault(id(o), {})
+            if id(parts[i]) not in after:
+                after[id(parts[i])] = _Fold(fold, shares[i])
+            fold = after[id(parts[i])]
         mine = got[-1] if isinstance(got[-1], dict) else {}
         if fold is None:
             return any(mine.values())

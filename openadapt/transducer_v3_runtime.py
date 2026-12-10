@@ -68,7 +68,6 @@ from openadapt.transducer_fields import (
     mask_uris,
     mask_uris_but,
     names_history,
-    next_filled,
     on_record,
     record_ids,
     shows_whole_uri,
@@ -657,6 +656,15 @@ def _place(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _locator(at: Sequence[Any]) -> tuple[str, ...]:
+    """A write's locator (its commit, field key, DOM id, selector and form)
+    as locators compare: each its text, its form as places compare
+    (:func:`_place`), so a row an older writer logged in ``" #form "``
+    names the write restored in ``#form``, its record and contradictions
+    restored with it, never left out for the space."""
+    return (*(str(x) for x in at[:4]), _place(at[4]))
+
+
 def _norm_label(label: str) -> str:
     """A field label as labels compare (:func:`~openadapt.transducer_fields.
     label_key`): ``Order_Status:`` is ``order status``, ``Cafe\u0301`` is
@@ -761,6 +769,7 @@ def _field_entries(
     if not want:
         return []
     rows = str(text).split("\n")
+    filled: dict[int, int] = {}  # each line's next non-empty one (:func:`_below`)
     out: list[tuple[str, str]] = []
     elements: list[tuple[str, str]] = []
     # Each line parted into its fields as shown, tabs and all, before any
@@ -802,7 +811,7 @@ def _field_entries(
                 if label_key(unquoted_label(tab["label"])) == want:
                     value = tab["value"]
                     if not value.strip() and not row[b:].strip():
-                        nxt = next_filled(rows, n + 1)
+                        nxt = _below(rows, n + 1, filled)
                         span = value_below(nxt)
                         value = nxt[span[0] : span[1]] if span else ""
                     out.append((unquoted_label(tab["label"]).strip(), _squash(value)))
@@ -810,7 +819,7 @@ def _field_entries(
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
             rest = row[b:]
             lead = row[:a]
-            out += _part_entries(part, want, rest, (rows, n + 1), bare, lead)
+            out += _part_entries(part, want, rest, (rows, n + 1, filled), bare, lead)
     # One inside an array's element is another record's: it stands against
     # the record's own field, never in for one (:func:`~openadapt.
     # transducer_fields.element_fields_against`), a reopened control of it
@@ -822,7 +831,7 @@ def _part_entries(
     part: str,
     want: str,
     rest: str,
-    below: tuple[Sequence[str], int],
+    below: tuple[Sequence[str], int, dict[int, int]],
     bare: bool,
     lead: str = "",
 ) -> list[tuple[str, str]]:
@@ -830,9 +839,10 @@ def _part_entries(
     (:func:`label_key`) that ``part``, one field of a line its space
     squashed, shows (:func:`_field_entries`), ``rest`` the rest of its line,
     ``lead`` what comes before it on that line, and ``below`` the lines
-    under it, as all of them and where those under it start (never a copy
-    of the rest for each field)."""
-    rows, after = below
+    under it, as all of them, where those under it start and where each
+    line's next non-empty one is (:func:`_below`), never a copy of the rest
+    for each field."""
+    rows, after, filled = below
     out: list[tuple[str, str]] = []
     # Never a field inside a URL (``Link: https://example.test/item;
     # version=2`` shows no ``version``).
@@ -898,12 +908,31 @@ def _part_entries(
             # that line as shown, tabs and all (:func:`~openadapt.
             # transducer_fields.value_below`: ``Albion`` of ``\u2022 Albion
             # | Ref\tN7``), as the obligation matcher reads it.
-            nxt = next_filled(rows, after)
+            # Read only by a field ending its line: one with another field
+            # after it on its line holds none, never searching below for it.
             alone = not (part[m.end() :] + rest).strip()
-            span = value_below(nxt) if alone else None
+            nxt = _below(rows, after, filled) if alone else ""
+            span = value_below(nxt) if nxt else None
             value = nxt[span[0] : span[1]] if span else ""
         out.append((unquoted_label(part[at:end]), _squash(value)))
     return out
+
+
+def _below(rows: Sequence[str], at: int, filled: dict[int, int]) -> str:
+    """The first non-empty line of ``rows`` from the ``at``-th on (``""``
+    with none: :func:`~openadapt.transducer_fields.next_filled`), each line's
+    found once in ``filled``, by place, for every field of one text that
+    asks: a run of blank lines is read once, however many fields above it
+    ask, never again for each."""
+    seen: list[int] = []
+    i = at
+    while i < len(rows) and i not in filled and not rows[i].strip():
+        seen.append(i)
+        i += 1
+    found = filled.get(i, i)
+    filled.update(dict.fromkeys(seen, found))
+    filled.setdefault(i, found)
+    return rows[found] if found < len(rows) else ""
 
 
 def _quoted_label_end(part: str, at: int, want: str) -> int | None:
@@ -1946,8 +1975,11 @@ def _read_back_parts(
     """:func:`_read_back_in` of the record ``parts`` make together: where
     any part shows ``w``'s own field, every value each shows there must be
     it; else no part may show it under a sibling's label alone, and one
-    must show the value elsewhere."""
-    if not _norm_text(w.value):
+    must show the value elsewhere. A value holding what the reader writes
+    into the text (:func:`~openadapt.transducer_fields.holds_reader_mark`:
+    ``\x00``, ``\x01``, ``\x02``) is never read back, under its own field
+    or anywhere: a screen never shows the reader's marks."""
+    if not _norm_text(w.value) or holds_reader_mark(w.value):
         return False
     memo = memo or _Shared()
     key = ("reading", id(w), frozenset(siblings))
@@ -2769,10 +2801,9 @@ def _restored_records(
     run = valid[-1] if valid else None
     salt = run or salt
     every = [
-        tuple(str(x) for x in (w.commit_index, w.field_key, w.dom_id, w.selector,
-                               w.container))
+        _locator((w.commit_index, w.field_key, w.dom_id, w.selector, w.container))
         for w in writes
-    ]  # fmt: skip
+    ]
     known = set(every)
     logged: dict[tuple[str, ...], list[list[_Ids]] | None] = {}
     own: Any = keys[0] if keys else None  # a salt logged after the rows it digests
@@ -2783,13 +2814,12 @@ def _restored_records(
             continue
         rows = summary["write_records"]
         if not isinstance(rows, list) or not all(
-            _is_locator(row, 6) and tuple(str(x) for x in row[:5]) in known
-            for row in rows
+            _is_locator(row, 6) and _locator(row) in known for row in rows
         ):
             logged.update(dict.fromkeys(every))
             continue
         for row in rows:
-            at = tuple(str(x) for x in row[:5])
+            at = _locator(row)
             if not _digests_well_formed(row[5]) or (
                 _holds_digests(row[5]) and (own is None or own != run)
             ):
@@ -4675,7 +4705,8 @@ class TransducerV3Hooks:
         return {
             self._container(el)
             for el in dom or []
-            if isinstance(el, Mapping) and (el.get("container") or el.get("form"))
+            if isinstance(el, Mapping)
+            and (_place(el.get("container")) or _place(el.get("form")))
         }
 
     def _form_buttons(
@@ -4688,7 +4719,7 @@ class TransducerV3Hooks:
         elements = self._screen_elements(observation, labels)
 
         def own(el: Mapping[str, Any]) -> bool:
-            return _is_button(el) and bool(str(el.get("form") or "").strip())
+            return _is_button(el) and bool(_place(el.get("form")))
 
         # One locator two elements share (an id-less search box and a submit
         # input with one selector, name and form; a button with ``form="A"``
@@ -5333,7 +5364,7 @@ class TransducerV3Hooks:
         latest = _latest_saved(state.saga_commits)
         summary = latest.action_summary if latest is not None else {}
         # The form the save that ran last submitted, typed into or not.
-        ep.submitted_form = str(summary.get("submitted_form") or "")
+        ep.submitted_form = _place(summary.get("submitted_form"))
         if latest is not None and summary.get("ambiguous_save") is True:
             ep.ambiguous_save_commit = latest.commit_index
         elif latest is not None:
@@ -5366,14 +5397,16 @@ class TransducerV3Hooks:
         # Each write's place as places compare (:func:`_place`), as each
         # write restores its own.
         marked = {
-            (*(str(x) for x in m[:4]), _place(m[4]))
+            _locator(m)
             for m in listed("contradicted_writes", lambda m: _is_locator(m, 5))[0]
         }
         restored: set[tuple[str, ...]] = set()
         for w in ep.writes:
-            at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
-            restored.add(tuple(str(x) for x in at))
-            if tuple(str(x) for x in at) in marked:
+            at = _locator(
+                (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
+            )
+            restored.add(at)
+            if at in marked:
                 w.contradicted, w.read_back, w.confirmed = True, False, False
         # One naming no write restored (commit ``7`` of two) stood against
         # one, which is not known: every write contradicted.
@@ -5390,7 +5423,7 @@ class TransducerV3Hooks:
             # A label and a place as they compare (:func:`_unit_label`, as
             # :meth:`contradiction_markers` logs the label): a label or a
             # place, never neither once read so (``[" ", ""]`` names none).
-            return _unit_label(m[0]), m[1].strip()
+            return _unit_label(m[0]), _place(m[1])
 
         def value(m: Any) -> bool:
             # A label, a place and a digest, then the view it was shown in.
@@ -5437,7 +5470,7 @@ class TransducerV3Hooks:
         # screen is, and is logged again only as markers
         # (:meth:`_persist_reopened`), never as the values.
         legacy = [
-            (str(f[0]), str(f[1]), str(f[2]), 0)
+            (str(f[0]), _place(f[1]), str(f[2]), 0)
             for f in listed(
                 "reopened_fields",
                 lambda f: isinstance(f, (list, tuple)) and len(f) in (3, 4),
