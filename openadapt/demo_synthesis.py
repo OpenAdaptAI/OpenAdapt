@@ -4060,6 +4060,28 @@ class PlaywrightAnchorKernel:
             ) from None
         return self._roots_pushed == self._roots_marked
 
+    def _roots_now(self, whole: bool = False) -> int | None:
+        """How many shadow roots DevTools has pushed (:meth:`_root_pushed`),
+        every event it sent before this answer in; with ``whole``, the
+        whole document (closed roots and all) sent to it first, so a root
+        attached to any element on the page from here on is pushed. None
+        where the browser has no DevTools; ``STALE_PAGE`` where it does
+        but does not answer."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        devtools = self._devtools()
+        if devtools is None:
+            return None
+        try:
+            if whole:
+                devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})
+            devtools.send("Runtime.evaluate", {"expression": "0"})
+        except PlaywrightError:
+            raise Escalation(
+                "STALE_PAGE", "the page's shadow roots could not be read"
+            ) from None
+        return self._roots_pushed
+
     def _heard_fresh(self, heard: bool | None) -> bool | None:
         """``heard`` (:meth:`_mark_formdata_heard`'s answer, None when not
         asked), marked again first when a shadow root was pushed since the
@@ -4527,15 +4549,19 @@ class PlaywrightAnchorKernel:
         links, its form and what it sends), else ``STALE_PAGE``; then
         ``header``'s check, given the text of each shown match of its
         selector read in that same task (``STALE_PAGE`` for a header that
-        task cannot read). With ``identity``, a shadow root DevTools pushed
-        while the look read (a closed root attached, its slot hearing what
-        the press would send) halts ``STALE_PAGE`` too (:meth:`_heard_held`)."""
+        task cannot read). Any shadow root DevTools pushed while the look
+        read, for any control or row, whatever its form (a closed root
+        attached, its slot hearing what the press would send, or taking
+        the row), halts ``STALE_PAGE`` too (:meth:`_roots_now`)."""
         x, y, hit, chain, px, py, offsets, _node = aimed
         aim = [hit, chain, row, x, y, px, py, offsets, controls]
         heard = self._devtools() is not None
         whole = identity is not None
-        fresh = whole and heard and self._roots_marked >= 0
-        if fresh:
+        # Every root on the page before the look: one attached after this
+        # (as the formdata listeners are read again, or as the look reads)
+        # halts before the press.
+        roots = self._roots_now(whole=True)
+        if whole and heard and self._roots_marked >= 0:
             # A closed root attached since the list was read, its slot
             # hearing formdata, is found before the row's payload is built.
             heard = self._heard_fresh(heard) is True
@@ -4543,10 +4569,10 @@ class PlaywrightAnchorKernel:
             _LAST_LOOK_JS,
             [aim, row, header[0] if header else None, heard, whole, self._held],
         )
-        if fresh:
-            # One attached after that, as the look read (its slot hearing
-            # what the press would send), halts before the press.
-            self._heard_held(heard)
+        if roots is not None and self._roots_now() != roots:
+            raise Escalation(
+                "STALE_PAGE", "the page's shadow roots changed as the press was read"
+            )
         if identity is not None and (
             not isinstance(now, list) or _row_identity(*now) != identity
         ):
@@ -5289,11 +5315,28 @@ def _pw_places_headers(version: str | None) -> bool:
     return tuple(nums) >= (1, 57)
 
 
+def _pw_at(version: str | None, at: tuple[int, int]) -> bool:
+    """Whether Playwright ``version`` is ``at`` (major, minor) or later.
+    None (no Playwright here) is read as the newest."""
+    if version is None:
+        return True
+    nums = [int(n) for n in re.findall(r"\d+", version)[:2]]
+    return tuple(nums) >= at
+
+
 #: How the Playwright installed here reads aria-disabled and header cells
 #: (:func:`_pw_reads_aria_disabled_up`, :func:`_pw_places_headers`), for
-#: the enabled wait (:data:`_ENABLED_JS`).
+#: the enabled wait (:data:`_ENABLED_JS`), and the rules by which it picks
+#: the element it asks (a label's control, the button a node is in), by
+#: version (:func:`_pw_at`): from 1.46 a link in a label is asked itself;
+#: from 1.50 so is a label with no control; from 1.65 so is an option or
+#: optgroup in a label.
 _PW_READS_ARIA_DISABLED_UP = _pw_reads_aria_disabled_up(_installed_playwright())
 _PW_PLACES_HEADERS = _pw_places_headers(_installed_playwright())
+_PW_ENABLED_RULES = {
+    f"at{a}{b}": _pw_at(_installed_playwright(), (a, b))
+    for a, b in ((1, 46), (1, 50), (1, 65))
+}
 
 #: The engines the Playwright installed here refuses
 #: (:func:`_pw_refuses_light`): never matched here either, matching or
@@ -8176,10 +8219,26 @@ _EMPTY_ALONE_JS = (
   // before it), by line, then across it as scope's direction reads.
   // What shows apart from n's own is read once per scope in a look
   // (leaves): 800 display: contents wrappers in one box walk it once, not
-  // once each.
+  // once each; and, for each of n's own, the nearest shown apart is
+  // looked for first, never every one gathered (painted): 6,400 wrappers
+  // read in linear time.
+  // A display: contents element has no box, but its ::before or ::after
+  // content renders in the box around it, where a flex or grid order may
+  // set it anywhere among the rest, at a place no script can measure:
+  // UNPLACED, it parts every two pieces of the scope's text it is not
+  // under (shadow "Pending" set by order: 1 between "No " and "rows").
   const DRAWN = /^(input|textarea|select|img|svg|canvas|video|meter|progress|iframe|object|embed)$/;
+  const UNPLACED = {};
+  const generated = (e, w) => {
+    const s = getComputedStyle(e, w), c = s.content;
+    return !!c && c !== 'none' && c !== 'normal' && c !== '""' && s.display !== 'none'
+      && s.visibility === 'visible' && parseFloat(s.opacity) > 0;
+  };
   const drawsApart = e => {
     if (skipped(e) || unseen(e) || slotUnseen(e) || cutOut(e)) return null;
+    if (getComputedStyle(e).display === 'contents') {
+      return ['::before', '::after'].some(w => generated(e, w)) ? UNPLACED : null;
+    }
     if (getComputedStyle(e).visibility !== 'visible') return null;
     if (e.checkVisibility && !e.checkVisibility({checkOpacity: true,
       checkVisibilityCSS: true})) return null;
@@ -8218,7 +8277,9 @@ _EMPTY_ALONE_JS = (
           apart.push({i: entry.i, box: boxOf(c)});
         } else if (c.nodeType === 1) {
           const drawn = drawsApart(c);
-          if (drawn) {
+          if (drawn === UNPLACED) {
+            apart.push({i: entry.i, box: null, unplaced: true});
+          } else if (drawn) {
             apart.push({i: entry.i, box: drawn.map(r => ({top: r.top, bottom: r.bottom,
               left: r.left, right: r.right}))});
           }
@@ -8232,22 +8293,39 @@ _EMPTY_ALONE_JS = (
     scoped.set(scope, got);
     return got;
   };
+  // The first entry of apart (in walk order) at or past walk index i.
+  const apartFrom = (apart, i) => {
+    let lo = 0, hi = apart.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (apart[mid].i < i) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
   const painted = (n, scope) => {
-    const {all, at, apart, byParent} = leaves(scope);
+    const {at, apart, byParent} = leaves(scope);
     const rtl = getComputedStyle(scope).direction === 'rtl';
-    const deep = new Set(), mine = new Set(), own = [];
+    const deep = new Set(), own = [], spans = [];
+    // What is under n: the walk index spans of its children, joined where
+    // they meet (one span for siblings walked in a row).
     for (const {c, i, end} of byParent.get(n) || []) {
-      for (let j = i; j < end; j++) mine.add(j);
+      const last = spans[spans.length - 1];
+      if (last && last[1] === i) last[1] = end;
+      else spans.push([i, end]);
       for (const [piece] of pieces(c, deep)) {
         own.push({c: piece, i: at.has(piece) ? at.get(piece) : i});
       }
     }
+    const mine = i => spans.some(([a, b]) => i >= a && i < b);
+    const first = spans.length ? apartFrom(apart, spans[0][0]) : apart.length;
+    const past = spans.length ? apartFrom(apart, spans[spans.length - 1][1]) : first;
     // Each of n's own by its first box, one with none kept after the one
     // before it (the nearest shown apart before it, for the first).
     let prev = null;
     if (own.length && !boxOf(own[0].c)) {
-      for (let k = apart.length - 1; k >= 0 && !prev; k--) {
-        if (apart[k].i < own[0].i && !mine.has(apart[k].i)) prev = apart[k].box[0];
+      for (let k = apartFrom(apart, own[0].i) - 1; k >= 0 && !prev; k--) {
+        if (!mine(apart[k].i) && apart[k].box) prev = apart[k].box[0];
       }
     }
     for (const o of own) {
@@ -8266,12 +8344,31 @@ _EMPTY_ALONE_JS = (
     // What shows apart from n's own, placed by its first box: whether one
     // falls between two of n's own (or before the first, after the last)
     // is all a read takes of it, as any run of them parts n's text once.
-    const others = apart.filter(x => !mine.has(x.i)).map(x => ({i: x.i, box: x.box[0]}));
-    const between = (a, b) => others.some(x => (!a || order(a, x) < 0)
-      && (!b || order(x, b) < 0));
+    // One UNPLACED (not under n) falls between any two. Looked for nearest
+    // n first, out both ways from it, then among n's own spans: what shows
+    // beside a wrapper is found at once, never all of the box gathered.
+    const outside = k => {
+      const x = apart[k];
+      if (mine(x.i)) return null;
+      return x.unplaced ? x : {i: x.i, box: x.box[0]};
+    };
+    const any = test => {
+      for (let l = first - 1, r = past; l >= 0 || r < apart.length; l--, r++) {
+        const a = l >= 0 ? outside(l) : null, b = r < apart.length ? outside(r) : null;
+        if ((a && (a.unplaced || test(a))) || (b && (b.unplaced || test(b)))) return true;
+      }
+      for (let k = first; k < past; k++) {
+        const x = outside(k);
+        if (x && (x.unplaced || test(x))) return true;
+      }
+      return false;
+    };
+    const between = (a, b) => any(x => (!a || order(a, x) < 0) && (!b || order(x, b) < 0));
+    const others = first > 0 || past < apart.length
+      || apart.slice(first, past).some(x => !mine(x.i));
     const got = [];
     if (!own.length) {
-      if (others.length) got.push(APART);
+      if (others) got.push(APART);
     } else {
       if (between(null, own[0])) got.push(APART);
       own.forEach((o, k) => {
@@ -9142,14 +9239,12 @@ _ROW_IDENTITY_JS = (
   // and time alike, is another File, read as it is. An empty one (no file
   // chosen, which Chromium makes afresh, of a new time, at every look) by
   // its name and type alone.
-  // Each File taken, its key, and whether it was taken off a payload built
-  // (inPayload) or a file input.
+  // Each File taken, and its key.
   const pending = [];
-  let inPayload = false;
   const fileKey = v => {
     if (v.name === '' && v.size === 0) return ['', 0, v.type];
     const key = [v.name, v.size, v.type, v.lastModified];
-    pending.push([v, key, inPayload]);
+    pending.push([v, key]);
     return key;
   };
   const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
@@ -9271,34 +9366,40 @@ _ROW_IDENTITY_JS = (
   // in a task of its own right after DevTools has sent every shadow root
   // pushed (a closed root attached since the listeners were read, its
   // slot hearing formdata, is found before any payload is built), and is
-  // read as PAYLOAD_LATER and its place. With KEPT (a look read again
-  // after the Files were read, _LAST_LOOK_JS) none is built again: a
-  // built one reads as 'openadapt:kept', as the first read is compared.
+  // read as PAYLOAD_LATER and its place. A look read again after the
+  // Files were read (_LAST_LOOK_JS) builds it again, each File in it the
+  // very File taken.
+  // Built, its formdata event is stopped where its dispatch starts (the
+  // window; for a form in a shadow root, which formdata, never composed,
+  // does not leave, that root; the root of a form off the page), above
+  // every node it could reach: the entries are all made before it is sent, and no page
+  // listener runs, not even one in a closed root attached since the
+  // listeners were read (the shadow roots DevTools pushed then halt
+  // after the build).
   const NATIVE = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select',
     'textarea']);
-  const later = [], built = new Set();
-  let KEPT = false;
+  const later = [];
+  const listen = EventTarget.prototype.addEventListener;
+  const unlisten = EventTarget.prototype.removeEventListener;
+  const stopFormdata = ev => ev.stopImmediatePropagation();
   const build = f => {
     if (heardBy(f)) return OPAQUE;
+    const top = Node.prototype.getRootNode.call(f);
+    const starts = top === f.ownerDocument ? [window, top] : [top];
     let fd;
     try {
+      for (const t of starts) listen.call(t, 'formdata', stopFormdata, true);
       fd = new FormData(f);
     } catch (e) {
       throw new Unreadable('form payload');
-    }
-    inPayload = true;
-    try {
-      const got = [...fd].map(([k, v]) => [k, typeof v === 'string' ? v : fileKey(v)]);
-      built.add(got);
-      return got;
     } finally {
-      inPayload = false;
+      for (const t of starts) unlisten.call(t, 'formdata', stopFormdata, true);
     }
+    return [...fd].map(([k, v]) => [k, typeof v === 'string' ? v : fileKey(v)]);
   };
   const payload = (f, els) => {
     if (els.every(c => NATIVE.has(c.localName))) return null;
     if (heardBy(f)) return OPAQUE;
-    if (KEPT) return 'openadapt:kept';
     if (LATER) {
       later.push(f);
       return '"""
@@ -10811,23 +10912,11 @@ _PRESSABLE_JS = (
 }"""
 )
 
-#: An element's ARIA role as Playwright's ``getAriaRole`` reads it, by
-#: the DOM's own getters (``ariaRole(el)``): the first valid token of its
-#: ``role``, else the role HTML gives its tag (a ``<fieldset>``,
-#: ``<details>`` or ``<optgroup>`` is a ``group``, an ``<a href>`` a
-#: ``link``, a ``<tr>`` a ``row``, a ``<td>`` in a grid a ``gridcell``, an
-#: ``<input>`` but a hidden one a form control's role, a ``<th>`` as the
-#: Playwright installed here places it: :func:`_pw_places_headers`); ``none`` and
-#: ``presentation`` read as the tag's role too (Playwright keeps it for a
-#: focusable element or one with a global ARIA attribute, as
-#: ``aria-disabled`` is). ``ROLES``: the roles aria-disabled disables.
-_ARIA_ROLE_JS = """
-  const ROLES = new Set(['application', 'button', 'composite', 'gridcell', 'group',
-    'input', 'link', 'menuitem', 'scrollbar', 'separator', 'tab', 'checkbox',
-    'columnheader', 'combobox', 'grid', 'listbox', 'menu', 'menubar', 'menuitemcheckbox',
-    'menuitemradio', 'option', 'radio', 'radiogroup', 'row', 'rowheader', 'searchbox',
-    'select', 'slider', 'spinbutton', 'switch', 'tablist', 'textbox', 'toolbar', 'tree',
-    'treegrid', 'treeitem']);
+#: An element's explicit ARIA role as Playwright and ARIA read it
+#: (``explicitRole(el)``): the first token of its ``role`` that names a
+#: concrete role (``role="img button"`` is an ``img``; ``button`` only
+#: where every token before it names none), else null.
+_EXPLICIT_ROLE_JS = """
   const VALID_ROLES = new Set(['alert', 'alertdialog', 'application', 'article', 'banner',
     'blockquote', 'button', 'caption', 'cell', 'checkbox', 'code', 'columnheader',
     'combobox', 'complementary', 'contentinfo', 'definition', 'deletion', 'dialog',
@@ -10842,6 +10931,28 @@ _ARIA_ROLE_JS = """
     'tooltip', 'tree', 'treegrid', 'treeitem']);
   const explicitRole = e => (domAttr(e, 'role') || '').split(' ').map(r => r.trim())
     .find(r => VALID_ROLES.has(r)) || null;
+"""
+
+#: An element's ARIA role as Playwright's ``getAriaRole`` reads it, by
+#: the DOM's own getters (``ariaRole(el)``): the first valid token of its
+#: ``role``, else the role HTML gives its tag (a ``<fieldset>``,
+#: ``<details>`` or ``<optgroup>`` is a ``group``, an ``<a href>`` a
+#: ``link``, a ``<tr>`` a ``row``, a ``<td>`` in a grid a ``gridcell``, an
+#: ``<input>`` but a hidden one a form control's role, a ``<th>`` as the
+#: Playwright installed here places it: :func:`_pw_places_headers`); ``none`` and
+#: ``presentation`` read as the tag's role too (Playwright keeps it for a
+#: focusable element or one with a global ARIA attribute, as
+#: ``aria-disabled`` is). ``ROLES``: the roles aria-disabled disables.
+_ARIA_ROLE_JS = (
+    """
+  const ROLES = new Set(['application', 'button', 'composite', 'gridcell', 'group',
+    'input', 'link', 'menuitem', 'scrollbar', 'separator', 'tab', 'checkbox',
+    'columnheader', 'combobox', 'grid', 'listbox', 'menu', 'menubar', 'menuitemcheckbox',
+    'menuitemradio', 'option', 'radio', 'radiogroup', 'row', 'rowheader', 'searchbox',
+    'select', 'slider', 'spinbutton', 'switch', 'tablist', 'textbox', 'toolbar', 'tree',
+    'treegrid', 'treeitem']);"""
+    + _EXPLICIT_ROLE_JS
+    + """
   const tableOf = e => {
     for (let n = e; n; n = domHost(Node.prototype.getRootNode.call(n))) {
       const table = Element.prototype.closest.call(n, 'table');
@@ -10906,9 +11017,10 @@ _ARIA_ROLE_JS = """
     return implicit || own;
   };
 """
+)
 
 #: Whether Playwright takes a control as enabled, read by the DOM's own
-#: getters: not :disabled and no aria-disabled "true" as the Playwright
+#: getters: not natively disabled and no aria-disabled "true" as the Playwright
 #: installed here reads it (:data:`_UP_JS`'s ``domAriaDisabled``) up its
 #: DOM parents and shadow hosts, nearest first: from 1.52 on, only for a
 #: control of a role aria-disabled disables (:data:`_ARIA_ROLE_JS`: a
@@ -10916,16 +11028,48 @@ _ARIA_ROLE_JS = """
 #: ``group``), on it or on any element above it; before 1.52, on it or any
 #: element above it of such a role, whatever its own (a ``<span>`` in a
 #: ``<fieldset aria-disabled="true">`` is disabled there:
-#: :func:`_pw_reads_aria_disabled_up`). What a click waits for; the press
-#: itself asks more (:data:`_PRESSABLE_JS`).
+#: :func:`_pw_reads_aria_disabled_up`). Asked, as Playwright asks it, of
+#: the element it reads for the one given (``retarget``): the button,
+#: ``[role=button]``, checkbox or radio a node is in, a label's control
+#: (``<label for="b">`` of a ``<button id="b" disabled>`` is disabled),
+#: each rule as the Playwright installed has it
+#: (:data:`_PW_ENABLED_RULES`); natively disabled as the browser has it
+#: (``:disabled``: a button in a disabled fieldset's first legend takes a
+#: press, a disabled form-associated element or an option in a disabled
+#: optgroup takes none, whatever an older Playwright reads). What a click
+#: waits for; the press itself asks more (:data:`_PRESSABLE_JS`).
 _ENABLED_JS = (
-    "el => {"
+    "node => {"
     + _UP_JS
     + f"""
   const HEADERS_PLACED = {json.dumps(_PW_PLACES_HEADERS)};
-  const ROLE_FIRST = {json.dumps(_PW_READS_ARIA_DISABLED_UP)};"""
+  const ROLE_FIRST = {json.dumps(_PW_READS_ARIA_DISABLED_UP)};
+  const PW = {json.dumps(_PW_ENABLED_RULES)};"""
     + _ARIA_ROLE_JS
     + """
+  const closest = (e, sel) => Element.prototype.closest.call(e, sel);
+  const editable = domGet(HTMLElement, 'isContentEditable');
+  const control = domGet(HTMLLabelElement, 'control');
+  const typed = e => domMatches(e, 'input, textarea, select')
+    || (e instanceof HTMLElement && editable.call(e));
+  let el = node;
+  if (!typed(el)) el = closest(el, 'button, [role=button], [role=checkbox], [role=radio]') || el;
+  const OWN = PW.at165
+    ? 'a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]'
+    : PW.at146
+      ? 'a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=radio]'
+      : 'input, textarea, button, select, [role=button], [role=checkbox], [role=radio]';
+  if (!domMatches(el, OWN) && !(el instanceof HTMLElement && editable.call(el))) {
+    const label = closest(el, 'label');
+    if (PW.at150) {
+      if (label && control.call(label)) el = control.call(label);
+    } else if (label) {
+      el = label;
+    }
+  }
+  if (!PW.at150 && el instanceof HTMLLabelElement) el = control.call(el) || el;
+  // Natively disabled as the browser has it (:disabled): a button in a
+  // disabled fieldset's first legend takes a press, whatever 1.44 reads.
   if (domMatches(el, ':disabled')) return false;
   if (ROLE_FIRST && !ROLES.has(ariaRole(el) || '')) return true;
   for (let e = el; e; e = domParentElement(e) || domHost(domParentNode(e)) || null) {
@@ -11003,6 +11147,7 @@ _OFF_POINT_JS = (
 _HOLD_HIT_JS = (
     "function(x, y) {"
     + _UP_JS
+    + _EXPLICIT_ROLE_JS
     + """
   const hit = this;
   const doc = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get.call(hit);
@@ -11032,37 +11177,63 @@ _HOLD_HIT_JS = (
   };
   const inner = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText').get;
   const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get;
-  const every = Element.prototype.querySelectorAll;
   const style = getComputedStyle;
   // The control the hit is in: the nearest interactive one up from it (a
-  // native control, a link, or an element of an interactive role), never
-  // a role="img", "presentation", "none", "generic" or "text" inside one:
-  // a <span role="img"> in <button aria-label="Open"> is the button's.
+  // native control, a link, or an element whose role, its first valid
+  // token, is interactive), never a role="img", "presentation", "none",
+  // "generic" or "text" inside one: a <span role="img"> in <button
+  // aria-label="Open"> is the button's, and so is a <span role="img
+  // button">, an img (its "button" is a fallback never taken).
   const INTERACTIVE = /^(button|link|menuitem|menuitemcheckbox|menuitemradio|tab|option|checkbox|radio|switch|treeitem|gridcell|combobox|listbox|slider|spinbutton|textbox|searchbox|scrollbar)$/;
   const control = () => {
     for (let e = hit; e && domNodeType(e) === 1; e = domParentElement(e)) {
       if (domMatches(e, 'button, a[href], input, select, textarea, summary')
-          || (domAttr(e, 'role') || '').split(/\\s+/).some(r => INTERACTIVE.test(r))) {
+          || INTERACTIVE.test(explicitRole(e) || '')) {
         return e;
       }
     }
     return hit;
   };
-  // An element's whole label as aimed at, it and every element in it: its
-  // text, the ::before and ::after text (no innerText holds it: a button
-  // whose ::before "Open" turns "Preview" reads "" both times), and each
-  // one's aria-label, title, alt and value, and the whole label of each
-  // element its aria-labelledby names (that one's own aria-label, alt,
-  // generated text and text too), each read once: an <img alt> in the
-  // button, or the aria-label of the element that labels it, turned
-  // "Preview" is another label.
+  // An element's whole label as aimed at, it and every element in it,
+  // through the open shadow roots in it and what its slots take (an
+  // <img alt> in an <x-icon>'s open root in the button is the button's
+  // label too): its text, the ::before and ::after text (no innerText
+  // holds it: a button whose ::before "Open" turns "Preview" reads "" both
+  // times), each one's own text, aria-label, title, alt and value, and
+  // the whole label of each element its aria-labelledby names (that one's
+  // own aria-label, alt, generated text and text too), each read once: an
+  // <img alt> in the button, or the aria-label of the element that labels
+  // it, turned "Preview" is another label.
   const ATTRS = ['aria-label', 'title', 'alt', 'aria-labelledby'];
+  const assigned = HTMLSlotElement.prototype.assignedNodes;
+  const kids = domGet(Node, 'childNodes');
+  const nodeText = domGet(Node, 'nodeValue');
+  const whole = c => {
+    const got = [], texts = [], met = new Set();
+    const walk = n => {
+      if (met.has(n)) return;
+      met.add(n);
+      if (domNodeType(n) === 3) {
+        texts.push(nodeText.call(n));
+        return;
+      }
+      if (domNodeType(n) === 1) got.push(n);
+      const open = domShadowRoot(n);
+      if (open) walk(open);
+      if (domNodeType(n) === 1 && n.localName === 'slot') {
+        for (const a of assigned.call(n, {flatten: true})) walk(a);
+      }
+      for (const k of kids.call(n)) walk(k);
+    };
+    walk(c);
+    return [got, texts];
+  };
   const label = (c, seen) => {
     if (seen.has(c)) return null;
     seen.add(c);
     const root = rootOf(c);
-    const own = [c, ...every.call(c, '*')];
-    return [c instanceof HTMLElement ? inner.call(c) : text.call(c), text.call(c),
+    const [own, texts] = whole(c);
+    return [c instanceof HTMLElement ? inner.call(c) : text.call(c), text.call(c), texts,
       own.map(e => [style(e, '::before').content, style(e, '::after').content,
         ...ATTRS.map(a => domAttr(e, a)), typeof e.value === 'string' ? e.value : null,
         (domAttr(e, 'aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => {
@@ -11153,19 +11324,20 @@ _LAST_LOOK_JS = (
     }
     return [ok, text, header, now];
   };
-  // All of it as one task reads it, a payload built there read as KEPT
-  // (the read again builds none), and each File taken from a file input,
-  // by itself.
-  const said = got => JSON.stringify(got, (k, v) => (built.has(v) ? 'openadapt:kept' : v));
-  const inputFiles = () => pending.filter(p => !p[2]).map(p => p[0]);
+  // All of it as one task reads it, a form-associated payload built again
+  // (stopped at the window: no page listener runs), and each File taken,
+  // from a file input or a payload, by itself.
+  const said = got => JSON.stringify(got);
+  const taken = () => pending.map(p => p[0]);
   let [ok, text, header, now] = look();
   // Only what each File taken there holds is read after it (readFiles);
   // then, in the task that ends the look, all of it is read again, File
-  // by File as the same File: a File put in another's place, a hidden
-  // field turned, or a header, a row's text or the target changed while
-  // the Files were read, is another row.
+  // by File as the same File: a File put in another's place (in a file
+  // input, or set through ElementInternals), a hidden field turned, or a
+  // header, a row's text or the target changed while the Files were
+  // read, is another row.
   if (Array.isArray(now)) {
-    const first = said([ok, text, header, now]), files = inputFiles();
+    const first = said([ok, text, header, now]), files = taken();
     try {
       await readFiles();
       now = JSON.parse(JSON.stringify(now));
@@ -11176,9 +11348,8 @@ _LAST_LOOK_JS = (
       formAt.clear();
       pqTexts.clear();
       reflected.clear();
-      KEPT = true;
       const again = look();
-      const still = inputFiles();
+      const still = taken();
       if (said(again) !== first || still.length !== files.length
           || still.some((v, i) => v !== files[i])) {
         now = 'openadapt:moved';

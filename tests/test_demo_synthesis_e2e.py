@@ -15155,6 +15155,439 @@ def test_an_empty_marker_read_beside_many_contents_wrappers_walks_their_box_once
     assert took[800] < 16 * max(took[100], 0.02), took
 
 
+# --- Codex R58: a form-associated File read again by itself, the roots ----
+# --- checked around every last look, no formdata listener run by a ---------
+# --- payload built, whole closed-root labels through open roots, a ---------
+# --- contents box's generated text, Playwright's label and native ----------
+# --- disabled rules, and a linear read of contents wrappers ----------------
+
+_R58_FACE_FILE = (
+    "customElements.define('x-face', class extends HTMLElement {"
+    " static formAssociated = true;"
+    " constructor() { super(); window.faceInternals = this.attachInternals(); } });"
+    "window.putFace = (name, text) => window.faceInternals.setFormValue("
+    "new File([text], name, {type: 'text/plain', lastModified: 1000}));"
+)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["putFace('B.txt', 'B')", "putFace('A.txt', 'B')"],
+    ids=["renamed", "same-name"],
+)
+def test_a_form_associated_file_swapped_while_the_last_look_reads_it_sends_nothing(
+    env: Env, change: str
+) -> None:
+    # Codex R58: a form-associated element gave the form A.txt through
+    # ElementInternals.setFormValue(); B.txt put in its place while the
+    # last look read what A holds was sent: the look read again took the
+    # payload built before as kept. It is built again, every entry the
+    # same name, value and very File.
+    fields = '<x-face name="up"></x-face><input type="hidden" name="record" value="A">'
+    setup = (
+        _R58_FACE_FILE
+        + _r57_while_read(change)
+        + "window.addEventListener('load', () => putFace('A.txt', 'A'));"
+    )
+    context, pager, sent = _r53_form_pager(env, fields, "0", setup)
+    try:
+        page = pager.k.page
+        page.wait_for_function("!!window.faceInternals")
+        _r55_change_after_aim(pager.k, "window.armed = true")
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.changed") is True
+        assert sent == [] and page.url == "https://review.example/"
+    finally:
+        context.close()
+
+
+def test_a_closed_root_attached_while_a_button_row_s_files_are_read_is_not_pressed(
+    env: Env,
+) -> None:
+    # Codex R58: a form with a file input and type="button" rows: no look
+    # asked after formdata listeners, so the roots were never marked and
+    # the last look skipped its check of the roots DevTools pushed; a
+    # closed root (a slot in it) attached to the list's host while the
+    # look read the file, and the row took a mousedown. Every last look
+    # reads the roots before and after.
+    fields = '<input type="file" name="up">'
+    setup = (
+        _R53_FILE
+        + _r57_while_read(
+            "window.root = document.getElementById('list')"
+            ".attachShadow({mode: 'closed'}); root.innerHTML = '<slot></slot>'"
+        )
+        + "window.downs = 0; window.addEventListener('load', () => { put('A');"
+        " for (const b of document.querySelectorAll('.item')) {"
+        " b.type = 'button'; b.addEventListener('mousedown', () => window.downs++); }"
+        " });"
+    )
+    context, pager, sent = _r53_form_pager(env, fields, "0", setup)
+    try:
+        page = pager.k.page
+        page.wait_for_function("document.getElementById('f').elements.up.files.length")
+        assert page.evaluate("document.querySelector('.item').type") == "button"
+        _r55_change_after_aim(pager.k, "window.armed = true")
+        _count, digest = pager.list_snapshot()
+        assert pager.k._roots_marked == -1
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("[window.changed, !!window.root]") == [True, True]
+        assert page.evaluate("window.downs") == 0 and sent == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("phase", ["bubble", "capture"])
+@pytest.mark.parametrize("where", ["form-payloads", "last-look"])
+def test_a_closed_root_attached_after_the_flush_runs_no_formdata_listener(
+    env: Env, where: str, phase: str
+) -> None:
+    # Codex R58: a closed root (its slot hearing formdata) attached right
+    # after _heard_fresh(True) returned in _form_payloads, or in the last
+    # look: the payload built then ran the slot's listener once before the
+    # halt. A payload is built with its formdata event stopped at the
+    # window, before it can reach any root: no page listener runs.
+    site = _r56_late_closed_root_site(True)
+    if phase == "capture":
+        bubble = "e.formData.set('record', 'B'); });"
+        assert site.count(bubble) == 1
+        site = site.replace(bubble, "e.formData.set('record', 'B'); }, true);")
+    context, pager = _view_detail_pager(env, site)
+    sent = _r57_detail_route(context)
+    try:
+        kernel = pager.k
+        page = kernel.page
+        armed: list[bool] = []
+        fresh = kernel._heard_fresh
+
+        def heard_fresh(heard: Any) -> Any:
+            got = fresh(heard)
+            if armed and heard is True:
+                page.evaluate("window.attach()")
+            return got
+
+        kernel._heard_fresh = heard_fresh  # type: ignore[method-assign]
+        if where == "form-payloads":
+            payloads = kernel._form_payloads
+
+            def form_payloads(count: int) -> Any:
+                armed.append(True)
+                return payloads(count)
+
+            kernel._form_payloads = form_payloads  # type: ignore[method-assign]
+            with pytest.raises(Escalation) as exc:
+                pager.list_snapshot()
+        else:
+            aimed = kernel._still_aimed
+
+            def still_aimed(*args: Any, **kwargs: Any) -> bool:
+                ok = aimed(*args, **kwargs)
+                armed.append(True)
+                return ok
+
+            kernel._still_aimed = still_aimed  # type: ignore[method-assign]
+            _count, digest = pager.list_snapshot()
+            with pytest.raises(Escalation) as exc:
+                pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("[window.fd, !!window.root]") == [0, True]
+        assert sent == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("phase", ["capture", "bubble"])
+def test_a_payload_built_in_a_shadow_root_runs_no_listener_in_that_root(
+    env: Env, phase: str
+) -> None:
+    # A form inside an open shadow root, slotted there into a host whose
+    # closed root's slot hears formdata (capture or bubble) and was never
+    # read: formdata never leaves the form's own root, so it is stopped
+    # there, above the closed root, and the payload holds every entry.
+    from openadapt import demo_synthesis as ds
+
+    capture = "true" if phase == "capture" else "false"
+    site = (
+        '<!doctype html><html><body><h1 id="header">H</h1>'
+        '<div id="inner"></div><script>'
+        "customElements.define('x-face', class extends HTMLElement {"
+        " static formAssociated = true;"
+        " constructor() { super(); this.attachInternals().setFormValue('v'); } });"
+        "window.fd = 0;"
+        "const open = document.getElementById('inner').attachShadow({mode: 'open'});"
+        'open.innerHTML = \'<div id="nest"><form id="f"><input type="hidden"'
+        ' name="record" value="A"><x-face name="face"></x-face></form></div>\';'
+        "const shut = open.getElementById('nest').attachShadow({mode: 'closed'});"
+        "shut.innerHTML = '<div><slot></slot></div>';"
+        "shut.querySelector('slot').addEventListener('formdata', e => {"
+        f" window.fd++; e.formData.set('record', 'B'); }}, {capture});"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        page = kernel.page
+        page.evaluate(
+            "([forms, heard]) => {"
+            " document[Symbol.for(forms)] ="
+            " [document.getElementById('inner').shadowRoot.getElementById('f')];"
+            " document[Symbol.for(heard)] = () => false; }",
+            [ds._PAYLOAD_FORMS_KEY, ds._FORMDATA_HEARD_KEY],
+        )
+        got = page.evaluate(ds._FORM_PAYLOADS_JS)
+        assert got == [[["record", "A"], ["face", "v"]]]
+        assert page.evaluate("window.fd") == 0
+    finally:
+        context.close()
+
+
+def test_a_payload_built_stopped_at_the_window_holds_every_entry(env: Env) -> None:
+    # Stopping the formdata event at the window leaves the payload whole:
+    # a form-associated element's File and a hidden field are sent, and
+    # the row opens.
+    fields = '<x-face name="up"></x-face><input type="hidden" name="record" value="A">'
+    setup = (
+        _R58_FACE_FILE + "window.addEventListener('load', () => putFace('A.txt', 'A'));"
+    )
+    context, pager, sent = _r53_form_pager(env, fields, "0", setup)
+    try:
+        pager.k.page.wait_for_function("!!window.faceInternals")
+        count, digest = pager.list_snapshot()
+        assert count == 3
+        pager.open_item(0, digest)
+        assert len(sent) == 1 and "record=A" in sent[0] and "up=A.txt" in sent[0]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("script", "button", "rerender"),
+    [
+        (
+            "const icon = root.querySelector('x-icon').attachShadow({mode: 'open'});"
+            'icon.innerHTML = \'<img alt="Open" width="40" height="20"'
+            ' style="display:block">\';',
+            '<button style="padding:0;border:0"><x-icon style="display:inline-block;'
+            'pointer-events:none"></x-icon></button>',
+            "icon.firstChild.alt = 'Preview';",
+        ),
+        (
+            "",
+            '<button aria-label="Open" style="padding:0;border:0"><span'
+            ' role="img button" style="display:inline-block;width:40px;height:20px">'
+            "+</span></button>",
+            "root.firstChild.setAttribute('aria-label', 'Preview');",
+        ),
+    ],
+    ids=["open-root-img-alt", "first-role-img"],
+)
+def test_a_closed_root_button_labelled_through_an_open_root_or_its_role_is_read_whole(
+    env: Env, script: str, button: str, rerender: str
+) -> None:
+    # Codex R58: Open turned Preview in the alt of an <img> inside an open
+    # shadow root of an <x-icon> in a closed-root button, or in the
+    # aria-label of a button holding <span role="img button"> (the walk up
+    # took the span's fallback "button" for its role): each was pressed.
+    # The label reads through open roots and slots; a role is its first
+    # valid token.
+    site = _closed_button_site(
+        script + f"window.rerender = () => {{ {rerender} }};", button
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        _r55_change_after_aim(kernel, "window.rerender()")
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+def test_a_closed_root_button_labelled_through_an_open_root_still_opens(
+    env: Env,
+) -> None:
+    # The same button, its label unchanged: it is pressed once.
+    site = _closed_button_site(
+        "const icon = root.querySelector('x-icon').attachShadow({mode: 'open'});"
+        'icon.innerHTML = \'<img alt="Open" width="40" height="20"'
+        ' style="display:block">\';',
+        '<button style="padding:0;border:0"><x-icon style="display:inline-block;'
+        'pointer-events:none"></x-icon></button>',
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        kernel.click("open")
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+def test_a_light_text_marker_reads_a_contents_box_s_generated_text_as_apart(
+    env: Env,
+) -> None:
+    # Codex R58 (Playwright 1.44): ::before { content: "Pending"; order: 1 }
+    # on a display: contents shadow element, between light flex items "No "
+    # and "rows": its own box is 0x0, so nothing was read between them and
+    # text:light=No rows ended the list. Generated text of a box of no box
+    # of its own parts what it may paint between.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    marker = "text:light=No rows"
+    site = _r54_light_site(
+        '<span style="display:contents"><span style="order:0">No </span>'
+        '<span style="order:2">rows</span></span>',
+        '<div style="display:flex;gap:4px"><slot></slot><b class="sep"'
+        ' style="display:contents"></b></div>'
+        '<style>.sep::before { content: "Pending"; order: 1 }</style>',
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        if "text:light" not in ds._PW_REFUSED_ENGINES:
+            found = pager.k.page.locator(marker)
+            assert found.count() == 1 and found.is_visible()
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        '<label id="t" for="b">Open</label><button id="b" disabled>B</button>',
+        '<label id="t"><button disabled>B</button>Open</label>',
+        '<button disabled><span id="t">x</span></button>',
+        '<label><a id="t" href="#x">Open</a><input disabled></label>',
+        '<label id="t">Open</label>',
+        '<fieldset disabled><div><button id="t">x</button></div></fieldset>',
+        '<div role="button"><span id="t">x</span></div>',
+        '<div role="checkbox" aria-disabled="true"><span id="t">x</span></div>',
+    ],
+    ids=[
+        "label-for-a-disabled-button",
+        "label-around-a-disabled-button",
+        "span-in-a-disabled-button",
+        "link-in-a-label",
+        "label-with-no-control",
+        "button-in-a-disabled-fieldset",
+        "span-in-a-button-role",
+        "span-in-a-disabled-checkbox-role",
+    ],
+)
+def test_the_enabled_wait_retargets_and_reads_disabled_as_the_playwright_installed(
+    env: Env, element: str
+) -> None:
+    # Codex R58: <label for="b">Open</label> for a <button id="b" disabled>,
+    # and a <span> in a <button disabled>, are disabled to Playwright (it
+    # reads the label's control, the button a node is in), and the wait
+    # took them as enabled. Each is retargeted as the Playwright installed
+    # retargets it.
+    from openadapt.demo_synthesis import _ENABLED_JS
+
+    site = f'<!doctype html><html><body><h1 id="header">H</h1>{element}</body></html>'
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        handle = kernel.page.query_selector("#t")
+        assert handle is not None
+        assert handle.evaluate(_ENABLED_JS) is kernel.page.locator("#t").is_enabled()
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("element", "enabled"),
+    [
+        (
+            '<fieldset disabled><legend><button id="t">x</button></legend></fieldset>',
+            True,
+        ),
+        (
+            '<select><optgroup disabled><option id="t">x</option></optgroup></select>',
+            False,
+        ),
+        (
+            "<script>customElements.define('x-face', class extends HTMLElement {"
+            " static formAssociated = true; });</script>"
+            '<x-face id="t" disabled>x</x-face>',
+            False,
+        ),
+    ],
+    ids=["legend-button", "optgroup-option", "form-associated"],
+)
+def test_the_enabled_wait_reads_native_disabled_as_the_browser_has_it(
+    env: Env, element: str, enabled: bool
+) -> None:
+    # Where an older Playwright reads native disabled other than the
+    # browser (1.44: a disabled fieldset's first legend disables, a
+    # disabled optgroup does not; any version: a disabled form-associated
+    # element is enabled), the wait reads :disabled, as the press lands.
+    from openadapt.demo_synthesis import _ENABLED_JS
+
+    site = f'<!doctype html><html><body><h1 id="header">H</h1>{element}</body></html>'
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        handle = kernel.page.query_selector("#t")
+        assert handle is not None
+        assert handle.evaluate(_ENABLED_JS) is enabled
+    finally:
+        context.close()
+
+
+def test_the_versions_playwright_changed_its_label_rules_at() -> None:
+    from openadapt import demo_synthesis as ds
+
+    assert ds._pw_at("1.44.0", (1, 46)) is False
+    assert ds._pw_at("1.46.0", (1, 46)) is True
+    assert ds._pw_at("1.61.1-beta-1782139630000", (1, 65)) is False
+    assert ds._pw_at("1.65.2", (1, 65)) is True
+    assert ds._pw_at(None, (1, 65)) is True
+
+
+def test_an_empty_marker_beside_many_contents_wrappers_reads_in_linear_time(
+    env: Env,
+) -> None:
+    # Codex R58: each display: contents wrapper still filtered every piece
+    # of text its box shows: 100, 800 and 1,600 wrappers took 10,000,
+    # 640,000 and 2,560,000 steps, 6,400 over 2 s. What shows apart from a
+    # wrapper's own is looked for nearest first, never gathered: linear.
+    took: dict[int, float] = {}
+    for n in (100, 800, 1600, 6400):
+        context, pager = _r51_list_pager(
+            env, _r57_wrapped_site(n), "#list .item", "text=No rows"
+        )
+        try:
+            assert pager.empty_without_items() is True
+            start = time.perf_counter()
+            assert pager.empty_without_items() is True
+            took[n] = time.perf_counter() - start
+        finally:
+            context.close()
+    # Under 1 s unloaded (0.40 s on 1.61, 0.49 s in Docker); on a machine
+    # slowed by other work, no more than linear in its own 100-wrapper read.
+    assert took[6400] < max(1.0, 64 * took[100]), took
+    # 16 times the wrappers in far under 256 (quadratic) times the time.
+    assert took[1600] < 40 * max(took[100], 0.01), took
+    assert took[6400] < 8 * max(took[800], 0.02), took
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
