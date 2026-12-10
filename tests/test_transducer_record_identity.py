@@ -191,6 +191,8 @@ def test_r71_an_id_on_the_line_below_its_label_is_an_identity() -> None:
     assert record_ids("ID:\nA\nRef: Beta") == {
         "id": frozenset({"A"}),
         "ref": frozenset({"Beta"}),
+        "@primary.id": frozenset({"A"}),
+        "@primary.ref": frozenset({"Beta"}),
     }
 
 
@@ -213,6 +215,7 @@ def test_r71_identity_is_keyed_by_its_path() -> None:
     assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
         "id": frozenset({"A"}),
         "owner.id": frozenset({"S"}),
+        "@primary.id": frozenset({"A"}),
     }
 
 
@@ -302,6 +305,8 @@ def test_r71_a_wrapper_object_is_never_an_identity_value() -> None:
     assert record_ids('{"record":{"ID":"A","Ref":"Beta"}}') == {
         "record.id": frozenset({"A"}),
         "record.ref": frozenset({"Beta"}),
+        "@primary.id": frozenset({"A"}),
+        "@primary.ref": frozenset({"Beta"}),
     }
     got = _two_views(
         "r71-wrapper",

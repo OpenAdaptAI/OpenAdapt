@@ -1434,7 +1434,9 @@ def _line_ids(line: str, rows: Sequence[str] = (), n: int = 0) -> list[tuple[str
         # is ``A``, as ``{"ID": "A"}`` shows it): :func:`unquoted_label`.
         value = " ".join(unquoted_label(value).split())
         if value and not quoted_empty(value):
-            out.append((key, value))
+            # A plain line names the record it is on, as a JSON record names
+            # its own (:func:`_primary_ids`): ``ID: B`` is ``@primary.id``.
+            out += [(key, value), (PRIMARY + key, value)]
     return out
 
 
@@ -1448,8 +1450,54 @@ def _json_ids(pairs: _Pairs) -> Iterator[tuple[str, str]]:
     "B", "record": {"ID": "A"}}`` holds ``id`` ``B`` and ``record.id``
     ``A``, so an envelope's ``ID`` never stands for the record's, nor the
     record's for the envelope's; an object or array never a value
-    (``record`` holds no ``{"ID": "A"}``)."""
-    yield from _json_id_leaves(_without_history_keys(pairs), "")
+    (``record`` holds no ``{"ID": "A"}``). With them, the record's own
+    identity under one key wherever it sits (:func:`_primary_ids`)."""
+    pairs = _without_history_keys(pairs)
+    yield from _json_id_leaves(pairs, "")
+    yield from _primary_ids(pairs)
+
+
+#: What a record's own identity is keyed under, whatever path it sits at
+#: (:func:`_primary_ids`): ``@primary.id``, no label a screen shows.
+PRIMARY = "@primary."
+
+
+def _primary_ids(pairs: _Pairs) -> list[tuple[str, str]]:
+    """``(@primary.<key>, value)`` of each identity of the record ``pairs``
+    is, a JSON object's: down the run of keys each holding the one object
+    below it (``{"a": {...}}``, ``{"record": {...}}``), for each identity
+    key the first object on it naming it beside a field of its own (``ID``
+    and ``Mode``) or under a key naming a record (``record``), else the
+    first naming it at all. So sibling records
+    (``{"a": {"ID": "A"}}`` and ``{"b": {"ID": "B"}}``) are ``A`` and ``B``
+    under one key, never two keys any record may hold both of, an
+    envelope's ``ID`` beside its record's (``{"ID": "B", "record": {"ID":
+    "A", "Mode": ...}}``) never the record's, nor a sub-entity's (``{"ID":
+    "A", "Owner": {"ID": "S"}}``) the record's own, and a wrapped record's
+    (``{"record": {"ID": "A"}}``) is a plain line's ``ID: A``
+    (:func:`_line_ids`)."""
+    chain = [(pairs, False)]
+    inner = _inner_objects(pairs)
+    while len(inner) == 1:
+        ((i, node),) = inner
+        chain.append((node, bool(_identity_key(str(chain[-1][0][i][0])))))
+        inner = _inner_objects(node)
+    picked: dict[str, tuple[bool, list[str]]] = {}
+    for node, field in chain:
+        ids: dict[str, list[str]] = {}
+        for k, v in node:
+            if isinstance(v, (_Pairs, list)) or v is None:
+                continue
+            key = _identity_key(str(k))
+            value = " ".join(_json_text(v).split())
+            if key and value:
+                ids.setdefault(key, []).append(value)
+            elif not key:
+                field = True
+        for key, values in ids.items():
+            if key not in picked or (field and not picked[key][0]):
+                picked[key] = (field, values)
+    return [(PRIMARY + k, v) for k, (_f, vs) in picked.items() for v in vs]
 
 
 def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
@@ -1651,9 +1699,9 @@ def _outer_heads(
     (:func:`_plain_heads`), but for one indented past a record open above
     it, a head or a JSON object of one record (``whole``, its identity by
     line), that it names nothing apart from (``plain``, a plain line's
-    identity by line: ``ID: A`` then ``  Key: X``): a field of that
-    record. A blank line, or a line back at that record's indent or out,
-    ends it; one naming it apart (``ID: A`` then ``  ID: B``) is a record
+    identity by line: ``ID: A`` then ``  Key: X``), blank lines between
+    them or not: a field of that record. A line back at that record's
+    indent or out ends it; one naming it apart (``ID: A`` then ``  ID: B``) is a record
     of its own, as one at its indent is, and so is every JSON object on a
     line of its own (``objects``)."""
     out: list[int] = []
@@ -1661,7 +1709,9 @@ def _outer_heads(
     open_: tuple[int, dict[str, set[str]]] | None = None
     for n, row in enumerate(rows):
         if not row.strip():
-            open_ = None
+            # The next line's indent says whether the record goes on past
+            # it (``{"ID": "A"}``, a blank line, ``  Key: X``), as a JSON
+            # record's block does (:func:`_indented_below`).
             continue
         m = _INDENTED.match(row)
         assert m is not None  # it matches any line, empty or not
@@ -1989,18 +2039,25 @@ def current_records(text: str) -> list[str]:
     its line blank: ``History:`` then ``  {"ID": "Old"}`` or ``{"ID":
     "Old"}``): what the record is now, never one it was, so a
     record of history names no record a write may be on. ``[text]`` when
-    fewer than two are left."""
-    rows, _found, places, _blocks_ = _records(text)
+    fewer than two are left. Each is judged by the headings holding its line
+    (:func:`_headings`: ``History:`` over it, its block indented or not,
+    first or last), never by how many lines a reader leaves, so a record of
+    history never stays, and a record naming no identity (``{"Mode":
+    "y"}``) is one still."""
+    rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [text]
-    # Read as :func:`record_ids` reads a record: a row a history field
-    # above takes as its value (``History:`` then ``{"ID": "Old"}``, indented
-    # or not) is no record now, never one whose identity reads as none.
+    heads, _owned = _held(rows, found, blocks)
+    past = {
+        n for n, ups in heads.items() if any(_history_heading(rows[u]) for u in ups)
+    }
+    # Read as :func:`record_ids` reads a record too: a row a history field
+    # above takes as its value is no record now, when its lines stay put.
     now = split_lines(without_history_fields(current_fields(text)))
+    if len(now) == len(rows):
+        past.update(n for n in found if not now[n].strip())
     texts = json_records(text)
-    if len(now) != len(rows):
-        return texts  # read otherwise than lines kept in place: every one
-    kept = [t for (n, _path), t in zip(places, texts) if now[n].strip()]
+    kept = [t for (n, _path), t in zip(places, texts) if n not in past]
     return kept if len(kept) > 1 else [text]
 
 

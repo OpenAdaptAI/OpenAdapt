@@ -175,6 +175,7 @@ def test_r73_a_repeated_outer_key_never_moves_another_key() -> None:
     assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
         "id": frozenset({"A"}),
         "owner.id": frozenset({"S"}),
+        "@primary.id": frozenset({"A"}),
     }
 
 
@@ -345,6 +346,9 @@ def test_r73_an_indented_identity_is_a_field_of_its_record() -> None:
         "id": frozenset({"A"}),
         "key": frozenset({"X"}),
         "ref": frozenset({"Beta"}),
+        "@primary.id": frozenset({"A"}),
+        "@primary.key": frozenset({"X"}),
+        "@primary.ref": frozenset({"Beta"}),
     }
     assert _both("r73-indented-id", text) == (True, True)
 

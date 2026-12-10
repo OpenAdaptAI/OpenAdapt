@@ -126,7 +126,12 @@ UNINDENTED = 'History:\n{"ID":"Old"}\n{"ID":"A","Ref":"Beta"}'
 
 def test_r74_an_unindented_history_row_is_no_record() -> None:
     assert [record_ids(t) for t in current_records(UNINDENTED)] == [
-        {"id": frozenset({"A"}), "ref": frozenset({"Beta"})}
+        {
+            "id": frozenset({"A"}),
+            "ref": frozenset({"Beta"}),
+            "@primary.id": frozenset({"A"}),
+            "@primary.ref": frozenset({"Beta"}),
+        }
     ]
     texts = current_records(UNINDENTED + '\n{"ID":"B","Ref":"Beta"}')
     assert [record_ids(t)["id"] for t in texts] == [{"A"}, {"B"}]
@@ -150,10 +155,14 @@ def test_r74_a_wrapped_identity_keeps_its_path() -> None:
         "ref": frozenset({"Beta"}),
         "id": frozenset({"B"}),
         "record.id": frozenset({"A"}),
+        "@primary.id": frozenset({"A"}),
+        "@primary.ref": frozenset({"Beta"}),
     }
     assert record_ids('{"Ref":"Beta","record":{"ID":"B"}}') == {
         "ref": frozenset({"Beta"}),
         "record.id": frozenset({"B"}),
+        "@primary.id": frozenset({"B"}),
+        "@primary.ref": frozenset({"Beta"}),
     }
 
 

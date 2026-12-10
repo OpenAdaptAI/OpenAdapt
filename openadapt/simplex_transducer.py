@@ -1627,19 +1627,13 @@ class OpaqueCredentialVault:
             # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
             # ``STRASSE9`` for ``Straße9``), or as its upper or lower case
             # does (``SYNTHI9`` for ``Synthı9``, whose ``ı`` folds to itself).
+            # Every occurrence, overlapping ones too (``aba`` twice in
+            # ``ababa``): their union is redacted below. Found by plain
+            # string search alone, never a pattern compiled of the secret,
+            # which :mod:`re` would keep in its cache after the vault is gone.
             handle = f"{self.HANDLE_PREFIX}{key_name}"
             for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
                 spans += [(a, b, handle) for a, b in _casefold_spans(value, form)]
-            if secret:
-                # Every occurrence, overlapping ones too (``aba`` twice in
-                # ``ababa``): their union is redacted below.
-                spans += [
-                    (m.start(1), m.end(1), handle)
-                    for m in re.finditer(
-                        f"(?=({re.escape(secret)}))", value, re.IGNORECASE
-                    )
-                    if m.end(1) > m.start(1)
-                ]
         # A secret reaching into or past a handle (``vault://k`` then
         # ``XYZ`` of the secret ``kXYZ``) keeps the handle whole and is
         # redacted outside it: none of its characters is left behind.

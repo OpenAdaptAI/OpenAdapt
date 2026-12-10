@@ -1391,6 +1391,31 @@ def _field_at(f: tuple[str, str, str, int]) -> tuple[str, str]:
     return _unit_label(f[0]), f[1]
 
 
+def _with_echoes_gone(
+    before: Sequence[tuple[str, str, str, int]],
+    kept: list[tuple[str, str, str, int]],
+) -> list[tuple[str, str, str, int]]:
+    """``kept``, what is remembered of ``before`` once a view replaced some
+    of it, without each reopened control the record's text showed the same
+    value for in its own view (``Mode: Inactive`` on ``B``'s row beside a
+    ``Mode`` control showing ``Inactive``) when that text is gone: the
+    control said what that text said, of the record it named, so a later
+    text showing the field replaces both, as it replaces the text alone
+    (``Mode: Active`` on ``C``'s row), never one left to stand for a record
+    the screen named apart."""
+    left = {id(f) for f in kept}
+    gone = {
+        (_unit_label(f[0]), _norm_text(f[2]), f[3])
+        for f in before
+        if f[1] == _TEXT and id(f) not in left
+    }
+    return [
+        f
+        for f in kept
+        if f[1] == _TEXT or (_unit_label(f[0]), _norm_text(f[2]), f[3]) not in gone
+    ]
+
+
 def _newly_shown(
     kept: Sequence[tuple[str, str, str, int]],
     shown: Sequence[tuple[str, str, str, int]],
@@ -1837,13 +1862,16 @@ def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool | 
     )
     if any(not view for view in left):
         return False
+    # Each view's candidates by one key every one of them shows, so a
+    # record already pinned to a value of it is tried against those alone.
+    index = [_Index(view) for view in left]
     steps = 0
     stack: list[tuple[int, _Ids]] = [(0, base)]
     while stack:
         at, merged = stack.pop()
         if at == len(left):
             return True
-        for c in left[at]:
+        for c in index[at].partners(merged):
             steps += 1
             if steps > _JOINT_STEPS:
                 return None
@@ -1851,6 +1879,46 @@ def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool | 
             if both is not None:
                 stack.append((at + 1, both))
     return False
+
+
+class _Index:
+    """A view's candidates by the values of one key every one of them shows
+    (the one most of ``probes`` show too, then the one of most values), so
+    the candidates a record may be met with are looked up by its values of
+    that key, never read one by one: two views of many records, each its
+    own ``id``, join in time linear in them. A view no key is common to,
+    or a record showing none of it, is read whole."""
+
+    def __init__(
+        self,
+        view: Sequence[Mapping[str, frozenset[str]]],
+        probes: Sequence[Mapping[str, frozenset[str]]] = (),
+    ) -> None:
+        self.view = view
+        common = set(view[0]) if view else set()
+        for c in view[1:]:
+            common &= c.keys()
+        self.key = ""
+        self.by: dict[str, list[int]] = {}
+        if not common:
+            return
+        shown = {k: sum(k in p for p in probes) for k in common}
+        values = {k: len({x for c in view for x in c[k]}) for k in common}
+        self.key = max(sorted(common), key=lambda k: (shown[k], values[k]))
+        for i, c in enumerate(view):
+            for x in c[self.key]:
+                self.by.setdefault(x, []).append(i)
+
+    def partners(
+        self, ids: Mapping[str, frozenset[str]]
+    ) -> Sequence[Mapping[str, frozenset[str]]]:
+        """The candidates ``ids`` may be met with (:func:`_meet`): those
+        holding one of its values of the key, each once, in view order;
+        every one when it shows no value of it."""
+        if not self.key or self.key not in ids:
+            return self.view
+        at = sorted({i for x in ids[self.key] for i in self.by.get(x, ())})
+        return [self.view[i] for i in at]
 
 
 def _next_views(
@@ -1895,11 +1963,25 @@ def _met(
 ) -> list[_Ids] | None:
     """Each record one candidate of ``one`` and one of ``other`` both may be
     (:func:`_meet`), each once (:func:`_distinct`), else ``None`` as soon
-    as they are more than ``cap``: never every pair spelled out first, so
-    what is held stays as small as ``cap``, however many pairs there are."""
+    as they are more than ``cap``, or past :data:`_JOINT_STEPS` pairs more
+    than the candidates: never every pair spelled out first, so what is
+    held stays as small as ``cap``, however many pairs there are. A view
+    met with itself is itself (a record that is two of its candidates is
+    one of them), and each candidate of ``one`` is met only with those of
+    ``other`` sharing a value of the key they are looked up by
+    (:class:`_Index`): two views of many records, each its own ``id``, are
+    joined in time linear in them, never every pair compared."""
+    if {_id_key(c) for c in one} == {_id_key(c) for c in other}:
+        same = _distinct(one)
+        return same if len(same) <= cap else None
+    index = _Index(other, one)
+    budget = _JOINT_STEPS + len(one) + len(other)
     out: dict[tuple[Any, ...], _Ids] = {}
     for c in one:
-        for d in other:
+        for d in index.partners(c):
+            budget -= 1
+            if budget < 0:
+                return None
             m = _meet(c, d)
             if m is not None:
                 out.setdefault(_id_key(m), m)
@@ -4979,6 +5061,7 @@ class TransducerV3Hooks:
                     )
                 )
             ]
+            kept = _with_echoes_gone(ep.reopened_fields, kept)
         else:
             # Refused, or scoped to an older save: it clears nothing, but a
             # value it shows that was not seen still stands against the save.
@@ -4992,6 +5075,10 @@ class TransducerV3Hooks:
         # The writes their reopened control alone confirms, confirmed
         # together below on one record of this screen, or none.
         by_control: list[tuple[SavedWrite, set[str]]] = []
+        # The contradicted writes their own field shows again: no longer
+        # contradicted once a record of this screen every write may be on
+        # takes them (below), never before.
+        again: list[SavedWrite] = []
         for w in ep.writes:
             if w.superseded or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
@@ -5048,27 +5135,24 @@ class TransducerV3Hooks:
                 # another value (``Notes: Rejected``) beside a control that
                 # matches: whatever an earlier view or read-back showed is no
                 # longer what is saved, nor is the record it showed it on one
-                # it may be on (:func:`_disprove`).
+                # it may be on (:func:`_disprove`): each record the text shows
+                # the other value on, every one when it shows none (its own
+                # control alone showing it).
                 w.confirmed = w.read_back = False
                 w.contradicted = True
-                _disprove(
-                    w,
-                    raw_text,
-                    ep.writes,
-                    ep.record_salt,
-                    (lambda _r: False) if own_control else other,
-                )
+                _disprove(w, raw_text, ep.writes, ep.record_salt, other)
             elif (
                 # Its own field, never only a sibling's (``Weight (Mg): 5``
                 # for this ``Weight (mg)``): :func:`_own_entries`.
-                (shown or _own_entries(raw_text, label, siblings))
+                w.contradicted
+                and (shown or _own_entries(raw_text, label, siblings))
                 and not refused
                 and self.owner._scope_names(state, back, w.commit_index)
             ):
-                w.contradicted = False  # its own field shows it now
+                again.append(w)  # its own field shows it now
             if not pins or w.ambiguous:
                 continue  # no record to confirm it on, or no form known saved
-            if w.contradicted or refused:
+            if (w.contradicted and id(w) not in {id(a) for a in again}) or refused:
                 continue
             elif w.confirmed:
                 # A screen that omits it does not unconfirm it; one showing
@@ -5081,9 +5165,10 @@ class TransducerV3Hooks:
                 if controls:
                     if shown:
                         by_control.append((w, siblings))
-                elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(
-                    w, raw_text, siblings
-                ):
+                elif _read_back_in(w, raw_text, siblings):
+                    # A short value too, under its own label (``Mode: On``),
+                    # as :func:`_read_back_in` reads one: it narrows the
+                    # record the write is on as a long one does.
                     by_text.append((w, siblings))
                 continue
             elif not self.owner._scope_names(state, back, w.commit_index):
@@ -5116,6 +5201,8 @@ class TransducerV3Hooks:
         def scoped(o: SavedWrite) -> bool:
             return self.owner._scope_names(state, back, o.commit_index)
 
+        taken: set[int] = set()  # the writes a record of this screen took
+
         for group, on in ((by_control, _control_ids), (by_text, _on_one_record)):
             got = (
                 on(group, raw_text, ep.writes, ep.record_salt, scoped)
@@ -5126,6 +5213,14 @@ class TransducerV3Hooks:
             for w, seen in got or ():
                 w.confirmed = w.confirmed or id(w) in mine
                 w.record = _next_views(w.record, seen)
+                taken.update(mine & {id(w)})
+        # A write its own field shows again but no group judged (a short
+        # value no text reads it by, a control not shown) is cleared as its
+        # field shows it; one a group judged, only if a record took it.
+        judged = {id(w) for w, _siblings in (*by_control, *by_text)}
+        for w in again:
+            if id(w) not in judged or id(w) in taken:
+                w.contradicted = False
         self._persist_reopened(state, ep)
         if pins and not refused:
             self._admit_reopened_record(state, ep, back)
@@ -5315,6 +5410,7 @@ class TransducerV3Hooks:
                 for f in ep.reopened_fields
                 if f[1] != _TEXT or _unit_label(f[0]) not in now
             ]
+            kept = _with_echoes_gone(ep.reopened_fields, kept)
         else:
             kept = list(ep.reopened_fields)
             shown = _newly_shown(kept, shown)
@@ -5701,17 +5797,18 @@ class TransducerV3Hooks:
         write was confirmed or read back on, by its commit and control, for
         the WAL: a restart confirms nothing on a record no write may be on
         with the others (``ID: B`` after ``ID: A``), as the running process
-        does not (:func:`_restored_records`), and a contradicted write's
-        views are logged though none is left (:func:`_disprove`), so an
-        earlier save's never stand for them. The salt is logged with them
-        unless ``salted``, when the WAL holds it already."""
+        does not (:func:`_restored_records`), and every write's views are
+        logged though none is left (disproved: :func:`_disprove`, its
+        contradiction cleared or not), so an earlier save's never stand for
+        them: a restart holds what the running process holds. The salt is
+        logged with them unless ``salted``, when the WAL holds it already."""
         ep = self.ep(state)
         rows = [
             [w.commit_index, w.field_key, w.dom_id, w.selector, w.container,
              [[{k: sorted(v) for k, v in sorted(c.items())} for c in view]
               for view in w.record]]
             for w in ep.writes
-            if (w.record or w.contradicted) and w.in_form and not w.superseded
+            if w.in_form and not w.superseded
         ]  # fmt: skip
         # Each key and value a digest (:func:`_record_ids_of`), with the
         # salt a restart compares by: nothing a screen showed is logged.

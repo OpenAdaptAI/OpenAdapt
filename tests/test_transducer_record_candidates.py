@@ -171,10 +171,13 @@ def test_r72_a_wrapper_beside_metadata_keeps_the_record_s_id() -> None:
     assert record_ids('{"Ref":"Beta","record":{"ID":"A","Mode":"Active"}}') == {
         "record.id": frozenset({"A"}),
         "ref": frozenset({"Beta"}),
+        "@primary.id": frozenset({"A"}),
+        "@primary.ref": frozenset({"Beta"}),
     }
     assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
         "id": frozenset({"A"}),
         "owner.id": frozenset({"S"}),
+        "@primary.id": frozenset({"A"}),
     }
 
 
@@ -290,7 +293,8 @@ def test_r72_was_parts_labels_both_ways(asked: str, saved: str) -> None:
 
 @pytest.mark.parametrize("plain", ['ID: "A"', "ID: 'A'", "ID: A"])
 def test_r72_a_quoted_plain_id_reads_as_json_s(plain: str) -> None:
-    assert record_ids(plain) == record_ids('{"ID":"A"}') == {"id": frozenset({"A"})}
+    want = {"id": frozenset({"A"}), "@primary.id": frozenset({"A"})}
+    assert record_ids(plain) == record_ids('{"ID":"A"}') == want
 
 
 @pytest.mark.parametrize("via", ["screen", "read_back"])
