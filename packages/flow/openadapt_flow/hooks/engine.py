@@ -596,8 +596,8 @@ class Engine:
             _write_json(run_dir / "effect-receipt.json", result.receipt)
         from openadapt_flow.receipt_record import receipt_lock
 
-        with receipt_lock(run_dir):  # as every report.json write is
-            _write_json(run_dir / "report.json", report, private=False)
+        with receipt_lock(run_dir) as pinned:  # as every report.json write is
+            _write_json(pinned / "report.json", report, private=False)
         receipt = "receipt.json"
         try:
             from openadapt_flow.offline_seal import seal_home, signer_for

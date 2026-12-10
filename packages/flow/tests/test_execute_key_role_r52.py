@@ -223,7 +223,7 @@ def test_a_signer_cannot_slip_between_rejection_and_terminal_report(tmp_path):
     assert seen and json.loads(seen[0])["canceled"] is True  # never the old one
 
 
-# 4. P2: a plaintext run's receipt lock is the file beside the run, whatever
+# 4. P2: a plaintext run's receipt lock is one file (R53: inside the run), whatever
 # each process's lock directory, TMPDIR or HOME, and without a directory lock.
 
 _HOLD = textwrap.dedent(
@@ -301,9 +301,9 @@ def test_two_environments_take_one_plaintext_receipt_lock(
         if holder.poll() is None:
             holder.kill()
             holder.wait(10)
-    lock = Path(os.path.realpath(run)).parent / f".{run.name}.receipt.lock"
-    assert lock.is_file()  # beside the run, never one of its files
-    assert not [name for name in os.listdir(run) if name.endswith(".lock")]
+    # R53: a plaintext run's lock is inside it (only the run need be writable).
+    assert (run / receipt_record.LOCK_FILE).is_file()
+    assert not (run.parent / f".{run.name}.receipt.lock").exists()
 
 
 # 5. P2: retargeting an alias mid-write leaves no stale writer registered.
@@ -443,6 +443,7 @@ def test_every_remaining_run_report_writer_takes_the_receipt_lock():
     from openadapt_flow.hooks import engine as hooks_engine
     from openadapt_flow.txplan import engine as txplan_engine
 
+    # R53: each writes through the physical run the lock pinned.
     for module in (hooks_engine, txplan_engine, dispatch):
-        assert "with receipt_lock(run_dir):" in inspect.getsource(module)
-    assert "with receipt_lock(run):" in inspect.getsource(report_redaction)
+        assert "with receipt_lock(run_dir) as pinned:" in inspect.getsource(module)
+    assert "with receipt_lock(run) as pinned:" in inspect.getsource(report_redaction)

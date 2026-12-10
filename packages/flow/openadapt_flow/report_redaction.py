@@ -537,7 +537,9 @@ def dumps_report(report: Mapping[str, Any]) -> bytes:
 
 UNREDACTED_DIR: Final = ("private", "unredacted")
 _REPORT_FILES: Final = ("report.json", "report.pre-seal.json")
-_SEAL_FILES: Final = ("seal.json",)
+#: Signed over the original report bytes, so moved aside with it: the run is
+#: sealed and its receipt written again over the redacted report.
+_SEAL_FILES: Final = ("seal.json", "receipt.json", "receipt.private.json")
 _ANCHOR_FILE: Final = "seal.anchor.json"
 
 
@@ -582,8 +584,10 @@ def redact_run(
     secret values replaced, each entry marked ``"by": "redact-report"``. The
     original files go to ``private/unredacted/<UTC time>/`` with mode 0600,
     with a ``redaction.json`` that names both digests and no value. A
-    ``seal.json`` over the original bytes moves there too: it can no longer
-    verify, and the run is sealed again over the redacted report. A run whose
+    ``seal.json`` and a receipt (``receipt.json``, ``receipt.private.json``)
+    over the original bytes move there too: they can no longer verify, and
+    the run is sealed (its receipt written) again over the redacted report.
+    A run whose
     Seal is anchored in a public log is refused, because its public entry
     names the original report. Nothing leaves the machine.
     """
@@ -594,8 +598,8 @@ def redact_run(
     try:
         # The whole transaction, checks to replacement, holds the receipt
         # lock a Seal or receipt holds while it reads, signs and publishes.
-        with receipt_lock(run):
-            return _redact_locked(run, policy, now)
+        with receipt_lock(run) as pinned:
+            return _redact_locked(pinned, policy, now)
     except MaintenanceError as exc:
         raise RedactRunError(f"{run} is busy (a Seal or receipt): {exc}") from exc
 

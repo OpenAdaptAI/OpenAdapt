@@ -157,8 +157,8 @@ def attach_receipt(
     over a report replaced after it read it."""
     from openadapt_flow.receipt_record import receipt_lock
 
-    with receipt_lock(Path(run_dir)):
-        return _attach_receipt_locked(run_dir, receipt, execution_id)
+    with receipt_lock(Path(run_dir)) as pinned:
+        return _attach_receipt_locked(pinned, receipt, execution_id)
 
 
 def _attach_receipt_locked(
@@ -180,9 +180,7 @@ def _attach_receipt_locked(
         raise CloudSealError(
             "execution_mismatch", "report already bound to another execution"
         )
-    pre = report_path.with_name("report.pre-seal.json")
-    if not os.path.lexists(pre):
-        pre.write_bytes(raw)  # the bytes read above, never a second open
+    _keep_once(report_path.with_name("report.pre-seal.json"), raw)
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
     tmp = report_path.with_name("report.json.seal-tmp")
@@ -192,6 +190,25 @@ def _attach_receipt_locked(
     os.chmod(tmp, 0o600)
     os.replace(tmp, report_path)
     return report_path
+
+
+def _keep_once(path: Path, data: bytes) -> None:
+    """Write ``data`` (the report bytes read above, never a second open) as
+    ``path`` unless it is already there: made exclusively, owner-only before
+    its first byte whatever the umask, and never through a link."""
+    from openadapt_flow.private_file import open_binary
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = open_binary(path, flags, 0o600)
+    except FileExistsError:
+        return  # the first attach's backup is kept
+    with os.fdopen(descriptor, "wb") as handle:
+        if os.name == "posix":
+            os.fchmod(handle.fileno(), 0o600)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def attach_from_cloud(

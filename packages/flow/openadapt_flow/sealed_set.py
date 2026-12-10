@@ -1599,13 +1599,31 @@ def _set_root(directory: str, writers: tuple[str, ...]) -> Optional[str]:
 _MAX_LINKS = 40
 
 
+#: Windows: a reparse point that stands for another name (a symbolic link, a
+#: directory junction, a mount point), as ``os.lstat``'s ``st_reparse_tag``.
+_NAME_SURROGATE = 0x20000000
+
+
+def _is_link(step: str, found: os.stat_result) -> bool:
+    """Whether the entry ``step`` (``found`` by ``os.lstat``) stands for
+    another name: a symbolic link, or on Windows a directory junction or any
+    name-surrogate reparse point, which ``S_ISLNK`` does not report."""
+    if stat.S_ISLNK(found.st_mode):
+        return True
+    if getattr(found, "st_reparse_tag", 0) & _NAME_SURROGATE:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction is not None and isjunction(step))
+
+
 def _link_target(step: str) -> Optional[list[str]]:
-    """The names a symbolic link at ``step`` stands for, followed one hop at
-    a time so every directory its target passes through is checked for a set
-    like any other: a relative target's own names, an absolute one's from
-    its physical anchor. None when ``step`` is no link (or not there yet)."""
+    """The names a link at ``step`` (:func:`_is_link`) stands for, followed
+    one hop at a time so every directory its target passes through is
+    checked for a set like any other: a relative target's own names, an
+    absolute one's from its physical anchor. None when ``step`` is no link
+    (or not there yet)."""
     try:
-        if not stat.S_ISLNK(os.lstat(step).st_mode):
+        if not _is_link(step, os.lstat(step)):
             return None
     except OSError:
         return None  # not there (yet): nothing to resolve
@@ -1637,10 +1655,11 @@ def _locate(path: Path | str) -> tuple[Optional[str], str]:
     anchor, names = parts[0], parts[1:]
     leaf = names.pop() if names and names[-1] != os.pardir else None
     current = os.path.realpath(anchor)
-    found: Optional[str] = None
     inside: list[str] = []
     with _STATE_LOCK:
         writers = tuple(_WRITERS)  # the walk itself holds no lock
+    # The anchor (``/``, a drive, a UNC share) may be a set's root itself.
+    found = _set_root(current, writers)
     pending = names[::-1]  # a stack: a link's names are pushed in its place
     hops = 0
     while pending:
@@ -1669,10 +1688,11 @@ def _locate(path: Path | str) -> tuple[Optional[str], str]:
             )
         step = os.path.join(current, name)
         try:
-            mode = os.lstat(step).st_mode
+            entry: Optional[os.stat_result] = os.lstat(step)
         except (FileNotFoundError, NotADirectoryError):
-            mode = None  # not made yet: the writer makes it in the set
-        if mode is not None and stat.S_ISLNK(mode):
+            entry = None  # not made yet: the writer makes it in the set
+        mode = entry.st_mode if entry is not None else None
+        if entry is not None and _is_link(step, entry):
             raise SealedSetError(
                 f"refusing {path}: {step} is a symbolic link inside sealed "
                 f"set {found}; nothing is read or written through it"
@@ -1784,7 +1804,11 @@ def resolve(
 def read_bytes(path: Path | str) -> bytes:
     root, rel = _locate(path)
     if root is None:
-        return Path(path).read_bytes()
+        from openadapt_flow.private_file import read_regular_file
+
+        # A regular file only, opened without following a link or blocking:
+        # a FIFO there would stall the reader, perhaps under a run's lock.
+        return read_regular_file(Path(path))
     return _reader(root).read_bytes(rel)
 
 

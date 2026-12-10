@@ -331,8 +331,8 @@ def _surface_replay(
         # Only this run's report may be read back; cleared under the lock a
         # Seal or receipt holds while it signs and publishes the report.
         if run_dir.is_dir():
-            with receipt_lock(run_dir):
-                report_path.unlink(missing_ok=True)
+            with receipt_lock(run_dir) as pinned:
+                (pinned / report_path.name).unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
         raise DispatchError(
             "an earlier run report could not be cleared", pre_effect=True

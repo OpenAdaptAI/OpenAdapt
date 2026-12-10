@@ -27,7 +27,7 @@ import stat
 import tempfile
 import threading
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Sequence
@@ -681,54 +681,76 @@ def write_receipt_record(
     )[0]
 
 
-#: The receipt locks this thread holds (lock file path to depth).
+#: The receipt locks this thread holds (run identity to depth and the
+#: physical run the outermost hold pinned).
 _HELD = threading.local()
+
+#: A plaintext run's receipt lock, inside the run directory itself.
+LOCK_FILE = ".receipt.lock"
 
 
 @contextmanager
-def receipt_lock(run_dir: Path) -> Iterator[None]:
+def receipt_lock(run_dir: Path) -> Iterator[Path]:
     """The one per-run lock the receipt writer and
     :func:`~openadapt_flow.offline_seal.seal_run` both hold, so a receipt and
     a Seal are never published on one run by two signers at once.
 
-    Plaintext or encrypted, it is the file beside the physical run
-    (:func:`~.sealed_maintenance.run_lock_path`), so two processes with
-    different ``OPENADAPT_SEALED_LOCK_DIR``, at-rest homes, ``TMPDIR`` or
-    ``HOME`` take the same one, on Windows too. Reentrant in one thread: a
-    caller that holds it across a state change and the report it publishes
-    (an attended rejection) saves that report under the same hold."""
-    from openadapt_flow.sealed_maintenance import run_lock_path
+    Gives the physical run directory it pinned: every read and write under
+    the hold goes through it, never through the caller's name for the run,
+    which may be a link retargeted at another run meanwhile.
 
-    key = os.fspath(run_lock_path(run_dir, "receipt"))
-    held: dict[str, int] = _HELD.__dict__.setdefault("depth", {})
+    A plaintext run's lock is :data:`LOCK_FILE` inside the run, so only the
+    run directory need be writable (a read-only parent, a mount point); an
+    encrypted run's is the file beside it
+    (:func:`~.sealed_maintenance.run_lock_path`), never a file of its sealed
+    set. Either is derived from the run alone, so two processes with
+    different ``OPENADAPT_SEALED_LOCK_DIR``, at-rest homes, ``TMPDIR`` or
+    ``HOME`` take the same one, on Windows too. Reentrant in one thread, by
+    the run's device and inode (any spelling of it, another case on a
+    case-insensitive disk included): a caller that holds it across a state
+    change and the report it publishes (an attended rejection) saves that
+    report under the same hold."""
+    pinned = Path(os.path.realpath(os.fspath(run_dir)))
+    key = _run_identity(pinned)
+    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
     if key in held:
-        held[key] += 1
+        held[key][0] += 1
         try:
-            yield
+            yield held[key][1]
         finally:
-            held[key] -= 1
+            held[key][0] -= 1
         return
-    with _take_receipt_lock(run_dir):
-        held[key] = 1
+    with _take_receipt_lock(pinned):
+        held[key] = [1, pinned]
         try:
-            yield
+            yield pinned
         finally:
             del held[key]
 
 
+def _run_identity(run: Path) -> Any:
+    """``run``'s device and inode while it exists, else its case-folded
+    path."""
+    try:
+        found = os.stat(run)
+    except OSError:
+        return os.path.normcase(os.fspath(run))
+    return (found.st_dev, found.st_ino)
+
+
 @contextmanager
-def _take_receipt_lock(run_dir: Path) -> Iterator[None]:
+def _take_receipt_lock(run: Path) -> Iterator[None]:
     from openadapt_flow import sealed_set
-    from openadapt_flow.sealed_maintenance import mutation_lock
+    from openadapt_flow.sealed_maintenance import file_lock, mutation_lock
 
     # An encrypted run's writes go through its sealed writer, which takes the
     # set's own lock per write: receipts serialize on the side lock alone. A
     # plaintext run's is taken with it (whose directory lock is POSIX only).
-    sealed = sealed_set.is_sealed(run_dir) or sealed_set.active_writer(run_dir)
-    with ExitStack() as stack:
-        stack.enter_context(sealed_set.side_lock(run_dir, "receipt"))
-        if not sealed:
-            stack.enter_context(mutation_lock(run_dir))
+    if sealed_set.is_sealed_path(run) or sealed_set.active_writer(run):
+        with sealed_set.side_lock(run, "receipt"):
+            yield
+        return
+    with file_lock(run / LOCK_FILE), mutation_lock(run):
         yield
 
 
@@ -739,12 +761,13 @@ def save_report_bytes(run: Path, path: Path, payload: bytes) -> None:
     waits, and what they signed is still ``report.json`` when they publish."""
     from openadapt_flow import report_writes, sealed_set
 
-    with receipt_lock(run):
+    with receipt_lock(run) as pinned:
+        path = pinned / path.name
         if sealed_set.is_sealed_path(path):
             # The run of a sealed bundle: the report is encrypted in memory.
             sealed_set.write_bytes(path, payload)
         else:
-            report_writes.write_atomically(run, path, payload)
+            report_writes.write_atomically(pinned, path, payload)
     report_writes.note(run, payload)  # once on disk: signed later only if ours
 
 
@@ -756,21 +779,22 @@ def promote_report(run: Path, candidate: Path) -> None:
     it. In an encrypted run the rename is a sealed rewrite."""
     from openadapt_flow import sealed_set
 
-    with receipt_lock(run):
+    with receipt_lock(run) as pinned:
+        candidate = pinned / candidate.name
         if sealed_set.is_sealed_path(candidate):
             sealed_set.write_bytes(
-                run / "report.json", sealed_set.read_bytes(candidate)
+                pinned / "report.json", sealed_set.read_bytes(candidate)
             )
             sealed_set.unlink(candidate)
         else:
-            os.replace(candidate, run / "report.json")
+            os.replace(candidate, pinned / "report.json")
 
 
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
     """:func:`write_receipt_record`, and whether the demo key signed it: what
     the run's receipt line says, never re-read from its provenance."""
-    with receipt_lock(run_dir):
-        return _write_locked(run_dir, *args)
+    with receipt_lock(run_dir) as pinned:
+        return _write_locked(pinned, *args)
 
 
 def _refuse_other_seal(run_dir: Path, digest: str, chosen: "SealSigner") -> None:
@@ -851,6 +875,42 @@ def _read_existing(path: Path) -> bytes:
     return read_run_file(path)
 
 
+def settled_pause(run_dir: Path) -> Any:
+    """The run's durable pause (None when it has none), refused while the
+    run can still continue (``restartable_run``) or its state can't be read
+    (``settlement_unknown``): only a settled run's report is signed."""
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+
+    try:
+        pending = CheckpointStore(run_dir).read_pending()
+    except Exception as exc:
+        raise ReceiptRecordError(
+            "settlement_unknown", "cannot read durable run state"
+        ) from exc
+    if pending is not None and pending.status in {"pending", "approved", "continuing"}:
+        raise ReceiptRecordError(
+            "restartable_run", "the durable run can still continue"
+        )
+    return pending
+
+
+def refuse_unpublished_rejection(pending: Any, report: Mapping[str, Any]) -> None:
+    """Refuse (``rejection_unpublished``) the report of a run an operator
+    rejected unless it records that rejection (``canceled``). The rejection
+    commits the pause's ``status="rejected"`` before it saves the terminal
+    report, so a crash or failed save between the two leaves the old report
+    on disk under a terminal pause: that report is never signed as the
+    run's outcome, by a receipt or a Seal."""
+    if (
+        getattr(pending, "status", None) == "rejected"
+        and report.get("canceled") is not True
+    ):
+        raise ReceiptRecordError(
+            "rejection_unpublished",
+            "report.json predates the operator's rejection of this run",
+        )
+
+
 def _write_locked(
     run_dir: Path,
     signer: Optional["SealSigner"],
@@ -865,20 +925,10 @@ def _write_locked(
 
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import signer_for
-    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
     from openadapt_flow.seal_keys import KeyUnavailable
 
     # In an encrypted run the private openings are sealed in its set.
-    try:
-        pending = CheckpointStore(run_dir).read_pending()
-    except Exception as exc:
-        raise ReceiptRecordError(
-            "settlement_unknown", "cannot read durable run state"
-        ) from exc
-    if pending is not None and pending.status in {"pending", "approved", "continuing"}:
-        raise ReceiptRecordError(
-            "restartable_run", "the durable run can still continue"
-        )
+    pending = settled_pause(run_dir)
     from openadapt_flow.offline_seal import (
         ManifestUnreadable,
         parse_report,
@@ -900,6 +950,7 @@ def _write_locked(
         report = parse_report(raw)  # the one parse the signer choice reads
     except (OSError, ValueError, ManifestUnreadable) as exc:
         raise ReceiptRecordError("report_unreadable", str(path)) from exc
+    refuse_unpublished_rejection(pending, report)
     if expected_report is not None and expected_report.report_bytes() != raw:
         raise ReceiptRecordError(
             "report_changed", "the saved report differs from this run"

@@ -667,18 +667,18 @@ def seal_run(
             # The receipt writer's own lock: no receipt is written between
             # the check of it below and the Seal's publication, and a receipt
             # writer checks a Seal published here against its own signer.
-            stack.enter_context(receipt_lock(run_dir))
+            pinned = stack.enter_context(receipt_lock(run_dir))
         except MaintenanceError as exc:
             raise LocalSealError("run_busy", str(exc)) from exc
         except OSError as exc:  # the run's lock can't be taken (EACCES)
             raise LocalSealError("run_lock_unreadable", str(exc)) from exc
-        raw, report, digest = _sealable_report(run_dir, expected_report_sha256)
+        raw, report, digest = _sealable_report(pinned, expected_report_sha256)
         if raw != before[0]:
             raise LocalSealError(
                 "report_changed", "report.json changed while waiting for the run"
             )
         return _seal_locked(
-            run_dir,
+            pinned,
             raw,
             report,
             digest,
@@ -691,6 +691,22 @@ def seal_run(
             allow_unredacted=allow_unredacted,
             signer_factory=signer_factory,
         )
+
+
+def _refuse_unsettled(run_dir: Path, report: Mapping[str, Any]) -> None:
+    """The receipt writer's settlement check, for a Seal: no run that can
+    still continue, and no rejected run's pre-rejection report."""
+    from openadapt_flow.receipt_record import (
+        ReceiptRecordError,
+        refuse_unpublished_rejection,
+        settled_pause,
+    )
+
+    try:
+        refuse_unpublished_rejection(settled_pause(run_dir), report)
+    except ReceiptRecordError as exc:
+        detail = str(exc).removeprefix(f"{exc.code}: ")
+        raise LocalSealError(exc.code, detail) from exc
 
 
 def _sealable_report(
@@ -720,6 +736,7 @@ def _sealable_report(
         report = parse_report(raw)
     except ValueError as exc:
         raise LocalSealError("report_unreadable", str(report_path)) from exc
+    _refuse_unsettled(run_dir, report)
     digest = hashlib.sha256(raw).hexdigest()
     if expected_report_sha256 is not None and digest != expected_report_sha256:
         raise LocalSealError(

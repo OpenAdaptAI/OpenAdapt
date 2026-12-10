@@ -2310,7 +2310,7 @@ def _terminate_rejected_run(
     from openadapt_flow.receipt_record import receipt_lock
     from openadapt_flow.transaction import classify_transaction_outcome
 
-    with receipt_lock(run_dir):  # reentrant: report.save takes it too
+    with receipt_lock(run_dir) as run_dir:  # reentrant: report.save takes it
         checkpoints.cas_pending(
             checkpoints.model_digest(pending),
             pending.model_copy(update={"status": "rejected"}),
