@@ -31,6 +31,9 @@ from test_transducer_fresh_view import _Agent, _claim, _input, _r69_view, _scree
 from test_transducer_record_r75 import FIELDS, MODE_ZONE, _views
 from test_transducer_record_r78 import FINAL, _cold, _rewrite, _run, _strict, _walk
 from test_transducer_record_r80 import CURRENCY, _ratios
+from test_transducer_record_r81 import (
+    test_r81_shared_parts_read_as_the_whole_record as _reads_as_whole,
+)
 from test_transducer_record_r83 import _json_parts_chars, _pins_apart
 from test_transducer_record_r84 import INLINE_REF, OBLIGATIONS, _read_back_on
 
@@ -158,7 +161,10 @@ PLAIN_ROW = (
 )
 
 
-def test_r85_a_label_above_a_plain_row_takes_its_value() -> None:
+def test_r85_a_label_above_a_plain_row_takes_its_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reads_as_whole(monkeypatch, PLAIN_ROW)
     whole = [rt._shows_pins(t, {"ref": "Beta"}) for t in tf.current_records(PLAIN_ROW)]
     assert whole == [True, True]
     # Before R85: [False, True], the heading read apart from the row.
