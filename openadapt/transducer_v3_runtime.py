@@ -2282,7 +2282,7 @@ def _on_one_record(
     ``Mode`` on one row and ``Zone`` on another never makes it, and of two
     rows showing ``Zone`` the one ``Mode`` may be on confirms it, whichever
     comes first."""
-    records = current_record_parts(text)
+    records = current_record_parts(text, _own_labels(w for w, _sib in reads))
     if not records:
         return None  # every record history holds: none a write stands on
     memo = _Shared()
@@ -2855,7 +2855,7 @@ def _disprove(
     memo = _Shared()
     gone = [
         _record_ids_in(parts, writes, salt, memo)
-        for parts in current_record_parts(text)
+        for parts in current_record_parts(text, _own_labels([w]))
         if any(
             memo.get(p, ("other", id(shows_other)), lambda p=p: shows_other(p))
             for p in parts
@@ -2918,7 +2918,7 @@ def _control_ids(
     alone), else every one, each row whole (``[{id: A, key: X}, {id: B,
     key: Y}]``), so a later screen of ``(A, Y)`` or ``D`` is still another
     record. ``None`` when no one record holds them all."""
-    records = current_record_parts(text)
+    records = current_record_parts(text, _own_labels(w for w, _sib in group))
     if not records:
         return None  # every record history holds: none a write stands on
     memo = _Shared()
@@ -3189,6 +3189,14 @@ def _located(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
     whatever value it holds."""
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     return bool(label and _own_entries(text, label, siblings))
+
+
+def _own_labels(ws: Iterable[SavedWrite]) -> list[str]:
+    """Each write's own label as its read-back reads it (:func:`
+    _read_back_in`): a field shown under it is the record's own though the
+    label names history (``Previous Balance: 5``, :func:`~openadapt.
+    transducer_fields.current_records`), never history holding a record."""
+    return [_norm_text(w.field_key.split("|", 1)[-1].rstrip(" :")) for w in ws]
 
 
 def _read_back_own(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:

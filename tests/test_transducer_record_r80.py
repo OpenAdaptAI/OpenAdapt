@@ -576,7 +576,7 @@ def test_r80_parts_read_as_the_whole_record(
             monkeypatch.setattr(
                 rt,
                 "current_record_parts",
-                lambda t: [(r,) for r in tf.current_records(t)],
+                lambda t, keep=(): [(r,) for r in tf.current_records(t, keep)],
             )
         try:
             tr, state, _t = _r69_run(f"r80-parts-{joined}-{abs(hash(text))}", MODE_ZONE,

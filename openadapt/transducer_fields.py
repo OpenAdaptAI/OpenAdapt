@@ -209,9 +209,13 @@ _KNOWN_SCHEME = rf"(?i:{_URI_SCHEMES})(?![A-Za-z0-9+.-])"
 #: a ``://`` or a known scheme (:data:`_KNOWN_SCHEME`). Any other word is a
 #: label's (``ID:12345``, ``Order Number:12345``, ``status:Cancelled``).
 #: Every scheme starts with a letter, read first, so a place starting none
-#: (a run of spaces) is passed at once, never tried against every scheme.
+#: (a run of spaces) is passed at once, never tried against every scheme,
+#: and is a run of scheme characters before a colon, read next, so a word
+#: before none (``example`` of ``https://example.test``) is passed at once
+#: too, never tried against each scheme in turn.
 _URI = (
-    r"(?=(?i:[a-z]))(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
+    r"(?=(?i:[a-z]))(?<![\w.+-])(?=(?i:[a-z][a-z0-9+.-]*+):)"
+    r"(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
     rf"|{_KNOWN_SCHEME}:(?=[^\s:=]))"
 )
 #: A label's separator: a ``:`` that starts no ``://`` (``http://``), or any
@@ -361,11 +365,16 @@ _TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_NO_MARK_TAB}{_label_shown(tail='', space='
 #: URI (``; Contact XMPP:room`` stays in the value). A ``Label<tab>`` after
 #: either starts one too, as after a ``|`` (:data:`_TAB_AHEAD`: ``Tag: A,
 #: \u201cDose\u201d\t9``).
-_NEXT_FIELD = (
-    rf"(?:;(?=[^\S\n]*(?!{_KNOWN_SCHEME}:)[^\W\d_][\w{COMBINING_MARKS}-]*"
+#: (:data:`_NEXT_FIELD_AHEAD` after either, :data:`_SEMI_FIELD_AHEAD`
+#: after a semicolon alone, each read after the separator by
+#: :data:`_FIELD_BREAK`.)
+_NEXT_FIELD_AHEAD = rf"(?={_LABEL_AHEAD}|{_TAB_AHEAD})"
+_SEMI_FIELD_AHEAD = (
+    rf"(?=[^\S\n]*(?!{_KNOWN_SCHEME}:)[^\W\d_][\w{COMBINING_MARKS}-]*"
     rf"[^\S\n]*{_LABEL_SEP}"
-    rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}|{_TAB_AHEAD}))"
+    rf"(?=[^\s:=]))"
 )
+_NEXT_FIELD = rf"(?:;{_SEMI_FIELD_AHEAD}|[,;]{_NEXT_FIELD_AHEAD})"
 
 #: A URI token whole (:data:`_URI`), ``;`` or ``,`` with no space after them
 #: part of it, one or a run (``https://example.test/item;version=2``,
@@ -376,7 +385,7 @@ _URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*"
 
 #: A ``|`` that starts another field: one before a ``Label:`` or ``Label =``,
 #: or a ``Label<tab>value`` (``Carrier\tCopper | Previous Ref\tN7`` is two).
-_BAR_FIELD = rf"\|(?={_LABEL_AHEAD}|{_TAB_AHEAD})"
+_BAR_FIELD = rf"\|{_NEXT_FIELD_AHEAD}"
 
 #: A field value: up to the end of the line or the next field, a URI whole
 #: (:data:`_URI_TOKEN`) and a ``|`` before no label part of it (``Notes:
@@ -384,16 +393,19 @@ _BAR_FIELD = rf"\|(?={_LABEL_AHEAD}|{_TAB_AHEAD})"
 _VALUE = rf"((?i:{_URI_TOKEN}|[^\n\r|;,]|(?!{_NEXT_FIELD})[;,]|(?!{_BAR_FIELD})\|)*)"
 
 #: A dash before a number or amount: its sign (``\u2013 123.00 \u20ac``,
-#: ``- $5``, ``\u2013 $.50``), never a list bullet.
-_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*[$\u20ac\u00a3\u00a5]?[^\S\n]*\.?\d"
+#: ``- $5``, ``\u2013 $.50``), never a list bullet. The space either side
+#: of a currency sign is read one way only, never parted again between them
+#: (``-`` then 4,096 spaces before no number).
+_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*+(?:[$\u20ac\u00a3\u00a5][^\S\n]*+)?\.?\d"
 
 #: The value of a label alone on its line: the next non-empty line, after any
 #: list bullet (``• Ships Monday``; a number, ``5.``, is a value, and so is a
 #: signed one, ``\u2013 123.00 \u20ac``), unless that line is another
 #: ``Label:``. The runtime's field reader and the obligation matcher
-#: both read it here.
+#: both read it here. The space before the line break is tried from its
+#: first character alone, never again from each inside it.
 _NEXT_LINE_VALUE = re.compile(
-    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})"
+    rf"(?<![^\S\n])[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})"
     rf"(?:(?!{_SIGN_DASH}){_BULLET}[^\S\n]+)?{_VALUE}",
     re.I,
 )
@@ -409,7 +421,14 @@ _NEXT_LINE_VALUE = re.compile(
 #: (``Zone\t| Note: x`` shows ``Zone`` empty). A run of spaces is tried
 #: from its first space alone, never again from each space inside it, so a
 #: long run before no break is read once (``URL: ...`` then 4,096 spaces).
-_FIELD_BREAK = re.compile(rf"(?<![ ])[ ]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
+#: Its first character (a space, ``|``, ``;`` or ``,``) is read first, so
+#: every other character is passed at once, never tried as a break's start.
+_FIELD_BREAK = re.compile(
+    rf"[ |;,](?<![ ].)(?:(?<=[ ])[ ]*+(?:{_BAR_FIELD}|{_NEXT_FIELD})"
+    rf"|(?<=\|){_NEXT_FIELD_AHEAD}|(?<=;){_SEMI_FIELD_AHEAD}"
+    rf"|(?<=[,;]){_NEXT_FIELD_AHEAD})[^\S\n]*",
+    re.I,
+)
 
 
 def uri_spans(text: str) -> list[tuple[int, int]]:
@@ -425,12 +444,12 @@ _URI_START = re.compile(_URI, re.I)
 #: A URI's body after its start, unquoted: up to a space or ``|``, ``;`` or
 #: ``,`` with no space after them part of it (:data:`_URI_TOKEN`), and a
 #: quote inside it too (``data:text/plain,'$1234.00'``).
-_URI_BODY = re.compile(r"(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*")
+_URI_BODY = re.compile(r"(?:[^\s|;,]++|[;,]++(?=[^\s|;,]))*+")
 
 #: A period, separator, closing bracket or quote ending an unquoted URI's
 #: body: never its own. A ``!`` or ``?`` is (``urn:example:ABC!``); one
 #: ending running prose is a sentence's, as its callers read it.
-_URI_TRAIL = re.compile(r"[.,;:)\]}>'\"]+$")
+_URI_TRAIL = re.compile(r"(?<![.,;:)\]}>'\"])[.,;:)\]}>'\"]+$")
 
 #: Each closing bracket a URI may hold, and the one that opens it.
 _URI_OPENERS = {")": "(", "]": "[", "}": "{"}
@@ -456,26 +475,71 @@ _VALUE_STOP = re.compile(
     rf"|[;,](?=[^\S\n]+{FIELD_BARRIER})|(?=[;,][^\S{LINE_BREAKS}])(?i:{_NEXT_FIELD})"
 )
 
+#: The last of what ends what stands before a URI that is all of its
+#: field's value (:func:`_whole_value_end`) in what it is searched over: a
+#: line break, a ``|`` or a blanked label, each one before another passed
+#: at once.
+_LAST_HEAD_BREAK = re.compile(
+    rf"[{LINE_BREAKS}|{FIELD_BARRIER}](?=[^{LINE_BREAKS}|{FIELD_BARRIER}]*+\Z)"
+)
 
-def _tab_label(name: str) -> str:
-    """A ``Label<tab>`` before its value, the label in group ``name``, as
-    :data:`TAB_FIELD` and :data:`_VALUE_HEAD` both read one: never a tab
-    that only aligns a separator (``Ref\t: N7``) nor a list mark's own
-    space (``-\tNote``: :data:`_NO_MARK_TAB`), a label of any length."""
-    return rf"{_NO_MARK_TAB}(?P<{name}>[^\t:=\n]+?)[ ]*\t(?![ \t]*[:=])[ \t]*"
+#: The last ``;`` or ``,`` in what it is searched over.
+_LAST_SEMI = re.compile(r"[;,](?=[^;,]*+\Z)")
+
+#: A space, or a character that may end a URI's value (:data:`_VALUE_STOP`).
+_STOP_OR_SPACE = re.compile(rf"[\s|{FIELD_BARRIER};,]")
+
+#: Anything but a space.
+_NOT_SPACE = re.compile(r"\S")
+
+
+#: A list bullet or number, the mark :data:`_LIST_MARK` reads before its space.
+_MARK_TOKEN = rf"(?:{_BULLET}|\d{{1,3}}[.)])"
+
+#: Where the label of a ``Label<tab>`` field may start after the space and
+#: list mark before it (:data:`TAB_FIELD`, :data:`_VALUE_HEAD`), each place
+#: ``[ \t]*{_LIST_MARK}`` would leave it, in the order it would, but
+#: tried once for each run of places that read alike, never once for each
+#: space: after a list mark's space (``- Note\t...``), before the last
+#: space of it, a list mark's space before a tab in it (any reads as the
+#: nearest does, but for one only space or tab follows), after no mark,
+#: before the last space before the line's text, and before the last
+#: space before a tab in the space before it. Every place inside one such
+#: run starts a label of the same characters but the space before them, so
+#: a long run of space or tabs before a label is read in time linear in it
+#: (4,096 spaces then ``Ref\t: N7``), never tried at each space again.
+_TAB_LEADS = "|".join(
+    [
+        rf"(?>[ \t]*+{_MARK_TOKEN}[^\S\n]++)",
+        rf"(?>[ \t]*+{_MARK_TOKEN}[^\S\n]+(?=[^\S\n\t](?![^\S\n])))",
+        rf"(?>[ \t]*+{_MARK_TOKEN}[^\S\n]+(?=[^\S\n\t]\t))",
+        rf"(?>[ \t]*+{_MARK_TOKEN}[^\S\n]+?(?=[^\S\n\t]\t))",
+        r"[ \t]*+",
+        r"(?>[ \t]*(?= (?![ \t])))",
+        r"(?>[ \t]*(?= \t))",
+    ]
+)
 
 
 #: What may stand before a URI that is all of its line's value: nothing, or
 #: a ``Label:`` or ``Label<tab>`` after any list mark (``Ref:
 #: https://a.test/P,``, ``- Link: https://a.test/P;``, ``Ref\turn:demo:Z,``),
-#: as :func:`field_match` reads one.
+#: as :func:`field_match` reads one, read whole (``fullmatch``): space and
+#: a list mark alone, no group; a label and its ``:`` or ``=`` before space
+#: alone (group ``label``); or a label and its tab, never one that only
+#: aligns a separator (``Ref\t: N7``) nor a list mark's own space
+#: (``-\tNote``: :data:`_NO_MARK_TAB`), before space alone (group
+#: ``tab``). Each read one way only: a label runs to its separator or tab
+#: at once, its places tried once (:data:`_TAB_LEADS`), so space before a
+#: label or after it (``Note`` and 4,096 spaces) is read once, never tried
+#: as the label's and again as the space around it.
 _VALUE_HEAD = re.compile(
-    rf"[ \t]*{_LIST_MARK}(?:(?P<label>[^:=\n]+?)[ \t]*[:=][ \t]*"
-    rf"|{_tab_label('tab')})?"
+    rf"[ \t]*{_LIST_MARK}|(?P<label>[^:=\n]+)[:=][ \t]*+"
+    rf"|(?:{_TAB_LEADS}){_NO_MARK_TAB}(?P<tab>(?>[^\t:=\n]+))\t[ \t]*+"
 )
 
 
-def _whole_value_end(text: str, start: int) -> int | None:
+def _whole_value_end(text: str, start: int, floor: int = 0) -> int | None:
     """Where the URI at ``start`` ends when it is all of a value: all of
     ``text`` or of its field's value, a field being a line or a part of one
     between ``|`` bars (any line break :data:`LINE_BREAKS` ends a line)
@@ -490,18 +554,49 @@ def _whole_value_end(text: str, start: int) -> int | None:
     ``Status: Done; Ref: urn:example:AX,``, ``Ref: urn:example:A,; Stage:
     Ready``): no list or clause goes on
     after it. A ``;`` before no label is a clause's (``Ships Monday; see
-    https://a.test/P,``): the comma after it is that sentence's."""
-    head = max(text.rfind(c, 0, start) for c in LINE_BREAKS + "|" + FIELD_BARRIER) + 1
-    semi = max(text.rfind(c, head, start) for c in ";,") + 1
+    https://a.test/P,``): the comma after it is that sentence's.
+
+    ``floor``, when given, is just past the ``:`` ending the scheme of a
+    URI before this one (:data:`_URI_START`), a character after it no space
+    nor ``:`` nor ``=``: what stands before ``start`` reaching back past it
+    holds that colon, so it is no ``Label:`` nor space alone
+    (:data:`_VALUE_HEAD`) and is never searched again, and what follows
+    ``start`` is read only up to the first space or field's end after it
+    and the space after that. Each URI is so read in time linear in the
+    text between it and the one before it, many on one line
+    (``https://a.test/a https://a.test/a ...``) in time linear in the
+    line, never each searching all of it again."""
+    found = _LAST_HEAD_BREAK.search(text, floor, start)
+    head = found.end() if found else 0
+    held = not found and floor > 0  # back past the colon: no head
+    comma = _LAST_SEMI.search(text, max(head, floor), start)
+    semi = comma.end() if comma else 0
     if semi:
         field = _VALUE_HEAD.fullmatch(text, semi, start)
         if field and (field.group("label") or field.group("tab")):
-            head = semi
-    if not _VALUE_HEAD.fullmatch(text, head, start):
+            head, held = semi, False
+    if held or not _VALUE_HEAD.fullmatch(text, head, start):
         return None
-    stop = _VALUE_STOP.search(text, start)
-    rest = text[start : stop.start() if stop else len(text)].rstrip()
-    return None if re.search(r"\s", rest) else start + len(rest)
+    at = start
+    while True:
+        # The first space, or character that may end the value, after it:
+        # a ``;`` or ``,`` that starts no field is the value's own.
+        m = _STOP_OR_SPACE.search(text, at)
+        if m is None:
+            return len(text)
+        at = m.start()
+        if _VALUE_STOP.match(text, at):
+            return at
+        if not text[at].isspace():
+            at += 1
+            continue
+        # Space: the value ends here when nothing but space stands after it
+        # up to where the field ends (a line break in the space, or one
+        # right after it), else it holds space and is no URI whole.
+        after = _NOT_SPACE.search(text, at)
+        if after is None or _LINE_BREAK.search(text, at, after.start()):
+            return at
+        return at if _VALUE_STOP.match(text, after.start()) else None
 
 
 def _trimmed_end(text: str, start: int, end: int) -> int:
@@ -510,20 +605,29 @@ def _trimmed_end(text: str, start: int, end: int) -> int:
     the URI opens none for it (``(https://a.test/P)`` ends at ``P``,
     ``https://a.test/wiki/Item_(draft)`` keeps its ``)``), and a period
     only where no query's ``=``, ``&``, ``?`` or ``#`` leaves it a value
-    (``?op=.``)."""
+    (``?op=.``). Each bracket the URI holds is counted once, the count
+    kept as ``end`` steps back, and each run of periods read once, so a
+    long run of closers or periods ending it is read in time linear in it,
+    never counted again for each of them."""
     trail = _URI_TRAIL.search(text, start, end)
     if not trail:
         return end
+    held = {c: text.count(c, start, end) for c in "()[]{}"}
+    dots = end  # where the run of periods before ``end`` starts
     while end > trail.start():
         ch = text[end - 1]
         if ch in _URI_OPENERS:
-            body = text[start : end - 1]
-            if body.count(_URI_OPENERS[ch]) > body.count(ch):
+            if held[_URI_OPENERS[ch]] > held[ch] - 1:
                 break  # the URI opened it: its own
         elif ch == ".":
-            dots = re.search(r"\.*$", text[start:end]).start() + start
+            if dots >= end:
+                dots = end - 1
+                while dots > start and text[dots - 1] == ".":
+                    dots -= 1
             if text[dots - 1 : dots] and text[dots - 1] in "=&?#":
                 break  # a query's empty value (``?op=.``)
+        if ch in held:
+            held[ch] -= 1
         end -= 1
     return end
 
@@ -546,10 +650,12 @@ def iter_uri_spans(text: str) -> list[tuple[int, int]]:
     though one a value asks for is its own (:func:`shows_whole_uri`)."""
     spans: list[tuple[int, int]] = []
     at = 0
+    floor = 0  # just past the colon of the URI before (:func:`_whole_value_end`)
     for m in _URI_START.finditer(text):
         start = m.start()
         if start < at:
             continue  # inside the URI before it (``?next=https://b.test``)
+        below, floor = floor, m.end()
         quote = text[start - 1 : start]
         if quote in ("'", '"'):
             end = re.compile(rf"[^\s{quote}]*").match(text, start).end()
@@ -557,7 +663,7 @@ def iter_uri_spans(text: str) -> list[tuple[int, int]]:
                 spans.append((start, end))
                 at = end
                 continue
-        whole = _whole_value_end(text, start)
+        whole = _whole_value_end(text, start, below)
         body = _URI_BODY.match(text, start).end() if whole is None else whole
         end = _trimmed_end(text, start, body)
         if whole is not None and re.fullmatch(r"[,;]+", text[end:whole]):
@@ -1199,9 +1305,17 @@ def split_fields(line: str) -> list[str]:
 #: A ``Label: value`` or ``Label = value`` field, after any list mark (``1.
 #: Total: 9`` is ``Total``'s), a label of any length, as a line is parted
 #: into its fields (:data:`_LABEL_AHEAD`).
+#: Its label runs to its last character before the space and separator
+#: after it, its value from the first after the space after the separator
+#: to its last before the space ending the line, so a run of space inside
+#: either is read once, never tried as the space around it at each of its
+#: spaces (``Note`` and 4,096 spaces then ``end``), and a part holding no
+#: separator, or a line break before the last, is none at once (4,096
+#: spaces then ``x``).
 FIELD_PART = re.compile(
-    rf"^[ \t]*{_LIST_MARK}(?P<label>[^:=\n]+?)[ \t]*[:=][ \t]*"
-    r"(?P<value>.*?)[ \t]*$"
+    r"^(?=[^:=\n]*[:=][^\n]*$)"
+    rf"[ \t]*{_LIST_MARK}(?P<label>[^:=\n]*?[^:=\n \t]|[ \t])[ \t]*[:=][ \t]*+"
+    r"(?P<value>(?:.*[^ \t\n])?)[ \t]*$"
 )
 
 #: A ``Label<tab>value`` field (``Note\tAlbion``, ``Note\turn:example:AX``),
@@ -1210,7 +1324,9 @@ FIELD_PART = re.compile(
 #: tab that only aligns a separator (``Ref\t: N7``) is none: that is a
 #: :data:`FIELD_PART`.
 TAB_FIELD = re.compile(
-    rf"^[ \t]*{_LIST_MARK}{_tab_label('label')}(?P<value>.*?)[ \t]*$"
+    rf"^(?=[^\n]*$)(?:{_TAB_LEADS}){_NO_MARK_TAB}"
+    r"(?P<label>[^\t:=\n]*?[^\t:=\n ]|[ ])[ ]*\t(?![ \t]*+[:=])[ \t]*+"
+    r"(?P<value>(?:.*[^ \t\n])?)[ \t]*$"
 )
 
 
@@ -1902,7 +2018,38 @@ def _records(
         found[n] = (_Pairs(), [()], {()})
     found = dict(sorted(found.items()))
     places = [(n, path) for n, (_p, paths, _h) in found.items() for path in paths]
+    rows = _without_held_leads(text, rows, plain)
     return rows, found, places, _blocks(rows, found, plain)
+
+
+def _without_held_leads(text: str, rows: list[str], plain: list[int]) -> list[str]:
+    """``rows``, but on each line of ``plain`` (a plain record's), what
+    stands before its first field that the record as it is now leaves blank
+    (:func:`_now_lines`): the value of a history header or label above, as
+    whole reading takes it (``ID: A | Ref: Beta | History:`` then ``Beta |
+    ID: B | Mode: Active`` leaves ``Beta`` to ``History:``), each character
+    of it :data:`FIELD_BARRIER`, so the record the line starts never shows
+    it as its own, and its indent and the ``|`` after it stay put."""
+    cuts = {}
+    for n in plain:
+        row = rows[n]
+        spans = _field_spans(row)
+        if len(spans) > 1:
+            cut = next((a for a, b in spans if field_match(row[a:b])), 0)
+            if cut:
+                cuts[n] = cut
+    if not cuts:
+        return rows
+    now = _now_lines(text, rows)
+    if len(now) != len(rows):
+        return rows
+    out = list(rows)
+    for n, cut in cuts.items():
+        row, kept = rows[n], now[n]
+        if len(kept) == len(row) and kept[:cut] != row[:cut]:
+            lead = (c if c == k else FIELD_BARRIER for c, k in zip(row, kept[:cut]))
+            out[n] = "".join(lead) + row[cut:]
+    return out
 
 
 def _archived(text: str, rows: list[str], found: _Found) -> set[int]:
@@ -3188,7 +3335,7 @@ def json_record_parts(text: str) -> list[tuple[str, ...]]:
     return _record_parts(rows, found, places, blocks, past)
 
 
-def current_records(text: str) -> list[str]:
+def current_records(text: str, keep: Collection[str] = ()) -> list[str]:
     """:func:`json_records` of ``text``, but for each record a history block
     holds (:func:`current_fields` and :func:`without_history_fields` leave
     its line blank: ``History:`` then ``  {"ID": "Old"}`` or ``{"ID":
@@ -3202,42 +3349,60 @@ def current_records(text: str) -> list[str]:
     identity (``{"Mode": "y"}``) is one still. A text holding no JSON
     record is one record when it shows any field left, or showed nothing
     to begin with (``""``, ``---``), and none when history held all it
-    shows (``History:`` then ``  ID: A``: :func:`_live_left`)."""
+    shows (``History:`` then ``  ID: A``: :func:`_live_left`). ``keep``,
+    the labels of fields asked for: one whose own label names history
+    (``Previous Balance: 5``) is a field of the record, as
+    :func:`current_fields` keeps it, never history holding one."""
     rows, found, places, blocks = _records(text)
     if not places:
-        return [text] if not _shows(text) or _live_left(text, (), places) else []
+        live = not _shows(text) or _live_left(text, (), places, keep)
+        return [text] if live else []
     past = _past(text, rows, found, blocks)
     if len(places) == 1:
-        return [text] if _live_left(text, past, places) else []
+        return [text] if _live_left(text, past, places, keep) else []
     texts = json_records(text)
     kept = [t for (n, _path), t in zip(places, texts) if n not in past]
     if not kept:
-        return [text] if _live_left(text, past, places) else []
+        return [text] if _live_left(text, past, places, keep) else []
     return [text] if len(kept) == 1 else kept
 
 
 def _live_left(
-    text: str, past: Collection[int], places: list[tuple[int, tuple[int, ...]]]
+    text: str,
+    past: Collection[int],
+    places: list[tuple[int, tuple[int, ...]]],
+    keep: Collection[str] = (),
 ) -> bool:
     """Whether ``text`` holds one record still, none of ``places`` (its
     records) left but for those history holds (``past``): a live one when
     one is left (``ID: A | Mode: Active`` over ``History:`` then any number
     of archived rows, read as no record is, the text whole), never when
     history holds all it shows (``History:`` then ``  {"ID": "A"}``, ``---``
-    then it: a divider is no record, :func:`_shows`)."""
+    then it: a divider is no record, :func:`_shows`), but for a field of
+    ``keep`` its own label names history (``Previous Balance: 5``): the
+    record's own field, as :func:`current_fields` reads it with that label
+    kept, never one inside a history block (``History:`` then ``  Previous
+    Balance: 5``)."""
     if any(n not in past for n, _path in places):
         return True
-    return _shows(without_history_fields(current_fields(text)))
+    return any(
+        _shows(without_history_fields(current_fields(text, keep=k), keep=k))
+        for k in dict.fromkeys(("", *keep))
+    )
 
 
 def _shows(text: str) -> bool:
     """``text`` shows something on a line but blank ones and dividers
-    (:func:`_divider`: ``---``): what a record may be."""
-    rows = text.split("\n")
+    (:func:`_divider`: ``---``): what a record may be, its lines parted at
+    any line break as every reader parts them (:func:`split_lines`), so
+    ``---`` then ``===`` reads alike after ``\n``, ``\r`` or ``\u2028``."""
+    rows = split_lines(text)
     return any(row.strip() and not _divider(rows, n) for n, row in enumerate(rows))
 
 
-def current_record_parts(text: str) -> list[tuple[str, ...]]:
+def current_record_parts(
+    text: str, keep: Collection[str] = ()
+) -> list[tuple[str, ...]]:
     """:func:`current_records` of ``text``, each record as the parts it is
     read from (:func:`_record_parts`): the text no record holds (one string,
     the same object for every record, so a reader judges it once), what it
@@ -3248,20 +3413,22 @@ def current_record_parts(text: str) -> list[tuple[str, ...]]:
     holds every one: :func:`current_records`). A
     reader reads a record as the parts together (:func:`~openadapt.
     transducer_v3_runtime._record_ids_in`): what any shows, the record
-    shows."""
+    shows. ``keep``, the labels of fields asked for, as
+    :func:`current_records` reads them."""
     rows, found, places, blocks = _records(text)
     if not places:
-        return [(text,)] if not _shows(text) or _live_left(text, (), places) else []
+        live = not _shows(text) or _live_left(text, (), places, keep)
+        return [(text,)] if live else []
     past = _past(text, rows, found, blocks)
     if len(places) == 1:
-        return [(text,)] if _live_left(text, past, places) else []
+        return [(text,)] if _live_left(text, past, places, keep) else []
     kept = [
         parts
         for (n, _path), parts in zip(places, _record_parts(rows, found, places, blocks))
         if n not in past
     ]
     if not kept:
-        return [(text,)] if _live_left(text, past, places) else []
+        return [(text,)] if _live_left(text, past, places, keep) else []
     return [(text,)] if len(kept) == 1 else kept
 
 

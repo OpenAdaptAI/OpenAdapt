@@ -229,7 +229,7 @@ def _meets(monkeypatch: pytest.MonkeyPatch, n: int) -> int:
         return real(*a)
 
     monkeypatch.setattr(
-        rt, "current_record_parts", lambda t: [(str(i),) for i in range(n)]
+        rt, "current_record_parts", lambda t, keep=(): [(str(i),) for i in range(n)]
     )
     monkeypatch.setattr(rt, "_record_ids_in", lambda parts, *a: gone[int(parts[0])])
     monkeypatch.setattr(rt, "_meet", counted)
