@@ -22,7 +22,7 @@ import inspect
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -52,6 +52,7 @@ from openadapt.transducer_fields import (
     json_element_fields,
     json_fields,
     json_nested_fields,
+    json_records,
     label_key,
     mask_uris,
     mask_uris_but,
@@ -1119,7 +1120,10 @@ def _shorter_labels(ob: CompiledFieldObligation) -> list[str]:
 
 
 def _text_fields(
-    ep: V3EpisodeState, text: str, view: int = 0
+    ep: V3EpisodeState,
+    text: str,
+    view: int = 0,
+    controls: Collection[tuple[str, str, str, int]] = (),
 ) -> list[tuple[str, str, str, int]]:
     """``(label, _TEXT, value, view)`` for each value ``text`` (seen in
     ``view``) shows under the label of a field ``ep``'s obligations name, or
@@ -1128,8 +1132,15 @@ def _text_fields(
     beside the exact labels its own view showed. The record as it is now
     alone, as every write check reads it (:func:`_record_now`): a history
     block's field (``Previous Entry:`` then ``{"Dose": "50"}``) is never
-    remembered as the field, and a key nested in a JSON object is."""
+    remembered as the field, and a key nested in a JSON object is. Each
+    label is read on ``text`` as shown, its own field kept though its label
+    names history (``Previous Balance:`` then ``  9``), as every write check
+    reads it. An array's element showing a field a reopened control of the
+    record shows (``controls``, remembered or on this screen: ``Dose``
+    beside ``[{"Dose": "9"}]``) stands against it too, as a saved write's
+    own control does (:func:`_contradicts`)."""
     exact = {_norm_label(ob.label) for ob in ep.obligations}
+    controlled = _control_labels(ep.reopened_fields, controls)
     writes = [ob for ob in ep.obligations if ob.kind == "write"]
     shorter = {
         label
@@ -1147,8 +1158,17 @@ def _text_fields(
         (_unit_label(shown), _TEXT, v, view)
         for label in exact | shorter
         if label
-        for shown, v in _field_entries(_record_now(text, label), label, nested=True)
+        for shown, v in _field_entries(
+            _record_now(text, label), label, nested=True, control=label in controlled
+        )
     ]
+
+
+def _control_labels(*fields: Iterable[tuple[str, str, str, int]]) -> set[str]:
+    """The labels (:func:`_norm_label`) each remembered or shown field of
+    ``fields`` that a reopened control showed holds, never the record's
+    text's (:data:`_TEXT`)."""
+    return {_norm_label(f[0]) for group in fields for f in group if f[1] != _TEXT}
 
 
 def _text_read_again(
@@ -1425,6 +1445,21 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
         # urn:example:ABC! to urn:example:ABC! then see urn:example:ABC``.
         return url_text_count(w.value, rest) > 0
     return _whole_token(value, _norm_text(rest))
+
+
+def _one_record(reads: Sequence[tuple[SavedWrite, Collection[str]]], text: str) -> bool:
+    """One JSON record of ``text`` alone, with the text no record holds
+    (:func:`~openadapt.transducer_fields.json_records`), reads back every
+    write of ``reads``, each with its siblings' labels (:func:`_read_back_in`):
+    ``{"ID": "A01", "Ref": "Beta", "Mode": "Active"}`` then ``{"ID": "B02",
+    "Ref": "Beta", "Zone": "Copper7"}`` reads back ``Mode`` and ``Zone``
+    each, never both on one record. A text of fewer than two records is
+    that one."""
+    records = json_records(text)
+    return len(records) < 2 or any(
+        all(_read_back_in(w, record, siblings) for w, siblings in reads)
+        for record in records
+    )
 
 
 def _read_back_own(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
@@ -4205,9 +4240,11 @@ class TransducerV3Hooks:
         # was not seen: it clears nothing.
         # What a history header shows on its line (``Status: Active |
         # Previous: | Status: Inactive``) is never the field
-        # (:func:`current_fields`), as :meth:`mark_read_back` reads it.
-        current = current_fields(raw_text)
-        text_fields = _text_fields(ep, current, ep.views)
+        # (:func:`current_fields`), as :meth:`mark_read_back` reads it: each
+        # field to write read as :func:`_record_now` reads it, its own label
+        # kept though it names history (``Previous Balance:`` then ``  9``),
+        # never on a text a reader without it already cut.
+        text_fields = _text_fields(ep, raw_text, ep.views, shown_fields)
         for f in shown_fields + text_fields:
             ep.view_labels.setdefault((f[3], f[1]), set()).add(_norm_label(f[0]))
         latest = self.owner._latest_commit_index(state)
@@ -4239,6 +4276,9 @@ class TransducerV3Hooks:
             shown_fields = _newly_shown(kept, shown_fields)
             text_fields = _newly_shown(kept + shown_fields, text_fields)
         ep.reopened_fields = kept + shown_fields + text_fields
+        # The writes this screen's text alone confirms, each with its
+        # siblings' labels: confirmed together below, or none.
+        by_text: list[tuple[SavedWrite, set[str]]] = []
         for w in ep.writes:
             if w.superseded or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
@@ -4325,6 +4365,11 @@ class TransducerV3Hooks:
                 # record. A value that was already on that record before the
                 # save (a no-op re-save) still reads as saved here; repeats are
                 # the duplicate checks' job, not this one's.
+                by_text.append((w, siblings))
+        # Every write its text alone shows, on one JSON record of it, never
+        # one record's ``Mode`` and another's ``Zone`` (:func:`_one_record`).
+        if by_text and _one_record(by_text, raw_text):
+            for w, _siblings in by_text:
                 w.confirmed = True
         self._persist_reopened(state, ep)
         if pins and not refused:
@@ -4445,27 +4490,29 @@ class TransducerV3Hooks:
             return listed + unknown
         if not _shows_pins(readback_text, pins):
             readback_text = ""  # another record's read-back proves nothing here
-        return unknown + [
+        writes = self.ep(state).writes
+        unseen = [
             w
-            for w in self.ep(state).writes
+            for w in writes
             if w.in_form
             and w.value.strip()
             and not w.superseded
-            and (
-                w.off_record
-                or w.ambiguous
-                or not (
-                    w.confirmed
-                    or w.read_back
-                    or (
-                        (commit_ids is None or w.commit_index in commit_ids)
-                        and _read_back_in(
-                            w, readback_text, _sibling_labels(w, self.ep(state).writes)
-                        )
-                    )
-                )
-            )
+            and (w.off_record or w.ambiguous or not (w.confirmed or w.read_back))
         ]
+        reads = [
+            (w, siblings)
+            for w in unseen
+            if not (w.off_record or w.ambiguous)
+            and (commit_ids is None or w.commit_index in commit_ids)
+            for siblings in [_sibling_labels(w, writes)]
+            if _read_back_in(w, readback_text, siblings)
+        ]
+        # Read back on one JSON record of it, every one, or none is
+        # (:func:`_one_record`), as :meth:`mark_read_back` reads them.
+        if reads and _one_record(reads, readback_text):
+            read = {id(w) for w, _siblings in reads}
+            unseen = [w for w in unseen if id(w) not in read]
+        return unknown + unseen
 
     def mark_read_back(
         self,
@@ -4492,9 +4539,11 @@ class TransducerV3Hooks:
         ep.views += 1
         # What a history header shows on its line (``Status: Active |
         # Previous: | Status: Inactive``) is neither remembered as the field
-        # nor contradicts it.
-        current = current_fields(readback_text)
-        shown = _text_fields(ep, current, ep.views)
+        # nor contradicts it: each field to write read as :func:`_record_now`
+        # reads it, its own label kept though it names history (``Previous
+        # Balance:`` then ``  9``), never on a text a reader without it
+        # already cut.
+        shown = _text_fields(ep, readback_text, ep.views)
         ep.view_labels[(ep.views, _TEXT)] = {_norm_label(f[0]) for f in shown}
         # Labels as labels compare, a unit's case kept (:func:`_unit_label`):
         # ``Weight (mg): 7`` never replaces what ``Weight (Mg)`` showed.
@@ -4510,6 +4559,7 @@ class TransducerV3Hooks:
             kept = list(ep.reopened_fields)
             shown = _newly_shown(kept, shown)
         ep.reopened_fields = kept + shown
+        reads: list[tuple[SavedWrite, set[str]]] = []
         for w in ep.writes:
             if w.superseded or w.off_record or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
@@ -4531,8 +4581,12 @@ class TransducerV3Hooks:
                 # field showed; a value elsewhere on the page never does.
                 continue
             elif scoped and _read_back_in(w, readback_text, siblings):
-                # Read back: by a pinned record's read-back, as saved; by any,
-                # as no longer contradicted.
+                reads.append((w, siblings))
+        # Read back: by a pinned record's read-back, as saved; by any, as no
+        # longer contradicted; every write on one JSON record of it, never
+        # each on its own (:func:`_one_record`).
+        if reads and _one_record(reads, readback_text):
+            for w, _siblings in reads:
                 w.contradicted = False
                 w.read_back = w.read_back or bool(pins)
         self._persist_reopened(state, ep)
@@ -4784,8 +4838,11 @@ class TransducerV3Hooks:
             for o in ep.obligations
             if o is not ob and _unit_case_sibling(o.label, ob.label)
         }
+        # An array's element showing the field stands against a reopened
+        # control of it (:func:`_control_labels`), as for a saved write.
+        controlled = exact in _control_labels(ep.reopened_fields)
         groups: dict[tuple[str, str], list[tuple[str, str]]] = {
-            ("", ""): _own_entries(text, exact, siblings)
+            ("", ""): _own_entries(text, exact, siblings, controlled)
         }
         for label, place, v, view in ep.reopened_fields:
             if _unit_label(label) in siblings:

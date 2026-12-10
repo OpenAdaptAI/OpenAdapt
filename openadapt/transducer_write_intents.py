@@ -74,6 +74,26 @@ _DETERMINERS = (
     r"(?i:the|an?|this|that|these|those|my|your|his|her|its|our|their|each"
     r"|every|either|neither|another|any|some|all|both|no|several|many|few|such)"
 )
+
+
+def _char_class(chars: list[str]) -> str:
+    """``chars``, in order, as one character class, each run of
+    consecutive characters a range (``a-z``)."""
+    runs: list[list[str]] = []
+    for ch in chars:
+        if runs and ord(ch) == ord(runs[-1][-1]) + 1:
+            runs[-1].append(ch)
+        else:
+            runs.append([ch])
+    ranges = [re.escape(r[0]) + (f"-{re.escape(r[-1])}" if r[1:] else "") for r in runs]
+    return f"[{''.join(ranges)}]"
+
+
+#: Any lowercase letter, of any script, as ``str.islower`` reads one
+#: (``\u00fc`` of ``\u00fcber``, never only ``[a-z]``): no cased letter is
+#: past U+1FFFF.
+_LOWER = _char_class([c for c in map(chr, range(0x20000)) if c.islower()])
+
 #: A clause another verb starts after a checkbox's ``and``, never a checkbox
 #: label the same command goes on to: told by its shape, in its own case, as
 #: a verb is written mid-sentence. An action verb in lowercase (``read the
@@ -87,8 +107,8 @@ _DETERMINERS = (
 #: modifier (``read-only mode box``, ``check-in box``).
 _OTHER_VERB_CLAUSE = (
     rf"(?-i:(?:{_ACTION_VERBS}|compare)(?=\s)"
-    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+(?:[a-z]|{_DETERMINERS}\b)"
-    rf"|(?!{_DETERMINERS}\b)[a-z]+[^\S\n]+{_DETERMINERS}\b)"
+    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+(?:{_LOWER}|{_DETERMINERS}\b)"
+    rf"|(?!{_DETERMINERS}\b){_LOWER}+[^\S\n]+{_DETERMINERS}\b)"
 )
 #: ``check`` as a verb: never the first word of the noun ``check box``.
 _CHECK = r"check(?![^\S\n]+box\b)"

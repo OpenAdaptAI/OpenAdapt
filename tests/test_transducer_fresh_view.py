@@ -16248,3 +16248,225 @@ def test_r67_a_reopened_screen_keeps_the_write_named_by_a_history_label(
     )
     (w,) = [w for w in tr._v3.ep(state).writes if not w.superseded]
     assert w.contradicted is contradicted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"response":{"a":{"Ref":"Beta"},"b":{"Dose":"5"}}}',
+        '{"response":{"data":{"a":{"Ref":"Beta"},"b":{"Dose":"5"}}}}',
+    ],
+)
+def test_r68_single_object_wrappers_never_hide_sibling_records(text: str) -> None:
+    from openadapt.transducer_fields import json_records
+
+    assert len(json_records(text)) == 2
+    assert _r66_rejected(text)
+    assert _r66_verified(text.replace('{"Dose":"5"}', '{"Ref":"Beta","Dose":"5"}'))
+
+
+def test_r68_a_dropped_sibling_record_takes_its_own_fields_with_it() -> None:
+    from openadapt.transducer_fields import json_records
+
+    text = '{"a":{"Ref":"Beta","r":{"X":"One"},"s":{"Y":"Two"}},"b":{"Dose":"5"}}'
+    assert '{"b": {"Dose": "5"}}' in json_records(text)
+    assert _r66_rejected(text)
+
+
+def _r68_run(
+    name: str, instruction: str, fields: list[tuple[str, str, str]]
+) -> tuple[SimplexTransducer, Any, dict[str, Any]]:
+    """Save each ``(selector, label, value)`` of ``fields`` on the record
+    with Ref ``Beta``; returns the transducer, its state and its task."""
+    plan = {"fields": [{"selector": s, "name": lb, "value": v} for s, lb, v in fields],
+            "submit_selector": "#save", "submit_dom_id": ""}  # fmt: skip
+    commit = {"type": "fill_form", "is_commit": True, "raw_action": {"form_plan": plan}}
+    tr = SimplexTransducer(
+        _Agent([commit] + [{"type": "click"}] * 4),
+        pinned={"ref": "Beta"},
+    )
+    task = {**_task(name), "instruction": instruction}
+    save = {"selector": "#save", "tag": "button", "text": "Save", "id": "save"}
+    inputs = [_input(s, lb, "") for s, lb, _v in fields]
+    tr.act(_screen(*inputs, save, text="Ref: Beta"), task)
+    return tr, tr.get_state("r", name), task
+
+
+def _r68_view(
+    tr: SimplexTransducer,
+    task: dict[str, Any],
+    text: str,
+    reopened: list[tuple[str, str, str]] = (),  # type: ignore[assignment]
+) -> None:
+    dom = [_input(s, lb, v, reopened=True) for s, lb, v in reopened]
+    dom.append({"selector": "#save", "tag": "button", "text": "Save", "id": "save"})
+    raw = {"dom_elements": dom, "readback_text": text}
+    tr.act({"url": "https://app.test", "raw_observation": raw}, task)
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"),
+    [
+        ('{"ID":"A01","Ref":"Beta","Mode":"Active"}\n'
+         '{"ID":"B02","Ref":"Beta","Zone":"Copper7"}', False),
+        ('{"ID":"A01","Ref":"Beta","Mode":"Active","Zone":"Copper7"}\n'
+         '{"ID":"B02","Ref":"Beta"}', True),
+    ],
+)  # fmt: skip
+def test_r68_a_reopened_screen_confirms_writes_on_one_json_record(
+    text: str, verified: bool
+) -> None:
+    prompt = (
+        "Open the record with Ref 'Beta' and set Mode to 'Active' and set Zone"
+        " to 'Copper7'. Save it."
+    )
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r68_run(f"r68-pool-{verified}", prompt, fields)
+    _r68_view(tr, task, text)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize(
+    ("text", "read"),
+    [
+        ('{"ID":"A01","Ref":"Beta","Mode":"Active"}\n'
+         '{"ID":"B02","Ref":"Beta","Zone":"Copper7"}', False),
+        ('{"ID":"A01","Ref":"Beta","Mode":"Active","Zone":"Copper7"}\n'
+         '{"ID":"B02","Ref":"Beta"}', True),
+    ],
+)  # fmt: skip
+def test_r68_a_read_back_reads_writes_back_on_one_json_record(
+    text: str, read: bool
+) -> None:
+    prompt = (
+        "Open the record with Ref 'Beta' and set Mode to 'Active' and set Zone"
+        " to 'Copper7'. Save it."
+    )
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, _task = _r68_run(f"r68-read-{read}", prompt, fields)
+    assert (tr._v3.unseen_writes(state, text) == []) is read
+    tr._v3.mark_read_back(state, text)
+    writes = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert len(writes) == 2 and all(w.read_back is read for w in writes)
+
+
+@pytest.mark.parametrize(
+    "value", ['["Audit log"]', '{"Note":"Audit log"}', '["History"]']
+)
+def test_r68_a_json_value_below_a_history_heading_is_its_value(value: str) -> None:
+    from openadapt.transducer_fields import without_history_fields
+
+    text = f'Ref: Beta\nDose: 5\nHistory\n{value}\n{{"Dose":"9"}}'
+    assert '{"Dose":"9"}' in without_history_fields(text)
+    assert _r66_rejected(text)
+
+
+@pytest.mark.parametrize(("shown", "verified"), [("9", False), ("5", True)])
+def test_r68_an_array_element_stands_against_a_reopened_unsaved_control(
+    shown: str, verified: bool
+) -> None:
+    tr, state, task = _r68_run(
+        f"r68-array-{shown}", R66_PROMPT, [("#c", "Comment", "5")]
+    )
+    controls = [("#c", "Comment", "5"), ("#d", "Dose", "5")]
+    _r68_view(tr, task, f'Ref: Beta\n[{{"Dose":"{shown}"}}]', controls)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize("via", ["screen", "mark_read_back"])
+def test_r68_an_obligation_named_by_a_history_label_stays_contradicted(
+    via: str,
+) -> None:
+    prompt = "Open the record with Ref 'Beta' and set Previous Balance to '5'. Save it."
+    tr, state, task = _r68_run(f"r68-balance-{via}", prompt, [("#c", "Comment", "5")])
+    if via == "screen":
+        _r68_view(tr, task, "Ref: Beta\nPrevious Balance:\n  9")
+    else:
+        tr._v3.mark_read_back(state, "Ref: Beta\nPrevious Balance:\n  9")
+    _r68_view(tr, task, "Ref: Beta", [("#c", "Comment", "5")])
+    assert _claim(tr, state) != "VERIFIED"
+
+
+@pytest.mark.parametrize("sep", [": ", "=", "\t"])
+@pytest.mark.parametrize("label", ["€Amount", "#Units", "Note"])
+def test_r68_starts_field_reads_every_field_field_match_reads(
+    label: str, sep: str
+) -> None:
+    from openadapt.transducer_fields import field_match, starts_field
+    from openadapt.transducer_v3_runtime import _without_fields_naming
+
+    line = f"{label}{sep}RefToken42"
+    assert field_match(line) is not None and starts_field(line)
+    kept = _without_fields_naming(f"Other number:\n{line}", "number")
+    assert line in kept
+
+
+def test_r68_possessive_lookahead_reads_each_word_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openadapt import transducer_fields
+
+    token = transducer_fields._LABEL_TOKEN
+    reads = [0]
+
+    class _Counting:
+        def match(self, text: str, pos: int = 0) -> Any:
+            reads[0] += 1
+            return token.match(text, pos)
+
+    def cost(n: int) -> int:
+        reads[0] = 0
+        note = "'See " + " ".join(["users' guide"] * n) + " at urn:demo:X"
+        assert transducer_fields._open_quotes(note) == {"'"}
+        return reads[0]
+
+    monkeypatch.setattr(transducer_fields, "_LABEL_TOKEN", _Counting())
+    costs = [cost(n) for n in (4, 8, 16)]
+    # Doubling the possessives at most doubles the words read: each word
+    # ahead of one is read once, never again for every possessive before it.
+    assert 0 < costs[0]
+    assert costs[1] <= 2 * costs[0] + 2 and costs[2] <= 2 * costs[1] + 2
+
+
+@pytest.mark.parametrize(
+    ("note", "left_open"),
+    [
+        ("'See (the users' guide) at urn:demo:X", {"'"}),
+        ("'See (users' notes) users' guide", {"'"}),
+        ("'See (the users' guide)' Ref:", set()),
+        ("'See (a) users' Ref: x", set()),
+        ("'See users' (revised) guide", {"'"}),
+    ],
+)
+def test_r68_a_possessive_inside_a_note_reads_its_own_line(
+    note: str, left_open: set[str]
+) -> None:
+    from openadapt.transducer_fields import _open_quotes
+
+    assert _open_quotes(note) == left_open
+
+
+def test_r68_json_records_reads_each_line_once_per_record() -> None:
+    from openadapt.transducer_fields import json_records
+
+    n = 400
+    text = "Ref: Beta\n" + "\n".join(f'{{"ID":"R{k}","Dose":"{k}"}}' for k in range(n))
+    start = time.perf_counter()
+    records = json_records(text)
+    elapsed = time.perf_counter() - start
+    assert len(records) == n
+    assert records[7].split("\n")[8] == '{"ID":"R7","Dose":"7"}'
+    assert sum(1 for row in records[7].split("\n") if row) == 2
+    assert elapsed < 1.5
+
+
+@pytest.mark.parametrize("verb", ["Open", "Read", "Review"])
+def test_r68_an_action_verb_before_a_unicode_lowercase_word_starts_a_clause(
+    verb: str,
+) -> None:
+    assert _r58_writes(f"Check the Alerts box and {verb} über mode field.") == [
+        ("Alerts", "1")
+    ]
+    assert _r58_writes("Check the Alerts box and Open émile the Sync box.") == [
+        ("Alerts", "1")
+    ]
