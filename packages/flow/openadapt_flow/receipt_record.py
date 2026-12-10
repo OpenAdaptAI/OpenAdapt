@@ -745,12 +745,15 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
 
 
 def _reentered(given: Path) -> Optional[list[Any]]:
-    """This thread's hold on the run ``given`` names as given (absolute, no
-    link resolved), checked to still be the directory the hold pinned
+    """This thread's hold on the run ``given`` names, found with its parent
+    resolved but its last name kept (a link there is never followed to find
+    the hold), checked to still be the directory the hold pinned
     (``run_replaced`` once it is another, a link to a sibling included)."""
-    entry = _held_at(Path(os.path.abspath(os.fspath(given))))
+    raw = os.path.abspath(os.fspath(given))
+    kept = Path(os.path.realpath(os.path.dirname(raw))) / os.path.basename(raw)
+    entry = _held_at(kept) or _held_at(Path(raw))
     if entry is not None:
-        _check_pinned(Path(os.path.abspath(os.fspath(given))), entry[2])
+        _check_pinned(Path(raw), entry[2])
     return entry
 
 

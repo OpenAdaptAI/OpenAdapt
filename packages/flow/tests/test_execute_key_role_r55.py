@@ -264,6 +264,28 @@ def test_reentry_through_a_held_name_turned_link_refuses(tmp_path):
     assert sorted(os.listdir(sibling)) == ["report.json"]  # no lock taken there
 
 
+@_POSIX
+def test_reentry_by_the_original_name_through_a_linked_parent_refuses(tmp_path):
+    from openadapt_flow.sealed_maintenance import MaintenanceError
+
+    run = _plain_run(tmp_path)
+    sibling = _plain_run(tmp_path, "sibling")
+    via = tmp_path / "via"
+    via.symlink_to(tmp_path, target_is_directory=True)
+    given = via / "run"  # the original name, through a linked parent
+    entered: list[Path] = []
+    with pytest.raises(MaintenanceError, match="source_directory_replaced"):
+        with receipt_record.receipt_lock(given):
+            os.rename(run, tmp_path / "run-moved")
+            run.symlink_to(sibling, target_is_directory=True)
+            with pytest.raises(receipt_record.ReceiptRecordError) as refused:
+                with receipt_record.receipt_lock(given) as inner:
+                    entered.append(inner)
+            assert refused.value.code == "run_replaced"
+    assert entered == []
+    assert sorted(os.listdir(sibling)) == ["report.json"]
+
+
 def test_reentry_by_the_pinned_name_yields_the_outer_hold(tmp_path):
     run = _plain_run(tmp_path)
     with receipt_record.receipt_lock(run) as pinned:
