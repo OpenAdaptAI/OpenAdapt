@@ -658,7 +658,10 @@ def seal_run(
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
     # Before the idempotent return too: a Seal already here never vouches for
     # a run whose receipt another key signed, or that covers other bytes.
-    signer = _check_receipt_provenance(run_dir, raw, signer, signer_factory, home)
+    try:
+        signer = _check_receipt_provenance(run_dir, raw, signer, signer_factory, home)
+    except ManifestUnreadable as exc:
+        raise LocalSealError("receipt_unreadable", str(exc)) from exc
     if not allow_unredacted:
         _refuse_unredacted(report)
     seal_path = run_dir / SEAL_FILE
@@ -752,16 +755,25 @@ def _check_receipt_provenance(
     any other key, by more than one key, or whose signature doesn't verify
     under this key refuses (``receipt_signed_elsewhere``); one this key signed
     over other report bytes than ``report_bytes`` refuses
-    (``receipt_report_mismatch``).
+    (``receipt_report_mismatch``). Only "no such file" is no receipt: a
+    ``receipt.json`` that can't be looked at raises
+    :class:`ManifestUnreadable`.
     """
     from openadapt_flow import sealed_set
 
     path = Path(run_dir) / "receipt.json"
     if not sealed_set.exists(path):
-        if os.path.lexists(path):
-            # A link to nowhere is not "no receipt": something was put there.
-            raise LocalSealError("receipt_unreadable", f"{path} is a dangling link")
-        return signer
+        # Only "no such file" is no receipt; a name that can't be looked at
+        # (``EIO``, ``EACCES``, ``ENOTDIR``) may hide one, so the run is
+        # never sealed as if it had none.
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return signer
+        except OSError as exc:
+            raise ManifestUnreadable(str(path)) from exc
+        # A link to nowhere is not "no receipt": something was put there.
+        raise LocalSealError("receipt_unreadable", f"{path} is a dangling link")
     try:
         envelope = loads_strict(sealed_set.read_text(path))
     except (

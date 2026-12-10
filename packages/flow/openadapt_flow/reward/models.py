@@ -514,6 +514,9 @@ class RewardBundle(_Strict):
                     "certificate.json binds a different reward contract digest"
                 )
             _check_corpus_digest(contract, certificate, required, forbidden)
+        # Checked here too, so an invalid marker is a BundleError, never the
+        # ValidationError pydantic wraps the validator's refusal in.
+        _synthetic_marker_present(base / SYNTHETIC_APP_FILE)
         return cls(
             directory=base,
             contract=contract,
@@ -527,9 +530,11 @@ class RewardBundle(_Strict):
     def _about_a_synthetic_app(self) -> "RewardBundle":
         # Here, not in load(): a bundle built with model_validate is classified
         # the same way, so its worker can't sign with the ordinary key.
+        # The marker is checked whatever else says synthetic: one that is
+        # there but no regular file, or cannot be read, is refused.
+        marker = _synthetic_marker_present(Path(self.directory) / SYNTHETIC_APP_FILE)
         if not self.synthetic_app and (
-            is_synthetic_environment_id(self.contract.environment_id)
-            or _synthetic_marker_present(Path(self.directory) / SYNTHETIC_APP_FILE)
+            marker or is_synthetic_environment_id(self.contract.environment_id)
         ):
             object.__setattr__(self, "synthetic_app", True)  # frozen model
         return self
