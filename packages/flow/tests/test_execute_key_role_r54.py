@@ -192,6 +192,22 @@ def test_no_pause_record_at_all_is_settled(tmp_path, home):
     offline_seal.seal_run(run, home=home)
 
 
+def test_a_cleared_pause_in_a_refinalized_encrypted_run_is_settled(
+    tmp_path, home, encrypted
+):
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+
+    # The pause is written and cleared on disk, adopted by the set in
+    # between: gone from disk, it is "no pause", whatever the set adopted.
+    run = _encrypted_run(tmp_path, "run")
+    CheckpointStore(run).write_pending(_pending("rejected"))
+    sealed_set.write_bytes(run / "x.json", b"{}")
+    CheckpointStore(run).clear_pending()
+    sealed_set.write_bytes(run / "y.json", b"{}")
+    receipt_record.write_receipt_record(run, home=home)
+    assert sealed_set.is_file(run / "receipt.json")
+
+
 # 3. P1: the caller's name is checked against sealed sets before resolving.
 
 
@@ -285,6 +301,21 @@ def test_a_write_through_the_held_handle_lands_in_the_held_run(tmp_path):
         os.close(handle)
     assert os.listdir(run) == []
     assert (moved / "receipt.json").read_bytes() == b"{}"
+
+
+@_POSIX
+def test_reentry_after_a_replacement_refuses(tmp_path):
+    from openadapt_flow.sealed_maintenance import MaintenanceError
+
+    run = _plain_run(tmp_path)
+    with pytest.raises(MaintenanceError, match="source_directory_replaced"):
+        with receipt_record.receipt_lock(run) as pinned:
+            _swap(run)
+            with pytest.raises(receipt_record.ReceiptRecordError) as refused:
+                with receipt_record.receipt_lock(pinned):
+                    pass  # never reached: nothing is read by the name
+            assert refused.value.code == "run_replaced"
+    assert os.listdir(run) == []
 
 
 @_POSIX
@@ -501,6 +532,25 @@ def test_a_crash_before_the_backup_publishes_leaves_none(tmp_path, monkeypatch):
     assert [p for p in os.listdir(run) if p.endswith(".tmp")] == []
     cloud_seal.attach_receipt(run, {"execution_id": "e1"}, "e1")
     assert (run / "report.pre-seal.json").read_bytes() == original
+
+
+@_POSIX
+def test_a_backup_without_hard_links_is_still_kept_once(tmp_path, monkeypatch):
+    import errno
+
+    from openadapt_flow import cloud_seal
+
+    run, original = _verified_run(tmp_path)
+
+    def no_links(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EPERM, "no hard links on this file system")
+
+    monkeypatch.setattr(os, "link", no_links)
+    cloud_seal.attach_receipt(run, {"execution_id": "e1"}, "e1")
+    assert (run / "report.pre-seal.json").read_bytes() == original
+    cloud_seal.attach_receipt(run, {"execution_id": "e1"}, "e1")
+    assert (run / "report.pre-seal.json").read_bytes() == original  # kept
+    assert [p for p in os.listdir(run) if p.endswith(".tmp")] == []
 
 
 @_POSIX

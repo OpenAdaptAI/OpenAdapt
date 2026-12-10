@@ -186,6 +186,15 @@ def write_private_atomically(
                 published = True
             except FileExistsError:
                 pass
+            except OSError:
+                # No hard links here (FAT, exFAT, some network mounts): the
+                # caller's lock serializes writers, so an absent name is
+                # filled by rename, and any entry there is still kept.
+                try:
+                    os.stat(final, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    published = True
     finally:
         if not published or not overwrite:
             with contextlib.suppress(FileNotFoundError):

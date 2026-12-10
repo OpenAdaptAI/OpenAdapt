@@ -717,6 +717,7 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
     entry = held.get(key) or _held_at(pinned)
     if entry is not None:
+        _check_pinned(entry[1], entry[2])  # nothing read by a name that left
         entry[0] += 1
         try:
             yield entry[1]
@@ -1022,8 +1023,10 @@ def settled_pause(run_dir: Path) -> Any:
 
     try:
         pending = CheckpointStore(run_dir).read_pending()
+        # Written and removed on disk, never through a sealed writer (a set
+        # only adopts it), so judged by what is on disk alone.
         names = (PENDING_FILENAME, PENDING_FILENAME + ENC_SUFFIX)
-        if pending is None and any(_run_entry(run_dir / name) for name in names):
+        if pending is None and any(_on_disk(run_dir / name) for name in names):
             raise ValueError("the durable pause record is unreadable")
     except Exception as exc:
         raise ReceiptRecordError(
@@ -1047,6 +1050,16 @@ def settled_pause(run_dir: Path) -> Any:
     return pending
 
 
+def _on_disk(path: Path) -> bool:
+    """Whether any entry (a dangling link or a directory included) is at
+    ``path``; only "no such file" is absent, anything else raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _run_entry(path: Path) -> bool:
     """Whether anything is at ``path`` in a run: any entry (a dangling link
     or a directory included), or a file its sealed set holds or its index
@@ -1055,11 +1068,8 @@ def _run_entry(path: Path) -> bool:
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import recorded_in_index
 
-    try:
-        os.lstat(path)
+    if _on_disk(path):
         return True
-    except FileNotFoundError:
-        pass
     if not sealed_set.is_sealed_path(path):
         return False
     return sealed_set.is_file(path) or recorded_in_index(path)
