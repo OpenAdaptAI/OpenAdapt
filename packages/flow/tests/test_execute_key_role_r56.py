@@ -384,6 +384,7 @@ def _windows_staging(tmp_path: Path, monkeypatch, *, persists: bool, aces):  # t
         lambda _fd: (
             True,
             [(kind, user if who == "me" else who) for kind, who in aces],
+            user,
         ),
     )
     monkeypatch.setattr(private_file, "_current_user_sid", lambda: user)

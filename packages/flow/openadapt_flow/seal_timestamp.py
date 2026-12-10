@@ -102,6 +102,14 @@ def verify_record_timestamp(
 
     The record and its token are read from regular files only, never
     following a link or blocking on a FIFO (:func:`_read_stored`)."""
+    return _verify_stored(fields, Path(path), trusted)[0]
+
+
+def _verify_stored(
+    fields: Mapping[str, str], path: Path, trusted: Optional[Sequence[Any]]
+) -> tuple[Any, Any]:
+    """:func:`verify_record_timestamp`, and the record it read and checked
+    (None when it could not be read)."""
     from openadapt_flow.countersign.tsa import (
         TimestampVerification,
         verify_timestamp_token,
@@ -109,33 +117,33 @@ def verify_record_timestamp(
     from openadapt_flow.offline_seal import loads_strict
 
     try:
-        data = loads_strict(_read_stored(Path(path)).decode("utf-8"))
+        data = loads_strict(_read_stored(path).decode("utf-8"))
     except FileNotFoundError:
-        return TimestampVerification(False, "timestamp_missing")
+        return TimestampVerification(False, "timestamp_missing"), None
     except (OSError, ValueError):
-        return TimestampVerification(False, "timestamp_malformed")
+        return TimestampVerification(False, "timestamp_malformed"), None
     try:
         if data["schema"] != SCHEMA:
             raise ValueError("schema")
         if any(data.get(k) != v for k, v in fields.items()):
-            return TimestampVerification(False, "timestamp_mismatch")
+            return TimestampVerification(False, "timestamp_mismatch"), data
         expected = imprint(fields)
         if data.get("imprint_sha256") != expected.hex():
-            return TimestampVerification(False, "timestamp_mismatch")
-        token_file = _token_file(data, Path(path))
+            return TimestampVerification(False, "timestamp_mismatch"), data
+        token_file = _token_file(data, path)
         want_sha = str(data["tsr_sha256"])
     except (KeyError, TypeError, ValueError, AttributeError, RecordTimestampError):
-        return TimestampVerification(False, "timestamp_malformed")
+        return TimestampVerification(False, "timestamp_malformed"), data
     try:
         token = _read_stored(token_file)
     except FileNotFoundError:
-        return TimestampVerification(False, "timestamp_token_missing")
+        return TimestampVerification(False, "timestamp_token_missing"), data
     except OSError:
-        return TimestampVerification(False, "timestamp_malformed")
+        return TimestampVerification(False, "timestamp_malformed"), data
     if hashlib.sha256(token).hexdigest() != want_sha:
-        return TimestampVerification(False, "timestamp_token_mismatch")
+        return TimestampVerification(False, "timestamp_token_mismatch"), data
     pinned = list(trusted) if trusted is not None else default_trusted()
-    return verify_timestamp_token(token, expected, pinned)
+    return verify_timestamp_token(token, expected, pinned), data
 
 
 def _read_stored(path: Path) -> bytes:
@@ -179,9 +187,10 @@ def timestamp_record(
     out = Path(out)
     tsr = token_path(out)
     if out.exists():
-        existing = verify_record_timestamp(fields, out, trusted)
+        # The record checked is the one returned: read once, never reopened.
+        existing, record = _verify_stored(fields, out, trusted)
         if existing.ok:
-            return json.loads(out.read_text(encoding="utf-8"))
+            return dict(record)
         raise RecordTimestampError(
             "timestamp_exists", f"{out} does not verify ({existing.reason}); inspect it"
         )

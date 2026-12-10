@@ -221,10 +221,11 @@ def _volume_persists_acls(descriptor: int) -> bool:
     return bool(ok) and bool(flags.value & _FILE_PERSISTENT_ACLS)
 
 
-def _handle_dacl(descriptor: int) -> tuple[bool, list[tuple[int, Any]]]:
+def _handle_dacl(descriptor: int) -> tuple[bool, list[tuple[int, Any]], Any]:
     """The open file ``descriptor``'s effective DACL as Windows reports it:
     whether it is protected (no inherited ACE) and each ACE's type and SID
-    (no DACL at all is unprotected and grants everyone)."""
+    (no DACL at all is unprotected and grants everyone), and its owner's
+    SID (an owner is granted ``WRITE_DAC`` whatever the DACL says)."""
     import msvcrt
 
     import win32security
@@ -232,15 +233,17 @@ def _handle_dacl(descriptor: int) -> tuple[bool, list[tuple[int, Any]]]:
     found = win32security.GetSecurityInfo(
         msvcrt.get_osfhandle(descriptor),  # type: ignore[attr-defined]
         win32security.SE_FILE_OBJECT,
-        win32security.DACL_SECURITY_INFORMATION,
+        win32security.OWNER_SECURITY_INFORMATION
+        | win32security.DACL_SECURITY_INFORMATION,
     )
+    owner = found.GetSecurityDescriptorOwner()
     control, _revision = found.GetSecurityDescriptorControl()
     dacl = found.GetSecurityDescriptorDacl()
     if dacl is None:
-        return False, []
+        return False, [], owner
     aces = [dacl.GetAce(index) for index in range(dacl.GetAceCount())]
     protected = bool(control & win32security.SE_DACL_PROTECTED)
-    return protected, [(ace[0][0], ace[2]) for ace in aces]
+    return protected, [(ace[0][0], ace[2]) for ace in aces], owner
 
 
 #: ``ACCESS_ALLOWED_ACE_TYPE``.
@@ -249,11 +252,14 @@ _ACCESS_ALLOWED = 0
 
 def _require_owner_only(descriptor: int, path: str) -> None:
     """Refuse (:class:`PrivateFileError`) unless the file just made is
-    private as Windows now enforces it: its volume keeps ACLs, and its
-    effective DACL is protected and allows the current user alone."""
+    private as Windows now enforces it: its volume keeps ACLs, the current
+    user owns it (another owner may rewrite its DACL), and its effective
+    DACL is protected and allows the current user alone."""
     try:
         persists = _volume_persists_acls(descriptor)
-        protected, aces = _handle_dacl(descriptor) if persists else (False, [])
+        protected, aces, owner = (
+            _handle_dacl(descriptor) if persists else (False, [], None)
+        )
         user = _current_user_sid()
     except Exception as exc:  # noqa: BLE001 - unverifiable: not private
         raise PrivateFileError(
@@ -261,6 +267,8 @@ def _require_owner_only(descriptor: int, path: str) -> None:
         ) from exc
     if not persists:
         raise PrivateFileError(errno.EACCES, f"{path}: the volume keeps no ACLs")
+    if owner != user:
+        raise PrivateFileError(errno.EACCES, f"{path}: another account owns it")
     if (
         not protected
         or not aces

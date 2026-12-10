@@ -743,7 +743,7 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     # holds, and the lock is chosen by it: a name switched between a sealed
     # run and a plaintext directory meanwhile refuses, and every locked
     # write reads the mode from the hold, never re-classified.
-    late: list[Callable[[], None]] = []
+    late: list[Callable[[], Optional[int]]] = []
     with _pin_directory(pinned, late) as handle:
         # The identity taken now is the hold's: every later check (before
         # the lock file is made, after locking, on reentry) compares the
@@ -751,10 +751,15 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
         # (which, without a handle, is whatever is at that name now).
         key = _run_identity(pinned, handle)
         if late and isinstance(key, tuple):
-            # Made after the first pin found nothing (Windows): pinned now,
-            # and checked to be the run identified, before anything else.
-            late[0]()
-            _check_pinned(pinned, None, key)
+            # Made after the first pin found nothing: pinned now (on POSIX
+            # its handle is the hold's), and checked to be the run
+            # identified, before anything else (``run_replaced``).
+            handle = late[0]()
+            if _run_identity(pinned, handle) != key:
+                raise ReceiptRecordError(
+                    "run_replaced", f"{pinned} changed before it was pinned"
+                )
+            _check_pinned(pinned, handle, key)
         sealed = _classify_pinned(pinned, handle, key)
         with _take_receipt_lock(pinned, sealed, handle, key):
             if _classify_pinned(pinned, handle, key) != sealed:
@@ -829,45 +834,56 @@ def _held_at(pinned: Path) -> Optional[list[Any]]:
 
 @contextmanager
 def _pin_directory(
-    run: Path, late: Optional[list[Callable[[], None]]] = None
+    run: Path, late: Optional[list[Callable[[], Optional[int]]]] = None
 ) -> Iterator[Optional[int]]:
     """An open handle on the run directory ``run`` (POSIX; None elsewhere,
     or when it isn't there yet), never through a link. On Windows the run
     is held open instead without delete sharing
     (:func:`~.private_file.pin_windows_directory`), so it can't be renamed
     away or replaced for the whole hold; that handle is no ``dir_fd``, so
-    None is given. A Windows run not there yet puts in ``late`` the call
-    that pins it for the rest of the context once it is (one that is gone
-    again, or can't be pinned, refuses)."""
+    None is given. A run not there yet puts in ``late`` the call that pins
+    it for the rest of the context once it is, and gives its handle (one
+    that is gone again, or can't be pinned, refuses ``run_replaced`` on
+    either platform)."""
+    from openadapt_flow.private_file import _windows
+
+    with ExitStack() as stack:
+        found, handle = _pin_once(run, stack)
+        if not found and late is not None:
+
+            def pin_now() -> Optional[int]:
+                try:
+                    again, pinned = _pin_once(run, stack)
+                except OSError as exc:  # PrivateFileError, a link, no directory
+                    raise ReceiptRecordError(
+                        "run_replaced", f"{run} can't be pinned: {exc}"
+                    ) from exc
+                if not again:
+                    raise ReceiptRecordError(
+                        "run_replaced", f"{run} is gone before it was pinned"
+                    )
+                return pinned
+
+            late.append(pin_now)
+        yield None if _windows() else handle
+
+
+def _pin_once(run: Path, stack: ExitStack) -> tuple[bool, Optional[int]]:
+    """Pin ``run`` for the rest of ``stack`` (:func:`_pin_directory`):
+    whether it was there, and its POSIX handle."""
     from openadapt_flow.private_file import _windows, pin_windows_directory
 
     if _windows():
-        with ExitStack() as stack:
-            if not stack.enter_context(pin_windows_directory(run)) and late is not None:
-
-                def pin_now() -> None:
-                    if not stack.enter_context(pin_windows_directory(run)):
-                        raise ReceiptRecordError(
-                            "run_replaced", f"{run} is gone before it was pinned"
-                        )
-
-                late.append(pin_now)
-            yield None
-        return
+        return bool(stack.enter_context(pin_windows_directory(run))), None
     directory = getattr(os, "O_DIRECTORY", 0)
-    handle: Optional[int] = None
-    if os.name == "posix" and directory:
-        try:
-            handle = os.open(
-                run, os.O_RDONLY | directory | getattr(os, "O_NOFOLLOW", 0)
-            )
-        except FileNotFoundError:
-            handle = None
+    if os.name != "posix" or not directory:
+        return True, None
     try:
-        yield handle
-    finally:
-        if handle is not None:
-            os.close(handle)
+        handle = os.open(run, os.O_RDONLY | directory | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return False, None
+    stack.callback(os.close, handle)
+    return True, handle
 
 
 def _check_pinned(run: Path, handle: Optional[int], identity: Any = None) -> None:
@@ -933,7 +949,9 @@ def publish_file(
     it, so a run renamed away and replaced meanwhile is never written into.
     With ``overwrite=False`` an existing file is kept (False).
     ``before_replace`` runs right before the bytes take the name (staged and
-    fsynced first in plaintext); when it raises, nothing is published."""
+    fsynced first in plaintext; inside the sealed writer's mutation lock,
+    right before the file and index are committed, when encrypted); when it
+    raises, nothing is published."""
     from openadapt_flow import sealed_set
     from openadapt_flow.private_file import write_private_atomically
 
@@ -941,9 +959,10 @@ def publish_file(
     if held_sealed(path.parent):
         if not overwrite and sealed_set.is_file(path):
             return False
-        if before_replace is not None:
-            before_replace()
-        sealed_set.write_bytes(path, data, sealed_only=True)  # never plaintext
+        # Never plaintext; the check runs inside the set's mutation lock.
+        sealed_set.write_bytes(
+            path, data, sealed_only=True, before_replace=before_replace
+        )
         return True
     return write_private_atomically(
         path.parent,

@@ -445,8 +445,10 @@ def _check_verify_inputs(args: argparse.Namespace, target: Path) -> None:
         # or other entry there refuses at once (never a blocking read).
         if args.require_anchor and os.path.lexists(anchor_path(seal)):
             _input_json(anchor_path(seal), follow=False)
-        if getattr(args, "require_timestamp", False) and timestamp_path(seal).exists():
-            _input_json(timestamp_path(seal))
+        if getattr(args, "require_timestamp", False) and os.path.lexists(
+            timestamp_path(seal)
+        ):
+            _input_json(timestamp_path(seal), follow=False)
     if args.authorization:
         statement, sig, _, anchor_file = _paths(Path(args.authorization))
         _input_json(statement)

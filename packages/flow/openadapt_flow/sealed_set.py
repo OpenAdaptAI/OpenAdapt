@@ -53,10 +53,10 @@ import os
 import secrets
 import stat
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any, Final, Iterator, Literal, Optional
+from typing import Any, Callable, Final, Iterator, Literal, Optional
 
 from openadapt_flow import crypto
 from openadapt_flow.private_file import read_regular_file as _read_entry
@@ -1331,22 +1331,89 @@ class SealedSetWriter:
             )
         return entry
 
-    def write(self, rel: str, data: bytes) -> None:
-        """Seal ``data`` as ``rel``; a structural file stays plaintext."""
+    def write(
+        self,
+        rel: str,
+        data: bytes,
+        *,
+        before_write: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Seal ``data`` as ``rel``; a structural file stays plaintext.
+        ``before_write`` runs inside the set's mutation lock, right before
+        the bytes are written; when it raises, nothing is."""
         entry = self._classified(rel)
         with self._mutation():
+            if before_write is not None:
+                before_write()
+            self._write_locked(rel, data, entry)
+
+    def _write_locked(self, rel: str, data: bytes, entry: FileKind) -> None:
+        old = self._codecs.get(rel)
+        codec = self._codec_for(entry)
+        blob = (
+            data
+            if codec == "plain"
+            else self._key.seal(data, aad=_file_aad(self.kind, rel))
+        )
+        if old is not None and old != codec:
+            os.unlink(self.root / _physical(rel, old))
+        _atomic_write(self.root / _physical(rel, codec), blob)
+        self._codecs[rel] = codec
+        self._hashes[rel] = _sha256(blob)
+
+    def commit(
+        self,
+        rel: str,
+        data: bytes,
+        *,
+        before_commit: Optional[Callable[[], None]] = None,
+    ) -> str:
+        """Write ``rel`` and finalize the set in one mutation-lock hold,
+        whole or not at all: ``before_commit`` runs first, inside the lock
+        (when it raises nothing is written); the file ``rel`` replaces is
+        kept under a second name until the new index is written, and put
+        back by a rename (no new disk block) when the write or the index
+        fails (``ENOSPC``), so the index on disk always authenticates the
+        bytes beside it and a retry starts from the set as it was."""
+        entry = self._classified(rel)
+        with self._mutation():
+            if before_commit is not None:
+                before_commit()
             old = self._codecs.get(rel)
-            if entry.classification in ("structural", "export"):
-                codec: Codec = "plain"
-                blob = data
-            else:
-                codec = "set"
-                blob = self._key.seal(data, aad=_file_aad(self.kind, rel))
-            if old is not None and old != codec:
-                os.unlink(self.root / _physical(rel, old))
-            _atomic_write(self.root / _physical(rel, codec), blob)
-            self._codecs[rel] = codec
-            self._hashes[rel] = _sha256(blob)
+            codecs, hashes = dict(self._codecs), dict(self._hashes)
+            original = None if old is None else self.root / _physical(rel, old)
+            spare: Optional[Path] = None
+            if original is not None:
+                spare = original.with_name(
+                    f".{original.name}.{secrets.token_hex(6)}.rollback"
+                )
+                os.link(original, spare)
+            written = self.root / _physical(rel, self._codec_for(entry))
+            try:
+                self._write_locked(rel, data, entry)
+                transient = frozenset(
+                    () if spare is None else (spare.relative_to(self.root).as_posix(),)
+                )
+                return self._finalize_locked(transient=transient)
+            except BaseException:
+                if original is not None and written != original:
+                    with suppress(FileNotFoundError):
+                        os.unlink(written)
+                if spare is not None and original is not None:
+                    os.replace(spare, original)
+                elif original is None:
+                    with suppress(FileNotFoundError):
+                        os.unlink(written)
+                self._codecs, self._hashes = codecs, hashes
+                raise
+            finally:
+                if spare is not None:
+                    with suppress(FileNotFoundError):
+                        os.unlink(spare)
+
+    @staticmethod
+    def _codec_for(entry: FileKind) -> Codec:
+        return "plain" if entry.classification in ("structural", "export") else "set"
 
     def append_line(self, rel: str, line: str) -> None:
         """Append one line to a sealed line log.
@@ -1445,47 +1512,55 @@ class SealedSetWriter:
         other file is plaintext that escaped the writer and is refused.
         """
         with self._mutation():
-            if adopt_external:
-                self._adopt_external()
-            expected = {_physical(rel, c): rel for rel, c in self._codecs.items()}
-            present = _disk_files(self.root)
-            unexpected = sorted(set(present) - set(expected))
-            if unexpected:
+            return self._finalize_locked(adopt_external=adopt_external)
+
+    def _finalize_locked(
+        self, *, adopt_external: bool = False, transient: frozenset[str] = frozenset()
+    ) -> str:
+        """:meth:`finalize` inside the mutation lock. ``transient`` names the
+        files this writer itself keeps for a rollback (:meth:`commit`), never
+        part of the set."""
+        if adopt_external:
+            self._adopt_external()
+        expected = {_physical(rel, c): rel for rel, c in self._codecs.items()}
+        present = [name for name in _disk_files(self.root) if name not in transient]
+        unexpected = sorted(set(present) - set(expected))
+        if unexpected:
+            raise SealedSetError(
+                f"refusing to seal {self.root}: file(s) were written "
+                "outside the sealed writer: " + ", ".join(unexpected)
+            )
+        missing = sorted(set(expected) - set(present))
+        if missing:
+            raise SealedSetError(
+                f"refusing to seal {self.root}: missing " + ", ".join(missing)
+            )
+        files: dict[str, dict[str, str]] = {}
+        for physical, rel in sorted(expected.items()):
+            actual = _sha256(_read_entry(self.root / physical))
+            if actual != self._hashes[rel]:
                 raise SealedSetError(
-                    f"refusing to seal {self.root}: file(s) were written "
-                    "outside the sealed writer: " + ", ".join(unexpected)
+                    f"refusing to seal {self.root}: {rel} changed outside "
+                    "the sealed writer"
                 )
-            missing = sorted(set(expected) - set(present))
-            if missing:
-                raise SealedSetError(
-                    f"refusing to seal {self.root}: missing " + ", ".join(missing)
-                )
-            files: dict[str, dict[str, str]] = {}
-            for physical, rel in sorted(expected.items()):
-                actual = _sha256(_read_entry(self.root / physical))
-                if actual != self._hashes[rel]:
-                    raise SealedSetError(
-                        f"refusing to seal {self.root}: {rel} changed outside "
-                        "the sealed writer"
-                    )
-                files[rel] = {"codec": self._codecs[rel], "sha256": actual}
-            # Entries the reopened index listed whose owner removed them stay
-            # listed (open drops them again): never erased by a later write.
-            indexed = {**self._gone, **files}
-            index = json.dumps({"kind": self.kind, "files": indexed}, sort_keys=True)
-            self._header["index"] = base64.b64encode(
-                self._key.seal(index.encode("utf-8"), aad=_index_aad(self.kind))
-            ).decode("ascii")
-            digest = _sha256(_canonical(files))
-            # Informational copy for inventories; the authenticated value is
-            # the one recomputed from the sealed index on open.
-            self._header["set_digest"] = digest
-            if self._new and isinstance(self._key, V3Key) and self.kind != "bundle":
-                self._close_bucket()
-            self._write_header()
-            # A later finalize on this writer keeps what this one published.
-            self._indexed = frozenset(indexed)
-            return digest
+            files[rel] = {"codec": self._codecs[rel], "sha256": actual}
+        # Entries the reopened index listed whose owner removed them stay
+        # listed (open drops them again): never erased by a later write.
+        indexed = {**self._gone, **files}
+        index = json.dumps({"kind": self.kind, "files": indexed}, sort_keys=True)
+        self._header["index"] = base64.b64encode(
+            self._key.seal(index.encode("utf-8"), aad=_index_aad(self.kind))
+        ).decode("ascii")
+        digest = _sha256(_canonical(files))
+        # Informational copy for inventories; the authenticated value is
+        # the one recomputed from the sealed index on open.
+        self._header["set_digest"] = digest
+        if self._new and isinstance(self._key, V3Key) and self.kind != "bundle":
+            self._close_bucket()
+        self._write_header()
+        # A later finalize on this writer keeps what this one published.
+        self._indexed = frozenset(indexed)
+        return digest
 
     def _close_bucket(self) -> None:
         """The set is written: its bucket record loses the runtime stanza, so
@@ -1896,29 +1971,35 @@ def write_bytes(
     *,
     key: Optional[str] = None,
     sealed_only: bool = False,
+    before_replace: Optional[Callable[[], None]] = None,
 ) -> None:
     """Write ``path``; sealed if it lies in an active writer or a sealed set.
 
     ``sealed_only`` refuses (``PermissionError``) instead of writing plaintext
     when ``path`` turns out not to be sealed, in the same lookup as the write.
+    ``before_replace`` runs inside the set's mutation lock, right before the
+    file and the index are committed; when it raises, nothing is written.
+    A finished set's file and index are replaced whole or not at all
+    (:meth:`SealedSetWriter.commit`).
     """
     root, rel = _locate(path)
     if root is None:
         if sealed_only:
             raise PermissionError(f"{path} is not in a sealed set; not written")
+        if before_replace is not None:
+            before_replace()
         target = Path(path)
         target.write_bytes(data)
         return
     with _STATE_LOCK:
         writer = _WRITERS.get(root)
     if writer is not None:
-        writer.write(rel, data)
+        writer.write(rel, data, before_write=before_replace)
         return
     kind = header_kind(root)
     passphrase = _require_passphrase(Path(root), kind, key)
     resumed = SealedSetWriter(root, kind, passphrase, resume=True)
-    resumed.write(rel, data)
-    resumed.finalize()
+    resumed.commit(rel, data, before_commit=before_replace)
 
 
 @contextmanager
