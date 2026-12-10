@@ -73,7 +73,13 @@ class ScriptedPager:
     def item_count(self) -> int:
         return len(self._rows())
 
-    def open_item(self, index: int) -> None:
+    def list_snapshot(self) -> tuple[int, str]:
+        # Nothing here changes between the two looks unless a test says so.
+        return self.item_count(), self.page_digest()
+
+    def open_item(self, index: int, digest: str | None = None) -> None:
+        if digest is not None and self.page_digest() != digest:
+            raise Escalation("STALE_PAGE", "list changed before the item opened")
         if self.stuck_detail and index == 1:
             return
         self.open = index
@@ -308,7 +314,7 @@ class MasterDetailPager(ScriptedPager):
     def page_digest(self) -> str:
         return hashlib.sha256(repr(self._rows()).encode()).hexdigest()
 
-    def open_item(self, index: int) -> None:
+    def open_item(self, index: int, digest: str | None = None) -> None:
         if self.dead_first_click and index == 0:
             return
         self.open = index
@@ -337,7 +343,7 @@ class BackRestoresPager(MasterDetailPager):
     def back(self) -> None:
         self.open = 0
 
-    def open_item(self, index: int) -> None:
+    def open_item(self, index: int, digest: str | None = None) -> None:
         if index == 2:
             return
         self.open = index
@@ -403,7 +409,7 @@ class CachedPanePager(ScriptedPager):
     def page_digest(self) -> str:
         return hashlib.sha256(repr(self._rows()).encode()).hexdigest()
 
-    def open_item(self, index: int) -> None:
+    def open_item(self, index: int, digest: str | None = None) -> None:
         self.hidden = False
         if self.page == 1 and index == 0:
             return  # a dead click: the cached pane shows again
@@ -589,9 +595,9 @@ def test_no_page_allowed_opens_no_item(max_pages: int) -> None:
     opened: list[int] = []
 
     class Pager(ScriptedPager):
-        def open_item(self, index: int) -> None:
+        def open_item(self, index: int, digest: str | None = None) -> None:
             opened.append(index)
-            super().open_item(index)
+            super().open_item(index, digest)
 
     with pytest.raises(Escalation) as exc:
         _collect(Pager([[_item(0)]]), max_pages=max_pages)
@@ -972,8 +978,8 @@ class FlickerPager(ScriptedPager):
         super().__init__(pages)
         self.flicker = False
 
-    def open_item(self, index: int) -> None:
-        super().open_item(index)
+    def open_item(self, index: int, digest: str | None = None) -> None:
+        super().open_item(index, digest)
         self.flicker = index == 1
 
     def detail_digest(self) -> str:

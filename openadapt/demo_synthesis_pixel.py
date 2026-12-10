@@ -1001,7 +1001,12 @@ class PixelAnchorKernel:
         if origin and _origin_of(origin) != origin:
             raise ValueError(f"origin must be scheme://host[:port]: {origin!r}")
         self.bound_origin = origin or None
-        if not callable(getattr(screen, "generation", None)):
+        # A class declared a PixelScreen that leaves out ``generation``
+        # inherits the protocol's empty one, which tells no document: every
+        # document would pass for the one first shown.
+        if not callable(getattr(screen, "generation", None)) or (
+            getattr(type(screen), "generation", None) is PixelScreen.generation
+        ):
             raise ValueError("a pixel screen must report generation()")
         self._click_takes_generation = _takes_generation(screen, "click")
         self._move_takes_generation = _takes_generation(screen, "move")
@@ -1049,8 +1054,17 @@ class PixelAnchorKernel:
             self.screen.origin() == self.bound_origin
         )
 
+    def _generation(self) -> int:
+        """The document the screen shows (its ``generation()``). One that
+        tells none (None, or anything but a count) halts ``NAVIGATED``:
+        nothing it shows can be told from what it showed before."""
+        gen = self.screen.generation()
+        if not isinstance(gen, int) or isinstance(gen, bool):
+            raise Escalation("NAVIGATED", "the screen tells no document it shows")
+        return gen
+
     def _document(self) -> tuple[str, int]:
-        return self.screen.origin(), self.screen.generation()
+        return self.screen.origin(), self._generation()
 
     def require_document(self) -> tuple[str, int]:
         """Halt unless on the bound origin; return its ``(origin, generation)``."""
@@ -1398,7 +1412,11 @@ class PixelAnchorKernel:
         self._send_click(point, doc)
 
     def _click_anchor(
-        self, anchor_id: str, index: int = 0, expected_generation: int | None = None
+        self,
+        anchor_id: str,
+        index: int = 0,
+        expected_generation: int | None = None,
+        check: Callable[[bytes], None] | None = None,
     ) -> None:
         """Click an anchor where the capture it was found on showed it.
 
@@ -1413,7 +1431,9 @@ class PixelAnchorKernel:
         (``CROSS_ORIGIN`` off the bound origin) first. A text label on more
         than one control halts ``ANCHOR_AMBIGUOUS``. ``expected_generation``:
         the document the caller meant the click for; a capture of any other
-        is sent nothing.
+        is sent nothing. ``check``: called with the capture the point is
+        found on, before anything is sent; it halts when that capture is not
+        the screen the caller meant to click (a list that reads otherwise).
         """
         if not self._can_move() or not callable(
             getattr(self.screen, "click_in_place", None)
@@ -1424,6 +1444,8 @@ class PixelAnchorKernel:
         shot = self._capture()
         if expected_generation is not None and shot[1][1] != expected_generation:
             return
+        if check is not None:
+            check(shot[0])
         point, doc = self._anchor_point(anchor_id, index, shot)
         read = self._press_read(anchor_id, index, shot[0], point)
         self.require_same_document(doc, "the screen changed page during OCR")
@@ -2266,21 +2288,44 @@ class _PixelListDetailPager(_PixelPager):
         """Digest of the list's rows alone: a detail pane left showing the
         item last opened ("Detail A" after Back) is no part of the list, so
         the place in it is kept, while another page's rows change it."""
-        rows = _rows(self._item_words(self.k.screenshot()))
+        return self._digest_on(self.k.screenshot())
+
+    def _digest_on(self, png: bytes) -> str:
+        rows = _rows(self._item_words(png))
         return _ordered_digest([" ".join(w.text for w in row) for row in rows])
 
     def item_count(self) -> int:
         """The rows :meth:`open_item` can open: a table's first row holds its
         column headers, no item, as the kernel reads and clicks it."""
+        return self._count_on(self.k.screenshot())
+
+    def _count_on(self, png: bytes) -> int:
         anchor = self.a["item_anchor"]
-        rows = len(_rows(self.k._find(anchor)))
+        rows = len(_rows(self.k._find(anchor, png)))
         if _parse_selector(self.k.catalog.spec(anchor).selector).kind == "table":
             return max(0, rows - 1)
         return rows
 
-    def open_item(self, index: int) -> None:
+    def list_snapshot(self) -> tuple[int, str]:
+        """Row count and digest, both read off one capture."""
+        png = self.k.screenshot()
+        return self._count_on(png), self._digest_on(png)
+
+    def open_item(self, index: int, digest: str | None = None) -> None:
+        """Click row ``index`` on a capture whose list reads as ``digest``
+        (:meth:`page_digest`), taken after any dialog is answered, the row's
+        point found on that same capture: a list reordered meanwhile halts
+        ``STALE_PAGE``, nothing clicked."""
         anchor = self.a["item_anchor"]
-        self.k._step(lambda: self.k._click_anchor(anchor, int(index)), settle=True)
+
+        def same_list(png: bytes) -> None:
+            if digest is not None and self._digest_on(png) != digest:
+                raise Escalation("STALE_PAGE", "list changed before the item opened")
+
+        self.k._step(
+            lambda: self.k._click_anchor(anchor, int(index), check=same_list),
+            settle=True,
+        )
 
     def detail_ready(self) -> bool:
         return bool(self.k._find(self.a["detail_ready_anchor"]))
@@ -2307,8 +2352,7 @@ class _PixelListDetailPager(_PixelPager):
         right before it is sent (:meth:`_back_on`): one left meanwhile has
         gone back, whatever the page it lands on reads."""
         screen = self.k.screen
-        asked = getattr(screen, "generation", None)
-        shown: int | None = asked() if callable(asked) else None
+        shown = self.k._generation()
         back = self.a.get("back_anchor")
         if back:
             self.k._step(lambda: self._click_back_on(shown, back), settle=True)
@@ -2323,26 +2367,26 @@ class _PixelListDetailPager(_PixelPager):
             return
         before = self._screen_read()
         self.k._step(lambda: self._back_on(shown, _BACK_KEYS["other"]), settle=True)
-        if sys.platform != "darwin" or screen.generation() != shown:
+        if sys.platform != "darwin" or self.k._generation() != shown:
             return
         same = self._screen_read() == before
         # Read again, then asked again: a document left while it was read
         # has gone back, whatever it reads.
-        if same and screen.generation() == shown:
+        if same and self.k._generation() == shown:
             self.k._step(
                 lambda: self._back_on(shown, _BACK_KEYS["darwin"]), settle=True
             )
 
-    def _click_back_on(self, shown: int | None, anchor_id: str) -> None:
+    def _click_back_on(self, shown: int, anchor_id: str) -> None:
         """Click the Back control ``anchor_id`` only while the screen still
         shows document ``shown``, asked right before it is found and bound
         to the click (:meth:`_back_on`): a document left meanwhile has gone
         back, and is clicked nowhere."""
-        if shown is not None and self.k.screen.generation() != shown:
+        if self.k._generation() != shown:
             return
         self.k._click_anchor(anchor_id, expected_generation=shown)
 
-    def _back_on(self, shown: int | None, key: str | None = None) -> None:
+    def _back_on(self, shown: int, key: str | None = None) -> None:
         """Go back (the screen's ``back()``, or Back ``key`` pressed) only
         while the screen still shows document ``shown`` (its
         ``generation()``), asked right before it is sent, after every look
@@ -2350,14 +2394,14 @@ class _PixelListDetailPager(_PixelPager):
         meanwhile has gone back, and is sent nothing. A screen whose
         ``back`` or ``press`` takes ``expected_generation``
         (:class:`PlaywrightPixelScreen`) gets it, to check as late as it
-        can. ``shown`` None: a screen that tells no document."""
+        can."""
         screen = self.k.screen
-        if shown is not None and screen.generation() != shown:
+        if self.k._generation() != shown:
             return
         name = "back" if key is None else "press"
         send = getattr(screen, name)
         args = () if key is None else (key,)
-        if shown is not None and _takes_generation(screen, name):
+        if _takes_generation(screen, name):
             send(*args, expected_generation=shown)
         else:
             send(*args)

@@ -5100,3 +5100,53 @@ def test_a_back_control_is_clicked_only_on_the_document_first_shown(
     )
     pager.back()
     assert screen.clicks == ([] if moves else [(70, 89)])
+
+
+class _NoGenerationScreen(_FakeScreen, pixel.PixelScreen):
+    """A screen declared a :class:`PixelScreen` that leaves out
+    ``generation``, so it inherits the protocol's empty one."""
+
+
+_NoGenerationScreen.generation = pixel.PixelScreen.generation  # type: ignore[method-assign]
+
+
+class _NoneGenerationScreen(_FakeScreen):
+    """A screen whose ``generation`` answers None once the kernel holds it."""
+
+    tells = True
+
+    def generation(self) -> int:
+        return self.gen if self.tells else None  # type: ignore[return-value]
+
+
+def test_a_screen_that_tells_no_document_is_never_sent_back() -> None:
+    # Codex R46: a PixelScreen inheriting the protocol's empty generation()
+    # passed callable() and answered None, so Back taken on document 1 was
+    # clicked at (70, 89) on document 2: None == None. The inherited stub
+    # is refused up front, and a generation of None halts NAVIGATED before
+    # any Back is sent.
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    with pytest.raises(ValueError, match="generation"):
+        _fake_kernel(_NoGenerationScreen(), pixel_catalog())
+    screen = _NoneGenerationScreen()
+    words = [OcrWord(text="Open Chart", x=40, y=80, width=60, height=18)]
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    check = kernel.error_banner_visible
+
+    def checking(*args: Any, **kwargs: Any) -> bool:
+        got = check(*args, **kwargs)
+        screen.gen += 1
+        screen.tells = False
+        return got
+
+    kernel.error_banner_visible = checking  # type: ignore[method-assign]
+    pager = _PixelListDetailPager(
+        kernel, item_anchor="order_rows", back_anchor="open_chart", fields={}
+    )
+    with pytest.raises(Escalation) as exc:
+        pager.back()
+    assert exc.value.code == "NAVIGATED"
+    assert screen.clicks == []

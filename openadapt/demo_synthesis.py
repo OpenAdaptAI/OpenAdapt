@@ -2708,12 +2708,24 @@ class ListDetailPager(Protocol):
         ...
 
     def page_digest(self) -> str:
-        """Digest of the list page's items."""
+        """Digest of the list page's items, in order. Rows alike in text
+        but not in what they are (two "View detail" links to different
+        items) must give different digests."""
         ...
 
     def item_count(self) -> int: ...
 
-    def open_item(self, index: int) -> None: ...
+    def list_snapshot(self) -> tuple[int, str]:
+        """``(item_count(), page_digest())`` read off one look at the list:
+        the rows counted are the rows the digest describes."""
+        ...
+
+    def open_item(self, index: int, digest: str | None = None) -> None:
+        """Open row ``index`` of the list as it reads when the press is
+        sent, after any dialog is answered, only while that list still
+        reads as ``digest``: one reordered or shortened meanwhile halts
+        ``STALE_PAGE``, nothing opened."""
+        ...
 
     def detail_ready(self) -> bool:
         """True once a detail page is on screen."""
@@ -2838,12 +2850,14 @@ def collect_list_and_detail(
         if page_no >= max_pages:
             # No page allowed (max_pages=0): no row is read, none opened.
             raise Escalation("LOOP_GUARD_EXCEEDED", f"max_pages={max_pages}")
-        digest = pager.page_digest()
+        # Rows counted, digest and the rows opened are one list: the count
+        # and digest from one look, and each row opened only on a list that
+        # still reads as that digest (open_item).
+        count, digest = pager.list_snapshot()
         if digest in seen_digests:
             # The same page again (A -> B -> A included): never read it twice.
             raise Escalation("STALE_PAGE", "page was already read")
         seen_digests.add(digest)
-        count = pager.item_count()
         if count > max_items_per_page:
             raise Escalation("LOOP_GUARD_EXCEEDED", "too many items on one page")
         if count == 0:
@@ -2868,10 +2882,11 @@ def collect_list_and_detail(
             # The row at ``index`` is the one counted on the list read, only
             # while the list is still that list, asked after every other
             # look: rows reordered meanwhile (and restored on Back) would
-            # open another item in its place.
-            if pager.page_digest() != digest:
+            # open another item in its place. The pager checks it once more
+            # right before the press, after any dialog it answers first.
+            if pager.list_snapshot() != (count, digest):
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
-            pager.open_item(index)
+            pager.open_item(index, digest)
             # Keep the digest that passed: the fields must come from it, so a
             # pane that shows the new item for a moment and then reverts is
             # caught by the check after the read.
@@ -5762,52 +5777,72 @@ def _selector_parts(selector: str) -> list[tuple[str, str, int, bool]]:
     return parts
 
 
-def _selector_text(selector: str) -> list[str] | None:
+def _selector_says(selector: str) -> list[list[Any]] | None:
     """What a Playwright selector asks of the text of what it matches, as
-    ``[how, text, flags]``: ``runs`` for a quoted ``text=`` (some run of
-    text right in the element, whitespace collapsed, case kept, as
-    Playwright matches it: "No rows" in ``<div>No rows <span>i</span>``),
-    ``exact`` for ``:text-is`` or a quoted ``internal:text=`` (all its text),
-    ``contains`` (any case) for an unquoted ``text=``, ``:text`` or
-    ``:has-text``, ``regex`` for a ``/.../`` one or ``:text-matches``
-    (:func:`_text_query`); None for a selector that asks nothing of its
-    text, or one not read here. Its parts (:func:`_selector_parts`) are
-    read past the ``nth=`` and ``visible=`` filters it ends with, which take
-    some of what the part before them matched, never other text: the last
-    left is read, its body as Playwright takes it (``main >> text=No rows
-    >> nth=0`` asks for "No rows"; ``*text=No rows`` too). A CSS part's
-    text pseudo-class is read wherever it stands in the part's last
-    compound selector (``main:has-text("No rows"):visible``). With a
-    capture (``*``), Playwright matches the captured part: its own ask is
-    read (``*text=No rows >> i`` asks "No rows" of the ``main`` it
-    returns), else the ask after it, which the captured element holds
-    somewhere inside it: any case (``contains``), unless a regex."""
+    a list of branches ``[css, asks]``: ``asks`` each ``[how, text,
+    flags]``, all of which an element the branch matches must hold;
+    ``css`` the branch without its text pseudo-classes, for telling which
+    branch an element matches (None: the one branch). ``how`` is ``runs``
+    for a quoted ``text=`` or ``:text-is`` (some run of text right in the
+    element, whitespace collapsed, case kept, as Playwright matches it: "No
+    rows" in ``<div>No rows <span>i</span>``), ``exact`` for a quoted
+    ``internal:text=`` (all its text), ``contains`` (any case) for an
+    unquoted ``text=``, ``:text`` or ``:has-text``, ``regex`` for a
+    ``/.../`` one or ``:text-matches`` (:func:`_text_query`). None for a
+    selector that asks nothing of its text, or one not read here. Its parts
+    (:func:`_selector_parts`) are read past the ``nth=`` and ``visible=``
+    filters it ends with, which take some of what the part before them
+    matched, never other text: the last left is read, its body as
+    Playwright takes it (``main >> text=No rows >> nth=0`` asks for "No
+    rows"; ``*text=No rows`` too). A CSS part is read branch by branch
+    (each of its commas'), every text pseudo-class of each branch's last
+    compound selector kept (``main:has-text("Loading"):has-text("No
+    rows")`` asks both). With a capture (``*``), Playwright matches the
+    captured part: its own ask is read (``*text=No rows >> i`` asks "No
+    rows" of the ``main`` it returns), else the ask after it, which the
+    captured element holds somewhere inside it: any case (``contains``),
+    unless a regex."""
     parts = _selector_parts(_visible_bare(selector))
     captured = next((i for i, p in enumerate(parts) if p[3]), None)
     if captured is not None:
-        own = _part_text(*parts[captured][:2])
+        own = _part_says(*parts[captured][:2])
         if own is not None:
             return own
     keep = len(parts)
     while keep > 1 and parts[keep - 1][0] in ("nth", "visible"):
         keep -= 1
-    ask = _part_text(*parts[keep - 1][:2])
-    if ask is not None and captured is not None and ask[0] in ("runs", "exact"):
-        return ["contains", ask[1], ""]
-    return ask
+    says = _part_says(*parts[keep - 1][:2])
+    if says is not None and captured is not None:
+        for _css, asks in says:
+            asks[:] = [
+                ["contains", a[1], ""] if a[0] in ("runs", "exact") else a for a in asks
+            ]
+    return says
 
 
-def _part_text(name: str, body: str) -> list[str] | None:
+def _part_says(name: str, body: str) -> list[list[Any]] | None:
     """What one selector part (:func:`_selector_parts`) asks of its
-    element's text (:func:`_selector_text`), or None."""
+    element's text, branch by branch (:func:`_selector_says`), or None."""
     if name in ("text", "internal:text"):
-        return _text_query(body, name == "internal:text")
+        ask = _text_query(body, name == "internal:text")
+        return None if ask is None else [[None, [ask]]]
     if name != "css":
         return None
-    found = _css_text_pseudo(body.strip(_JS_TRIM))
-    if found is None:
+    branches = _css_text_branches(body.strip(_JS_TRIM))
+    says = [[css, [_pseudo_ask(*p) for p in found]] for css, found in branches]
+    if not any(asks for _css, asks in says):
         return None
-    pseudo, arg = found[0], found[1].strip()
+    if None in (a for _css, asks in says for a in asks):
+        # An argument not read here: no branch's ask is known.
+        return None
+    if len(says) == 1:
+        says[0][0] = None
+    return says
+
+
+def _pseudo_ask(pseudo: str, arg: str) -> list[str] | None:
+    """What one text pseudo-class asks, as ``[how, text, flags]``."""
+    arg = arg.strip()
     if pseudo == "text-matches":
         quoted = _unquote(arg)
         if quoted is None:
@@ -5819,45 +5854,72 @@ def _part_text(name: str, body: str) -> list[str] | None:
         return ["regex", rx.group(1), rx.group(2)]
     quoted = _unquote(arg)
     text = _pw_spaces(quoted[0] if quoted else arg)
-    return ["exact" if pseudo == "text-is" else "contains", text, ""]
+    # Playwright's :text-is, like a quoted text=, holds for a run of text
+    # right in the element: "No rows" in <main>No rows<i>Help</i></main>.
+    return ["runs" if pseudo == "text-is" else "contains", text, ""]
 
 
-def _css_text_pseudo(css: str) -> tuple[str, str] | None:
-    """The first of Playwright's text pseudo-classes (``:has-text``,
-    ``:text``, ``:text-is``, ``:text-matches``) in the last compound
-    selector of ``css``, as ``(name, argument)``: outside quotes and any
-    other function (``:not(:has-text("x"))`` asks nothing of the element),
-    past every combinator and comma (``main:has-text("x") p`` asks it of
-    ``main``, not the ``p`` matched); None for none."""
+def _css_text_branches(css: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Each comma-separated branch of ``css``, as ``(branch, found)``:
+    ``found`` every one of Playwright's text pseudo-classes (``:has-text``,
+    ``:text``, ``:text-is``, ``:text-matches``) in the branch's last
+    compound selector, each ``(name, argument)``, outside quotes and any
+    other function (``:not(:has-text("x"))`` asks nothing of the element)
+    and past every combinator (``main:has-text("x") p`` asks it of
+    ``main``, not the ``p`` matched); ``branch`` the branch with all of
+    its text pseudo-classes taken out (``main:has-text("x") p`` is ``main
+    p``)."""
     names = ("has-text", "text-is", "text-matches", "text")
-    found: tuple[str, str] | None = None
+    out: list[tuple[str, list[tuple[str, str]]]] = []
+    bare: list[str] = []
+    found: list[tuple[str, str]] = []
     depth, i, quote = 0, 0, ""
+
+    def close() -> None:
+        out.append(("".join(bare).strip(_JS_TRIM), list(found)))
+        bare.clear()
+        found.clear()
+
     while i < len(css):
         c = css[i]
         if quote:
             if c == "\\":
-                i += 1
-            elif c == quote:
+                bare.append(css[i : i + 2])
+                i += 2
+                continue
+            if c == quote:
                 quote = ""
         elif c == "\\":
-            i += 1
+            bare.append(css[i : i + 2])
+            i += 2
+            continue
         elif c in "\"'":
             quote = c
         elif c == "(":
             depth += 1
         elif c == ")":
             depth = max(0, depth - 1)
-        elif depth == 0 and (c in ",>+~" or c in _JS_TRIM):
-            found = None
-        elif depth == 0 and c == ":" and found is None:
+        elif depth == 0 and c == ",":
+            close()
+            i += 1
+            continue
+        elif depth == 0 and (c in ">+~" or c in _JS_TRIM):
+            # Spaces before a comma or the end close the compound, no
+            # combinator.
+            rest = css[i:].lstrip(_JS_TRIM)
+            if "".join(bare).strip(_JS_TRIM) and rest[:1] not in ("", ","):
+                found.clear()
+        elif depth == 0 and c == ":":
             name = next((n for n in names if css.startswith(f"{n}(", i + 1)), None)
             arg = _call_argument(css, i + 1 + len(name) + 1) if name else None
             if name and arg is not None:
-                found = (name, arg[0])
+                found.append((name, arg[0]))
                 i = arg[1]
                 continue
+        bare.append(c)
         i += 1
-    return found
+    close()
+    return out
 
 
 def _call_argument(css: str, start: int) -> tuple[str, int] | None:
@@ -6162,12 +6224,14 @@ _TEXT_PLACE_JS = r"""
 #: task, never by elements an earlier query found: a row shown since a
 #: "Loading" page was queried is shown. A marker only Playwright finds must
 #: still say, in that task, what its selector asks of its text (``says``,
-#: :func:`_selector_text`): one turned "Loading" since its query is no end;
+#: :func:`_selector_says`): one turned "Loading" since its query is no end;
 #: and with ``watched``, nothing on the page may have changed since
 #: :data:`_WATCH_JS` began watching, before those queries (``moved``).
 #: A marker given ``strict`` (its selector ended ``>> visible=true``) is
 #: held to Playwright's visible=true too. A chain of CSS and text queries
-#: (``chain``, :func:`_text_chain`) is matched here too, part by part.
+#: (``chain``, :func:`_text_chain`) is matched here too, part by part; one
+#: whose ``nth=`` only Playwright resolves (``paint``) has the element it
+#: found held to paint the text that led to it.
 #: :data:`_NOT_CSS` for a selector only Playwright parses, none found.
 _EMPTY_ALONE_JS = (
     "([empty, item, says, watched]) => {"
@@ -6248,10 +6312,20 @@ _EMPTY_ALONE_JS = (
       // does a value its own box clips: its line, as its text-indent and
       // alignment set it (inset), must lie inside its content box, a
       // "No rows" indented 500px out of an 80px button shows nothing, and
-      // one set where it cannot be read shows nothing either.
+      // one set where it cannot be read shows nothing either. Set
+      // vertically (writing-mode vertical-* or sideways-*), its line runs
+      // down the box, held inside its content height: glyphs set upright
+      // down it are past measuring here, and show nothing.
       const outside = rs => {
         const px = k => parseFloat(rs[k]) || 0;
-        const cw = root.clientWidth - px('paddingLeft') - px('paddingRight');
+        const vertical = /^(vertical|sideways)-/.test(rs.writingMode);
+        if (vertical && !rs.writingMode.startsWith('sideways')
+            && rs.textOrientation === 'upright') {
+          return true;
+        }
+        const cw = vertical
+          ? root.clientHeight - px('paddingTop') - px('paddingBottom')
+          : root.clientWidth - px('paddingLeft') - px('paddingRight');
         const tw = measured(root.value, rs);
         const x = inset(root.value, rs, cw);
         return x === null || x < -1 || x + tw > cw + 1;
@@ -6321,15 +6395,29 @@ _EMPTY_ALONE_JS = (
     });
   };
   // Whether a marker found by a selector only Playwright parses still says
-  // what that selector asks of its text (says: [how, text, flags], from
-  // _selector_text), read in this task by its text as shown (seen), the
+  // what that selector asks of its text (says: branches [css, asks], from
+  // _selector_says), read in this task by its text as shown (seen), the
   // walk a direct text= takes: 'runs' a run of it or all of it, 'exact'
   // all of it, 'contains' any case, 'regex' a match; any with no ask. A
-  // clear "No rows" beside a shown "Loading" says none of it.
+  // clear "No rows" beside a shown "Loading" says none of it. Every ask of
+  // the branch the marker matches must hold (main:has-text("Loading")
+  // :has-text("No rows") asks both); a branch it may match (css null, or
+  // one the browser cannot read: a pseudo-class only Playwright knows)
+  // counts too, so it says what its selector asks only when every branch
+  // it may match holds.
   const saying = el => {
     if (!says) return true;
     const seen = domText(el, true);
-    return asks(says)(seen) || (says[0] === 'runs' && seen.spaced === says[1]);
+    const holds = a => asks(a)(seen) || (a[0] === 'runs' && seen.spaced === a[1]);
+    const may = says.filter(([css]) => {
+      if (css === null) return true;
+      try {
+        return el.matches(css);
+      } catch (e) {
+        return true;
+      }
+    });
+    return may.length > 0 && may.every(([, want]) => want.every(holds));
   };
   // Whether an element is visible as Playwright's visible=true takes it:
   // its own box of some size, its visibility visible (with no box,
@@ -6377,23 +6465,22 @@ _EMPTY_ALONE_JS = (
     for (let n = self ? el : up(el); n; n = up(n)) if (n === scope) return true;
     return false;
   };
-  // Seen, a text query an nth= filters (past any visible=true) is matched
-  // as Playwright matches it (its raw elements), and those painting its
-  // text kept (painted) only past those filters: nth=0 takes Playwright's
-  // first, a clear "No rows" before a painted one included, never the
-  // first that paints.
-  const picked = (steps, at) => {
-    let i = at + 1;
-    while (i < steps.length && steps[i][0] === 'visible') i++;
-    return i < steps.length && steps[i][0] === 'nth';
+  // Seen, a chain with an nth= anywhere in it is matched as Playwright
+  // matches it (its text queries by their raw text) through every step,
+  // nth= included, and only then its pick held to paint: kept only when
+  // the chain without its nth= steps, matched by text as shown, reaches it
+  // too, so the text query that led to it paints. "main >> text=No rows
+  // >> i >> nth=0" takes Playwright's first i, one under a faded "No rows"
+  // included, never the first under a painted one.
+  const painting = steps => {
+    if (!steps || !steps.some(s => s[0] === 'nth')) return () => true;
+    const painted = new Set(chained(steps.filter(s => s[0] !== 'nth'), true));
+    return el => painted.has(el);
   };
   const chained = (steps, seen) => {
-    let els = null, painted = null;
-    const paint = () => {
-      if (painted) els = els.filter(el => painted.has(el));
-      painted = null;
-    };
-    for (const [at, [kind, arg, first]] of steps.entries()) {
+    const raw = seen && steps.some(s => s[0] === 'nth');
+    let els = null;
+    for (const [kind, arg, first] of steps) {
       if (kind === 'nth') {
         if (els.length > 1) throw NOT_CSS;
         const at = arg < 0 ? els.length + arg : arg;
@@ -6401,7 +6488,6 @@ _EMPTY_ALONE_JS = (
       } else if (kind === 'visible') {
         els = els.filter(pwVisible);
       } else {
-        paint();
         let pool;
         try {
           if (kind === 'css' && !first) {
@@ -6409,9 +6495,7 @@ _EMPTY_ALONE_JS = (
             if (groups.length !== 1 || groups[0].length !== 1
                 || /scope|[\\\\(]/i.test(arg)) throw NOT_CSS;
           }
-          const raw = kind === 'text' && seen && picked(steps, at);
           pool = kind === 'css' ? matching(arg) : textMatches(arg, seen && !raw);
-          if (raw) painted = new Set(textMatches(arg, true));
         } catch (e) {
           if (e instanceof Unreadable) throw e;
           throw NOT_CSS;
@@ -6421,10 +6505,21 @@ _EMPTY_ALONE_JS = (
           : pool;
       }
     }
-    paint();
-    return els;
+    return raw ? els.filter(painting(steps)) : els;
   };
-  const any = ([sel, found, text, strict, chain], check = () => true, seen = false) => {
+  // Elements a chain only Playwright parses found (paint: the chain, as
+  // _text_chain reads it, its nth= Playwright's): its pick held to paint
+  // as above, where the chain can be matched here without its nth=.
+  const held = paint => {
+    try {
+      return painting(paint);
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      return () => true;
+    }
+  };
+  const any = ([sel, found, text, strict, chain, paint], check = () => true,
+    seen = false) => {
     const ok = pwFits(strict);
     if (text) {
       return textMatches(text, true).some(ok)
@@ -6439,7 +6534,8 @@ _EMPTY_ALONE_JS = (
       if (e instanceof Unreadable) throw e;
       if (found === null) throw NOT_CSS;
     }
-    return found.some(el => ok(el) && check(el));
+    const painted = held(paint);
+    return found.some(el => ok(el) && check(el) && painted(el));
   };
   const watch = document[watchKey];
   const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
@@ -6584,6 +6680,26 @@ _MODAL_READ_JS = (
     if (x === null) throw new Unreadable('text-indent past reading');
     return x;
   };
+  // Whether text set in a box of style st, on a line w wide (null: as wide
+  // as its text), breaks onto two lines or more: wider, past its own
+  // indent, than the line, where it may wrap (a space, or a style that
+  // breaks words anywhere). A "From East" in a 5ch ::after is two lines,
+  // read in no order here: Unreadable. An inline box (own false) is set
+  // on its element's line, whose indent is no part of its own.
+  const wraps = (text, st, w, own = true) => {
+    if (w === null || st.textWrapMode === 'nowrap'
+        || /^(nowrap|pre)$/.test(st.whiteSpace)) return false;
+    const breaks = /\s/.test(text) || /^break-(all|word)$/.test(st.wordBreak)
+      || (st.overflowWrap || 'normal') !== 'normal' || st.lineBreak === 'anywhere';
+    if (!breaks) return false;
+    const ti = String(st.textIndent || '0px').replace(/\s+each-line\s*$/, '');
+    const indent = own ? cssLength(ti, w) : 0;
+    if (indent === null) throw new Unreadable('text-indent past reading');
+    return measured(text, st) + Math.max(0, indent) > w + 0.5;
+  };
+  const oneLine = (text, st, w, own = true) => {
+    if (wraps(text, st, w, own)) throw new Unreadable('generated text on two lines');
+  };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
   // out in flow, just before the element's first child in flow (::before)
@@ -6605,6 +6721,7 @@ _MODAL_READ_JS = (
     const left = before !== (getComputedStyle(el).direction === 'rtl');
     const ps = getComputedStyle(el, which), pp = k => parseFloat(ps[k]) || 0;
     const indent = placed(text, ps);
+    oneLine(text, ps, setWidth(ps));
     const range = document.createRange();
     const kids = flatKids(el);
     for (const c of before ? kids : kids.reverse()) {
@@ -6658,8 +6775,12 @@ _MODAL_READ_JS = (
   // border and padding and, an inline-block, where its own text-indent and
   // alignment put it in it; a block one is a line of its own. A "From"
   // ::after indented 20px in a left-aligned button starts 20px in, never
-  // at its right edge. Set apart (absolute, fixed, floated), or two that
-  // do not fit on one line, it is past knowing: Unreadable.
+  // at its right edge. A generated box with no text (content "") is on
+  // that line too, as wide as its width, margin, border and padding make
+  // it: an empty 140px ::before puts an ::after's "From" 140px further in.
+  // Set apart (absolute, fixed, floated), two that do not fit on one line,
+  // text that wraps in its own box or line (wraps), or an empty box of
+  // some size on a line of its own, it is past knowing: Unreadable.
   const alonePlace = (el, which, q, s, text, ps) => {
     const px = (st, k) => parseFloat(st[k]) || 0;
     const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
@@ -6672,6 +6793,7 @@ _MODAL_READ_JS = (
     const inner = (t, st, w) => st.display === 'inline' ? 0 : placed(t, st, w);
     if (!/^inline/.test(ps.display)) {
       const w = Math.max(0, cw - sides(ps, 'Left') - sides(ps, 'Right'));
+      oneLine(text, ps, w);
       return cl + sides(ps, 'Left') + inner(text, ps, w);
     }
     const line = [];
@@ -6679,9 +6801,22 @@ _MODAL_READ_JS = (
       const st = w === which ? ps : getComputedStyle(el, w);
       const t = w === which ? text
         : pseudoText(el, w, '').split(/\s+/).filter(Boolean).join(' ');
-      if (!t || st.display === 'none' || apart(st)) continue;
-      if (!/^inline/.test(st.display)) throw new Unreadable('generated text on two lines');
-      line.push([w, t, st, textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right')]);
+      if (st.display === 'none' || /^(none|normal)$/.test(st.content) || apart(st)) {
+        continue;
+      }
+      const width = textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right');
+      if (!t) {
+        // An empty box takes its room on the line, or, one of its own,
+        // sets the line past knowing.
+        const tall = parseFloat(st.height) > 0;
+        if (!/^inline/.test(st.display) && (width !== 0 || tall)) {
+          throw new Unreadable('generated box on a line of its own');
+        }
+        if (!/^inline/.test(st.display) || width === 0) continue;
+      } else if (!/^inline/.test(st.display)) {
+        throw new Unreadable('generated text on two lines');
+      }
+      line.push([w, t, st, width]);
     }
     const rtl = s.direction === 'rtl';
     const ti = String(s.textIndent || '0px').replace(/\s+each-line\s*$/, '');
@@ -6690,6 +6825,10 @@ _MODAL_READ_JS = (
     const total = line.reduce((n, l) => n + l[3], 0);
     if (line.length > 1 && total > cw - indent + 0.5) {
       throw new Unreadable('generated text on two lines');
+    }
+    // An inline one alone wraps in the element's line as its own text does.
+    for (const [, t, st] of line) {
+      if (t && st.display === 'inline') oneLine(t, st, Math.max(0, cw - indent), false);
     }
     const last = s.textAlignLast.replace(/^-webkit-/, '');
     let align = last !== 'auto' ? last : s.textAlign.replace(/^-webkit-/, '');
@@ -6784,16 +6923,32 @@ _MODAL_READ_JS = (
 """
 )
 
-#: Whether one list row is on screen (:data:`_LOOK_JS`): its own box, or,
-#: for a row with none (``display: contents``, or no height) or one clipped
-#: away, a descendant that shows; :data:`_UNREADABLE` when that cannot be
-#: told (a ``url()`` filter).
-_ROW_SHOWN_JS = (
-    "el => {"
+#: For each list row element given, ``[text, identity]`` when it is shown
+#: (:data:`_LOOK_JS`: its own box, or, for a row with none or one clipped
+#: away, a descendant that shows), else null, all in one task: the text it
+#: renders and
+#: the attributes that tell rows alike in text apart (a link's ``href``,
+#: ``id``, ``data-*``, a label, a value) of it and each element in it, in
+#: document order. :data:`_UNREADABLE` when a row cannot be read.
+_ROWS_JS = (
+    "els => {"
     + _LOOK_JS
     + """
+  const KEEP = /^(id|name|href|value|title|for|aria-label|data-.*)$/;
+  const identity = row => {
+    const said = [];
+    for (const n of [row, ...row.querySelectorAll('*')]) {
+      const attrs = [];
+      for (const a of n.attributes) {
+        if (KEEP.test(a.name)) attrs.push([a.name, a.value]);
+      }
+      if (typeof n.value === 'string') attrs.push(['.value', n.value]);
+      said.push([n.localName, attrs]);
+    }
+    return said;
+  };
   try {
-    return shown(el);
+    return els.map(el => (shown(el) ? [renderedText(el), identity(el)] : null));
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
     throw e;
@@ -8234,9 +8389,9 @@ class _PlaywrightPager:
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
-        says = _selector_text(sels[0])
+        says = _selector_says(sels[0])
         looks = [
-            [sel, None, _text_engine(sel), tight, _text_chain(sel)]
+            [sel, None, _text_engine(sel), tight, _text_chain(sel), None]
             for sel, tight in zip(sels, strict, strict=True)
         ]
         got = k.page.evaluate(_EMPTY_ALONE_JS, [*looks, says, False])
@@ -8259,8 +8414,9 @@ class _PlaywrightPager:
                     text,
                     tight,
                     None,
+                    chain,
                 ]
-                for sel, _none, text, tight, _chain in looks
+                for sel, _none, text, tight, chain, _paint in looks
             ]
             got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True])
             if got is True and (found[0][1] is not None or found[1][1] is not None):
@@ -8289,8 +8445,12 @@ class _PlaywrightPager:
                 # row" overflows it is an item, and a 0x0 "No rows" beside
                 # no row a marker, its paint checked after. A page with rows
                 # in its DOM, hidden or not, holds a marker alone only with a
-                # visible marker and no visible item in one query, and, in
-                # one more, nothing shown that either selector matches
+                # marker (held to visible=true only when it asked for it, so
+                # a 0x0 "No rows" overflowing it beside a hidden row is one),
+                # no visible item and nothing both selectors match
+                # (Locator.and_, in 1.34: a 0x0 row the marker's selector
+                # takes too is an item beside it) in one query, and, in one
+                # more, nothing shown that either selector matches
                 # (Locator.or_, its every element read in one task) but the
                 # markers just found. A marker and row shown and cleared
                 # together, or a checkbox that is both marker and item
@@ -8311,9 +8471,11 @@ class _PlaywrightPager:
                     > 0
                 )
                 if not alone:
+                    both = page.locator(sels[0]).and_(page.locator(sels[1]))
                     alone = (
-                        root.filter(has=shows(sels[0]))
+                        root.filter(has=marked)
                         .filter(has_not=shows(sels[1]))
+                        .filter(has_not=both)
                         .count()
                         > 0
                     )
@@ -8326,8 +8488,8 @@ class _PlaywrightPager:
                         )
                         alone = only is True
                 again = [
-                    [sels[0], marker, looks[0][2], strict[0], None],
-                    [sels[1], rows, looks[1][2], False, None],
+                    [sels[0], marker, looks[0][2], strict[0], None, looks[0][4]],
+                    [sels[1], rows, looks[1][2], False, None, looks[1][4]],
                 ]
                 got = alone and k.page.evaluate(_EMPTY_ALONE_JS, [*again, says, False])
         k._still_home(left)
@@ -8719,8 +8881,10 @@ class _PlaywrightPager:
 
 
 class _PlaywrightListDetailPager(_PlaywrightPager):
-    def _items(self) -> list[Any]:
-        """The list's shown item elements, each bound to the authorized origin.
+    def _rows(self) -> tuple[list[Any], str]:
+        """One look at the list: its shown item elements, each bound to the
+        authorized origin, and the digest of what each one is
+        (:data:`_ROWS_JS`), all read in one task.
 
         A row kept attached but hidden (opacity 0, ``visibility: hidden``,
         no box) is never counted or opened.
@@ -8731,30 +8895,37 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         left = k._left_origin
         handles = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
         k._mark_closed_hidden()
-        shown = [h.evaluate(_ROW_SHOWN_JS) for h in handles]
-        if _UNREADABLE in shown:
+        rows = k.page.evaluate(_ROWS_JS, handles) if handles else []
+        if rows == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the list shows rows that cannot be read")
-        return [h for h, on in zip(handles, shown, strict=True) if on]
+        shown = [(h, row) for h, row in zip(handles, rows, strict=True) if row]
+        said = [json.dumps([" ".join(str(row[0]).split()), row[1]]) for _, row in shown]
+        digest = hashlib.sha256("\n".join(said).encode("utf-8")).hexdigest()
+        return [h for h, _ in shown], digest
 
     def detail_identity_text(self) -> str:
         return self._identity_of(self.a["detail_identity_anchor"])
 
     def item_count(self) -> int:
-        return len(self._items())
+        return len(self._rows()[0])
 
     def page_digest(self) -> str:
-        texts = [str(h.evaluate(_RENDERED_JS)) for h in self._items()]
-        if _UNREADABLE in texts:
-            raise Escalation("STALE_PAGE", "the list shows text that cannot be read")
-        texts = [" ".join(t.split()) for t in texts]
-        return hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()
+        return self._rows()[1]
 
-    def open_item(self, index: int) -> None:
+    def list_snapshot(self) -> tuple[int, str]:
+        items, digest = self._rows()
+        return len(items), digest
+
+    def open_item(self, index: int, digest: str | None = None) -> None:
         anchor = self.a["item_anchor"]
 
         def click() -> Any:
             left = self.k._left_origin
-            items = self._items()
+            # The row is taken from the look that is checked: after any
+            # dialog, right before the press.
+            items, now = self._rows()
+            if digest is not None and now != digest:
+                raise Escalation("STALE_PAGE", "list changed before the item opened")
             if not 0 <= int(index) < len(items):
                 raise Escalation("STALE_PAGE", "the list item is not on screen")
             skip = 0

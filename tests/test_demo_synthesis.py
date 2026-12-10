@@ -3405,6 +3405,18 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys(
     assert wrapped.last_receipt.outcome == "confirmed"
 
 
+def _selector_text(selector: str) -> list[str] | None:
+    """The one ask of a selector of one branch asking one thing
+    (:func:`_selector_says`), or None for one that asks nothing."""
+    from openadapt.demo_synthesis import _selector_says
+
+    says = _selector_says(selector)
+    if says is None:
+        return None
+    assert len(says) == 1 and len(says[0][1]) == 1, says
+    return says[0][1][0]
+
+
 @pytest.mark.parametrize(
     ("selector", "want"),
     [
@@ -3433,7 +3445,7 @@ def test_a_quoted_text_query_is_read_with_its_escapes_undone(
     # reads it, so "Caf\\u00e9" is "Café". Codex R40: a public text= (or a
     # bare quoted string) only drops each backslash, keeping the character
     # after it: "Caf\\u00e9" is "Cafu00e9".
-    from openadapt.demo_synthesis import _selector_text, _text_engine
+    from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
     assert _selector_text(selector) == want
@@ -3463,7 +3475,7 @@ def test_a_text_query_is_unquoted_whole_as_playwright_unquotes_it(
     # of quote, inner quotes kept (text="Say "go"" is Say "go"); an
     # internal:text JSON cannot read, or single-quoted, is refused there, so
     # it is never matched here: Playwright raises its error.
-    from openadapt.demo_synthesis import _selector_text, _text_engine
+    from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
     assert _selector_text(selector) == want
@@ -3489,7 +3501,7 @@ def test_a_text_query_is_spaced_and_parsed_as_playwright_s_javascript_does(
     # too, never U+001C), and reads internal:text="i as the "..."i form
     # around an unterminated JSON string, which it refuses: never matched
     # here. A lone quote is plain text to it.
-    from openadapt.demo_synthesis import _selector_text, _text_engine
+    from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
     assert _selector_text(selector) == want
@@ -3512,7 +3524,7 @@ def test_a_text_query_s_body_is_kept_verbatim_as_playwright_keeps_it(
     # too) and keeps the body after "=" verbatim: text= "Invoice row" asks
     # for the quotes too, and internal:text="i﻿ is internal:text="i, which
     # it refuses.
-    from openadapt.demo_synthesis import _selector_text, _text_engine
+    from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
     assert _selector_text(selector) == want
@@ -3555,7 +3567,7 @@ def test_a_selector_is_split_into_parts_as_playwright_splits_it(
     # splits nothing, but a quote after a text= body has begun opens none;
     # only a visible=true part, its body exactly "true", is Playwright's
     # visible=true.
-    from openadapt.demo_synthesis import _selector_parts, _selector_text, _visible_bare
+    from openadapt.demo_synthesis import _selector_parts, _visible_bare
 
     assert [p[:2] for p in _selector_parts(selector)] == parts
     assert _visible_bare(selector) == bare
@@ -3595,7 +3607,7 @@ def test_a_text_query_is_read_past_capture_and_trailing_filters(
     # Codex R44: Playwright strips a capture "*" off an engine's name, and
     # what a chain's matched element must say is its text query's, past
     # the nth= and visible=true filters after it.
-    from openadapt.demo_synthesis import _selector_parts, _selector_text
+    from openadapt.demo_synthesis import _selector_parts
 
     assert [(p[0], p[1], p[3]) for p in _selector_parts(selector)] == parts
     assert _selector_text(selector) == says
@@ -3608,7 +3620,7 @@ def test_a_text_query_is_read_past_capture_and_trailing_filters(
         ('*text="No rows" >> nth=0 >> i', ["runs", "No rows", ""]),
         ('main >> *css=p >> text="No rows"', ["contains", "No rows", ""]),
         ('main:has-text("No rows"):visible', ["contains", "No rows", ""]),
-        ('p:text-is("No rows") >> visible=true', ["exact", "No rows", ""]),
+        ('p:text-is("No rows") >> visible=true', ["runs", "No rows", ""]),
         ('p:text-matches("^No", "i"):first-child', ["regex", "^No", "i"]),
         ('main:has-text("a)b"):visible', ["contains", "a)b", ""]),
         ('main:not(:has-text("Loading"))', None),
@@ -3634,9 +3646,43 @@ def test_a_captured_part_or_a_css_text_pseudo_class_is_what_is_asked(
     # :text, :text-is or :text-matches asks its text wherever it stands in
     # the compound selector it returns, never inside another function or
     # of an ancestor compound.
-    from openadapt.demo_synthesis import _selector_text
-
     assert _selector_text(selector) == says
+
+
+@pytest.mark.parametrize(
+    ("selector", "says"),
+    [
+        (
+            'main:has-text("Loading"):has-text("No rows")',
+            [[None, [["contains", "Loading", ""], ["contains", "No rows", ""]]]],
+        ),
+        (
+            'main:has-text("No rows"), .missing',
+            [["main", [["contains", "No rows", ""]]], [".missing", []]],
+        ),
+        (
+            'main:has-text("No rows") , p:text-is("Empty")',
+            [
+                ["main", [["contains", "No rows", ""]]],
+                ["p", [["runs", "Empty", ""]]],
+            ],
+        ),
+        ('main:text-is("No rows")', [[None, [["runs", "No rows", ""]]]]),
+        ('main:has-text("a, b") p, .x', None),
+    ],
+    ids=["two-has-text", "comma-branch", "spaced-comma", "text-is-runs", "none"],
+)
+def test_every_text_pseudo_class_of_each_branch_is_asked(
+    selector: str, says: list[list[object]] | None
+) -> None:
+    # Codex R46: the second :has-text of a compound was dropped, and a comma
+    # cleared the first: each comma branch keeps every text pseudo-class of
+    # its last compound, all asked, with the branch (text pseudo-classes
+    # taken out) to tell which one an element matches. :text-is holds for a
+    # run of text right in the element, as Playwright matches it.
+    from openadapt.demo_synthesis import _selector_says
+
+    assert _selector_says(selector) == says
 
 
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
