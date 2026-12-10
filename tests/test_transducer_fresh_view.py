@@ -16223,3 +16223,28 @@ def test_r67_field_removal_stops_at_any_field_field_match_reads(label: str) -> N
 
     kept = _without_fields_naming(f"Other number:\n{label}\tRefToken42", "number")
     assert f"{label}\tRefToken42" in kept
+
+
+@pytest.mark.parametrize(
+    ("text", "contradicted"),
+    [
+        ("Name: Delta Co\nPrevious Balance:\n  9", True),
+        ("Name: Delta Co\nPrevious Entry:\n  Previous Balance: 9", False),
+    ],
+)
+def test_r67_a_reopened_screen_keeps_the_write_named_by_a_history_label(
+    text: str, contradicted: bool
+) -> None:
+    tr, state = _r67_balance_run(f"r67-reopen-{contradicted}")
+    dom = [
+        {"selector": "#b", "tag": "input", "text": "Previous Balance", "value": "5",
+         "reopened": True},
+        {"selector": "#save", "tag": "button", "text": "Save", "id": "save"},
+    ]  # fmt: skip
+    raw = {"dom_elements": dom, "readback_text": text}
+    tr.act(
+        {"url": "https://app.test", "raw_observation": raw},
+        _task(f"r67-reopen-{contradicted}"),
+    )
+    (w,) = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert w.contradicted is contradicted
