@@ -43,6 +43,7 @@ back to a generated key. Nothing here touches the network or calls a model.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -656,6 +657,50 @@ def seal_run(
         raise LocalSealError(exc.code, str(exc)) from exc
     if synthetic:
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
+    from openadapt_flow.receipt_record import receipt_lock
+    from openadapt_flow.sealed_maintenance import MaintenanceError
+
+    with contextlib.ExitStack() as stack:
+        try:
+            # The receipt writer's own lock: no receipt is written between
+            # the check of it below and the Seal's publication, and a receipt
+            # writer checks a Seal published here against its own signer.
+            stack.enter_context(receipt_lock(run_dir))
+        except MaintenanceError as exc:
+            raise LocalSealError("run_busy", str(exc)) from exc
+        return _seal_locked(
+            run_dir,
+            raw,
+            report,
+            digest,
+            home=home,
+            now=now,
+            enqueue=enqueue,
+            signer=signer,
+            authorization=authorization,
+            replace_unanchored=replace_unanchored,
+            allow_unredacted=allow_unredacted,
+            signer_factory=signer_factory,
+        )
+
+
+def _seal_locked(
+    run_dir: Path,
+    raw: bytes,
+    report: Mapping[str, Any],
+    digest: str,
+    *,
+    home: Optional[Path],
+    now: Optional[datetime],
+    enqueue: bool,
+    signer: Optional["SealSigner"],
+    authorization: Optional[tuple[str, str]],
+    replace_unanchored: bool,
+    allow_unredacted: bool,
+    signer_factory: Optional[Callable[[], "SealSigner"]],
+) -> LocalSealV1:
+    """:func:`seal_run` from the receipt check on, under the run's receipt
+    lock."""
     # Before the idempotent return too: a Seal already here never vouches for
     # a run whose receipt another key signed, or that covers other bytes.
     try:
@@ -756,13 +801,32 @@ def _check_receipt_provenance(
     under this key refuses (``receipt_signed_elsewhere``); one this key signed
     over other report bytes than ``report_bytes`` refuses
     (``receipt_report_mismatch``). Only "no such file" is no receipt: a
-    ``receipt.json`` that can't be looked at raises
-    :class:`ManifestUnreadable`.
+    ``receipt.json`` that can't be looked at, in a sealed set that can't be
+    opened, or that the set's authenticated index records but that is gone,
+    raises :class:`ManifestUnreadable`.
     """
-    from openadapt_flow import sealed_set
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
 
     path = Path(run_dir) / "receipt.json"
-    if not sealed_set.exists(path):
+    unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
+    try:
+        # One reader, opened inside this boundary, answers every question
+        # below: a set that can't be opened may hide a receipt.
+        root, rel, writer = sealed_set.resolve(path)
+        reader = writer or (sealed_set.open_set(root) if root is not None else None)
+        if reader is None:
+            present, recorded = os.path.exists(path), False
+        else:
+            present = reader.is_file(rel) or reader.is_dir(rel)
+            recorded = reader.recorded(rel)
+    except unreadable as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    if not present:
+        if recorded:
+            # The authenticated index says the run had a receipt (a partial
+            # restore, say): gone is not "no receipt".
+            raise ManifestUnreadable(str(path))
         # Only "no such file" is no receipt; a name that can't be looked at
         # (``EIO``, ``EACCES``, ``ENOTDIR``) may hide one, so the run is
         # never sealed as if it had none.
@@ -775,7 +839,8 @@ def _check_receipt_provenance(
         # A link to nowhere is not "no receipt": something was put there.
         raise LocalSealError("receipt_unreadable", f"{path} is a dangling link")
     try:
-        envelope = loads_strict(sealed_set.read_text(path))
+        raw = path.read_bytes() if reader is None else reader.read_bytes(rel)
+        envelope = loads_strict(raw.decode("utf-8"))
     except (
         OSError,
         UnicodeDecodeError,

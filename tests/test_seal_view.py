@@ -609,7 +609,17 @@ def _with_receipt(run_dir: Path, home: Path) -> dict:
     from openadapt_flow.offline_seal import public_key_entry, signer_for
     from openadapt_flow.receipt_record import write_receipt_record
 
-    write_receipt_record(run_dir, signer=signer_for(home), home=home)
+    # The fixture's legacy Seal is another key's, which a receipt writer now
+    # refuses to sign beside; set it aside, as a run an older version wrote
+    # its receipt into, so the page still shows the two apart.
+    seal = run_dir / "seal.json"
+    legacy = seal.read_bytes() if seal.exists() else None
+    seal.unlink(missing_ok=True)
+    try:
+        write_receipt_record(run_dir, signer=signer_for(home), home=home)
+    finally:
+        if legacy is not None:
+            seal.write_bytes(legacy)
     entry = public_key_entry(home)
     return {
         "schema": "openadapt.receipt-keys/v1",

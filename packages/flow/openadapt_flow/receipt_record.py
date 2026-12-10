@@ -25,6 +25,7 @@ import os
 import re
 import tempfile
 from collections import Counter
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
@@ -678,21 +679,61 @@ def write_receipt_record(
     )[0]
 
 
-def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
-    """:func:`write_receipt_record`, and whether the demo key signed it: what
-    the run's receipt line says, never re-read from its provenance."""
+def receipt_lock(run_dir: Path) -> AbstractContextManager[None]:
+    """The one per-run lock the receipt writer and
+    :func:`~openadapt_flow.offline_seal.seal_run` both hold, so a receipt and
+    a Seal are never published on one run by two signers at once."""
     from openadapt_flow import sealed_set
     from openadapt_flow.sealed_maintenance import mutation_lock
 
     # An encrypted run's writes go through its sealed writer, which takes the
     # set's own lock per write; serialize receipts on a lock of their own.
-    lock = (
-        sealed_set.side_lock(run_dir, "receipt")
-        if sealed_set.is_sealed(run_dir)
-        else mutation_lock(run_dir)
-    )
-    with lock:
+    if sealed_set.is_sealed(run_dir):
+        return sealed_set.side_lock(run_dir, "receipt")
+    return mutation_lock(run_dir)
+
+
+def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
+    """:func:`write_receipt_record`, and whether the demo key signed it: what
+    the run's receipt line says, never re-read from its provenance."""
+    with receipt_lock(run_dir):
         return _write_locked(run_dir, *args)
+
+
+def _refuse_other_seal(run_dir: Path, digest: str, chosen: "SealSigner") -> None:
+    """Refuse a receipt by ``chosen`` on a run whose ``seal.json`` another key
+    signed, over other report bytes, or that doesn't verify under it (held
+    under :func:`receipt_lock`, which :func:`~.offline_seal.seal_run` holds
+    too): a run's receipt and Seal are one key's."""
+    from openadapt_flow.offline_seal import (
+        SEAL_FILE,
+        LocalSealError,
+        LocalSealV1,
+        _check_stored_seal,
+        loads_strict,
+    )
+
+    path = run_dir / SEAL_FILE
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
+    try:
+        seal = LocalSealV1.model_validate(
+            loads_strict(path.read_text(encoding="utf-8"))
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
+    if seal.subject_sha256 != digest:
+        raise ReceiptRecordError(
+            "sealed_elsewhere", "seal.json covers other report bytes"
+        )
+    try:
+        _check_stored_seal(seal, digest, chosen)
+    except LocalSealError as exc:
+        raise ReceiptRecordError("sealed_elsewhere", str(exc)) from exc
 
 
 def _write_locked(
@@ -775,6 +816,7 @@ def _write_locked(
         evidence_key = chosen.public_raw()
     except KeyUnavailable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
+    _refuse_other_seal(run_dir, digest, chosen)
     statement, openings = build_statement(
         report,
         digest,

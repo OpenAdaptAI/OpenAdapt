@@ -382,10 +382,44 @@ class _Lock:
     however it is renamed, before, while or after it is held. What is
     inside it is reached through the lock directory opened from there."""
 
-    def __init__(self, path: Path, dir_fd: int | None = None) -> None:
+    def __init__(
+        self, path: Path, dir_fd: int | None = None, *, held_fd: int | None = None
+    ) -> None:
         self.path = Path(path)
         self.dir_fd = dir_fd if _LOCK_AT else None
         self.name: str | Path = self.path if self.dir_fd is None else self.path.name
+        #: The lock directory itself held open (:meth:`hold`): what is inside
+        #: it is reached only through that one directory.
+        self.held_fd = held_fd
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[_Lock]:
+        """This lock directory opened once, and what is inside it reached
+        through that one descriptor, so a newer lock made at the same name
+        meanwhile is never touched. Where directories cannot be opened by
+        name (Windows), this lock, read by name."""
+        if not _LOCK_AT:
+            yield self
+            return
+        fd = os.open(
+            self.name,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=self.dir_fd,
+        )
+        try:
+            yield _Lock(self.path, self.dir_fd, held_fd=fd)
+        finally:
+            os.close(fd)
+
+    def is_held_generation(self) -> bool:
+        """Whether the name still names the directory :meth:`hold` opened;
+        one that cannot be looked at is not known to."""
+        if self.held_fd is None:
+            return True
+        try:
+            return os.path.samestat(self.lstat(), os.fstat(self.held_fd))
+        except OSError:
+            return False
 
     def mkdir(self) -> None:
         os.mkdir(self.name, 0o700, dir_fd=self.dir_fd)
@@ -400,9 +434,13 @@ class _Lock:
         os.rmdir(self.name, dir_fd=self.dir_fd)
 
     def mtime(self) -> float:
+        if self.held_fd is not None:
+            return os.fstat(self.held_fd).st_mtime
         return os.stat(self.name, dir_fd=self.dir_fd).st_mtime
 
     def _inside(self, op: Callable[[str | Path, int | None], _T], name: str) -> _T:
+        if self.held_fd is not None:
+            return op(name, self.held_fd)
         if self.dir_fd is None:
             return op(self.path / name, None)
         fd = os.open(
@@ -416,7 +454,7 @@ class _Lock:
             os.close(fd)
 
     def listdir(self) -> list[str]:
-        if self.dir_fd is None:
+        if self.dir_fd is None and self.held_fd is None:
             return os.listdir(self.path)
         return self._inside(lambda _, fd: os.listdir(fd), ".")
 
@@ -459,6 +497,7 @@ class _Lock:
 
         def make(p: str | Path, fd: int | None) -> None:
             os.mkdir(p, 0o700, dir_fd=fd)
+            os.chmod(p, 0o700, dir_fd=fd)  # whatever the umask left it
             inner = _Lock(Path(p) if fd is None else self.path / p, fd)
             inner.touch(_PLACEHOLDER_SENTINEL)
             os.chmod(p, 0o500, dir_fd=fd)
@@ -530,6 +569,15 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
             raise LockDirReadOnly(exc.errno, exc.strerror, str(lock_dir)) from exc
         raise
     try:
+        # Made by us just now, so nobody else holds it: its mode is ours to
+        # set, whatever the umask left it (a 0777 umask makes it 000, where
+        # no owner can be recorded), and a failure to is raised.
+        lock.chmod(0o700)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            lock.rmdir()
+        raise
+    try:
         lock.touch(token)
     except FileNotFoundError:
         return None  # evicted before recording an owner: there is no lock
@@ -557,9 +605,15 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
             for name in _PLACEHOLDERS:
                 lock.make_placeholder(name)
             alone = sorted(lock.listdir()) == sorted((token, *_PLACEHOLDERS))
-        except (FileExistsError, FileNotFoundError, PermissionError):
-            # An older publisher's file, or a lock gone or read-only beside
-            # ours: contention. Any other failure is raised.
+        except (FileExistsError, FileNotFoundError):
+            # An older publisher's file, or a lock gone: contention.
+            alone = False
+        except PermissionError:
+            # Denied in a lock another holder has made since evicting us:
+            # contention. Denied in the lock we just made, which nobody else
+            # holds, is raised (and our lock removed below), never retried.
+            if not _held_by_other(lock, token):
+                raise
             alone = False
         if alone:
             lock.chmod(0o500)
@@ -680,8 +734,24 @@ def _break_legacy_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
     naming a live PID holds the lock, and either being there but unreadable
     (``EACCES``, ``EIO``) names an owner nobody can judge: it is held, never
     aged out, and True is returned, as for any lock that cannot be
-    inspected."""
-    lock = _Lock(lock_dir, dir_fd)
+    inspected.
+
+    The lock directory is opened once and everything in it is read and
+    removed through that one descriptor, so a waiter that resumes after a
+    fresh holder has made a new lock at the same name never removes that
+    holder's ``pid``; the directory itself is cleared only while its name
+    still names the one inspected."""
+    try:
+        with _Lock(lock_dir, dir_fd).hold() as lock:
+            return _break_held_legacy_lock(lock, lock_dir, dir_fd)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # released meanwhile
+    except OSError:
+        return True  # cannot be opened to inspect: held
+
+
+def _break_held_legacy_lock(lock: _Lock, lock_dir: Path, dir_fd: int | None) -> bool:
+    """:func:`_break_legacy_lock` on the lock directory ``lock`` holds open."""
     found: dict[str, int | None] = {}
     try:
         for name in _PLACEHOLDERS:
@@ -719,7 +789,8 @@ def _break_legacy_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
                     lock.unlink(name)
     except OSError:
         return True
-    _clear_unowned(lock_dir, dir_fd=dir_fd)
+    if lock.is_held_generation():
+        _clear_unowned(lock_dir, dir_fd=dir_fd)
     return False
 
 
@@ -923,6 +994,19 @@ def _open_dir(name: str | Path, *, dir_fd: int | None = None) -> int:
         return os.open(name, _SEARCH_FLAG | flags, dir_fd=dir_fd)
 
 
+def _close_all(fds: Iterable[int]) -> None:
+    """Close every one of ``fds``, even after one fails to close; the first
+    failure is raised once all have been tried, so no descriptor leaks."""
+    error: OSError | None = None
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            error = error or exc
+    if error is not None:
+        raise error
+
+
 class PinnedKeyDir:
     """A key directory, its parent and its grandparent held open, so the key
     file, its role record and the issuer archives at all three levels are
@@ -964,8 +1048,8 @@ class PinnedKeyDir:
                     break
             search_only = tuple(_search_only(fd) for fd in fds)
         except BaseException:
-            for fd in fds:
-                os.close(fd)
+            with contextlib.suppress(OSError):  # the setup failure is raised
+                _close_all(fds)
             raise
         self.fds = tuple(fds)
         self.search_only = search_only
@@ -977,10 +1061,8 @@ class PinnedKeyDir:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        for fd in self.fds or ():
-            os.close(fd)
-        self.fds = None
-        self.search_only = ()
+        fds, self.fds, self.search_only = self.fds or (), None, ()
+        _close_all(fds)
 
     @property
     def dir_fd(self) -> int | None:
@@ -1484,17 +1566,20 @@ def _list_records(
 ) -> list[str]:
     """The names in ``directory`` (the open directory ``dir_fd``, where
     given); none where it is not there or may be searched but not listed
-    (``dir_fd`` opened ``search_only``), whose records are then read by
-    name. Any other failure raises ``ValueError``: a listing that fails
-    never hides a record."""
+    (``dir_fd`` opened ``search_only``, or by path a directory that denies
+    listing, read by path because it could not be opened), whose records
+    are then read by name. Any other failure raises ``ValueError``: a
+    listing that fails never hides a record, and a descriptor opened for
+    listing that is then denied (``EACCES``) is such a failure."""
     if dir_fd is not None and search_only:
         return []  # opened search-only: nothing to list
     try:
         return os.listdir(directory if dir_fd is None else dir_fd)
     except OSError as exc:
         # Matched by errno: EPERM (a PermissionError too) and ENOTDIR are
-        # failures, never an empty directory.
-        if exc.errno in (errno.ENOENT, errno.EACCES):
+        # failures, never an empty directory; so is any denial on a
+        # descriptor that was opened to be listed.
+        if dir_fd is None and exc.errno in (errno.ENOENT, errno.EACCES):
             return []
         raise ValueError(f"{directory} cannot be listed ({exc})") from exc
 

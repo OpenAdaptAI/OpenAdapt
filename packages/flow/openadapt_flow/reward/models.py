@@ -32,6 +32,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StrictStr,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -49,6 +50,9 @@ CERTIFICATE_FILE = "certificate.json"
 #: worker serving it signs with its demo key, never its own key. Absent means
 #: real; a marker on a real contract only moves it to the key nobody pins.
 SYNTHETIC_APP_FILE = "synthetic_app.json"
+#: The validation-context key :meth:`RewardBundle.load` passes its one read
+#: of :data:`SYNTHETIC_APP_FILE` under.
+_MARKER_CONTEXT = "synthetic_marker"
 #: ``environment_id`` of a synthetic reward bundle (``write_bundle``'s
 #: default). A contract naming it is about a synthetic app, marker or not.
 SYNTHETIC_ENVIRONMENT_ID = "environment_synthetic"
@@ -514,25 +518,37 @@ class RewardBundle(_Strict):
                     "certificate.json binds a different reward contract digest"
                 )
             _check_corpus_digest(contract, certificate, required, forbidden)
-        # Checked here too, so an invalid marker is a BundleError, never the
-        # ValidationError pydantic wraps the validator's refusal in.
-        _synthetic_marker_present(base / SYNTHETIC_APP_FILE)
-        return cls(
-            directory=base,
-            contract=contract,
-            required_effects=required,
-            forbidden_effects=forbidden,
-            oracle=oracle,
-            certificate=certificate,
+        # Read once, here, so an invalid marker is a BundleError, never the
+        # ValidationError pydantic wraps the validator's refusal in, and the
+        # bundle is classified by that one read, never a second one that
+        # could see another marker.
+        marker = _synthetic_marker_present(base / SYNTHETIC_APP_FILE)
+        return cls.model_validate(
+            {
+                "directory": base,
+                "contract": contract,
+                "required_effects": required,
+                "forbidden_effects": forbidden,
+                "oracle": oracle,
+                "certificate": certificate,
+            },
+            context={_MARKER_CONTEXT: marker},
         )
 
     @model_validator(mode="after")
-    def _about_a_synthetic_app(self) -> "RewardBundle":
-        # Here, not in load(): a bundle built with model_validate is classified
-        # the same way, so its worker can't sign with the ordinary key.
-        # The marker is checked whatever else says synthetic: one that is
-        # there but no regular file, or cannot be read, is refused.
-        marker = _synthetic_marker_present(Path(self.directory) / SYNTHETIC_APP_FILE)
+    def _about_a_synthetic_app(self, info: ValidationInfo) -> "RewardBundle":
+        # Here, not in load(): a bundle built directly or with model_validate
+        # is classified the same way, so its worker can't sign with the
+        # ordinary key. The marker is checked whatever else says synthetic:
+        # one that is there but no regular file, or cannot be read, is
+        # refused. load() passes the one read it made.
+        context = info.context if isinstance(info.context, dict) else {}
+        if _MARKER_CONTEXT in context:
+            marker = bool(context[_MARKER_CONTEXT])
+        else:
+            marker = _synthetic_marker_present(
+                Path(self.directory) / SYNTHETIC_APP_FILE
+            )
         if not self.synthetic_app and (
             marker or is_synthetic_environment_id(self.contract.environment_id)
         ):
@@ -653,11 +669,11 @@ def assert_no_forbidden_keys(payload: dict[str, Any]) -> None:
 
 def _synthetic_marker_present(marker: Path) -> bool:
     """Whether the bundle's :data:`SYNTHETIC_APP_FILE` is there: a regular
-    file, or a link to one. Only "no such file" means absent; a marker that
-    is there but is no regular file (a dangling link, a directory), or that
-    cannot be looked at (``ENOTDIR``, ``EIO``, ``EACCES``), raises
-    :class:`BundleError`, so unknown provenance never selects the worker's
-    ordinary key."""
+    file, or a link to one, that is opened and read. Only "no such file"
+    means absent; a marker that is there but is no regular file (a dangling
+    link, a directory), or that cannot be looked at or read (``ENOTDIR``,
+    ``EIO``, ``EACCES``, a mode-000 file), raises :class:`BundleError`, so
+    unknown provenance never selects the worker's ordinary key."""
     try:
         os.lstat(marker)
     except FileNotFoundError:
@@ -665,11 +681,19 @@ def _synthetic_marker_present(marker: Path) -> bool:
     except OSError as exc:
         raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
     try:
-        regular = stat.S_ISREG(os.stat(marker).st_mode)
+        # Non-blocking, so a FIFO put there is refused, never waited on.
+        fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as exc:
         raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
-    if not regular:
-        raise BundleError(f"synthetic marker is not a regular file: {marker}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BundleError(f"synthetic marker is not a regular file: {marker}")
+        while os.read(fd, 65536):
+            pass
+    except OSError as exc:
+        raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
+    finally:
+        os.close(fd)
     return True
 
 

@@ -393,7 +393,16 @@ def test_an_existing_seal_is_not_returned_over_a_demo_signed_receipt(home, tmp_p
 
     run = _run(tmp_path, "sealed-then-demo")
     seal_run(run, home=home)
-    assert receipt_after_run(run, synthetic=True)
+    # The receipt writer refuses a demo receipt beside this key's Seal ...
+    assert receipt_after_run(run, synthetic=True) == (
+        "receipt not written: sealed_elsewhere"
+    )
+    assert not (run / "receipt.json").exists()
+    # ... so one copied in (or left by an older version) is the case here.
+    demo = _run(tmp_path, "demo-twin")
+    assert receipt_after_run(demo, synthetic=True)
+    for name in ("receipt.json", "receipt.private.json"):
+        (run / name).write_bytes((demo / name).read_bytes())
     with pytest.raises(LocalSealError) as refused:
         seal_run(run, home=home)
     assert refused.value.code == "receipt_signed_elsewhere"
