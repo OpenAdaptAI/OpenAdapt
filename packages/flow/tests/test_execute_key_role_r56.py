@@ -84,11 +84,12 @@ def test_a_sealed_dir_swapped_in_after_the_open_refuses(
     swapped: list[bool] = []
 
     def swap_then_classify(path):  # type: ignore[no-untyped-def]
+        result = original(path)
         if Path(path) == real and not swapped:
             swapped.append(True)
             os.rename(run, moved)  # the plaintext run the handle holds
             os.rename(source, run)  # a sealed run at its name
-        return original(path)
+        return result
 
     monkeypatch.setattr(sealed_set, "is_sealed_path", swap_then_classify)
     before = sorted(os.listdir(source))
@@ -277,6 +278,27 @@ def test_an_original_alias_with_a_retargeted_parent_refuses(tmp_path):
         assert refused.value.code == "run_replaced"
     assert entered == []
     assert sorted(os.listdir(second / "run")) == ["report.json"]  # no lock
+
+
+@_POSIX
+def test_an_alias_retargeted_at_another_held_run_refuses(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    _plain_run(first)
+    other = _plain_run(second)
+    via = tmp_path / "via"
+    via.symlink_to(first, target_is_directory=True)
+    entered: list[Path] = []
+    with receipt_record.receipt_lock(via / "run"):
+        with receipt_record.receipt_lock(other):
+            via.unlink()
+            via.symlink_to(second, target_is_directory=True)
+            with pytest.raises(receipt_record.ReceiptRecordError) as refused:
+                with receipt_record.receipt_lock(via / "run") as inner:
+                    entered.append(inner)
+            assert refused.value.code == "run_replaced"
+    assert entered == []
 
 
 # 4. P1: an encrypted run's anchors are written and read in its sealed set.

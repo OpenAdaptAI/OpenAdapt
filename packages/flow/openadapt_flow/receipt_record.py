@@ -779,18 +779,20 @@ def _reentered(given: Path) -> Optional[list[Any]]:
         found: Optional[os.stat_result] = os.stat(given)
     except OSError:
         found = None
-    for entry in held.values():
-        if found is not None and _run_identity(entry[1], entry[2]) == (
-            found.st_dev,
-            found.st_ino,
-        ):
-            return entry
+    reached = None if found is None else (found.st_dev, found.st_ino)
     spelling = _spelling(given)
+    # A name a hold was taken by stays bound to that hold: reaching another
+    # run (another held one included) refuses, never re-enters it.
     for entry in held.values():
         if spelling in entry[4] or spelling == _spelling(entry[1]):
-            raise ReceiptRecordError(
-                "run_replaced", f"{given} is no longer the run directory locked"
-            )
+            if reached is None or _run_identity(entry[1], entry[2]) != reached:
+                raise ReceiptRecordError(
+                    "run_replaced", f"{given} is no longer the run directory locked"
+                )
+            return entry
+    for entry in held.values():
+        if reached is not None and _run_identity(entry[1], entry[2]) == reached:
+            return entry
     return None
 
 
