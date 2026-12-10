@@ -332,10 +332,11 @@ def is_synthetic_run_report(report_bytes: bytes) -> bool:
 def _manifest_entry(path: Path) -> bool:
     """Whether a manifest path holds an entry; raises :class:`ManifestUnreadable`
     for one that isn't a readable regular file (or link to one), or that
-    can't be looked at: only "no such file" means no manifest."""
+    can't be looked at: only "no such file" means no manifest (a run path
+    that is no directory, ``ENOTDIR``, is unreadable, never "no manifest")."""
     try:
         os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return False
     except OSError as exc:
         raise ManifestUnreadable(str(path)) from exc
@@ -355,11 +356,12 @@ LEGACY_SYNTHETIC_MARKER = ".synthetic_app"
 def _legacy_marker_present(marker: Path) -> bool:
     """Whether the legacy marker is there (any entry, a dangling link
     included). Only "no such file" means it is absent; a marker that can't
-    be looked at (``EIO``, ``EACCES``) raises :class:`ManifestUnreadable`,
-    so unknown provenance never falls through to the machine key."""
+    be looked at (``EIO``, ``EACCES``, or ``ENOTDIR`` under a run path that
+    is no directory) raises :class:`ManifestUnreadable`, so unknown
+    provenance never falls through to the machine key."""
     try:
         os.lstat(marker)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return False
     except OSError as exc:
         raise ManifestUnreadable(str(marker)) from exc

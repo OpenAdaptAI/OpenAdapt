@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -528,7 +529,7 @@ class RewardBundle(_Strict):
         # the same way, so its worker can't sign with the ordinary key.
         if not self.synthetic_app and (
             is_synthetic_environment_id(self.contract.environment_id)
-            or (Path(self.directory) / SYNTHETIC_APP_FILE).is_file()
+            or _synthetic_marker_present(Path(self.directory) / SYNTHETIC_APP_FILE)
         ):
             object.__setattr__(self, "synthetic_app", True)  # frozen model
         return self
@@ -643,6 +644,28 @@ def assert_no_forbidden_keys(payload: dict[str, Any]) -> None:
     if extra:
         names = ", ".join(sorted(extra))
         raise ValueError(f"reward receipt forbids extra/PHI keys: {names}")
+
+
+def _synthetic_marker_present(marker: Path) -> bool:
+    """Whether the bundle's :data:`SYNTHETIC_APP_FILE` is there: a regular
+    file, or a link to one. Only "no such file" means absent; a marker that
+    is there but is no regular file (a dangling link, a directory), or that
+    cannot be looked at (``ENOTDIR``, ``EIO``, ``EACCES``), raises
+    :class:`BundleError`, so unknown provenance never selects the worker's
+    ordinary key."""
+    try:
+        os.lstat(marker)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
+    try:
+        regular = stat.S_ISREG(os.stat(marker).st_mode)
+    except OSError as exc:
+        raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
+    if not regular:
+        raise BundleError(f"synthetic marker is not a regular file: {marker}")
+    return True
 
 
 def _read_json(path: Path) -> Any:
