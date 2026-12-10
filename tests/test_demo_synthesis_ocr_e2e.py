@@ -4998,3 +4998,74 @@ def test_a_table_showing_only_its_headers_beside_the_marker_ends_empty(
     pager = cls(kernel, item_anchor="doses", empty_anchor="none", fields={})
     assert pager.has_item() is True
     assert _ends_empty(pager) is False
+
+
+def test_a_screen_that_moves_on_while_first_read_is_sent_no_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R44: the screen's generation grows while it is first read,
+    # before any Back: it has left the document Back was meant for, so the
+    # document it shows now is sent no key at all.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", "darwin")
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    read = pager._screen_read
+    reads: list[str] = []
+
+    def reading() -> str:
+        got = read()
+        reads.append(got)
+        if len(reads) == 1:
+            screen.gen += 1
+        return got
+
+    pager._screen_read = reading  # type: ignore[method-assign]
+    pager.back()
+    assert screen.keys == []
+
+
+class _NativeBack(_FakeScreen):
+    """A screen with its own ``back``, told the document it is meant for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.backs: list[int | None] = []
+
+    def back(self, expected_generation: int | None = None) -> None:
+        self.backs.append(expected_generation)
+
+
+@pytest.mark.parametrize("moves", [False, True], ids=["held", "moved"])
+@pytest.mark.parametrize("kind", ["native", "win32", "unnamed"])
+def test_every_back_is_meant_for_the_document_first_shown(
+    monkeypatch: pytest.MonkeyPatch, kind: str, moves: bool
+) -> None:
+    # Codex R44: each way Back goes (the screen's own back(), the key of
+    # the platform it names, the keys of the platform it runs on) carries
+    # the generation asked before anything else is looked at, and is sent
+    # nothing once the screen has moved on while its step looked for an
+    # error message.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen: _FakeScreen = _NativeBack() if kind == "native" else _FakeScreen()
+    if kind == "win32":
+        screen.platform = "win32"  # type: ignore[attr-defined]
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", "win32")
+    check = kernel.error_banner_visible
+
+    def checking(*args: Any, **kwargs: Any) -> bool:
+        got = check(*args, **kwargs)
+        if moves:
+            screen.gen += 1
+        return got
+
+    kernel.error_banner_visible = checking  # type: ignore[method-assign]
+    _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
+    if kind == "native":
+        assert screen.backs == ([] if moves else [1])  # type: ignore[attr-defined]
+    else:
+        assert screen.keys == ([] if moves else ["Alt+ArrowLeft"])

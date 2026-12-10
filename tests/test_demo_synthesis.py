@@ -3562,6 +3562,45 @@ def test_a_selector_is_split_into_parts_as_playwright_splits_it(
     assert _selector_text(selector) == says
 
 
+@pytest.mark.parametrize(
+    ("selector", "parts", "says"),
+    [
+        ("*text=No rows", [("text", "No rows", True)], ["contains", "No rows", ""]),
+        (
+            "main >> *css=p >> text=No rows",
+            [("css", "main", False), ("css", "p", True), ("text", "No rows", False)],
+            ["contains", "No rows", ""],
+        ),
+        (
+            "main >> text=No rows >> nth=0",
+            [("css", "main", False), ("text", "No rows", False), ("nth", "0", False)],
+            ["contains", "No rows", ""],
+        ),
+        (
+            'role=main >> text="No rows" >> nth=-1 >> visible=true',
+            [
+                ("role", "main", False),
+                ("text", '"No rows"', False),
+                ("nth", "-1", False),
+                ("visible", "true", False),
+            ],
+            ["runs", "No rows", ""],
+        ),
+    ],
+    ids=["capture", "capture-mid", "nth", "nth-visible"],
+)
+def test_a_text_query_is_read_past_capture_and_trailing_filters(
+    selector: str, parts: list[tuple[str, str, bool]], says: list[str]
+) -> None:
+    # Codex R44: Playwright strips a capture "*" off an engine's name, and
+    # what a chain's matched element must say is its text query's, past
+    # the nth= and visible=true filters after it.
+    from openadapt.demo_synthesis import _selector_parts, _selector_text
+
+    assert [(p[0], p[1], p[3]) for p in _selector_parts(selector)] == parts
+    assert _selector_text(selector) == says
+
+
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
     # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
     # the ops': its name is screen text, shifted with the record's ID, while

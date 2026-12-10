@@ -2293,29 +2293,30 @@ class _PixelListDetailPager(_PixelPager):
         (``back()``), else the Back keys of the platform the screen shows.
         One that says none (a remote or simulated Windows screen driven
         from a Mac) is sent ``Alt+Left`` first, and only from a Mac, the
-        screen still on the document it showed (``generation()``: one it
-        left has gone back, whatever the page it lands on reads) and still
-        reading as it did (:meth:`_screen_read`: one pixel that flickered
-        meanwhile is no Back), ``Cmd+[`` after; the document asked after
-        that read too (one left while it was read has gone back), and again
-        right before each key is sent (:meth:`_press_on`)."""
+        screen still on the document it showed and still reading as it did
+        (:meth:`_screen_read`: one pixel that flickered meanwhile is no
+        Back), ``Cmd+[`` after. Every Back is meant for the document the
+        screen showed (``generation()``) when asked before anything else is
+        looked at, and is sent only while it still shows it, asked again
+        right before it is sent (:meth:`_back_on`): one left meanwhile has
+        gone back, whatever the page it lands on reads."""
         back = self.a.get("back_anchor")
         if back:
             self.k._step(lambda: self.k._click_anchor(back), settle=True)
             return
         screen = self.k.screen
-        go = getattr(screen, "back", None)
-        if callable(go):
-            self.k._step(go, settle=True)
+        asked = getattr(screen, "generation", None)
+        shown: int | None = asked() if callable(asked) else None
+        if callable(getattr(screen, "back", None)):
+            self.k._step(lambda: self._back_on(shown), settle=True)
             return
         said = _screen_platform(screen)
         if said is not None:
             key = _BACK_KEYS[said]
-            self.k._step(lambda: screen.press(key), settle=True)
+            self.k._step(lambda: self._back_on(shown, key), settle=True)
             return
         before = self._screen_read()
-        shown = screen.generation()
-        self.k._step(lambda: self._press_on(shown, _BACK_KEYS["other"]), settle=True)
+        self.k._step(lambda: self._back_on(shown, _BACK_KEYS["other"]), settle=True)
         if sys.platform != "darwin" or screen.generation() != shown:
             return
         same = self._screen_read() == before
@@ -2323,24 +2324,28 @@ class _PixelListDetailPager(_PixelPager):
         # has gone back, whatever it reads.
         if same and screen.generation() == shown:
             self.k._step(
-                lambda: self._press_on(shown, _BACK_KEYS["darwin"]), settle=True
+                lambda: self._back_on(shown, _BACK_KEYS["darwin"]), settle=True
             )
 
-    def _press_on(self, shown: int, key: str) -> None:
-        """Press Back ``key`` only while the screen still shows document
-        ``shown`` (its ``generation()``), asked right before the key is
-        sent, after every look the step takes first (an error message, a
-        dialog): a document left meanwhile has gone back, and is sent
-        nothing. A screen whose ``press`` takes ``expected_generation``
+    def _back_on(self, shown: int | None, key: str | None = None) -> None:
+        """Go back (the screen's ``back()``, or Back ``key`` pressed) only
+        while the screen still shows document ``shown`` (its
+        ``generation()``), asked right before it is sent, after every look
+        the step takes first (an error message, a dialog): a document left
+        meanwhile has gone back, and is sent nothing. A screen whose
+        ``back`` or ``press`` takes ``expected_generation``
         (:class:`PlaywrightPixelScreen`) gets it, to check as late as it
-        can."""
+        can. ``shown`` None: a screen that tells no document."""
         screen = self.k.screen
-        if screen.generation() != shown:
+        if shown is not None and screen.generation() != shown:
             return
-        if _takes_generation(screen, "press"):
-            screen.press(key, expected_generation=shown)  # type: ignore[call-arg]
+        name = "back" if key is None else "press"
+        send = getattr(screen, name)
+        args = () if key is None else (key,)
+        if shown is not None and _takes_generation(screen, name):
+            send(*args, expected_generation=shown)
         else:
-            screen.press(key)
+            send(*args)
 
     def _screen_read(self) -> str:
         """Digest of the words the whole screen reads, row by row: what a
