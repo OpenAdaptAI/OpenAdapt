@@ -14385,6 +14385,404 @@ def test_a_size_container_keeps_a_column_spanner_from_spanning(
         context.close()
 
 
+# --- Codex R56: files and labels in the last look, closed roots attached ----
+# --- after the mark, both axes of a hard wrap, light text in pieces, roles, --
+# --- escaped functions and joined attribute tokens, released objects, and ---
+# --- forms written once per row ---------------------------------------------
+
+
+def test_a_file_swapped_right_before_the_last_look_is_another_row(env: Env) -> None:
+    # Codex R56: two 1-byte files, A and B, of one name, size, type and
+    # time: the list's digest told them apart, but the last look compared
+    # the row without what its files hold, and the row swapped A for B
+    # right before it opened. Each file's key holds what it holds.
+    fields = '<input type="file" name="up">'
+    context, pager, sent = _r53_form_pager(
+        env, fields, "0", _R53_FILE + "window.onload = () => put('A');"
+    )
+    try:
+        page = pager.k.page
+        page.wait_for_function("document.getElementById('f').elements.up.files.length")
+        _r55_change_after_aim(pager.k, "put('B')")
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert sent == [] and page.url == "https://review.example/"
+        assert page.evaluate("f.elements.up.files[0].text()") == "B"
+    finally:
+        context.close()
+
+
+def test_a_closed_root_button_whose_before_text_turns_is_not_pressed(
+    env: Env,
+) -> None:
+    # Codex R56: a button in a closed shadow root labelled by its ::before
+    # ("Open") turned "Preview" after the hit check: its innerText is ""
+    # both times, and the last look pressed it. The label held is the
+    # whole one aimed at, generated text too.
+    button = (
+        '<button class="b"></button><style>.b::before { content: "Open" }'
+        ' .b.p::before { content: "Preview" }</style>'
+    )
+    site = _closed_button_site(
+        "window.rerender = () => root.firstChild.classList.add('p');", button
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        _r55_change_after_aim(kernel, "window.rerender()")
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+def _r56_late_closed_root_site() -> str:
+    """:func:`_r54_slotted_form_site` with a form-associated element, its
+    host's shadow root (closed) and the slot's formdata listener attached
+    only by ``window.attach()``."""
+    site = _r54_slotted_form_site(True)
+    attach = (
+        "const root = document.getElementById('host').attachShadow({mode: 'open'});"
+    )
+    heard = " window.fd++; e.formData.set('record', 'B'); });"
+    assert site.count(attach) == 1 and site.count(heard) == 1
+    site = site.replace(
+        attach,
+        "window.attach = () => { if (window.root) return;"
+        " const root = window.root ="
+        " document.getElementById('host').attachShadow({mode: 'closed'});",
+    )
+    return site.replace(heard, heard + " };")
+
+
+@pytest.mark.parametrize("when", ["after-the-mark", "before-the-last-look"])
+def test_a_closed_root_attached_to_a_host_after_the_mark_is_heard(
+    env: Env, when: str
+) -> None:
+    # Codex R56: a host already on the page took a closed shadow root, its
+    # slot hearing formdata, after _mark_formdata_heard(): the check walked
+    # the closed roots found at the mark and built the payload, running the
+    # listener. A root DevTools pushes since the mark marks again first.
+    context, pager = _view_detail_pager(env, _r56_late_closed_root_site())
+    sent: list[str] = []
+
+    def detail(route: Any) -> None:
+        sent.append(route.request.url)
+        route.fulfill(content_type="text/html", body="<p>detail</p>")
+
+    context.route("https://review.example/detail**", detail)
+    try:
+        kernel = pager.k
+        page = kernel.page
+        if when == "after-the-mark":
+            marking = kernel._mark_formdata_heard
+
+            def mark() -> bool:
+                heard = marking()
+                page.evaluate("window.attach()")
+                return heard
+
+            kernel._mark_formdata_heard = mark  # type: ignore[method-assign]
+        else:
+            _r55_change_after_aim(kernel, "window.attach()")
+        count, digest = pager.list_snapshot()
+        assert count == 3
+        assert page.evaluate("window.fd") == 0
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("[window.fd, !!window.root]") == [0, True]
+        assert sent == []
+    finally:
+        context.close()
+
+
+def test_a_vertical_hard_wrapped_textarea_padded_on_hover_is_another_row(
+    env: Env,
+) -> None:
+    # Codex R56: a 150x150 vertical-rl wrap="hard" textarea whose top
+    # padding turned 0 to 50px on hover: its lines run down it, and
+    # Chromium sent lines of 10 where it had sent 15, its fingerprint
+    # unchanged. Both axes of its box are read.
+    fields = (
+        '<textarea name="record" wrap="hard" style="writing-mode:vertical-rl;'
+        "width:150px;height:150px;box-sizing:border-box;padding:0;border:0;"
+        'font:16px monospace">' + "x" * 58 + "</textarea>"
+    )
+    context, pager, sent = _r53_form_pager(
+        env, fields, "f.elements.record.style.paddingTop = '50px'"
+    )
+    try:
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert sent == []
+    finally:
+        context.close()
+
+
+def test_a_light_text_marker_reads_a_contents_wrapper_s_text_in_pieces(
+    env: Env,
+) -> None:
+    # Codex R56 (Playwright 1.44): one slotted display: contents span holds
+    # "No" and "rows" as two flex items, shadow "pending" painted between
+    # them: the span was placed by its first box, one piece, and
+    # text:light=No rows ended the list. Each text node is placed by its
+    # own box.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    marker = "text:light=No rows"
+    site = _r54_light_site(
+        '<span style="display:contents"><span style="order:0">No </span>'
+        '<span style="order:2">rows</span></span>',
+        '<div style="display:flex;gap:4px"><slot></slot>'
+        '<span style="order:1">pending</span></div>',
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        if "text:light" not in ds._PW_REFUSED_ENGINES:
+            found = pager.k.page.locator(marker)
+            assert found.count() == 1 and found.is_visible()
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        '<fieldset id="t" aria-disabled="true"><legend>L</legend>Open</fieldset>',
+        '<details id="t" aria-disabled="true"><summary>S</summary></details>',
+        '<select><optgroup id="t" label="G" aria-disabled="true">'
+        "<option>A</option></optgroup></select>",
+        '<hr id="t" aria-disabled="true">',
+        '<table><tr id="t" aria-disabled="true"><td>x</td></tr></table>',
+        '<table role="grid"><tr><td id="t" aria-disabled="true">x</td></tr></table>',
+        '<table><tr><td id="t" aria-disabled="true">x</td></tr></table>',
+        '<table><tr><th id="t" scope="col" aria-disabled="true">x</th></tr></table>',
+        '<button id="t" role="foo" aria-disabled="true">x</button>',
+        '<div id="t" role="foo" aria-disabled="true">x</div>',
+        '<div id="t" role="foo button" aria-disabled="true">x</div>',
+        '<a id="t" aria-disabled="true">x</a>',
+        '<input id="t" type="hidden" aria-disabled="true">',
+        '<input id="t" type="range" aria-disabled="true">',
+        '<span id="t" role="none" aria-disabled="true">x</span>',
+    ],
+)
+def test_the_enabled_wait_reads_aria_disabled_by_playwright_s_roles(
+    env: Env, element: str
+) -> None:
+    # Codex R56: <fieldset aria-disabled="true"> is disabled to Playwright
+    # (its role is group); the enabled wait took only native controls and
+    # links by tag, and returned. Roles are read as Playwright reads them.
+    from openadapt.demo_synthesis import _ENABLED_JS
+
+    site = f'<!doctype html><html><body><h1 id="header">H</h1>{element}</body></html>'
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        handle = kernel.page.query_selector("#t")
+        assert handle is not None
+        assert handle.evaluate(_ENABLED_JS) is kernel.page.locator("#t").is_enabled()
+    finally:
+        context.close()
+
+
+def test_the_enabled_wait_waits_on_an_aria_disabled_fieldset(env: Env) -> None:
+    site = (
+        '<!doctype html><html><body><h1 id="header">H</h1><fieldset id="t"'
+        ' aria-disabled="true"><legend>L</legend>Open</fieldset></body></html>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        kernel.timeout_ms = 300
+        handle = kernel.page.query_selector("#t")
+        with pytest.raises(sync_api.TimeoutError):
+            kernel._wait_ready(handle)
+        kernel.page.evaluate("t.removeAttribute('aria-disabled')")
+        kernel._wait_ready(handle)
+    finally:
+        context.close()
+
+
+_R56_CODE_SITE = _R55_FLAG_SITE.replace('id="flag"', 'id="flag" data-code="id12"')
+
+
+def test_an_escaped_is_holding_a_comment_playwright_rejects_is_refused(
+    env: Env,
+) -> None:
+    # Codex R56: ":\69s(#/**/flag)" is :is() spelled with an escape, a lone
+    # "#" before the comment: Playwright rejects it, and the pager read it
+    # as an empty marker. A function's name is read with its escapes.
+    marker = r":\69s(#/**/flag)"
+    context, pager = _r51_list_pager(env, _R56_CODE_SITE, "#list .item", marker)
+    try:
+        with pytest.raises(sync_api.Error):
+            pager.k.page.locator(marker).count()
+        with pytest.raises(Escalation) as exc:
+            pager.empty_without_items()
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["[data-code=id/**/12]", "[data-code=i/**/d12]", "#flag[data-code=id/**/12]"],
+)
+def test_a_comment_inside_an_attribute_selector_joins_its_tokens(
+    env: Env, marker: str
+) -> None:
+    # Codex R56: Playwright matches [data-code=id/**/12] against
+    # data-code="id12" (tokens in [...] are joined), and the pager halted.
+    from openadapt.demo_synthesis import _css_uncommented
+
+    context, pager = _r51_list_pager(env, _R56_CODE_SITE, "#list .item", marker)
+    try:
+        assert pager.k.page.locator(marker).count() == 1
+        assert pager.empty_without_items() is True
+        assert _css_uncommented(marker) == marker.replace("/**/", "")
+    finally:
+        context.close()
+
+
+def _r56_injected_failures(kernel: Any) -> tuple[Any, list[str]]:
+    """Every ``Runtime.callFunctionOn`` through the kernel's DevTools
+    session fails; the real ``send`` and each remote object id handed back
+    before it."""
+    devtools = kernel._devtools()
+    real = devtools.send
+    ids: list[str] = []
+
+    def send(method: str, params: Any = None) -> Any:
+        if method == "Runtime.callFunctionOn":
+            raise sync_api.Error("injected failure")
+        got = real(method, params)
+        for key in ("object", "result"):
+            found = got.get(key) if isinstance(got, dict) else None
+            if isinstance(found, dict) and found.get("objectId"):
+                ids.append(found["objectId"])
+        return got
+
+    devtools.send = send
+    return real, ids
+
+
+def _r56_live(real: Any, ids: list[str]) -> int:
+    """How many of ``ids`` DevTools still holds."""
+    live = 0
+    for object_id in ids:
+        try:
+            real("Runtime.getProperties", {"objectId": object_id})
+        except sync_api.Error:
+            continue
+        live += 1
+    return live
+
+
+@pytest.mark.parametrize("call", ["hold", "formdata", "closed-hidden"])
+def test_a_failed_devtools_call_leaves_no_remote_object_held(
+    env: Env, call: str
+) -> None:
+    # Codex R56: a Runtime.callFunctionOn failure after DevTools had handed
+    # back remote objects left 3 of them held, in _hold_hit and
+    # _mark_formdata_heard. Every object is let go however the call ends.
+    site = _closed_button_site("", "<button>Open</button><slot></slot>")
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        devtools = kernel._devtools()
+        root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
+        stack, button = [root], None
+        while stack:
+            node = stack.pop()
+            if node.get("localName") == "button":
+                button = node["backendNodeId"]
+            stack.extend(node.get("children", []) + node.get("shadowRoots", []))
+        assert button is not None
+        real, ids = _r56_injected_failures(kernel)
+        with pytest.raises(Escalation) as exc:
+            if call == "hold":
+                kernel._hold_hit((button,), 10.0, 10.0)
+            elif call == "formdata":
+                kernel._mark_formdata_heard()
+            else:
+                kernel._mark_closed_hidden()
+        assert exc.value.code == "STALE_PAGE"
+        assert ids
+        assert _r56_live(real, ids) == 0
+    finally:
+        context.close()
+
+
+def _r56_row_identity_length(env: Env, fields: int) -> tuple[int, list[str]]:
+    """The length of what the one submit row of a form of ``fields``
+    hidden controls, all inside the row, is (:func:`_row_identity`), and
+    what opening it sent."""
+    hidden = "".join(
+        f'<input type="hidden" name="h{i}" value="{i}">' for i in range(fields)
+    )
+    site = _r51_form_site("", "0").replace("View detail 0", "View detail 0" + hidden)
+    context, pager = _view_detail_pager(env, site)
+    sent: list[str] = []
+
+    def detail(route: Any) -> None:
+        sent.append(route.request.url)
+        route.fulfill(content_type="text/html", body="<p>detail</p>")
+
+    context.route("https://review.example/detail**", detail)
+    try:
+        _rows, digest = pager._rows(pressing=0)
+        length = len(pager._pressing)
+        pager.open_item(0, digest)
+        return length, sent
+    finally:
+        context.close()
+
+
+def test_a_row_of_many_fields_of_one_form_writes_that_form_once(env: Env) -> None:
+    # Codex R56: one row of 100, 200 and 400 hidden fields of one form read
+    # as 933 KB, 3.7 MB and 15 MB: the form was written out once per field.
+    # It is written once per row; the row read alone in the last look still
+    # compares equal (it opens).
+    lengths = []
+    for fields in (100, 200, 400):
+        length, sent = _r56_row_identity_length(env, fields)
+        assert len(sent) == 1 and "row=0" in sent[0]
+        lengths.append(length)
+    assert lengths[2] < 100_000, lengths
+    assert lengths[2] < 5 * lengths[0], lengths
+
+
+def test_a_row_identity_names_its_forms_by_the_order_it_meets_them() -> None:
+    from openadapt.demo_synthesis import _row_identity
+
+    form_a, form_b = ["/a", "A"], ["/b", "B"]
+    row = [["button", [[".form", 3], ["id", "x"]]], ["input", [[".form", 1]]]]
+    alone = [["button", [[".form", 0], ["id", "x"]]], ["input", [[".form", 1]]]]
+    assert _row_identity(row, [[], form_b, [], form_a]) == _row_identity(
+        alone, [form_a, form_b]
+    )
+    assert _row_identity(row, [[], form_b, [], form_a]) != _row_identity(
+        alone, [form_b, form_a]
+    )
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

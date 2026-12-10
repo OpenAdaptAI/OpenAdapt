@@ -3201,6 +3201,12 @@ class PlaywrightAnchorKernel:
         #: The DevTools session on :attr:`page` (:meth:`_devtools`), and the
         #: page it is on.
         self._devtools_on: tuple[Any, Any] = (None, None)
+        #: How many shadow roots DevTools has pushed (attached to an element
+        #: already on the page, closed ones too) or popped, or documents it
+        #: replaced, and that count when :meth:`_mark_formdata_heard` last
+        #: found the closed roots: unequal, the roots it found are stale.
+        self._roots_pushed = 0
+        self._roots_marked = -1
         #: Whether the element DevTools hit where the press is aimed, inside
         #: a closed shadow root, is held for the last look (:meth:`_hold_hit`).
         self._held = False
@@ -3930,21 +3936,20 @@ class PlaywrightAnchorKernel:
         devtools = self._devtools()
         if devtools is None or not isinstance(node, tuple):
             return False
-        group = "openadapt-hold"
         try:
-            found = devtools.send(
-                "DOM.resolveNode", {"backendNodeId": node[0], "objectGroup": group}
-            )
-            held = devtools.send(
-                "Runtime.callFunctionOn",
-                {
-                    "objectId": found["object"]["objectId"],
-                    "functionDeclaration": _HOLD_HIT_JS,
-                    "arguments": [{"value": x}, {"value": y}],
-                    "returnByValue": True,
-                },
-            )["result"]["value"]
-            devtools.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+            with _object_group(devtools, "openadapt-hold") as group:
+                found = devtools.send(
+                    "DOM.resolveNode", {"backendNodeId": node[0], "objectGroup": group}
+                )
+                held = devtools.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": found["object"]["objectId"],
+                        "functionDeclaration": _HOLD_HIT_JS,
+                        "arguments": [{"value": x}, {"value": y}],
+                        "returnByValue": True,
+                    },
+                )["result"]["value"]
         except (PlaywrightError, KeyError, TypeError):
             raise Escalation(
                 "STALE_PAGE", "the element hit in a closed shadow root cannot be held"
@@ -4020,8 +4025,59 @@ class PlaywrightAnchorKernel:
                 session = self.page.context.new_cdp_session(self.page)
             except (PlaywrightError, AttributeError):
                 session = None
+            self._roots_pushed += 1
+            if session is not None:
+                # A shadow root attached to an element DevTools already
+                # sent (every one, after DOM.getDocument), closed or not:
+                # a root the page's scripts never see, through whose slot
+                # a form's formdata event may now pass.
+                for event in (
+                    "DOM.shadowRootPushed",
+                    "DOM.shadowRootPopped",
+                    "DOM.documentUpdated",
+                ):
+                    session.on(event, self._root_pushed)
             self._devtools_on = (session, self.page)
         return session
+
+    def _root_pushed(self, _event: Any = None) -> None:
+        self._roots_pushed += 1
+
+    def _roots_unmoved(self) -> bool:
+        """Whether no shadow root was pushed since :meth:`_mark_formdata_heard`
+        last found the closed ones, every event DevTools sent before a
+        question to it in (``STALE_PAGE`` where it does not answer)."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        devtools = self._devtools()
+        if devtools is None:
+            return False
+        try:
+            devtools.send("Runtime.evaluate", {"expression": "0"})
+        except PlaywrightError:
+            raise Escalation(
+                "STALE_PAGE", "the page's form listeners could not be read"
+            ) from None
+        return self._roots_pushed == self._roots_marked
+
+    def _heard_fresh(self, heard: bool | None) -> bool | None:
+        """``heard`` (:meth:`_mark_formdata_heard`'s answer, None when not
+        asked), marked again first when a shadow root was pushed since the
+        mark (:meth:`_roots_unmoved`): a closed root attached since to an
+        element already on the page, which the page's scripts never see,
+        its slot hearing formdata, is found before any payload is built."""
+        if heard is not True or self._roots_unmoved():
+            return heard
+        return self._mark_formdata_heard()
+
+    def _heard_held(self, heard: bool | None) -> None:
+        """After a look read with ``heard`` true: ``STALE_PAGE`` when a
+        shadow root was pushed while it read, its check of the page's
+        formdata listeners possibly blind to it."""
+        if heard is True and not self._roots_unmoved():
+            raise Escalation(
+                "STALE_PAGE", "the page's shadow roots changed as its forms were read"
+            )
 
     def _mark_closed_hidden(self) -> None:
         """Mark, for the next read (:data:`_LOOK_JS`'s ``closedHidden``),
@@ -4067,17 +4123,18 @@ class PlaywrightAnchorKernel:
                     )
                 stack.extend((child, closed) for child in node.get("children", []))
             for key in slots:
-                found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
-                object_id = found["object"]["objectId"]
-                devtools.send(
-                    "Runtime.callFunctionOn",
-                    {
-                        "objectId": object_id,
-                        "functionDeclaration": _CLOSED_SLOT_HIDDEN_JS,
-                        "returnByValue": True,
-                    },
-                )
-                devtools.send("Runtime.releaseObject", {"objectId": object_id})
+                with _object_group(devtools, "openadapt-closed-hidden") as group:
+                    found = devtools.send(
+                        "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
+                    )
+                    devtools.send(
+                        "Runtime.callFunctionOn",
+                        {
+                            "objectId": found["object"]["objectId"],
+                            "functionDeclaration": _CLOSED_SLOT_HIDDEN_JS,
+                            "returnByValue": True,
+                        },
+                    )
         except unanswered:
             raise Escalation(
                 "STALE_PAGE", "the page's closed shadow roots could not be read"
@@ -4103,7 +4160,6 @@ class PlaywrightAnchorKernel:
         devtools = self._devtools()
         if devtools is None:
             return False
-        group = "openadapt-formdata"
         # The console's getEventListeners, and every element on the page
         # (open shadow roots too), taken before DevTools finds the closed
         # roots: an element put in after, and the closed root it may hold,
@@ -4124,49 +4180,52 @@ class PlaywrightAnchorKernel:
 })()"""
         )
         try:
-            found = devtools.send(
-                "Runtime.evaluate",
-                {
-                    "expression": kit,
-                    "includeCommandLineAPI": True,
-                    "objectGroup": group,
-                },
-            )
-            if "exceptionDetails" in found:
-                raise KeyError("getEventListeners")
-            # Every closed shadow root in the page's own document (a frame's
-            # forms are never a list's), each as an object the page's
-            # scripts are never given.
-            root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
-                "root"
-            ]
-            closed: list[int] = []
-            stack = [root]
-            while stack:
-                node = stack.pop()
-                for shadow in node.get("shadowRoots", []):
-                    if shadow.get("shadowRootType") == "closed":
-                        closed.append(shadow["backendNodeId"])
-                    stack.append(shadow)
-                stack.extend(node.get("children", []))
-            roots = [
-                devtools.send(
-                    "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
-                )["object"]["objectId"]
-                for key in closed
-            ]
-            made = devtools.send(
-                "Runtime.callFunctionOn",
-                {
-                    "objectId": found["result"]["objectId"],
-                    "functionDeclaration": _FORMDATA_HEARS_JS,
-                    "arguments": [{"objectId": r} for r in roots],
-                    "objectGroup": group,
-                },
-            )
-            if "exceptionDetails" in made:
-                raise KeyError("formdata")
-            devtools.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+            with _object_group(devtools, "openadapt-formdata") as group:
+                found = devtools.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": kit,
+                        "includeCommandLineAPI": True,
+                        "objectGroup": group,
+                    },
+                )
+                if "exceptionDetails" in found:
+                    raise KeyError("getEventListeners")
+                # Every closed shadow root in the page's own document (a
+                # frame's forms are never a list's), each as an object the
+                # page's scripts are never given.
+                root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
+                    "root"
+                ]
+                # The closed roots found here are stale once DevTools pushes
+                # another after this answer (_heard_fresh).
+                self._roots_marked = self._roots_pushed
+                closed: list[int] = []
+                stack = [root]
+                while stack:
+                    node = stack.pop()
+                    for shadow in node.get("shadowRoots", []):
+                        if shadow.get("shadowRootType") == "closed":
+                            closed.append(shadow["backendNodeId"])
+                        stack.append(shadow)
+                    stack.extend(node.get("children", []))
+                roots = [
+                    devtools.send(
+                        "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
+                    )["object"]["objectId"]
+                    for key in closed
+                ]
+                made = devtools.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": found["result"]["objectId"],
+                        "functionDeclaration": _FORMDATA_HEARS_JS,
+                        "arguments": [{"objectId": r} for r in roots],
+                        "objectGroup": group,
+                    },
+                )
+                if "exceptionDetails" in made:
+                    raise KeyError("formdata")
         except (PlaywrightError, KeyError, TypeError):
             raise Escalation(
                 "STALE_PAGE", "the page's form listeners could not be read"
@@ -4440,6 +4499,10 @@ class PlaywrightAnchorKernel:
         aim = [hit, chain, row, x, y, px, py, offsets, controls]
         heard = self._devtools() is not None
         whole = identity is not None
+        if whole and heard and self._roots_marked >= 0:
+            # A closed root attached since the list was read, its slot
+            # hearing formdata, is found before the row's payload is built.
+            heard = self._heard_fresh(heard) is True
         ok, text, shown, now = handle.evaluate(
             _LAST_LOOK_JS,
             [aim, row, header[0] if header else None, heard, whole, self._held],
@@ -5361,12 +5424,14 @@ _PW_QUERY_JS = (
   // CSS with its comments taken out (outside its strings), as Playwright's
   // parser reads them: no token, the tokens on either side joined
   // ("./**/flag" and ".fl/**/ag" are ".flag"), a hex escape just before
-  // one ended there. One left open, or one Playwright cannot read across
-  // (a name or escape before it, a digit or a function after it:
-  // ".fl/**/1", ":has-te/**/xt(...)"), is refused; so, where Playwright
-  // reads a selector (not in [...] or a function the browser reads, as
-  // :nth-child()), is one after a lone "#" ("#/**/flag": no name follows
-  // the "#") or before a number (".f/**/-1", ".flag/**/.5").
+  // one ended there. One left open is refused; so, where Playwright reads
+  // a selector (not in [...] or a function the browser reads, as
+  // :nth-child(), whose tokens it joins: "[data-code=id/**/12]" is
+  // "[data-code=id12]"; ":\69s(" names :is), is one it cannot read
+  // across: a name or escape before it and a digit or a function after
+  // it (".fl/**/1", ":has-te/**/xt(...)"), a lone "#" before it
+  // ("#/**/flag": no name follows the "#") or a number after it
+  // (".f/**/-1", ".flag/**/.5").
   const pqUncomment = src => {
     let out = '', last = '', quote = null;
     const reads = [];
@@ -5385,20 +5450,25 @@ _PW_QUERY_JS = (
       } else if (c === '[') {
         reads.push(false);
       } else if (c === '(') {
-        const name = /:([-\w]+)$/.exec(out.slice(-40));
-        const own = name && name[1].toLowerCase();
-        reads.push(!!own && (PQ_OWN.has(own) || PQ_NOT_HERE.has(own)));
+        // The function named just before, its escapes decoded (":\69s(" is
+        // ":is("), as Playwright's parser names it.
+        const at = out.lastIndexOf(':');
+        const [own, after] = at < 0 ? ['', -1] : pseudoAt(out, at);
+        reads.push(after === out.length && (PQ_OWN.has(own) || PQ_NOT_HERE.has(own)));
       } else if ((c === ')' || c === ']') && reads.length) {
         reads.pop();
       } else if (c === '/' && src[i + 1] === '*') {
         const close = src.indexOf('*/', i + 2);
         if (close === -1) throw pqNo('unclosed comment');
         i = close + 2;
+        // Inside [...] or a function the browser reads, tokens are copied
+        // as they come, joined across it ("[data-code=id/**/12]" is
+        // "[data-code=id12]"); only where Playwright reads a selector
+        // does it fail to read across one.
         const named = last[0] === '\\' || /^[-\w\u0080-\uffff]$/.test(last);
-        if (named && /^([0-9]|[-\w\u0080-\uffff\\]*\()/.test(src.slice(i))) {
-          throw pqNo('a comment Playwright cannot read across');
-        }
-        if (reads.every(Boolean) && (last === '#' || /^[+-]?\.?[0-9]/.test(src.slice(i)))) {
+        if (reads.every(Boolean) && ((named
+            && /^([0-9]|[-\w\u0080-\uffff\\]*\()/.test(src.slice(i)))
+            || last === '#' || /^[+-]?\.?[0-9]/.test(src.slice(i)))) {
           throw pqNo('a comment Playwright cannot read across');
         }
         if (/^\\[0-9a-fA-F]{1,6}$/.test(last) && !out.endsWith(last + ' ')) out += ' ';
@@ -7215,13 +7285,15 @@ def _css_uncommented(css: str) -> str | None:
     on either side of it are joined (``./**/flag``, ``.fl/**/ag`` and
     ``.flag/**/.end`` are ``.flag`` and ``.flag.end``; ``.flag /**/ .end``
     keeps its spaces). A hex escape just before one is ended there
-    (``\\66/**/lag`` is ``f`` then ``lag``). None for one left open, or
-    one Playwright's parser cannot read across: a name or escape before it
-    and a digit or a function after it (``.fl/**/1``,
-    ``:has-te/**/xt(...)``); and, where it reads a selector (not inside
-    ``[...]`` or the arguments of a function the browser reads, such as
-    ``:nth-child()``), a lone ``#`` before it (``#/**/flag``: no name
-    follows the ``#``) or a number after it (``.f/**/-1``, ``.flag/**/.5``)."""
+    (``\\66/**/lag`` is ``f`` then ``lag``). None for one left open, or,
+    where Playwright's parser reads a selector (not inside ``[...]`` or the
+    arguments of a function the browser reads, such as ``:nth-child()``,
+    whose tokens it copies joined: ``[data-code=id/**/12]`` is
+    ``[data-code=id12]``; a function named with escapes, ``:\\69s(``, is
+    ``:is(``), one it cannot read across: a name or escape before it and a
+    digit or a function after it (``.fl/**/1``, ``:has-te/**/xt(...)``), a
+    lone ``#`` before it (``#/**/flag``: no name follows the ``#``) or a
+    number after it (``.f/**/-1``, ``.flag/**/.5``)."""
     hex_escape = re.compile(r"\\[0-9a-fA-F]{1,6}")
     number = re.compile(r"[+-]?\.?[0-9]")
     out: list[str] = []
@@ -7248,8 +7320,12 @@ def _css_uncommented(css: str) -> str | None:
         elif c == "[":
             reads.append(False)
         elif c == "(":
-            name = re.search(r":([-\w]+)$", "".join(out[-40:]))
-            reads.append(bool(name) and name.group(1).lower() in _PW_CSS_NAMES)
+            # The function named just before, its escapes decoded (":\69s("
+            # is ":is("), as Playwright's parser names it.
+            tail = "".join(out[-200:])
+            at = tail.rfind(":")
+            name, after = _pseudo_at(tail, at) if at >= 0 else ("", -1)
+            reads.append(after == len(tail) and name in _PW_CSS_NAMES)
         elif c in ")]" and reads:
             reads.pop()
         elif css.startswith("/*", i):
@@ -7257,12 +7333,16 @@ def _css_uncommented(css: str) -> str | None:
             if end == -1:
                 return None
             i = end + 2
+            # Inside [...] or a function the browser reads, tokens are
+            # copied as they come, joined across it.
             named = last.startswith("\\") or bool(
                 re.fullmatch(r"[-\w\u0080-\U0010ffff]", last)
             )
-            if named and re.match(r"[0-9]|[-\w\u0080-\U0010ffff\\]*\(", css[i:]):
-                return None
-            if all(reads) and (last == "#" or number.match(css, i)):
+            if all(reads) and (
+                (named and re.match(r"[0-9]|[-\w\u0080-\U0010ffff\\]*\(", css[i:]))
+                or last == "#"
+                or number.match(css, i)
+            ):
                 return None
             if hex_escape.fullmatch(last) and out[-1] != " ":
                 out.append(" ")
@@ -7956,7 +8036,7 @@ _EMPTY_ALONE_JS = (
   // shows "Loading".
   // Seen 'light' (a text:light marker), only the light tree it matches
   // in, as rendered: a host's light children a slot takes, in the order
-  // its shadow tree renders those slots (slotted), never its shadow
+  // its shadow tree renders those slots (painted), never its shadow
   // root's own text, so "No rows" painted there never says it for the
   // host, and "No " and "rows" slotted in reverse paint "rows No". Shadow
   // text that shows between two of them parts them (APART): "No " and
@@ -7968,25 +8048,52 @@ _EMPTY_ALONE_JS = (
     const p = domParentNode(n);
     return !!(p && domShadowRoot(p) && !domSlot(n));
   };
-  const slotted = host => {
-    const out = [];
+  // A child read in pieces: each text node in it (through wrappers,
+  // display: contents ones too, each wrapper held to show as a read of it
+  // would be) placed by its own box, the child itself where it is read
+  // whole (text, a value, a slot, a shadow host, a wrapper that shows
+  // nothing): one span whose "No" and "rows" paint apart, shadow
+  // "pending" set between them, is never one piece. Its text nodes (deep)
+  // are read as an element's text, never in the reader's own runs.
+  const pieces = (c, deep) => {
+    if (c.nodeType !== 1 || c.shadowRoot || c.localName === 'input'
+        || c.localName === 'slot' || skipped(c) || unseen(c) || slotUnseen(c)) {
+      return [[c, c]];
+    }
+    const got = [];
+    for (const k of c.childNodes) {
+      if (k.nodeType === 3) {
+        deep.add(k);
+        got.push([k, k]);
+      } else if (k.nodeType === 1) {
+        got.push(...pieces(k, deep));
+      }
+    }
+    return got;
+  };
+  // Node n's children, in pieces, and every other text shown in scope
+  // (APART), in the order they paint: for a host (scope itself) its light
+  // children a slot takes among its shadow tree's text; for a display:
+  // contents element, which has no box of its own, its children among the
+  // text of the nearest box around it, where a flex order may set text
+  // from outside it between two of its own. Shadow "pending" last in the
+  // DOM but set between "No" and "rows" by a flex order parts them all
+  // the same. Each by its first box (one with none kept after the one
+  // before it), by line, then across it as scope's direction reads.
+  const painted = (n, scope) => {
+    const out = [], deep = new Set();
     const walk = node => {
       for (const c of flatKids(node)) {
-        if (domParentNode(c) === host) out.push([c, c]);
+        if (domParentNode(c) === n) out.push(...pieces(c, deep));
         else if (c.nodeType === 1) walk(c);
         else if (c.nodeType === 3 && seenText(c) && shownText(c).trim()) out.push([APART, c]);
       }
     };
-    walk(host);
-    // Light and shadow text together in the order they paint, not the
-    // shadow tree's order: shadow "pending" last in the DOM but set
-    // between "No" and "rows" by a flex order parts them all the same.
-    // Each by its first box (one with none kept after the one before it),
-    // by line, then across it as the host's direction reads.
-    const rtl = getComputedStyle(host).direction === 'rtl';
+    walk(scope);
+    const rtl = getComputedStyle(scope).direction === 'rtl';
     let prev = null;
-    const placed = out.map(([c, n], i) => {
-      const box = boxes(n);
+    const placed = out.map(([c, node], i) => {
+      const box = boxes(node);
       prev = box ? box[0] : prev;
       return [c, prev, i];
     });
@@ -7996,7 +8103,17 @@ _EMPTY_ALONE_JS = (
       if (drawnBefore(a, b, rtl)) return -1;
       return i - j;
     });
-    return placed.map(([c]) => c);
+    const got = placed.map(([c]) => c);
+    got.deep = deep;
+    return got;
+  };
+  // The nearest element around n, in the tree it renders in, with a box.
+  const boxAround = n => {
+    let e = flatParent(n);
+    while (e && e.nodeType === 1 && getComputedStyle(e).display === 'contents') {
+      e = flatParent(e);
+    }
+    return e && e.nodeType === 1 ? e : null;
   };
   // Whether box b is drawn before box a in reading order (b the first a
   // node paints, a the last the node before it paints): on a line above,
@@ -8014,9 +8131,21 @@ _EMPTY_ALONE_JS = (
     if (b.top >= a.bottom - 1) return false;
     return rtl ? b.right > a.right + 1 : b.left < a.left - 1;
   };
-  const kids = (n, seen) => seen === 'light'
-    ? (n.shadowRoot ? slotted(n) : [...n.childNodes])
+  const kids = (n, seen) => seen === 'light' ? [...n.childNodes]
     : seen ? flatKids(n) : [...n.childNodes];
+  // What a read of n takes, in order: seen 'light', a host's light
+  // children as its shadow tree paints them (painted); seen, a display:
+  // contents element's children (not a host's, not a slot's) as they
+  // paint among the text of the box around it; else its kids.
+  const readKids = (n, seen) => {
+    if (seen === 'light' && n.shadowRoot) return painted(n, n);
+    if (seen && n.nodeType === 1 && !n.shadowRoot && n.localName !== 'slot'
+        && getComputedStyle(n).display === 'contents') {
+      const scope = boxAround(n);
+      if (scope) return painted(n, scope);
+    }
+    return kids(n, seen);
+  };
   const domText = (root, seen = false) => {
     const cache = caches[seen === 'light' ? 2 : seen ? 1 : 0];
     let v = cache.get(root);
@@ -8081,13 +8210,19 @@ _EMPTY_ALONE_JS = (
         if (run) v.runs.push(run);
         run = '';
       };
-      for (const c of kids(root, seen)) {
+      const list = readKids(root, seen);
+      const deep = list.deep || new Set();
+      for (const c of list) {
         if (c === APART) {
           apart();
           continue;
         }
         let t = '';
         if (c.nodeType === 3) {
+          if (deep.has(c)) {
+            if (run) v.runs.push(run);
+            run = '';
+          }
           t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c) : '';
         } else if (c.nodeType !== 8) {
           if (run) v.runs.push(run);
@@ -8100,7 +8235,7 @@ _EMPTY_ALONE_JS = (
           if (box) last = box[1];
         }
         v.full += t;
-        if (c.nodeType === 3) run += t;
+        if (c.nodeType === 3 && !deep.has(c)) run += t;
       }
       if (run) v.runs.push(run);
       if (!seen && root.shadowRoot) v.full += domText(root.shadowRoot).full;
@@ -8823,19 +8958,20 @@ _ROW_IDENTITY_JS = (
   // The form's controls, read past any control named "elements".
   const ELEMENTS = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get;
   const SUBMITS = /^(submit|image)$/;
-  // A file as the form sends it: its name, size, type and time, and (in
-  // a look at the list, files beside its rows, each in the order it was
-  // met) what it holds (its bytes' SHA-256, or the bytes themselves where
-  // the page offers no digest), read once the look is taken: a File never
-  // changes, and one put in its place on hover, its name, size, type and
-  // time alike, is another File, read as it is. An empty one (no file
+  // A file as the form sends it: its name, size, type and time, and what
+  // it holds (its bytes' SHA-256, or the bytes themselves where the page
+  // offers no digest), put in its key once the look is taken (readFiles),
+  // in a look at the list and in the last look before a press alike: a
+  // File never changes, and one put in its place, its name, size, type
+  // and time alike, is another File, read as it is. An empty one (no file
   // chosen, which Chromium makes afresh, of a new time, at every look) by
   // its name and type alone.
   const pending = [];
   const fileKey = v => {
     if (v.name === '' && v.size === 0) return ['', 0, v.type];
-    pending.push(v);
-    return [v.name, v.size, v.type, v.lastModified];
+    const key = [v.name, v.size, v.type, v.lastModified];
+    pending.push([v, key]);
+    return key;
   };
   const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
   const contents = async v => {
@@ -8850,6 +8986,13 @@ _ROW_IDENTITY_JS = (
     }
     if (buf.byteLength > 1048576) throw new Unreadable('file past reading here');
     return 'bytes:' + hex(buf);
+  };
+  const readFiles = async () => {
+    const held = new Map();
+    for (const [v, key] of pending) {
+      if (!held.has(v)) held.set(v, contents(v));
+      key.push(await held.get(v));
+    }
   };
   // Each control as it takes part in what the form submits: its name,
   // kind, value (a submit button's never: only the one pressed is sent,
@@ -8871,16 +9014,20 @@ _ROW_IDENTITY_JS = (
   };
   // A textarea's wrapping as it sends its value: its wrap, columns and
   // rows, and where it wraps hard (Chromium breaks the value sent where
-  // its lines break), what lays its lines out: its box, font, spacing,
-  // white-space and breaking rules, indent, direction and whether it
+  // its lines break), what lays its lines out: its box on both axes (set
+  // vertically, its lines run down it: a top padding turned 50px on hover
+  // shortens every line), font, line height, spacing, white-space and
+  // breaking rules, indent, direction and writing mode, and whether it
   // renders at all. "soft" turned "hard" on hover, its columns or its
   // letter-spacing changed, sends another value under the same .value.
   // Chromium wraps hard for "physical" and "on" too, in any case.
-  const LINES = ['display', 'font', 'letterSpacing', 'wordSpacing', 'whiteSpace',
-    'wordBreak', 'overflowWrap', 'lineBreak', 'hyphens', 'textIndent', 'tabSize',
-    'direction', 'writingMode', 'textOrientation', 'textTransform', 'fontFeatureSettings',
-    'fontVariationSettings', 'fontKerning', 'textRendering', 'boxSizing', 'paddingLeft',
-    'paddingRight', 'borderLeftWidth', 'borderRightWidth', 'width'];
+  const LINES = ['display', 'font', 'lineHeight', 'letterSpacing', 'wordSpacing',
+    'whiteSpace', 'wordBreak', 'overflowWrap', 'lineBreak', 'hyphens', 'textIndent',
+    'tabSize', 'direction', 'writingMode', 'textOrientation', 'textTransform',
+    'fontFeatureSettings', 'fontVariationSettings', 'fontKerning', 'textRendering',
+    'boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+    'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+    'width', 'height'];
   // Its glyphs too: the fonts the page holds and whether each is loaded
   // (a face loaded before and added on hover sets the same computed font
   // in narrower glyphs), and the value's width measured in its font.
@@ -9071,10 +9218,10 @@ _ROWS_JS = (
       return ['openadapt:not-css', []];
     }
     const rows = els.map(el => (shown(el) ? [renderedText(el), identity(el)] : null));
-    // Every file the look took, read now: the Files themselves were taken
-    // in the one task above, and none changes.
-    const files = await Promise.all(pending.map(contents));
-    return [rows, keep ? els : null, forms, files];
+    // Every file the look took, read now into its key: the Files
+    // themselves were taken in the one task above, and none changes.
+    await readFiles();
+    return [rows, keep ? els : null, forms];
   } catch (e) {
     if (e instanceof Unreadable) return ['openadapt:unreadable', []];
     if (e === ASK) return ['"""
@@ -9985,6 +10132,21 @@ def _flat_text(
     return "".join(out)
 
 
+@contextlib.contextmanager
+def _object_group(devtools: Any, group: str) -> Iterator[str]:
+    """``group``, for every remote object DevTools hands back in the block
+    to be put in: all of them let go as it ends, however it ends (a call
+    that fails after DevTools handed some back leaves none held); a
+    session already gone holds none to let go."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        yield group
+    finally:
+        with contextlib.suppress(PlaywrightError):
+            devtools.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+
+
 def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
     """What the browser hits at ``(px, py)`` in the page's viewport, as
     :data:`FlatHit`: the element there (its ``backendNodeId``, in a closed
@@ -10008,6 +10170,13 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
     disabled, in a disabled fieldset, inert or aria-disabled, or not shown
     as laid out (it or a box around it transformed, faded or filtered), is
     a hit that takes no press (a row is pressed beside it)."""
+    with _object_group(devtools, "openadapt-flat") as group:
+        return _flat_hit(devtools, px, py, group)
+
+
+def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None:
+    """:func:`_flat_tree_node`, each remote object DevTools hands back put
+    in ``group``."""
     from playwright.sync_api import Error as PlaywrightError
 
     unanswered = (PlaywrightError, KeyError, TypeError)
@@ -10120,9 +10289,9 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
             node = nodes[at]
             if node.get("nodeType") == 1 and not node.get("pseudoType"):
                 if at not in scrolled:
-                    held = devtools.send("DOM.resolveNode", {"backendNodeId": at})[
-                        "object"
-                    ]["objectId"]
+                    held = devtools.send(
+                        "DOM.resolveNode", {"backendNodeId": at, "objectGroup": group}
+                    )["object"]["objectId"]
                     scrolled[at] = call(held, _SCROLLED_JS)
                     devtools.send("Runtime.releaseObject", {"objectId": held})
                 if scrolled[at] is not None:
@@ -10136,7 +10305,9 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
         # box around it) shows none of it, and the two read in the order
         # drawn, so trading places as the pointer comes is another label.
         if key not in styles:
-            found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
+            found = devtools.send(
+                "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
+            )
             object_id = found["object"]["objectId"]
             gone, visible, before, after = call(object_id, _TEXT_SHOWN_JS)
             # How text is set in each element of the closed root it renders
@@ -10169,9 +10340,10 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                         nodes[corner]["nodeType"] != 1
                     ):
                         corner = up[corner]
-                    held = devtools.send("DOM.resolveNode", {"backendNodeId": corner})[
-                        "object"
-                    ]["objectId"]
+                    held = devtools.send(
+                        "DOM.resolveNode",
+                        {"backendNodeId": corner, "objectGroup": group},
+                    )["object"]["objectId"]
                     control_box.extend(call(held, _CORNER_JS))
                     devtools.send("Runtime.releaseObject", {"objectId": held})
                 places[which] = call(
@@ -10245,7 +10417,9 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                 aria = said == "true"
             if key in closed:
                 try:
-                    found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
+                    found = devtools.send(
+                        "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
+                    )
                     shown = devtools.send(
                         "Runtime.callFunctionOn",
                         {
@@ -10391,27 +10565,79 @@ _PRESSABLE_JS = (
 }"""
 )
 
-#: Whether Playwright takes a control as enabled, read by the DOM's own
-#: getters: not :disabled and, for a control of a role aria-disabled
-#: disables (a button, a link, a form control, or an explicit role such as
-#: ``group``), no aria-disabled "true" on it or nearest first up its DOM
-#: parents and shadow hosts (:data:`_UP_JS`'s ``domAriaDisabled``). What a
-#: click waits for; the press itself asks more (:data:`_PRESSABLE_JS`).
-_ENABLED_JS = (
-    "el => {"
-    + _UP_JS
-    + """
-  if (domMatches(el, ':disabled')) return false;
+#: An element's ARIA role as Playwright's ``getAriaRole`` reads it, by
+#: the DOM's own getters (``ariaRole(el)``): the first valid token of its
+#: ``role``, else the role HTML gives its tag (a ``<fieldset>``,
+#: ``<details>`` or ``<optgroup>`` is a ``group``, an ``<a href>`` a
+#: ``link``, a ``<tr>`` a ``row``, a ``<td>`` in a grid a ``gridcell``, an
+#: ``<input>`` but a hidden one a form control's role); ``none`` and
+#: ``presentation`` read as the tag's role too (Playwright keeps it for a
+#: focusable element or one with a global ARIA attribute, as
+#: ``aria-disabled`` is). ``ROLES``: the roles aria-disabled disables.
+_ARIA_ROLE_JS = """
   const ROLES = new Set(['application', 'button', 'composite', 'gridcell', 'group',
     'input', 'link', 'menuitem', 'scrollbar', 'separator', 'tab', 'checkbox',
     'columnheader', 'combobox', 'grid', 'listbox', 'menu', 'menubar', 'menuitemcheckbox',
     'menuitemradio', 'option', 'radio', 'radiogroup', 'row', 'rowheader', 'searchbox',
     'select', 'slider', 'spinbutton', 'switch', 'tablist', 'textbox', 'toolbar', 'tree',
     'treegrid', 'treeitem']);
-  const roles = (domAttr(el, 'role') || '').split(' ').filter(Boolean);
-  const native = /^(button|input|select|textarea|option|optgroup)$/.test(el.localName)
-    || (/^(a|area)$/.test(el.localName) && domHasAttr(el, 'href'));
-  if (!roles.some(r => ROLES.has(r)) && (roles.length || !native)) return true;
+  const VALID_ROLES = new Set(['alert', 'alertdialog', 'application', 'article', 'banner',
+    'blockquote', 'button', 'caption', 'cell', 'checkbox', 'code', 'columnheader',
+    'combobox', 'complementary', 'contentinfo', 'definition', 'deletion', 'dialog',
+    'directory', 'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'grid',
+    'gridcell', 'group', 'heading', 'img', 'insertion', 'link', 'list', 'listbox',
+    'listitem', 'log', 'main', 'mark', 'marquee', 'math', 'meter', 'menu', 'menubar',
+    'menuitem', 'menuitemcheckbox', 'menuitemradio', 'navigation', 'none', 'note',
+    'option', 'paragraph', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region',
+    'row', 'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator',
+    'slider', 'spinbutton', 'status', 'strong', 'subscript', 'superscript', 'switch',
+    'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox', 'time', 'timer', 'toolbar',
+    'tooltip', 'tree', 'treegrid', 'treeitem']);
+  const explicitRole = e => (domAttr(e, 'role') || '').split(' ').map(r => r.trim())
+    .find(r => VALID_ROLES.has(r)) || null;
+  const inGrid = e => {
+    for (let n = e; n; n = domHost(Node.prototype.getRootNode.call(n))) {
+      const table = Element.prototype.closest.call(n, 'table');
+      if (table) return /^(grid|treegrid)$/.test(explicitRole(table) || '');
+    }
+    return false;
+  };
+  const inputType = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type').get;
+  const IMPLICIT = {
+    a: e => (domHasAttr(e, 'href') ? 'link' : null),
+    area: e => (domHasAttr(e, 'href') ? 'link' : null),
+    button: () => 'button', datalist: () => 'listbox', details: () => 'group',
+    fieldset: () => 'group', hr: () => 'separator', optgroup: () => 'group',
+    option: () => 'option', select: () => 'combobox', textarea: () => 'textbox',
+    tr: () => 'row', td: e => (inGrid(e) ? 'gridcell' : 'cell'),
+    // A header cell Playwright 1.61 may read as a column or row header by
+    // where it sits: taken as one.
+    th: e => (inGrid(e) ? 'gridcell' : 'columnheader'),
+    input: e => (String(inputType.call(e)).toLowerCase() === 'hidden' ? null : 'textbox'),
+  };
+  const ariaRole = e => {
+    const own = explicitRole(e);
+    if (own && own !== 'none' && own !== 'presentation') return own;
+    const implicit = Object.prototype.hasOwnProperty.call(IMPLICIT, e.localName)
+      ? IMPLICIT[e.localName](e) : null;
+    return implicit || own;
+  };
+"""
+
+#: Whether Playwright takes a control as enabled, read by the DOM's own
+#: getters: not :disabled and, for a control of a role aria-disabled
+#: disables (:data:`_ARIA_ROLE_JS`: a button, a link, a form control, a
+#: fieldset, or an explicit role such as ``group``), no aria-disabled
+#: "true" on it or nearest first up its DOM parents and shadow hosts
+#: (:data:`_UP_JS`'s ``domAriaDisabled``). What a click waits for; the
+#: press itself asks more (:data:`_PRESSABLE_JS`).
+_ENABLED_JS = (
+    "el => {"
+    + _UP_JS
+    + _ARIA_ROLE_JS
+    + """
+  if (domMatches(el, ':disabled')) return false;
+  if (!ROLES.has(ariaRole(el) || '')) return true;
   for (let e = el; e; e = domParentElement(e) || domHost(domParentNode(e)) || null) {
     const own = domAriaDisabled(e);
     if (own !== null) return !own;
@@ -10515,6 +10741,13 @@ _HOLD_HIT_JS = (
     return e;
   };
   const inner = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText').get;
+  const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get;
+  const every = Element.prototype.querySelectorAll;
+  const style = getComputedStyle;
+  // The control's whole label as aimed at: its text, the ::before and
+  // ::after text of it and of every element in it (no innerText holds
+  // it: a button whose ::before "Open" turns "Preview" reads "" both
+  // times), and its aria-label, aria-labelledby text, title, value and alt.
   const label = () => {
     let c = hit;
     for (let e = hit; e && domNodeType(e) === 1; e = domParentElement(e)) {
@@ -10523,7 +10756,17 @@ _HOLD_HIT_JS = (
         break;
       }
     }
-    return c instanceof HTMLElement ? inner.call(c) : c.textContent;
+    const root = rootOf(c);
+    const named = (domAttr(c, 'aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+      .map(id => {
+        const n = root.getElementById ? root.getElementById(id) : null;
+        return n ? text.call(n) : null;
+      });
+    const drawn = [c, ...every.call(c, '*')].map(e => [style(e, '::before').content,
+      style(e, '::after').content]);
+    return JSON.stringify([c instanceof HTMLElement ? inner.call(c) : text.call(c), drawn,
+      ...['aria-label', 'title', 'alt'].map(a => domAttr(c, a)), named,
+      typeof c.value === 'string' ? c.value : null]);
   };
   const connected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
   const found = at(), said = label();
@@ -10552,7 +10795,7 @@ _HOLD_HIT_JS = (
 #: other check ran, is seen here, in the same task as the target.
 #: :data:`_UNREADABLE` in place of text that cannot be read.
 _LAST_LOOK_JS = (
-    "(el, [aim, row, sel, heard, whole, held]) => {"
+    "async (el, [aim, row, sel, heard, whole, held]) => {"
     + _LOOK_JS
     + _ROW_IDENTITY_JS
     + "\n  const stillHit = "
@@ -10587,6 +10830,7 @@ _LAST_LOOK_JS = (
       else header = 'openadapt:not-css';
     }
   }
+  const text = row ? read(row) : null;
   let now = null;
   if (whole && row) {
     try {
@@ -10595,22 +10839,39 @@ _LAST_LOOK_JS = (
       now = 'openadapt:unreadable';
     }
   }
-  return [ok, row ? read(row) : null, header, now];
+  // All above in this one task; only what each File taken there holds is
+  // read after it (readFiles), and no File changes.
+  if (Array.isArray(now)) {
+    try {
+      await readFiles();
+    } catch (e) {
+      now = 'openadapt:unreadable';
+    }
+  }
+  return [ok, text, header, now];
 }"""
 )
 
 
 def _row_identity(identity: Any, forms: Any) -> str:
     """What a list row is (:data:`_ROW_IDENTITY_JS`'s ``identity(row)``)
-    as one string, each form it names by place in ``forms`` written out in
-    its place: the same row read in a look at the whole list and alone in
-    the last look before its press compare equal."""
-    return json.dumps(
+    as one string: each form it names by place in ``forms`` written out
+    once, in the order the row first names it, and named by that order
+    in its place: the same row read in a look at the whole list and alone
+    in the last look before its press compare equal, and a row of 400
+    controls of one form writes that form once, not 400 times."""
+    used: dict[int, int] = {}
+    said = [
         [
-            [name, [[k, forms[v] if k == ".form" else v] for k, v in attrs]]
-            for name, attrs in identity
+            name,
+            [
+                [k, used.setdefault(v, len(used)) if k == ".form" else v]
+                for k, v in attrs
+            ],
         ]
-    )
+        for name, attrs in identity
+    ]
+    return json.dumps([[forms[v] for v in used], said])
 
 
 class _PlaywrightPager:
@@ -11260,12 +11521,11 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         got = None
         heard: bool | None = None
         while True:
+            heard = k._heard_fresh(heard)
             if keep:
                 got = k.page.evaluate_handle(_ROWS_JS, [selector, True, heard])
                 try:
-                    rows, forms, files = got.evaluate(
-                        "g => [g[0], g[2] || [], g[3] || []]"
-                    )
+                    rows, forms = got.evaluate("g => [g[0], g[2] || []]")
                 except BaseException:
                     _let_go([got])
                     raise
@@ -11273,13 +11533,13 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 looked = k.page.evaluate(_ROWS_JS, [selector, False, heard])
                 rows = looked[0]
                 forms = looked[2] if len(looked) > 2 else []
-                files = looked[3] if len(looked) > 3 else []
             if rows != _ASK_HEARD or heard is not None:
                 break
             _let_go([got])
             got = None
             heard = k._mark_formdata_heard()
         try:
+            k._heard_held(heard)
             k._still_home(left)
             if rows == _NOT_CSS:
                 raise Escalation("STALE_PAGE", "the list cannot be read in one look")
@@ -11305,9 +11565,8 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 self._pressing = _row_identity(shown[pressing][1][1], forms)
             said = [json.dumps([" ".join(str(r[0]).split()), r[1]]) for _, r in shown]
             # The forms the rows name (by place), each read once in the
-            # look, and what each File in them holds.
+            # look, each File in them by what it holds too.
             said.append(json.dumps(forms))
-            said.append(json.dumps(files))
             digest = hashlib.sha256("\n".join(said).encode("utf-8")).hexdigest()
             if not keep:
                 return [row for _, row in shown], digest
