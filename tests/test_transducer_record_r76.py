@@ -49,8 +49,8 @@ from openadapt.simplex_transducer import (
     SimplexTransducer,
     SupervisorConfig,
     WriteAheadSagaLog,
-    _case_key,
 )
+from openadapt.transducer_fields import case_key as _case_key
 from openadapt.transducer_fields import current_records, record_ids
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
@@ -93,10 +93,21 @@ JSON_CASES = [
         ],
         False,
     ),
+    # R77 #1, #2: an object naming an identity and holding a field of its
+    # own (Page) is a record, each object naming its own a sub-entity, one
+    # or many: the pin E shows never proves writes only A shows.
     (
         [
             '{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A","Mode":"Active"},"b":{"ID":"B"}}',
             '{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A","Zone":"Copper7"},"b":{"ID":"B"}}',
+        ],
+        False,
+    ),
+    # An envelope naming nothing but identities beside sibling records.
+    (
+        [
+            '{"Ref":"Beta","ID":"E","a":{"ID":"A","Mode":"Active"},"b":{"ID":"B"}}',
+            '{"Ref":"Beta","ID":"E","a":{"ID":"A","Zone":"Copper7"},"b":{"ID":"B"}}',
         ],
         True,
     ),
@@ -191,11 +202,17 @@ def _ids(text: str) -> list[dict[str, set[str]]]:
 
 
 def test_r76_a_record_is_the_deepest_object_naming_an_identity() -> None:
-    sibling = '{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A"},"b":{"ID":"B"}}'
+    sibling = '{"Ref":"Beta","ID":"E","a":{"ID":"A"},"b":{"ID":"B"}}'
     a, b = _ids(sibling)
     assert a["@primary.id"] == {"A"} and b["@primary.id"] == {"B"}
     assert a["@envelope.id"] == b["@envelope.id"] == {"E"} and "id" not in a
     assert a["a.id"] == {"A"} and b["b.id"] == {"B"}
+    # With a field of its own (Page), E is a record and A and B its
+    # sub-entities (R77 #1), none an envelope's.
+    e, a, b = _ids('{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A"},"b":{"ID":"B"}}')
+    assert e["@primary.id"] == {"E"} and e["@primary.ref"] == {"Beta"}
+    assert a == {"a.id": {"A"}, "@primary.id": {"A"}}
+    assert b == {"b.id": {"B"}, "@primary.id": {"B"}}
     (wrapped,) = _ids('{"Ref":"Beta","ID":"E","record":{"ID":"A","Mode":"Active"}}')
     assert wrapped == {
         "@envelope.ref": {"Beta"},

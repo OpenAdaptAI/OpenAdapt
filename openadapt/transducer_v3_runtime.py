@@ -54,6 +54,7 @@ from openadapt.transducer_fields import (
     json_fields,
     json_nested_fields,
     label_key,
+    literal_spans,
     mask_uris,
     mask_uris_but,
     names_history,
@@ -383,13 +384,29 @@ def _whole_token(
     URIs are read on ``lined``, ``text`` with its line breaks where they
     stand (:func:`~openadapt.transducer_fields.fold_outside_uris`), when
     given: a line break after a URI ends it as its line's own."""
-    rx = rf"(?=(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w))"
     want = uri_spans(value) if uris else []
     shown = set(uri_spans(text if lined is None else lined)) if want else set()
+    # Found by plain string search, never a pattern of the value (:func:`~
+    # openadapt.transducer_fields.literal_spans`).
     return any(
-        all((m.start() + a, m.start() + b) in shown for a, b in want)
-        for m in re.finditer(rx, text)
+        all((start + a, start + b) in shown for a, b in want)
+        for start, _end in literal_spans(text, value, _TOKEN_BEFORE, _TOKEN_AFTER)
     )
+
+
+#: What may not stand right before a whole token (:func:`_whole_token`).
+_TOKEN_BEFORE = re.compile(r"[\w.-]")
+
+#: What may not follow a whole token: a word character, a hyphen, or a dot
+#: then a word character (``12.5`` holds no ``12``).
+_TOKEN_AFTER = re.compile(r"[\w-]|\.\w")
+
+#: A letter or digit, never an underscore: what may not stand beside a label
+#: another holds (:func:`_without_fields_naming`).
+_LETTER = re.compile(r"[^\W_]")
+
+#: A letter, a digit or a combining mark: what may not follow it.
+_LETTER_OR_MARK = re.compile(rf"[^\W_]|[{COMBINING_MARKS}]")
 
 
 #: A control a value was typed into: (field key, DOM id, selector, container).
@@ -889,7 +906,9 @@ def _field_values(text: str, label: str, bare: bool = True) -> list[str]:
 def _is_value(shown: str, value: str) -> bool:
     """``shown`` is the whole ``value``, perhaps ending a sentence (``MRN: 12.``)."""
     shown, value = _norm_text(shown), _norm_text(value)
-    return re.fullmatch(rf"{re.escape(value)}\.?", shown) is not None
+    # Compared as strings, never by a pattern of the value, which :mod:`re`
+    # would keep in its cache after the screen is gone.
+    return shown == value or (shown.endswith(".") and shown[:-1] == value)
 
 
 def _label_unit(label: str) -> str:
@@ -930,9 +949,7 @@ def _usual_units(label: str) -> str:
     if not unit:
         return label
     usual = usual_unit(unit)
-    return re.sub(
-        rf"\({re.escape(unit)}\)", lambda _m: f"({usual})", label.strip().rstrip(" :")
-    )
+    return label.strip().rstrip(" :").replace(f"({unit})", f"({usual})")
 
 
 def _unit_source(w: SavedWrite) -> str:
@@ -1427,9 +1444,16 @@ def _echoes(shown: str, said: str, label: str = "") -> bool:
     (:func:`_value_is`): ``https://x.test/path`` never echoes
     ``https://x.test/Path``, a URL's path in its own case. A value restored
     from the WAL (:data:`_CONTRADICTED`, with its digest) echoes only the
-    same one: two values that differed never do."""
+    same one: two values that differed never do, nor does a marker naming no
+    digest (a WAL that logged none, an empty value: :func:`_echo_digest`)
+    echo anything, so a restart never clears what the running process kept
+    (``""`` never echoes ``""`` live either)."""
     if shown.startswith(_CONTRADICTED) or said.startswith(_CONTRADICTED):
-        return shown == said
+        return (
+            shown == said
+            and shown.startswith(f"{_CONTRADICTED}:")
+            and (len(shown) > len(_CONTRADICTED) + 1)
+        )
     return _value_is(shown, said, label)
 
 
@@ -1439,7 +1463,10 @@ def _echo_digest(ep: V3EpisodeState, label: str, place: str, v: str, view: int) 
     with the episode's salt (:func:`_identity_digest`), never the value. A
     control's value is digested as the text it echoes in its view reads
     (:func:`_echoes`), so a restart's markers echo exactly where the values
-    did."""
+    did. An empty value echoes nothing live, so it is digested as none:
+    ``""``, a marker that echoes nothing restored either."""
+    if not _squash(v):
+        return ""
     if place != _TEXT:
         v = next(
             (
@@ -1597,8 +1624,19 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     # Of two JSON records or more on it (``{"ID": "A01", "Ref": "Beta"}``
     # then ``{"ID": "B02", "Dose": "5"}``), each shows the pinned record, or
     # it shows another beside it, and which one a value is saved on is not
-    # known (:func:`~openadapt.transducer_fields.on_record`).
-    return on_record(text, lambda t: _shows_pins(t, pins)) == text
+    # known (:func:`~openadapt.transducer_fields.on_record`); a sub-entity
+    # of the pinned record is no record beside it.
+    return on_record(text, lambda t: _shows_pins(t, pins)) is not None
+
+
+def _on_pins(text: str, pins: Mapping[str, str]) -> str:
+    """``text``, which shows the pinned record (:func:`_shows_pins`), as the
+    record the pins are on reads: every sub-entity of it that shows no pin
+    gone (:func:`~openadapt.transducer_fields.on_record`), so a write only
+    its sub-entity shows (``Mode`` of ``Owner`` in ``{"ID": "A", "Ref":
+    "Beta", "Owner": {"ID": "S", "Mode": "Active"}}``) is never read back
+    on the record the pin names."""
+    return on_record(text, lambda t: _shows_pins(t, pins)) or text
 
 
 def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
@@ -1899,7 +1937,7 @@ def _jointly(
     sharing the pinned record's identity are met with it."""
     memo = memo or _Views()
     base: _Ids | None = {}
-    many: dict[tuple[Any, ...], list[_Ids]] = {}
+    many: dict[int, list[_Ids]] = {}
     for view in views:
         if not view:
             return False
@@ -1940,78 +1978,88 @@ def _jointly(
 
 
 class _Index:
-    """A view's candidates by the values of one key every one of them shows
-    (the one most of ``probes`` show too, then the one of most values), so
-    the candidates a record may be met with are looked up by its values of
-    that key, never read one by one: two views of many records, each its
-    own ``id``, join in time linear in them. A view no key is common to,
-    or a record showing none of it, is read whole."""
+    """A view's candidates by the values of each key every one of them
+    shows, so the candidates a record may be met with are looked up by its
+    values of the key it shows that narrows them most, never read one by
+    one: two views of many records, each its own ``id``, join in time linear
+    in them, whichever of their keys one shows (``@primary.id`` of a wrapped
+    row against the ``id`` and ``@primary.id`` of a plain one). A view no
+    key is common to, or a record showing none of its keys, is read whole."""
 
-    def __init__(
-        self,
-        view: Sequence[Mapping[str, frozenset[str]]],
-        probes: Sequence[Mapping[str, frozenset[str]]] = (),
-    ) -> None:
+    def __init__(self, view: Sequence[Mapping[str, frozenset[str]]]) -> None:
         self.view = view
         common = set(view[0]) if view else set()
         for c in view[1:]:
             common &= c.keys()
-        self.key = ""
-        self.by: dict[str, list[int]] = {}
-        if not common:
-            return
-        shown = {k: sum(k in p for p in probes) for k in common}
-        values = {k: len({x for c in view for x in c[k]}) for k in common}
-        self.key = max(sorted(common), key=lambda k: (shown[k], values[k]))
-        for i, c in enumerate(view):
-            for x in c[self.key]:
-                self.by.setdefault(x, []).append(i)
+        self.by: dict[str, dict[str, list[int]]] = {}
+        for k in sorted(common):
+            by: dict[str, list[int]] = {}
+            for i, c in enumerate(view):
+                for x in c[k]:
+                    by.setdefault(x, []).append(i)
+            self.by[k] = by
 
     def partners(
         self, ids: Mapping[str, frozenset[str]]
     ) -> Sequence[Mapping[str, frozenset[str]]]:
         """The candidates ``ids`` may be met with (:func:`_meet`): those
-        holding one of its values of the key, each once, in view order;
-        every one when it shows no value of it."""
-        if not self.key or self.key not in ids:
+        holding one of its values of the key it shows that holds the fewest
+        of them, each once, in view order; every one when it shows none. How
+        many a key holds is counted from its look-ups, never by reading the
+        candidates, so a key every candidate shares (``ref``) costs no more
+        than one each candidate holds alone."""
+        best: tuple[int, str] | None = None
+        for k, by in self.by.items():
+            if k in ids:
+                n = sum(len(by.get(x, ())) for x in ids[k])
+                if best is None or n < best[0]:
+                    best = (n, k)
+        if best is None:
             return self.view
-        at = sorted({i for x in ids[self.key] for i in self.by.get(x, ())})
+        by = self.by[best[1]]
+        at = sorted({i for x in ids[best[1]] for i in by.get(x, ())})
         return [self.view[i] for i in at]
 
 
 class _Views:
     """Each view (:attr:`SavedWrite.record`) read once for a run of joins
-    (:func:`_jointly`, :func:`_met`), by the view itself: its candidates
-    each once, as one value, and indexed by a key they share
-    (:class:`_Index`), so judging many records against one earlier view
-    reads it once, never again for each record. Held for one call alone:
-    no screen's rows outlive it."""
+    (:func:`_jointly`, :func:`_met`), by the view object itself: its
+    candidates each once, a token standing for them as one value (the same
+    for two views holding the same candidates), and them indexed by the keys
+    they share (:class:`_Index`), so judging many records against one
+    earlier view reads it once, never again for each record, nor hashes all
+    its candidates again. Each view is held while it is, so its ``id`` is
+    never another's. Held for one call alone: no screen's rows outlive it."""
 
     def __init__(self) -> None:
-        self._seen: dict[int, tuple[Any, ...]] = {}
+        self._seen: dict[int, list[Any]] = {}
+        self._tokens: dict[tuple[Any, ...], int] = {}
 
     def _entry(self, view: Sequence[Mapping[str, frozenset[str]]]) -> list[Any]:
         hit = self._seen.get(id(view))
         if hit is None or hit[0] is not view:
             distinct = _distinct(view)
-            hit = (view, tuple(_id_key(c) for c in distinct), distinct, [None])
+            key = tuple(_id_key(c) for c in distinct)
+            token = self._tokens.setdefault(key, len(self._tokens))
+            hit = [view, token, distinct, None]
             self._seen[id(view)] = hit
-        return list(hit[1:])
+        return hit
 
     def distinct(
         self, view: Sequence[Mapping[str, frozenset[str]]]
-    ) -> tuple[tuple[Any, ...], list[_Ids]]:
-        """``view``'s candidates each once (:func:`_distinct`), and them as
-        one value that compares."""
-        key, distinct, _index = self._entry(view)
-        return key, distinct
+    ) -> tuple[int, list[_Ids]]:
+        """``view``'s candidates each once (:func:`_distinct`), and a token
+        standing for them as one value, the same for every view holding the
+        same candidates: looked up by the view object, never hashed again."""
+        hit = self._entry(view)
+        return hit[1], hit[2]
 
     def index(self, view: Sequence[Mapping[str, frozenset[str]]]) -> _Index:
-        """``view``'s candidates indexed by a key they share (:class:`_Index`)."""
-        _key, distinct, index = self._entry(view)
-        if index[0] is None:
-            index[0] = _Index(distinct)
-        return index[0]
+        """``view``'s candidates indexed by the keys they share (:class:`_Index`)."""
+        hit = self._entry(view)
+        if hit[3] is None:
+            hit[3] = _Index(hit[2])
+        return hit[3]
 
 
 def _next_views(
@@ -2081,7 +2129,7 @@ def _met(
     elif memo is not None:
         one, index = other, memo.index(one)
     else:
-        index = _Index(other, one)
+        index = _Index(other)
     budget = _JOINT_STEPS + len(one) + len(other)
     out: dict[tuple[Any, ...], _Ids] = {}
     for c in one:
@@ -2350,7 +2398,12 @@ def _without_fields_naming(text: str, label: str) -> str:
     # words as a space does (``Previous_Notes``), every spelling of a
     # character alike (``Previous Ca\u0302\u0301p`` holds ``C\u1ea5p``).
     want = label_key(label)
-    holds = re.compile(rf"(?<![^\W_]){re.escape(want)}(?![^\W_]|[{COMBINING_MARKS}])")
+
+    def holds(shown: str) -> bool:
+        # By plain string search, never a pattern of the label (:func:`~
+        # openadapt.transducer_fields.literal_spans`).
+        return bool(literal_spans(shown, want, _LETTER, _LETTER_OR_MARK))
+
     # A JSON object or array on its line is read as JSON first, each key
     # holding the label dropped from it at any depth, value and all, and the
     # value written again whole (``{"Note": {"RefToken42": "x", "Other
@@ -2401,7 +2454,7 @@ def _without_fields_naming(text: str, label: str) -> str:
     out, at, pos = [], 0, 0
     while want and (m := field.search(flat, pos)):
         pos = m.start() + 1
-        if m.start() < at or not holds.search(label_key(text[m.start(1) : m.end(1)])):
+        if m.start() < at or not holds(label_key(text[m.start(1) : m.end(1)])):
             continue
         if any(a <= m.start() + 1 and m.start() < b for a, b in json_rows):
             continue  # inside a JSON object: read as JSON above
@@ -2423,7 +2476,7 @@ def _without_fields_naming(text: str, label: str) -> str:
     return "".join(out) + text[at:]
 
 
-def _without_keys_holding(value: object, holds: re.Pattern[str]) -> object:
+def _without_keys_holding(value: object, holds: Callable[[str], bool]) -> object:
     """``value``, a JSON value (an object's pairs, an array or a scalar),
     without any key at any depth whose label ``holds`` matches as labels
     compare (:func:`~openadapt.transducer_fields.label_key`), value and
@@ -2432,7 +2485,7 @@ def _without_keys_holding(value: object, holds: re.Pattern[str]) -> object:
         return _Pairs(
             (k, _without_keys_holding(v, holds))
             for k, v in value
-            if not holds.search(label_key(unquoted_label(str(k))))
+            if not holds(label_key(unquoted_label(str(k))))
         )
     if isinstance(value, list):
         return [_without_keys_holding(v, holds) for v in value]
@@ -4668,14 +4721,16 @@ class TransducerV3Hooks:
         # Each value it showed there as its digest, in its own view (one
         # before any this process shows: :func:`_restored_view`), so two
         # values that differed never restore as one echoing the other
-        # (:func:`_echoes`); a WAL that logged none restores one marker.
+        # (:func:`_echoes`); a WAL that logged none restores one marker for
+        # each place, which echoes no other (fail closed).
         digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
         for m in summary.get("contradicted_values") or []:
             if isinstance(m, list) and len(m) == 4 and isinstance(m[2], str):
                 at = (str(m[0]), str(m[1]))
-                digests.setdefault(at, []).append(
-                    (f"{_CONTRADICTED}:{m[2]}", _restored_view(m[3]))
-                )
+                # A digest of nothing (an empty value) restores as the bare
+                # marker, which echoes nothing (:func:`_echoes`).
+                marker = f"{_CONTRADICTED}:{m[2]}" if m[2] else _CONTRADICTED
+                digests.setdefault(at, []).append((marker, _restored_view(m[3])))
         ep.reopened_fields = [
             (str(m[0]), str(m[1]), v, view)
             for m in summary.get("contradicted_fields") or []
@@ -5026,6 +5081,8 @@ class TransducerV3Hooks:
             names = back is not None and not _declares_separate_session(back)
             ep.screen_off_record = names and _names_other_record(raw_text, pins)
             ep.screen_on_record = names and _shows_pins(raw_text, pins)
+            if ep.screen_on_record:
+                raw_text = _on_pins(raw_text, pins)
         if isinstance(raw_obs, Mapping) and any(raw_obs.get(k) for k in _SCREEN_FLAGS):
             # This screen's own fields are read below, so an editable form or
             # a toast here never confirms a write.
@@ -5478,6 +5535,7 @@ class TransducerV3Hooks:
             return listed + unknown
         if not _shows_pins(readback_text, pins):
             readback_text = ""  # another record's read-back proves nothing here
+        readback_text = _on_pins(readback_text, pins)
         writes = self.ep(state).writes
         unseen = [
             w
@@ -5523,6 +5581,8 @@ class TransducerV3Hooks:
         pins = self._pins()
         if pins and not _shows_pins(readback_text, pins):
             return
+        if pins:
+            readback_text = _on_pins(readback_text, pins)
         ep = self.ep(state)
         # The fields to write it shows are what the record shows for them, as
         # a screen's text is: a later read-back that omits them (the identity

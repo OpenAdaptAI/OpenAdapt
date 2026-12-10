@@ -43,6 +43,105 @@ def _combining_marks() -> str:
 COMBINING_MARKS = _combining_marks()
 
 
+def case_key(ch: str) -> str:
+    """``ch`` as every character it is in some case reads (:func:`casefold_spans`):
+    its uppercase's lowercase, folded, when each is one character (``ı``,
+    ``I`` and ``i`` all ``i``; ``ς``, ``σ`` and ``Σ`` all ``σ``), else its
+    case folding (``ß`` is ``ss``). Two characters equal, or equal lowered,
+    uppercased or folded, always read the same: no pattern is compiled to
+    match them in any case."""
+    up = ch.upper()
+    if len(up) == 1:
+        low = up.lower()
+        if len(low) == 1:
+            return low.casefold()
+    return ch.casefold()
+
+
+def casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of each whole-character span of ``text`` that is
+    ``secret`` in any case, each character by :func:`case_key`
+    (``SYNTHΣ9`` for ``Synthσ9``, ``STRASSE9`` for ``Straße9``, ``Iıdemo9``
+    for ``ııdemo9``), left to right, overlapping ones too (``aba`` twice in
+    ``ababa``)."""
+    want = "".join(case_key(ch) for ch in secret)
+    if not want:
+        return []
+    if text.isascii():
+        # Each character keys to one, its lowercase: positions are kept.
+        hay, found = text.lower(), []
+        at = hay.find(want)
+        while at != -1:
+            found.append((at, at + len(want)))
+            at = hay.find(want, at + 1)
+        return found
+    starts: dict[int, int] = {}
+    ends: dict[int, int] = {}
+    folded: list[str] = []
+    pos = 0
+    for i, ch in enumerate(text):
+        f = case_key(ch)
+        starts[pos] = i
+        pos += len(f)
+        ends[pos] = i + 1
+        folded.append(f)
+    hay = "".join(folded)
+    spans: list[tuple[int, int]] = []
+    at = hay.find(want)
+    while at != -1:
+        end = at + len(want)
+        if at in starts and end in ends:
+            spans.append((starts[at], ends[end]))
+        at = hay.find(want, at + 1)
+    return spans
+
+
+#: A word character, as ``\b`` reads one (:func:`literal_spans`).
+_WORD_CHAR = re.compile(r"\w")
+
+
+def literal_spans(
+    text: str,
+    value: str,
+    before: re.Pattern[str] | None = None,
+    after: re.Pattern[str] | None = None,
+    fold: bool = False,
+    words: bool = False,
+    then: re.Pattern[str] | None = None,
+) -> list[tuple[int, int]]:
+    """``(start, end)`` of each place ``text`` holds ``value``, left to
+    right, overlapping ones too, found by plain string search (in any case,
+    each character by :func:`case_key`, when ``fold``): never a pattern
+    compiled of ``value``, which :mod:`re` would keep in its cache, holding
+    what a screen, a task or a vault showed after it is gone. A place is
+    kept only when the character before it does not match ``before`` and
+    what follows it does not match ``after`` (constant patterns, each a
+    lookbehind or lookahead a pattern of ``value`` would have held), what
+    follows it matches ``then`` when given (a constant pattern too: a
+    label's separator), and, with ``words``, when it starts and ends at a
+    word boundary, as ``\\b`` reads one."""
+    if fold:
+        spans = casefold_spans(text, value)
+    else:
+        spans = []
+        at = text.find(value)
+        while at != -1:
+            spans.append((at, at + len(value)))
+            at = text.find(value, at + 1)
+
+    def word(i: int) -> bool:
+        return 0 <= i < len(text) and _WORD_CHAR.match(text, i) is not None
+
+    return [
+        (a, b)
+        for a, b in spans
+        if not (before is not None and a > 0 and before.match(text, a - 1, a))
+        and not (after is not None and after.match(text, b))
+        and (then is None or then.match(text, b) is not None)
+        and not (words and (word(a - 1) == word(a) or word(b - 1) == word(b)))
+    ]
+
+
 def label_fold(text: str) -> str:
     """``text`` in one spelling and one case, the one way every check folds
     a label's characters: NFC (``Ca\u0302\u0301p``, ``C\u00e2\u0301p`` and
@@ -1484,11 +1583,11 @@ def _record_chain(pairs: _Pairs) -> list[tuple[_Pairs, str]]:
     deepest naming an identity of its own (:func:`_own_ids`), the record:
     sibling records (``{"a": {"ID": "A"}}`` and ``{"b": {"ID": "B"}}``,
     each projected alone: :func:`json_records`) are ``A`` and ``B``, an
-    envelope beside its record (``{"ID": "E", "Page": 1, "a": {"ID":
-    "A"}}``) never the record, and a wrapped record (``{"record": {"ID":
-    "A"}}``) is a plain line's ``ID: A``. A sub-entity
-    (``{"ID": "A", "Owner": {"ID": "S"}}``) is a record of its own, read
-    apart before this (:func:`_record_paths`). The object itself when none
+    envelope beside its record (``{"ID": "E", "a": {"ID": "A"}}``) never
+    the record, and a wrapped record (``{"record": {"ID": "A"}}``) is a
+    plain line's ``ID: A``. A sub-entity (``{"ID": "A", "Mode": "x",
+    "Owner": {"ID": "S"}}``) is a record of its own, read apart before this
+    (:func:`_record_paths`). The object itself when none
     below it names one."""
     chain = [(pairs, "")]
     inner = _inner_objects(pairs)
@@ -1517,24 +1616,29 @@ def _own_ids(node: _Pairs) -> list[tuple[str, str]]:
     return out
 
 
-def _sub_entity(node: _Pairs, i: int) -> bool:
-    """The object under key ``i`` of ``node``, a JSON object naming an
-    identity and holding a field of its own, is a record of its own beside
-    it, a sub-entity (``Owner`` of ``{"ID": "A", "Mode": "Active", "Owner":
-    {"ID": "S"}}``): it names an identity of its own too, under a key
-    naming no record (``record`` of ``{"ID": "E", "record": {"ID": "A"}}``
-    holds the record an envelope wraps). Neither one's fields are the
-    other's (:func:`_project`). An object holding nothing of its own but
-    what names it (``{"Ref": "Beta", "data": {"ID": "A", ...}}``) is an
-    envelope, no record: what it wraps is the record (:func:`_json_ids`)."""
-    key, child = node[i]
-    return (
-        isinstance(child, _Pairs)
-        and not _identity_key(str(key))
-        and bool(_own_ids(child))
-        and bool(_own_ids(node))
-        and any(j != i and not _own_ids(_Pairs([kv])) for j, kv in enumerate(node))
-    )
+def _sub_entities(node: _Pairs) -> list[int]:
+    """The place of each object ``node``, a JSON object naming an identity
+    and holding a field of its own, holds that is a record of its own beside
+    it, a sub-entity (``Owner`` and ``Team`` of ``{"ID": "A", "Mode":
+    "Active", "Owner": {"ID": "S"}, "Team": {"ID": "T"}}``, one of them or
+    any number): it names an identity of its own too, under a key naming
+    none (``record`` of ``{"ID": "E", "record": {"ID": "A"}}`` holds the
+    record an envelope wraps). Neither one's fields are the other's
+    (:func:`_project`), however many sub-entities sit beside each other. An
+    object holding nothing of its own but what names it (``{"Ref": "Beta",
+    "data": {"ID": "A", ...}}``, ``{"ID": "E", "a": {"ID": "A"}, "b":
+    {"ID": "B"}}``) is an envelope, no record: what it wraps is the record,
+    or each sibling it holds is (:func:`_json_ids`)."""
+    if not _own_ids(node):
+        return []
+    subs = [
+        i
+        for i, child in _inner_objects(node)
+        if not _identity_key(str(node[i][0])) and _own_ids(child)
+    ]
+    held = set(subs)
+    own = any(j not in held and not _own_ids(_Pairs([kv])) for j, kv in enumerate(node))
+    return subs if own else []
 
 
 def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
@@ -1560,7 +1664,7 @@ def _inner_objects(pairs: _Pairs) -> list[tuple[int, _Pairs]]:
 
 
 def _record_paths(
-    pairs: _Pairs, path: tuple[int, ...] = (), entities: bool = True
+    pairs: _Pairs, path: tuple[int, ...] = ()
 ) -> Iterator[tuple[int, ...]]:
     """Where each record ``pairs``, a JSON object's, is or holds sits, by
     the place of each key down to it: the object itself, whatever keys it
@@ -1572,18 +1676,23 @@ def _record_paths(
     the keys beside them and above them hold every one's, never one
     sibling's fields another's. An array's elements are none (each a record
     no field of which ever proves one: :func:`json_element_fields`). An
-    object naming an identity of its own that holds one object naming its
-    own under a key naming no record (``{"ID": "A", "Owner": {"ID": "S"}}``:
-    :func:`_sub_entity`) is two records, each with its own fields alone
-    (:func:`_project`), unless not ``entities``: one record, as the record a
-    screen names reads (:func:`on_record`)."""
+    object naming an identity of its own and holding a field of its own,
+    with objects naming their own under keys naming no record (``{"ID":
+    "A", "Mode": ..., "Owner": {"ID": "S"}, "Team": {"ID": "T"}}``:
+    :func:`_sub_entities`, one of them or many), is a record and each of
+    those another, each with its own fields alone (:func:`_project`): the
+    record a screen names (:func:`on_record`) is read so too."""
     at, node = path, pairs
     inner = _inner_objects(node)
-    while len(inner) == 1:
-        if entities and _sub_entity(node, inner[0][0]):
+    while True:
+        subs = _sub_entities(node)
+        if subs:
             yield at
-            yield from _record_paths(inner[0][1], (*at, inner[0][0]))
+            for i in subs:
+                yield from _record_paths(node[i][1], (*at, i))
             return
+        if len(inner) != 1:
+            break
         # A wrapper of one object (``{"response": {...}}``): the records
         # are wherever the objects below it part.
         ((i, node),) = inner
@@ -1593,7 +1702,7 @@ def _record_paths(
         yield path
         return
     for i, v in inner:
-        yield from _record_paths(v, (*at, i), entities)
+        yield from _record_paths(v, (*at, i))
 
 
 def _project(
@@ -1613,7 +1722,7 @@ def _project(
     (a history key's object) stays. ``keep`` is read as the places on the
     way down to it too, once, so each key is judged by a look-up, never by
     reading every record's place again. A record holding another
-    (``records``, every record's place: a sub-entity, :func:`_sub_entity`)
+    (``records``, every record's place: a sub-entity, :func:`_sub_entities`)
     keeps none of it, and nothing of its own on the way down to it (``ID``
     and ``Mode`` of ``{"ID": "A", "Mode": ..., "Owner": {...}}`` are never
     ``Owner``'s)."""
@@ -1669,7 +1778,7 @@ _Found = dict[int, tuple[_Pairs, list[tuple[int, ...]], set[tuple[int, ...]]]]
 
 
 def _records(
-    text: str, entities: bool = True
+    text: str,
 ) -> tuple[list[str], _Found, list[tuple[int, tuple[int, ...]]], dict[int, list[int]]]:
     """``text``'s lines (:func:`split_lines`), the records each holds by its
     line (:data:`_Found`), every record's place, line and path, in order,
@@ -1687,7 +1796,7 @@ def _records(
     for n, row in enumerate(rows):
         pairs = _json_pairs(row)
         if pairs is not None:
-            paths = list(_record_paths(pairs, entities=entities))
+            paths = list(_record_paths(pairs))
             found[n] = (pairs, paths, _holding(paths))
     plain = _plain_heads(rows, found)
     for n in plain:
@@ -2053,7 +2162,7 @@ def _alone(
     return "\n".join(out)
 
 
-def json_records(text: str, entities: bool = True) -> list[str]:
+def json_records(text: str) -> list[str]:
     """``text`` as each JSON record it holds reads alone (:func:`_records`:
     every JSON object on a line of its own, or each sibling object one holds
     below its keys), the others gone (:func:`_alone`), each with the
@@ -2064,8 +2173,8 @@ def json_records(text: str, entities: bool = True) -> list[str]:
     one write; ``[text]`` when it holds fewer than two. The lines no record
     holds are read once, every record's text that and its own line alone,
     as long to read as the text is for each record. A sub-entity
-    (:func:`_sub_entity`) is a record of its own, unless not ``entities``."""
-    rows, found, places, blocks = _records(text, entities)
+    (:func:`_sub_entities`) is a record of its own."""
+    rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [text]
     heads, owned = _held(rows, found, blocks)
@@ -2193,22 +2302,33 @@ def _joined(rows: list[str], shared: list[int], own: dict[int, str]) -> str:
     return "\n".join(lines)
 
 
-def on_record(text: str, shows: Callable[[str], bool]) -> str:
+def on_record(text: str, shows: Callable[[str], bool]) -> str | None:
     """``text`` as the record ``shows`` reads (a pinned identity) is shown:
     when it holds two JSON records or more (:func:`json_records`: ``{"ID":
     "A01", "Ref": "Beta"}`` then ``{"Name": "Other", "Dose": "5"}``,
-    ``{"a": {...}, "b": {...}}``), every record ``shows`` does not find
-    in the text without the others is gone, so a field of another record
-    never proves a write of this one; else ``text`` as it is. What no
-    record's. A sub-entity (``Owner`` of ``{"ID": "A", "Mode": ...,
-    "Owner": {"ID": "S"}}``: :func:`_sub_entity`) is part of the record
-    holding it here: it names no other record beside the one shown."""
-    rows, found, places, blocks = _records(text, entities=False)
+    ``{"a": {...}, "b": {...}}``), ``None`` when any record ``shows`` does
+    not find in the text without the others stands beside the ones it finds,
+    which one a value is on not known; else ``text`` as it is. A sub-entity
+    of a record it finds (``Owner`` of ``{"ID": "A", "Mode": ..., "Owner":
+    {"ID": "S"}}``: :func:`_sub_entities`) names no other record beside it,
+    but is a record of its own: when ``shows`` does not find it alone it is
+    gone, all it holds with it, so a write it alone shows is never proved
+    by the pin its parent shows."""
+    rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return text
-    texts = json_records(text, entities=False)
+    texts = json_records(text)
     kept = {at for at, t in zip(places, texts) if shows(t)}
-    return text if len(kept) == len(places) else _alone(rows, found, kept, blocks)
+    if len(kept) == len(places):
+        return text
+    under = {n: [p for m, p in kept if m == n] for n, _p in places}
+    if any(
+        at not in kept
+        and not any(p == at[1][: len(p)] and p != at[1] for p in under[at[0]])
+        for at in places
+    ):
+        return None
+    return _alone(rows, found, kept, blocks)
 
 
 #: Reads one JSON value at a place in a text, a masked URI's characters

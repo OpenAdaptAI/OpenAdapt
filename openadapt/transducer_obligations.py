@@ -47,6 +47,7 @@ from openadapt.transducer_fields import (
     json_records,
     label_fold,
     label_key,
+    literal_spans,
     mask_uris,
     names_a_field,
     names_history,
@@ -369,8 +370,34 @@ def _abbreviated_label(label: str) -> str:
 
 
 def _label_lines(label: str, text: str) -> list[str]:
-    pattern = re.compile(rf"(?<![\w-]){re.escape(label)}[\"']?[ \t]*[:=#]", re.I)
-    return [line for line in split_lines(text) if pattern.search(line)]
+    """Each line of ``text`` showing ``label``, in any case, as a field's
+    label: found by plain string search (:func:`~openadapt.transducer_fields.
+    literal_spans`), never a pattern of what a screen labelled."""
+    return [
+        line
+        for line in split_lines(text)
+        if literal_spans(line, label, _WORD_DASH, fold=True, then=_LABEL_END)
+    ]
+
+
+#: A word character or a hyphen: what may not stand before a label, nor
+#: beside a value a task names (:func:`_label_lines`, ``in_scope``).
+_WORD_DASH = re.compile(r"[\w-]")
+
+#: A label's end: a quote, then its separator (:func:`_label_lines`).
+_LABEL_END = re.compile(r"[\"']?[ \t]*[:=#]")
+
+
+def _without_value(line: str, value: str) -> str:
+    """``line`` with each place showing ``value``, in any case, a space,
+    leftmost first and never overlapping: found by plain string search, as
+    :func:`_label_lines` finds a label."""
+    out, at = [], 0
+    for a, b in literal_spans(line, value, fold=True):
+        if a >= at and b > a:
+            out.append(line[at:a] + " ")
+            at = b
+    return "".join(out) + line[at:]
 
 
 def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
@@ -413,9 +440,7 @@ def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
         refusing = [
             line
             for line in lines
-            if has_negation_or_modal(
-                re.sub(re.escape(ob.expected_value), " ", line, flags=re.IGNORECASE)
-            )
+            if has_negation_or_modal(_without_value(line, ob.expected_value))
         ]
         if lines and not refusing:
             return True
@@ -995,6 +1020,11 @@ def _whole_line_value_matches(
     )
 
 
+#: What follows a quantity inside a longer one (:func:`_inside_quantity`):
+#: a suffix, a unit, a product or a spaced join.
+_SUFFIX = re.compile(rf"[\w%/\u00b5\u03bc\u03a9]|{_PRODUCT}|{_SPACED_JOIN}", re.I)
+
+
 def _inside_quantity(expected: str, value: str) -> bool:
     """``expected``, a quantity alone (``\u20ac123.00``, ``125.0 N``), shows in
     ``value`` only inside a longer one (``\u20ac123.00%``, ``\u20ac123.00k``,
@@ -1009,9 +1039,9 @@ def _inside_quantity(expected: str, value: str) -> bool:
         # ``$5.00 %``) still makes it another, and so does its number under
         # another unit with no currency sign (``5%``, ``5 mg``, ``5 \u20ac``).
         return suffixed_amount(core, value) or amount_in_other_unit(core, value)
-    suffix = rf"(?=[\w%/\u00b5\u03bc\u03a9]|{_PRODUCT}|{_SPACED_JOIN})"
-    found = re.escape(core) + suffix
-    return bool(re.search(found, _squash(value), re.I))
+    # By plain string search, never a pattern of the value (:func:`~
+    # openadapt.transducer_fields.literal_spans`).
+    return bool(literal_spans(_squash(value), core, fold=True, then=_SUFFIX))
 
 
 def _other_unit(expected: str, value: str, units: Collection[str]) -> bool:
@@ -1571,8 +1601,7 @@ def merge_obligations_from_document(
             value = _norm(value)
             return bool(value) and (
                 value in existing_values
-                or re.search(rf"(?<![\w-]){re.escape(value)}(?![\w-])", instruction)
-                is not None
+                or bool(literal_spans(instruction, value, _WORD_DASH, _WORD_DASH))
             )
 
         candidates = [ob for ob in candidates if in_scope(ob.expected_value)]

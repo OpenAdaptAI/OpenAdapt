@@ -39,6 +39,8 @@ from openadapt.transducer_fact_ledger import (
     is_non_gui_modality,
     verifier_passed,
 )
+from openadapt.transducer_fields import casefold_spans as _casefold_spans
+from openadapt.transducer_fields import literal_spans
 from openadapt.transducer_fresh_view import (
     FetchObserver,
     SaveEvidenceVerdict,
@@ -327,59 +329,6 @@ def _utc_now_iso() -> str:
 #: The ``action_summary`` key an older WAL logged reopened values under: read
 #: once on restore, never merged into a row written since.
 _LEGACY_REOPENED = "reopened_fields"
-
-
-def _case_key(ch: str) -> str:
-    """``ch`` as every character it is in some case reads (:func:`_casefold_spans`):
-    its uppercase's lowercase, folded, when each is one character (``ı``,
-    ``I`` and ``i`` all ``i``; ``ς``, ``σ`` and ``Σ`` all ``σ``), else its
-    case folding (``ß`` is ``ss``). Two characters equal, or equal lowered,
-    uppercased or folded, always read the same: no pattern is compiled to
-    match them in any case."""
-    up = ch.upper()
-    if len(up) == 1:
-        low = up.lower()
-        if len(low) == 1:
-            return low.casefold()
-    return ch.casefold()
-
-
-def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
-    """``(start, end)`` of each whole-character span of ``text`` that is
-    ``secret`` in any case, each character by :func:`_case_key`
-    (``SYNTHΣ9`` for ``Synthσ9``, ``STRASSE9`` for ``Straße9``, ``Iıdemo9``
-    for ``ııdemo9``), left to right, overlapping ones too (``aba`` twice in
-    ``ababa``)."""
-    want = "".join(_case_key(ch) for ch in secret)
-    if not want:
-        return []
-    if text.isascii():
-        # Each character keys to one, its lowercase: positions are kept.
-        hay, found = text.lower(), []
-        at = hay.find(want)
-        while at != -1:
-            found.append((at, at + len(want)))
-            at = hay.find(want, at + 1)
-        return found
-    starts: dict[int, int] = {}
-    ends: dict[int, int] = {}
-    folded: list[str] = []
-    pos = 0
-    for i, ch in enumerate(text):
-        f = _case_key(ch)
-        starts[pos] = i
-        pos += len(f)
-        ends[pos] = i + 1
-        folded.append(f)
-    hay = "".join(folded)
-    spans: list[tuple[int, int]] = []
-    at = hay.find(want)
-    while at != -1:
-        end = at + len(want)
-        if at in starts and end in ends:
-            spans.append((starts[at], ends[end]))
-        at = hay.find(want, at + 1)
-    return spans
 
 
 def _canonical_json_bytes(payload: Any) -> bytes:
@@ -1569,12 +1518,12 @@ class OpaqueCredentialVault:
         width = 3 * max(len(s) for _k, s in items) + max(
             len(self.HANDLE_PREFIX) + len(k) for k, _s in items
         )
-        handle_re = re.compile(
-            "|".join(
-                re.escape(f"{self.HANDLE_PREFIX}{k}")
-                for k in sorted((k for k, _s in items), key=len, reverse=True)
-            )
-        )
+        # Each handle, found by plain string search (:func:`~openadapt.
+        # transducer_fields.literal_spans`): no pattern of a key is compiled.
+        handles = [
+            f"{self.HANDLE_PREFIX}{k}"
+            for k in sorted((k for k, _s in items), key=len, reverse=True)
+        ]
 
         first, emitted = self._redact_pass(value, items)
         text = _Rope(first)
@@ -1582,9 +1531,10 @@ class OpaqueCredentialVault:
         def whole(at: int, left: bool) -> int:
             # ``at`` moved out of any handle it falls inside.
             lo = max(0, at - width)
-            for m in handle_re.finditer(text.slice(lo, min(text.size, at + width))):
-                if lo + m.start() < at < lo + m.end():
-                    return lo + (m.start() if left else m.end())
+            chunk = text.slice(lo, min(text.size, at + width))
+            for a, b in sorted(s for h in handles for s in literal_spans(chunk, h)):
+                if lo + a < at < lo + b:
+                    return lo + (a if left else b)
             return at
 
         for _ in range(len(first) + len(items) + 2):
@@ -1631,11 +1581,9 @@ class OpaqueCredentialVault:
         # secret is ever found inside one (``code`` in ``demo-code``).
         handles = _disjoint(
             [
-                (m.start(), m.end())
+                span
                 for key_name in sorted((k for k, _s in items), key=len, reverse=True)
-                for m in re.finditer(
-                    re.escape(f"{self.HANDLE_PREFIX}{key_name}"), value
-                )
+                for span in literal_spans(value, f"{self.HANDLE_PREFIX}{key_name}")
             ]
         )
         for key_name, secret in items:
@@ -2862,7 +2810,7 @@ class SimplexTransducer:
                     if se in item.entities:
                         anchored = True
                         break
-                    if len(se) >= 3 and re.search(rf"\b{re.escape(se)}\b", text_low):
+                    if len(se) >= 3 and literal_spans(text_low, se, words=True):
                         anchored = True
                         break
                 if not anchored and req_norm:
@@ -2872,9 +2820,7 @@ class SimplexTransducer:
                             break
                 if not anchored and instr_low:
                     for ent in item.entities:
-                        if len(ent) >= 3 and re.search(
-                            rf"\b{re.escape(ent)}\b", instr_low
-                        ):
+                        if len(ent) >= 3 and literal_spans(instr_low, ent, words=True):
                             anchored = True
                             break
                 # For file-path items, anchor paths that either share a token with
@@ -3231,8 +3177,8 @@ class SimplexTransducer:
                 if len(existing) >= 3
             ):
                 return True
-            if len(ent_low) >= 3 and re.search(
-                rf"\b{re.escape(ent_low)}\b", in_scope_corpus
+            if len(ent_low) >= 3 and literal_spans(
+                in_scope_corpus, ent_low, words=True
             ):
                 return True
             return False
@@ -3266,8 +3212,7 @@ class SimplexTransducer:
                     if _is_in_scope_entity(pn_low):
                         continue
                     if pn_low in src.entities or (
-                        len(pn_low) >= 3
-                        and re.search(rf"\b{re.escape(pn_low)}\b", src_low)
+                        len(pn_low) >= 3 and literal_spans(src_low, pn_low, words=True)
                     ):
                         if pn not in matched_ents:
                             matched_ents.append(pn)
@@ -3284,8 +3229,8 @@ class SimplexTransducer:
                                 matched_ents.append(src_ent)
                             if src.container_id not in matched_cids:
                                 matched_cids.append(src.container_id)
-                    elif len(ent_low) >= 3 and re.search(
-                        rf"\b{re.escape(ent_low)}\b", seg_low
+                    elif len(ent_low) >= 3 and literal_spans(
+                        seg_low, ent_low, words=True
                     ):
                         if src_ent not in matched_ents:
                             matched_ents.append(src_ent)
