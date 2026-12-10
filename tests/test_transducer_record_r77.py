@@ -169,8 +169,11 @@ def test_r77_a_legacy_wal_never_restores_an_echo(tmp_path: Path, control: str) -
     )
     assert "contradicted_values" in logged
     # The control and the text restore as markers naming no digest: neither
-    # echoes the other, so the control still stands (fail closed).
+    # echoes the other, so the control still stands (fail closed). Live, a
+    # control saying what the text said goes with it; a WAL that lost the
+    # digests cannot tell, so a restart refuses where the process verified.
     assert cold != "VERIFIED", (live, cold)
+    assert (live == "VERIFIED") is (control == "Inactive"), (live, cold)
     if control == "Pending":
         assert live == cold, (live, cold)
 

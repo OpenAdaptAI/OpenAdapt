@@ -2321,10 +2321,12 @@ def on_record(text: str, shows: Callable[[str], bool]) -> str | None:
     kept = {at for at, t in zip(places, texts) if shows(t)}
     if len(kept) == len(places):
         return text
-    under = {n: [p for m, p in kept if m == n] for n, _p in places}
+    # A record ``shows`` does not find is a sub-entity of one it finds when
+    # a place above it on its line is kept: a look-up for each, never every
+    # kept record read again.
     if any(
         at not in kept
-        and not any(p == at[1][: len(p)] and p != at[1] for p in under[at[0]])
+        and not any((at[0], at[1][:k]) in kept for k in range(len(at[1])))
         for at in places
     ):
         return None

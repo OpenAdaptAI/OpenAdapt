@@ -1532,7 +1532,10 @@ class OpaqueCredentialVault:
             # ``at`` moved out of any handle it falls inside.
             lo = max(0, at - width)
             chunk = text.slice(lo, min(text.size, at + width))
-            for a, b in sorted(s for h in handles for s in literal_spans(chunk, h)):
+            # Leftmost, the longest of those first, as an alternation of the
+            # handles longest first reads them (``vault://pw2`` over ``pw``).
+            spans = (s for h in handles for s in literal_spans(chunk, h))
+            for a, b in sorted(spans, key=lambda s: (s[0], -s[1])):
                 if lo + a < at < lo + b:
                     return lo + (a if left else b)
             return at
