@@ -2362,11 +2362,16 @@ class _Index:
         ``(B, X)`` leaps once for each row the keys part, and many rows
         each its own ``id`` beside one ``ref`` they share, each looked up
         in turn, leap once each, never along every row the shared ``ref``
-        allows before it."""
+        allows before it. Each key's values are read once, those no
+        candidate shows dropped (``ID`` of ``A`` beside many absent ones),
+        so a leap reads only the values that may meet one."""
+        present = {
+            k: [x for x in ids[k] if x in self.by[k]] for k in ids if k in self.by
+        }
         keys = sorted(
-            (k for k in ids if k in self.by),
+            present,
             key=lambda k: (
-                sum(len(self.by[k].get(x, ())) for x in ids[k])
+                sum(len(self.by[k][x]) for x in present[k])
                 + len(self.view)
                 - self.shown[k]
             ),
@@ -2377,7 +2382,7 @@ class _Index:
         agreed = 0  # how many keys in a row allow ``at``
         j = 0
         while True:
-            got = self._allowed(keys[j], ids[keys[j]], at)
+            got = self._allowed(keys[j], present[keys[j]], at)
             if got is None:
                 return False
             if got != at:
@@ -2387,7 +2392,7 @@ class _Index:
                 return True
             j = (j + 1) % len(keys)
 
-    def _allowed(self, k: str, values: frozenset[str], at: int) -> int | None:
+    def _allowed(self, k: str, values: Sequence[str], at: int) -> int | None:
         """The first place at or after ``at`` key ``k`` allows for a record
         showing ``values`` of it (:meth:`meets_any`): one holding one of
         them, or none of ``k`` (:meth:`missing`), each found by a binary
@@ -2733,8 +2738,9 @@ def _restored_records(
                 logged[at] = None
                 continue
             views = _logged_views(row[5], salt)
-            if views or row[5] == []:
-                logged[at] = views
+            # Views read as none from views logged (a candidate not shaped
+            # as one) are not as logged: the write contradicted.
+            logged[at] = views if views or row[5] == [] else None
     for w, key in zip(writes, every):
         if key not in logged:
             continue
@@ -2785,7 +2791,11 @@ def _digests_well_formed(payload: Any) -> bool:
     if not isinstance(payload, list):
         return False
     if payload and all(isinstance(c, Mapping) for c in payload):
-        return all(digests(v) for c in payload for v in c.values())
+        return all(
+            isinstance(k, str) and k.strip() and digests(v)
+            for c in payload
+            for k, v in c.items()
+        )
     return all(
         isinstance(view, list)
         and bool(view)
@@ -2832,18 +2842,22 @@ def _logged_views(payload: Any, salt: str) -> list[list[_Ids]]:
     if not isinstance(payload, list) or not payload:
         return []
     if all(isinstance(c, Mapping) for c in payload):
-        cands = (ids(c, digest, lambda _k, x: x) for c in payload)
+        cands = [ids(c, digest, lambda _k, x: x) for c in payload]
         view = [c for c in cands if c is not None]
-        return [_distinct(view)] if view else []
+        # A candidate not shaped as one is never dropped, the rest read as
+        # all the record was: no view at all (fail closed).
+        return [_distinct(view)] if len(view) == len(cands) else []
     views = []
-    for view in payload:
+    for each in payload:
         got = (
-            [c for c in (ids(c, str, lambda _k, x: x) for c in view) if c is not None]
-            if isinstance(view, list)
+            [ids(c, str, lambda _k, x: x) for c in each]
+            if isinstance(each, list)
             else []
         )
-        if got:
-            views.append(_distinct(got))
+        view = [c for c in got if c is not None]
+        if not view or len(view) < len(got):
+            return []
+        views.append(_distinct(view))
     return views
 
 
@@ -5312,30 +5326,35 @@ class TransducerV3Hooks:
         # marker for each place, which echoes no other (fail closed).
         digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
 
+        def located(m: list[str]) -> tuple[str, str]:
+            # A label and a place as they compare (:func:`_unit_label`, as
+            # :meth:`contradiction_markers` logs the label): a label or a
+            # place, never neither once read so (``[" ", ""]`` names none).
+            return _unit_label(m[0]), m[1].strip()
+
         def value(m: Any) -> bool:
-            # A label, a place and a digest, then the view it was shown in:
-            # a label or a place, never neither (none is logged so).
+            # A label, a place and a digest, then the view it was shown in.
             return (
                 isinstance(m, list)
                 and texts(m[0:-1], 3)
                 and _is_index(m[-1])
-                and (m[0], m[1]) != ("", "")
+                and located(m) != ("", "")
             )
 
         places = listed(
-            "contradicted_fields", lambda m: texts(m, 2) and (m[0], m[1]) != ("", "")
+            "contradicted_fields", lambda m: texts(m, 2) and located(m) != ("", "")
         )[0]
         values, whole = listed("contradicted_values", value)
         # A value at a place no field names (``["", ""]`` for ``Mode``) stood
         # against a write, which is not known: every write contradicted,
         # never the value dropped.
-        at_fields = {(m[0], m[1]) for m in places}
-        if not whole or any((m[0], m[1]) not in at_fields for m in values):
+        at_fields = {located(m) for m in places}
+        if not whole or any(located(m) not in at_fields for m in values):
             broken = True
             values = []
         views = _restored_views(m[3] for m in values)
         for m in values:
-            at = (m[0], m[1])
+            at = located(m)
             # Only a digest this code logs names a value
             # (:func:`_is_echo_digest`): one an older WAL logged, untagged,
             # restores as the bare marker, which echoes nothing
@@ -5347,7 +5366,7 @@ class TransducerV3Hooks:
         ep.reopened_fields = [
             (m[0], m[1], v, view)
             for m in places
-            for v, view in digests.get((m[0], m[1]), [(_RestoredDigest(), 0)])
+            for v, view in digests.get(located(m), [(_RestoredDigest(), 0)])
         ]
         # An older WAL logged what the record showed, values and all
         # (``reopened_fields``): what it holds still stands, judged here as a

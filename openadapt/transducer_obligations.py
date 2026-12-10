@@ -1403,10 +1403,10 @@ def _unlabeled(
             label, value = m["label"].strip(), m["value"]
             # A label ending its line with no value shows the one below it
             # (``Delivery Note:`` then ``Albion``).
-            shown = value or (shown_below if b == len(line) else "")
+            shown = value if value.strip() else shown_below if b == len(line) else ""
             if blank is None or blank(label, shown):
                 line = _blank(line, a, b)
-                below = not value and b == len(line)
+                below = not value.strip() and b == len(line)
             elif values:
                 keep = heading(label, value) if heading else 0
                 start = a + m.start("label") + keep if keep else a
@@ -1691,6 +1691,39 @@ def build_hold_done_prompt(missing: Sequence[CompiledFieldObligation]) -> str:
     return "\n".join(lines)
 
 
+class _Fold:
+    """The fallback labels a run of parts records share shows for a write
+    (:func:`diff_readback_against_obligations`), each with whether every
+    value it shows on them is the written one: the run before it
+    (``parent``) and one part more (``labels``), so a run is read once,
+    only its last part's labels, never again the run before it (the text
+    every record shares, many labels of it, beside many records each under
+    a heading of its own)."""
+
+    def __init__(self, parent: _Fold | None, labels: dict[str, bool]) -> None:
+        self.parent = parent
+        self.labels = labels
+        #: How many labels the run proves: shown, and the written value on
+        #: every part showing it.
+        self.proved = parent.proved if parent else 0
+        for label, ok in labels.items():
+            before = parent.state(label) if parent else None
+            after = ok if before is None else before and ok
+            self.proved += (after is True) - (before is True)
+
+    def state(self, label: str) -> bool | None:
+        """Whether ``label`` shows the written value on every part of the
+        run showing it, ``None`` when none does."""
+        out: bool | None = None
+        fold: _Fold | None = self
+        while fold is not None:
+            ok = fold.labels.get(label)
+            if ok is not None:
+                out = ok if out is None else out and ok
+            fold = fold.parent
+        return out
+
+
 def diff_readback_against_obligations(
     obligations: Sequence[CompiledFieldObligation],
     readback_text: str,
@@ -1750,7 +1783,9 @@ def diff_readback_against_obligations(
     # Of each run of parts records share, for each write, the fallback
     # labels proved on them (their every value the written one) and those
     # contradicted: folded once, never again for each record.
-    folded: dict[tuple[int, ...], tuple[frozenset[str], frozenset[str]]] = {}
+    folded: dict[tuple[int, ...], _Fold] = {}
+    # Each obligation on each record's parts, judged once.
+    judged: dict[tuple[int, ...], bool] = {}
 
     def on(o: CompiledFieldObligation, parts: tuple[str, ...]) -> bool:
         # A write is proved on a record when a part of it proves it and none
@@ -1771,29 +1806,40 @@ def diff_readback_against_obligations(
                 )
             return proved[key]
 
-        got = [one(p) for p in parts]
+        key = (id(o), *(id(p) for p in parts))
+        if key not in judged:
+            # Records sharing every part (rows a history block holds, each
+            # read as the text no record holds) are judged once.
+            judged[key] = judge(o, parts, [one(p) for p in parts])
+        return judged[key]
+
+    def judge(
+        o: CompiledFieldObligation,
+        parts: tuple[str, ...],
+        got: list[bool | None | dict[str, bool]],
+    ) -> bool:
         if o.kind != "write" or True in got or False in got:
             return True in got and (o.kind != "write" or False not in got)
-        # The parts it shares folded once (:data:`folded`), then its own
+        # The parts it shares folded once, each run of them from the first
+        # one more part on the run before it (:class:`_Fold`), then its own
         # labels alone read against them: a label proves when it is shown
         # and contradicted on none, so many records beside many shared
-        # labels are judged in time linear in them.
-        key = (id(o), *(id(p) for p in parts[:-1]))
-        if key not in folded:
-            labels: dict[str, bool] = {}
-            for g in got[:-1]:
-                for label, ok in (g or {}).items():
-                    labels[label] = labels.get(label, True) and ok
-            folded[key] = (
-                frozenset(lb for lb, ok in labels.items() if ok),
-                frozenset(lb for lb, ok in labels.items() if not ok),
-            )
-        shared, against = folded[key]
+        # labels, each under a heading of its own, are judged in time linear
+        # in them, the labels of a part every record shares read once.
+        fold: _Fold | None = None
+        for i in range(len(parts) - 1):
+            key = (id(o), *(id(p) for p in parts[: i + 1]))
+            if key not in folded:
+                g = got[i]
+                folded[key] = _Fold(fold, g if isinstance(g, dict) else {})
+            fold = folded[key]
         mine = got[-1] if isinstance(got[-1], dict) else {}
-        if any(ok and lb not in against for lb, ok in mine.items()):
+        if fold is None:
+            return any(mine.values())
+        if any(ok and fold.state(lb) is not False for lb, ok in mine.items()):
             return True
-        return len(shared) > sum(
-            1 for lb, ok in mine.items() if not ok and lb in shared
+        return fold.proved > sum(
+            1 for lb, ok in mine.items() if not ok and fold.state(lb)
         )
 
     def shown(parts: tuple[str, ...]) -> tuple[bool, int]:
