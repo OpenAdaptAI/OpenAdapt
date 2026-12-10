@@ -1017,15 +1017,15 @@ def test_adoption_hashes_the_bytes_it_classified(tmp_path, monkeypatch):
         writer = sealed_set.SealedSetWriter(run, "run", crypto.resolve_key(None))
         target = run / "report.json"
         target.write_bytes(_envelope())
-        real = Path.read_bytes
+        real = sealed_set._read_entry  # the set's one physical reader
 
-        def swap_after_first_read(self):
-            data = real(self)
-            if self == target:
+        def swap_after_first_read(path):
+            data = real(path)
+            if Path(path) == target:
                 target.write_bytes(b'{"synthetic_app": false}')
             return data
 
-        monkeypatch.setattr(Path, "read_bytes", swap_after_first_read)
+        monkeypatch.setattr(sealed_set, "_read_entry", swap_after_first_read)
         with pytest.raises(sealed_set.SealedSetError):
             writer.finalize(adopt_external=True)
         monkeypatch.undo()

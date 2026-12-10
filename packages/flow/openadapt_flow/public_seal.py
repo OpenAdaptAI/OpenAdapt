@@ -65,6 +65,7 @@ from openadapt_flow.offline_seal import (
     sign_subject,
     signing_payload,
 )
+from openadapt_flow.private_file import read_regular_file
 
 if TYPE_CHECKING:
     from openadapt_flow.seal_keys import SealSigner
@@ -265,7 +266,7 @@ def _verified_private_seal(run_dir: Path) -> tuple[LocalSealV1, dict[str, Any]]:
     signature must verify under the key it names.
     """
     try:
-        raw_seal = loads_strict((run_dir / SEAL_FILE).read_text(encoding="utf-8"))
+        raw_seal = loads_strict(read_regular_file(run_dir / SEAL_FILE).decode("utf-8"))
     except FileNotFoundError as exc:
         raise PublicSealError(
             "unsealed", f"{run_dir} has no {SEAL_FILE}; seal the run first"
@@ -493,7 +494,7 @@ def _existing(run_dir: Path, digest: str, key_id: str) -> Optional[dict[str, Any
     """
     path = run_dir / PUBLIC_SEAL_FILE
     try:
-        raw = path.read_bytes()
+        raw = read_regular_file(path)
     except OSError:
         return None
     result = verify_public_seal(raw)

@@ -45,7 +45,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import dataclasses
-import errno
 import hashlib
 import json
 import os
@@ -72,6 +71,12 @@ from openadapt_types.seal import (
     seal_key_id,
 )
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
+
+from openadapt_flow.private_file import (  # noqa: F401  (re-exported)
+    _REPARSE_POINT,
+    _regular_entry,
+    read_regular_file,
+)
 
 if TYPE_CHECKING:
     from openadapt_flow.runtime.durable.checkpoint import RunManifest
@@ -388,47 +393,6 @@ def recorded_in_index(path: Path) -> bool:
         return sealed_set.open_set(root).recorded(rel)
     except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
         raise ManifestUnreadable(str(path)) from exc
-
-
-def read_regular_file(path: Path) -> bytes:
-    """``path``'s bytes, from a regular file only. It is opened without
-    following a symlink and without blocking (a FIFO with no writer would
-    stall the reader, which holds the run's lock), and checked through the
-    open descriptor before a byte is read: a FIFO, socket, device, directory
-    or symlink raises ``OSError``."""
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    # Where open can't refuse a link itself (Windows), the name is looked at
-    # first, and the file opened must be the one looked at.
-    seen = _regular_entry(path) if nofollow is None else None
-    fd = os.open(path, flags | (nofollow or 0))
-    try:
-        found = os.fstat(fd)
-        if not stat.S_ISREG(found.st_mode) or (
-            seen is not None and not os.path.samestat(seen, found)
-        ):
-            raise OSError(errno.EINVAL, "not a regular file", str(path))
-        chunks = []
-        while chunk := os.read(fd, 1 << 16):
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
-
-
-#: Windows: a symlink or junction, which ``os.lstat`` reports as a reparse point.
-_REPARSE_POINT = 0x400
-
-
-def _regular_entry(path: Path) -> os.stat_result:
-    """``os.lstat(path)``, refused (``OSError``) unless it is a regular file
-    and no link or reparse point."""
-    seen = os.lstat(path)
-    if not stat.S_ISREG(seen.st_mode) or (
-        getattr(seen, "st_file_attributes", 0) & _REPARSE_POINT
-    ):
-        raise OSError(errno.EINVAL, "not a regular file", str(path))
-    return seen
 
 
 def run_is_synthetic(

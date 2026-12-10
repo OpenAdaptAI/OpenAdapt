@@ -35,7 +35,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,9 +164,13 @@ def attach_receipt(
 def _attach_receipt_locked(
     run_dir: Path, receipt: Mapping[str, Any], execution_id: str
 ) -> Path:
+    from openadapt_flow.private_file import read_regular_file
+
     report_path = Path(run_dir) / "report.json"
-    raw = report_path.read_text(encoding="utf-8")
-    report = json.loads(raw)
+    # A regular file only, read without blocking: a FIFO there would stall
+    # this attach, and every signer waiting on the run's lock.
+    raw = read_regular_file(report_path)
+    report = json.loads(raw.decode("utf-8"))
     if not isinstance(report, dict) or report.get("execution_outcome") != "VERIFIED":
         raise CloudSealError("local_not_verified")
     if receipt.get("execution_id") != execution_id:
@@ -178,8 +181,8 @@ def _attach_receipt_locked(
             "execution_mismatch", "report already bound to another execution"
         )
     pre = report_path.with_name("report.pre-seal.json")
-    if not pre.exists():
-        shutil.copy2(report_path, pre)
+    if not os.path.lexists(pre):
+        pre.write_bytes(raw)  # the bytes read above, never a second open
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
     tmp = report_path.with_name("report.json.seal-tmp")
@@ -217,7 +220,9 @@ def attach_from_cloud(
         cloud_url or env.get("OPENADAPT_CLOUD_URL", "") or DEFAULT_CLOUD_URL
     ).strip()
     try:
-        report = json.loads((Path(run_dir) / "report.json").read_text(encoding="utf-8"))
+        from openadapt_flow.private_file import read_regular_file
+
+        report = json.loads(read_regular_file(Path(run_dir) / "report.json"))
     except (OSError, ValueError):
         return AttachResult(False, "report_unreadable", execution_id)
     if not isinstance(report, dict) or report.get("execution_outcome") != "VERIFIED":

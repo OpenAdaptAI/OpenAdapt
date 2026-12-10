@@ -1279,9 +1279,14 @@ def read_run_summary(run_dir: Path | str) -> Optional[dict[str, Any]]:
     """The run's ``run-receipt/v2`` summary, from ``run-summary.json`` or an older ``receipt.json``."""
     import json as _json
 
+    from openadapt_flow.private_file import read_regular_file
+
     for name in (f"{SUMMARY_STEM}.json", "receipt.json"):
         try:
-            data = _json.loads((Path(run_dir) / name).read_text(encoding="utf-8"))
+            # A regular file only, read without blocking: a FIFO there would
+            # stall a public card made under the run's receipt lock.
+            raw = read_regular_file(Path(run_dir) / name)
+            data = _json.loads(raw.decode("utf-8"))
         except (OSError, ValueError):
             continue
         # A summary, never the signed receipt (a DSSE envelope) that now

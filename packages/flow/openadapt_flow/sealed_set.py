@@ -59,6 +59,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Final, Iterator, Literal, Optional
 
 from openadapt_flow import crypto
+from openadapt_flow.private_file import read_regular_file as _read_entry
 from openadapt_flow.sealed_maintenance import mutation_lock
 
 HEADER: Final[str] = ".openadapt-sealed.json"
@@ -523,7 +524,7 @@ def is_sealed(root: Path | str) -> bool:
 
 def read_header(root: Path | str) -> dict[str, object]:
     try:
-        raw = (Path(root) / HEADER).read_bytes()
+        raw = _read_entry(Path(root) / HEADER)
     except OSError as exc:
         raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
     return parse_header_bytes(raw)
@@ -944,7 +945,7 @@ class SealedSet:
     ) -> "SealedSet":
         base = Path(root)
         try:
-            raw = (base / HEADER).read_bytes()
+            raw = _read_entry(base / HEADER)
         except OSError as exc:
             raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
         header = parse_header_bytes(raw)
@@ -999,7 +1000,7 @@ class SealedSet:
         entry = self._files.get(rel)
         if entry is None:
             raise FileNotFoundError(f"{rel} is not in sealed set {self.root}")
-        raw = (self.root / _physical(rel, entry["codec"])).read_bytes()  # type: ignore[arg-type]
+        raw = _read_entry(self.root / _physical(rel, entry["codec"]))  # type: ignore[arg-type]
         if _sha256(raw) != entry["sha256"]:
             raise SealedSetError(
                 f"{rel} in {self.root} was changed after sealing (hash mismatch)"
@@ -1059,7 +1060,7 @@ def _reconcile_run_files(
     for rel in present:
         if rel in sealed_physical:
             continue
-        raw = (root / rel).read_bytes()
+        raw = _read_entry(root / rel)
         codec = _adoptable("run", rel, raw)
         if codec is None:
             raise SealedSetError(
@@ -1071,7 +1072,7 @@ def _reconcile_run_files(
             owned = root / rel
             if owned.is_file():
                 # Owned and authenticated by its own store; track its bytes.
-                raw = owned.read_bytes()
+                raw = _read_entry(owned)
                 if entry["codec"] == "external" and not crypto.is_encrypted(raw):
                     raise SealedSetError(
                         f"{root} holds {rel} in plaintext where its sealed index "
@@ -1192,6 +1193,7 @@ class SealedSetWriter:
     ) -> None:
         self.root = Path(root)
         self.kind: Kind = kind
+        self.registry_key: Optional[str] = None  # set by register_writer
         self._codecs: dict[str, Codec] = {}
         self._indexed: frozenset[str] = frozenset()
         self._gone: dict[str, dict[str, str]] = {}
@@ -1252,7 +1254,7 @@ class SealedSetWriter:
         are adopted as on open. Anything else refuses. False for a finalized
         set (the ordinary path) or any other kind."""
         try:
-            raw_header = (self.root / HEADER).read_bytes()
+            raw_header = _read_entry(self.root / HEADER)
         except OSError as exc:
             raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
         header = parse_header_bytes(raw_header)
@@ -1267,7 +1269,7 @@ class SealedSetWriter:
         files: dict[str, Codec] = {}
         hashes: dict[str, str] = {}
         for physical in _disk_files(self.root):
-            raw = (self.root / physical).read_bytes()
+            raw = _read_entry(self.root / physical)
             if physical.endswith(SEALED_SUFFIX) and raw.startswith(
                 crypto.SET3_FILE_MAGIC
             ):
@@ -1308,7 +1310,7 @@ class SealedSetWriter:
     def _mutation(self) -> Iterator[None]:
         with self._lock, mutation_lock(self.root):
             try:
-                current = _sha256((self.root / HEADER).read_bytes())
+                current = _sha256(_read_entry(self.root / HEADER))
             except OSError as exc:
                 raise SealedSetError(
                     "sealed-set header disappeared under writer"
@@ -1379,7 +1381,7 @@ class SealedSetWriter:
             codec = self._codecs.get(rel)
             if codec is None:
                 raise FileNotFoundError(f"{rel} is not in {self.root}")
-            raw = (self.root / _physical(rel, codec)).read_bytes()
+            raw = _read_entry(self.root / _physical(rel, codec))
             if _sha256(raw) != self._hashes[rel]:
                 raise SealedSetError(f"{rel} in {self.root} changed under the writer")
         if codec != "set":
@@ -1422,7 +1424,7 @@ class SealedSetWriter:
         for rel in _disk_files(self.root):
             if rel in sealed_physical:
                 continue
-            raw = (self.root / rel).read_bytes()  # one read: classified, hashed
+            raw = _read_entry(self.root / rel)  # one read: classified, hashed
             codec = _adoptable(self.kind, rel, raw)
             if codec is None:
                 raise SealedSetError(
@@ -1460,7 +1462,7 @@ class SealedSetWriter:
                 )
             files: dict[str, dict[str, str]] = {}
             for physical, rel in sorted(expected.items()):
-                actual = _sha256((self.root / physical).read_bytes())
+                actual = _sha256(_read_entry(self.root / physical))
                 if actual != self._hashes[rel]:
                     raise SealedSetError(
                         f"refusing to seal {self.root}: {rel} changed outside "
@@ -1551,14 +1553,19 @@ def _root_key(root: Path | str) -> str:
 
 
 def register_writer(writer: SealedSetWriter) -> None:
+    """Register ``writer`` under its root's physical path, resolved once
+    here: the key it is unregistered by, wherever a link to it points by
+    then."""
     with _STATE_LOCK:
-        _WRITERS[_root_key(writer.root)] = writer
+        writer.registry_key = _root_key(writer.root)
+        _WRITERS[writer.registry_key] = writer
 
 
 def unregister_writer(writer: SealedSetWriter) -> None:
     with _STATE_LOCK:
-        if _WRITERS.get(_root_key(writer.root)) is writer:
-            _WRITERS.pop(_root_key(writer.root), None)
+        key = writer.registry_key or _root_key(writer.root)
+        if _WRITERS.get(key) is writer:
+            _WRITERS.pop(key, None)
 
 
 def active_writer(root: Path | str) -> Optional[SealedSetWriter]:
@@ -1588,26 +1595,35 @@ def _set_root(directory: str, writers: tuple[str, ...]) -> Optional[str]:
     return directory
 
 
-def _step_out(current: str, name: str) -> str:
-    """``current`` (a physical directory) joined with ``name`` through the
-    file system: a symlink is followed, ``..`` is the physical parent."""
-    if name == os.pardir:
-        return os.path.dirname(current)
-    step = os.path.join(current, name)
+#: Symbolic links followed above a set before a path refuses (a loop).
+_MAX_LINKS = 40
+
+
+def _link_target(step: str) -> Optional[list[str]]:
+    """The names a symbolic link at ``step`` stands for, followed one hop at
+    a time so every directory its target passes through is checked for a set
+    like any other: a relative target's own names, an absolute one's from
+    its physical anchor. None when ``step`` is no link (or not there yet)."""
     try:
-        linked = stat.S_ISLNK(os.lstat(step).st_mode)
+        if not stat.S_ISLNK(os.lstat(step).st_mode):
+            return None
     except OSError:
-        return step  # not there (yet): nothing to resolve
-    return os.path.realpath(step) if linked else step
+        return None  # not there (yet): nothing to resolve
+    target = os.readlink(step)
+    if not os.path.isabs(target):
+        return list(PurePath(target).parts)
+    anchor, *names = PurePath(target).parts
+    return [os.path.realpath(anchor), *names]
 
 
 def _locate(path: Path | str) -> tuple[Optional[str], str]:
     """Return ``(root, rel)`` of the writer or sealed set holding ``path``.
 
     The path is walked one component at a time. Above a set's root every
-    component is resolved through the file system (a symlink to the run,
-    ``link/..``), so any name for a run reaches its physical root and the
-    writer registered there. Below the root nothing is collapsed: a symlink
+    component is resolved through the file system (a symlink to the run or
+    into it, ``link/..``), a link one hop at a time, so any name for a run or
+    a directory in it reaches its physical root and the writer registered
+    there. Below the root nothing is collapsed: a symlink
     or a ``..`` there would lead out of (or around) the set, so it refuses
     (:class:`SealedSetError`) rather than read or write anything, plaintext
     above all. The nearest set owns the path: a writer on an ancestor
@@ -1625,11 +1641,27 @@ def _locate(path: Path | str) -> tuple[Optional[str], str]:
     inside: list[str] = []
     with _STATE_LOCK:
         writers = tuple(_WRITERS)  # the walk itself holds no lock
-    for index, name in enumerate(names, 1):
+    pending = names[::-1]  # a stack: a link's names are pushed in its place
+    hops = 0
+    while pending:
+        name = pending.pop()
         if found is None:
-            current = _step_out(current, name)
-            if index < len(names) or leaf is not None:
-                found = _set_root(current, writers)  # a trailing ".." is no root
+            if name == os.pardir:
+                current = os.path.dirname(current)
+                continue
+            if os.path.isabs(name):  # an absolute link target's anchor
+                current = name
+                continue
+            step = os.path.join(current, name)
+            ahead = _link_target(step)
+            if ahead is not None:
+                hops += 1
+                if hops > _MAX_LINKS:
+                    raise SealedSetError(f"refusing {path}: too many symbolic links")
+                pending.extend(reversed(ahead))
+                continue
+            current = step
+            found = _set_root(current, writers)
             continue
         if name == os.pardir:
             raise SealedSetError(
@@ -2054,7 +2086,7 @@ def _delete_store_files(base: Path) -> list[str]:
     for rel in _disk_files(base):
         path = base / rel
         try:
-            data = path.read_bytes()
+            data = _read_entry(path)
         except OSError:
             continue
         if data[: len(crypto.SET_FILE_MAGIC)] in (

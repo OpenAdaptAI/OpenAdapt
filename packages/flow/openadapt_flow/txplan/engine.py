@@ -287,8 +287,11 @@ def _write_run(
         },
         "tx": dict(tx),
     }
-    write_private(run_dir / "report.json", report)
-    os.chmod(run_dir / "report.json", 0o644)
+    from openadapt_flow.receipt_record import receipt_lock
+
+    with receipt_lock(run_dir):  # as every report.json write is
+        write_private(run_dir / "report.json", report)
+        os.chmod(run_dir / "report.json", 0o644)
     if sign:
         try:
             from openadapt_flow.offline_seal import seal_home, signer_for

@@ -594,7 +594,10 @@ class Engine:
             report["verifier_outcome"] = result.outcome.value
             report["effect_receipt_sha256"] = result.receipt_sha256
             _write_json(run_dir / "effect-receipt.json", result.receipt)
-        _write_json(run_dir / "report.json", report, private=False)
+        from openadapt_flow.receipt_record import receipt_lock
+
+        with receipt_lock(run_dir):  # as every report.json write is
+            _write_json(run_dir / "report.json", report, private=False)
         receipt = "receipt.json"
         try:
             from openadapt_flow.offline_seal import seal_home, signer_for

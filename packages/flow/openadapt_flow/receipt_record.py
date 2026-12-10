@@ -25,11 +25,12 @@ import os
 import re
 import stat
 import tempfile
+import threading
 from collections import Counter
-from contextlib import AbstractContextManager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Sequence
 
 from openadapt_flow.verdict import (
     Obligations,
@@ -680,18 +681,55 @@ def write_receipt_record(
     )[0]
 
 
-def receipt_lock(run_dir: Path) -> AbstractContextManager[None]:
+#: The receipt locks this thread holds (lock file path to depth).
+_HELD = threading.local()
+
+
+@contextmanager
+def receipt_lock(run_dir: Path) -> Iterator[None]:
     """The one per-run lock the receipt writer and
     :func:`~openadapt_flow.offline_seal.seal_run` both hold, so a receipt and
-    a Seal are never published on one run by two signers at once."""
+    a Seal are never published on one run by two signers at once.
+
+    Plaintext or encrypted, it is the file beside the physical run
+    (:func:`~.sealed_maintenance.run_lock_path`), so two processes with
+    different ``OPENADAPT_SEALED_LOCK_DIR``, at-rest homes, ``TMPDIR`` or
+    ``HOME`` take the same one, on Windows too. Reentrant in one thread: a
+    caller that holds it across a state change and the report it publishes
+    (an attended rejection) saves that report under the same hold."""
+    from openadapt_flow.sealed_maintenance import run_lock_path
+
+    key = os.fspath(run_lock_path(run_dir, "receipt"))
+    held: dict[str, int] = _HELD.__dict__.setdefault("depth", {})
+    if key in held:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    with _take_receipt_lock(run_dir):
+        held[key] = 1
+        try:
+            yield
+        finally:
+            del held[key]
+
+
+@contextmanager
+def _take_receipt_lock(run_dir: Path) -> Iterator[None]:
     from openadapt_flow import sealed_set
     from openadapt_flow.sealed_maintenance import mutation_lock
 
     # An encrypted run's writes go through its sealed writer, which takes the
-    # set's own lock per write; serialize receipts on a lock of their own.
-    if sealed_set.is_sealed(run_dir) or sealed_set.active_writer(run_dir):
-        return sealed_set.side_lock(run_dir, "receipt")
-    return mutation_lock(run_dir)
+    # set's own lock per write: receipts serialize on the side lock alone. A
+    # plaintext run's is taken with it (whose directory lock is POSIX only).
+    sealed = sealed_set.is_sealed(run_dir) or sealed_set.active_writer(run_dir)
+    with ExitStack() as stack:
+        stack.enter_context(sealed_set.side_lock(run_dir, "receipt"))
+        if not sealed:
+            stack.enter_context(mutation_lock(run_dir))
+        yield
 
 
 def save_report_bytes(run: Path, path: Path, payload: bytes) -> None:
@@ -1286,9 +1324,10 @@ def _writer_header_intact(writer: Any, path: Path, unreadable: tuple) -> None:
     its index after a reopen): a fresh open would refuse it too."""
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import ManifestUnreadable
+    from openadapt_flow.private_file import read_regular_file
 
     try:
-        raw = (writer.root / sealed_set.HEADER).read_bytes()
+        raw = read_regular_file(writer.root / sealed_set.HEADER)
         sealed_set.parse_header_bytes(raw)
     except unreadable as exc:
         raise ManifestUnreadable(str(path)) from exc

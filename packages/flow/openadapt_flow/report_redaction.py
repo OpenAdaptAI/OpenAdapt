@@ -587,9 +587,25 @@ def redact_run(
     Seal is anchored in a public log is refused, because its public entry
     names the original report. Nothing leaves the machine.
     """
-    from openadapt_flow import sealed_set
+    from openadapt_flow.receipt_record import receipt_lock
+    from openadapt_flow.sealed_maintenance import MaintenanceError
 
     run = Path(run_dir)
+    try:
+        # The whole transaction, checks to replacement, holds the receipt
+        # lock a Seal or receipt holds while it reads, signs and publishes.
+        with receipt_lock(run):
+            return _redact_locked(run, policy, now)
+    except MaintenanceError as exc:
+        raise RedactRunError(f"{run} is busy (a Seal or receipt): {exc}") from exc
+
+
+def _redact_locked(
+    run: Path, policy: Optional[RedactionPolicy], now: Optional[datetime]
+) -> RunRedaction:
+    from openadapt_flow import sealed_set
+    from openadapt_flow.private_file import read_regular_file
+
     if not (run / "report.json").is_file():
         raise RedactRunError(f"{run} holds no report.json")
     if sealed_set.is_sealed(run):
@@ -610,7 +626,10 @@ def redact_run(
         path = run / name
         if not path.is_file():
             continue
-        raw = path.read_bytes()
+        try:
+            raw = read_regular_file(path)  # never blocks on a FIFO under the lock
+        except OSError as exc:
+            raise RedactRunError(f"{name} is not a regular file") from exc
         try:
             report = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
