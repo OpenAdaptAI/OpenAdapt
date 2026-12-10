@@ -1442,39 +1442,31 @@ def _json_ids(pairs: _Pairs) -> Iterator[tuple[str, str]]:
     """``(path, value)`` of each scalar identity a JSON object holds, at any
     depth, a key naming history and all it holds never, nor an array's
     element (each a record of its own): its path the labels of the keys
-    down to it from the record (:func:`_identity_key` for the last one), a
-    wrapper of one object passed through whatever sits beside it, each key
-    of it by itself: under the wrapper's label only a key the object around
-    it names an identity by too (:func:`_json_id_leaves`): ``{"record":
-    {"ID": "A"}}`` and ``{"Ref": "Beta", "record": {"Ref": "Beta", "ID":
-    "A"}}`` hold ``id`` ``A``, as ``{"ID": "A"}`` does, while ``{"ID": "A",
-    "Owner": {"ID": "S"}}`` holds ``id`` ``A`` and ``owner.id`` ``S``; an
-    object or array never a value (``record`` holds no ``{"ID": "A"}``)."""
+    down to it from the record (:func:`_identity_key` for the last one),
+    always, whatever sits beside it (:func:`_json_id_leaves`): ``{"record":
+    {"ID": "A"}}`` holds ``record.id`` ``A`` on every screen, and ``{"ID":
+    "B", "record": {"ID": "A"}}`` holds ``id`` ``B`` and ``record.id``
+    ``A``, so an envelope's ``ID`` never stands for the record's, nor the
+    record's for the envelope's; an object or array never a value
+    (``record`` holds no ``{"ID": "A"}``)."""
     yield from _json_id_leaves(_without_history_keys(pairs), "")
 
 
 def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
     """:func:`_json_ids` below ``path``, the labels down to ``node``: the
     scalars ``node`` names an identity by, then what each object it holds
-    names, under that object's key, but for the one object it holds, each
-    key of which is read as ``node``'s own unless ``node`` names one by it
-    too (a repeated ``Ref`` never moves the ``ID`` beside it)."""
-    own: list[tuple[str, str]] = []
+    names, under that object's key, one object or many: a key's path is
+    the same on every screen, never moved by what sits beside it."""
+    out: list[tuple[str, str]] = []
     for k, v in node:
         if not isinstance(v, (_Pairs, list)) and v is not None:
             key = _identity_key(str(k))
             value = " ".join(_json_text(v).split())
             if key and value:
-                own.append((key, value))
-    inner = _inner_objects(node)
-    out = [(f"{path}{k}", v) for k, v in own]
-    mine = {k for k, _v in own}
-    for i, v in inner:
+                out.append((f"{path}{key}", value))
+    for i, v in _inner_objects(node):
         down = label_key(unquoted_label(str(node[i][0]))).strip(" :")
-        out += [
-            (f"{path}{down}.{k}" if len(inner) > 1 or k in mine else f"{path}{k}", x)
-            for k, x in _json_id_leaves(v, "")
-        ]
+        out += _json_id_leaves(v, f"{path}{down}.")
     return out
 
 
@@ -1724,12 +1716,13 @@ def _blocks(
 ) -> dict[int, list[int]]:
     """The lines each record of ``found`` holds below the line it starts on:
     a plain one's (at ``plain``: :func:`_plain_heads`) every line after it
-    up to the next record's, a JSON object's of one record the lines right
-    below it indented past it (:func:`_indented_below`), but for a heading
-    over the next record (:func:`_headings`), so ``Mode: Active`` under
-    ``ID: A``, or ``  Mode: Active`` under ``{"ID": "A"}``, is ``A``'s
-    alone, never ``B``'s below it, and ``A`` under ``ID:`` is the line it
-    names."""
+    up to the next record's, a JSON line's the lines below it indented past
+    it (:func:`_indented_below`), every sibling record's on it alike, but
+    for a heading over the next record (:func:`_headings`), so ``Mode:
+    Active`` under ``ID: A``, or ``  Mode: Active`` under ``{"ID": "A"}``
+    (a blank line between them or not) or under ``{"a": {...}, "b":
+    {...}}``, is those records' alone, never shared with ``C`` below them,
+    and ``A`` under ``ID:`` is the line it names."""
     starts = sorted(found)
     plain = set(plain)  # a look-up for each record, never a scan of them all
     heads, _owned = _headings(rows, found)
@@ -1738,10 +1731,8 @@ def _blocks(
     for n, end in zip(starts, [*starts[1:], len(rows)]):
         if n in plain:
             mine = [m for m in range(n + 1, end) if rows[m].strip()]
-        elif len(found[n][1]) == 1:
-            mine = _indented_below(rows, n, end)
         else:
-            continue  # sibling objects on one line: what is below is all theirs
+            mine = _indented_below(rows, n, end)
         mine = [m for m in mine if m not in over]
         if mine:
             out[n] = mine
@@ -1749,10 +1740,11 @@ def _blocks(
 
 
 def _indented_below(rows: list[str], n: int, end: int) -> list[int]:
-    """The lines of ``rows`` right below line ``n`` and before ``end``
-    indented past it, up to a blank line or one back at its indent or out:
-    what a JSON object's line holds below it as its own (``  Mode:
-    Active`` under ``{"ID": "A"}``)."""
+    """The non-empty lines of ``rows`` below line ``n`` and before ``end``
+    indented past it, blank lines among them or not, up to one back at its
+    indent or out: what a JSON object's line holds below it as its own
+    (``  Mode: Active`` under ``{"ID": "A"}``, a blank line between them or
+    not), never left to every record's text as what none holds."""
 
     def indent(row: str) -> int:
         m = _INDENTED.match(row)
@@ -1762,7 +1754,9 @@ def _indented_below(rows: list[str], n: int, end: int) -> list[int]:
     top = indent(rows[n])
     out = []
     for m in range(n + 1, end):
-        if not rows[m].strip() or indent(rows[m]) <= top:
+        if not rows[m].strip():
+            continue
+        if indent(rows[m]) <= top:
             break
         out.append(m)
     return out
@@ -1991,14 +1985,18 @@ def json_records(text: str) -> list[str]:
 
 def current_records(text: str) -> list[str]:
     """:func:`json_records` of ``text``, but for each record a history block
-    holds (:func:`current_fields` leaves its line blank: ``History:`` then
-    ``  {"ID": "Old"}``): what the record is now, never one it was, so a
+    holds (:func:`current_fields` and :func:`without_history_fields` leave
+    its line blank: ``History:`` then ``  {"ID": "Old"}`` or ``{"ID":
+    "Old"}``): what the record is now, never one it was, so a
     record of history names no record a write may be on. ``[text]`` when
     fewer than two are left."""
     rows, _found, places, _blocks_ = _records(text)
     if len(places) < 2:
         return [text]
-    now = split_lines(current_fields(text))
+    # Read as :func:`record_ids` reads a record: a row a history field
+    # above takes as its value (``History:`` then ``{"ID": "Old"}``, indented
+    # or not) is no record now, never one whose identity reads as none.
+    now = split_lines(without_history_fields(current_fields(text)))
     texts = json_records(text)
     if len(now) != len(rows):
         return texts  # read otherwise than lines kept in place: every one

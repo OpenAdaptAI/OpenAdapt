@@ -166,12 +166,12 @@ def test_r73_a_history_record_gives_no_candidate(second: str, verified: bool) ->
     assert (_claim(tr, state) == "VERIFIED") is verified
 
 
-# -- P1 #5: a wrapper's key is unwrapped unless the outer object has it -------
+# -- P1 #5: a wrapper's key keeps its path, whatever the outer object has ----
 
 
 def test_r73_a_repeated_outer_key_never_moves_another_key() -> None:
     a = '{"Ref":"Beta","record":{"Ref":"Beta","ID":"A","Mode":"Active"}}'
-    assert record_ids(a)["id"] == frozenset({"A"})
+    assert record_ids(a)["record.id"] == frozenset({"A"})
     assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
         "id": frozenset({"A"}),
         "owner.id": frozenset({"S"}),

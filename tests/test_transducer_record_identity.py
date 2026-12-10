@@ -297,11 +297,11 @@ def test_r71_history_words_part_labels_both_ways(asked: str, saved: str) -> None
 
 
 def test_r71_a_wrapper_object_is_never_an_identity_value() -> None:
-    # The wrapper is passed through: its record's ``ID`` is ``id``, as a
-    # record printed without it shows it.
+    # The wrapper's key stays on the path: its record's ``ID`` is
+    # ``record.id`` on every screen, whatever sits beside it (Codex R74).
     assert record_ids('{"record":{"ID":"A","Ref":"Beta"}}') == {
-        "id": frozenset({"A"}),
-        "ref": frozenset({"Beta"}),
+        "record.id": frozenset({"A"}),
+        "record.ref": frozenset({"Beta"}),
     }
     got = _two_views(
         "r71-wrapper",

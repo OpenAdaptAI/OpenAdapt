@@ -169,7 +169,7 @@ def test_r72_a_partial_read_back_joins_each_candidate() -> None:
 
 def test_r72_a_wrapper_beside_metadata_keeps_the_record_s_id() -> None:
     assert record_ids('{"Ref":"Beta","record":{"ID":"A","Mode":"Active"}}') == {
-        "id": frozenset({"A"}),
+        "record.id": frozenset({"A"}),
         "ref": frozenset({"Beta"}),
     }
     assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
