@@ -228,7 +228,7 @@ jobs:
           verify="$(hit "^packages/(verify|flow|types)/|$wf")"
           # The kernel job also runs demo synthesis, which sends through the
           # kernel's egress guard, against the modules it imports.
-          kernel="$(hit "^packages/kernel/|^openadapt/(demo_synthesis|wrap_sdk|transducer_concurrency)\.py$|^tests/test_demo_synthesis(_e2e)?\.py$|^packages/flow/openadapt_flow/(compiler/living_program|pixel_prepare_card|cloud_prepare_bridge)\.py$|$wf")"
+          kernel="$(hit "^packages/kernel/|^openadapt/(demo_synthesis|wrap_sdk|transducer_concurrency)\.py$|^tests/test_(demo_synthesis(_e2e)?|phi_masking_hmac)\.py$|^packages/flow/openadapt_flow/(compiler/living_program|pixel_prepare_card|cloud_prepare_bridge)\.py$|$wf")"
           capture="$(hit "^packages/capture/|$wf")"
           privacy="$(hit "^packages/privacy/|$wf")"
           # Desktop bundles the program map from packages/program-graph.
@@ -1912,7 +1912,7 @@ jobs:
         run: |
           uv run --no-sync python ../../scripts/ci/locked_install.py --lock packages/types
           set +e
-          uv run --no-sync pytest ../../tests/test_demo_synthesis.py ../../tests/test_demo_synthesis_e2e.py -v -rs 2>&1 | tee "$RUNNER_TEMP/demo-synthesis.log"
+          uv run --no-sync pytest ../../tests/test_demo_synthesis.py ../../tests/test_demo_synthesis_e2e.py ../../tests/test_phi_masking_hmac.py -v -rs 2>&1 | tee "$RUNNER_TEMP/demo-synthesis.log"
           status=${PIPESTATUS[0]}
           set -e
           if [ "$status" -ne 0 ]; then

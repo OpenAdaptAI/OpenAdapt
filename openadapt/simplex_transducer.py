@@ -28,6 +28,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from openadapt.careful_reopen import (
+    CarefulReopenCheck,
+    ReopenOutcome,
+    ReopenStatus,
+    _EpisodeReopen,
+)
+from openadapt.careful_reopen import _fold as _fold_text
 from openadapt.transducer_concurrency import SharedWorkLease, WorkLeaseHooks
 from openadapt.transducer_fact_ledger import (
     FactLedgerHooks,
@@ -38,6 +45,7 @@ from openadapt.transducer_fact_ledger import (
 )
 from openadapt.transducer_fresh_view import (
     FetchObserver,
+    FreshView,
     SaveEvidenceVerdict,
     evaluate_save_evidence,
 )
@@ -1100,6 +1108,25 @@ class TransducerReceipt:
     runner_id: str = "simplex-runner-01"
     workflow_version: str = "v1.0.0-wrap"
     qualification_id: str = "qual-default-01"
+    #: How the save was checked, on the ``openadapt_types.check_level``
+    #: ladder: ``unchecked`` unless the outcome is ``VERIFIED``. It can be
+    #: weaker than ``observed_effect_strength``, which keeps its older
+    #: meaning (the strength the evidence claims): for evidence the
+    #: environment supplied, ``check_level`` is ``same_screen`` at most
+    #: because the harness did not read the record again itself. Read
+    #: ``check_level`` for how the save was checked.
+    check_level: str = "unchecked"
+    #: The basis the harness earned itself (``reopened_record`` or
+    #: ``separate_session``); empty when the evidence came from elsewhere.
+    check_basis: str = ""
+    #: Who produced the evidence: ``harness_reopen``, ``caller_verifier``,
+    #: ``reopen_executor``, ``environment_frame`` or ``none``.
+    check_source: str = "none"
+    #: The harness reopen check's result (``VERIFIED``, ``MISMATCH``,
+    #: ``CANNOT_SEE``), or ``not_run`` / ``not_attached`` / ``opted_out``.
+    reopen_status: str = "not_attached"
+    #: The write lens code (``OK``, ``SIBLING_FIELD_MUTATED`` ...) or empty.
+    lens: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1709,6 +1736,9 @@ class EpisodeState:
     save_evidence_commit: int = 0
     save_evidence: Any = field(default=None, repr=False)
     save_evidence_refusal: str = ""
+    # The harness's own reopen check: the snapshot before the edit and the
+    # latest outcome (``openadapt.careful_reopen``).
+    careful_reopen: _EpisodeReopen = field(default_factory=_EpisodeReopen, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def record_entity(self, anchor: SpanAnchor) -> None:
@@ -1738,6 +1768,102 @@ def _is_exact_key(key: str, value: str, anchor: SpanAnchor | None) -> bool:
     if len(value.strip()) < 4:
         return True
     return False
+
+
+def _resolve_reopen_check(
+    agent: Any, reopen_check: Any
+) -> tuple[CarefulReopenCheck | None, bool, bool]:
+    """The reopen check to run, whether the caller opted out, and whether
+    the reader came from the agent itself.
+
+    ``False`` opts out. A ``CarefulReopenCheck`` is used as given, and any
+    other callable becomes its reader. With ``None`` (the default) the check
+    is on whenever the agent itself can read a reopened record: an agent
+    exposing ``read_reopened(fields)`` gets the check with that reader. A
+    reader the agent supplies is the agent's word on its own save, so it
+    can refuse a save but never verify one.
+    """
+    if reopen_check is False:
+        return None, True, False
+    if reopen_check is None or reopen_check is True:
+        reader = getattr(agent, "read_reopened", None)
+        if callable(reader):
+            return CarefulReopenCheck(reader), False, True
+        if reopen_check is True:
+            raise TypeError(
+                "reopen_check=True needs an agent with read_reopened(fields), "
+                "a reader callable or a CarefulReopenCheck"
+            )
+        return None, False, False
+    if isinstance(reopen_check, CarefulReopenCheck):
+        return reopen_check, False, False
+    if callable(reopen_check):
+        return CarefulReopenCheck(reopen_check), False, False
+    raise TypeError(
+        "reopen_check must be a CarefulReopenCheck, a reader callable, True, "
+        "False or None"
+    )
+
+
+#: The ``openadapt_types.check_level`` ladder, by name, weakest first. Kept
+#: here so a receipt never needs ``openadapt_types`` (an optional install on
+#: some Pythons); a test checks it matches.
+_CHECK_LEVELS: tuple[str, ...] = (
+    "unchecked",
+    "same_screen",
+    "reopened",
+    "separate_session",
+    "system_of_record",
+    "counterparty_confirmed",
+)
+_BASIS_LEVEL: dict[str, str] = {
+    "post_save_screen": "same_screen",
+    "reopened_record": "reopened",
+    "separate_session": "separate_session",
+    "fresh_reload": "separate_session",
+    "system_api": "system_of_record",
+    "activity_log": "system_of_record",
+    "db_frame": "system_of_record",
+    "owned_connection": "system_of_record",
+}
+_STRENGTH_LEVEL: dict[str, str] = {
+    "immediate_screen_confirmation": "same_screen",
+    "persisted_state_reacquisition": "reopened",
+    "independent_session": "separate_session",
+    "independent_system_of_record": "system_of_record",
+}
+
+
+def _receipt_check_level(
+    outcome: str,
+    observed_effect_strength: str | None,
+    check_source: str,
+    check_basis: str,
+) -> tuple[str, str, str]:
+    """``(check_level, check_basis, check_source)`` for one receipt.
+
+    Anything but ``VERIFIED`` is ``unchecked``. A basis the harness earned
+    (its own reopen) sets the level. Evidence the environment put in the
+    observation is ``same_screen`` at most: the harness did not read the
+    record again itself, and so is evidence from a path that names no
+    source. A caller's verifier keeps the level its declared strength maps
+    to, with no basis.
+    """
+    if outcome != ReceiptOutcome.VERIFIED.value:
+        return "unchecked", "", check_source or "none"
+    # A path that doesn't say who produced the evidence is treated as the
+    # environment's, the weakest reading.
+    check_source = check_source or "environment_frame"
+    if check_basis:
+        if check_basis not in _BASIS_LEVEL:
+            raise ValueError(f"unknown basis {check_basis!r}")
+        return _BASIS_LEVEL[check_basis], check_basis, check_source
+    level = _STRENGTH_LEVEL.get(observed_effect_strength or "", "same_screen")
+    if check_source == "environment_frame" and _CHECK_LEVELS.index(
+        level
+    ) > _CHECK_LEVELS.index("same_screen"):
+        level = "same_screen"
+    return level, "", check_source
 
 
 class SimplexTransducer:
@@ -1789,6 +1915,7 @@ class SimplexTransducer:
         compounding_handoff: Any = None,
         work_lease: SharedWorkLease | None = None,
         fetch_observer: FetchObserver | None = None,
+        reopen_check: CarefulReopenCheck | Callable[..., Any] | bool | None = None,
     ) -> None:
         if not callable(getattr(agent, "act", None)):
             raise TypeError(
@@ -1815,6 +1942,11 @@ class SimplexTransducer:
         self.rung3_verifier = self._timed_check(rung3_verifier)
         self.rung2_verifier = self._timed_check(rung2_verifier)
         self.reopen_executor = self._timed_check(reopen_executor)
+        (
+            self.reopen_check,
+            self._reopen_opted_out,
+            self._reopen_from_agent,
+        ) = _resolve_reopen_check(agent, reopen_check)
         self.pinned: dict[str, Any] = dict(pinned or {})
         self._states_lock = threading.RLock()
         self._states: dict[tuple[str, str], EpisodeState] = {}
@@ -2941,7 +3073,34 @@ class SimplexTransducer:
         delivery_uncertain: bool,
         commit_index: int,
         reason: str,
+        check_source: str = "",
+        check_basis: str = "",
     ) -> TransducerReceipt:
+        if (
+            outcome == ReceiptOutcome.VERIFIED.value
+            and self.reopen_check is not None
+            and check_source not in ("harness_reopen", "prior_receipt")
+        ):
+            # Every other path that would verify asks the harness first.
+            self._careful_reopen_check(state, commit_index)
+        careful = self._careful_outcome_for(state, commit_index)
+        if (
+            outcome == ReceiptOutcome.VERIFIED.value
+            and careful is not None
+            and careful.status is ReopenStatus.MISMATCH
+        ):
+            # The harness reopened the record and saw something else: no
+            # other check may call this save verified.
+            outcome = "COMPLETED_UNVERIFIED"
+            oracle_tier = 0
+            observed_effect_strength = None
+            effect_passed = False
+            postcondition_passed = False
+            delivery_uncertain = True
+            reason = (
+                f"VERIFIED withheld: the harness reopened the record and it "
+                f"disagrees ({careful.reason}). Withheld claim: {reason}"
+            )
         if (
             outcome == ReceiptOutcome.VERIFIED.value
             and self._save_gate_applies(state)
@@ -2958,6 +3117,60 @@ class SimplexTransducer:
             postcondition_passed = False
             delivery_uncertain = True
             reason = f"VERIFIED withheld: {why}. Withheld claim: {reason}"
+        reissue = check_source == "prior_receipt"
+        prior = (
+            next(
+                (
+                    r
+                    for r in reversed(state.receipts)
+                    if r.outcome == ReceiptOutcome.VERIFIED.value
+                    and r.commit_index == commit_index
+                ),
+                None,
+            )
+            if check_source == "prior_receipt"
+            else None
+        )
+        level, check_basis, check_source = _receipt_check_level(
+            outcome,
+            observed_effect_strength,
+            "" if check_source == "prior_receipt" else check_source,
+            check_basis,
+        )
+        if reissue and outcome == ReceiptOutcome.VERIFIED.value:
+            # A re-issued VERIFIED states how the commit was checked then:
+            # from the earlier receipt, or, when the commit was verified
+            # with no receipt (reconciled on a later step), from the ledger.
+            recorded = state.fact_ledger.verified_commit()
+            if prior is not None:
+                level, check_basis, check_source = (
+                    prior.check_level,
+                    prior.check_basis,
+                    prior.check_source,
+                )
+            elif (
+                recorded is not None
+                and recorded.commit_index == commit_index
+                and recorded.check_level
+            ):
+                level, check_basis, check_source = (
+                    recorded.check_level,
+                    recorded.check_basis,
+                    recorded.check_source,
+                )
+        if careful is not None:
+            reopen_status = careful.status.value
+        elif self.reopen_check is not None:
+            reopen_status = "not_run"
+        elif self._reopen_opted_out:
+            reopen_status = "opted_out"
+        else:
+            reopen_status = "not_attached"
+        lens_code = (
+            careful.lens.code.value
+            if careful is not None and careful.lens is not None
+            else ""
+        )
         safe_reason = str(self.vault.redact(reason))
         evidence_payload = {
             "run_id": state.run_id,
@@ -2992,6 +3205,11 @@ class SimplexTransducer:
             runner_id=self.config.runner_id,
             workflow_version=self.config.workflow_version,
             qualification_id=self.config.qualification_id,
+            check_level=level,
+            check_basis=check_basis,
+            check_source=check_source,
+            reopen_status=reopen_status,
+            lens=lens_code,
         )
         with state._lock:
             state.receipts.append(receipt)
@@ -3316,6 +3534,100 @@ class SimplexTransducer:
         )
         self.cartridge_store.merge_cartridge(cart)
 
+    # -- the harness's own reopen check ---------------------------------------
+    def _write_targets(
+        self, state: EpisodeState
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The fields the instruction asks to write, and the record identity
+        the reopened record must show: each pinned value under its own key,
+        and each identity compiled from the instruction under its label
+        (unless a pinned field already names that value)."""
+        writes: dict[str, str] = {}
+        identity: dict[str, str] = {
+            str(k): str(v) for k, v in self.pinned.items() if str(v).strip()
+        }
+        pinned = {_fold_text(v) for v in identity.values()}
+        for ob in self._v3.ep(state).obligations:
+            if not ob.required:
+                continue
+            if ob.kind == "write":
+                writes[ob.label] = ob.expected_value
+            elif ob.kind == "record_identity":
+                if _fold_text(ob.expected_value) in pinned:
+                    continue
+                label, n = str(ob.label), 2
+                while label in identity:
+                    label, n = f"{ob.label} {n}", n + 1
+                identity[label] = ob.expected_value
+        return writes, identity
+
+    def _careful_capture(self, state: EpisodeState) -> None:
+        """Snapshot the record before the agent edits it (once per episode)."""
+        ep = state.careful_reopen
+        if self.reopen_check is None or ep.captured:
+            return
+        with state._lock:
+            ep.captured = True
+        writes, _ = self._write_targets(state)
+        ep.before = self.reopen_check.capture_before(tuple(writes))
+
+    def _careful_reopen_check(
+        self, state: EpisodeState, commit_index: int
+    ) -> ReopenOutcome | None:
+        """The harness's reopen check for ``commit_index`` on this step, or
+        None when none is attached. One step runs it once per commit: every
+        path that verifies that commit on that step sees the same outcome."""
+        if self.reopen_check is None:
+            return None
+        ep = state.careful_reopen
+        with state._lock:
+            if (
+                ep.outcome is not None
+                and ep.commit_index == int(commit_index)
+                and ep.step == state.step_count
+            ):
+                return ep.outcome
+        writes, identity = self._write_targets(state)
+        outcome = self.reopen_check.check(writes, identity=identity, before=ep.before)
+        with state._lock:
+            ep.outcome = outcome
+            ep.commit_index = int(commit_index)
+            ep.step = state.step_count
+            if outcome.status is ReopenStatus.MISMATCH:
+                ep.refuted[int(commit_index)] = outcome
+            elif outcome.verified:
+                ep.refuted.pop(int(commit_index), None)
+        return outcome
+
+    @staticmethod
+    def _careful_outcome_for(
+        state: EpisodeState, commit_index: int
+    ) -> ReopenOutcome | None:
+        """The reopen outcome that stands for ``commit_index``: a mismatch
+        seen for it and not since corrected, else the latest outcome if it
+        was run for that commit."""
+        ep = state.careful_reopen
+        with state._lock:
+            refuted = ep.refuted.get(int(commit_index))
+            if refuted is not None:
+                return refuted
+            if ep.outcome is not None and ep.commit_index == int(commit_index):
+                return ep.outcome
+        return None
+
+    def _careful_refutes(self, state: EpisodeState, commit_index: int) -> bool:
+        """True when the harness's reopen refutes ``commit_index`` (now, or
+        earlier with no successful reopen since)."""
+        self._careful_reopen_check(state, commit_index)
+        careful = self._careful_outcome_for(state, commit_index)
+        return careful is not None and careful.status is ReopenStatus.MISMATCH
+
+    def _save_recorded(self, state: EpisodeState, commit_index: int) -> bool:
+        """True when this episode logged a save as commit ``commit_index``."""
+        if self.wal.get(state.run_id, state.task_id, commit_index) is not None:
+            return True
+        return any(c.commit_index == commit_index for c in state.saga_commits)
+
     def _verify_before_done(
         self,
         state: EpisodeState,
@@ -3347,6 +3659,94 @@ class SimplexTransducer:
         if self._facts.verified_commit_hold(state, commit_idx) is not None:
             return action
 
+        # 0. The harness's own careful-person reopen check, when attached.
+        # It can verify only a save this episode logged, read after it on
+        # this step, by a reader the caller attached: a reader the agent
+        # supplied is the agent's word on its own save, so it can refuse a
+        # save but never verify one. A mismatch seen for this commit stands
+        # until a later reopen reads the record corrected.
+        self._careful_reopen_check(state, commit_idx)
+        careful = self._careful_outcome_for(state, commit_idx)
+        if (
+            careful is not None
+            and careful.verified
+            and self._save_recorded(state, commit_idx)
+            and not self._reopen_from_agent
+        ):
+            tier: Literal[0, 1, 2, 3] = (
+                1 if careful.check_level == "separate_session" else 0
+            )
+            self._record_save_evidence(
+                state,
+                SaveEvidenceVerdict(
+                    True,
+                    careful.reason,
+                    FreshView(
+                        "separate_session" if tier else "reopened_record",
+                        (f"hmac-sha256:{careful.read_digest}",),
+                    ),
+                ),
+            )
+            self._mark_verified(
+                state,
+                commit_idx,
+                tier=tier,
+                check_source="harness_reopen",
+                check_basis=careful.basis,
+            )
+            self._emit_receipt(
+                state=state,
+                outcome=ReceiptOutcome.VERIFIED.value,
+                oracle_tier=tier,
+                observed_effect_strength=(
+                    "independent_session" if tier else "persisted_state_reacquisition"
+                ),
+                authorization_passed=True,
+                identity_passed=True,
+                postcondition_passed=True,
+                effect_passed=True,
+                delivery_uncertain=False,
+                commit_index=commit_idx,
+                reason=f"Verified by the harness reopening the record: {careful.reason}.",
+                check_source="harness_reopen",
+                check_basis=careful.basis,
+            )
+            return action
+        if careful is not None and careful.status is ReopenStatus.MISMATCH:
+            if (
+                self.config.enable_repair_hints
+                and int(remaining_steps) >= self.config.min_budget_for_ui_reopen
+            ):
+                repairs_used = state.repairs_by_commit.get(commit_idx, 0)
+                if repairs_used < self.config.max_repairs_per_commit:
+                    state.repairs_by_commit[commit_idx] = repairs_used + 1
+                    self._deliver_intervention(
+                        state,
+                        kind="HOLD_DONE_REPAIR",
+                        hint=(
+                            f"HOLD_DONE: {careful.reason}. Correct the record so it "
+                            "holds exactly the requested values and nothing else "
+                            "changed, save, then finish."
+                        ),
+                        delta_note="careful_reopen_mismatch",
+                        fast_forward_obs=observation,
+                    )
+                    return self._reenter(state, observation, task, history)
+            self._emit_receipt(
+                state=state,
+                outcome="COMPLETED_UNVERIFIED",
+                oracle_tier=0,
+                observed_effect_strength=None,
+                authorization_passed=True,
+                identity_passed=True,
+                postcondition_passed=False,
+                effect_passed=False,
+                delivery_uncertain=True,
+                commit_index=commit_idx,
+                reason=f"The harness reopened the record and it disagrees: {careful.reason}.",
+            )
+            return action
+
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
             res = self._v3.flag_check(
@@ -3354,7 +3754,13 @@ class SimplexTransducer:
             )
             ok = self._admit_verifier_result(state, res)
             if ok:
-                self._mark_verified(state, commit_idx, tier=2)
+                self._mark_verified(
+                    state,
+                    commit_idx,
+                    tier=2,
+                    check_source="caller_verifier",
+                    strength="independent_system_of_record",
+                )
                 self._emit_receipt(
                     state=state,
                     outcome=ReceiptOutcome.VERIFIED.value,
@@ -3368,6 +3774,7 @@ class SimplexTransducer:
                     commit_index=commit_idx,
                     reason="Verified by attached Rung 3 system-of-record check."
                     + self._fresh_view_note(state),
+                    check_source="caller_verifier",
                 )
                 return action
 
@@ -3377,7 +3784,13 @@ class SimplexTransducer:
             )
             ok = self._admit_verifier_result(state, res)
             if ok:
-                self._mark_verified(state, commit_idx, tier=1)
+                self._mark_verified(
+                    state,
+                    commit_idx,
+                    tier=1,
+                    check_source="caller_verifier",
+                    strength="independent_session",
+                )
                 self._emit_receipt(
                     state=state,
                     outcome=ReceiptOutcome.VERIFIED.value,
@@ -3391,6 +3804,7 @@ class SimplexTransducer:
                     commit_index=commit_idx,
                     reason="Verified by attached Rung 2 independent-session check."
                     + self._fresh_view_note(state),
+                    check_source="caller_verifier",
                 )
                 return action
 
@@ -3407,7 +3821,13 @@ class SimplexTransducer:
                             tier: Literal[0, 1, 2, 3] = (
                                 1 if strength == "independent_session" else 0
                             )
-                            self._mark_verified(state, commit_idx, tier=tier)
+                            self._mark_verified(
+                                state,
+                                commit_idx,
+                                tier=tier,
+                                check_source="reopen_executor",
+                                strength=strength,
+                            )
                             self._emit_receipt(
                                 state=state,
                                 outcome=ReceiptOutcome.VERIFIED.value,
@@ -3420,6 +3840,7 @@ class SimplexTransducer:
                                 delivery_uncertain=False,
                                 commit_index=commit_idx,
                                 reason=f"Verified via compiled reopen path {path_key!r}: {reason}",
+                                check_source="reopen_executor",
                             )
                             return action
 
@@ -3431,7 +3852,13 @@ class SimplexTransducer:
             )
             if ok and strength is not None:
                 tier = 1 if strength == "independent_session" else 0
-                self._mark_verified(state, commit_idx, tier=tier)
+                self._mark_verified(
+                    state,
+                    commit_idx,
+                    tier=tier,
+                    check_source="environment_frame",
+                    strength=strength,
+                )
                 reopen_steps = _extract_attr_or_key(observation, "reopen_steps", None)
                 if isinstance(reopen_steps, list):
                     self._compile_reopen_path(state, observation, reopen_steps)
@@ -3451,6 +3878,7 @@ class SimplexTransducer:
                     delivery_uncertain=False,
                     commit_index=commit_idx,
                     reason=reason,
+                    check_source="environment_frame",
                 )
                 return action
             # Frame showed Draft/Error/editable/toast -> HOLD_DONE and repair!
@@ -3529,13 +3957,50 @@ class SimplexTransducer:
         return action
 
     def _mark_verified(
-        self, state: EpisodeState, commit_index: int, *, tier: int
-    ) -> None:
+        self,
+        state: EpisodeState,
+        commit_index: int,
+        *,
+        tier: int,
+        check_source: str = "environment_frame",
+        check_basis: str = "",
+        strength: str | None = None,
+    ) -> bool:
+        """Mark ``commit_index`` verified in the obligations, the fact ledger,
+        the write-ahead log and the work lease; False when refused.
+
+        ``check_source``, ``check_basis`` and ``strength`` say who produced
+        the evidence and how strong it is; the ledger keeps them, so a
+        VERIFIED re-issued later for this commit states how it was checked.
+        """
         if self._save_gate_applies(state) and not self._save_evidence_covers(state):
             # Every path that verifies a save goes through here: without a
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
-            return
+            return False
+        if self._careful_refutes(state, commit_index):
+            # The harness reopened the record and it disagrees: no path may
+            # mark this commit verified, so the log, the ledger and the lease
+            # keep it unverified.
+            return False
+        if strength is None:
+            strength = {
+                0: "persisted_state_reacquisition",
+                1: "independent_session",
+            }.get(int(tier), "independent_system_of_record")
+        view = getattr(state.save_evidence, "fresh_view", None)
+        if (
+            check_source != "harness_reopen"
+            and self._save_gate_applies(state)
+            and getattr(view, "kind", "") == "server_reload"
+            and strength in ("independent_session", "independent_system_of_record")
+        ):
+            # The admitted evidence is a reload in the agent's own session:
+            # the record was reopened, not read in a separate session.
+            strength = "persisted_state_reacquisition"
+        level, check_basis, check_source = _receipt_check_level(
+            ReceiptOutcome.VERIFIED.value, strength, check_source, check_basis
+        )
         with state._lock:
             state.pending_verification = False
             for ob in state.accrued_obligations:
@@ -3543,7 +4008,12 @@ class SimplexTransducer:
                 ob.verified = True
                 ob.evidence_tier = max(ob.evidence_tier, tier)
             state.fact_ledger.record_commit_verified(
-                commit_index, state.step_count, tier=tier
+                commit_index,
+                state.step_count,
+                tier=tier,
+                check_level=level,
+                check_source=check_source,
+                check_basis=check_basis,
             )
             existing = self.wal.get(state.run_id, state.task_id, commit_index)
             if existing is not None and existing.state in (
@@ -3562,6 +4032,7 @@ class SimplexTransducer:
                     state.run_id, state.task_id
                 )
         self._lease.on_verified(state)
+        return True
 
     def _check_stream_disconnect(
         self, state: EpisodeState, observation: Any
@@ -3683,8 +4154,14 @@ class SimplexTransducer:
                 if not self._admit_save_evidence(state, res).ok:
                     matched = []
             for idx in matched:
-                self._mark_verified(state, idx, tier=2)
-                verified_indices.append(idx)
+                if self._mark_verified(
+                    state,
+                    idx,
+                    tier=2,
+                    check_source="caller_verifier",
+                    strength="independent_system_of_record",
+                ):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
@@ -3696,8 +4173,14 @@ class SimplexTransducer:
                 if not self._admit_save_evidence(state, res).ok:
                     matched = []
             for idx in matched:
-                self._mark_verified(state, idx, tier=1)
-                verified_indices.append(idx)
+                if self._mark_verified(
+                    state,
+                    idx,
+                    tier=1,
+                    check_source="caller_verifier",
+                    strength="independent_session",
+                ):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.reopen_executor is not None:
@@ -3713,8 +4196,14 @@ class SimplexTransducer:
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
                             for idx in self._frame_indices(frame, pending):
-                                self._mark_verified(state, idx, tier=tier)
-                                verified_indices.append(idx)
+                                if self._mark_verified(
+                                    state,
+                                    idx,
+                                    tier=tier,
+                                    check_source="reopen_executor",
+                                    strength=strength,
+                                ):
+                                    verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
                             )
@@ -3738,8 +4227,14 @@ class SimplexTransducer:
                             state, observation, state.last_reopen_steps
                         )
                     for idx in self._frame_indices(verif_frame, pending):
-                        self._mark_verified(state, idx, tier=tier)
-                        verified_indices.append(idx)
+                        if self._mark_verified(
+                            state,
+                            idx,
+                            tier=tier,
+                            check_source="environment_frame",
+                            strength=strength,
+                        ):
+                            verified_indices.append(idx)
 
         return verified_indices
 
@@ -3911,6 +4406,7 @@ class SimplexTransducer:
             state.step_count += 1
         self._ingest_context(state, observation, task)
         self._v3.on_context(state, observation, task)
+        self._careful_capture(state)
         self._v3.observe_saved(state, observation, task)
         self._facts.on_observation(state, observation)
         self._lease.on_step(state)

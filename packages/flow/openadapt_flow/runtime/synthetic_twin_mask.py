@@ -4,6 +4,10 @@ Replaces known dossier strings and detected PHI/PII patterns (dates, phone
 numbers, SSNs, emails, currency amounts, member IDs) with format-preserving
 realistic fake values before a screenshot or prompt is sent to an external VLM,
 then translates any returned synthetic tokens back to the local values.
+Twins come from HMAC-SHA256 under a random per-session key, so a twin can't
+be reversed by hashing candidate values. Values no dossier listed are masked
+when a label, a title or the ``LAST, First`` layout marks them, and bare runs
+of six or more digits always are.
 
 Dossier values are matched by category, not only as exact strings:
 case-folded, accent-stripped name components in any order (so
@@ -23,9 +27,12 @@ package stays importable without the ``vision`` extra.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import re
+import secrets
 import unicodedata
+import warnings
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -68,6 +75,87 @@ _PATTERN_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("currency", _CURRENCY_RE),
     ("member_id", _MEMBER_ID_RE),
 )
+
+# Values no dossier listed, found by the label or title a screen puts next to
+# them. Each pattern masks only its ``v`` group, so the label stays readable.
+# A bare capitalized pair ("Save Changes") is never taken as a name: only a
+# label, a title or the ``LAST, First`` layout marks one. Names are matched in
+# any script ``re`` can tell upper from lower case in (Latin, Greek,
+# Cyrillic), so ``Renée Çelik`` and ``Dr. Müller`` are names too.
+
+
+def _char_class(test: Any, limit: int = 0x0530) -> str:
+    """A regex class of every code point below ``limit`` passing ``test``."""
+    runs: list[tuple[int, int]] = []
+    for code in range(limit):
+        if test(chr(code)):
+            if runs and runs[-1][1] == code - 1:
+                runs[-1] = (runs[-1][0], code)
+            else:
+                runs.append((code, code))
+    return (
+        "["
+        + "".join(
+            re.escape(chr(a)) if a == b else f"{re.escape(chr(a))}-{re.escape(chr(b))}"
+            for a, b in runs
+        )
+        + "]"
+    )
+
+
+_UPPER = _char_class(str.isupper)
+_LOWER = _char_class(str.islower)
+_LETTER = r"[^\W\d_]"
+_NAME_WORD = rf"{_UPPER}(?:{_LETTER}|['\-])+"
+_LABELED_NAME_RE = re.compile(
+    r"(?i:\b(?:patient|member|subscriber|insured|guarantor|beneficiary|client|"
+    r"resident|employee|customer|full|contact)?\s*name|\bpatient|\bmember|"
+    r"\bsubscriber|\binsured|\bguarantor)\s*[:#]\s*"
+    rf"(?P<v>{_NAME_WORD}(?:,\s*|\s+){_NAME_WORD}(?:\s+{_UPPER}\.?(?!\w))?)"
+)
+_TITLED_NAME_RE = re.compile(
+    rf"\b(?:Dr|Mr|Mrs|Ms|Mx)\.?\s+(?P<v>{_NAME_WORD}(?:\s+{_NAME_WORD})?)"
+)
+# ``OKONKWO, Margaret``: an upper-case surname of three or more letters, a
+# comma and a capitalized given name. Pairs of interface words in that layout
+# ("CSV, Excel", "FAQ, Help") are left alone.
+_UI_WORDS = (
+    "OK|CSV|PDF|FAQ|XML|JSON|HTML|API|URL|USA|NEW|ALL|YES|ADD|"
+    "Cancel|Excel|Help|Save|Close|Edit|Delete|Next|Back|Yes|No|Submit|Search|"
+    "Print|Export|Import|Open|View|Home|Settings|Apply|Reset|Clear|Word|Text"
+)
+_LAST_FIRST_RE = re.compile(
+    rf"\b(?P<v>(?!(?:{_UI_WORDS}),){_UPPER}(?:{_UPPER}|['\-]){{2,}},\s?"
+    rf"(?!(?:{_UI_WORDS})\b){_UPPER}(?:{_LOWER}|['\-])+(?:{_LETTER}|['\-])*)\b"
+)
+_LABELED_ID_RE = re.compile(
+    r"(?i:\b(?:mrn|chart|medical\s+record|record|patient\s+id|member\s+id|"
+    r"subscriber\s+id|account|acct|policy|claim|case)\s*(?:no\.?|number|#)?)"
+    r"\s*[:#]?\s*(?P<v>(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{3,})"
+)
+_LABELED_DOB_RE = re.compile(
+    r"(?i:\b(?:dob|d\.o\.b\.|date\s+of\s+birth|birth\s*date|born))\s*[:#]?\s*"
+    r"(?P<v>\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})"
+)
+#: Six or more digits standing alone, however many: a chart number, an
+#: account number, a 13-digit national ID. An order number or a timestamp is
+#: masked too; that costs a VLM a number it rarely needs, while letting an
+#: unlisted MRN through would leak it.
+_BARE_DIGITS_RE = re.compile(r"(?<![\w$.,/-])(?P<v>\d{6,})(?![\w/-])")
+
+_UNLISTED_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("name", _LABELED_NAME_RE),
+    ("name", _TITLED_NAME_RE),
+    ("name", _LAST_FIRST_RE),
+    ("generic", _LABELED_ID_RE),
+    ("date", _LABELED_DOB_RE),
+    ("generic", _BARE_DIGITS_RE),
+)
+
+
+class InsecureTwinSeedWarning(UserWarning):
+    """A projector was built from a guessable seed instead of a secret key."""
+
 
 _FIRST_NAMES: tuple[str, ...] = (
     "Claire",
@@ -145,8 +233,15 @@ class MaskReport:
         raw_dossier_leaks: Count of dossier keys whose tokens appear in the raw
             OCR text of a box that was not repainted, or survive in the text
             painted over a repainted box (0 when masking succeeded completely).
-        leaked_keys: Dossier keys that leaked, if any.
+            Unlisted values that survive (``unlisted_leaks``) are counted
+            here too, so a caller that refuses on it refuses on them.
+        leaked_keys: Dossier keys that leaked, if any, then ``unlisted:<kind>``
+            for each kind of unlisted value that leaked.
         leaked_box_indices: Indices into ``ocr_boxes`` of the leaking boxes.
+        unlisted_leaks: Values no dossier listed (a labeled name or ID, a
+            ``LAST, First`` name, a long digit run), found in a box's raw OCR
+            text read with the label beside or above it, that still show in
+            the text the VLM will read.
     """
 
     total_boxes: int
@@ -156,11 +251,18 @@ class MaskReport:
     raw_dossier_leaks: int
     leaked_keys: tuple[str, ...] = ()
     leaked_box_indices: tuple[int, ...] = ()
+    unlisted_leaks: int = 0
 
 
-def _hash_int(seed: int, raw: str, nonce: int) -> int:
-    digest = hashlib.sha256(f"{seed}:{nonce}:{raw}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big")
+def _hash_int(hkey: bytes, raw: str, nonce: int) -> int:
+    """64 bits of HMAC-SHA256 over ``raw`` under the projector's secret key.
+
+    Without the key, a twin says nothing about its raw value: an attacker who
+    sees ``MRN-731904`` can't hash every six-digit MRN to find the original,
+    as they could when twins came from an unkeyed hash with a known seed.
+    """
+    digest = hmac.new(hkey, f"{nonce}:{raw}".encode("utf-8"), hashlib.sha256)
+    return int.from_bytes(digest.digest()[:8], "big")
 
 
 def _infer_category(value: str, key_hint: Optional[str] = None) -> str:
@@ -210,16 +312,16 @@ def _infer_category(value: str, key_hint: Optional[str] = None) -> str:
     return "generic"
 
 
-def _gen_iso_date(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_iso_date(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     year = 1950 + (h % 50)
     month = 1 + ((h >> 8) % 12)
     day = 1 + ((h >> 16) % 28)
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
-def _gen_us_date(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_us_date(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     year = 1950 + (h % 50)
     month = 1 + ((h >> 8) % 12)
     day = 1 + ((h >> 16) % 28)
@@ -231,16 +333,16 @@ def _gen_us_date(seed: int, raw: str, nonce: int) -> str:
     return f"{m_str}/{d_str}/{year:04d}"
 
 
-def _gen_date(seed: int, raw: str, nonce: int) -> str:
+def _gen_date(hkey: bytes, raw: str, nonce: int) -> str:
     """A fake date in ``raw``'s layout (``Apr 14, 1988`` -> ``Jul 3, 1962``)."""
-    h = _hash_int(seed, raw, nonce)
+    h = _hash_int(hkey, raw, nonce)
     reading = (1950 + (h % 50), 1 + ((h >> 8) % 12), 1 + ((h >> 16) % 28))
     rendered = render_like(raw, reading) or month_like(raw, reading[1])
-    return rendered if rendered is not None else _gen_generic(seed, raw, nonce)
+    return rendered if rendered is not None else _gen_generic(hkey, raw, nonce)
 
 
-def _gen_ssn(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_ssn(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     # Valid-shaped non-real area code outside 000, 666, and 900-999.
     area = 200 + (h % 450)
     group = 10 + ((h >> 12) % 89)
@@ -248,8 +350,8 @@ def _gen_ssn(seed: int, raw: str, nonce: int) -> str:
     return f"{area:03d}-{group:02d}-{serial:04d}"
 
 
-def _gen_phone(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_phone(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     area = 201 + (h % 780)
     if area == 555:
         area = 556
@@ -269,16 +371,16 @@ def _gen_phone(seed: int, raw: str, nonce: int) -> str:
     return "".join(chars)
 
 
-def _gen_email(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_email(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     first = _FIRST_NAMES[h % len(_FIRST_NAMES)].lower()
     last = _LAST_NAMES[(h >> 8) % len(_LAST_NAMES)].lower()
     num = 10 + ((h >> 16) % 89)
     return f"{first}.{last}{num}@example.test"
 
 
-def _gen_currency(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_currency(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     has_cents = "." in raw
     has_commas = "," in raw
     raw_num = raw.lstrip("$").replace(",", "")
@@ -295,9 +397,9 @@ def _gen_currency(seed: int, raw: str, nonce: int) -> str:
     return f"${formatted_dollars}"
 
 
-def _gen_member_id(seed: int, raw: str, nonce: int) -> str:
+def _gen_member_id(hkey: bytes, raw: str, nonce: int) -> str:
     """Preserve prefix and separator layout while replacing digits deterministically."""
-    h = _hash_int(seed, raw, nonce)
+    h = _hash_int(hkey, raw, nonce)
     out: list[str] = []
     # Keep leading alphabetic prefix (e.g. "MRN", "MEM", "ID") so visual layout
     # and semantics stay recognizable to a VLM.
@@ -307,7 +409,7 @@ def _gen_member_id(seed: int, raw: str, nonce: int) -> str:
     out.append(raw[:prefix_end])
     state = h
     for i, ch in enumerate(raw[prefix_end:], start=prefix_end):
-        state = _hash_int(seed, f"{raw}:{i}", nonce + i)
+        state = _hash_int(hkey, f"{raw}:{i}", nonce + i)
         if ch.isdigit():
             out.append(str(state % 10))
         elif ch.isupper():
@@ -319,8 +421,8 @@ def _gen_member_id(seed: int, raw: str, nonce: int) -> str:
     return "".join(out)
 
 
-def _gen_name(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_name(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     words = raw.split()
     first = _FIRST_NAMES[h % len(_FIRST_NAMES)]
     last = _LAST_NAMES[(h >> 8) % len(_LAST_NAMES)]
@@ -332,11 +434,11 @@ def _gen_name(seed: int, raw: str, nonce: int) -> str:
     return f"{first} {mid}. {last}"
 
 
-def _gen_generic(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_generic(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     out: list[str] = []
     for i, ch in enumerate(raw):
-        v = _hash_int(seed, f"{raw}:{i}", nonce + i)
+        v = _hash_int(hkey, f"{raw}:{i}", nonce + i)
         if ch.isdigit():
             out.append(str(v % 10))
         elif ch.isupper():
@@ -498,15 +600,42 @@ class SyntheticTwinProjector:
 
     Every raw value maps to a unique format-preserving synthetic twin, and
     every synthetic twin maps back to its exact original raw value.
+
+    Twins come from HMAC-SHA256 under a secret key. By default the key is 32
+    random bytes from :func:`secrets.token_bytes`, made per projector and
+    never written anywhere, so twins can't be reversed by hashing every
+    candidate value. Pass ``secret=`` (at least 16 bytes) to share one key
+    between projectors that must agree. ``seed=`` is for tests only: it
+    derives a guessable key and warns with :class:`InsecureTwinSeedWarning`.
     """
 
     def __init__(
         self,
         dossier: Optional[Mapping[str, str]] = None,
         *,
-        seed: int = 0,
+        secret: Optional[bytes] = None,
+        seed: Optional[int] = None,
     ) -> None:
-        self._seed = int(seed)
+        if secret is not None and seed is not None:
+            raise ValueError("pass secret= or seed=, not both")
+        if secret is not None:
+            if len(secret) < 16:
+                raise ValueError("secret must be at least 16 bytes")
+            self._hkey = bytes(secret)
+        elif seed is not None:
+            warnings.warn(
+                "SyntheticTwinProjector(seed=...) derives a guessable key, so "
+                "anyone who knows the seed can reverse short twins such as "
+                "MRNs; use it only in tests. Leave seed unset for a random "
+                "per-session key, or pass secret=.",
+                InsecureTwinSeedWarning,
+                stacklevel=2,
+            )
+            self._hkey = hashlib.sha256(
+                f"openadapt-twin-test-seed:{int(seed)}".encode("utf-8")
+            ).digest()
+        else:
+            self._hkey = secrets.token_bytes(32)
         self._dossier: dict[str, str] = {}
         self._raw_to_twin: dict[str, str] = {}
         self._twin_to_raw: dict[str, str] = {}
@@ -558,7 +687,7 @@ class SyntheticTwinProjector:
         cat = category or _infer_category(raw_value)
         gen = _GENERATORS.get(cat, _gen_generic)
         for nonce in range(1024):
-            candidate = gen(self._seed, raw_value, nonce)
+            candidate = gen(self._hkey, raw_value, nonce)
             if (
                 candidate != raw_value
                 and candidate not in self._twin_to_raw
@@ -610,7 +739,7 @@ class SyntheticTwinProjector:
         reading = self._date_twin_reading.get(key)
         if reading is None:
             for nonce in range(1024):
-                h = _hash_int(self._seed, f"date:{key}", nonce)
+                h = _hash_int(self._hkey, f"date:{key}", nonce)
                 candidate = (
                     1950 + (h % 50),
                     1 + ((h >> 8) % 12),
@@ -733,19 +862,53 @@ class SyntheticTwinProjector:
         """Return the original raw value for ``twin_value``, or ``twin_value`` if unknown."""
         return self._twin_to_raw.get(twin_value, twin_value)
 
-    def mask_text(self, text: str, *, force_fragments: bool = False) -> tuple[str, int]:
+    def unlisted_values(self, text: str, *, context: str = "") -> list[tuple[str, str]]:
+        """``(kind, value)`` for each value no dossier listed in ``text``.
+
+        ``context`` is the text just before ``text`` (the OCR box beside or
+        above it, often its label), so ``Patient:`` in one box marks the name
+        in the next. Only the part of a value inside ``text`` is returned.
+        """
+        return [(cat, text[a:b]) for cat, a, b in self._unlisted_spans(text, context)]
+
+    def _unlisted_spans(self, text: str, context: str) -> list[tuple[str, int, int]]:
+        joined = f"{context} {text}" if context else text
+        offset = len(joined) - len(text)
+        out: list[tuple[str, int, int]] = []
+        for cat, pattern in _UNLISTED_SPECS:
+            for match in pattern.finditer(joined):
+                start, end = match.start("v") - offset, match.end("v") - offset
+                if end > 0 and end > max(0, start):
+                    out.append((cat, max(0, start), end))
+        return out
+
+    def mask_text(
+        self,
+        text: str,
+        *,
+        force_fragments: bool = False,
+        context: str = "",
+        extra_spans: Sequence[tuple[str, int, int]] = (),
+    ) -> tuple[str, int]:
         """Replace known dossier values and detected PHI patterns in one pass.
 
         Exact registered values are replaced first; then every dossier
         occurrence found by :meth:`_match_hits` (longest first, digit runs
-        last); then regex-detected PHI patterns and any date with a
-        four-digit year.
+        last); then regex-detected PHI patterns, values no dossier listed
+        (a name after a label such as ``Patient:`` or a title such as
+        ``Dr.``, a ``LAST, First`` name, a labeled ID or birth date, a bare
+        run of six or more digits) and any date with a four-digit year.
 
         Args:
             text: Text to mask.
             force_fragments: Replace every digit run and month name, for
                 text that holds one part of a dossier value (a digit sequence
                 or a date) split across adjacent OCR boxes.
+            context: Text just before ``text`` on screen (the OCR box beside
+                or above it), read with it to find labeled unlisted values;
+                it is never masked or returned.
+            extra_spans: ``(kind, start, end)`` spans of ``text`` holding an
+                unlisted value found by reading the whole OCR line.
 
         Returns:
             A tuple ``(masked_text, replacement_count)``.
@@ -802,6 +965,18 @@ class SyntheticTwinProjector:
         for cat, pattern in _PATTERN_SPECS:
             for match in pattern.finditer(text):
                 _add(match.start(), match.end(), cat)
+        # 5. Values no dossier listed: labeled or titled names, labeled IDs and
+        # birth dates, and long bare digit runs, read with the label beside.
+        # A value partly covered already (a dossier first name in an
+        # unlisted full name) has every uncovered piece masked too.
+        for cat, start, end in [*self._unlisted_spans(text, context), *extra_spans]:
+            for a, b in _uncovered(start, end, [(s0, e0) for s0, e0, *_ in spans]):
+                while a < b and not text[a].isalnum():
+                    a += 1
+                while b > a and not text[b - 1].isalnum():
+                    b -= 1
+                if a < b:
+                    _add(a, b, cat)
         for span in find_dates(text):
             if span.full_year:
                 _add(span.start, span.end, "date")
@@ -961,6 +1136,16 @@ def mask_screenshot_png(
                 raw_hits[line[pos]].add(key)
                 split_boxes.add(line[pos])
 
+    # A label and its value are often separate OCR boxes ("Patient:" |
+    # "Marisol" | "Quenby"): unlisted values are found on the whole line's
+    # text, read after a label box just above it, and mapped back to the
+    # part of each box they cover.
+    line_spans = _line_unlisted_spans(projector, ocr_boxes, lines)
+    raw_unlisted = [
+        [(kind, box.text[a:b]) for kind, a, b in line_spans.get(idx, ())]
+        for idx, box in enumerate(ocr_boxes)
+    ]
+
     masked_box_count = 0
     masked_token_count = 0
     repainted: set[int] = set()
@@ -968,7 +1153,9 @@ def mask_screenshot_png(
 
     for idx, box in enumerate(ocr_boxes):
         masked_text, count = projector.mask_text(
-            box.text, force_fragments=idx in split_boxes
+            box.text,
+            force_fragments=idx in split_boxes,
+            extra_spans=line_spans.get(idx, ()),
         )
         if count == 0:
             continue
@@ -1015,6 +1202,28 @@ def mask_screenshot_png(
             leaked_keys.add(key)
             leaked_boxes.update(line[pos] for pos in positions)
     leaked = [key for key in projector.dossier if key in leaked_keys]
+    # Unlisted values found in the raw text must not show in what the VLM
+    # will read: an unrepainted box, or one painted with the value kept.
+    unlisted_kinds: list[str] = []
+    unlisted_leaks = 0
+    for idx, found in enumerate(raw_unlisted):
+        visible = painted_texts.get(idx, ocr_boxes[idx].text)
+        for kind, value in found:
+            # Every word of the value is audited on its own, so a value only
+            # partly replaced still counts. A word inside a dossier value is
+            # the audit above's to count.
+            dossier = [p for hit in projector._match_hits(value) for p in hit.parts]
+            words = [
+                t.group(0)
+                for t in re.finditer(r"\w+", value)
+                if len(t.group(0)) > 1
+                and not any(a <= t.start() and t.end() <= b for a, b in dossier)
+            ]
+            if any(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", visible) for t in words):
+                unlisted_leaks += 1
+                leaked_boxes.add(idx)
+                if f"unlisted:{kind}" not in unlisted_kinds:
+                    unlisted_kinds.append(f"unlisted:{kind}")
 
     out = io.BytesIO()
     img.save(out, format="PNG")
@@ -1023,11 +1232,76 @@ def mask_screenshot_png(
         masked_box_count=masked_box_count,
         unmasked_box_count=len(ocr_boxes) - masked_box_count,
         masked_token_count=masked_token_count,
-        raw_dossier_leaks=len(leaked),
-        leaked_keys=tuple(leaked),
+        raw_dossier_leaks=len(leaked) + unlisted_leaks,
+        leaked_keys=(*leaked, *unlisted_kinds),
         leaked_box_indices=tuple(sorted(leaked_boxes)),
+        unlisted_leaks=unlisted_leaks,
     )
     return out.getvalue(), report
+
+
+def _uncovered(
+    start: int, end: int, covered: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The parts of ``[start, end)`` that no span in ``covered`` overlaps."""
+    pieces = [(start, end)]
+    for c0, c1 in sorted(covered):
+        nxt: list[tuple[int, int]] = []
+        for a, b in pieces:
+            if c1 <= a or c0 >= b:
+                nxt.append((a, b))
+                continue
+            if a < c0:
+                nxt.append((a, c0))
+            if c1 < b:
+                nxt.append((c1, b))
+        pieces = nxt
+    return pieces
+
+
+def _label_above(ocr_boxes: Sequence[OcrTextBox], first: int) -> str:
+    """A label box (ending in ``:``) just above box ``first`` that overlaps
+    it horizontally, or ""."""
+    x, y, w, h = ocr_boxes[first].region
+    best: tuple[int, int] | None = None
+    for idx, box in enumerate(ocr_boxes):
+        if idx == first or not box.text.rstrip().endswith(":"):
+            continue
+        bx, by, bw, bh = box.region
+        gap = y - (by + bh)
+        if gap < 0 or gap > 1.5 * max(1, h, bh):
+            continue
+        if min(x + max(1, w), bx + max(1, bw)) <= max(x, bx):
+            continue  # not above it
+        if best is None or gap < best[0]:
+            best = (gap, idx)
+    return ocr_boxes[best[1]].text if best is not None else ""
+
+
+def _line_unlisted_spans(
+    projector: SyntheticTwinProjector,
+    ocr_boxes: Sequence[OcrTextBox],
+    lines: Sequence[Sequence[int]],
+) -> dict[int, list[tuple[str, int, int]]]:
+    """Unlisted values found on each line's space-joined text (read after a
+    label box just above the line), as ``(kind, start, end)`` spans of each
+    box they cover."""
+    out: dict[int, list[tuple[str, int, int]]] = {}
+    for line in lines:
+        joined = ""
+        bounds: list[tuple[int, int]] = []
+        for i in line:
+            if joined:
+                joined += " "
+            bounds.append((len(joined), len(joined) + len(ocr_boxes[i].text)))
+            joined += ocr_boxes[i].text
+        above = _label_above(ocr_boxes, line[0])
+        for kind, start, end in projector._unlisted_spans(joined, above):
+            for i, (lo, hi) in zip(line, bounds):
+                a, b = max(start, lo), min(end, hi)
+                if a < b:
+                    out.setdefault(i, []).append((kind, a - lo, b - lo))
+    return out
 
 
 def _reading_lines(ocr_boxes: Sequence[OcrTextBox]) -> list[list[int]]:

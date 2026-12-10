@@ -107,6 +107,8 @@ def test_the_kernel_job_lints_typechecks_and_runs_the_whole_suite():
     (demo,) = pytest_lines[1:]
     assert "../../tests/test_demo_synthesis.py" in demo
     assert "../../tests/test_demo_synthesis_e2e.py" in demo and "-rs" in demo
+    # The raw-value egress check and keyed shifter regressions run here too.
+    assert "../../tests/test_phi_masking_hmac.py" in demo
     assert "skipped" in runs and "--lock packages/types" in runs
     for step in job["steps"]:
         if "uses" in step:
@@ -125,6 +127,7 @@ def test_the_kernel_job_lints_typechecks_and_runs_the_whole_suite():
         (["openadapt/cli.py"], "false"),
         (["openadapt/demo_synthesis.py"], "true"),
         (["tests/test_demo_synthesis_e2e.py"], "true"),
+        (["tests/test_phi_masking_hmac.py"], "true"),
         (["README.md"], "false"),
     ],
 )
