@@ -79,7 +79,7 @@ def test_r75_a_json_record_names_its_own_identity() -> None:
     envelope = record_ids('{"Ref":"Beta","ID":"B","record":{"ID":"A","Mode":"X"}}')
     assert envelope["@envelope.id"] == {"B"} and envelope["record.id"] == {"A"}
     assert envelope["@primary.id"] == {"A"} and "id" not in envelope
-    owner = current_records('{"ID":"A","Owner":{"ID":"S"}}')
+    owner = current_records('{"ID":"A","Mode":"x","Owner":{"ID":"S"}}')
     assert [record_ids(t)["@primary.id"] for t in owner] == [{"A"}, {"S"}]
     assert record_ids('{"Ref":"Beta","record":{"ID":"A"}}')["@primary.id"] == {"A"}
     assert record_ids("ID: B | Ref: Beta")["@primary.id"] == {"B"}

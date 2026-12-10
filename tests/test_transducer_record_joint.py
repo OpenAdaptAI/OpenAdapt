@@ -173,7 +173,8 @@ def test_r73_a_repeated_outer_key_never_moves_another_key() -> None:
     a = '{"Ref":"Beta","record":{"Ref":"Beta","ID":"A","Mode":"Active"}}'
     assert record_ids(a)["record.id"] == frozenset({"A"})
     # A sub-entity is a record of its own (R76), never a key of its parent's.
-    assert [record_ids(t) for t in json_records('{"ID":"A","Owner":{"ID":"S"}}')] == [
+    owner = '{"ID":"A","Mode":"x","Owner":{"ID":"S"}}'
+    assert [record_ids(t) for t in json_records(owner)] == [
         {"id": frozenset({"A"}), "@primary.id": frozenset({"A"})},
         {"owner.id": frozenset({"S"}), "@primary.id": frozenset({"S"})},
     ]

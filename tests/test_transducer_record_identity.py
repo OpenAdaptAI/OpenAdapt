@@ -213,7 +213,8 @@ def test_r71_ids_on_their_own_lines_never_pool(
 
 def test_r71_identity_is_keyed_by_its_path() -> None:
     # A sub-entity is a record of its own (R76), never a key of its parent's.
-    assert [record_ids(t) for t in json_records('{"ID":"A","Owner":{"ID":"S"}}')] == [
+    owner = '{"ID":"A","Mode":"x","Owner":{"ID":"S"}}'
+    assert [record_ids(t) for t in json_records(owner)] == [
         {"id": frozenset({"A"}), "@primary.id": frozenset({"A"})},
         {"owner.id": frozenset({"S"}), "@primary.id": frozenset({"S"})},
     ]

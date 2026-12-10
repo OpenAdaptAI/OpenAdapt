@@ -1519,17 +1519,21 @@ def _own_ids(node: _Pairs) -> list[tuple[str, str]]:
 
 def _sub_entity(node: _Pairs, i: int) -> bool:
     """The object under key ``i`` of ``node``, a JSON object naming an
-    identity of its own, is a record of its own beside it, a sub-entity
-    (``Owner`` of ``{"ID": "A", "Owner": {"ID": "S"}}``): it names an
-    identity of its own too, under a key naming no record (``record`` of
-    ``{"ID": "E", "record": {"ID": "A"}}`` holds the record an envelope
-    wraps). Neither one's fields are the other's (:func:`_project`)."""
+    identity and holding a field of its own, is a record of its own beside
+    it, a sub-entity (``Owner`` of ``{"ID": "A", "Mode": "Active", "Owner":
+    {"ID": "S"}}``): it names an identity of its own too, under a key
+    naming no record (``record`` of ``{"ID": "E", "record": {"ID": "A"}}``
+    holds the record an envelope wraps). Neither one's fields are the
+    other's (:func:`_project`). An object holding nothing of its own but
+    what names it (``{"Ref": "Beta", "data": {"ID": "A", ...}}``) is an
+    envelope, no record: what it wraps is the record (:func:`_json_ids`)."""
     key, child = node[i]
     return (
         isinstance(child, _Pairs)
         and not _identity_key(str(key))
         and bool(_own_ids(child))
         and bool(_own_ids(node))
+        and any(j != i and not _own_ids(_Pairs([kv])) for j, kv in enumerate(node))
     )
 
 

@@ -52,6 +52,10 @@ from openadapt.simplex_transducer import (
     _case_key,
 )
 from openadapt.transducer_fields import current_records, record_ids
+from openadapt.transducer_obligations import (
+    CompiledFieldObligation,
+    diff_readback_against_obligations,
+)
 
 # -- P1 #1: recovered writes are judged together -----------------------------
 
@@ -88,6 +92,13 @@ JSON_CASES = [
             '{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A"},"b":{"ID":"B","Zone":"Copper7"}}',
         ],
         False,
+    ),
+    (
+        [
+            '{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A","Mode":"Active"},"b":{"ID":"B"}}',
+            '{"Ref":"Beta","ID":"E","Page":1,"a":{"ID":"A","Zone":"Copper7"},"b":{"ID":"B"}}',
+        ],
+        True,
     ),
     # R76 #3: a sub-entity's field never verifies its parent's write.
     (
@@ -129,6 +140,21 @@ JSON_CASES = [
     (
         [
             'Ref: Beta\n{"record":{"ID":"A","Mode":"Active"}}',
+            "ID: B | Ref: Beta | Zone: Copper7",
+        ],
+        False,
+    ),
+    # An envelope naming nothing but its identity wraps the record.
+    (
+        [
+            '{"Ref":"Beta","data":{"ID":"A","Mode":"Active"}}',
+            "ID: A | Ref: Beta | Zone: Copper7",
+        ],
+        True,
+    ),
+    (
+        [
+            '{"Ref":"Beta","data":{"ID":"A","Mode":"Active"}}',
             "ID: B | Ref: Beta | Zone: Copper7",
         ],
         False,
@@ -192,6 +218,25 @@ def test_r76_a_sub_entity_is_a_record_of_its_own() -> None:
     # (``record``) is an envelope's, never a sub-entity.
     assert current_records(parent) == [parent] and current_records(child) == [child]
     assert len(current_records('{"ID":"E","record":{"ID":"A","Mode":"x"}}')) == 1
+    # An object holding nothing but its identity is the envelope of the one
+    # it holds, no record beside it.
+    (wrapped,) = current_records('{"ID":"A","Owner":{"ID":"S","Zone":"x"}}')
+    assert record_ids(wrapped) == {
+        "@envelope.id": {"A"},
+        "owner.id": {"S"},
+        "@primary.id": {"S"},
+    }
+
+
+def test_r76_an_envelope_s_record_is_verified_and_a_sub_entity_s_is_not() -> None:
+    obligations = [
+        CompiledFieldObligation("record", "record_identity", "Ref", "Beta"),
+        CompiledFieldObligation("write:mode", "write", "Mode", "Active"),
+    ]
+    envelope = '{"Ref":"Beta","data":{"ID":"A","Mode":"Active"}}'
+    assert diff_readback_against_obligations(obligations, envelope).all_verified
+    entity = '{"ID":"A","Ref":"Beta","Zone":"x","Owner":{"ID":"S","Mode":"Active"}}'
+    assert not diff_readback_against_obligations(obligations, entity).all_verified
 
 
 # -- P1 #4: a short write is judged on one record -----------------------------
