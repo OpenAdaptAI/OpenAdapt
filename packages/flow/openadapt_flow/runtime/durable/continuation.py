@@ -607,36 +607,39 @@ class ContinuationCoordinator:
         ``expected_report_sha256``, the digest of the bytes the replayer
         saved. A candidate that is no longer those bytes (another writer's,
         saved over it meanwhile) refuses (``settlement_mismatch``) before
-        anything is fenced or the pause consumed."""
+        anything is fenced or the pause consumed. The candidate is checked
+        and ``terminal_prepared`` recorded in one run receipt-lock hold, so
+        no writer saves over it between the two."""
 
         manifest = self.store.read_manifest()
         if manifest is None:
             raise ContinuationBusy(
                 "the durable manifest disappeared at terminal commit"
             )
-        from openadapt_flow.receipt_record import require_candidate
+        from openadapt_flow.receipt_record import receipt_lock, require_candidate
 
-        require_candidate(report_path, expected_report_sha256)
-        report_sha256 = expected_report_sha256
-        try:
-            self.authority.prepare_terminal(
-                manifest,
-                attempt_id=token.attempt_id,
-                owner_nonce_sha256=self._nonce_digest(token.owner_nonce),
-                report_sha256=report_sha256,
-            )
-        except (OSError, StateDiverged) as exc:
-            raise ContinuationBusy(str(exc)) from exc
-        with self.store.state_lock():
-            record = self._validate_owned(token)
-            if (
-                record.phase in {"delivery_started", "reconciliation_required"}
-                or record.reject_requested
-            ):
-                raise ContinuationBusy(
-                    "the continuation cannot prepare terminal commit"
+        with receipt_lock(report_path.parent):
+            require_candidate(report_path, expected_report_sha256)
+            report_sha256 = expected_report_sha256
+            try:
+                self.authority.prepare_terminal(
+                    manifest,
+                    attempt_id=token.attempt_id,
+                    owner_nonce_sha256=self._nonce_digest(token.owner_nonce),
+                    report_sha256=report_sha256,
                 )
-            self._write(record.model_copy(update={"phase": "terminal_prepared"}))
+            except (OSError, StateDiverged) as exc:
+                raise ContinuationBusy(str(exc)) from exc
+            with self.store.state_lock():
+                record = self._validate_owned(token)
+                if (
+                    record.phase in {"delivery_started", "reconciliation_required"}
+                    or record.reject_requested
+                ):
+                    raise ContinuationBusy(
+                        "the continuation cannot prepare terminal commit"
+                    )
+                self._write(record.model_copy(update={"phase": "terminal_prepared"}))
         return report_sha256
 
     def completed(

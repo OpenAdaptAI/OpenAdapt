@@ -19,6 +19,7 @@ The schema, verifier and vectors live in :mod:`openadapt_types.receipt`.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ import re
 import stat
 import threading
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -742,12 +743,18 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     # holds, and the lock is chosen by it: a name switched between a sealed
     # run and a plaintext directory meanwhile refuses, and every locked
     # write reads the mode from the hold, never re-classified.
-    with _pin_directory(pinned) as handle:
+    late: list[Callable[[], None]] = []
+    with _pin_directory(pinned, late) as handle:
         # The identity taken now is the hold's: every later check (before
         # the lock file is made, after locking, on reentry) compares the
         # name against it, never against a fresh look at the pinned path
         # (which, without a handle, is whatever is at that name now).
         key = _run_identity(pinned, handle)
+        if late and isinstance(key, tuple):
+            # Made after the first pin found nothing (Windows): pinned now,
+            # and checked to be the run identified, before anything else.
+            late[0]()
+            _check_pinned(pinned, None, key)
         sealed = _classify_pinned(pinned, handle, key)
         with _take_receipt_lock(pinned, sealed, handle, key):
             if _classify_pinned(pinned, handle, key) != sealed:
@@ -821,17 +828,30 @@ def _held_at(pinned: Path) -> Optional[list[Any]]:
 
 
 @contextmanager
-def _pin_directory(run: Path) -> Iterator[Optional[int]]:
+def _pin_directory(
+    run: Path, late: Optional[list[Callable[[], None]]] = None
+) -> Iterator[Optional[int]]:
     """An open handle on the run directory ``run`` (POSIX; None elsewhere,
     or when it isn't there yet), never through a link. On Windows the run
     is held open instead without delete sharing
     (:func:`~.private_file.pin_windows_directory`), so it can't be renamed
     away or replaced for the whole hold; that handle is no ``dir_fd``, so
-    None is given."""
+    None is given. A Windows run not there yet puts in ``late`` the call
+    that pins it for the rest of the context once it is (one that is gone
+    again, or can't be pinned, refuses)."""
     from openadapt_flow.private_file import _windows, pin_windows_directory
 
     if _windows():
-        with pin_windows_directory(run):
+        with ExitStack() as stack:
+            if not stack.enter_context(pin_windows_directory(run)) and late is not None:
+
+                def pin_now() -> None:
+                    if not stack.enter_context(pin_windows_directory(run)):
+                        raise ReceiptRecordError(
+                            "run_replaced", f"{run} is gone before it was pinned"
+                        )
+
+                late.append(pin_now)
             yield None
         return
     directory = getattr(os, "O_DIRECTORY", 0)
@@ -899,14 +919,21 @@ def held_sealed(run: Path) -> bool:
 
 
 def publish_file(
-    path: Path, data: bytes, *, mode: int = 0o600, overwrite: bool = True
+    path: Path,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    overwrite: bool = True,
+    before_replace: Optional[Callable[[], None]] = None,
 ) -> bool:
     """Publish ``data`` as ``path``, a file of a run, whole or not at all
     (:func:`~.private_file.write_private_atomically`): through the run's
     sealed set when it is encrypted, once the run is checked to be the one
     locked; in plaintext through the handle :func:`receipt_lock` holds on
     it, so a run renamed away and replaced meanwhile is never written into.
-    With ``overwrite=False`` an existing file is kept (False)."""
+    With ``overwrite=False`` an existing file is kept (False).
+    ``before_replace`` runs right before the bytes take the name (staged and
+    fsynced first in plaintext); when it raises, nothing is published."""
     from openadapt_flow import sealed_set
     from openadapt_flow.private_file import write_private_atomically
 
@@ -914,10 +941,18 @@ def publish_file(
     if held_sealed(path.parent):
         if not overwrite and sealed_set.is_file(path):
             return False
+        if before_replace is not None:
+            before_replace()
         sealed_set.write_bytes(path, data, sealed_only=True)  # never plaintext
         return True
     return write_private_atomically(
-        path.parent, path.name, data, dir_fd=handle, mode=mode, overwrite=overwrite
+        path.parent,
+        path.name,
+        data,
+        dir_fd=handle,
+        mode=mode,
+        overwrite=overwrite,
+        before_replace=before_replace,
     )
 
 
@@ -971,6 +1006,10 @@ def _take_receipt_lock(
         with sealed_set.side_lock(run, "receipt"):
             yield
         return
+    if handle is None and not isinstance(identity, tuple):
+        # The run was not there when the hold looked: no lock file is made in
+        # a directory that arrived unidentified (and, on Windows, unpinned).
+        raise FileNotFoundError(errno.ENOENT, "the run directory is not there", run)
     if handle is None and _classify_pinned(run, None, identity):
         # No handle to make it through (Windows, where the run is pinned
         # against renames instead): the name is checked to still be the
@@ -1082,11 +1121,13 @@ def require_candidate(candidate: Path, report_sha256: str) -> bytes:
             data = read_in_run(pinned / candidate.name)
         except OSError as exc:
             raise ReceiptRecordError("settlement_mismatch", str(exc)) from exc
-    if _sha256_tag(data) != report_sha256:
-        raise ReceiptRecordError(
-            "settlement_mismatch",
-            f"{candidate.name} is not the terminal report prepared",
-        )
+        # Compared under the hold: a caller that keeps holding it (terminal
+        # preparation) fences these bytes before another writer can save.
+        if _sha256_tag(data) != report_sha256:
+            raise ReceiptRecordError(
+                "settlement_mismatch",
+                f"{candidate.name} is not the terminal report prepared",
+            )
     return data
 
 

@@ -111,10 +111,10 @@ def test_a_sealed_dir_swapped_in_before_the_open_is_written_sealed(
     moved = tmp_path / "run-moved"
     original = receipt_record._pin_directory
 
-    def swap_then_pin(path: Path):  # type: ignore[no-untyped-def]
+    def swap_then_pin(path: Path, *late):  # type: ignore[no-untyped-def]
         os.rename(run, moved)
         os.rename(source, run)
-        return original(path)
+        return original(path, *late)
 
     monkeypatch.setattr(receipt_record, "_pin_directory", swap_then_pin)
     with receipt_record.receipt_lock(run) as pinned:

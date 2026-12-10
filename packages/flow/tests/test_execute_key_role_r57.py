@@ -284,7 +284,7 @@ def test_reentry_without_a_handle_refuses_a_replaced_run(
     tmp_path, encrypted, monkeypatch
 ):
     @contextlib.contextmanager
-    def no_handle(_run: Path):  # type: ignore[no-untyped-def]
+    def no_handle(_run: Path, *_late):  # type: ignore[no-untyped-def]
         yield None  # the Windows branch: no dir_fd
 
     monkeypatch.setattr(receipt_record, "_pin_directory", no_handle)
@@ -461,7 +461,7 @@ def test_a_backup_restored_after_the_read_is_never_overwritten(tmp_path, monkeyp
 
 
 @_POSIX
-def test_an_empty_backup_is_repaired_in_place(tmp_path):
+def test_an_empty_backup_is_repaired_by_a_fresh_file(tmp_path):
     from openadapt_flow import cloud_seal
 
     run = tmp_path / "run"
@@ -474,7 +474,9 @@ def test_an_empty_backup_is_repaired_in_place(tmp_path):
     with receipt_record.receipt_lock(run):
         cloud_seal._keep_once(backup, original, first=True)
     assert backup.read_bytes() == original
-    assert os.stat(backup).st_ino == inode  # written through the one descriptor
+    # R59: never written into the file opened (a name linked to it would
+    # get the report): a fresh owner-only file renamed over it.
+    assert os.stat(backup).st_ino != inode
     assert os.stat(backup).st_mode & 0o777 == 0o600
 
 

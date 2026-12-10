@@ -565,7 +565,7 @@ def test_an_unpinned_lock_never_lands_in_a_swapped_sealed_bundle(
     tmp_path, encrypted, monkeypatch
 ):
     @contextlib.contextmanager
-    def no_handle(_run: Path):  # type: ignore[no-untyped-def]
+    def no_handle(_run: Path, *_late):  # type: ignore[no-untyped-def]
         yield None  # the Windows branch: no dir_fd
 
     run = _plain_run(tmp_path)
@@ -664,7 +664,7 @@ def test_reentry_by_a_moved_name_refuses_a_replaced_saved_path(tmp_path):
 @_POSIX
 def test_reentry_without_a_handle_by_a_moved_name_refuses(tmp_path, monkeypatch):
     @contextlib.contextmanager
-    def no_handle(_run: Path):  # type: ignore[no-untyped-def]
+    def no_handle(_run: Path, *_late):  # type: ignore[no-untyped-def]
         yield None
 
     monkeypatch.setattr(receipt_record, "_pin_directory", no_handle)

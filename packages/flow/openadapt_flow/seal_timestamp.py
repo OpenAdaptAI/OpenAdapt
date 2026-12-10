@@ -98,7 +98,10 @@ def _token_file(data: Mapping[str, Any], path: Path) -> Path:
 def verify_record_timestamp(
     fields: Mapping[str, str], path: Path, trusted: Optional[Sequence[Any]] = None
 ) -> Any:
-    """Check a stored token offline. Returns a ``TimestampVerification``."""
+    """Check a stored token offline. Returns a ``TimestampVerification``.
+
+    The record and its token are read from regular files only, never
+    following a link or blocking on a FIFO (:func:`_read_stored`)."""
     from openadapt_flow.countersign.tsa import (
         TimestampVerification,
         verify_timestamp_token,
@@ -106,7 +109,7 @@ def verify_record_timestamp(
     from openadapt_flow.offline_seal import loads_strict
 
     try:
-        data = loads_strict(Path(path).read_text(encoding="utf-8"))
+        data = loads_strict(_read_stored(Path(path)).decode("utf-8"))
     except FileNotFoundError:
         return TimestampVerification(False, "timestamp_missing")
     except (OSError, ValueError):
@@ -124,7 +127,7 @@ def verify_record_timestamp(
     except (KeyError, TypeError, ValueError, AttributeError, RecordTimestampError):
         return TimestampVerification(False, "timestamp_malformed")
     try:
-        token = token_file.read_bytes()
+        token = _read_stored(token_file)
     except FileNotFoundError:
         return TimestampVerification(False, "timestamp_token_missing")
     except OSError:
@@ -133,6 +136,22 @@ def verify_record_timestamp(
         return TimestampVerification(False, "timestamp_token_mismatch")
     pinned = list(trusted) if trusted is not None else default_trusted()
     return verify_timestamp_token(token, expected, pinned)
+
+
+def _read_stored(path: Path) -> bytes:
+    """``path``'s bytes from a regular file only, opened without following a
+    link or blocking (:func:`~.private_file.read_regular_file`): a symlink
+    or FIFO put at its name fails at once. One absent beside the files of
+    an encrypted run is read through its sealed set."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.private_file import read_regular_file
+
+    try:
+        return read_regular_file(path)
+    except FileNotFoundError:
+        if not sealed_set.is_sealed_path(path):
+            raise
+    return sealed_set.read_bytes(path)
 
 
 def _write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:

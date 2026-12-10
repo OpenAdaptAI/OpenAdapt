@@ -166,12 +166,13 @@ def attach_receipt(
 def _attach_receipt_locked(
     run_dir: Path, receipt: Mapping[str, Any], execution_id: str
 ) -> Path:
-    from openadapt_flow.private_file import read_regular_file
+    from openadapt_flow.receipt_record import read_in_run
 
     report_path = Path(run_dir) / "report.json"
-    # A regular file only, read without blocking: a FIFO there would stall
-    # this attach, and every signer waiting on the run's lock.
-    raw = read_regular_file(report_path)
+    # Through the run's sealed set when it is encrypted, else a regular file
+    # only, read without blocking: a FIFO there would stall this attach, and
+    # every signer waiting on the run's lock.
+    raw = read_in_run(report_path)
     report = json.loads(raw.decode("utf-8"))
     if not isinstance(report, dict) or report.get("execution_outcome") != "VERIFIED":
         raise CloudSealError("local_not_verified")
@@ -190,10 +191,14 @@ def _attach_receipt_locked(
 
     # Staged owner-only before its first byte (whatever the umask), fsynced,
     # then renamed over report.json through the run's held handle, once the
-    # backup kept is checked to be still there as kept.
+    # backup kept is checked, right before that rename, to be still there as
+    # kept: one gone meanwhile leaves report.json as it is.
     data = json.dumps(report, indent=2, sort_keys=False) + "\n"
-    _require_kept(backup, kept)
-    publish_file(report_path, data.encode("utf-8"))
+    publish_file(
+        report_path,
+        data.encode("utf-8"),
+        before_replace=lambda: _require_kept(backup, kept),
+    )
     return report_path
 
 
@@ -261,7 +266,7 @@ def _require_kept(path: Path, kept: _Kept) -> None:
     file kept (the same device and inode in a plaintext run) holding the
     same bytes: a backup removed or replaced since it was checked never
     lets ``report.json`` be replaced without it."""
-    from openadapt_flow.receipt_record import _sha256_tag, read_in_run
+    from openadapt_flow.receipt_record import _sha256_tag
 
     identity, digest = kept
     try:
@@ -269,13 +274,33 @@ def _require_kept(path: Path, kept: _Kept) -> None:
             found = _backup_entry(path)
             if found is None or (found.st_dev, found.st_ino) != identity:
                 raise OSError(errno.ENOENT, "not the backup kept", path.name)
-        same = _sha256_tag(read_in_run(path)) == digest
+        same = _sha256_tag(_read_kept(path, identity)) == digest
     except OSError as exc:
         raise CloudSealError("backup_unreadable", f"{path.name}: {exc}") from exc
     if not same:
         raise CloudSealError(
             "backup_unreadable", f"{path.name} changed after it was kept"
         )
+
+
+def _read_kept(path: Path, identity: Optional[tuple[int, int]]) -> bytes:
+    """The kept backup's bytes: through the run's sealed set or held handle
+    (:func:`~.receipt_record.read_in_run`); on Windows a plaintext one is
+    opened as a backup is (:func:`~.private_file.open_existing_windows`), so
+    one no longer owner-only, or no longer its only name, is refused."""
+    from openadapt_flow.private_file import _windows, open_existing_windows
+    from openadapt_flow.receipt_record import read_in_run
+
+    if identity is None or not _windows():
+        return read_in_run(path)
+    descriptor = open_existing_windows(os.fspath(path), write=False)
+    try:
+        chunks = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
 
 
 def _backup_entry(path: Path) -> Optional[os.stat_result]:
@@ -294,12 +319,19 @@ def _backup_entry(path: Path) -> Optional[os.stat_result]:
 
 def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
     """:func:`_keep_once` for a plaintext run's existing backup: it is
-    opened once, checked, read and repaired through that one descriptor, so
-    a file restored at its name meanwhile is never overwritten."""
-    from openadapt_flow.receipt_record import _sha256_tag
+    opened once, checked and read through that one descriptor. A repair
+    never writes into that file (a name linked to it meanwhile would get
+    the report): the whole original is staged in a fresh owner-only file
+    and renamed over the backup only if, right before, the backup is still
+    the file opened, its only name and not mode ``000``
+    (``backup_unreadable`` otherwise; a file restored at its name, or linked
+    to it, is left as it is)."""
+    from openadapt_flow.private_file import _windows
+    from openadapt_flow.receipt_record import _sha256_tag, publish_file
 
     descriptor, existing, found = _open_backup(path)
     kept: _Kept = ((found.st_dev, found.st_ino), _sha256_tag(existing))
+    open_fd: list[int] = [descriptor]
     try:
         if existing == data:
             return kept
@@ -311,30 +343,30 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
                 )
         elif not first and existing:
             return kept  # the first attach's backup is kept
-        if descriptor is None:
+
+        def still_sole() -> None:
+            _check_still_named(path, descriptor)
+            if _windows():  # its open handle shares no delete: let it go
+                os.close(open_fd.pop())
+
+        publish_file(path, data, before_replace=still_sole)
+        if open_fd and os.fstat(descriptor).st_nlink != 0:
             raise CloudSealError(
-                "backup_unreadable", f"{path.name} can't be repaired in place"
+                "backup_unreadable", f"{path.name} was linked while it was repaired"
             )
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        view = memoryview(data)
-        while view:
-            view = view[os.write(descriptor, view) :]
-        os.ftruncate(descriptor, len(data))
-        os.fsync(descriptor)
-        _check_still_named(path, descriptor)
-        return kept[0], _sha256_tag(data)
+        return _kept(path, data)
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
+        if open_fd:
+            os.close(open_fd.pop())
 
 
-def _open_backup(path: Path) -> tuple[Optional[int], bytes, os.stat_result]:
+def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
     """The plaintext backup at ``path`` opened read-write (through the run's
     held handle, without following a link or blocking; on Windows never
     through a reparse point, :func:`~.private_file.open_existing_windows`),
     checked, made owner-only and read from that descriptor, with what it
-    is. One this process may only read gives no descriptor (it can be kept,
-    never repaired). Refused (``backup_unreadable``), left untouched, before
+    is (one this process may only read is opened read-only: a repair
+    never writes through it). Refused (``backup_unreadable``), left untouched, before
     its mode changes or a byte is written: an entry that is no regular file
     (a link, a directory, a FIFO), a file with more than one link (writing
     it would change another name's file), one of mode ``000`` (even for a
@@ -391,24 +423,29 @@ def _open_backup(path: Path) -> tuple[Optional[int], bytes, os.stat_result]:
         # A link, a directory, a FIFO, another name's file, an unreadable
         # one: never followed, never written.
         raise CloudSealError("backup_unreadable", f"{path.name}: {exc}") from exc
-    if not writable:
-        os.close(descriptor)
-        return None, b"".join(chunks), found
     return descriptor, b"".join(chunks), found
 
 
 def _check_still_named(path: Path, descriptor: int) -> None:
-    """Refuse (``backup_unreadable``) when ``path`` no longer names the file
-    repaired through ``descriptor``: another was put at its name meanwhile,
-    which is left as it is."""
+    """Refuse (``backup_unreadable``) unless ``path`` still names the file
+    opened as ``descriptor``, its only name and not mode ``000``: another
+    put at its name meanwhile (a restored backup), or a name linked to it,
+    is left as it is."""
     try:
         found = _backup_entry(path)
-        same = found is not None and os.path.samestat(found, os.fstat(descriptor))
+        opened = os.fstat(descriptor)
+        same = (
+            found is not None
+            and os.path.samestat(found, opened)
+            and found.st_nlink == 1
+            and opened.st_nlink == 1
+            and bool(found.st_mode & 0o777)
+        )
     except OSError:
         same = False
     if not same:
         raise CloudSealError(
-            "backup_unreadable", f"{path.name} was replaced while it was repaired"
+            "backup_unreadable", f"{path.name} was replaced or linked meanwhile"
         )
 
 
@@ -474,9 +511,10 @@ def attach_from_cloud(
         cloud_url or env.get("OPENADAPT_CLOUD_URL", "") or DEFAULT_CLOUD_URL
     ).strip()
     try:
-        from openadapt_flow.private_file import read_regular_file
+        from openadapt_flow.receipt_record import read_in_run
 
-        report = json.loads(read_regular_file(Path(run_dir) / "report.json"))
+        # Through the run's sealed set when it is encrypted.
+        report = json.loads(read_in_run(Path(run_dir) / "report.json"))
     except (OSError, ValueError):
         return AttachResult(False, "report_unreadable", execution_id)
     if not isinstance(report, dict) or report.get("execution_outcome") != "VERIFIED":

@@ -7,7 +7,7 @@ import errno
 import os
 import stat
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Optional
 
 
 def open_binary(
@@ -341,9 +341,10 @@ def open_existing_windows(path: str, *, write: bool) -> int:
     with ``write``, never through a reparse point, and give a raw-byte
     descriptor. Refused (:class:`PrivateFileError`, nothing read or written)
     when it is a reparse point (a symlink or junction), has more than one
-    link (writing it would change another name's file), or, with ``write``,
-    is not owner-only on a volume that keeps ACLs (:func:`_require_owner_only`):
-    a restored file that other accounts can read never receives a report."""
+    link (writing it would change another name's file), or, opened for
+    writing or only for reading, is not owner-only on a volume that keeps
+    ACLs (:func:`_require_owner_only`): a restored file that other accounts
+    can read is never kept as a backup nor receives a report."""
     pywintypes, win32con, win32file = _win32()
     import msvcrt
 
@@ -372,23 +373,23 @@ def open_existing_windows(path: str, *, write: bool) -> int:
     descriptor: int = msvcrt.open_osfhandle(  # type: ignore[attr-defined]
         handle.Detach(), flags
     )
-    if write:
-        try:
-            _require_owner_only(descriptor, path)
-        except BaseException:
-            os.close(descriptor)
-            raise
+    try:
+        _require_owner_only(descriptor, path)
+    except BaseException:
+        os.close(descriptor)
+        raise
     return descriptor
 
 
 @contextlib.contextmanager
-def pin_windows_directory(path: Path) -> Iterator[None]:
+def pin_windows_directory(path: Path) -> Iterator[bool]:
     """Hold the directory ``path`` open (Windows) for the whole context,
     never through a reparse point, sharing read and write but not delete:
     while it is held the directory can't be renamed away, removed or
-    replaced, so a name checked once keeps naming it. A directory not there
-    yet is held by nothing; one that can't be pinned refuses
-    (:class:`PrivateFileError`) rather than be locked unpinned."""
+    replaced, so a name checked once keeps naming it. Gives whether it is
+    held: a directory not there yet is held by nothing (False); one that
+    can't be pinned refuses (:class:`PrivateFileError`) rather than be
+    locked unpinned."""
     pywintypes, win32con, win32file = _win32()
 
     try:
@@ -409,13 +410,13 @@ def pin_windows_directory(path: Path) -> Iterator[None]:
             ) from exc
         handle = None
     if handle is None:
-        yield
+        yield False
         return
     try:
         info = win32file.GetFileInformationByHandle(handle)
         if info[_INFO_ATTRIBUTES] & _REPARSE_POINT:
             raise PrivateFileError(errno.EACCES, f"{path} is a link, not a directory")
-        yield
+        yield True
     finally:
         handle.Close()
 
@@ -475,6 +476,7 @@ def write_private_atomically(
     dir_fd: int | None = None,
     mode: int = 0o600,
     overwrite: bool = True,
+    before_replace: Optional[Callable[[], None]] = None,
 ) -> bool:
     """Publish ``data`` as ``name`` in ``directory`` whole or not at all.
 
@@ -490,7 +492,9 @@ def write_private_atomically(
     any point leaves the old file or the complete new one, never a partial
     one. With ``dir_fd`` (an open handle on ``directory``) every step goes
     through it, so a directory renamed away and replaced at its name
-    meanwhile is never written into."""
+    meanwhile is never written into. ``before_replace`` runs once the bytes
+    are staged and fsynced, right before they take the name: when it raises,
+    the temporary file is removed and the name is left as it is."""
     if dir_fd is not None and os.open not in os.supports_dir_fd:
         dir_fd = None
     base = Path(".") if dir_fd is not None else Path(directory)
@@ -507,6 +511,8 @@ def write_private_atomically(
             os.fsync(handle.fileno())
             if mode != 0o600 and os.name == "posix":
                 os.fchmod(handle.fileno(), mode)
+        if before_replace is not None:
+            before_replace()
         if overwrite:
             os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             published = True
