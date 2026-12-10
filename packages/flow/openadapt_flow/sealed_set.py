@@ -63,7 +63,7 @@ from typing import Any, Callable, Final, Iterator, Literal, Optional
 from openadapt_flow import crypto
 from openadapt_flow.private_file import _create_private
 from openadapt_flow.private_file import read_regular_file as _read_entry
-from openadapt_flow.sealed_maintenance import mutation_lock
+from openadapt_flow.sealed_maintenance import MaintenanceError, mutation_lock
 
 HEADER: Final[str] = ".openadapt-sealed.json"
 FORMAT: Final[str] = "openadapt-flow-sealed-set"
@@ -699,6 +699,22 @@ def _require_pinned(payload: Optional["_Payload"]) -> None:
     _require_same(payload.directory, payload.fd)
 
 
+@contextmanager
+def _pinned_lock(root: Path, identity: Optional[tuple[int, int]]) -> Iterator[None]:
+    """``root``'s mutation lock; with ``identity`` (a pinned set) a root
+    the lock finds replaced (``source_directory_replaced``, as it is taken,
+    reentered or let go) refuses as :class:`SealedSetReplaced`."""
+    try:
+        with mutation_lock(root):
+            yield
+    except MaintenanceError as exc:
+        if identity is None or str(exc) != "source_directory_replaced":
+            raise
+        raise SealedSetReplaced(
+            f"{root} is no longer the directory written to"
+        ) from exc
+
+
 # -- header ------------------------------------------------------------------
 
 
@@ -732,6 +748,22 @@ def _pinned_root(
         yield handle
     finally:
         os.close(handle)
+
+
+def _require_header(root: Path, identity: tuple[int, int]) -> None:
+    """Refuse (:class:`SealedSetReplaced`) unless the directory pinned as
+    ``identity`` (:func:`_pinned_root`) holds a header, looked at through
+    its handle (by name where there are no directory handles)."""
+    with _pinned_root(root, identity) as handle:
+        try:
+            if handle is None:
+                found = os.lstat(root / HEADER)
+            else:
+                found = os.stat(HEADER, dir_fd=handle, follow_symlinks=False)
+        except OSError as exc:
+            raise SealedSetReplaced(f"{root} is no sealed set: {exc}") from exc
+        if not stat.S_ISREG(found.st_mode):
+            raise SealedSetReplaced(f"{root} holds no sealed-set header")
 
 
 @dataclass(frozen=True)
@@ -1511,18 +1543,33 @@ class SealedSetWriter:
         self._lock = threading.RLock()
         if root_identity is None:
             self.root.mkdir(parents=True, exist_ok=True)
-        with mutation_lock(self.root):
+        with _pinned_lock(self.root, root_identity):
             if root_identity is not None:
                 _require_root(self.root, root_identity)
                 if not is_sealed(self.root):
                     raise SealedSetReplaced(
                         f"{self.root} is no longer the sealed set written to"
                     )
-            self._initialize(passphrase, resume=resume)
+            self._initialize(passphrase, resume=resume, root_identity=root_identity)
 
-    def _initialize(self, passphrase: Optional[str], *, resume: bool) -> None:
+    def _initialize(
+        self,
+        passphrase: Optional[str],
+        *,
+        resume: bool,
+        root_identity: Optional[tuple[int, int]] = None,
+    ) -> None:
+        """Open the set (``resume``) or make it. With ``root_identity`` the
+        set must be sealed, its header found through a handle on the
+        directory pinned (:func:`_require_header`), and the header read is
+        that directory's (checked by name again once read): a directory put
+        at its name (an empty one included) is never given a header
+        (:class:`SealedSetReplaced`)."""
         kind = self.kind
+        if root_identity is not None:
+            _require_header(self.root, root_identity)
         if resume and is_sealed(self.root) and self._resume_unfinished():
+            _require_root(self.root, root_identity)
             return
         if resume and is_sealed(self.root):
             opened = SealedSet.open(self.root, passphrase, expect=kind, locked=True)
@@ -1534,7 +1581,12 @@ class SealedSetWriter:
             for rel, entry in opened._files.items():
                 self._codecs[rel] = entry["codec"]  # type: ignore[assignment]
                 self._hashes[rel] = entry["sha256"]
+            _require_root(self.root, root_identity)
             return
+        if root_identity is not None:
+            raise SealedSetReplaced(
+                f"{self.root} is no longer the sealed set written to"
+            )
         if is_sealed(self.root):
             raise SealedSetError(f"{self.root} is already a sealed set")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -1628,21 +1680,35 @@ class SealedSetWriter:
         is checked by name against ``root_identity``, and a pinned
         ``payload``'s directory against its handle (:func:`_require_pinned`):
         a run renamed away, or a bundle's run moved out and another put at
-        its name, refuses (:class:`SealedSetReplaced`)."""
+        its name, refuses (:class:`SealedSetReplaced`). Both are checked
+        again once the header is on disk: one moved in between puts the
+        prior header back through the handle before it refuses, so no index
+        naming a file no longer at its path stays published."""
         if isinstance(self._key, V3Key):
             self._key.stamp(self._header)
         raw = json.dumps(self._header, indent=2, sort_keys=True).encode("utf-8")
         with _pinned_root(self.root, root_identity) as handle:
             _require_root(self.root, root_identity)
             _require_pinned(payload)
+            prior = None
+            if handle is not None and payload is not None and payload.fd is not None:
+                prior = _read_entry(Path(HEADER), dir_fd=handle)
             _atomic_write(self.root / HEADER, raw, dir_fd=handle)
+            if prior is not None:
+                try:
+                    _require_root(self.root, root_identity)
+                    _require_pinned(payload)
+                except SealedSetReplaced:
+                    _atomic_write(self.root / HEADER, prior, dir_fd=handle)
+                    self._header = parse_header_bytes(prior)
+                    raise
         self._header_revision = _sha256(raw)
 
     @contextmanager
     def _mutation(
         self, root_identity: Optional[tuple[int, int]] = None
     ) -> Iterator[None]:
-        with self._lock, mutation_lock(self.root):
+        with self._lock, _pinned_lock(self.root, root_identity):
             _require_root(self.root, root_identity)
             try:
                 current = _sha256(_read_entry(self.root / HEADER))
@@ -1698,12 +1764,68 @@ class SealedSetWriter:
             with _pinned_payload(
                 self.root, rel, root_identity, parent_identity
             ) as payload:
-                self._write_locked(rel, data, entry, payload)
-                # Still at its name once written: a run moved meanwhile
-                # refuses now, never a save reported done that its set's
-                # index can't find.
-                _require_pinned(payload)
+                self._write_pinned(rel, data, entry, payload)
         return True
+
+    def _write_pinned(
+        self, rel: str, data: bytes, entry: FileKind, payload: _Payload
+    ) -> None:
+        """:meth:`write` once its directory is pinned (``payload``). Its
+        directory is checked still at its name once written: a run moved
+        meanwhile refuses (:class:`SealedSetReplaced`), never a save
+        reported done that its set's index can't find, and what was written
+        is undone in the run pinned (the bytes it replaced, read through
+        its handle first, written back; a new file removed) and this
+        writer's codecs and hashes put back, so a run moved back before
+        this writer finalizes never publishes the bytes refused. Nothing
+        is left beside the file for it: a process cut off meanwhile leaves
+        an unfinalized set as any write does."""
+        if payload.fd is None:
+            self._write_locked(rel, data, entry, payload)
+            _require_pinned(payload)
+            return
+        _require_pinned(payload)
+        fd = payload.fd
+        codecs, hashes = dict(self._codecs), dict(self._hashes)
+        old = codecs.get(rel)
+        original = None if old is None else self.root / _physical(rel, old)
+        prior = (
+            None if original is None else _read_entry(Path(original.name), dir_fd=fd)
+        )
+        written = self.root / _physical(rel, self._codec_for(entry))
+        self._write_locked(rel, data, entry, payload)
+        try:
+            _require_pinned(payload)
+        except SealedSetReplaced:
+            self._codecs, self._hashes = codecs, hashes
+            if original is None or written != original:
+                with suppress(FileNotFoundError):
+                    os.unlink(written.name, dir_fd=fd)
+            if original is not None and prior is not None:
+                _atomic_write(original, prior, dir_fd=fd)
+            raise
+
+    def _spare_for(
+        self, rel: str, entry: FileKind, payload: _Payload
+    ) -> tuple[Optional[Path], Path, Path]:
+        """Where ``rel`` is (``original``, None for a file the set does not
+        hold) and will be written (``written``), and its spare beside it,
+        made in ``payload``'s directory: a link to (or copy of) the file it
+        replaces (:func:`_keep_spare`), or a new-entry marker
+        (:data:`_NEW_ENTRY`)."""
+        fd = payload.fd
+        old = self._codecs.get(rel)
+        original = None if old is None else self.root / _physical(rel, old)
+        written = self.root / _physical(rel, self._codec_for(entry))
+        beside = written if original is None else original
+        spare = beside.with_name(f".{beside.name}.{secrets.token_hex(6)}.rollback")
+        if original is not None:
+            _keep_spare(original, spare, fd)
+        else:
+            if fd is None:
+                spare.parent.mkdir(parents=True, exist_ok=True)
+            _write_new_private(spare, _NEW_ENTRY, fd)
+        return original, written, spare
 
     def _keeps_existing(
         self, rel: str, entry: FileKind, overwrite: bool, expected: Optional[bytes]
@@ -1820,18 +1942,8 @@ class SealedSetWriter:
     ) -> str:
         """:meth:`commit` once its directory is pinned (``payload``)."""
         fd = payload.fd
-        old = self._codecs.get(rel)
         codecs, hashes = dict(self._codecs), dict(self._hashes)
-        original = None if old is None else self.root / _physical(rel, old)
-        written = self.root / _physical(rel, self._codec_for(entry))
-        beside = written if original is None else original
-        spare = beside.with_name(f".{beside.name}.{secrets.token_hex(6)}.rollback")
-        if original is None:
-            if fd is None:
-                spare.parent.mkdir(parents=True, exist_ok=True)
-            _write_new_private(spare, _NEW_ENTRY, fd)
-        else:
-            _keep_spare(original, spare, fd)
+        original, written, spare = self._spare_for(rel, entry, payload)
         revision, settled = self._header_revision, False
         try:
             self._write_locked(rel, data, entry, payload)

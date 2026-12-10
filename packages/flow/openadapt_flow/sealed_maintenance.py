@@ -33,10 +33,19 @@ class MaintenanceError(ValueError):
 _LOCK_FDS: set[int] = set()
 
 
+#: Held while a lock descriptor is opened and tracked, or untracked and
+#: closed, and by :func:`os.fork` (:func:`_before_fork`): a fork from
+#: another thread waits until the descriptor is in :data:`_LOCK_FDS` or
+#: closed, so a child never inherits an open lock descriptor it doesn't
+#: know of (nor closes a number another file took).
+_FORK_LOCK = threading.RLock()
+
+
 def _open_lock(path: Path | str, flags: int, *args: Any, **kwargs: Any) -> int:
     """Open a lock descriptor (:func:`open_binary`) and track it."""
-    descriptor = open_binary(path, flags, *args, **kwargs)
-    _LOCK_FDS.add(descriptor)
+    with _FORK_LOCK:
+        descriptor = open_binary(path, flags, *args, **kwargs)
+        _LOCK_FDS.add(descriptor)
     return descriptor
 
 
@@ -46,8 +55,26 @@ def _close_lock(descriptor: int, opener: int) -> None:
     number may now be another file's: left alone."""
     if opener != os.getpid():
         return
-    _LOCK_FDS.discard(descriptor)
-    os.close(descriptor)
+    with _FORK_LOCK:
+        _LOCK_FDS.discard(descriptor)
+        os.close(descriptor)
+
+
+def _before_fork() -> None:
+    _FORK_LOCK.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _FORK_LOCK.release()
+
+
+def _after_fork_in_child() -> None:
+    """The child's half of :func:`os.fork`: a fresh :data:`_FORK_LOCK` (the
+    one taken before the fork belongs to the parent's thread), then every
+    inherited lock descriptor dropped (:func:`_drop_inherited_locks`)."""
+    global _FORK_LOCK
+    _FORK_LOCK = threading.RLock()
+    _drop_inherited_locks()
 
 
 def _drop_inherited_locks() -> None:
@@ -150,7 +177,11 @@ def lock_root() -> Path:
 _HELD = threading.local()
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_drop_inherited_locks)
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_in_parent,
+        after_in_child=_after_fork_in_child,
+    )
 
 
 def _hold_key(root: Path) -> tuple[object, ...]:

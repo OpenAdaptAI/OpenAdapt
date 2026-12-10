@@ -100,6 +100,7 @@ __all__ = [
     "open_existing_windows",
     "pin_windows_directory",
     "rename_no_replace",
+    "require_sole_name_windows",
     "windows_descriptor_has_private_acl",
     "write_private_atomically",
 ]
@@ -345,7 +346,9 @@ def _win32() -> tuple[Any, Any, Any]:
     return pywintypes, win32con, win32file
 
 
-def open_existing_windows(path: str, *, write: bool) -> int:
+def open_existing_windows(
+    path: str, *, write: bool, allow_extra_links: bool = False
+) -> int:
     """Open the existing file ``path`` (Windows) for reading, and writing
     with ``write``, never through a reparse point, and give a raw-byte
     descriptor. Refused (:class:`PrivateFileError`, nothing read or written)
@@ -353,7 +356,10 @@ def open_existing_windows(path: str, *, write: bool) -> int:
     link (writing it would change another name's file), or, opened for
     writing or only for reading, is not owner-only on a volume that keeps
     ACLs (:func:`_require_owner_only`): a restored file that other accounts
-    can read is never kept as a backup nor receives a report."""
+    can read is never kept as a backup nor receives a report. With
+    ``allow_extra_links`` a file with more names is opened, for a caller
+    that removes its own staging links and then requires one name
+    (:func:`require_sole_name_windows`) before a byte is read."""
     pywintypes, win32con, win32file = _win32()
     import msvcrt
 
@@ -375,7 +381,9 @@ def open_existing_windows(path: str, *, write: bool) -> int:
     except BaseException:
         handle.Close()
         raise
-    if info[_INFO_ATTRIBUTES] & _REPARSE_POINT or info[_INFO_LINKS] != 1:
+    if info[_INFO_ATTRIBUTES] & _REPARSE_POINT or (
+        info[_INFO_LINKS] != 1 and not allow_extra_links
+    ):
         handle.Close()
         raise PrivateFileError(errno.EACCES, f"{path}: a link, or not its only name")
     flags = (os.O_RDWR if write else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
@@ -388,6 +396,17 @@ def open_existing_windows(path: str, *, write: bool) -> int:
         os.close(descriptor)
         raise
     return descriptor
+
+
+def require_sole_name_windows(descriptor: int, path: str) -> None:
+    """Refuse (:class:`PrivateFileError`) unless the file open as
+    ``descriptor`` (Windows) has one name now, as its handle reports it."""
+    _pywintypes, _win32con, win32file = _win32()
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(descriptor)  # type: ignore[attr-defined]
+    if win32file.GetFileInformationByHandle(handle)[_INFO_LINKS] != 1:
+        raise PrivateFileError(errno.EACCES, f"{path}: not its only name")
 
 
 @contextlib.contextmanager
@@ -543,14 +562,17 @@ def write_private_atomically(
     it raises, the two are swapped back (the displaced file at its name
     again, losslessly) and it propagates; else the displaced file is
     removed; when the swap back fails the displaced file stays at the
-    temporary name, never removed. Where no swap is supported nothing is
+    temporary name, never removed, and when what the swap back takes from
+    the name is not the file staged (a restore renamed over it after the
+    swap) that restore is swapped right back, the displaced file kept at
+    the temporary name: neither is removed. Where no swap is supported nothing is
     replaced (``OSError``, :data:`NO_EXCHANGE`): no other step checks the
     very file a replace displaces, so one renamed in right before it (a
     completed restore) would be lost, and no second name is ever made.
 
     With ``after_replace`` (and ``overwrite``) instead, a check of something
     else than the file displaced runs once the bytes take the name, by a
-    swap, swapped back when it raises (:func:`_replace_checked`): until the
+    swap, swapped back when it raises (:func:`_swap_in`): until the
     check passes the file replaced stays whole on disk under the temporary
     name, so a process cut off right after the swap still leaves it, and a
     failed check puts back only that very file, never recreating a name
@@ -579,7 +601,7 @@ def write_private_atomically(
             _swap_in(temporary, final, dir_fd, exchange, kept)
             published = True
         elif overwrite and after_replace is not None:
-            _replace_checked(temporary, final, dir_fd, after_replace, kept)
+            _swap_in(temporary, final, dir_fd, lambda _n, _f: after_replace(), kept)
             published = True
         elif overwrite:
             os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -640,9 +662,34 @@ def drop_staging_links(
         try:
             found = os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
             if os.path.samestat(found, opened):
-                os.unlink(target, dir_fd=dir_fd)
+                _unlink_if_same(target, name, opened, dir_fd)
         except FileNotFoundError:
             continue
+
+
+def _unlink_if_same(
+    target: str, name: str, opened: os.stat_result, dir_fd: int | None
+) -> None:
+    """Remove the staging name ``target`` only as the file ``opened`` is: it
+    is first moved to a fresh unguessable staging name of ``name`` (one a
+    process cut off here leaves is removed by the next cleanup), never
+    replacing one, and that name is looked at; the very file is unlinked by
+    it, anything else (a file renamed onto ``target`` after it was looked
+    at) is moved back, never removed. Where the move can't be made it stays
+    (its link still counts)."""
+    quarantine = os.path.join(os.path.dirname(target), _staging_name(name))
+    try:
+        rename_no_replace(target, quarantine, dir_fd=dir_fd)
+    except OSError:
+        return
+    found = os.stat(quarantine, dir_fd=dir_fd, follow_symlinks=False)
+    if os.path.samestat(found, opened):
+        os.unlink(quarantine, dir_fd=dir_fd)
+        return
+    # Not the backup's link: back at its name, or, when that name is taken
+    # again meanwhile, kept under the quarantine name, never removed.
+    with contextlib.suppress(OSError):
+        rename_no_replace(quarantine, target, dir_fd=dir_fd)
 
 
 def _swap_in(
@@ -654,52 +701,50 @@ def _swap_in(
 ) -> None:
     """Swap ``temporary`` in at ``final`` atomically and run ``check`` on the
     file it displaced (now at ``temporary``), swapped back when ``check``
-    raises. Where no swap is supported nothing is replaced (``OSError``):
-    no other step checks the very file a replace displaces. The displaced
-    file is removed only once ``check`` passes; one that can't be put back
-    stays on disk under the name it holds (listed in ``kept``), never
-    removed."""
+    raises (:func:`_swap_back`). Where no swap is supported nothing is
+    replaced (``OSError``): no other step checks the very file a replace
+    displaces, and a plain replace would leave the file it replaced nowhere
+    on disk until the check passes (lost to a crash in between) and, when
+    the check fails, could only write it back by name, recreating a file
+    moved away meanwhile. The displaced file is removed only once ``check``
+    passes; one that can't be put back stays on disk under the name it
+    holds (listed in ``kept``), never removed."""
+    staged = os.stat(temporary, dir_fd=dir_fd, follow_symlinks=False)
     rename_exchange(temporary, final, dir_fd=dir_fd)
-    _check_swapped(temporary, final, dir_fd, check, kept)
-
-
-def _check_swapped(
-    temporary: str,
-    final: str,
-    dir_fd: int | None,
-    check: Callable[[str, int | None], None],
-    kept: list[str],
-) -> None:
-    """Run ``check`` on the file a swap displaced to ``temporary``, swapping
-    it back when ``check`` raises (:func:`_swap_in`)."""
     kept.append(temporary)
     try:
         check(temporary, dir_fd)
     except BaseException:
-        rename_exchange(temporary, final, dir_fd=dir_fd)
-        kept.remove(temporary)
+        _swap_back(temporary, final, dir_fd, staged, kept)
         raise
     kept.remove(temporary)
     with contextlib.suppress(FileNotFoundError):
         os.unlink(temporary, dir_fd=dir_fd)
 
 
-def _replace_checked(
+def _swap_back(
     temporary: str,
     final: str,
     dir_fd: int | None,
-    check: Callable[[], None],
+    staged: os.stat_result,
     kept: list[str],
 ) -> None:
-    """Swap ``temporary`` in at ``final`` atomically and run ``check`` (of
-    something else than the file displaced), swapped back when it raises
-    (:func:`_check_swapped`). Where no swap is supported nothing is replaced
-    (``OSError``): a plain replace would leave the file it replaced nowhere
-    on disk until the check passes (lost to a crash in between) and, when
-    the check fails, could only write it back by name, recreating a file
-    moved away meanwhile."""
+    """Undo :func:`_swap_in`'s swap: the displaced file back at ``final``,
+    and what was at ``final`` to ``temporary``, removed only when it is the
+    file staged (``staged``). Anything else there (a restore renamed over
+    ``final`` after the swap) is swapped right back to ``final``, and the
+    displaced file stays at ``temporary`` (in ``kept``): neither removed."""
     rename_exchange(temporary, final, dir_fd=dir_fd)
-    _check_swapped(temporary, final, dir_fd, lambda _n, _f: check(), kept)
+    try:
+        ours = os.path.samestat(
+            os.stat(temporary, dir_fd=dir_fd, follow_symlinks=False), staged
+        )
+    except OSError:
+        ours = False
+    if ours:
+        kept.remove(temporary)
+        return
+    rename_exchange(temporary, final, dir_fd=dir_fd)
 
 
 def _fsync_directory(directory: Path, dir_fd: int | None) -> None:

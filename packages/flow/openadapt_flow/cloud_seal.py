@@ -166,13 +166,15 @@ def attach_receipt(
 def _attach_receipt_locked(
     run_dir: Path, receipt: Mapping[str, Any], execution_id: str
 ) -> Path:
-    from openadapt_flow.receipt_record import read_in_run
+    from openadapt_flow.receipt_record import held_sealed, read_in_run
 
     report_path = Path(run_dir) / "report.json"
     # Through the run's sealed set when it is encrypted, else a regular file
     # only, read without blocking: a FIFO there would stall this attach, and
     # every signer waiting on the run's lock.
     raw = read_in_run(report_path)
+    # The file read (plaintext): the one report.json's swap must displace.
+    read_as = None if held_sealed(report_path.parent) else _backup_entry(report_path)
     report = json.loads(raw.decode("utf-8"))
     if not isinstance(report, dict) or report.get("execution_outcome") != "VERIFIED":
         raise CloudSealError("local_not_verified")
@@ -198,18 +200,26 @@ def _attach_receipt_locked(
     # then renamed over report.json through the run's held handle, once the
     # backup kept is checked, right before that rename, to be still there as
     # kept: one gone meanwhile leaves report.json as it is. In plaintext the
-    # backup is checked again once report.json is in place: one changed or
-    # made readable by others in between swaps the original report back.
-    # Without an atomic swap nothing is replaced: a plain replace would
-    # leave the original nowhere on disk until that check passes, and a
-    # failed check could only write it back by name.
+    # rename is a swap, and once report.json is in place the file it
+    # displaced must be the report read (a restore renamed in right before
+    # the swap is swapped back, ``report_replaced``) and the backup is
+    # checked again (one changed or made readable by others in between
+    # swaps the original report back). Without an atomic swap nothing is
+    # replaced: a plain replace would leave the original nowhere on disk
+    # until that check passes, and a failed check could only write it back
+    # by name.
     data = json.dumps(report, indent=2, sort_keys=False) + "\n"
+
+    def displaced(name: str, handle: Optional[int]) -> None:
+        _require_read(name, handle, read_as, raw)
+        _require_kept(backup, kept)
+
     try:
         publish_file(
             report_path,
             data.encode("utf-8"),
             before_replace=lambda: _require_kept(backup, kept),
-            after_replace=lambda: _require_kept(backup, kept),
+            exchange=displaced,
         )
     except OSError as exc:
         if exc.errno not in NO_EXCHANGE:
@@ -219,6 +229,30 @@ def _attach_receipt_locked(
             "report.json can't be replaced here without an atomic swap",
         ) from exc
     return report_path
+
+
+def _require_read(
+    name: str, handle: Optional[int], read_as: Optional[os.stat_result], raw: bytes
+) -> None:
+    """Refuse (``report_replaced``) unless the file report.json's swap
+    displaced (``name``, in ``handle``) is the one read (``read_as``),
+    still holding the bytes read (``raw``): a report restored
+    at its name meanwhile is put back, never removed."""
+    from openadapt_flow.private_file import read_regular_file
+
+    try:
+        found = os.stat(name, dir_fd=handle, follow_symlinks=False)
+        same = (
+            read_as is not None
+            and os.path.samestat(found, read_as)
+            and read_regular_file(Path(name), dir_fd=handle) == raw
+        )
+    except OSError:
+        same = False
+    if not same:
+        raise CloudSealError(
+            "report_replaced", "report.json was replaced while it was attached"
+        )
 
 
 #: What a kept backup must still be: the file as it was kept (plaintext:
@@ -530,6 +564,7 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
         drop_staging_links,
         open_binary,
         open_existing_windows,
+        require_sole_name_windows,
     )
     from openadapt_flow.receipt_record import held_directory
 
@@ -539,7 +574,11 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
 
     def opened(write: bool) -> int:
         if _windows():
-            return open_existing_windows(os.fspath(path), write=write)
+            # Its own staging link, if any, is removed before its names
+            # are counted (below), never refused at the open.
+            return open_existing_windows(
+                os.fspath(path), write=write, allow_extra_links=True
+            )
         mode = os.O_RDWR if write else os.O_RDONLY
         return open_binary(name, mode | flags, dir_fd=handle)
 
@@ -557,6 +596,9 @@ def _open_backup(path: Path) -> tuple[int, bytes, os.stat_result]:
         if found.st_nlink > 1:
             drop_staging_links(path.parent, path.name, descriptor, dir_fd=handle)
             found = os.fstat(descriptor)
+        if _windows():
+            # One name now, as the handle reports it, before a byte is read.
+            require_sole_name_windows(descriptor, os.fspath(path))
         if found.st_nlink != 1 or not found.st_mode & 0o777:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} is linked elsewhere or mode 000"

@@ -544,7 +544,7 @@ def test_a_windows_backup_refusal_maps_to_backup_unreadable(tmp_path, monkeypatc
     backup = run / "report.pre-seal.json"
     backup.write_bytes(b"")
 
-    def refused(path: str, *, write: bool) -> int:
+    def refused(path: str, *, write: bool, **_kw: Any) -> int:
         raise private_file.PrivateFileError(13, f"{path}: its DACL is not owner-only")
 
     with receipt_record.receipt_lock(run):
