@@ -5484,9 +5484,10 @@ class TransducerV3Hooks:
             # too, never the empty one an older writer logged.
             bad = rec.summary_malformed or not _wal_summary_known(summary)
             # The latest a write it saved can have been logged: never after
-            # the save itself ran (an older writer logged no seq: ``0``).
+            # the save itself ran, ``0`` logged a bound as any seq is (an
+            # older writer logged no seq: ``None``, no bound).
             ran = summary.get("executed_seq")
-            bound = _int(ran) if _is_seq(ran) else 0
+            bound = _int(ran) if _is_seq(ran) else None
             # The control it submitted on, read as a live save reads it.
             logged = {
                 "type": summary.get("type"),
@@ -5536,10 +5537,10 @@ class TransducerV3Hooks:
                     if "executed_seq" in fw
                     else _executed_seq(rec)
                 )
-                if 0 < bound < seq:
+                if bound is not None and seq > bound:
                     # Logged after the save that wrote it ran (``3`` in the
-                    # save at ``1``): a write not known, never one sorted
-                    # after a later save's and superseding it.
+                    # save at ``1``, or at ``0``): a write not known, never
+                    # one sorted after a later save's and superseding it.
                     bad = True
                     continue
                 entries.append((seq, rec.commit_index, rec, fw))

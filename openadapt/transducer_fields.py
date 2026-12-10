@@ -208,8 +208,10 @@ _KNOWN_SCHEME = rf"(?i:{_URI_SCHEMES})(?![A-Za-z0-9+.-])"
 #: value from a ``Label:``: a scheme, its rest right after its colon, that is
 #: a ``://`` or a known scheme (:data:`_KNOWN_SCHEME`). Any other word is a
 #: label's (``ID:12345``, ``Order Number:12345``, ``status:Cancelled``).
+#: Every scheme starts with a letter, read first, so a place starting none
+#: (a run of spaces) is passed at once, never tried against every scheme.
 _URI = (
-    r"(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
+    r"(?=(?i:[a-z]))(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
     rf"|{_KNOWN_SCHEME}:(?=[^\s:=]))"
 )
 #: A label's separator: a ``:`` that starts no ``://`` (``http://``), or any
@@ -384,8 +386,10 @@ _NEXT_LINE_VALUE = re.compile(
 #: three fields, ``Notes: a | b``, ``Notes: Ships Monday; call at 10:30``
 #: and ``Notes: Ships Monday; see https://example.test`` one each. Only
 #: spaces before one are trimmed: a tab ending a field is its separator
-#: (``Zone\t| Note: x`` shows ``Zone`` empty).
-_FIELD_BREAK = re.compile(rf"[ ]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
+#: (``Zone\t| Note: x`` shows ``Zone`` empty). A run of spaces is tried
+#: from its first space alone, never again from each space inside it, so a
+#: long run before no break is read once (``URL: ...`` then 4,096 spaces).
+_FIELD_BREAK = re.compile(rf"(?<![ ])[ ]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
 
 
 def uri_spans(text: str) -> list[tuple[int, int]]:
@@ -2428,10 +2432,19 @@ def _headings(
         while open_ and not _nests(open_[-1][:2], (indent, listed)):
             open_.pop()
         if n in found:
-            if run and run[-1] in found and not _value_line(row):
-                # A record right below another's line heading history inline
-                # that starts a field of its own (``ID: Y``) is no value of
-                # that header (:func:`without_history_fields`).
+            up = run[-1] if run else -1
+            if (
+                up >= 0
+                and not _value_line(row)
+                and (up in found or not bare(up))
+                and history(up)
+            ):
+                # A record right below a line heading history inline, a
+                # record's (``ID: A | History: | Note: x``) or one with
+                # fields before its header (``ID: A | Mode: Active |
+                # History:`` read as no record), that starts a field of its
+                # own (``ID: B``) is no value of that header
+                # (:func:`without_history_fields`).
                 run = []
             mine = dict.fromkeys(reversed(run))
             for _i, _l, up, stacked, k in open_:
@@ -2452,25 +2465,24 @@ def _headings(
         if open_:
             inside[n] = [up for _i, _l, up, _s, _k in open_]
         if _opens_block(row):
-            up = run[-1] if run else -1
-            if up >= 0 and history(up):
-                if _nests(_line_place(rows[up]), (indent, listed)):
-                    pass
-                elif bare(up):
-                    # Its block closed here holding nothing: stacked over
-                    # this one alone when this heads history too, else it
-                    # holds nothing (``History:`` over ``Details:``).
-                    run.pop()
-                    stack = spare.pop(up, [])
-                    stack.append(up)
-                    if history(n):
-                        spare[n] = stack
-                elif not history(n):
-                    # One with fields before its header holds nothing here
-                    # either (``Note: x | History:`` over ``Details:``):
-                    # ``Note: x`` stays a field of the text, never history
-                    # over the rows ``Details:`` holds.
-                    run.pop()
+            # Each history heading right above whose block closes here holds
+            # nothing of its own, however many are stacked (``Note: x |
+            # History:`` then ``History:`` then this): stacked over this one
+            # alone when this heads history too, held by the first record it
+            # holds alone, never copied into each, else it holds nothing
+            # (``History:`` or ``Note: x | History:`` over ``Details:``,
+            # ``Note: x`` a field of the text, never history over the rows
+            # ``Details:`` holds).
+            stack: list[int] = []
+            while (
+                run
+                and history(run[-1])
+                and not _nests(_line_place(rows[run[-1]]), (indent, listed))
+            ):
+                up = run.pop()
+                stack = [*spare.pop(up, []), up, *stack]
+            if stack and history(n):
+                spare[n] = stack
             open_.append((indent, listed, n, run, len(run)))
             run.append(n)
         else:
@@ -3159,12 +3171,29 @@ def current_records(text: str) -> list[str]:
     leaves, so a record of history never stays, and a record naming no
     identity (``{"Mode": "y"}``) is one still."""
     rows, found, places, blocks = _records(text)
-    if len(places) < 2:
+    if not places:
         return [text]
     past = _past(text, rows, found, blocks)
+    if len(places) == 1:
+        return [text] if _live_left(text, past, places) else []
     texts = json_records(text)
     kept = [t for (n, _path), t in zip(places, texts) if n not in past]
+    if not kept:
+        return [text] if _live_left(text, past, places) else []
     return [text] if len(kept) == 1 else kept
+
+
+def _live_left(
+    text: str, past: Collection[int], places: list[tuple[int, tuple[int, ...]]]
+) -> bool:
+    """Whether ``text`` holds one record still, none of ``places`` (its
+    records) left but for those history holds (``past``): a live one when
+    one is left (``ID: A | Mode: Active`` over ``History:`` then any number
+    of archived rows, read as no record is, the text whole), never when
+    history holds all it shows (``History:`` then ``  {"ID": "A"}``)."""
+    if any(n not in past for n, _path in places):
+        return True
+    return bool(without_history_fields(current_fields(text)).strip())
 
 
 def current_record_parts(text: str) -> list[tuple[str, ...]]:
@@ -3180,14 +3209,18 @@ def current_record_parts(text: str) -> list[tuple[str, ...]]:
     transducer_v3_runtime._record_ids_in`): what any shows, the record
     shows."""
     rows, found, places, blocks = _records(text)
-    if len(places) < 2:
+    if not places:
         return [(text,)]
     past = _past(text, rows, found, blocks)
+    if len(places) == 1:
+        return [(text,)] if _live_left(text, past, places) else []
     kept = [
         parts
         for (n, _path), parts in zip(places, _record_parts(rows, found, places, blocks))
         if n not in past
     ]
+    if not kept:
+        return [(text,)] if _live_left(text, past, places) else []
     return [(text,)] if len(kept) == 1 else kept
 
 
