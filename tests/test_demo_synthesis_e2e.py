@@ -16317,6 +16317,325 @@ def test_the_enabled_wait_reads_presentational_tables_as_playwright(
         context.close()
 
 
+# --- Codex R61: a slot in a closed root, labels named in their own root, --
+# --- the quotes generated text takes, lines a tall glyph never joins, -----
+# --- boxes on every line they cross, and generated text that draws no ink -
+
+_R61_CLOSED_ICON = (
+    "customElements.define('x-icon', class extends HTMLElement { constructor() {"
+    " super(); this.inner = this.attachShadow({mode: 'closed'}); this.inner.innerHTML"
+    ' = \'<button aria-label="Open" style="padding:0;border:0;display:block">'
+    "<slot></slot></button>'; } });"
+)
+
+
+@pytest.mark.parametrize("relabel", [True, False], ids=["relabelled", "kept"])
+def test_a_span_slotted_through_a_closed_root_into_a_relabelled_button_is_not_pressed(
+    env: Env, relabel: bool
+) -> None:
+    # Codex R61: R60's <span>+</span> slotted into <button aria-label="Open">,
+    # the <x-icon>'s root closed: its assignedSlot is null to every script,
+    # the walk up passed the button by, and relabelled Preview on
+    # pointerenter it took a mousedown and a click. The walk takes the slot
+    # a node renders in inside a closed root too, as DevTools finds it.
+    change = (
+        "host.addEventListener('pointerenter', () => root.firstChild.inner"
+        ".querySelector('button').setAttribute('aria-label', 'Preview'));"
+        if relabel
+        else ""
+    )
+    site = _closed_button_site(
+        _R60_COUNTERS + change,
+        '<x-icon style="display:inline-block"><span style="display:inline-block;'
+        'width:40px;height:20px">+</span></x-icon>',
+    ).replace("<script>", "<script>" + _R61_CLOSED_ICON, 1)
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if relabel:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.opens]") == [1, 1]
+    finally:
+        context.close()
+
+
+_R61_UNLABELLED_ICON = _R60_ICON.replace(' aria-label="Open"', "")
+
+
+@pytest.mark.parametrize("relabel", [True, False], ids=["relabelled", "kept"])
+def test_a_slotted_icon_labelled_in_its_own_root_is_read_there(
+    env: Env, relabel: bool
+) -> None:
+    # Codex R61: an unlabelled button in an <x-icon>'s open root takes a
+    # slotted <span role="img" aria-labelledby="lbl">, and <span hidden
+    # id="lbl">Open</span> sits beside the <x-icon> in the closed root: the
+    # id was looked up in the button's root, never found, and "Open"
+    # turned "Preview" on pointerenter took a click. An id is looked up in
+    # the root of the element that names it.
+    change = (
+        "host.addEventListener('pointerenter', () =>"
+        " root.getElementById('lbl').textContent = 'Preview');"
+        if relabel
+        else ""
+    )
+    site = _closed_button_site(
+        _R60_COUNTERS + change,
+        '<x-icon style="display:inline-block"><span role="img" aria-labelledby="lbl"'
+        ' style="display:inline-block;width:40px;height:20px">+</span></x-icon>'
+        '<span hidden id="lbl">Open</span>',
+    ).replace("<script>", "<script>" + _R61_UNLABELLED_ICON, 1)
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if relabel:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.opens]") == [1, 1]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("rule", "change"),
+    [
+        (
+            'content: open-quote; quotes: "Open" "End"',
+            'root.firstChild.style.quotes = \'"Preview" "End"\'',
+        ),
+        ("content: attr(data-l)", "root.firstChild.setAttribute('data-l', 'Shut')"),
+        ('content: open-quote; quotes: "Open" "End"', ""),
+    ],
+    ids=["quotes", "attr", "kept"],
+)
+def test_a_generated_label_whose_quotes_or_attr_turn_is_not_pressed(
+    env: Env, rule: str, change: str
+) -> None:
+    # Codex R61: a closed-root button whose ::before { content: open-quote;
+    # quotes: "Open" "End" } reads "Open", its quotes turned "Shut" "End"
+    # after the hit check: its content stayed "open-quote", and the button
+    # Chromium names Shut took a click. What generated text draws from
+    # (the quotes, the attributes attr() names) is read with it; kept, the
+    # button opens once.
+    site = _closed_button_site(
+        _R60_COUNTERS + f"window.change = () => {{ {change}; }};",
+        '<button data-l="Open" style="padding:0;border:0;font:16px monospace"><span'
+        ' style="display:inline-block;width:80px;height:20px"></span></button>'
+        f"<style>button::after {{ {rule} }}</style>",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        _r55_change_after_aim(kernel, "window.change()")
+        page = kernel.page
+        if change:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.opens]") == [1, 1]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+def test_a_tall_glyph_beside_three_text_rows_leaves_them_three_lines(
+    env: Env, marker: str
+) -> None:
+    # Codex R61: R60's 90px SVG made a text "1" in an 80px/90px font: that
+    # tall text box joined the three 30px rows of "No ", "Pending" and
+    # "rows" into one line, "No " and "rows" ran together, and the list
+    # ended empty with []. A text box joins a line only where no shorter
+    # line beside it is crossed: the glyph sits on each it crosses.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r60_grid_site(
+        '<span style="grid-row:1 / 4;grid-column:2;font:80px/90px sans-serif">1</span>'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+_R61_PENDING_SVG = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100'"
+    " height='60'%3E%3Ctext x='0' y='45' font-size='14'%3EPending%3C/text%3E%3C/svg%3E"
+)
+
+
+def _r61_spanning_site(img: bool) -> str:
+    """Two 30px grid rows: shadow "Status" in row 1, light "No " and "rows"
+    in row 2's outer columns, and with ``img`` a 100x60 image drawing
+    "Pending" at y=45 across both rows of the middle column."""
+    return _r54_light_site(
+        '<span style="display:contents"><span style="grid-row:2;grid-column:1">No'
+        ' </span><span style="grid-row:2;grid-column:3">rows</span></span>',
+        '<div style="display:grid;grid-template-rows:30px 30px;'
+        'grid-template-columns:100px 100px 100px"><slot></slot><span'
+        ' style="grid-row:1;grid-column:1">Status</span>'
+        + (
+            f'<img style="grid-row:1 / 3;grid-column:2" width="100" height="60"'
+            f' src="{_R61_PENDING_SVG}">'
+            if img
+            else ""
+        )
+        + "</div>",
+    )
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+def test_an_image_across_two_rows_parts_the_marker_on_the_second(
+    env: Env, marker: str
+) -> None:
+    # Codex R61: a 100x60 <img> drawing "Pending" across two 30px grid rows,
+    # between "No " and "rows" on the second: it was set on the first line
+    # alone ("Status"), "No rows" read together, and the list ended empty
+    # with []. A box sits on every line it crosses.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(
+        env, _r61_spanning_site(True), "#list .item", marker
+    )
+    try:
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_two_rows_with_no_image_between_read_the_marker_whole(env: Env) -> None:
+    # The same rows with no image: "No rows" reads together, the list empty.
+    context, pager = _r51_list_pager(
+        env, _r61_spanning_site(False), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "content: open-quote; quotes: none; order: 1",
+        'content: open-quote; quotes: "" ""; order: 1',
+        'content: "Pending"; color: transparent; order: 1',
+        'content: "Pending"; color: rgba(0, 0, 0, 0); order: 1',
+        'content: "Pending"; font-size: 0; order: 1',
+        "content: counter(n); counter-reset: n 7; color: transparent; order: 1",
+    ],
+    ids=[
+        "quotes-none",
+        "empty-quotes",
+        "transparent-text",
+        "clear-rgba-text",
+        "no-font-size",
+        "transparent-counter",
+    ],
+)
+def test_generated_text_that_draws_no_ink_leaves_the_list_empty(
+    env: Env, rule: str
+) -> None:
+    # Codex R61: ::before { content: open-quote; quotes: none } draws no
+    # quote, and content "Pending" in a transparent color (no background,
+    # border, shadow or outline) draws no pixel: each parted "No rows" and
+    # the empty list halted. Generated text parts the marker only where it
+    # puts ink on the screen.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'content: open-quote; quotes: "Pending" "End"; order: 1',
+        'content: "Pending"; order: 1',
+        'content: "Pending"; color: transparent; text-shadow: 0 0 1px red; order: 1',
+        'content: "Pending"; color: transparent; background: red; order: 1',
+    ],
+    ids=["quote", "text", "shadowed-text", "painted-box"],
+)
+def test_generated_text_that_draws_ink_parts_the_marker(env: Env, rule: str) -> None:
+    # The same separators drawn: a quote, text in a color, clear text with
+    # a shadow, or a box that paints: "No rows" is parted and the list halts.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

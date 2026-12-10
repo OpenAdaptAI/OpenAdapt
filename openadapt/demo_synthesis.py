@@ -3208,8 +3208,10 @@ class PlaywrightAnchorKernel:
         self._roots_pushed = 0
         self._roots_marked = -1
         #: Whether the element DevTools hit where the press is aimed, inside
-        #: a closed shadow root, is held for the last look (:meth:`_hold_hit`).
+        #: a closed shadow root, is held for the last look (:meth:`_hold_hit`),
+        #: and how many shadow roots DevTools had pushed when it was.
         self._held = False
+        self._held_roots = 0
         #: Text read since the last committing click, for the row check.
         self.reads_since_commit: list[str] = []
         #: Of those, the lines that were not on screen before the click: the
@@ -3941,12 +3943,43 @@ class PlaywrightAnchorKernel:
                 found = devtools.send(
                     "DOM.resolveNode", {"backendNodeId": node[0], "objectGroup": group}
                 )
+                # Every closed shadow root DevTools finds in the hit's own
+                # document: the walk up from the hit crosses the slot a node
+                # renders in inside one (_HOLD_HIT_JS). One attached after
+                # this is a root pushed, which halts the press (_press_here).
+                root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
+                    "root"
+                ]
+                sent = self._roots_pushed
+                closed: dict[int, list[int]] = {}
+                home = None
+                stack = [(root, root["backendNodeId"])]
+                while stack:
+                    at, doc = stack.pop()
+                    if at["backendNodeId"] == node[0]:
+                        home = doc
+                    for shadow in at.get("shadowRoots", []):
+                        if shadow.get("shadowRootType") == "closed":
+                            closed.setdefault(doc, []).append(shadow["backendNodeId"])
+                        stack.append((shadow, doc))
+                    stack.extend((child, doc) for child in at.get("children", []))
+                    stack.extend((p, doc) for p in at.get("pseudoElements", []))
+                    if "contentDocument" in at:
+                        inner = at["contentDocument"]
+                        stack.append((inner, inner["backendNodeId"]))
+                roots = [
+                    devtools.send(
+                        "DOM.resolveNode", {"backendNodeId": key, "objectGroup": group}
+                    )["object"]["objectId"]
+                    for key in closed.get(home, [])
+                ]
                 held = devtools.send(
                     "Runtime.callFunctionOn",
                     {
                         "objectId": found["object"]["objectId"],
                         "functionDeclaration": _HOLD_HIT_JS,
-                        "arguments": [{"value": x}, {"value": y}],
+                        "arguments": [{"value": x}, {"value": y}]
+                        + [{"objectId": r} for r in roots],
                         "returnByValue": True,
                     },
                 )["result"]["value"]
@@ -3954,6 +3987,7 @@ class PlaywrightAnchorKernel:
             raise Escalation(
                 "STALE_PAGE", "the element hit in a closed shadow root cannot be held"
             ) from None
+        self._held_roots = sent
         return bool(held)
 
     def _node_at(
@@ -4529,6 +4563,12 @@ class PlaywrightAnchorKernel:
         # document sent first: one DevTools pushes from here to the press,
         # right after this read or the last look's, halts (_last_look).
         roots = self._roots_now(whole=True)
+        if self._held and roots is not None and roots != self._held_roots:
+            # A shadow root attached since the hit was held, its slot
+            # perhaps taking the hit into a control the hold never walked.
+            raise Escalation(
+                "STALE_PAGE", "a shadow root was attached since the hit was held"
+            )
         if not self._still_aimed(handle, aimed, row, controls):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
@@ -8277,20 +8317,27 @@ _EMPTY_ALONE_JS = (
     if (!c || c === 'none' || c === 'normal' || s.display === 'none'
         || s.visibility !== 'visible' || !(parseFloat(s.opacity) > 0)
         || filterZero(s.filter) || fadedUp(e)) return false;
-    const rest = c.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'/g, ' ').split('/')[0]
-      .replace(/\\battr\\([^)]*\\)|\\bno-(open|close)-quote\\b/gi, ' ');
-    if (rest.trim()) return true;
-    let text;
-    try {
-      text = contentText(e, c);
-    } catch (err) {
-      return true;
-    }
     const size = paintedSize(s);
     const sized = ['width', 'height'].every((d, k) => !/^[\\d.]+px$/.test(s[d])
       || size[k] > 0);
-    return !!text.trim() || /\\b(url|image|image-set|[\\w-]*gradient)\\(/i.test(c)
-      || paintsOutside(s) || (paintsBox(s) && sized);
+    if (/\\b(url|image|image-set|[\\w-]*gradient)\\(/i.test(c) || paintsOutside(s)
+        || (paintsBox(s) && sized)) return true;
+    // Text alone from here: it draws only in ink (inked, at a font size
+    // above 0); open-quote and close-quote only with quotes that hold
+    // some (not none, not all "").
+    if (!inked(s) || !(parseFloat(s.fontSize) > 0)) return false;
+    const quoted = s.quotes !== 'none'
+      && s.quotes.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'/g,
+        q => q.length > 2 ? 'q' : ' ').trim() !== '';
+    const rest = c.replace(/"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'/g, ' ').split('/')[0]
+      .replace(/\\battr\\([^)]*\\)|\\bno-(open|close)-quote\\b/gi, ' ')
+      .replace(/\\b(open|close)-quote\\b/gi, quoted ? '$&' : ' ');
+    if (rest.trim()) return true;
+    try {
+      return !!contentText(e, c).trim();
+    } catch (err) {
+      return true;
+    }
   };
   const drawsApart = e => {
     if (skipped(e) || unseen(e) || slotUnseen(e) || cutOut(e)) return null;
@@ -8362,14 +8409,19 @@ _EMPTY_ALONE_JS = (
   // paints, sorted once per scope in a look: by line, then across it as
   // scope's direction reads (a row-reverse flex box, a flex order or a
   // float puts "rows" before "No "), then by walk order. Lines are made of
-  // text alone (text boxes by their top, one starting above the bottom of
-  // the line so far, less 1px, joins it); any other box takes the line it
-  // starts in, else the first it reaches, never joining two: a 90px SVG
-  // beside "No", "Pending" and "rows" in three 30px grid rows leaves them
-  // three lines.
-  // ``keyOf`` places any box among them; ``loose`` holds the walk indices
-  // of the entries with no place (UNPLACED, or text with no box), which
-  // part any two pieces they are not under.
+  // text alone, the shortest boxes first: one crossing no line (by more
+  // than 1px) starts one, one crossing a single line joins it, and one
+  // crossing two or more joins none, so no tall box ever bridges two: an
+  // 80px/90px "1" beside "No", "Pending" and "rows" in three 30px grid
+  // rows leaves them three lines (near-linear where text is of one
+  // height, each line then put last). Any box not in a line (a 90px SVG, the
+  // tall "1") sits on every line it crosses, each found by two binary
+  // searches: a 100x60 image across two rows parts "No " from "rows" on
+  // the second; one crossing none, a half step before the next.
+  // ``keyOf`` places any box among them (on the first line it crosses);
+  // ``loose`` holds the walk indices of the entries with no place
+  // (UNPLACED, or text with no box), which part any two pieces they are
+  // not under.
   const ranked = scope => {
     const got = leaves(scope);
     if (got.ranked) return got.ranked;
@@ -8379,32 +8431,64 @@ _EMPTY_ALONE_JS = (
       if (x.box) placed.push(x);
       else loose.push(x.i);
     }
+    // Lines sorted by top, apart but for 1px: the first a box from top to
+    // bottom crosses, and the first past it.
     const lines = [], lineAt = new Map();
-    for (const x of placed.filter(p => p.text).sort((p, q) => p.box[0].top - q.box[0].top)) {
-      const b = x.box[0], line = lines[lines.length - 1];
-      if (line && b.top < line.bottom - 1) line.bottom = Math.max(line.bottom, b.bottom);
-      else lines.push({top: b.top, bottom: b.bottom});
-      lineAt.set(b, lines.length - 1);
-    }
-    // A box's line: its own, or the last line starting at or above it
-    // where it starts within that line, else the next where it reaches
-    // into that one (an input 2px taller than the text beside it), else a
-    // half step before the next.
-    const lineOf = b => {
-      if (lineAt.has(b)) return lineAt.get(b);
+    const fromLine = top => {
       let lo = 0, hi = lines.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (lines[mid].top <= b.top) lo = mid + 1;
+        if (lines[mid].bottom - 1 <= top) lo = mid + 1;
         else hi = mid;
       }
-      if (lo > 0 && b.top < lines[lo - 1].bottom - 1) return lo - 1;
-      return lo < lines.length && lines[lo].top + 1 < b.bottom ? lo : lo - 0.5;
+      return lo;
     };
-    const keyOf = (b, i) => [lineOf(b), rtl ? -b.right : b.left, i];
-    const sorted = placed.map(x => ({i: x.i, key: keyOf(x.box[0], x.i)}))
-      .sort((p, q) => cmpKey(p.key, q.key));
-    const posOf = new Map(sorted.map((x, k) => [x.i, k]));
+    const toLine = bottom => {
+      let lo = 0, hi = lines.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (lines[mid].top + 1 < bottom) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const height = b => b.bottom - b.top;
+    const texts = placed.filter(p => p.text).map(p => p.box[0])
+      .sort((p, q) => height(p) - height(q) || p.top - q.top);
+    for (const b of texts) {
+      const k0 = fromLine(b.top), k1 = toLine(b.bottom);
+      if (k1 <= k0) {
+        const line = {top: b.top, bottom: b.bottom};
+        lines.splice(k0, 0, line);
+        lineAt.set(b, line);
+      } else if (k1 - k0 === 1) {
+        const line = lines[k0];
+        line.top = Math.min(line.top, b.top);
+        line.bottom = Math.max(line.bottom, b.bottom);
+        lineAt.set(b, line);
+      }
+    }
+    lines.forEach((line, k) => { line.k = k; });
+    // A box's lines: its own, else every one it crosses, else a half step
+    // before the next.
+    const linesOf = b => {
+      if (lineAt.has(b)) return [lineAt.get(b).k];
+      const k0 = fromLine(b.top), k1 = toLine(b.bottom);
+      if (k1 > k0) return Array.from({length: k1 - k0}, (_, k) => k0 + k);
+      return [k0 - 0.5];
+    };
+    const keyOf = (b, i) => [linesOf(b)[0], rtl ? -b.right : b.left, i];
+    const sorted = [];
+    for (const x of placed) {
+      const b = x.box[0], across = rtl ? -b.right : b.left;
+      for (const k of linesOf(b)) sorted.push({i: x.i, key: [k, across, x.i]});
+    }
+    sorted.sort((p, q) => cmpKey(p.key, q.key));
+    const posOf = new Map();
+    sorted.forEach((x, k) => {
+      if (!posOf.has(x.i)) posOf.set(x.i, []);
+      posOf.get(x.i).push(k);
+    });
     got.ranked = {keyOf, sorted, posOf, loose};
     return got.ranked;
   };
@@ -8469,7 +8553,7 @@ _EMPTY_ALONE_JS = (
     for (let k = first; k < past; k++) {
       if (!mine(apart[k].i)) continue;
       mineCount++;
-      if (posOf.has(apart[k].i)) minePos.push(posOf.get(apart[k].i));
+      if (posOf.has(apart[k].i)) minePos.push(...posOf.get(apart[k].i));
     }
     minePos.sort((p, q) => p - q);
     const byKey = (x, key) => cmpKey(x.key, key);
@@ -11367,9 +11451,12 @@ _OFF_POINT_JS = (
 #: reach), and the control it is in still reads as it read (a button whose
 #: "Open" turns "Preview" in place); true when one is left. The check
 #: returns a boolean alone: nothing in a closed root is handed to the
-#: page's scripts.
+#: page's scripts. ``roots`` are every closed shadow root DevTools found on
+#: the page: the walk up from the hit takes the slot a node renders in
+#: inside one too (where ``assignedSlot`` is null to every script), and a
+#: hit slotted into one is held as a hit in one is.
 _HOLD_HIT_JS = (
-    "function(x, y) {"
+    "function(x, y, ...closedRoots) {"
     + _UP_JS
     + _EXPLICIT_ROLE_JS
     + """
@@ -11378,9 +11465,32 @@ _HOLD_HIT_JS = (
   const rootOf = n => Node.prototype.getRootNode.call(n);
   const mode = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'mode').get;
   const roots = new Map();
+  for (const r of closedRoots) {
+    const h = domHost(r);
+    if (h) roots.set(h, r);
+  }
+  const slots = DocumentFragment.prototype.querySelectorAll;
+  const assigned = HTMLSlotElement.prototype.assignedNodes;
+  // Up the flat tree: the slot a node renders in, in a closed root too
+  // (an <x-icon>'s closed root slotting <span>+</span> into <button
+  // aria-label="Open">), else up as domFlatUp goes.
+  const flatUp = n => {
+    const slot = domSlot(n);
+    if (slot) return slot;
+    const p = domParentNode(n), r = p && roots.get(p);
+    if (r && mode.call(r) === 'closed') {
+      for (const s of slots.call(r, 'slot')) {
+        if (assigned.call(s).includes(n)) return s;
+      }
+    }
+    return domFlatUp(n);
+  };
   let closed = false;
+  for (let e = hit; e && !closed; e = flatUp(e)) {
+    const r = rootOf(e);
+    closed = domNodeType(r) === 11 && mode.call(r) === 'closed';
+  }
   for (let r = rootOf(hit); r && domNodeType(r) === 11; r = rootOf(domHost(r))) {
-    closed = closed || mode.call(r) === 'closed';
     roots.set(domHost(r), r);
   }
   if (!closed) {
@@ -11415,7 +11525,7 @@ _HOLD_HIT_JS = (
   // never taken).
   const INTERACTIVE = /^(button|link|menuitem|menuitemcheckbox|menuitemradio|tab|option|checkbox|radio|switch|treeitem|gridcell|combobox|listbox|slider|spinbutton|textbox|searchbox|scrollbar)$/;
   const control = () => {
-    for (let e = hit; e && domNodeType(e) === 1; e = domFlatUp(e)) {
+    for (let e = hit; e && domNodeType(e) === 1; e = flatUp(e)) {
       if (domMatches(e, 'button, a[href], input, select, textarea, summary')
           || INTERACTIVE.test(shownRole(e) || '')) {
         return e;
@@ -11424,17 +11534,22 @@ _HOLD_HIT_JS = (
     return hit;
   };
   // An element's whole label as aimed at, it and every element in it,
-  // through the open shadow roots in it and what its slots take (an
-  // <img alt> in an <x-icon>'s open root in the button is the button's
-  // label too): its text, the ::before and ::after text (no innerText
-  // holds it: a button whose ::before "Open" turns "Preview" reads "" both
-  // times), each one's own text, aria-label, title, alt and value, and
-  // the whole label of each element its aria-labelledby names (that one's
-  // own aria-label, alt, generated text and text too), each read once: an
-  // <img alt> in the button, or the aria-label of the element that labels
-  // it, turned "Preview" is another label.
+  // through the shadow roots in it (closed ones DevTools found too) and
+  // what its slots take (an <img alt> in an <x-icon>'s open root in the
+  // button is the button's label too): its text, the ::before and ::after
+  // text (no innerText holds it: a button whose ::before "Open" turns
+  // "Preview" reads "" both times) with all it draws from (its quotes, its
+  // counters and the element's, and each attribute its attr() names: an
+  // open-quote whose quotes "Open" "End" turn "Preview" "End" keeps its
+  // content), each one's own text, aria-label, title, alt and value, and
+  // the whole label of each element its aria-labelledby names, looked up
+  // in the root of the element that names it (a slotted <span
+  // aria-labelledby="lbl"> names the "lbl" beside it, never one in the
+  // button's root; that one's own aria-label, alt, generated text and
+  // text too), each read once: an <img alt> in the button, or the
+  // aria-label of the element that labels it, turned "Preview" is another
+  // label.
   const ATTRS = ['aria-label', 'title', 'alt', 'aria-labelledby'];
-  const assigned = HTMLSlotElement.prototype.assignedNodes;
   const kids = domGet(Node, 'childNodes');
   const nodeText = domGet(Node, 'nodeValue');
   const whole = c => {
@@ -11447,8 +11562,8 @@ _HOLD_HIT_JS = (
         return;
       }
       if (domNodeType(n) === 1) got.push(n);
-      const open = domShadowRoot(n);
-      if (open) walk(open);
+      const shadow = domShadowRoot(n) || (domNodeType(n) === 1 ? roots.get(n) : null);
+      if (shadow) walk(shadow);
       if (domNodeType(n) === 1 && n.localName === 'slot') {
         for (const a of assigned.call(n, {flatten: true})) walk(a);
       }
@@ -11457,15 +11572,22 @@ _HOLD_HIT_JS = (
     walk(c);
     return [got, texts];
   };
+  const COUNTERS = ['counterReset', 'counterIncrement', 'counterSet'];
+  const drawn = (e, which) => {
+    const s = style(e, which), c = s.content;
+    return [c, s.quotes, ...COUNTERS.map(k => s[k]),
+      [...c.matchAll(/\\battr\\(\\s*([-\\w]+)/gi)].map(m => domAttr(e, m[1]))];
+  };
   const label = (c, seen) => {
     if (seen.has(c)) return null;
     seen.add(c);
-    const root = rootOf(c);
     const [own, texts] = whole(c);
     return [c instanceof HTMLElement ? inner.call(c) : text.call(c), text.call(c), texts,
-      own.map(e => [style(e, '::before').content, style(e, '::after').content,
+      own.map(e => [drawn(e, '::before'), drawn(e, '::after'),
+        ...COUNTERS.map(k => style(e)[k]),
         ...ATTRS.map(a => domAttr(e, a)), typeof e.value === 'string' ? e.value : null,
         (domAttr(e, 'aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => {
+          const root = rootOf(e);
           const n = root.getElementById ? root.getElementById(id) : null;
           return n ? label(n, seen) : null;
         })])];
