@@ -4485,8 +4485,8 @@ class PlaywrightAnchorKernel:
         header: tuple[str, Callable[[list[str]], None]] | None,
         identity: str | None = None,
     ) -> None:
-        """The last look before the press, in one task
-        (:data:`_LAST_LOOK_JS`): ``handle`` still hit where ``aimed`` (and,
+        """The last look before the press, its checks in one task (only
+        what each File taken there holds read after; :data:`_LAST_LOOK_JS`): ``handle`` still hit where ``aimed`` (and,
         inside a closed shadow root, the very element DevTools hit there,
         its text as it was: :meth:`_hold_hit`),
         painted and taking a press, ``row``'s text still ``row_text`` (case
@@ -10778,8 +10778,10 @@ _HOLD_HIT_JS = (
 }"""
 )
 
-#: The last look before a press, all in one task, nothing asked of the
-#: browser between it and the button going down but the press itself:
+#: The last look before a press, its checks all in one task (only what
+#: each File taken there holds is read after it, and no File changes),
+#: nothing asked of the browser between it and the button going down but
+#: the press itself:
 #: whether control ``el`` is still as aimed (``aim``, :data:`_STILL_HIT_JS`:
 #: the same element hit at the point, the same chain up to it, the frames
 #: where they were), painted (:data:`_PAINTED_JS`) and taking a press, as
