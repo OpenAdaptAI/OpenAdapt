@@ -99,7 +99,8 @@ def test_the_resume_promotes_before_it_consumes_the_pause(tmp_path, home):
     candidate = resumed.save(run, filename=receipt_record.TERMINAL_CANDIDATE)
     seen: list[object] = []
 
-    def complete() -> None:
+    def complete(pinned: Path) -> None:
+        assert pinned == Path(os.path.realpath(run))  # the run the hold pinned
         # Already installed: the pause is never cleared over the old report.
         seen.append(json.loads((run / "report.json").read_text())["workflow_name"])
         # And no signer reads between the two: it waits for the hold.
@@ -111,6 +112,9 @@ def test_the_resume_promotes_before_it_consumes_the_pause(tmp_path, home):
     receipt_record.publish_resumed_report(run, candidate, complete)
     assert seen == ["resumed", "blocked"]
     assert not candidate.exists()
+    # Unsigned until the ledger projection settles (R55).
+    assert _refusals(run, home) == ("settlement_pending", "settlement_pending")
+    receipt_record.settle_resumed_report(run)
     receipt_record.write_receipt_record(run, home=home)
     offline_seal.seal_run(run, home=home)
     digest = __import__("hashlib").sha256((run / "report.json").read_bytes())

@@ -20,14 +20,30 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
+import os
 import threading
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 _LOCK = threading.Lock()
-_WRITTEN: contextvars.ContextVar[Optional[dict[Path, set[str]]]] = (
+_WRITTEN: contextvars.ContextVar[Optional[dict[Any, set[str]]]] = (
     contextvars.ContextVar("openadapt_flow_report_writes", default=None)
 )
+
+
+def _identity(run_dir: Path | str) -> Any:
+    """The run folder as a physical directory: its device and inode (from
+    the handle a receipt lock holds on it, when this thread holds one), so
+    a new directory put at an old name is another folder, whatever bytes it
+    holds; its resolved, case-folded path only where it has none."""
+    from openadapt_flow.receipt_record import held_directory
+
+    try:
+        handle = held_directory(Path(run_dir))
+        found = os.stat(run_dir) if handle is None else os.fstat(handle)
+    except OSError:
+        return os.path.normcase(os.fspath(Path(run_dir).resolve()))
+    return (found.st_dev, found.st_ino)
 
 
 @contextlib.contextmanager
@@ -41,7 +57,8 @@ def invocation() -> Iterator[None]:
 
 
 def note(run_dir: Path | str, payload: bytes) -> None:
-    """Record that ``payload`` is now on disk as a report in ``run_dir``.
+    """Record that ``payload`` is now on disk as a report in ``run_dir``
+    (by its device and inode, :func:`_identity`).
 
     Outside :func:`invocation` nothing is recorded: nothing signs afterwards.
     """
@@ -49,7 +66,7 @@ def note(run_dir: Path | str, payload: bytes) -> None:
     written = _WRITTEN.get()
     if written is not None:
         with _LOCK:
-            written.setdefault(Path(run_dir).resolve(), set()).add(digest)
+            written.setdefault(_identity(run_dir), set()).add(digest)
 
 
 def written_here(run_dir: Path | str, raw: bytes) -> bool:
@@ -58,8 +75,9 @@ def written_here(run_dir: Path | str, raw: bytes) -> bool:
     written = _WRITTEN.get()
     if written is None:
         return False
+    key = _identity(run_dir)
     with _LOCK:
-        return digest in written.get(Path(run_dir).resolve(), set())
+        return digest in written.get(key, set())
 
 
 def write_atomically(run: Path, path: Path, payload: bytes) -> None:

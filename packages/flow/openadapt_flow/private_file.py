@@ -93,24 +93,30 @@ def windows_descriptor_has_private_acl(descriptor: int) -> bool:
 
 __all__ = [
     "PrivateFileAclError",
+    "PrivateFileError",
     "open_binary",
+    "rename_no_replace",
     "windows_descriptor_has_private_acl",
     "write_private_atomically",
 ]
 
 
-def read_regular_file(path: Path) -> bytes:
+def read_regular_file(path: Path, *, dir_fd: int | None = None) -> bytes:
     """``path``'s bytes, from a regular file only. It is opened without
     following a symlink and without blocking (a FIFO with no writer would
     stall the reader, which holds the run's lock), and checked through the
     open descriptor before a byte is read: a FIFO, socket, device, directory
-    or symlink raises ``OSError``."""
+    or symlink raises ``OSError``. With ``dir_fd`` (POSIX) ``path`` is a
+    name in that open directory."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     # Where open can't refuse a link itself (Windows), the name is looked at
     # first, and the file opened must be the one looked at.
     seen = _regular_entry(path) if nofollow is None else None
-    fd = os.open(path, flags | (nofollow or 0))
+    if dir_fd is not None and nofollow is not None:
+        fd = os.open(path, flags | nofollow, dir_fd=dir_fd)
+    else:
+        fd = os.open(path, flags | (nofollow or 0))
     try:
         found = os.fstat(fd)
         if not stat.S_ISREG(found.st_mode) or (
@@ -140,6 +146,120 @@ def _regular_entry(path: Path) -> os.stat_result:
     return seen
 
 
+class PrivateFileError(OSError):
+    """A private file can't be made private from its first byte (Windows:
+    no owner-only security descriptor), so it is not made at all."""
+
+
+def _windows() -> bool:
+    """Whether files are made under Windows security descriptors."""
+    return os.name == "nt"
+
+
+def _private_security_attributes() -> object:
+    """Windows ``SECURITY_ATTRIBUTES`` with a protected DACL that grants the
+    current user alone full access: no inherited ACE, so a file made with it
+    is private before its first byte whatever the directory grants.
+    Refused (:class:`PrivateFileError`) when it can't be built."""
+    try:
+        import ntsecuritycon
+        import win32api
+        import win32con
+        import win32security
+
+        token = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32con.TOKEN_QUERY
+        )
+        user = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        dacl = win32security.ACL()
+        dacl.AddAccessAllowedAce(
+            win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, user
+        )
+        descriptor = win32security.SECURITY_DESCRIPTOR()
+        descriptor.SetSecurityDescriptorOwner(user, False)
+        descriptor.SetSecurityDescriptorDacl(True, dacl, False)
+        descriptor.SetSecurityDescriptorControl(
+            win32security.SE_DACL_PROTECTED, win32security.SE_DACL_PROTECTED
+        )
+        attributes = win32security.SECURITY_ATTRIBUTES()
+        attributes.SECURITY_DESCRIPTOR = descriptor
+        attributes.bInheritHandle = False
+        return attributes
+    except Exception as exc:  # noqa: BLE001 - any failure: no private file
+        raise PrivateFileError(
+            errno.EACCES, f"no owner-only Windows security descriptor: {exc}"
+        ) from exc
+
+
+def _create_new_windows(path: str, attributes: object) -> int:
+    """Make ``path`` new (``CREATE_NEW``, never through a reparse point)
+    with ``attributes`` and give a raw-byte descriptor for writing it."""
+    import msvcrt
+
+    import win32con
+    import win32file
+
+    handle = win32file.CreateFile(
+        path,
+        win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+        0,
+        attributes,
+        win32con.CREATE_NEW,
+        win32con.FILE_ATTRIBUTE_NORMAL | win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    return msvcrt.open_osfhandle(  # type: ignore[attr-defined,no-any-return]
+        handle.Detach(), os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    )
+
+
+def _create_private(path: str, dir_fd: int | None) -> int:
+    """Make the new, owner-only temporary file ``path`` (exclusively, never
+    through a link): on Windows with a protected owner-only DACL built first,
+    refused before anything is made when that DACL can't be built."""
+    if _windows():
+        attributes = _private_security_attributes()  # before the file exists
+        return _create_new_windows(path, attributes)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    return open_binary(path, flags, 0o600, dir_fd=dir_fd)
+
+
+def rename_no_replace(source: str, target: str, *, dir_fd: int | None = None) -> None:
+    """Rename ``source`` to ``target`` (both in ``dir_fd``'s directory, when
+    given) atomically, never replacing an entry at ``target``
+    (``FileExistsError``): ``renameat2(RENAME_NOREPLACE)`` on Linux,
+    ``renameatx_np(RENAME_EXCL)`` on macOS, a rename (which never replaces)
+    on Windows. Elsewhere, or where the file system lacks it, it refuses
+    (``OSError``) rather than check and then replace."""
+    import ctypes
+    import sys
+
+    if _windows():
+        os.rename(source, target)
+        return
+    if sys.platform == "linux":
+        name, flag, here = "renameat2", 1, -100
+    elif sys.platform == "darwin":
+        name, flag, here = "renameatx_np", 0x4, -2
+    else:
+        raise OSError(errno.ENOTSUP, "no atomic no-replace rename here", target)
+    operation = getattr(ctypes.CDLL(None, use_errno=True), name, None)
+    if operation is None:
+        raise OSError(errno.ENOTSUP, "no atomic no-replace rename here", target)
+    operation.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    operation.restype = ctypes.c_int
+    directory = here if dir_fd is None else dir_fd
+    if operation(directory, os.fsencode(source), directory, os.fsencode(target), flag):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
 def write_private_atomically(
     directory: Path,
     name: str,
@@ -152,21 +272,24 @@ def write_private_atomically(
     """Publish ``data`` as ``name`` in ``directory`` whole or not at all.
 
     The bytes go into a fresh temporary file made exclusively, never through
-    a link, and owner-only (``0o600``, whatever the umask) before its first
-    byte; they are fsynced, given ``mode``, and only then take the final
-    name: by ``os.replace``, or with ``overwrite=False`` by a link that never
-    overwrites an existing file (False then, the existing file kept). A
-    crash at any point leaves the old file or the complete new one, never a
-    partial one. With ``dir_fd`` (an open handle on ``directory``) every
-    step goes through it, so a directory renamed away and replaced at its
-    name meanwhile is never written into."""
+    a link, and owner-only before its first byte (``0o600`` whatever the
+    umask; on Windows a protected DACL for the current user alone, no ACE
+    inherited from the directory, or nothing is made,
+    :class:`PrivateFileError`); they are fsynced, given ``mode``, and only
+    then take the final name: by ``os.replace``, or with ``overwrite=False``
+    by a link that never overwrites an existing file (False then, the
+    existing file kept), or where hard links are unsupported by an atomic
+    no-replace rename (:func:`rename_no_replace`), else refused. A crash at
+    any point leaves the old file or the complete new one, never a partial
+    one. With ``dir_fd`` (an open handle on ``directory``) every step goes
+    through it, so a directory renamed away and replaced at its name
+    meanwhile is never written into."""
     if dir_fd is not None and os.open not in os.supports_dir_fd:
         dir_fd = None
     base = Path(".") if dir_fd is not None else Path(directory)
     temporary = os.fspath(base / f".{name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
     final = os.fspath(base / name)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = open_binary(temporary, flags, 0o600, dir_fd=dir_fd)
+    descriptor = _create_private(temporary, dir_fd)
     published = False
     try:
         with os.fdopen(descriptor, "wb") as handle:
@@ -187,14 +310,15 @@ def write_private_atomically(
             except FileExistsError:
                 pass
             except OSError:
-                # No hard links here (FAT, exFAT, some network mounts): the
-                # caller's lock serializes writers, so an absent name is
-                # filled by rename, and any entry there is still kept.
+                # No hard links here (FAT, exFAT, some network mounts): an
+                # atomic rename that never replaces, or nothing. A check for
+                # absence and then a replace could overwrite a file put there
+                # between the two.
                 try:
-                    os.stat(final, dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    rename_no_replace(temporary, final, dir_fd=dir_fd)
                     published = True
+                except FileExistsError:
+                    pass
     finally:
         if not published or not overwrite:
             with contextlib.suppress(FileNotFoundError):

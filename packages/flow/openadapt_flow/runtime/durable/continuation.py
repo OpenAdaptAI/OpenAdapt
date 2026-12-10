@@ -691,6 +691,10 @@ class ContinuationCoordinator:
             )
         except StateDiverged as exc:
             raise ContinuationBusy(str(exc)) from exc
+        from openadapt_flow.receipt_record import settle_resumed_report
+
+        # Completed and projected: only now is report.json signable.
+        settle_resumed_report(self.run_dir)
 
     def correct_terminal_projection_failure(
         self,
@@ -732,6 +736,10 @@ class ContinuationCoordinator:
             )
         except (OSError, StateDiverged) as exc:
             raise ContinuationBusy(str(exc)) from exc
+        from openadapt_flow.receipt_record import settle_resumed_report
+
+        # Completed and its fail-closed correction bound: only now signable.
+        settle_resumed_report(self.run_dir)
         return corrected_report_sha256
 
     def release(self, token: ContinuationToken) -> None:

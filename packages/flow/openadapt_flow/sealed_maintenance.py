@@ -176,7 +176,7 @@ def run_lock_path(run_dir: Path | str, purpose: str) -> Path:
     doesn't record, and fail its verification."""
     real = Path(os.path.realpath(os.fspath(run_dir)))
     outer = _outermost_enclosing_set(real)
-    if outer is None or outer.parent == outer:
+    if outer is None:
         return real.parent / f".{real.name}.{purpose}.lock"
     try:
         found = os.stat(real)
@@ -184,7 +184,39 @@ def run_lock_path(run_dir: Path | str, purpose: str) -> Path:
     except OSError:
         identity = os.fsencode(os.path.normcase(os.fspath(real)))
     digest = hashlib.sha256(identity).hexdigest()[:32]
+    if outer.parent == outer:
+        # A set rooted at a volume (``/``, ``D:\``, a UNC share) has no
+        # directory beside it: the lock goes in a private per-user directory
+        # outside every sealed set, or nowhere.
+        return _external_lock_dir() / f"{digest}.{purpose}.lock"
     return outer.parent / f".{outer.name}.{digest}.{purpose}.lock"
+
+
+def _external_lock_dir() -> Path:
+    """This user's private run-lock directory under the temporary directory,
+    refused (:class:`~.sealed_set.SealedSetError`) when it lies in a sealed
+    set, is a link or another user's."""
+    from openadapt_flow import sealed_set
+
+    owner = os.getuid() if hasattr(os, "getuid") else os.environ.get("USERNAME", "")
+    base = Path(os.path.realpath(tempfile.gettempdir()))
+    directory = base / f"openadapt-run-locks-{owner}"
+    if _outermost_enclosing_set(directory / "lock") is not None or (
+        sealed_set.is_sealed_path(directory)
+    ):
+        raise sealed_set.SealedSetError(
+            f"no run lock outside a sealed set: {directory} lies in one"
+        )
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    found = os.lstat(directory)
+    if not stat.S_ISDIR(found.st_mode) or (
+        hasattr(os, "getuid") and found.st_uid != os.getuid()
+    ):
+        raise sealed_set.SealedSetError(f"{directory} is no private lock directory")
+    return directory
 
 
 def _outermost_enclosing_set(real: Path) -> Path | None:

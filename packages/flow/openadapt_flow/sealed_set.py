@@ -1649,7 +1649,13 @@ def _locate(path: Path | str) -> tuple[Optional[str], str]:
     component stays a name, so a link there is the set's entry, never its
     target."""
     raw = os.fspath(path)
-    if not os.path.isabs(raw):
+    given = PurePath(raw)
+    if given.drive and not given.root:
+        # Drive-relative (``D:report.json``, Windows): from that drive's own
+        # current directory, walked from its anchor like any other path, so
+        # a set above that directory is found.
+        raw = os.path.join(os.path.realpath(given.drive), *given.parts[1:])
+    elif not os.path.isabs(raw):
         raw = os.path.join(os.getcwd(), raw)
     parts = list(PurePath(raw).parts)
     anchor, names = parts[0], parts[1:]

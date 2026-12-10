@@ -35,7 +35,6 @@ import base64
 import dataclasses
 import hashlib
 import json
-import os
 import re
 import secrets
 import urllib.error
@@ -606,12 +605,56 @@ def submit_hashedrekord(
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    """Publish ``payload`` as ``path`` whole, owner-only, through the handle
+    a receipt lock holds on its directory when this thread holds one."""
+    from openadapt_flow.private_file import write_private_atomically
+    from openadapt_flow.receipt_record import held_directory
+
+    data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    write_private_atomically(
+        path.parent, path.name, data, dir_fd=held_directory(path.parent)
     )
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+
+
+def _anchor_artifact(
+    path: Path,
+    fields_of: Callable[[Path], Mapping[str, str]],
+    signer: "SealSigner",
+    *,
+    log_url: str,
+    log_keys: Optional[Sequence[LogKey]],
+    submit: Callable[[str, str, bytes, bytes], Mapping[str, Any]],
+    env: Optional[Mapping[str, str]],
+) -> dict[str, Any]:
+    """Anchor the signed artifact at ``path`` (a Seal or receipt in a run),
+    its digest ``fields_of`` its bytes. The artifact is read and the pending
+    anchor (its nonce) written in one :func:`~.receipt_lock` hold, so a
+    redaction (which holds it too, and refuses a run with an anchor file)
+    never archives the bytes read; the lock is released while the log is
+    asked, and taken again to check the artifact and the pending anchor are
+    still those before the anchor is published."""
+    from openadapt_flow.receipt_record import receipt_lock
+
+    out_name = anchor_path(path).name
+    with receipt_lock(path.parent) as run:
+        fields = dict(fields_of(run / path.name))
+        prepared = _prepare_anchor(
+            fields, run / out_name, signer, log_url=log_url, log_keys=log_keys, env=env
+        )
+    if not isinstance(prepared, _Prepared):
+        return prepared
+    anchor = _submit_anchor(prepared, submit)
+    with receipt_lock(path.parent) as run:
+        if (
+            dict(fields_of(run / path.name)) != fields
+            or _load_anchor_file(run / out_name) != prepared.pending
+        ):
+            raise AnchorError(
+                "anchor_changed",
+                f"{path.name} or its pending anchor changed while it was logged",
+            )
+        _write_json(run / out_name, anchor)
+    return anchor
 
 
 def anchor_seal(
@@ -629,23 +672,25 @@ def anchor_seal(
     Refuses in strict no-outbound mode, when ``signer`` is not the key that
     signed the Seal, and when the log's answer does not verify.
     """
-    from openadapt_flow.offline_seal import LocalSealV1, loads_strict
+    from openadapt_flow.offline_seal import LocalSealV1, loads_strict, read_run_file
 
-    seal_path = Path(seal_path)
-    try:
-        seal = LocalSealV1.model_validate(
-            loads_strict(seal_path.read_text(encoding="utf-8"))
-        ).wire()
-    except Exception as exc:
-        raise AnchorError("seal_unreadable", str(seal_path)) from exc
-    if signer.key_id != seal["key_id"]:
-        raise AnchorError(
-            "anchor_key_mismatch",
-            f"the Seal was signed by {seal['key_id']}, not {signer.key_id}",
-        )
-    return anchor_record(
-        {"seal_sha256": _seal_digest(seal)},
-        anchor_path(seal_path),
+    def fields(path: Path) -> dict[str, str]:
+        try:
+            seal = LocalSealV1.model_validate(
+                loads_strict(read_run_file(path).decode("utf-8"))
+            ).wire()
+        except Exception as exc:
+            raise AnchorError("seal_unreadable", str(path)) from exc
+        if signer.key_id != seal["key_id"]:
+            raise AnchorError(
+                "anchor_key_mismatch",
+                f"the Seal was signed by {seal['key_id']}, not {signer.key_id}",
+            )
+        return {"seal_sha256": _seal_digest(seal)}
+
+    return _anchor_artifact(
+        Path(seal_path),
+        fields,
         signer,
         log_url=log_url,
         log_keys=log_keys,
@@ -697,29 +742,32 @@ def anchor_receipt(
     receipt's payload digest and a nonce, the key's public key and a
     signature. Refuses when ``signer`` didn't sign the receipt.
     """
-    from openadapt_flow.offline_seal import loads_strict
+    from openadapt_flow.offline_seal import loads_strict, read_run_file
 
-    receipt_path = Path(receipt_path)
-    try:
-        envelope = loads_strict(receipt_path.read_text(encoding="utf-8"))
-        signed_by = {str(sig["keyid"]) for sig in envelope["signatures"]}
-        digest = receipt_payload_sha256(envelope)
-    except Exception as exc:
-        raise AnchorError("receipt_unreadable", str(receipt_path)) from exc
-    if signer.key_id not in signed_by:
-        raise AnchorError(
-            "anchor_key_mismatch", f"{signer.key_id} did not sign {receipt_path.name}"
-        )
-    # Unverified-evidence class: the key id alone proves nothing; this key's
-    # DSSE signature over the payload must verify before anything is logged.
-    if not _dsse_signed_by(envelope, signer.key_id, signer.public_raw()):
-        raise AnchorError(
-            "anchor_bad_signature",
-            f"{signer.key_id}'s signature on {receipt_path.name} doesn't verify",
-        )
-    return anchor_record(
-        {"receipt_payload_sha256": digest},
-        anchor_path(receipt_path),
+    def fields(path: Path) -> dict[str, str]:
+        try:
+            envelope = loads_strict(read_run_file(path).decode("utf-8"))
+            signed_by = {str(sig["keyid"]) for sig in envelope["signatures"]}
+            digest = receipt_payload_sha256(envelope)
+        except Exception as exc:
+            raise AnchorError("receipt_unreadable", str(path)) from exc
+        if signer.key_id not in signed_by:
+            raise AnchorError(
+                "anchor_key_mismatch", f"{signer.key_id} did not sign {path.name}"
+            )
+        # Unverified-evidence class: the key id alone proves nothing; this
+        # key's DSSE signature over the payload must verify before anything
+        # is logged.
+        if not _dsse_signed_by(envelope, signer.key_id, signer.public_raw()):
+            raise AnchorError(
+                "anchor_bad_signature",
+                f"{signer.key_id}'s signature on {path.name} doesn't verify",
+            )
+        return {"receipt_payload_sha256": digest}
+
+    return _anchor_artifact(
+        Path(receipt_path),
+        fields,
         signer,
         log_url=log_url,
         log_keys=log_keys,
@@ -756,6 +804,40 @@ def anchor_record(
     env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Anchor one record, named by its digest ``fields``, and write ``out``."""
+    out = Path(out)
+    prepared = _prepare_anchor(
+        fields, out, signer, log_url=log_url, log_keys=log_keys, env=env
+    )
+    if not isinstance(prepared, _Prepared):
+        return prepared
+    anchor = _submit_anchor(prepared, submit)
+    _write_json(out, anchor)
+    return anchor
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A record's anchor written as pending (its nonce kept), to submit."""
+
+    fields: Mapping[str, str]
+    pending: dict[str, Any]
+    digest: str
+    signature: bytes
+    public_raw: bytes
+    log_keys: Sequence[LogKey]
+
+
+def _prepare_anchor(
+    fields: Mapping[str, str],
+    out: Path,
+    signer: "SealSigner",
+    *,
+    log_url: str,
+    log_keys: Optional[Sequence[LogKey]],
+    env: Optional[Mapping[str, str]],
+) -> "dict[str, Any] | _Prepared":
+    """The verified anchor already at ``out``, or the pending one written
+    there (before anything leaves the machine) and what to submit."""
     from openadapt_flow import no_outbound
     from openadapt_flow.ed25519ph import verify_prehashed
     from openadapt_flow.seal_keys import KeyUnavailable
@@ -767,7 +849,6 @@ def anchor_record(
         public_raw = signer.public_raw()
     except KeyUnavailable as exc:
         raise AnchorError(exc.code, str(exc)) from exc
-    out = Path(out)
     existing = _load_anchor_file(out)
     if existing is not None and "entry" in existing:
         if verify_record_anchor(fields, existing, public_raw, log_keys=keys).ok:
@@ -802,10 +883,22 @@ def anchor_record(
     # Keep the nonce before anything leaves the machine, so a retry after a
     # lost answer re-submits the same digest and finds the same entry.
     _write_json(out, pending)
-    entry = dict(submit(log_url, digest, signature, public_raw))
-    anchor = {**pending, "entry": entry}
-    result = verify_record_anchor(fields, anchor, public_raw, log_keys=keys)
+    return _Prepared(dict(fields), pending, digest, signature, public_raw, keys)
+
+
+def _submit_anchor(
+    prepared: _Prepared,
+    submit: Callable[[str, str, bytes, bytes], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Log ``prepared``'s digest and the verified anchor the answer makes."""
+    log_url = str(prepared.pending["log_url"])
+    entry = dict(
+        submit(log_url, prepared.digest, prepared.signature, prepared.public_raw)
+    )
+    anchor = {**prepared.pending, "entry": entry}
+    result = verify_record_anchor(
+        prepared.fields, anchor, prepared.public_raw, log_keys=prepared.log_keys
+    )
     if not result.ok:
         raise AnchorError("log_answer_invalid", str(result.reason))
-    _write_json(out, anchor)
     return anchor

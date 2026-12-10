@@ -180,7 +180,9 @@ def _attach_receipt_locked(
         raise CloudSealError(
             "execution_mismatch", "report already bound to another execution"
         )
-    _keep_once(report_path.with_name("report.pre-seal.json"), raw)
+    _keep_once(
+        report_path.with_name("report.pre-seal.json"), raw, first=previous is None
+    )
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
     from openadapt_flow.receipt_record import publish_file
@@ -192,28 +194,69 @@ def _attach_receipt_locked(
     return report_path
 
 
-def _keep_once(path: Path, data: bytes) -> None:
+def _keep_once(path: Path, data: bytes, *, first: bool = True) -> None:
     """Write ``data`` (the report bytes read above, never a second open) as
     ``path`` unless it is already there. The bytes are staged and fsynced in
     an owner-only temporary file first and only then linked to ``path``,
     which never replaces an existing file or writes through a link: a crash
-    leaves no backup or a complete one, never an empty one a retry keeps.
-    An empty regular file there (an older attach's interrupted backup) is no
-    report, so it is replaced."""
-    import stat
+    leaves no backup or a complete one.
 
-    from openadapt_flow.receipt_record import held_directory, publish_file
+    On a ``first`` attach ``data`` is still the unattached original, so a
+    backup already there is checked against it: the same bytes are kept; an
+    empty file, a strict prefix of them or anything that is no complete JSON
+    report (an older attach's interrupted backup) is replaced by the whole
+    original, and so is an entry that is no regular file (a link is
+    replaced itself, never written through); another complete report is
+    refused (``backup_mismatch``), neither overwritten nor left as the only
+    backup. On a later attach the first one's backup is kept (an empty one,
+    which holds no report, is replaced)."""
+    from openadapt_flow.receipt_record import publish_file
 
     if publish_file(path, data, overwrite=False):
         return
-    handle = held_directory(path.parent)
-    found = (
-        os.lstat(path)
-        if handle is None
-        else os.stat(path.name, dir_fd=handle, follow_symlinks=False)
+    try:
+        existing: Optional[bytes] = _existing_backup(path)
+    except OSError:
+        existing = None  # a link, FIFO or the like: no backup, never followed
+    if existing == data:
+        return
+    if not first:
+        if existing == b"":
+            publish_file(path, data)
+        return
+    if existing is None:
+        publish_file(path, data)  # replaces the entry itself, never its target
+        return
+    if not existing or data.startswith(existing) or not _complete_report(existing):
+        publish_file(path, data)
+        return
+    raise CloudSealError(
+        "backup_mismatch",
+        f"{path.name} holds another report than the unattached report.json",
     )
-    if stat.S_ISREG(found.st_mode) and found.st_size == 0:
-        publish_file(path, data)  # else the first attach's backup is kept
+
+
+def _existing_backup(path: Path) -> bytes:
+    """The backup at ``path``: a regular file only, read without following a
+    link or blocking, through its sealed set or the run's held handle."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.private_file import read_regular_file
+    from openadapt_flow.receipt_record import held_directory, held_sealed
+
+    if held_sealed(path.parent):
+        return sealed_set.read_bytes(path)
+    handle = held_directory(path.parent)
+    if handle is None:
+        return read_regular_file(path)
+    return read_regular_file(Path(path.name), dir_fd=handle)
+
+
+def _complete_report(raw: bytes) -> bool:
+    """Whether ``raw`` parses as one complete JSON report (an object)."""
+    try:
+        return isinstance(json.loads(raw.decode("utf-8")), dict)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
 
 
 def attach_from_cloud(
