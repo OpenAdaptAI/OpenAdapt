@@ -1936,7 +1936,10 @@ def side_lock(path: Path | str, purpose: str) -> Iterator[None]:
     from openadapt_flow.sealed_maintenance import file_lock, named_lock, run_lock_path
 
     name = f"side:{purpose}:".encode("ascii") + _physical_identity(path)
-    with named_lock(name), file_lock(run_lock_path(path, purpose)):
+    # The run lock's path first: a set it refuses (a volume root) refuses
+    # before any lock file is made.
+    lock_path = run_lock_path(path, purpose)
+    with named_lock(name), file_lock(lock_path):
         yield
 
 

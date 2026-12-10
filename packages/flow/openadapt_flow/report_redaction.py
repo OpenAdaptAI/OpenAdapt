@@ -631,8 +631,11 @@ def _redact_locked(
         raise RedactRunError(
             "the run directory is encrypted at rest; redact it where it is decrypted"
         )
+    from openadapt_flow.offline_seal import anchor_present
+
     for anchor in _ANCHOR_FILES:
-        if _present(run, anchor):
+        # On disk, or recorded by a sealed index though a restore dropped it.
+        if _present(run, anchor) or anchor_present(run / anchor):
             raise RedactRunError(
                 f"{anchor} anchors a signature over the original report in a "
                 "public log; redacting now would leave that entry naming a "

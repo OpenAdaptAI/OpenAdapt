@@ -2220,13 +2220,14 @@ class Replayer(
                 report_sha256 = self._durable_continuation_guard.prepare_terminal(
                     candidate
                 )
-                from openadapt_flow.receipt_record import publish_resumed_report
-
-                # Installed, then the pause consumed, in one receipt-lock hold.
-                publish_resumed_report(run_dir, candidate, durable_run.complete)
-                from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
-
-                CheckpointStore._fsync_directory(run_dir)
+                # Installed, then the pause consumed, in one receipt-lock hold
+                # bound to this attempt and the exact candidate prepared.
+                self._durable_continuation_guard.publish_terminal(
+                    run_dir,
+                    candidate,
+                    durable_run.complete,
+                    report_sha256=report_sha256,
+                )
                 self._durable_continuation_guard.completed(report_sha256=report_sha256)
                 # Do not project before ``completed``. A crash or authority
                 # failure between projection and durable completion would make
@@ -2243,10 +2244,9 @@ class Replayer(
                         run_dir,
                         exc,
                     )
-                    corrected = finalized.save(run_dir)
                     self._durable_continuation_guard.correct_terminal_projection_failure(
                         original_report_sha256=report_sha256,
-                        corrected_report_path=corrected,
+                        corrected_report_json=finalized.report_bytes(),
                     )
                 else:
                     self._durable_continuation_guard.settle_terminal_projection(

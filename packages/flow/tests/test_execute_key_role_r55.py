@@ -123,7 +123,13 @@ def test_a_failed_terminal_commit_leaves_the_run_unsigned(tmp_path, home):
     candidate = resumed.save(run, filename=receipt_record.TERMINAL_CANDIDATE)
     store.clear_pending()  # the admitted pause is missing at completion
     with pytest.raises(StateDiverged, match="disappeared"):
-        receipt_record.publish_resumed_report(run, candidate, _durable(run, admitted))
+        receipt_record.publish_resumed_report(
+            run,
+            candidate,
+            _durable(run, admitted),
+            attempt="a1",
+            report_sha256=receipt_record._sha256_tag(candidate.read_bytes()),
+        )
     # Promotion installed report.json and removed the candidate, yet the
     # commit failed: the barrier still refuses every signer.
     assert not candidate.exists()
@@ -138,12 +144,14 @@ def test_an_encrypted_settlement_barrier_refuses(tmp_path, home, encrypted):
     sealed_set.write_bytes(run / receipt_record.SETTLEMENT_BARRIER, b"{}\n")
     assert _refusals(run, home) == ("settlement_pending", "settlement_pending")
     with pytest.raises(receipt_record.ReceiptRecordError, match="settlement_mismatch"):
-        receipt_record.settle_resumed_report(run, report_sha256=digest)  # names none
+        receipt_record.settle_resumed_report(run, report_sha256=digest, attempt="a1")
     with receipt_record.receipt_lock(run) as pinned:
-        barrier = receipt_record._barrier(pinned, None, digest)
+        barrier = receipt_record._barrier(pinned, "a1", digest)
         receipt_record.publish_file(pinned / receipt_record.SETTLEMENT_BARRIER, barrier)
     assert _refusals(run, home) == ("settlement_pending", "settlement_pending")
-    receipt_record.settle_resumed_report(run, report_sha256=digest)
+    with pytest.raises(receipt_record.ReceiptRecordError, match="settlement_mismatch"):
+        receipt_record.settle_resumed_report(run, report_sha256=digest, attempt="a2")
+    receipt_record.settle_resumed_report(run, report_sha256=digest, attempt="a1")
     assert not sealed_set.is_file(run / receipt_record.SETTLEMENT_BARRIER)
 
 
@@ -392,7 +400,13 @@ def test_a_resume_never_completes_in_a_replacement(tmp_path, monkeypatch):
 
     monkeypatch.setattr(receipt_record, "promote_report", promote_then_replaced)
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
-        receipt_record.publish_resumed_report(run, candidate, complete)
+        receipt_record.publish_resumed_report(
+            run,
+            candidate,
+            complete,
+            attempt="a1",
+            report_sha256=receipt_record._sha256_tag(candidate.read_bytes()),
+        )
     monkeypatch.undo()
     assert refused.value.code == "run_replaced"
     assert _status(run) == "continuing"  # the replacement's pause: kept

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -710,9 +710,13 @@ class ContinuationCoordinator:
         token: ContinuationToken,
         *,
         original_report_sha256: str,
-        corrected_report_path: Path,
+        corrected_report_json: bytes,
     ) -> str:
-        """Bind the one allowed fail-closed terminal report correction."""
+        """Save and bind the one allowed fail-closed terminal report
+        correction, ``corrected_report_json``: these exact bytes are written
+        as ``report.json`` and their digest is what is bound and settled,
+        never a re-read of the file (a report saved over it meanwhile, even
+        one newline apart, refuses with ``settlement_mismatch``)."""
 
         # Validate the owner before the external mutation. The local lease is
         # the continuation capability and must still name this exact attempt.
@@ -720,29 +724,26 @@ class ContinuationCoordinator:
             record = self._validate_owned(token)
             if record.phase != "completed":
                 raise ContinuationBusy("the local continuation is not completed")
-        try:
-            from openadapt_flow import sealed_set
-
-            corrected_report_json = sealed_set.read_bytes(corrected_report_path)
-        except OSError as exc:
-            raise ContinuationBusy(
-                "the corrected terminal report is unavailable"
-            ) from exc
         manifest = self.store.read_manifest()
         if manifest is None:
             raise ContinuationBusy(
                 "the durable manifest disappeared after terminal completion"
             )
-        corrected_report_sha256 = (
-            "sha256:" + hashlib.sha256(corrected_report_json).hexdigest()
-        )
         from openadapt_flow.receipt_record import (
             rebind_settlement,
+            save_report_bytes,
             settle_resumed_report,
         )
 
-        # The barrier follows the correction (report.json must be it now)
-        # before the correction is bound; it is lowered only for it.
+        save_report_bytes(
+            self.run_dir, self.run_dir / "report.json", corrected_report_json
+        )
+        corrected_report_sha256 = (
+            "sha256:" + hashlib.sha256(corrected_report_json).hexdigest()
+        )
+        # The barrier follows the correction (report.json must be these
+        # bytes now) before the correction is bound; it is lowered only for
+        # them.
         rebind_settlement(
             self.run_dir,
             attempt=token.attempt_id,
@@ -856,6 +857,29 @@ class ContinuationGuard:
     def prepare_terminal(self, report_path: Path) -> str:
         return self.coordinator.prepare_terminal(self.token, report_path)
 
+    def publish_terminal(
+        self,
+        run_dir: Path,
+        candidate: Path,
+        complete: Callable[[Path], None],
+        *,
+        report_sha256: str,
+    ) -> None:
+        """Install the prepared ``candidate`` and consume the pause in one
+        receipt-lock hold (``publish_resumed_report``), its barrier naming
+        this attempt and the digest ``prepare_terminal`` fenced from its
+        first byte; then fsync the run directory."""
+        from openadapt_flow.receipt_record import publish_resumed_report
+
+        publish_resumed_report(
+            run_dir,
+            candidate,
+            complete,
+            attempt=self.token.attempt_id,
+            report_sha256=report_sha256,
+        )
+        CheckpointStore._fsync_directory(run_dir)  # noqa: SLF001
+
     def completed(self, *, report_sha256: str) -> None:
         self.coordinator.completed(
             self.token,
@@ -872,10 +896,10 @@ class ContinuationGuard:
         self,
         *,
         original_report_sha256: str,
-        corrected_report_path: Path,
+        corrected_report_json: bytes,
     ) -> str:
         return self.coordinator.correct_terminal_projection_failure(
             self.token,
             original_report_sha256=original_report_sha256,
-            corrected_report_path=corrected_report_path,
+            corrected_report_json=corrected_report_json,
         )

@@ -137,8 +137,8 @@ def test_a_sealed_dir_swapped_in_while_locking_refuses(
     original = receipt_record._take_receipt_lock
 
     @contextlib.contextmanager
-    def take(path: Path, sealed: bool):  # type: ignore[no-untyped-def]
-        with original(path, sealed):
+    def take(path: Path, sealed: bool, *rest):  # type: ignore[no-untyped-def]
+        with original(path, sealed, *rest):
             os.rename(run, tmp_path / "run-moved")
             os.rename(source, run)
             yield
@@ -155,7 +155,7 @@ def test_a_sealed_dir_swapped_in_while_locking_refuses(
 # 2. P1: the settlement barrier is lowered only for the report it names.
 
 
-def _published(run: Path, *, attempt=None):  # type: ignore[no-untyped-def]
+def _published(run: Path, *, attempt="a1"):  # type: ignore[no-untyped-def]
     """A durable resume's terminal report installed with its barrier raised
     and its pause consumed; give the installed report's digest."""
     from openadapt_flow.ir import RunReport
@@ -166,7 +166,11 @@ def _published(run: Path, *, attempt=None):  # type: ignore[no-untyped-def]
     candidate = resumed.save(run, filename=receipt_record.TERMINAL_CANDIDATE)
     digest = _tag(candidate.read_bytes())
     receipt_record.publish_resumed_report(
-        run, candidate, lambda _pinned: store.clear_pending(), attempt=attempt
+        run,
+        candidate,
+        lambda _pinned: store.clear_pending(),
+        attempt=attempt,
+        report_sha256=digest,
     )
     return digest
 
@@ -180,7 +184,7 @@ def test_a_report_saved_before_settlement_keeps_the_barrier(tmp_path, home):
     found = os.stat(run)
     assert barrier == {
         "run": [found.st_dev, found.st_ino],
-        "attempt": None,
+        "attempt": "a1",
         "report_sha256": settled,
     }
     # A concurrent save writes report B between promotion and settlement.
@@ -188,7 +192,9 @@ def test_a_report_saved_before_settlement_keeps_the_barrier(tmp_path, home):
     other = _tag((run / "report.json").read_bytes())
     for digest in (settled, other):
         with pytest.raises(receipt_record.ReceiptRecordError) as refused:
-            receipt_record.settle_resumed_report(run, report_sha256=digest)
+            receipt_record.settle_resumed_report(
+                run, report_sha256=digest, attempt="a1"
+            )
         assert refused.value.code == "settlement_mismatch"
     assert (run / receipt_record.SETTLEMENT_BARRIER).exists()
     assert _refusals(run, home) == ("settlement_pending", "settlement_pending")

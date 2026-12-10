@@ -218,9 +218,7 @@ def test_the_replayer_promotes_through_the_locked_helper():
 
     source = inspect.getsource(replayer)
     # R54: installed and the pause consumed in one receipt-lock hold.
-    assert "publish_resumed_report(run_dir, candidate, durable_run.complete)" in (
-        source
-    )
+    assert "publish_terminal(\n" in source.split("prepare_terminal(")[1][:400]
     assert 'os.replace(candidate, run_dir / "report.json")' not in source
 
 

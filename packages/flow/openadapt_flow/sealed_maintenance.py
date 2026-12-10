@@ -16,7 +16,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
 from openadapt_flow.private_file import open_binary
 
@@ -109,17 +109,33 @@ def named_lock(name: bytes, *, wait_s: float = 10.0) -> Iterator[float]:
 
 
 @contextmanager
-def file_lock(path: Path, *, wait_s: float = 10.0) -> Iterator[float]:
+def file_lock(
+    path: Path, *, wait_s: float = 10.0, dir_fd: Optional[int] = None
+) -> Iterator[float]:
     """The kernel-released lock on the file ``path`` (made if missing, never
     through a symlink, one link only); gives the wait's deadline.
     ``mutation_lock_busy`` once ``wait_s`` has passed. A file that can't be
-    made or opened (``EACCES``) raises its ``OSError``."""
+    made or opened (``EACCES``) raises its ``OSError``. With ``dir_fd`` (an
+    open handle on ``path``'s directory) the file is made and checked
+    through that handle, never by ``path``: a directory put at its name
+    meanwhile never gets a lock file."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = open_binary(path, flags, 0o600)
+    name: Path | str = path if dir_fd is None else path.name
+    descriptor = open_binary(name, flags, 0o600, dir_fd=dir_fd)
     acquired = False
+
+    def lstat() -> os.stat_result:
+        if dir_fd is None:
+            return path.lstat()
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.is_symlink():
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or stat.S_ISLNK(lstat().st_mode)
+        ):
             raise MaintenanceError("unsafe_mutation_lock")
         if os.name == "nt" and info.st_size == 0:
             os.write(descriptor, b"0")
@@ -142,7 +158,7 @@ def file_lock(path: Path, *, wait_s: float = 10.0) -> Iterator[float]:
                 if time.monotonic() >= deadline:
                     raise MaintenanceError("mutation_lock_busy") from exc
                 time.sleep(0.02)
-        current = path.lstat()
+        current = lstat()
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise MaintenanceError("mutation_lock_replaced")
         yield deadline

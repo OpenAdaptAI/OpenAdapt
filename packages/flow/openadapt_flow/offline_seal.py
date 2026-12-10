@@ -375,6 +375,20 @@ def _legacy_marker_present(marker: Path) -> bool:
     return True
 
 
+def anchor_present(path: Path) -> bool:
+    """Whether a public-log anchor is at ``path``: anything on disk there (a
+    FIFO, a link, a directory, a file this reader can't open), a file of its
+    sealed set, or a name the set's authenticated index records though it is
+    gone (a partial restore that dropped it). Only an anchor absent from all
+    of them is none; a set that can't be opened counts as one."""
+    from openadapt_flow import sealed_set
+
+    try:
+        return _on_disk(path) or recorded_in_index(path) or sealed_set.exists(path)
+    except (ManifestUnreadable, OSError, sealed_set.SealedSetError):
+        return True
+
+
 def recorded_in_index(path: Path) -> bool:
     """Whether the authenticated index of the sealed set ``path`` lies in
     lists it, there or not: a partial restore can drop a file the index still
@@ -821,10 +835,15 @@ def _seal_locked(
             raise LocalSealError(
                 "already_sealed", "seal.json names another authorization"
             )
-        from openadapt_flow import sealed_set
+        from openadapt_flow.receipt_record import RECEIPT_FILE
         from openadapt_flow.seal_anchor import anchor_path
 
-        if sealed_set.exists(anchor_path(seal_path)):  # inside an encrypted set
+        # On disk, in the set, or recorded by its index though dropped by a
+        # partial restore: either anchor makes the run public.
+        if any(
+            anchor_present(anchor_path(run_dir / name))
+            for name in (SEAL_FILE, RECEIPT_FILE)
+        ):
             raise LocalSealError(
                 "already_anchored", "an anchored Seal is public and is never replaced"
             )
