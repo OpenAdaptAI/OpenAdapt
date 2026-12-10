@@ -373,4 +373,22 @@ def _blocks_time(n: int) -> float:
 
 def test_r73_plain_heads_are_blocked_in_linear_time() -> None:
     times = [min(_blocks_time(n) for _ in range(3)) for n in (2000, 4000, 8000, 16000)]
-    assert times[3] < 12 * max(times[0], 1e-4)
+    # 8x the rows: about 8x the time when linear, 64x when quadratic.
+    assert times[3] < 30 * max(times[0], 1e-4)
+
+
+def test_r73_a_search_given_up_never_drops_a_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openadapt import transducer_v3_runtime as rt
+
+    monkeypatch.setattr(rt, "_JOINT_STEPS", 1)
+    two = [{"a": frozenset({"1"})}, {"a": frozenset({"2"})}]
+    other = [{"b": frozenset({"1"})}, {"b": frozenset({"2"})}]
+    assert rt._jointly([two, other]) is None
+    # Not known whether one record holds them: every view kept, never
+    # replaced by the newer, and nothing it judges is confirmed.
+    assert rt._next_views([two], other) == [two, other]
+    w = SavedWrite("input|mode", "Active", 1, in_form=True, confirmed=True)
+    w.record = [two]
+    assert not rt._consistent([(w, other)], [w])

@@ -1670,12 +1670,13 @@ def _on_one_record(
     text: str,
     writes: Sequence[SavedWrite],
     salt: str,
+    scoped: Callable[[SavedWrite], bool] = lambda _w: True,
 ) -> list[tuple[SavedWrite, list[_Ids]]] | None:
     """Each write of ``reads``, with the record identity (:func:`
     _record_ids_of`, under ``salt``) of each record of ``text`` that reads
     back every one of them (:func:`_one_record`), and each saved write
-    shown again there with those of them it shows on (:func:`_on_records`),
-    else ``None``: every write stands on one record, as one screen showing
+    shown again there, of a commit the text is ``scoped`` to, with those of
+    them it shows on (:func:`_on_records`), else ``None``: every write stands on one record, as one screen showing
     ``Mode`` on one row and ``Zone`` on another never makes it, and of two
     rows showing ``Zone`` the one ``Mode`` may be on confirms it, whichever
     comes first."""
@@ -1685,7 +1686,8 @@ def _on_one_record(
         places = [0]
     else:
         places = _one_record(reads, records, text, standing)
-    return _on_records([(w, sib, places) for w, sib in reads], records, writes, salt)
+    group = [(w, sib, places) for w, sib in reads]
+    return _on_records(group, records, writes, salt, scoped)
 
 
 def _on_records(
@@ -1693,12 +1695,14 @@ def _on_records(
     records: Sequence[str],
     writes: Sequence[SavedWrite],
     salt: str,
+    scoped: Callable[[SavedWrite], bool] = lambda _w: True,
 ) -> list[tuple[SavedWrite, list[_Ids]]] | None:
     """Each write of ``group``, shown on ``records`` at the places it holds
     (by its siblings' labels), with the record identity of each of them
     every one of ``group`` is shown on and every saved write may stand on
     with them (:func:`_consistent`), and each write confirmed or read back
-    before that one of them shows again (its own field, :func:`
+    before, of a commit the text is ``scoped`` to, that one of them shows
+    again (its own field, :func:`
     _read_back_own`) with those of them it shows on; else ``None``, when
     none is left: one screen shows the writes of ``group`` on one record
     (``Mode`` on ``A`` and ``Zone`` on ``B`` are on none), and no record of
@@ -1707,7 +1711,7 @@ def _on_records(
     again = [
         (w, sib)
         for w, sib in _standing(writes)
-        if id(w) not in mine and (w.confirmed or w.read_back)
+        if id(w) not in mine and (w.confirmed or w.read_back) and scoped(w)
     ]
     common = set.intersection(*(set(at) for _w, _sib, at in group))
     ids: dict[int, _Ids] = {}
@@ -1807,13 +1811,14 @@ _JOINT_STEPS = 4096
 _ALTERNATIVES = 64
 
 
-def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool:
+def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool | None:
     """One record identity may be one candidate of every view of ``views``
     at once (:func:`_meet`): ``Mode`` on ``(A, X)`` or ``(B, Y)``, ``Zone``
     on ``Y`` and ``Flag`` on ``A`` never are, whatever two of them are. A
     view of one candidate pins it first; each other view keeps the
     candidates those allow, and they are tried one after another, at most
-    :data:`_JOINT_STEPS` of them: past that, none is (fail closed)."""
+    :data:`_JOINT_STEPS` of them: past that, ``None``, not known, which no
+    reader takes as one (fail closed)."""
     base: _Ids | None = {}
     many: dict[tuple[Any, ...], list[_Ids]] = {}
     for view in views:
@@ -1842,7 +1847,7 @@ def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool:
         for c in left[at]:
             steps += 1
             if steps > _JOINT_STEPS:
-                return False
+                return None
             both = _meet(merged, c)
             if both is not None:
                 stack.append((at + 1, both))
@@ -1860,13 +1865,17 @@ def _next_views(
     multiplied out across views; else, shown on a record none of them may
     be (``ID: A`` then ``ID: B``), either: the records the views name and
     ``seen``, as one view, or ``seen`` alone when those are more than
-    :data:`_ALTERNATIVES`."""
+    :data:`_ALTERNATIVES`. When which is not known (:func:`_jointly` gave
+    up), one view more: no view it had is ever dropped."""
     new = _distinct(seen)
     if not new:
         return [list(v) for v in views]
     if not views:
         return [new]
-    if _jointly([*views, new]):
+    joint = _jointly([*views, new])
+    if joint is None:
+        return [*[list(v) for v in views], new]
+    if joint:
         for i, view in enumerate(views):
             both = _distinct(
                 m for c in view for d in new if (m := _meet(c, d)) is not None
@@ -1902,7 +1911,7 @@ def _consistent(
     ]
     for w, seen in group:
         views += _next_views(w.record, seen)
-    return _jointly(views)
+    return _jointly(views) is True
 
 
 def _control_ids(
@@ -1910,6 +1919,7 @@ def _control_ids(
     text: str,
     writes: Sequence[SavedWrite],
     salt: str,
+    scoped: Callable[[SavedWrite], bool] = lambda _w: True,
 ) -> list[tuple[SavedWrite, list[_Ids]]] | None:
     """Each write of ``group``, its reopened control showing its value,
     with the record identity of each record of ``text`` it may be on
@@ -1929,7 +1939,7 @@ def _control_ids(
         else:
             showing = list(range(len(records)))
         places.append((w, sib, showing))
-    return _on_records(places, records, writes, salt)
+    return _on_records(places, records, writes, salt, scoped)
 
 
 def _restored_records(
@@ -5009,7 +5019,11 @@ class TransducerV3Hooks:
                 # A screen that omits it does not unconfirm it; one showing
                 # it again shows one more record it may be on, judged with
                 # the writes it confirms (:func:`_on_records`).
-                if shown and controls:
+                if (
+                    shown
+                    and controls
+                    and self.owner._scope_names(state, back, w.commit_index)
+                ):
                     by_control.append((w, siblings))
                 continue
             elif not self.owner._scope_names(state, back, w.commit_index):
@@ -5034,12 +5048,20 @@ class TransducerV3Hooks:
                 # save (a no-op re-save) still reads as saved here; repeats are
                 # the duplicate checks' job, not this one's.
                 by_text.append((w, siblings))
+
         # Every write its reopened control shows, then every one its text
         # alone shows, on one record of it, never one record's ``Mode`` and
         # another's ``Zone``, and one every other write may be on with them
         # (:func:`_control_ids`, :func:`_on_one_record`).
+        def scoped(o: SavedWrite) -> bool:
+            return self.owner._scope_names(state, back, o.commit_index)
+
         for group, on in ((by_control, _control_ids), (by_text, _on_one_record)):
-            got = on(group, raw_text, ep.writes, ep.record_salt) if group else None
+            got = (
+                on(group, raw_text, ep.writes, ep.record_salt, scoped)
+                if group
+                else None
+            )
             mine = {id(w) for w, _siblings in group}
             for w, seen in got or ():
                 w.confirmed = w.confirmed or id(w) in mine
@@ -5183,7 +5205,11 @@ class TransducerV3Hooks:
         # Read back on one JSON record of it, every one, or none is
         # (:func:`_one_record`), as :meth:`mark_read_back` reads them.
         salt = self.ep(state).record_salt
-        if reads and _on_one_record(reads, readback_text, writes, salt) is not None:
+
+        def scoped(w: SavedWrite) -> bool:
+            return commit_ids is None or w.commit_index in commit_ids
+
+        if reads and _on_one_record(reads, readback_text, writes, salt, scoped):
             read = {id(w) for w, _siblings in reads}
             unseen = [w for w in unseen if id(w) not in read]
         return unknown + unseen
@@ -5263,7 +5289,13 @@ class TransducerV3Hooks:
         # longer contradicted; every write on one JSON record of it, never
         # each on its own (:func:`_one_record`).
         got = (
-            _on_one_record(reads, readback_text, ep.writes, ep.record_salt)
+            _on_one_record(
+                reads,
+                readback_text,
+                ep.writes,
+                ep.record_salt,
+                lambda o: commit_ids is None or o.commit_index in commit_ids,
+            )
             if reads
             else None
         )
