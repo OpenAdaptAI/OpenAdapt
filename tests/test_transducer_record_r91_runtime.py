@@ -31,6 +31,7 @@ from test_transducer_record_r78 import _rewrite, _walk
 from test_transducer_record_r80 import _ratios
 from test_transducer_record_r87_runtime import _two_commits
 from test_transducer_record_r89_runtime import TWO, _saved
+from test_transducer_record_r90_runtime import _writes
 
 from openadapt import transducer_v3_runtime as rt
 from openadapt.simplex_transducer import (
@@ -62,6 +63,7 @@ def _summary(**members: Any) -> Any:
         _summary(executed_seq=-1),
         _summary(type=None),
         _summary(raw_action=None),
+        _writes(lambda w: {**w, "executed_seq": -1}),
     ],
     ids=[
         "ambiguous-null",
@@ -76,6 +78,7 @@ def _summary(**members: Any) -> Any:
         "seq-negative",
         "type-null",
         "raw-action-null",
+        "write-seq-negative",
     ],
 )
 def test_r91_a_summary_member_in_no_shape_never_verifies_cold(
