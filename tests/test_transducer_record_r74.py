@@ -151,18 +151,17 @@ def test_r74_an_unindented_history_row_gives_no_candidate(
 
 
 def test_r74_a_wrapped_identity_keeps_its_path() -> None:
+    # An envelope's identity is keyed apart from its record's (R76).
     assert record_ids('{"Ref":"Beta","ID":"B","record":{"ID":"A"}}') == {
-        "ref": frozenset({"Beta"}),
-        "id": frozenset({"B"}),
+        "@envelope.ref": frozenset({"Beta"}),
+        "@envelope.id": frozenset({"B"}),
         "record.id": frozenset({"A"}),
         "@primary.id": frozenset({"A"}),
-        "@primary.ref": frozenset({"Beta"}),
     }
     assert record_ids('{"Ref":"Beta","record":{"ID":"B"}}') == {
-        "ref": frozenset({"Beta"}),
+        "@envelope.ref": frozenset({"Beta"}),
         "record.id": frozenset({"B"}),
         "@primary.id": frozenset({"B"}),
-        "@primary.ref": frozenset({"Beta"}),
     }
 
 

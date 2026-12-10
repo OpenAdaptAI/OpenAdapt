@@ -77,9 +77,10 @@ def _views(
 def test_r75_a_json_record_names_its_own_identity() -> None:
     assert record_ids('{"a":{"ID":"A","Mode":"Active"}}')["@primary.id"] == {"A"}
     envelope = record_ids('{"Ref":"Beta","ID":"B","record":{"ID":"A","Mode":"X"}}')
-    assert envelope["id"] == {"B"} and envelope["record.id"] == {"A"}
-    assert envelope["@primary.id"] == {"A"}
-    assert record_ids('{"ID":"A","Owner":{"ID":"S"}}')["@primary.id"] == {"A"}
+    assert envelope["@envelope.id"] == {"B"} and envelope["record.id"] == {"A"}
+    assert envelope["@primary.id"] == {"A"} and "id" not in envelope
+    owner = current_records('{"ID":"A","Owner":{"ID":"S"}}')
+    assert [record_ids(t)["@primary.id"] for t in owner] == [{"A"}, {"S"}]
     assert record_ids('{"Ref":"Beta","record":{"ID":"A"}}')["@primary.id"] == {"A"}
     assert record_ids("ID: B | Ref: Beta")["@primary.id"] == {"B"}
 

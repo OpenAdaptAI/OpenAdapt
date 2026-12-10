@@ -172,11 +172,11 @@ def test_r73_a_history_record_gives_no_candidate(second: str, verified: bool) ->
 def test_r73_a_repeated_outer_key_never_moves_another_key() -> None:
     a = '{"Ref":"Beta","record":{"Ref":"Beta","ID":"A","Mode":"Active"}}'
     assert record_ids(a)["record.id"] == frozenset({"A"})
-    assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
-        "id": frozenset({"A"}),
-        "owner.id": frozenset({"S"}),
-        "@primary.id": frozenset({"A"}),
-    }
+    # A sub-entity is a record of its own (R76), never a key of its parent's.
+    assert [record_ids(t) for t in json_records('{"ID":"A","Owner":{"ID":"S"}}')] == [
+        {"id": frozenset({"A"}), "@primary.id": frozenset({"A"})},
+        {"owner.id": frozenset({"S"}), "@primary.id": frozenset({"S"})},
+    ]
 
 
 @pytest.mark.parametrize(("second", "verified"), [("B", False), ("A", True)])

@@ -168,17 +168,17 @@ def test_r72_a_partial_read_back_joins_each_candidate() -> None:
 
 
 def test_r72_a_wrapper_beside_metadata_keeps_the_record_s_id() -> None:
+    # The envelope's Ref is keyed apart from the record's own (R76).
     assert record_ids('{"Ref":"Beta","record":{"ID":"A","Mode":"Active"}}') == {
         "record.id": frozenset({"A"}),
-        "ref": frozenset({"Beta"}),
-        "@primary.id": frozenset({"A"}),
-        "@primary.ref": frozenset({"Beta"}),
-    }
-    assert record_ids('{"ID":"A","Owner":{"ID":"S"}}') == {
-        "id": frozenset({"A"}),
-        "owner.id": frozenset({"S"}),
+        "@envelope.ref": frozenset({"Beta"}),
         "@primary.id": frozenset({"A"}),
     }
+    # A sub-entity is a record of its own (R76), never a key of its parent's.
+    assert [record_ids(t) for t in json_records('{"ID":"A","Owner":{"ID":"S"}}')] == [
+        {"id": frozenset({"A"}), "@primary.id": frozenset({"A"})},
+        {"owner.id": frozenset({"S"}), "@primary.id": frozenset({"S"})},
+    ]
 
 
 @pytest.mark.parametrize(("second", "verified"), [("B", False), ("A", True)])

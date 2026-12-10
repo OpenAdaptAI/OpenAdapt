@@ -329,16 +329,32 @@ def _utc_now_iso() -> str:
 _LEGACY_REOPENED = "reopened_fields"
 
 
+def _case_key(ch: str) -> str:
+    """``ch`` as every character it is in some case reads (:func:`_casefold_spans`):
+    its uppercase's lowercase, folded, when each is one character (``ı``,
+    ``I`` and ``i`` all ``i``; ``ς``, ``σ`` and ``Σ`` all ``σ``), else its
+    case folding (``ß`` is ``ss``). Two characters equal, or equal lowered,
+    uppercased or folded, always read the same: no pattern is compiled to
+    match them in any case."""
+    up = ch.upper()
+    if len(up) == 1:
+        low = up.lower()
+        if len(low) == 1:
+            return low.casefold()
+    return ch.casefold()
+
+
 def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
     """``(start, end)`` of each whole-character span of ``text`` that is
-    ``secret`` by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
-    ``STRASSE9`` for ``Straße9``), left to right, overlapping ones too
-    (``aba`` twice in ``ababa``)."""
-    want = secret.casefold()
+    ``secret`` in any case, each character by :func:`_case_key`
+    (``SYNTHΣ9`` for ``Synthσ9``, ``STRASSE9`` for ``Straße9``, ``Iıdemo9``
+    for ``ııdemo9``), left to right, overlapping ones too (``aba`` twice in
+    ``ababa``)."""
+    want = "".join(_case_key(ch) for ch in secret)
     if not want:
         return []
     if text.isascii():
-        # Each character folds to one, its lowercase: positions are kept.
+        # Each character keys to one, its lowercase: positions are kept.
         hay, found = text.lower(), []
         at = hay.find(want)
         while at != -1:
@@ -350,7 +366,7 @@ def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
     folded: list[str] = []
     pos = 0
     for i, ch in enumerate(text):
-        f = ch.casefold()
+        f = _case_key(ch)
         starts[pos] = i
         pos += len(f)
         ends[pos] = i + 1
@@ -1623,17 +1639,18 @@ class OpaqueCredentialVault:
             ]
         )
         for key_name, secret in items:
-            # In any case: a screen may show a secret upper- or lowercased,
-            # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
-            # ``STRASSE9`` for ``Straße9``), or as its upper or lower case
-            # does (``SYNTHI9`` for ``Synthı9``, whose ``ı`` folds to itself).
-            # Every occurrence, overlapping ones too (``aba`` twice in
-            # ``ababa``): their union is redacted below. Found by plain
-            # string search alone, never a pattern compiled of the secret,
-            # which :mod:`re` would keep in its cache after the vault is gone.
+            # In any case, each character on its own: a screen may show a
+            # secret upper- or lowercased, by Unicode case folding
+            # (``SYNTHΣ9`` for ``Synthσ9``, ``STRASSE9`` for ``Straße9``),
+            # or as its upper or lower case does, one character in another
+            # case than the rest (``Iıdemo9`` for ``ııdemo9``):
+            # :func:`_case_key`. Every occurrence, overlapping ones too
+            # (``aba`` twice in ``ababa``): their union is redacted below.
+            # Found by plain string search alone, never a pattern compiled
+            # of the secret, which :mod:`re` would keep in its cache after
+            # the vault is gone.
             handle = f"{self.HANDLE_PREFIX}{key_name}"
-            for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
-                spans += [(a, b, handle) for a, b in _casefold_spans(value, form)]
+            spans += [(a, b, handle) for a, b in _casefold_spans(value, secret)]
         # A secret reaching into or past a handle (``vault://k`` then
         # ``XYZ`` of the secret ``kXYZ``) keeps the handle whole and is
         # redacted outside it: none of its characters is left behind.

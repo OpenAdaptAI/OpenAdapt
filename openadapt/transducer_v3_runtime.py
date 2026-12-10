@@ -1088,7 +1088,9 @@ def _sibling_labels(w: SavedWrite, writes: Sequence[SavedWrite]) -> set[str]:
 _TEXT = "\x00text"
 
 #: The value a field restored from the WAL shows: the WAL logs that it showed
-#: another value than the one to write, never which.
+#: another value than the one to write, never which, but for a salted digest
+#: of it after this (:meth:`TransducerV3Hooks.contradiction_markers`), so two
+#: values that differed restore as two markers, never one echoing the other.
 _CONTRADICTED = "\x00contradicted"
 
 
@@ -1404,16 +1406,59 @@ def _with_echoes_gone(
     (``Mode: Active`` on ``C``'s row), never one left to stand for a record
     the screen named apart."""
     left = {id(f) for f in kept}
-    gone = {
-        (_unit_label(f[0]), _norm_text(f[2]), f[3])
-        for f in before
-        if f[1] == _TEXT and id(f) not in left
-    }
+    gone: dict[tuple[str, int], list[str]] = {}
+    for f in before:
+        if f[1] == _TEXT and id(f) not in left:
+            gone.setdefault((_unit_label(f[0]), f[3]), []).append(f[2])
     return [
         f
         for f in kept
-        if f[1] == _TEXT or (_unit_label(f[0]), _norm_text(f[2]), f[3]) not in gone
+        if f[1] == _TEXT
+        or not any(
+            _echoes(f[2], said, f[0])
+            for said in gone.get((_unit_label(f[0]), f[3]), ())
+        )
     ]
+
+
+def _echoes(shown: str, said: str, label: str = "") -> bool:
+    """A control showing ``shown`` says what the record's text ``said`` in
+    its view, as a write's value is compared with what is shown
+    (:func:`_value_is`): ``https://x.test/path`` never echoes
+    ``https://x.test/Path``, a URL's path in its own case. A value restored
+    from the WAL (:data:`_CONTRADICTED`, with its digest) echoes only the
+    same one: two values that differed never do."""
+    if shown.startswith(_CONTRADICTED) or said.startswith(_CONTRADICTED):
+        return shown == said
+    return _value_is(shown, said, label)
+
+
+def _echo_digest(ep: V3EpisodeState, label: str, place: str, v: str, view: int) -> str:
+    """``v``, shown at ``place`` under ``label`` in ``view``, as the WAL logs
+    it (:meth:`TransducerV3Hooks.contradiction_markers`): a digest salted
+    with the episode's salt (:func:`_identity_digest`), never the value. A
+    control's value is digested as the text it echoes in its view reads
+    (:func:`_echoes`), so a restart's markers echo exactly where the values
+    did."""
+    if place != _TEXT:
+        v = next(
+            (
+                f[2]
+                for f in ep.reopened_fields
+                if f[1] == _TEXT
+                and f[3] == view
+                and _unit_label(f[0]) == label
+                and _echoes(v, f[2], f[0])
+            ),
+            v,
+        )
+    return _identity_digest(ep.record_salt, _CONTRADICTED, _squash(v))
+
+
+def _restored_view(view: Any) -> int:
+    """A view a WAL logged, as a restart keeps it: below ``0``, where no view
+    this process shows (``1`` on) nor a WAL with none logged (``0``) is."""
+    return -1 - abs(_int(view))
 
 
 def _newly_shown(
@@ -1740,11 +1785,15 @@ def _on_records(
     common = set.intersection(*(set(at) for _w, _sib, at in group))
     ids: dict[int, _Ids] = {}
     shown: dict[int, list[SavedWrite]] = {}
+    # Every earlier view, read once for the whole call (:class:`_Views`):
+    # each record is met only with the candidates sharing its identity,
+    # never every one again, so many rows are judged in linear time.
+    memo = _Views()
     for i in sorted(common):
         ids[i] = _record_ids_of(records[i], writes, salt)
         shown[i] = [w for w, sib in again if _read_back_own(w, records[i], sib)]
         here = [(w, [ids[i]]) for w in [*(g[0] for g in group), *shown[i]]]
-        if not _consistent(here, writes):
+        if not _consistent(here, writes, memo):
             del ids[i]
     if not ids:
         return None
@@ -1755,7 +1804,7 @@ def _on_records(
         for w, _sib in again
         if any(w in shown[i] for i in ids)
     ]
-    return out if _consistent(out, writes) else None
+    return out if _consistent(out, writes, memo) else None
 
 
 #: Parts what a record identity digest is of from any other SHA-256 digest.
@@ -1835,14 +1884,20 @@ _JOINT_STEPS = 4096
 _ALTERNATIVES = 64
 
 
-def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool | None:
+def _jointly(
+    views: Sequence[Sequence[Mapping[str, frozenset[str]]]],
+    memo: _Views | None = None,
+) -> bool | None:
     """One record identity may be one candidate of every view of ``views``
     at once (:func:`_meet`): ``Mode`` on ``(A, X)`` or ``(B, Y)``, ``Zone``
     on ``Y`` and ``Flag`` on ``A`` never are, whatever two of them are. A
     view of one candidate pins it first; each other view keeps the
     candidates those allow, and they are tried one after another, at most
     :data:`_JOINT_STEPS` of them: past that, ``None``, not known, which no
-    reader takes as one (fail closed)."""
+    reader takes as one (fail closed). Each view of many is read once for
+    all calls sharing ``memo`` (:class:`_Views`), and only the candidates
+    sharing the pinned record's identity are met with it."""
+    memo = memo or _Views()
     base: _Ids | None = {}
     many: dict[tuple[Any, ...], list[_Ids]] = {}
     for view in views:
@@ -1853,11 +1908,14 @@ def _jointly(views: Sequence[Sequence[Mapping[str, frozenset[str]]]]) -> bool | 
             if base is None:
                 return False
         else:
-            distinct = _distinct(view)
-            many[tuple(_id_key(c) for c in distinct)] = distinct
+            key, distinct = memo.distinct(view)
+            many[key] = distinct
     assert base is not None
     left = sorted(
-        ([c for c in view if _meet(base, c) is not None] for view in many.values()),
+        (
+            [c for c in memo.index(view).partners(base) if _meet(base, c) is not None]
+            for view in many.values()
+        ),
         key=len,
     )
     if any(not view for view in left):
@@ -1921,8 +1979,45 @@ class _Index:
         return [self.view[i] for i in at]
 
 
+class _Views:
+    """Each view (:attr:`SavedWrite.record`) read once for a run of joins
+    (:func:`_jointly`, :func:`_met`), by the view itself: its candidates
+    each once, as one value, and indexed by a key they share
+    (:class:`_Index`), so judging many records against one earlier view
+    reads it once, never again for each record. Held for one call alone:
+    no screen's rows outlive it."""
+
+    def __init__(self) -> None:
+        self._seen: dict[int, tuple[Any, ...]] = {}
+
+    def _entry(self, view: Sequence[Mapping[str, frozenset[str]]]) -> list[Any]:
+        hit = self._seen.get(id(view))
+        if hit is None or hit[0] is not view:
+            distinct = _distinct(view)
+            hit = (view, tuple(_id_key(c) for c in distinct), distinct, [None])
+            self._seen[id(view)] = hit
+        return list(hit[1:])
+
+    def distinct(
+        self, view: Sequence[Mapping[str, frozenset[str]]]
+    ) -> tuple[tuple[Any, ...], list[_Ids]]:
+        """``view``'s candidates each once (:func:`_distinct`), and them as
+        one value that compares."""
+        key, distinct, _index = self._entry(view)
+        return key, distinct
+
+    def index(self, view: Sequence[Mapping[str, frozenset[str]]]) -> _Index:
+        """``view``'s candidates indexed by a key they share (:class:`_Index`)."""
+        _key, distinct, index = self._entry(view)
+        if index[0] is None:
+            index[0] = _Index(distinct)
+        return index[0]
+
+
 def _next_views(
-    views: Sequence[list[_Ids]], seen: Sequence[Mapping[str, frozenset[str]]]
+    views: Sequence[list[_Ids]],
+    seen: Sequence[Mapping[str, frozenset[str]]],
+    memo: _Views | None = None,
 ) -> list[list[_Ids]]:
     """A write's views (:attr:`SavedWrite.record`) once ``seen``, the
     candidates of the records a view showed it on, joins them: one view
@@ -1933,18 +2028,20 @@ def _next_views(
     be (``ID: A`` then ``ID: B``), either: the records the views name and
     ``seen``, as one view, or ``seen`` alone when those are more than
     :data:`_ALTERNATIVES`. When which is not known (:func:`_jointly` gave
-    up), one view more: no view it had is ever dropped."""
+    up), one view more: no view it had is ever dropped. Each view is read
+    once for all calls sharing ``memo`` (:class:`_Views`)."""
+    memo = memo or _Views()
     new = _distinct(seen)
     if not new:
         return [list(v) for v in views]
     if not views:
         return [new]
-    joint = _jointly([*views, new])
+    joint = _jointly([*views, new], memo)
     if joint is None:
         return [*[list(v) for v in views], new]
     if joint:
         for i, view in enumerate(views):
-            both = _met(view, new, max(len(view), len(new)))
+            both = _met(view, new, max(len(view), len(new)), memo)
             if both:
                 return [*views[:i], both, *views[i + 1 :]]
         return [*views, new]
@@ -1960,6 +2057,7 @@ def _met(
     one: Sequence[Mapping[str, frozenset[str]]],
     other: Sequence[Mapping[str, frozenset[str]]],
     cap: int,
+    memo: _Views | None = None,
 ) -> list[_Ids] | None:
     """Each record one candidate of ``one`` and one of ``other`` both may be
     (:func:`_meet`), each once (:func:`_distinct`), else ``None`` as soon
@@ -1970,11 +2068,20 @@ def _met(
     one of them), and each candidate of ``one`` is met only with those of
     ``other`` sharing a value of the key they are looked up by
     (:class:`_Index`): two views of many records, each its own ``id``, are
-    joined in time linear in them, never every pair compared."""
-    if {_id_key(c) for c in one} == {_id_key(c) for c in other}:
+    joined in time linear in them, never every pair compared. The fewer are
+    looked up among the more, those indexed once for all calls sharing
+    ``memo`` (:class:`_Views`): one record met with many is one look-up."""
+    if len(one) == len(other) and (
+        {_id_key(c) for c in one} == {_id_key(c) for c in other}
+    ):
         same = _distinct(one)
         return same if len(same) <= cap else None
-    index = _Index(other, one)
+    if memo is not None and len(one) < len(other):
+        one, index = one, memo.index(other)
+    elif memo is not None:
+        one, index = other, memo.index(one)
+    else:
+        index = _Index(other, one)
     budget = _JOINT_STEPS + len(one) + len(other)
     out: dict[tuple[Any, ...], _Ids] = {}
     for c in one:
@@ -2017,6 +2124,7 @@ def _disprove(
 def _consistent(
     group: Sequence[tuple[SavedWrite, Sequence[Mapping[str, frozenset[str]]]]],
     writes: Sequence[SavedWrite],
+    memo: _Views | None = None,
 ) -> bool:
     """Every write of ``group``, each with the candidates now seen of the
     record it is on (:func:`_next_views`), and every other standing write
@@ -2030,9 +2138,10 @@ def _consistent(
         if id(w) not in mine and (w.confirmed or w.read_back)
         for view in w.record
     ]
+    memo = memo or _Views()
     for w, seen in group:
-        views += _next_views(w.record, seen)
-    return _jointly(views) is True
+        views += _next_views(w.record, seen, memo)
+    return _jointly(views, memo) is True
 
 
 def _control_ids(
@@ -4556,10 +4665,22 @@ class TransducerV3Hooks:
             at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
             if tuple(str(x) for x in at) in marked:
                 w.contradicted, w.read_back, w.confirmed = True, False, False
+        # Each value it showed there as its digest, in its own view (one
+        # before any this process shows: :func:`_restored_view`), so two
+        # values that differed never restore as one echoing the other
+        # (:func:`_echoes`); a WAL that logged none restores one marker.
+        digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
+        for m in summary.get("contradicted_values") or []:
+            if isinstance(m, list) and len(m) == 4 and isinstance(m[2], str):
+                at = (str(m[0]), str(m[1]))
+                digests.setdefault(at, []).append(
+                    (f"{_CONTRADICTED}:{m[2]}", _restored_view(m[3]))
+                )
         ep.reopened_fields = [
-            (str(m[0]), str(m[1]), _CONTRADICTED, 0)
+            (str(m[0]), str(m[1]), v, view)
             for m in summary.get("contradicted_fields") or []
             if isinstance(m, list) and len(m) == 2
+            for v, view in digests.get((str(m[0]), str(m[1])), [(_CONTRADICTED, 0)])
         ]
         # An older WAL logged what the record showed, values and all
         # (``reopened_fields``): what it holds still stands, judged here as a
@@ -5094,7 +5215,6 @@ class TransducerV3Hooks:
                 # (another ``Dose`` box, or the sibling ``Weight (mg)`` beside
                 # this ``Weight (Mg)``) says nothing about this one.
                 continue
-            value = _norm_text(w.value)
             controls = reopened.get(_norm_key(w.field_key), []) + [
                 (c, v)
                 for c, v in located
@@ -5185,13 +5305,15 @@ class TransducerV3Hooks:
                 w.confirmed = False
                 if shown:
                     by_control.append((w, siblings))
-            elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(
-                w, raw_text, siblings
-            ):
+            elif _read_back_in(w, raw_text, siblings):
                 # The read-back is not an editable form and shows the pinned
                 # record. A value that was already on that record before the
                 # save (a no-op re-save) still reads as saved here; repeats are
-                # the duplicate checks' job, not this one's.
+                # the duplicate checks' job, not this one's. A short value too,
+                # under its own label (``Mode: On``, :func:`_read_back_in`):
+                # judged on one record with the others as a long one is, so a
+                # contradiction it shows again clears only once a record every
+                # write may be on takes it.
                 by_text.append((w, siblings))
 
         # Every write its reopened control shows, then every one its text
@@ -5202,7 +5324,16 @@ class TransducerV3Hooks:
             return self.owner._scope_names(state, back, o.commit_index)
 
         taken: set[int] = set()  # the writes a record of this screen took
-
+        # The contradicted writes a group judges stand with every other
+        # write while both groups are judged, so neither group takes one on
+        # a record the other's may not be on (``Mode`` recovered on ``A`` by
+        # its control, ``Zone`` by text on ``B``); what each was is kept, to
+        # be put back unless every write may then be on one record at once.
+        judged = {id(w) for w, _siblings in (*by_control, *by_text)}
+        recovering = [w for w in again if id(w) in judged]
+        was = {id(w): (w.confirmed, w.record) for w in recovering}
+        for w in recovering:
+            w.contradicted = False
         for group, on in ((by_control, _control_ids), (by_text, _on_one_record)):
             got = (
                 on(group, raw_text, ep.writes, ep.record_salt, scoped)
@@ -5214,12 +5345,19 @@ class TransducerV3Hooks:
                 w.confirmed = w.confirmed or id(w) in mine
                 w.record = _next_views(w.record, seen)
                 taken.update(mine & {id(w)})
-        # A write its own field shows again but no group judged (a short
-        # value no text reads it by, a control not shown) is cleared as its
-        # field shows it; one a group judged, only if a record took it.
-        judged = {id(w) for w, _siblings in (*by_control, *by_text)}
+        # One check of every write together, the recovered ones with the
+        # rest (:func:`_consistent`), before any contradiction clears: none
+        # does unless one record may hold them all, and one no record took
+        # stays contradicted, as it was.
+        joint = not recovering or _consistent([], ep.writes)
+        for w in recovering:
+            if not joint or id(w) not in taken:
+                w.confirmed, w.record = was[id(w)]
+                w.contradicted = True
+        # A write its own field shows again but no group judged (a control
+        # not shown) is cleared as its field shows it.
         for w in again:
-            if id(w) not in judged or id(w) in taken:
+            if id(w) not in judged:
                 w.contradicted = False
         self._persist_reopened(state, ep)
         if pins and not refused:
@@ -5680,7 +5818,15 @@ class TransducerV3Hooks:
     ) -> list[tuple[str, str]]:
         """``(label, place)`` of each remembered field that shows the
         obligation's own field without its value, with ``("", "")`` for
-        ``text``. A shorter label (``Status``) stands for the obligation's
+        ``text`` (:meth:`_contradicting_shown`)."""
+        return list(TransducerV3Hooks._contradicting_shown(ob, ep, text))
+
+    @staticmethod
+    def _contradicting_shown(
+        ob: CompiledFieldObligation, ep: V3EpisodeState, text: str = ""
+    ) -> dict[tuple[str, str], list[tuple[str, int]]]:
+        """Each ``(label, place)`` of :meth:`_contradicting`, with every value
+        shown there and the view that showed it (``text``'s, ``-1``). A shorter label (``Status``) stands for the obligation's
         (``Order Status``) only when the same view shows no field with its own
         exact label and no other obligation's label is it: an exact label an
         older view showed never hides what a newer one shows."""
@@ -5746,8 +5892,10 @@ class TransducerV3Hooks:
         controlled = _obligation_controlled(
             exact, ep.reopened_fields, _obligation_scope(ob, ep)
         )
-        groups: dict[tuple[str, str], list[tuple[str, str]]] = {
-            ("", ""): _own_entries(text, exact, siblings, controlled)
+        groups: dict[tuple[str, str], list[tuple[str, str, int]]] = {
+            ("", ""): [
+                (lb, v, -1) for lb, v in _own_entries(text, exact, siblings, controlled)
+            ]
         }
         for label, place, v, view in ep.reopened_fields:
             if _unit_label(label) in siblings:
@@ -5756,17 +5904,17 @@ class TransducerV3Hooks:
                 if not forms or place in ("", _TEXT) or place in forms:
                     # Judged under the label it showed (``weight (Mg)``), and
                     # kept under it, its unit's case and all, for the WAL.
-                    entry = (label or ob.label, v)
+                    entry = (label or ob.label, v, view)
                     groups.setdefault((_unit_label(label), place), []).append(entry)
         # Every value a place shows there must be the expected one, whole
         # (``Previously Active`` is not ``Active``, and ``Dose: 50`` beside
         # ``Dose: 5`` is another value), or an equivalent (``12/16/2026`` for
         # ``2026-12-16``), as it meets the obligation.
-        return [
-            at
+        return {
+            at: [(v, view) for _lb, v, view in shown]
             for at, shown in groups.items()
-            if shown and not _all_are(shown, want, ob.label)
-        ]
+            if shown and not _all_are([(lb, v) for lb, v, _ in shown], want, ob.label)
+        }
 
     def contradiction_markers(self, state: EpisodeState) -> dict[str, Any]:
         """What stands against verification now, for the WAL, with no value
@@ -5774,13 +5922,13 @@ class TransducerV3Hooks:
         control, and each remembered field that shows a field to write
         without its value by its label and place."""
         ep = self.ep(state)
-        fields = {
-            at
-            for ob in ep.obligations
-            if ob.kind == "write"
-            for at in self._contradicting(ob, ep)
-            if at != ("", "")
-        }
+        fields: dict[tuple[str, str], set[tuple[str, int]]] = {}
+        for ob in ep.obligations:
+            if ob.kind != "write":
+                continue
+            for at, shown in self._contradicting_shown(ob, ep).items():
+                if at != ("", ""):
+                    fields.setdefault(at, set()).update(shown)
         return {
             "contradicted_writes": [
                 [w.commit_index, w.field_key, w.dom_id, w.selector, w.container]
@@ -5788,6 +5936,15 @@ class TransducerV3Hooks:
                 if w.contradicted and w.in_form and not w.superseded
             ],
             "contradicted_fields": sorted([label, place] for label, place in fields),
+            # Each value shown there as a salted digest, with its view: a
+            # restart tells two values that differed (a control's ``Pending``
+            # beside the text's ``Inactive``) apart, as the running process
+            # does (:func:`_with_echoes_gone`), and logs neither.
+            "contradicted_values": sorted(
+                [label, place, _echo_digest(ep, label, place, v, view), view]
+                for (label, place), shown in fields.items()
+                for v, view in shown
+            ),
         }
 
     def record_markers(

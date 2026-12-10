@@ -1435,69 +1435,102 @@ def _line_ids(line: str, rows: Sequence[str] = (), n: int = 0) -> list[tuple[str
         value = " ".join(unquoted_label(value).split())
         if value and not quoted_empty(value):
             # A plain line names the record it is on, as a JSON record names
-            # its own (:func:`_primary_ids`): ``ID: B`` is ``@primary.id``.
+            # its own (:func:`_json_ids`): ``ID: B`` is ``@primary.id``.
             out += [(key, value), (PRIMARY + key, value)]
     return out
 
 
 def _json_ids(pairs: _Pairs) -> Iterator[tuple[str, str]]:
-    """``(path, value)`` of each scalar identity a JSON object holds, at any
-    depth, a key naming history and all it holds never, nor an array's
-    element (each a record of its own): its path the labels of the keys
-    down to it from the record (:func:`_identity_key` for the last one),
-    always, whatever sits beside it (:func:`_json_id_leaves`): ``{"record":
-    {"ID": "A"}}`` holds ``record.id`` ``A`` on every screen, and ``{"ID":
-    "B", "record": {"ID": "A"}}`` holds ``id`` ``B`` and ``record.id``
-    ``A``, so an envelope's ``ID`` never stands for the record's, nor the
-    record's for the envelope's; an object or array never a value
-    (``record`` holds no ``{"ID": "A"}``). With them, the record's own
-    identity under one key wherever it sits (:func:`_primary_ids`)."""
+    """``(path, value)`` of each scalar identity a JSON object, one record's
+    (:func:`json_records`), holds, at any depth, a key naming history and
+    all it holds never, nor an array's element (each a record of its own):
+    its path the labels of the keys down to it from the record
+    (:func:`_identity_key` for the last one), always, whatever sits beside
+    it (:func:`_json_id_leaves`): ``{"record": {"ID": "A"}}`` holds
+    ``record.id`` ``A`` on every screen; an object or array never a value
+    (``record`` holds no ``{"ID": "A"}``). The record is the deepest object
+    naming an identity down the run of keys each holding the one object
+    below it (:func:`_record_chain`): what an object above it names is its
+    envelope's, keyed apart (``@envelope.id`` of ``{"ID": "E", "record":
+    {"ID": "A"}}``), so an envelope's ``ID`` never stands for the record's,
+    nor for a plain line's (``ID: A``), and the record's own identity is
+    keyed under one key wherever it sits (:data:`PRIMARY`)."""
     pairs = _without_history_keys(pairs)
-    yield from _json_id_leaves(pairs, "")
-    yield from _primary_ids(pairs)
+    chain = _record_chain(pairs)
+    record, path = chain[-1]
+    for node, above in chain[:-1]:
+        for key, value in _own_ids(node):
+            yield f"{ENVELOPE}{above}{key}", value
+    yield from _json_id_leaves(record, path)
+    for key, value in _own_ids(record):
+        yield PRIMARY + key, value
 
 
 #: What a record's own identity is keyed under, whatever path it sits at
-#: (:func:`_primary_ids`): ``@primary.id``, no label a screen shows.
+#: (:func:`_json_ids`): ``@primary.id``, no label a screen shows. A plain
+#: line names the record it is on so too (:func:`_line_ids`).
 PRIMARY = "@primary."
 
+#: What an envelope's identity is keyed under (:func:`_json_ids`): the
+#: object above a record (``{"ID": "E", "record": {...}}``) names which
+#: envelope, never which record, so no record's identity is compared with it.
+ENVELOPE = "@envelope."
 
-def _primary_ids(pairs: _Pairs) -> list[tuple[str, str]]:
-    """``(@primary.<key>, value)`` of each identity of the record ``pairs``
-    is, a JSON object's: down the run of keys each holding the one object
-    below it (``{"a": {...}}``, ``{"record": {...}}``), for each identity
-    key the first object on it naming it beside a field of its own (``ID``
-    and ``Mode``) or under a key naming a record (``record``), else the
-    first naming it at all. So sibling records
-    (``{"a": {"ID": "A"}}`` and ``{"b": {"ID": "B"}}``) are ``A`` and ``B``
-    under one key, never two keys any record may hold both of, an
-    envelope's ``ID`` beside its record's (``{"ID": "B", "record": {"ID":
-    "A", "Mode": ...}}``) never the record's, nor a sub-entity's (``{"ID":
-    "A", "Owner": {"ID": "S"}}``) the record's own, and a wrapped record's
-    (``{"record": {"ID": "A"}}``) is a plain line's ``ID: A``
-    (:func:`_line_ids`)."""
-    chain = [(pairs, False)]
+
+def _record_chain(pairs: _Pairs) -> list[tuple[_Pairs, str]]:
+    """Each object down the run of keys of ``pairs``, one record's JSON
+    object, each holding the one object below it (``{"a": {...}}``,
+    ``{"record": {...}}``), with the path of labels down to it, up to the
+    deepest naming an identity of its own (:func:`_own_ids`), the record:
+    sibling records (``{"a": {"ID": "A"}}`` and ``{"b": {"ID": "B"}}``,
+    each projected alone: :func:`json_records`) are ``A`` and ``B``, an
+    envelope beside its record (``{"ID": "E", "Page": 1, "a": {"ID":
+    "A"}}``) never the record, and a wrapped record (``{"record": {"ID":
+    "A"}}``) is a plain line's ``ID: A``. A sub-entity
+    (``{"ID": "A", "Owner": {"ID": "S"}}``) is a record of its own, read
+    apart before this (:func:`_record_paths`). The object itself when none
+    below it names one."""
+    chain = [(pairs, "")]
     inner = _inner_objects(pairs)
     while len(inner) == 1:
         ((i, node),) = inner
-        chain.append((node, bool(_identity_key(str(chain[-1][0][i][0])))))
+        node_, above = chain[-1]
+        down = label_key(unquoted_label(str(node_[i][0]))).strip(" :")
+        chain.append((node, f"{above}{down}."))
         inner = _inner_objects(node)
-    picked: dict[str, tuple[bool, list[str]]] = {}
-    for node, field in chain:
-        ids: dict[str, list[str]] = {}
-        for k, v in node:
-            if isinstance(v, (_Pairs, list)) or v is None:
-                continue
-            key = _identity_key(str(k))
-            value = " ".join(_json_text(v).split())
-            if key and value:
-                ids.setdefault(key, []).append(value)
-            elif not key:
-                field = True
-        for key, values in ids.items():
-            if key not in picked or (field and not picked[key][0]):
-                picked[key] = (field, values)
-    return [(PRIMARY + k, v) for k, (_f, vs) in picked.items() for v in vs]
+    at = max((n for n, (node, _p) in enumerate(chain) if _own_ids(node)), default=0)
+    return chain[: at + 1]
+
+
+def _own_ids(node: _Pairs) -> list[tuple[str, str]]:
+    """``(key, value)`` of each scalar identity ``node``, a JSON object,
+    holds itself, none an object below it holds (``ID`` of ``{"ID": "A",
+    "Owner": {...}}``)."""
+    out = []
+    for k, v in node:
+        if isinstance(v, (_Pairs, list)) or v is None:
+            continue
+        key = _identity_key(str(k))
+        value = " ".join(_json_text(v).split())
+        if key and value:
+            out.append((key, value))
+    return out
+
+
+def _sub_entity(node: _Pairs, i: int) -> bool:
+    """The object under key ``i`` of ``node``, a JSON object naming an
+    identity of its own, is a record of its own beside it, a sub-entity
+    (``Owner`` of ``{"ID": "A", "Owner": {"ID": "S"}}``): it names an
+    identity of its own too, under a key naming no record (``record`` of
+    ``{"ID": "E", "record": {"ID": "A"}}`` holds the record an envelope
+    wraps). Neither one's fields are the other's (:func:`_project`)."""
+    key, child = node[i]
+    return (
+        isinstance(child, _Pairs)
+        and not _identity_key(str(key))
+        and bool(_own_ids(child))
+        and bool(_own_ids(node))
+    )
 
 
 def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
@@ -1505,13 +1538,7 @@ def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
     scalars ``node`` names an identity by, then what each object it holds
     names, under that object's key, one object or many: a key's path is
     the same on every screen, never moved by what sits beside it."""
-    out: list[tuple[str, str]] = []
-    for k, v in node:
-        if not isinstance(v, (_Pairs, list)) and v is not None:
-            key = _identity_key(str(k))
-            value = " ".join(_json_text(v).split())
-            if key and value:
-                out.append((f"{path}{key}", value))
+    out = [(f"{path}{key}", value) for key, value in _own_ids(node)]
     for i, v in _inner_objects(node):
         down = label_key(unquoted_label(str(node[i][0]))).strip(" :")
         out += _json_id_leaves(v, f"{path}{down}.")
@@ -1529,7 +1556,7 @@ def _inner_objects(pairs: _Pairs) -> list[tuple[int, _Pairs]]:
 
 
 def _record_paths(
-    pairs: _Pairs, path: tuple[int, ...] = ()
+    pairs: _Pairs, path: tuple[int, ...] = (), entities: bool = True
 ) -> Iterator[tuple[int, ...]]:
     """Where each record ``pairs``, a JSON object's, is or holds sits, by
     the place of each key down to it: the object itself, whatever keys it
@@ -1540,10 +1567,19 @@ def _record_paths(
     (``{"Request ID": "R01", "a": {"ID": "A01", ...}, "b": {...}}``), what
     the keys beside them and above them hold every one's, never one
     sibling's fields another's. An array's elements are none (each a record
-    no field of which ever proves one: :func:`json_element_fields`)."""
+    no field of which ever proves one: :func:`json_element_fields`). An
+    object naming an identity of its own that holds one object naming its
+    own under a key naming no record (``{"ID": "A", "Owner": {"ID": "S"}}``:
+    :func:`_sub_entity`) is two records, each with its own fields alone
+    (:func:`_project`), unless not ``entities``: one record, as the record a
+    screen names reads (:func:`on_record`)."""
     at, node = path, pairs
     inner = _inner_objects(node)
     while len(inner) == 1:
+        if entities and _sub_entity(node, inner[0][0]):
+            yield at
+            yield from _record_paths(inner[0][1], (*at, inner[0][0]))
+            return
         # A wrapper of one object (``{"response": {...}}``): the records
         # are wherever the objects below it part.
         ((i, node),) = inner
@@ -1553,13 +1589,14 @@ def _record_paths(
         yield path
         return
     for i, v in inner:
-        yield from _record_paths(v, (*at, i))
+        yield from _record_paths(v, (*at, i), entities)
 
 
 def _project(
     pairs: _Pairs,
     keep: set[tuple[int, ...]],
     holds: set[tuple[int, ...]],
+    records: Collection[tuple[int, ...]] = (),
     at: tuple[int, ...] = (),
 ) -> _Pairs:
     """``pairs``, a JSON object's at ``at``, with only the records at
@@ -1571,8 +1608,12 @@ def _project(
     {...}}, "b": {...}}`` keeps no ``Ref`` for ``b``); what holds no record
     (a history key's object) stays. ``keep`` is read as the places on the
     way down to it too, once, so each key is judged by a look-up, never by
-    reading every record's place again."""
-    return _projected(pairs, keep, _holding(keep), holds, at)
+    reading every record's place again. A record holding another
+    (``records``, every record's place: a sub-entity, :func:`_sub_entity`)
+    keeps none of it, and nothing of its own on the way down to it (``ID``
+    and ``Mode`` of ``{"ID": "A", "Mode": ..., "Owner": {...}}`` are never
+    ``Owner``'s)."""
+    return _projected(pairs, keep, _holding(keep), holds, set(records), at)
 
 
 def _holding(paths: Iterable[tuple[int, ...]]) -> set[tuple[int, ...]]:
@@ -1593,22 +1634,27 @@ def _projected(
     keep: set[tuple[int, ...]],
     kept: set[tuple[int, ...]],
     holds: set[tuple[int, ...]],
+    records: set[tuple[int, ...]],
     at: tuple[int, ...],
 ) -> _Pairs:
     """:func:`_project` with ``kept`` every place on the way down to a
     record of ``keep`` (:func:`_holding`)."""
-    if at in keep:
+    if at in keep and not any((*at, i) in holds for i in range(len(pairs))):
         return pairs
+    # Another record on the way down to a kept one (a sub-entity's parent)
+    # keeps nothing of its own: only the key on that way.
+    other = at in records and at not in keep
     out = []
     for i, (k, v) in enumerate(pairs):
         if isinstance(v, _Pairs):
             path = (*at, i)
             if path in kept:
-                out.append((k, _projected(v, keep, kept, holds, path)))
+                out.append((k, _projected(v, keep, kept, holds, records, path)))
                 continue
             if path in holds:
                 continue  # another record, or an object holding one
-        out.append((k, v))
+        if not other:
+            out.append((k, v))
     return _Pairs(out)
 
 
@@ -1619,7 +1665,7 @@ _Found = dict[int, tuple[_Pairs, list[tuple[int, ...]], set[tuple[int, ...]]]]
 
 
 def _records(
-    text: str,
+    text: str, entities: bool = True
 ) -> tuple[list[str], _Found, list[tuple[int, tuple[int, ...]]], dict[int, list[int]]]:
     """``text``'s lines (:func:`split_lines`), the records each holds by its
     line (:data:`_Found`), every record's place, line and path, in order,
@@ -1637,7 +1683,7 @@ def _records(
     for n, row in enumerate(rows):
         pairs = _json_pairs(row)
         if pairs is not None:
-            paths = list(_record_paths(pairs))
+            paths = list(_record_paths(pairs, entities=entities))
             found[n] = (pairs, paths, _holding(paths))
     plain = _plain_heads(rows, found)
     for n in plain:
@@ -1672,11 +1718,17 @@ def _plain_heads(rows: list[str], found: _Found) -> list[int]:
         return []
     entries: list[tuple[int, dict[str, set[str]]]] = list(plain.items())
     whole: dict[int, dict[str, set[str]]] = {}  # each line of one JSON record
-    for n, (pairs, paths, _h) in found.items():
+    for n, (pairs, paths, holds) in found.items():
         for path in paths:
             node = pairs
             for i in path:
                 node = node[i][1]
+            # Its own, never a sub-entity's it holds (:func:`_record_paths`).
+            node = _Pairs(
+                (k, v)
+                for i, (k, v) in enumerate(node)
+                if not (isinstance(v, _Pairs) and (*path, i) in holds)
+            )
             ids: dict[str, set[str]] = {}
             for k, v in _json_ids(node):
                 ids.setdefault(k, set()).add(v)
@@ -1826,7 +1878,7 @@ def _record_row(
         return ""
     if len(keep) == len(paths):
         return row
-    return _json_line(_project(pairs, keep, holds))
+    return _json_line(_project(pairs, keep, holds, paths))
 
 
 class _OneRecord:
@@ -1838,9 +1890,17 @@ class _OneRecord:
     of many sibling records projects each by its own path alone
     (``{"r0": {...}, ..., "r3999": {...}}``), never by every sibling."""
 
-    def __init__(self, pairs: _Pairs, holds: set[tuple[int, ...]]) -> None:
+    def __init__(
+        self,
+        pairs: _Pairs,
+        holds: set[tuple[int, ...]],
+        records: Collection[tuple[int, ...]] = (),
+    ) -> None:
         self.pairs = pairs
         self.holds = holds
+        # Every record's place: one on the way down to another (a
+        # sub-entity's parent) keeps nothing of its own there.
+        self.records = set(records)
         self.kept: dict[tuple[int, ...], tuple[list[int], list[str]]] = {}
 
     def line(self, path: tuple[int, ...]) -> str:
@@ -1853,8 +1913,15 @@ class _OneRecord:
             down.append((at, node, i))
             at, node = (*at, i), node[i][1]
         shown = _json_text(node)
+        if any((*path, i) in self.holds for i in range(len(node))):
+            # A record holding another (a sub-entity) keeps none of it.
+            shown = "{" + ", ".join(self._kept(path, node)[1]) + "}"
         for at, node, i in reversed(down):
             places, parts = self._kept(at, node)
+            if at in self.records:
+                # Another record on the way (a sub-entity's parent): none of
+                # its own (:func:`_project`).
+                places, parts = [], []
             k = bisect.bisect_left(places, i)
             mine = f"{json.dumps(node[i][0])}: {shown}"
             shown = "{" + ", ".join([*parts[:k], mine, *parts[k:]]) + "}"
@@ -1982,7 +2049,7 @@ def _alone(
     return "\n".join(out)
 
 
-def json_records(text: str) -> list[str]:
+def json_records(text: str, entities: bool = True) -> list[str]:
     """``text`` as each JSON record it holds reads alone (:func:`_records`:
     every JSON object on a line of its own, or each sibling object one holds
     below its keys), the others gone (:func:`_alone`), each with the
@@ -1992,8 +2059,9 @@ def json_records(text: str) -> list[str]:
     then ``{"ID": "B02", "Mode": "Ready"}`` reads as two texts, each with
     one write; ``[text]`` when it holds fewer than two. The lines no record
     holds are read once, every record's text that and its own line alone,
-    as long to read as the text is for each record."""
-    rows, found, places, blocks = _records(text)
+    as long to read as the text is for each record. A sub-entity
+    (:func:`_sub_entity`) is a record of its own, unless not ``entities``."""
+    rows, found, places, blocks = _records(text, entities)
     if len(places) < 2:
         return [text]
     heads, owned = _held(rows, found, blocks)
@@ -2017,7 +2085,7 @@ def json_records(text: str) -> list[str]:
         if len(paths) == 1:
             own = {n: rows[n]}
         else:
-            one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds))
+            one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds, paths))
             own = {n: one.line(path)}
         own.update((m, rows[m]) for m in blocks.get(n, ()))
         ups = heads.get(n, [])
@@ -2128,12 +2196,14 @@ def on_record(text: str, shows: Callable[[str], bool]) -> str:
     ``{"a": {...}, "b": {...}}``), every record ``shows`` does not find
     in the text without the others is gone, so a field of another record
     never proves a write of this one; else ``text`` as it is. What no
-    record holds (the text around them, the keys beside them) is every
-    record's."""
-    rows, found, places, blocks = _records(text)
+    record's. A sub-entity (``Owner`` of ``{"ID": "A", "Mode": ...,
+    "Owner": {"ID": "S"}}``: :func:`_sub_entity`) is part of the record
+    holding it here: it names no other record beside the one shown."""
+    rows, found, places, blocks = _records(text, entities=False)
     if len(places) < 2:
         return text
-    kept = {at for at, t in zip(places, json_records(text)) if shows(t)}
+    texts = json_records(text, entities=False)
+    kept = {at for at, t in zip(places, texts) if shows(t)}
     return text if len(kept) == len(places) else _alone(rows, found, kept, blocks)
 
 
