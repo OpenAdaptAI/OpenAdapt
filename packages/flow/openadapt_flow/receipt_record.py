@@ -679,6 +679,15 @@ def write_receipt_record(
 #: physical run the outermost hold pinned).
 _HELD = threading.local()
 
+
+def _held() -> dict[Any, list[Any]]:
+    """This thread's receipt-lock holds in this process alone: a child
+    forked inside a hold inherits the thread's table, never its holds (it
+    waits for the lock like any other process)."""
+    tables: dict[int, dict[Any, list[Any]]] = _HELD.__dict__.setdefault("depth", {})
+    return tables.setdefault(os.getpid(), {})
+
+
 #: A plaintext run's receipt lock, inside the run directory itself.
 LOCK_FILE = ".receipt.lock"
 
@@ -738,7 +747,7 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
                 entry[4].discard(spelling)
         return
     pinned = Path(os.path.realpath(os.fspath(run_dir)))
-    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
+    held = _held()
     # Sealed or plaintext is decided once, on the directory the handle
     # holds, and the lock is chosen by it: a name switched between a sealed
     # run and a plaintext directory meanwhile refuses, and every locked
@@ -826,7 +835,7 @@ def _reentered(given: Path) -> Optional[list[Any]]:
     A name a hold was taken by, or the run it pinned, that now reaches
     another directory (a parent or the run retargeted, the run renamed
     away) refuses (``run_replaced``), never locked as that other run."""
-    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
+    held = _held()
     if not held:
         return None
     try:
@@ -853,7 +862,7 @@ def _reentered(given: Path) -> Optional[list[Any]]:
 def _held_at(pinned: Path) -> Optional[list[Any]]:
     """This thread's hold whose pinned run is ``pinned`` (by path: the run
     may have been renamed away, and its name now another directory)."""
-    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
+    held = _held()
     return next((e for e in held.values() if e[1] == pinned), None)
 
 
@@ -968,6 +977,8 @@ def publish_file(
     before_replace: Optional[Callable[[], None]] = None,
     expected: Optional[bytes] = None,
     exchange: Optional[Callable[[str, Optional[int]], None]] = None,
+    after_replace: Optional[Callable[[], None]] = None,
+    original: Optional[bytes] = None,
 ) -> bool:
     """Publish ``data`` as ``path``, a file of a run, whole or not at all
     (:func:`~.private_file.write_private_atomically`): through the run's
@@ -989,7 +1000,10 @@ def publish_file(
     ``expected`` replaces only a file still holding exactly those bytes
     (False otherwise). In plaintext ``exchange`` swaps the bytes in and
     checks the file displaced, swapping it back when the check raises
-    (:func:`~.private_file.write_private_atomically`)."""
+    (nothing is replaced where there is no swap); ``after_replace`` checks
+    something else once the bytes take the name, undone when it raises
+    (``original``, the bytes read from ``path``, written back where there
+    is no swap) (:func:`~.private_file.write_private_atomically`)."""
     from openadapt_flow import sealed_set
     from openadapt_flow.private_file import write_private_atomically
 
@@ -997,7 +1011,7 @@ def publish_file(
     if held_sealed(path.parent):
         entry = _held_at(path.parent)
         identity = entry[5] if entry is not None else None
-        root_identity, check = _sealed_pins(
+        root_identity, check, parent_identity = _sealed_pins(
             path,
             identity if isinstance(identity, tuple) else None,
             handle,
@@ -1013,6 +1027,7 @@ def publish_file(
                 overwrite=overwrite,
                 expected=expected,
                 root_identity=root_identity,
+                parent_identity=parent_identity,
             )
         except sealed_set.SealedSetReplaced as exc:
             raise ReceiptRecordError("run_replaced", str(exc)) from exc
@@ -1027,6 +1042,8 @@ def publish_file(
         overwrite=overwrite,
         before_replace=before_replace,
         exchange=exchange,
+        after_replace=after_replace,
+        original=original,
     )
 
 
@@ -1035,20 +1052,26 @@ def _sealed_pins(
     identity: Optional[tuple[int, int]],
     handle: Optional[int],
     before: Optional[Callable[[], None]],
-) -> tuple[Optional[tuple[int, int]], Optional[Callable[[], None]]]:
-    """The identity the sealed set holding ``path`` is checked against, and
-    the check to run in its writer's hold, for a run (``path.parent``)
-    pinned with ``identity``: the run's when the run is the set's own
-    directory; when the run lies inside the set (a bundle's qualification
-    report), the set's directory's own identity, and the run is checked
-    against its pin now and again in the hold (``run_replaced``)."""
+) -> tuple[
+    Optional[tuple[int, int]],
+    Optional[Callable[[], None]],
+    Optional[tuple[int, int]],
+]:
+    """The identity the sealed set holding ``path`` is checked against, the
+    check to run in its writer's hold, and the identity ``path``'s own
+    directory is checked against, for a run (``path.parent``) pinned with
+    ``identity``: the run's when the run is the set's own directory; when
+    the run lies inside the set (a bundle's qualification report), the
+    set's directory's own identity, the run checked against its pin now
+    and again in the hold (``run_replaced``), and the run's pin for the
+    directory the writer writes into through its handle."""
     from openadapt_flow import sealed_set
 
     if identity is None:
-        return None, before
+        return None, before, None
     root, rel = sealed_set._locate(path)
     if root is None or "/" not in rel:
-        return identity, before
+        return identity, before, None
     run = path.parent
     _check_pinned(run, handle, identity)
     try:
@@ -1061,7 +1084,7 @@ def _sealed_pins(
         if before is not None:
             before()
 
-    return (found.st_dev, found.st_ino), check
+    return (found.st_dev, found.st_ino), check, identity
 
 
 def rename_in_run(run: Path, source: str, target: str) -> None:

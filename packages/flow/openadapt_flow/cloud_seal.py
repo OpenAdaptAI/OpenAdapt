@@ -185,8 +185,9 @@ def _attach_receipt_locked(
         )
     backup = report_path.with_name("report.pre-seal.json")
     # A report that already holds a receipt is no pre-seal original: its
-    # backup must be the one the first attach kept.
-    first = previous is None and "execute_receipt" not in report
+    # backup must be the one the first attach kept. One bound to this
+    # execution but holding no receipt yet is still the original.
+    first = "execute_receipt" not in report
     kept = _keep_once(backup, raw, first=first)
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
@@ -196,15 +197,16 @@ def _attach_receipt_locked(
     # then renamed over report.json through the run's held handle, once the
     # backup kept is checked, right before that rename, to be still there as
     # kept: one gone meanwhile leaves report.json as it is. In plaintext the
-    # rename is a swap where the platform has one, and the backup is
-    # checked again once report.json is swapped in: one changed or made
-    # readable by others in between swaps the original report back.
+    # backup is checked again once report.json is in place: one changed or
+    # made readable by others in between puts the original report back (a
+    # swap back where the platform has one, else the bytes read above).
     data = json.dumps(report, indent=2, sort_keys=False) + "\n"
     publish_file(
         report_path,
         data.encode("utf-8"),
         before_replace=lambda: _require_kept(backup, kept),
-        exchange=lambda _name, _fd: _require_kept(backup, kept),
+        after_replace=lambda: _require_kept(backup, kept),
+        original=raw,
     )
     return report_path
 
@@ -234,18 +236,15 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> _Kept:
     meanwhile could replace), a file with another name (a hard link), one of
     mode ``000`` or that can't be read refuses (``backup_unreadable``), left
     untouched. On a later attach (``data`` already holds a receipt) the
-    first one's backup is kept; none there, or an empty one, refuses
-    (``backup_unreadable``): an attached report is never kept as the
-    pre-seal original."""
+    first one's backup is kept only while it is a complete JSON report, as
+    read here and again when it is kept; none there, or one empty,
+    truncated or unparsable, refuses (``backup_unreadable``): nothing is
+    ever written to it, so an attached report is never kept as the pre-seal
+    original."""
     from openadapt_flow.receipt_record import held_sealed, publish_file
 
     if not first:
-        existing = _existing_backup(path)
-        if not existing:
-            raise CloudSealError(
-                "backup_unreadable",
-                f"report.json is already attached and {path.name} holds no report",
-            )
+        _require_complete(path, _existing_backup(path))
     elif publish_file(path, data, overwrite=False):
         return _kept(path, data)
     if not held_sealed(path.parent):
@@ -253,7 +252,9 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> _Kept:
     existing = _existing_backup(path)
     if existing is None:
         raise CloudSealError("backup_unreadable", f"{path.name} is no regular file")
-    if existing == data or (not first and existing):
+    if not first:
+        return _kept(path, _require_complete(path, existing))
+    if existing == data:
         return _kept(path, existing)
     if first and existing and not data.startswith(existing):
         if _complete_report(existing):
@@ -268,6 +269,17 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> _Kept:
             "backup_unreadable", f"{path.name} changed while it was repaired"
         )
     return _kept(path, data)
+
+
+def _require_complete(path: Path, existing: Optional[bytes]) -> bytes:
+    """``existing``, the backup a later attach keeps, when it is a complete
+    JSON report; else ``backup_unreadable``."""
+    if existing is None or not _complete_report(existing):
+        raise CloudSealError(
+            "backup_unreadable",
+            f"report.json is already attached and {path.name} holds no report",
+        )
+    return existing
 
 
 def _kept(path: Path, data: bytes) -> _Kept:
@@ -380,13 +392,17 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
     repair or refuse is decided: a backup refused or repaired keeps its
     mode; only one kept (the same report) that others may read is made
     owner-only (``backup_unreadable`` when it can't be)."""
-    from openadapt_flow.private_file import _windows
+    from openadapt_flow.private_file import NO_EXCHANGE, _windows
     from openadapt_flow.receipt_record import _sha256_tag, publish_file
 
     descriptor, existing, found = _open_backup(path)
     open_fd: list[int] = [descriptor]
     try:
-        if existing == data or (not first and existing):
+        if not first:
+            # As read through this descriptor: one emptied or cut off since
+            # the look before refuses, never repaired with the attached report.
+            _require_complete(path, existing)
+        if existing == data or not first:
             # The first attach's backup, or the same report: kept, as it is
             # once owner-only (a mode change moves its change time).
             _owner_only(path, descriptor, found)
@@ -438,13 +454,22 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
                 )
 
         # Windows has no swap, and its handle is let go before the rename:
-        # ``still_sole`` there is the last check.
-        publish_file(
-            path,
-            data,
-            before_replace=still_sole,
-            exchange=None if _windows() else displaced,
-        )
+        # ``still_sole`` there is the last check. Elsewhere without a swap
+        # nothing checks the very file a rename would displace: refused.
+        try:
+            publish_file(
+                path,
+                data,
+                before_replace=still_sole,
+                exchange=None if _windows() else displaced,
+            )
+        except OSError as exc:
+            if exc.errno not in NO_EXCHANGE:
+                raise
+            raise CloudSealError(
+                "backup_unreadable",
+                f"{path.name} can't be repaired here without an atomic swap",
+            ) from exc
         if open_fd and os.fstat(descriptor).st_nlink != 0:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} was linked while it was repaired"

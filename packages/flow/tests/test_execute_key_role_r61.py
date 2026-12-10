@@ -182,9 +182,9 @@ def test_a_copied_spare_is_owner_only(tmp_path, encrypted, monkeypatch):
     modes: list[int] = []
     real_write = sealed_set.SealedSetWriter._write_locked
 
-    def write(self, rel, data, entry):  # type: ignore[no-untyped-def]
+    def write(self, rel, data, entry, *args):  # type: ignore[no-untyped-def]
         modes.extend(os.stat(run / n).st_mode & 0o777 for n in _rollbacks(run))
-        real_write(self, rel, data, entry)
+        real_write(self, rel, data, entry, *args)
 
     monkeypatch.setattr(sealed_set.SealedSetWriter, "_write_locked", write)
     with patch.object(os, "link", side_effect=OSError(errno.EXDEV, "x")):

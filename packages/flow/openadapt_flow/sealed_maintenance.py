@@ -38,13 +38,13 @@ def _root_directory_lock(
     import fcntl
 
     descriptor = open_binary(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    acquired = False
+    owner: Optional[int] = None
     try:
         original = os.fstat(descriptor)
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+                owner = os.getpid()
                 break
             except (BlockingIOError, OSError) as exc:
                 if time.monotonic() >= deadline:
@@ -66,10 +66,17 @@ def _root_directory_lock(
         revalidate()
     finally:
         try:
-            if acquired:
+            if _owns(owner):
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
+
+
+def _owns(owner: Optional[int]) -> bool:
+    """Whether this process took the lock (``owner``, the process that did):
+    a child forked inside a hold shares its parent's open lock description,
+    so it only closes its copy, never unlocking the parent's lock."""
+    return owner is not None and owner == os.getpid()
 
 
 def lock_root() -> Path:
@@ -184,7 +191,7 @@ def file_lock(
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     name: Path | str = path if dir_fd is None else path.name
     descriptor = open_binary(name, flags, 0o600, dir_fd=dir_fd)
-    acquired = False
+    owner: Optional[int] = None  # the process that took the lock
 
     def lstat() -> os.stat_result:
         if dir_fd is None:
@@ -214,7 +221,7 @@ def file_lock(
                     import fcntl
 
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+                owner = os.getpid()
                 break
             except (BlockingIOError, OSError) as exc:
                 if time.monotonic() >= deadline:
@@ -226,7 +233,7 @@ def file_lock(
         yield deadline
     finally:
         try:
-            if acquired:
+            if _owns(owner):
                 if os.name == "nt":
                     import msvcrt
 

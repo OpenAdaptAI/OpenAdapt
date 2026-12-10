@@ -307,7 +307,7 @@ def test_the_correction_checks_writes_and_rebinds_in_one_hold(tmp_path, monkeypa
     real_check = receipt_record._check_settlement
 
     def check(pinned: Path, *args: Any) -> None:
-        holds.append(len(receipt_record._HELD.__dict__.get("depth", {})))
+        holds.append(len(receipt_record._held()))
         real_check(pinned, *args)
 
     monkeypatch.setattr(receipt_record, "_check_settlement", check)

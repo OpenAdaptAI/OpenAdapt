@@ -149,7 +149,9 @@ def test_a_restore_survives_a_repair_without_a_swap(tmp_path, monkeypatch, nth):
     _no_exchange(monkeypatch)
     _raced(monkeypatch, backup.name, _restore_into(run, backup), nth)
     assert _attach(run) == cloud_seal.AttachResult(False, "backup_unreadable", "e1")
-    assert backup.read_bytes() == _RESTORED
+    # R64: without a swap the repair refuses before a second check, so the
+    # second check's race never runs and the partial backup is left as is.
+    assert backup.read_bytes() == (_RESTORED if nth == 1 else raw[:7])
     assert (run / "report.json").read_bytes() == raw
     assert _spares(run) == []
 
@@ -168,14 +170,20 @@ def test_a_widened_backup_refuses_a_report_without_a_swap(tmp_path, monkeypatch,
     assert _spares(run) == []
 
 
-def test_no_swap_and_no_hard_links_refuses_rather_than_replace(tmp_path, monkeypatch):
+def test_no_swap_and_no_hard_links_still_publishes_a_checked_report(
+    tmp_path, monkeypatch
+):
+    # R64: a report's check is of its backup, not of the file it replaces,
+    # so it needs no second name: published, the backup checked after.
     run, raw = _attach_run(tmp_path)
     _no_exchange(monkeypatch)
     monkeypatch.setattr(
         os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EPERM, "x"))
     )
-    assert not _attach(run).attached
-    assert (run / "report.json").read_bytes() == raw
+    assert _attach(run).attached
+    assert (run / "report.pre-seal.json").read_bytes() == raw
+    assert json.loads((run / "report.json").read_bytes())["execute_receipt"] == RECEIPT
+    assert _spares(run) == []
 
 
 # 3. P1: a swap back that fails keeps the displaced file.
