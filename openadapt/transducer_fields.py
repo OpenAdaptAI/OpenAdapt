@@ -446,10 +446,16 @@ _URI_START = re.compile(_URI, re.I)
 #: quote inside it too (``data:text/plain,'$1234.00'``).
 _URI_BODY = re.compile(r"(?:[^\s|;,]++|[;,]++(?=[^\s|;,]))*+")
 
-#: A period, separator, closing bracket or quote ending an unquoted URI's
-#: body: never its own. A ``!`` or ``?`` is (``urn:example:ABC!``); one
-#: ending running prose is a sentence's, as its callers read it.
-_URI_TRAIL = re.compile(r"(?<![.,;:)\]}>'\"])[.,;:)\]}>'\"]+$")
+#: Each period, separator, closing bracket or quote that may end an
+#: unquoted URI's body but is never its own. A ``!`` or ``?`` is
+#: (``urn:example:ABC!``); one ending running prose is a sentence's, as its
+#: callers read it.
+_URI_TRAIL_CHARS = ".,;:)]}>'\""
+
+#: A run of :data:`_URI_TRAIL_CHARS` and nothing else, matched whole from
+#: where a URI's span ends (``.`` after ``https://a.test/wiki/Item_(draft)``,
+#: its kept ``)`` its own): a ``fullmatch`` reads it once, in linear time.
+_URI_TRAIL = re.compile(r"[.,;:)\]}>'\"]+$")
 
 #: Each closing bracket a URI may hold, and the one that opens it.
 _URI_OPENERS = {")": "(", "]": "[", "}": "{"}
@@ -601,7 +607,7 @@ def _whole_value_end(text: str, start: int, floor: int = 0) -> int | None:
 
 def _trimmed_end(text: str, start: int, end: int) -> int:
     """``end`` of the URI ``text[start:end]`` without what ends its body
-    but is never its own (:data:`_URI_TRAIL`): a closing bracket only where
+    but is never its own (:data:`_URI_TRAIL_CHARS`): a closing bracket only where
     the URI opens none for it (``(https://a.test/P)`` ends at ``P``,
     ``https://a.test/wiki/Item_(draft)`` keeps its ``)``), and a period
     only where no query's ``=``, ``&``, ``?`` or ``#`` leaves it a value
@@ -609,12 +615,17 @@ def _trimmed_end(text: str, start: int, end: int) -> int:
     kept as ``end`` steps back, and each run of periods read once, so a
     long run of closers or periods ending it is read in time linear in it,
     never counted again for each of them."""
-    trail = _URI_TRAIL.search(text, start, end)
-    if not trail:
+    # Where the run of such punctuation ending the URI starts, read back
+    # from ``end`` once: never searched for again from each of its
+    # characters, so a long run of closers is read in linear time.
+    trail = end
+    while trail > start and text[trail - 1] in _URI_TRAIL_CHARS:
+        trail -= 1
+    if trail == end:
         return end
     held = {c: text.count(c, start, end) for c in "()[]{}"}
     dots = end  # where the run of periods before ``end`` starts
-    while end > trail.start():
+    while end > trail:
         ch = text[end - 1]
         if ch in _URI_OPENERS:
             if held[_URI_OPENERS[ch]] > held[ch] - 1:
@@ -1256,7 +1267,7 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
     (``Note (test: A) (inner; Dose: 9) Text: x``) is the label's, and a
     space or tab before the label, indenting it or after its list mark
     (``-\tNote (test: A) ...``), is none."""
-    uris = uri_spans(line)
+    uris = _unparted_spans(line, uri_spans(line))
     flat = flat_parens(mask_uris(line)) if "(" in line else ""
     opener = _label_note_opener(flat) if flat else []
     spans, at = [], 0
@@ -1292,6 +1303,53 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
         spans.append((at, m.start()))
         at = m.end()
     return [*spans, (at, len(line))]
+
+
+#: What a JSON object on a line is read by: each brace, quote or escape.
+_JSON_TOKEN = re.compile(r'[{}"\\]')
+
+
+def _json_object_spans(line: str) -> list[tuple[int, int]]:
+    """Where each JSON object ``line`` holds, whole and valid
+    (:func:`_json_pairs`), starts and ends, after other text too (``Beta |
+    {"ID":"B","Mode":"Active"}``): each brace outside a string counted once,
+    the line read once, so a line of many is read in linear time."""
+    spans: list[tuple[int, int]] = []
+    depth, start, quoted, skip = 0, 0, False, -1
+    for m in _JSON_TOKEN.finditer(line, line.find("{")):
+        i, ch = m.start(), m.group()
+        if i == skip:
+            continue  # the character an escape holds
+        if quoted:
+            if ch == "\\":
+                skip = i + 1
+            quoted = ch != '"'
+        elif ch == '"':
+            quoted = depth > 0
+        elif ch == "{":
+            start = i if not depth else start
+            depth += 1
+        elif ch == "}" and depth:
+            depth -= 1
+            if not depth and _json_pairs(line[start : i + 1]) is not None:
+                spans.append((start, i + 1))
+    return spans
+
+
+def _unparted_spans(line: str, uris: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``uris``, the URIs of ``line``, with each JSON object it holds
+    (:func:`_json_object_spans`), in order: where no field break parts it,
+    a ``,`` between its keys none (``Beta | {"ID":"B","Mode":"Active"}`` is
+    one field, as ``{"ID":"B","Mode":"Active"}`` is one record), the one
+    that starts first kept where two overlap (a URI a string holds is the
+    object's, an object a URI's path holds the URI's)."""
+    if "{" not in line:
+        return uris
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(uris + _json_object_spans(line)):
+        if not out or a >= out[-1][1]:
+            out.append((a, b))
+    return out
 
 
 def split_fields(line: str) -> list[str]:
@@ -2045,9 +2103,13 @@ def _without_held_leads(text: str, rows: list[str], plain: list[int]) -> list[st
         return rows
     out = list(rows)
     for n, cut in cuts.items():
-        row, kept = rows[n], now[n]
-        if len(kept) == len(row) and kept[:cut] != row[:cut]:
-            lead = (c if c == k else FIELD_BARRIER for c, k in zip(row, kept[:cut]))
+        # Only the lead is read: a history header later on the line
+        # (``| History: | Note: gone``) may leave the rest of it shorter,
+        # or none of it, never moving what stands before ``cut``, which
+        # the record as it is now keeps in place or leaves blank.
+        row, kept = rows[n], now[n][:cut].ljust(cut)
+        if kept != row[:cut] and all(k in (c, " ") for c, k in zip(row, kept)):
+            lead = (c if c == k else FIELD_BARRIER for c, k in zip(row, kept))
             out[n] = "".join(lead) + row[cut:]
     return out
 

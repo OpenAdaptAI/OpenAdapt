@@ -368,7 +368,7 @@ def test_r83_a_long_heading_is_tested_for_history_once(
 
 
 def test_r83_one_word_misses_are_never_kept() -> None:
-    from openadapt_types import evidence as shared
+    from openadapt import _evidence as shared
 
     text = "a" * 200_000
     for spans in (_evidence._spans, shared._spans):

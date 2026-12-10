@@ -377,7 +377,7 @@ def _cpu(fn: Any) -> float:
 
 
 def test_r82_a_punctuation_run_is_read_linearly() -> None:
-    from openadapt_types import evidence as shared
+    from openadapt import _evidence as shared
 
     for spans in (_evidence._spans, shared._spans):
         times = [
@@ -423,7 +423,7 @@ def _want(value: str, text: str) -> list[tuple[int, int]]:
 
 @pytest.mark.parametrize(("value", "text"), SINGLE_CASES)
 def test_r82_one_word_spans_match_re(value: str, text: str) -> None:
-    from openadapt_types import evidence as shared
+    from openadapt import _evidence as shared
 
     want = _want(value, text)
     assert _evidence._spans(value, text) == want

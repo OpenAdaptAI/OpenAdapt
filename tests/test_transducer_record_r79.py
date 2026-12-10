@@ -225,7 +225,7 @@ def test_r79_case_is_ignored_as_re_ignores_it(value: str, text: str) -> None:
 
 
 def test_r79_a_dotted_capital_i_is_already_there() -> None:
-    from openadapt_types import evidence as shared
+    from openadapt import _evidence as shared
 
     for ev in (_evidence, shared):
         # Before R79: MATCH, ``İ`` read as no ``i``.

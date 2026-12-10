@@ -55,6 +55,7 @@ from openadapt.transducer_fields import (
     _json_text,
     _json_whole,
     _Pairs,
+    _unparted_spans,
     current_fields,
     current_record_parts,
     element_fields_against,
@@ -880,8 +881,10 @@ def _part_entries(
     rest_blank = end_at >= tail  # nothing but space after it on its line
     out: list[tuple[str, str]] = []
     # Never a field inside a URL (``Link: https://example.test/item;
-    # version=2`` shows no ``version``).
-    uris = uri_spans(part)
+    # version=2`` shows no ``version``), nor a key of a JSON object after
+    # other text on its line (``Beta | {"ID":"B","Mode":"Active"}`` shows
+    # no ``Mode``: :func:`~openadapt.transducer_fields._unparted_spans`).
+    uris = _unparted_spans(part, uri_spans(part))
     # Nor inside a balanced pair of parentheses, at any depth: a ``;``, ``,``
     # or ``|`` there parts nothing (``Dose (Order (Billing; Type: A))
     # Reference: Wrong`` is one longer label's field), and a value runs on

@@ -648,6 +648,6 @@ def test_r80_phrase_spans_match_re(value: str, text: str) -> None:
         and _evidence._right_ok(text, m.end())
     ]  # fmt: skip
     assert _evidence._spans(value, text) == want
-    from openadapt_types import evidence as shared
+    from openadapt import _evidence as shared
 
     assert shared._spans(value, text) == want
