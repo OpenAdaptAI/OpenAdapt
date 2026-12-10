@@ -97,6 +97,11 @@ class ScriptedPager:
         assert self.open is not None
         return dict(self.pages[self.page][self.open])
 
+    def read_detail_snapshot(self) -> tuple[str, dict[str, str]]:
+        # One look: the header as it stands once the fields are read.
+        fields = self.read_detail()
+        return self.detail_identity_text(), fields
+
     def back(self) -> None:
         self.open = None
         if self.lost_on_back:
@@ -1160,3 +1165,22 @@ def test_a_list_reordered_before_an_item_opens_is_never_read_in_its_place() -> N
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_PAGE"
+
+
+class HeaderCheckedApartPager(ScriptedPager):
+    """Codex R48: every header look apart from the fields sees record A,
+    while the one look that reads the fields sees record B's header."""
+
+    def read_detail_snapshot(self) -> tuple[str, dict[str, str]]:
+        fields = {k: f"Other {v}" for k, v in self.read_detail().items()}
+        return "acme / gadgets", fields
+
+    def detail_digest(self) -> str:
+        return self.detail_digest_of(self.read_detail_snapshot()[1])
+
+
+def test_detail_fields_are_held_to_the_header_read_in_their_own_look() -> None:
+    pager = HeaderCheckedApartPager([[_item(1), _item(2)]])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "WRONG_RECORD"

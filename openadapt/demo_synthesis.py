@@ -2737,6 +2737,12 @@ class ListDetailPager(Protocol):
 
     def read_detail(self) -> dict[str, str]: ...
 
+    def read_detail_snapshot(self) -> tuple[str, dict[str, str]]:
+        """``(detail_identity_text(), read_detail())`` read off one look at
+        the detail: the record the header names is the record the fields
+        were read from."""
+        ...
+
     def detail_digest_of(self, fields: Mapping[str, str]) -> str:
         """The digest :meth:`detail_digest` gives for a detail showing ``fields``."""
         ...
@@ -2783,7 +2789,10 @@ def collect_list_and_detail(
     item: record the detail on screen, if any, open the item, wait for a
     detail page whose digest differs from both that one and the previous
     item's (``STALE_DETAIL``), check the detail page's identity header the
-    same way, read its fields, check the header and digest again and check
+    same way, read its fields and its header again in one look
+    (``read_detail_snapshot``), that header checked too, so fields read off
+    another record never pass under a header checked apart from them, check
+    the digest again and check
     that the digest of the fields read is the one that passed, so the
     fields belong to the checked detail, go back, and wait until the list page digest
     equals the one recorded before the item was opened (``LOST_PLACE``).
@@ -2908,10 +2917,11 @@ def collect_list_and_detail(
                     "WRONG_RECORD", "detail identity header does not match"
                 )
             prev_detail = fresh[0]
-            fields = pager.read_detail()
-            # The fields must come from the detail whose header was checked:
-            # a record or item that changed during the read is refused.
-            if not _identity_matches(pager.detail_identity_text(), expected):
+            # The header and the fields from one look: a header checked in
+            # another (record A shown again for it) never vouches for
+            # fields read off record B.
+            header, fields = pager.read_detail_snapshot()
+            if not _identity_matches(header, expected):
                 raise Escalation(
                     "WRONG_RECORD", "detail identity header changed during the read"
                 )
@@ -3070,6 +3080,27 @@ Aimed = tuple[float, float, Any, Any, float, float, list[list[float]], Any]
 #: What :meth:`PlaywrightAnchorKernel._flat_clear` gives where the browser
 #: has no DevTools: the scripts' own walks still ran.
 _NO_DEVTOOLS = -1
+
+
+def _end_watch(page: Any) -> None:
+    """End any watch :data:`_WATCH_JS` left on ``page`` (:data:`_UNWATCH_JS`);
+    nothing when the page already went."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    with contextlib.suppress(PlaywrightError):
+        page.evaluate(_UNWATCH_JS)
+
+
+def _let_go(handles: Iterable[Any]) -> None:
+    """Dispose of each browser handle in ``handles`` (None skipped): a look
+    that only reads leaves none behind in the browser, however often it is
+    taken. One whose page or document already went is gone anyway."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    for handle in handles:
+        if handle is not None:
+            with contextlib.suppress(PlaywrightError):
+                handle.dispose()
 
 
 class PlaywrightAnchorKernel:
@@ -4032,12 +4063,13 @@ class PlaywrightAnchorKernel:
         still painted (no opacity 0 on it or around it, visible) and take a
         press, as must the element hit and each up from it
         (:data:`_HIT_PRESSABLE_JS`), and ``recheck`` pass, or this halts
-        (``STALE_PAGE``) with nothing counted or pressed."""
+        (``STALE_PAGE``) with nothing counted or pressed. ``recheck`` (a
+        whole list read again) runs first and what is under the pointer is
+        checked last, right before the press: a button that comes over the
+        row while the list is read takes no press."""
         hit = aimed[2]
-        if not self._still_aimed(handle, aimed, row, controls):
-            raise Escalation(
-                "STALE_PAGE", "the control is no longer where the pointer rests"
-            )
+        if recheck is not None:
+            recheck()
         if row_text is not None and self._row_text(row) != row_text:
             raise Escalation("STALE_PAGE", "the row's text changed under the pointer")
         # Playwright takes aria-disabled from the DOM parent, not the slot a
@@ -4048,8 +4080,10 @@ class PlaywrightAnchorKernel:
             or not hit.evaluate(_HIT_PRESSABLE_JS, row or handle)
         ):
             raise Escalation("STALE_PAGE", "the control does not take a press")
-        if recheck is not None:
-            recheck()
+        if not self._still_aimed(handle, aimed, row, controls):
+            raise Escalation(
+                "STALE_PAGE", "the control is no longer where the pointer rests"
+            )
         if commits:
             self._count_commit()
             self._arm_commit_watch()
@@ -5576,6 +5610,120 @@ _LOOK_JS = (
 """
 )
 
+#: Where :data:`_WATCH_JS` keeps its watch of the page, on the document.
+_WATCH_KEY = "openadapt:watch"
+
+#: Watch the page (the document and each open shadow root in it) for any
+#: change to its nodes, attributes or text, and for any input a person
+#: makes (a box checked, a value typed: ``input`` and ``change``, which no
+#: node records), until the read after the query takes it
+#: (:data:`_TAKE_WATCH_JS`): what changed
+#: between a Playwright query and that read, even changed back, makes the
+#: query's elements no account of the page. A form control's state set by
+#: script (``.checked``, ``.value``, ``.selected``, ``.selectedIndex``,
+#: ``.indeterminate``, ``.disabled``, a form's ``reset()``) fires neither:
+#: each such setter is watched while the watch lasts, as are the focus
+#: moving and the URL's fragment (``:focus``, ``:target``), and every
+#: control's state is compared with what it was when the watch began
+#: (``state()``), so a checkbox checked by script between two queries,
+#: and checked back, is a change all the same.
+_WATCH_JS = (
+    "() => {"
+    f"const key = Symbol.for({json.dumps(_WATCH_KEY)});"
+    """
+  if (document[key]) document[key].stop();
+  const w = {seen: false, undo: []};
+  w.obs = new MutationObserver(() => { w.seen = true; });
+  const input = () => { w.seen = true; };
+  const roots = [document];
+  for (let i = 0; i < roots.length; i++) {
+    for (const e of roots[i].querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
+  }
+  w.state = () => {
+    const out = [];
+    for (const r of roots) {
+      for (const e of r.querySelectorAll('input, select, textarea, option, button, fieldset')) {
+        out.push([e.checked, e.indeterminate, e.selected, e.disabled,
+          typeof e.value === 'string' ? e.value : null]);
+      }
+    }
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    out.push([a ? a.localName : null, location.href]);
+    return JSON.stringify(out);
+  };
+  w.began = w.state();
+  // A setter or method of a form control, watched while the watch lasts
+  // and put back as it was when it ends.
+  const hook = (proto, name) => {
+    const d = proto && Object.getOwnPropertyDescriptor(proto, name);
+    if (!d || !d.configurable) return;
+    const own = d.set ? {...d, set(v) { w.seen = true; return d.set.call(this, v); }}
+      : typeof d.value === 'function'
+        ? {...d, value(...a) { w.seen = true; return d.value.apply(this, a); }} : null;
+    if (!own) return;
+    Object.defineProperty(proto, name, own);
+    w.undo.push(() => Object.defineProperty(proto, name, d));
+  };
+  const watched = {
+    HTMLInputElement: ['checked', 'value', 'indeterminate', 'disabled', 'valueAsNumber',
+      'valueAsDate', 'stepUp', 'stepDown', 'setRangeText'],
+    HTMLSelectElement: ['value', 'selectedIndex', 'disabled'],
+    HTMLOptionElement: ['selected', 'disabled'],
+    HTMLTextAreaElement: ['value', 'disabled', 'setRangeText'],
+    HTMLButtonElement: ['disabled', 'value'],
+    HTMLFieldSetElement: ['disabled'],
+    HTMLFormElement: ['reset'],
+  };
+  for (const [cls, names] of Object.entries(watched)) {
+    for (const n of names) hook(window[cls] && window[cls].prototype, n);
+  }
+  // A change event stays in its shadow root: each root is listened on.
+  const EVENTS = ['input', 'change', 'reset', 'focusin', 'focusout'];
+  const each = how => {
+    roots.forEach(r => EVENTS.forEach(t => r[how](t, input, true)));
+    ['hashchange', 'popstate'].forEach(t => window[how](t, input, true));
+  };
+  w.stop = () => {
+    w.obs.disconnect();
+    each('removeEventListener');
+    w.undo.splice(0).reverse().forEach(f => f());
+  };
+  each('addEventListener');
+  for (const r of roots) {
+    w.obs.observe(r, {subtree: true, childList: true, attributes: true,
+      characterData: true});
+  }
+  document[key] = w;
+}"""
+)
+
+#: Whether the page changed since :data:`_WATCH_JS` began watching it,
+#: the watch ended either way (``takeWatch()``): none watching is a change.
+_TAKE_WATCH_JS = (
+    f"const watchKey = Symbol.for({json.dumps(_WATCH_KEY)});"
+    """
+  const takeWatch = () => {
+    const watch = document[watchKey];
+    const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0
+      || watch.state() !== watch.began;
+    if (watch) {
+      watch.stop();
+      delete document[watchKey];
+    }
+    return moved;
+  };
+"""
+)
+
+#: End :data:`_WATCH_JS`'s watch, if one is left, its setters put back: a
+#: look that halted, or never read, before taking it.
+_UNWATCH_JS = (
+    "() => {"
+    f"const key = Symbol.for({json.dumps(_WATCH_KEY)});"
+    "if (document[key]) { document[key].stop(); delete document[key]; } }"
+)
+
 #: What :data:`_SHOWN_JS` returns for a selector only Playwright can parse.
 _NOT_CSS = "openadapt:not-css"
 
@@ -5589,10 +5737,13 @@ _UNREADABLE = "openadapt:unreadable"
 #: :data:`_LOOK_JS` cannot match, or cannot be sure to order as Playwright
 #: does, takes the elements Playwright found for it, in its order (``null``
 #: when it has none: then :data:`_NOT_CSS` comes back and the caller passes
-#: them). Text it cannot read returns :data:`_UNREADABLE`.
+#: them), only while nothing on the page changed since :data:`_WATCH_JS`
+#: began watching, before that query (:data:`_MOVED` else). Text it cannot
+#: read returns :data:`_UNREADABLE`.
 _SHOWN_JS = (
     "([sel, found, pick]) => {"
     + _LOOK_JS
+    + _TAKE_WATCH_JS
     + """
   try {
     let els;
@@ -5604,6 +5755,8 @@ _SHOWN_JS = (
         if (e instanceof Unreadable) throw e;
         return 'openadapt:not-css';
       }
+    } else if (takeWatch()) {
+      return 'openadapt:moved';
     } else {
       els = any ? found.some(shown) : found.filter(shown);
     }
@@ -5930,10 +6083,12 @@ def _css_text_branches(css: str) -> list[tuple[str, list[tuple[str, str]]]]:
     return out
 
 
-def _top_text_pseudos(css: str) -> int:
+def _top_text_pseudos(css: str, nested: bool = False) -> int:
     """How many of Playwright's text pseudo-classes ``css`` names outside
     quotes and every function: those :func:`_css_text_branches` reads,
-    and those of a compound before a combinator, which it drops."""
+    and those of a compound before a combinator, which it drops. With
+    ``nested``, those inside a function too (``main:has(span:text-is("No
+    rows"))``), whose element is not the one the selector returns."""
     names = ("has-text", "text-is", "text-matches", "text")
     count, depth, i, quote = 0, 0, 0, ""
     while i < len(css):
@@ -5949,17 +6104,50 @@ def _top_text_pseudos(css: str) -> int:
             depth += 1
         elif c == ")":
             depth = max(0, depth - 1)
-        elif depth == 0 and c == ":":
+        elif (depth == 0 or nested) and c == ":":
             count += any(css.startswith(f"{n}(", i + 1) for n in names)
         i += 1
     return count
 
 
+#: Playwright engines whose body is another selector, matched against
+#: elements other than the one returned (``internal:has="..."``), or which
+#: ask text of what is inside the element (``internal:has-text=``).
+_NESTING_ENGINES = frozenset(
+    {
+        "internal:has",
+        "internal:has-not",
+        "internal:and",
+        "internal:or",
+        "internal:chain",
+        "internal:has-text",
+        "internal:has-not-text",
+    }
+)
+
+
+def _nested_text_ask(name: str, body: str) -> bool:
+    """Whether selector part ``name``/``body`` (:func:`_selector_parts`)
+    asks something of the text of an element other than the one it
+    returns: a text pseudo-class inside a CSS function (``:has()``,
+    ``:is()``, ``:where()``, ``:not()``), or a nesting engine that names
+    text at all. What that element paints is not read here."""
+    if name == "css":
+        css = body.strip(_JS_TRIM)
+        return _top_text_pseudos(css, nested=True) > _top_text_pseudos(css)
+    return name in _NESTING_ENGINES and (
+        name.endswith("-text") or "text" in body.casefold()
+    )
+
+
 def _css_marker_branches(selector: str) -> list[list[Any]] | None:
     """A marker selector that is one CSS part whose text pseudo-classes
-    all sit in the last compound of their branch, each ``:has-text``,
-    ``:text-is`` or ``:text-matches`` (which hold for an element whose text
-    holds, children's or not, as Playwright matches them), as its branches
+    all sit in the last compound of their branch, none inside a function,
+    each ``:has-text`` or ``:text-is`` (which hold for an element whose
+    text holds, children's or not, as Playwright matches them) or
+    ``:text-matches`` (which holds, as Playwright matches it, only for an
+    element none of whose children's text matches too: its ask marked
+    ``self``), as its branches
     ``[css, asks]`` (:func:`_css_text_branches`, :func:`_pseudo_ask`), for
     :data:`_EMPTY_ALONE_JS` to match in the task it looks in:
     ``.mark:has-text("No rows")`` is ``.mark`` saying "No rows". None for
@@ -5972,11 +6160,19 @@ def _css_marker_branches(selector: str) -> list[list[Any]] | None:
     body = parts[0][1].strip(_JS_TRIM)
     branches = _css_text_branches(body)
     found = [p for _css, ps in branches for p in ps]
-    if not found or len(found) != _top_text_pseudos(body):
+    if not found or len(found) != _top_text_pseudos(body, nested=True):
         return None
     if any(name == "text" for name, _arg in found):
         return None
-    out = [[css, [_pseudo_ask(*p) for p in ps]] for css, ps in branches]
+
+    def ask_of(name: str, arg: str) -> list[str] | None:
+        # :text-matches holds, as Playwright matches it, only for the
+        # smallest element whose text matches: none of whose children's
+        # does ("self").
+        ask = _pseudo_ask(name, arg)
+        return [*ask, "self"] if ask and name == "text-matches" else ask
+
+    out = [[css, [ask_of(*p) for p in ps]] for css, ps in branches]
     if any(a is None for _css, asks in out for a in asks) or not all(
         css for css, _asks in out
     ):
@@ -5993,13 +6189,18 @@ def _text_steps(selector: str) -> list[tuple[str, list[list[Any]]]] | None:
     on the way, its order kept), ``says`` what that part asks
     (:func:`_part_says`). None when a part's ask is not read here (a text
     pseudo-class in an earlier compound, an argument not read): its paint
-    cannot be checked, and nothing it found holds."""
+    cannot be checked, and nothing it found holds; so is one that asks text
+    of an element it does not return (:func:`_nested_text_ask`:
+    ``main:has(span:text-is("No rows"))`` asks it of the span, hidden or
+    not, and returns the main)."""
     parts = _selector_parts(selector)
     captured = next((i for i, p in enumerate(parts) if p[3]), None)
     last = len(parts) if captured is None else captured + 1
     steps: list[tuple[str, list[list[Any]]]] = []
     for at in range(last):
         name, body, _start, _capture = parts[at]
+        if _nested_text_ask(name, body):
+            return None
         if name == "css":
             pseudos = _top_text_pseudos(body.strip(_JS_TRIM))
             if not pseudos:
@@ -6113,43 +6314,6 @@ def _text_chain(selector: str) -> list[list[Any]] | None:
             return None
     return steps
 
-
-#: Where :data:`_WATCH_JS` keeps its watch of the page, on the document.
-_WATCH_KEY = "openadapt:watch"
-
-#: Watch the page (the document and each open shadow root in it) for any
-#: change to its nodes, attributes or text, and for any input a person
-#: makes (a box checked, a value typed: ``input`` and ``change``, which no
-#: node records), until :data:`_EMPTY_ALONE_JS` reads it: what changed
-#: between a Playwright query and that read, even changed back, makes the
-#: query's elements no account of the page.
-_WATCH_JS = (
-    "() => {"
-    f"const key = Symbol.for({json.dumps(_WATCH_KEY)});"
-    """
-  if (document[key]) document[key].stop();
-  const w = {seen: false};
-  w.obs = new MutationObserver(() => { w.seen = true; });
-  const input = () => { w.seen = true; };
-  const roots = [document];
-  for (let i = 0; i < roots.length; i++) {
-    for (const e of roots[i].querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
-  }
-  // A change event stays in its shadow root: each root is listened on.
-  const each = how => roots.forEach(r => ['input', 'change']
-    .forEach(t => r[how](t, input, true)));
-  w.stop = () => {
-    w.obs.disconnect();
-    each('removeEventListener');
-  };
-  each('addEventListener');
-  for (const r of roots) {
-    w.obs.observe(r, {subtree: true, childList: true, attributes: true,
-      characterData: true});
-  }
-  document[key] = w;
-}"""
-)
 
 #: Where text is set in a box, for a reader with :data:`_LOOK_JS`:
 #: ``measured(text, ps)`` its width in style ``ps`` (a canvas measuring
@@ -6341,7 +6505,7 @@ _EMPTY_ALONE_JS = (
     "([empty, item, says, watched, bare]) => {"
     + _LOOK_JS
     + _TEXT_PLACE_JS
-    + f"const watchKey = Symbol.for({json.dumps(_WATCH_KEY)});"
+    + _TAKE_WATCH_JS
     + """
   const NOT_CSS = {};
   const spaces = t => t.replace(/[\u200b\u00ad]/g, '').trim().replace(/\\s+/g, ' ');
@@ -6646,9 +6810,11 @@ _EMPTY_ALONE_JS = (
   // A marker whose one CSS selector holds its text pseudo-classes only in
   // the last compound of each branch (bare: each branch's CSS without them
   // and its asks, from _css_marker_branches) is matched here, in this task,
-  // as Playwright matches it (by its text as in the DOM) and held to say it
-  // as shown, branch by branch: a hidden overlap of marker and row is
-  // nothing beside a shown marker.
+  // as Playwright matches it (by its text as in the DOM; a 'self' ask, from
+  // :text-matches, only where no child's text matches too) and held to say
+  // it as shown, that same element, branch by branch: a hidden overlap of
+  // marker and row is nothing beside a shown marker, and a painted span in
+  // a main Playwright does not match never vouches for a clear one it does.
   const bareAny = strict => {
     const ok = pwFits(strict);
     return bare.some(([css, want]) => {
@@ -6659,8 +6825,16 @@ _EMPTY_ALONE_JS = (
         if (e instanceof Unreadable) throw e;
         throw NOT_CSS;
       }
-      return els.some(el => ok(el)
-        && want.every(a => asks(a)(domText(el)) && asks(a)(domText(el, true))));
+      return els.some(el => ok(el) && want.every(a => {
+        const holds = asks(a);
+        if (!holds(domText(el)) || !holds(domText(el, true))) return false;
+        if (a[3] !== 'self') return true;
+        // As Playwright's :text-matches: no child of its matches too.
+        for (const c of el.childNodes) {
+          if (c.nodeType === 1 && holds(domText(c))) return false;
+        }
+        return !(el.shadowRoot && holds(domText(el.shadowRoot)));
+      }));
     });
   };
   const any = ([sel, found, text, strict, chain, paint], check = () => true,
@@ -6683,12 +6857,7 @@ _EMPTY_ALONE_JS = (
     const painted = painting(paint);
     return found.some(el => ok(el) && check(el) && painted(el));
   };
-  const watch = document[watchKey];
-  const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
-  if (watch) {
-    watch.stop();
-    delete document[watchKey];
-  }
+  const moved = takeWatch();
   try {
     const alone = any(empty, saying, true) && !any(item);
     return watched && moved ? 'openadapt:moved' : alone;
@@ -6956,8 +7125,9 @@ _MODAL_READ_JS = (
   // it: an empty 140px ::before puts an ::after's "From" 140px further in.
   // Set apart (absolute, fixed, floated), two that do not fit on one line,
   // text that wraps in its own box or line (wraps), an empty box of some
-  // size on a line of its own, or the other box floated with some size
-  // (it pushes the line aside), it is past knowing: Unreadable.
+  // size on a line of its own, or the other box or a child floated with
+  // some size (it pushes the line aside, block or inline), it is past
+  // knowing: Unreadable.
   const alonePlace = (el, which, q, s, text, ps) => {
     const px = (st, k) => parseFloat(st[k]) || 0;
     const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
@@ -6967,6 +7137,31 @@ _MODAL_READ_JS = (
       - cl);
     const apart = st => /^(absolute|fixed)$/.test(st.position) || st.float !== 'none';
     if (apart(ps)) throw new Unreadable('generated text set apart');
+    // A floated box of some size beside it, the other generated box or a
+    // child, pushes the line's text aside as far down as it reaches,
+    // whatever either box's display: an empty 140px ::before floated left
+    // puts a block ::after's "From" 140px further in, past knowing here.
+    for (const w of ['::before', '::after']) {
+      if (w === which) continue;
+      const st = getComputedStyle(el, w);
+      if (st.display === 'none' || /^(none|normal)$/.test(st.content)
+          || st.float === 'none') continue;
+      const t = pseudoText(el, w, '').trim();
+      if (t || textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right') > 0
+          || parseFloat(st.width) > 0 || parseFloat(st.height) > 0) {
+        throw new Unreadable('floated generated box beside the text');
+      }
+    }
+    for (const c of flatKids(el)) {
+      if (c.nodeType !== 1) continue;
+      const cs = getComputedStyle(c);
+      if (cs.display === 'none' || cs.float === 'none') continue;
+      const r = c.getBoundingClientRect();
+      if (r.width > 0 || r.height > 0
+          || sides(cs, 'Left') + sides(cs, 'Right') > 0) {
+        throw new Unreadable('floated box beside the generated text');
+      }
+    }
     const inner = (t, st, w) => st.display === 'inline' ? 0 : placed(t, st, w);
     if (!/^inline/.test(ps.display)) {
       const w = Math.min(Math.max(0, cw - sides(ps, 'Left') - sides(ps, 'Right')),
@@ -6981,15 +7176,7 @@ _MODAL_READ_JS = (
         : pseudoText(el, w, '').split(/\s+/).filter(Boolean).join(' ');
       if (st.display === 'none' || /^(none|normal)$/.test(st.content)) continue;
       const width = textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right');
-      if (st.float !== 'none') {
-        // A floated box of some size pushes the line's text aside, as far
-        // down as it reaches: an empty 140px one floated left puts "From"
-        // 140px further in, past knowing here.
-        if (t || width > 0 || parseFloat(st.width) > 0 || parseFloat(st.height) > 0) {
-          throw new Unreadable('floated generated box beside the text');
-        }
-        continue;
-      }
+      // A floated one of some size halted above; one of none takes no room.
       if (apart(st)) continue;
       if (!t) {
         // An empty box takes its room on the line, or, one of its own,
@@ -7109,34 +7296,22 @@ _MODAL_READ_JS = (
 """
 )
 
-#: Whether the page changed since :data:`_WATCH_JS` began watching it,
-#: the watch ended either way (``takeWatch()``): none watching is a change.
-_TAKE_WATCH_JS = (
-    f"const watchKey = Symbol.for({json.dumps(_WATCH_KEY)});"
-    """
-  const takeWatch = () => {
-    const watch = document[watchKey];
-    const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
-    if (watch) {
-      watch.stop();
-      delete document[watchKey];
-    }
-    return moved;
-  };
-"""
-)
-
 #: What :data:`_ROWS_JS` returns when the page changed while Playwright
 #: found the elements it reads.
 _MOVED = "openadapt:moved"
 
-#: The list's rows at one instant, as ``[rows, elements]``: the item
+#: The list's rows at one instant, as ``[rows, elements]`` (``elements``
+#: only with ``keep``, else null: a count or digest leaves no handle in the
+#: browser): the item
 #: selector ``sel`` matched here (:data:`_LOOK_JS`), and for each element
 #: it matches ``[text, identity]`` when it is shown (its own box, or, for a
 #: row with none or one clipped away, a descendant that shows), else null:
 #: the text it renders and the attributes that tell rows alike in text
 #: apart (a link's ``href``, ``id``, ``data-*``, a label, a value) of it
-#: and each element in it, in its open shadow roots too, in document order.
+#: and each element in it, in its open shadow roots too, in document order,
+#: with where each ``href``, ``action``, ``formaction`` or ``src`` leads
+#: from the document's base as it is now: a relative ``href="1"`` that
+#: leads elsewhere once the page's ``<base>`` changes is another row.
 #: Which elements match, which show, their order and what each is all come
 #: from this one task. A selector only Playwright parses, or a list of
 #: them matching in two trees (whose order may not be Playwright's), takes
@@ -7145,11 +7320,19 @@ _MOVED = "openadapt:moved"
 #: (:data:`_MOVED` else); with none found, :data:`_NOT_CSS`.
 #: :data:`_UNREADABLE` when a row cannot be read.
 _ROWS_JS = (
-    "([sel, found]) => {"
+    "([sel, found, keep]) => {"
     + _LOOK_JS
     + _TAKE_WATCH_JS
     + """
-  const KEEP = /^(id|name|href|value|title|for|aria-label|data-.*)$/;
+  const KEEP = /^(id|name|href|xlink:href|action|formaction|src|value|title|for|aria-label|data-.*)$/;
+  const LINK = /^(href|xlink:href|action|formaction|src)$/;
+  const leads = (n, v) => {
+    try {
+      return new URL(v, n.ownerDocument.baseURI).href;
+    } catch (e) {
+      return null;
+    }
+  };
   const identity = row => {
     const said = [];
     const nodes = [row, ...everything(row, [])];
@@ -7158,6 +7341,7 @@ _ROWS_JS = (
       const attrs = [];
       for (const a of n.attributes) {
         if (KEEP.test(a.name)) attrs.push([a.name, a.value]);
+        if (LINK.test(a.name)) attrs.push(['.' + a.name, leads(n, a.value)]);
       }
       if (typeof n.value === 'string') attrs.push(['.value', n.value]);
       said.push([n.localName, attrs]);
@@ -7180,7 +7364,8 @@ _ROWS_JS = (
     } else if (takeWatch()) {
       return ['openadapt:moved', []];
     }
-    return [els.map(el => (shown(el) ? [renderedText(el), identity(el)] : null)), els];
+    const rows = els.map(el => (shown(el) ? [renderedText(el), identity(el)] : null));
+    return [rows, keep ? els : null];
   } catch (e) {
     if (e instanceof Unreadable) return ['openadapt:unreadable', []];
     throw e;
@@ -7189,23 +7374,25 @@ _ROWS_JS = (
 )
 
 #: The rendered text of the first shown match of each of ``sels`` ('' for
-#: none), all matched and read in this one task (:data:`_LOOK_JS`): a
-#: detail's title and status are never read off two renders. With
+#: none), or of every shown match where ``every`` says so (a detail's
+#: identity header, read beside its fields), all matched and read in this
+#: one task (:data:`_LOOK_JS`): a detail's title and status, and the
+#: record it is shown for, are never read off two renders. With
 #: ``found`` (the elements Playwright found for each, where one selector
 #: only Playwright parses), those, only while nothing on the page changed
 #: since :data:`_WATCH_JS` began watching, before those queries
 #: (:data:`_MOVED` else); with none found, :data:`_NOT_CSS` for a selector
 #: only Playwright parses. :data:`_UNREADABLE` for text that cannot be read.
 _FIELDS_JS = (
-    "([sels, found]) => {"
+    "([sels, found, every]) => {"
     + _LOOK_JS
     + _TAKE_WATCH_JS
     + """
   try {
-    let firsts;
+    let shownEls;
     if (found === null) {
       try {
-        firsts = sels.map(a => shownMatching(a)[0]);
+        shownEls = sels.map(a => shownMatching(a));
       } catch (e) {
         if (e instanceof Unreadable) throw e;
         return 'openadapt:not-css';
@@ -7213,9 +7400,10 @@ _FIELDS_JS = (
     } else if (takeWatch()) {
       return 'openadapt:moved';
     } else {
-      firsts = found.map(els => els.filter(shown)[0]);
+      shownEls = found.map(els => els.filter(shown));
     }
-    return firsts.map(el => (el ? renderedText(el) : ''));
+    return shownEls.map((els, i) => (every[i] ? els.map(el => renderedText(el))
+      : els[0] ? renderedText(els[0]) : ''));
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
     throw e;
@@ -8570,10 +8758,21 @@ class _PlaywrightPager:
         if marked(got, _NOT_CSS):
             # A selector only Playwright parses, or orders its own way: the
             # elements it finds now, in its order, each still checked for
-            # being shown in the task that reads it.
-            found = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
-            got = run(_SHOWN_JS, [selector, found, pick])
+            # being shown in the task that reads it, the page watched from
+            # before that query: any change between them (a box checked by
+            # script) is no account of it.
+            k.page.evaluate(_WATCH_JS)
+            raw = k.page.query_selector_all(selector)
+            try:
+                found = [k._bind(h, left) for h in raw]
+                got = run(_SHOWN_JS, [selector, found, pick])
+            finally:
+                _end_watch(k.page)
+                _let_go(raw)
         k._still_home(left)
+        if marked(got, _MOVED):
+            _let_go([got])
+            raise Escalation("STALE_PAGE", "the page changed while it was read")
         if marked(got, _UNREADABLE):
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
         return got
@@ -8663,127 +8862,138 @@ class _PlaywrightPager:
             for sel, tight in zip(sels, strict, strict=True)
         ]
         got = k.page.evaluate(_EMPTY_ALONE_JS, [*looks, says, False, bare])
-        if got == _NOT_CSS:
-            # A selector only Playwright parses: the elements it finds now,
-            # each still checked for being shown in the one task, a marker
-            # found by its text for still saying it there, the rest matched
-            # anew there. Its queries are separate looks, so the page is
-            # watched from before them to that task: any change to it
-            # between (a "Loading" page queried for rows, both marker and
-            # rows shown by the task), even one changed back, and the
-            # elements found are no account of it, and no end.
-            def paint_of(sel: str) -> Any:
-                # For each part of the marker that asks something of its
-                # text, the elements Playwright takes for the selector up
-                # to it and its nth=: the marker holds only under one that
-                # paints that text (False: an ask not read, never held).
-                steps = _text_steps(sel)
-                if steps is None:
-                    return False
-                return [
-                    [said, [k._bind(h, left) for h in k.page.query_selector_all(pre)]]
-                    for pre, said in steps
-                ]
+        #: Every handle Playwright's queries make, let go once read.
+        made: list[Any] = []
 
-            k.page.evaluate(_WATCH_JS)
-            found = [
-                [
-                    sel,
-                    None
-                    if text
-                    else [k._bind(h, left) for h in k.page.query_selector_all(sel)],
-                    text,
-                    tight,
-                    None,
-                    None if text or i else paint_of(sel),
-                ]
-                for i, (sel, _none, text, tight, _chain, _paint) in enumerate(looks)
-            ]
-            got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True, bare])
-            if got is True and (found[0][1] is not None or found[1][1] is not None):
-                # Each queried again after that task, the rows then the
-                # marker: a state no node records (a checkbox's checked set
-                # by script, a value, the focus) shows a row the watch never
-                # saw come, or clears the marker with the last row in one
-                # task, so the marker found shows only with none queried
-                # after it is still found, after the rows, shown and saying
-                # what it asks.
-                rows = found[1][1]
-                if rows is not None:
-                    rows = [
-                        k._bind(h, left) for h in k.page.query_selector_all(sels[1])
-                    ]
-                marker = found[0][1]
-                if marker is not None:
-                    marker = [
-                        k._bind(h, left) for h in k.page.query_selector_all(sels[0])
+        def query(sel: str) -> list[Any]:
+            found = k.page.query_selector_all(sel)
+            made.extend(found)
+            return found
+
+        watched = got == _NOT_CSS
+        try:
+            if watched:
+                # A selector only Playwright parses: the elements it finds now,
+                # each still checked for being shown in the one task, a marker
+                # found by its text for still saying it there, the rest matched
+                # anew there. Its queries are separate looks, so the page is
+                # watched from before them to that task: any change to it
+                # between (a "Loading" page queried for rows, both marker and
+                # rows shown by the task), even one changed back, and the
+                # elements found are no account of it, and no end.
+                def paint_of(sel: str) -> Any:
+                    # For each part of the marker that asks something of its
+                    # text, the elements Playwright takes for the selector up
+                    # to it and its nth=: the marker holds only under one that
+                    # paints that text (False: an ask not read, never held).
+                    steps = _text_steps(sel)
+                    if steps is None:
+                        return False
+                    return [
+                        [said, [k._bind(h, left) for h in query(pre)]]
+                        for pre, said in steps
                     ]
 
-                # Then both at one instant, as one Playwright query (has and
-                # has_not, both in Playwright 1.44): the page's root holding
-                # a marker (held to visible=true only when it asked for it)
-                # and no item at all in its DOM, so a 0x0 row whose "Data
-                # row" overflows it is an item, and a 0x0 "No rows" beside
-                # no row a marker, its paint checked after. A page with rows
-                # in its DOM, hidden or not, holds a marker alone only with a
-                # marker (held to visible=true only when it asked for it, so
-                # a 0x0 "No rows" overflowing it beside a hidden row is one),
-                # no visible item and nothing both selectors match
-                # (Locator.and_, in 1.34: a 0x0 row the marker's selector
-                # takes too is an item beside it) in one query, and, in one
-                # more, nothing shown that either selector matches
-                # (Locator.or_, its every element read in one task) but the
-                # markers just found. A marker and row shown and cleared
-                # together, or a checkbox that is both marker and item
-                # checked and unchecked, is never the marker alone at one
-                # instant: it is no end, whatever each query alone found
-                # before or after.
-                page = k.page
-
-                def shows(sel: str) -> Any:
-                    return page.locator(f"{sel} >> visible=true")
-
-                root = page.locator(":root")
-                marked = shows(sels[0]) if strict[0] else page.locator(sels[0])
-                alone = (
-                    root.filter(has=marked)
-                    .filter(has_not=page.locator(sels[1]))
-                    .count()
-                    > 0
-                )
-                if not alone:
-                    both = page.locator(sels[0]).and_(page.locator(sels[1]))
-                    beside = root.filter(has=marked).filter(has_not=shows(sels[1]))
-                    alone = beside.filter(has_not=both).count() > 0
-                    if not alone and beside.count() > 0:
-                        # Only elements both take that do not show (a "No
-                        # rows" marker that is a hidden row too) are no item
-                        # beside the marker; one that shows, a 0x0 row whose
-                        # "Data row" overflows it too, is: each read in one
-                        # task.
-                        alone = both.evaluate_all(_NONE_SHOWN_JS) is True
-                    if alone:
-                        marks = page.query_selector_all(sels[0])
-                        only = (
-                            page.locator(sels[0])
-                            .or_(page.locator(sels[1]))
-                            .evaluate_all(_ONLY_MARKERS_JS, marks)
-                        )
-                        alone = only is True
-                again = [
+                k.page.evaluate(_WATCH_JS)
+                found = [
                     [
-                        sels[0],
-                        marker,
-                        looks[0][2],
-                        strict[0],
+                        sel,
+                        None if text else [k._bind(h, left) for h in query(sel)],
+                        text,
+                        tight,
                         None,
-                        None if marker is None else paint_of(sels[0]),
-                    ],
-                    [sels[1], rows, looks[1][2], False, None, None],
+                        None if text or i else paint_of(sel),
+                    ]
+                    for i, (sel, _none, text, tight, _chain, _paint) in enumerate(looks)
                 ]
-                got = alone and k.page.evaluate(
-                    _EMPTY_ALONE_JS, [*again, says, False, bare]
-                )
+                got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True, bare])
+                if got is True and (found[0][1] is not None or found[1][1] is not None):
+                    # Each queried again after that task, the rows then the
+                    # marker: a state no node records (a checkbox's checked set
+                    # by script, a value, the focus) shows a row the watch never
+                    # saw come, or clears the marker with the last row in one
+                    # task, so the marker found shows only with none queried
+                    # after it is still found, after the rows, shown and saying
+                    # what it asks. These queries, the ones after them and
+                    # the last read are watched as the first were: a box
+                    # checked by script among them is no one instant.
+                    k.page.evaluate(_WATCH_JS)
+                    rows = found[1][1]
+                    if rows is not None:
+                        rows = [k._bind(h, left) for h in query(sels[1])]
+                    marker = found[0][1]
+                    if marker is not None:
+                        marker = [k._bind(h, left) for h in query(sels[0])]
+
+                    # Then both at one instant, as one Playwright query (has and
+                    # has_not, both in Playwright 1.44): the page's root holding
+                    # a marker (held to visible=true only when it asked for it)
+                    # and no item at all in its DOM, so a 0x0 row whose "Data
+                    # row" overflows it is an item, and a 0x0 "No rows" beside
+                    # no row a marker, its paint checked after. A page with rows
+                    # in its DOM, hidden or not, holds a marker alone only with a
+                    # marker (held to visible=true only when it asked for it, so
+                    # a 0x0 "No rows" overflowing it beside a hidden row is one),
+                    # no visible item and nothing both selectors match
+                    # (Locator.and_, in 1.34: a 0x0 row the marker's selector
+                    # takes too is an item beside it) in one query, and, in one
+                    # more, nothing shown that either selector matches
+                    # (Locator.or_, its every element read in one task) but the
+                    # markers just found. A marker and row shown and cleared
+                    # together, or a checkbox that is both marker and item
+                    # checked and unchecked, is never the marker alone at one
+                    # instant: it is no end, whatever each query alone found
+                    # before or after.
+                    page = k.page
+
+                    def shows(sel: str) -> Any:
+                        return page.locator(f"{sel} >> visible=true")
+
+                    root = page.locator(":root")
+                    marked = shows(sels[0]) if strict[0] else page.locator(sels[0])
+                    alone = (
+                        root.filter(has=marked)
+                        .filter(has_not=page.locator(sels[1]))
+                        .count()
+                        > 0
+                    )
+                    if not alone:
+                        both = page.locator(sels[0]).and_(page.locator(sels[1]))
+                        beside = root.filter(has=marked).filter(has_not=shows(sels[1]))
+                        alone = beside.filter(has_not=both).count() > 0
+                        if not alone and beside.count() > 0:
+                            # Only elements both take that do not show (a "No
+                            # rows" marker that is a hidden row too) are no item
+                            # beside the marker; one that shows, a 0x0 row whose
+                            # "Data row" overflows it too, is: each read in one
+                            # task.
+                            alone = both.evaluate_all(_NONE_SHOWN_JS) is True
+                        if alone:
+                            marks = query(sels[0])
+                            only = (
+                                page.locator(sels[0])
+                                .or_(page.locator(sels[1]))
+                                .evaluate_all(_ONLY_MARKERS_JS, marks)
+                            )
+                            alone = only is True
+                    again = [
+                        [
+                            sels[0],
+                            marker,
+                            looks[0][2],
+                            strict[0],
+                            None,
+                            None if marker is None else paint_of(sels[0]),
+                        ],
+                        [sels[1], rows, looks[1][2], False, None, None],
+                    ]
+                    got = alone and k.page.evaluate(
+                        _EMPTY_ALONE_JS, [*again, says, True, bare]
+                    )
+        finally:
+            if watched:
+                _end_watch(k.page)
+            _let_go(made)
         k._still_home(left)
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
@@ -8854,26 +9064,40 @@ class _PlaywrightPager:
         selector only Playwright parses is found by Playwright and read in
         the next task, the page watched from before those queries: any
         change between them halts ``STALE_DETAIL``."""
+        return self._fields_with(None)[1]
+
+    def _fields_with(self, identity: str | None) -> tuple[str, dict[str, str]]:
+        """The identity header anchor ``identity`` shows ('' for none or no
+        anchor) and each field's text, all found and read in the one task
+        of :meth:`read_fields`: a header read in another task could be
+        another record's, its fields this one's."""
         k = self.k
         names = list(self.a["fields"])
         sels = [k.catalog.spec(a).selector for a in self.a["fields"].values()]
+        every = [False] * len(sels)
+        if identity is not None:
+            sels.append(k.catalog.spec(identity).selector)
+            every.append(True)
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
-        got = k.page.evaluate(_FIELDS_JS, [sels, None])
+        got = k.page.evaluate(_FIELDS_JS, [sels, None, every])
         if got == _NOT_CSS:
             k.page.evaluate(_WATCH_JS)
-            found = [
-                [k._bind(h, left) for h in k.page.query_selector_all(sel)]
-                for sel in sels
-            ]
-            got = k.page.evaluate(_FIELDS_JS, [sels, found])
+            raws = [k.page.query_selector_all(sel) for sel in sels]
+            try:
+                found = [[k._bind(h, left) for h in raw] for raw in raws]
+                got = k.page.evaluate(_FIELDS_JS, [sels, found, every])
+            finally:
+                _end_watch(k.page)
+                _let_go(h for raw in raws for h in raw)
         k._still_home(left)
         if got == _MOVED:
             raise Escalation("STALE_DETAIL", "the fields changed while they were read")
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
-        return {
+        header = self._one_identity(got.pop()) if identity is not None else ""
+        return header, {
             name: " ".join(str(text).split())
             for name, text in zip(names, got, strict=True)
         }
@@ -9201,14 +9425,19 @@ class _PlaywrightPager:
 
 
 class _PlaywrightListDetailPager(_PlaywrightPager):
-    def _rows(self) -> tuple[list[Any], str]:
-        """One look at the list: its shown item elements, each bound to the
-        authorized origin, and the digest of what each one is
-        (:data:`_ROWS_JS`), found, shown and read in one task: a row shown
-        only once another went is never counted beside it. A selector only
-        Playwright parses is found by Playwright and read in the next task,
-        the page watched from before that query: any change between them
-        halts ``STALE_PAGE``.
+    def _rows(self, keep: bool = False) -> tuple[list[Any], str]:
+        """One look at the list: its shown rows and the digest of what each
+        one is (:data:`_ROWS_JS`), found, shown and read in one task: a row
+        shown only once another went is never counted beside it. A
+        selector only Playwright parses is found by Playwright and read in
+        the next task, the page watched from before that query: any change
+        between them halts ``STALE_PAGE``.
+
+        With ``keep``, each row is its element, bound to the authorized
+        origin, for the caller to press and then dispose of
+        (:func:`_let_go`); without, each is its ``[text, identity]`` alone,
+        and the look leaves no handle in the browser: a count or a digest
+        taken any number of times holds none.
 
         A row kept attached but hidden (opacity 0, ``visibility: hidden``,
         no box) is never counted or opened.
@@ -9218,27 +9447,54 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
-        got = k.page.evaluate_handle(_ROWS_JS, [selector, None])
-        rows = got.get_property("0").json_value()
-        if rows == _NOT_CSS:
+
+        def look(found: Any) -> tuple[Any, Any]:
+            if not keep:
+                return k.page.evaluate(_ROWS_JS, [selector, found, False]), None
+            got = k.page.evaluate_handle(_ROWS_JS, [selector, found, True])
+            head = got.get_property("0")
+            try:
+                return [head.json_value(), None], got
+            finally:
+                _let_go([head])
+
+        read, got = look(None)
+        if read[0] == _NOT_CSS:
+            _let_go([got])
             k.page.evaluate(_WATCH_JS)
-            found = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
-            got = k.page.evaluate_handle(_ROWS_JS, [selector, found])
-            rows = got.get_property("0").json_value()
-        k._still_home(left)
-        if rows == _MOVED:
-            raise Escalation("STALE_PAGE", "the list changed while it was read")
-        if rows == _UNREADABLE:
-            raise Escalation("STALE_PAGE", "the list shows rows that cannot be read")
-        els = got.get_property("1")
-        shown = [
-            (k._bind(els.get_property(str(i)).as_element(), left), row)
-            for i, row in enumerate(rows)
-            if row
-        ]
-        said = [json.dumps([" ".join(str(row[0]).split()), row[1]]) for _, row in shown]
-        digest = hashlib.sha256("\n".join(said).encode("utf-8")).hexdigest()
-        return [h for h, _ in shown], digest
+            raw = k.page.query_selector_all(selector)
+            try:
+                read, got = look([k._bind(h, left) for h in raw])
+            finally:
+                _end_watch(k.page)
+                _let_go(raw)
+        rows = read[0]
+        try:
+            k._still_home(left)
+            if rows == _MOVED:
+                raise Escalation("STALE_PAGE", "the list changed while it was read")
+            if rows == _UNREADABLE:
+                raise Escalation(
+                    "STALE_PAGE", "the list shows rows that cannot be read"
+                )
+            shown = [(i, row) for i, row in enumerate(rows) if row]
+            said = [json.dumps([" ".join(str(r[0]).split()), r[1]]) for _, r in shown]
+            digest = hashlib.sha256("\n".join(said).encode("utf-8")).hexdigest()
+            if not keep:
+                return [row for _, row in shown], digest
+            els = got.get_property("1")
+            held: list[Any] = []
+            try:
+                for i, _row in shown:
+                    held.append(els.get_property(str(i)).as_element())
+                return [k._bind(h, left) for h in held], digest
+            except BaseException:
+                _let_go(held)
+                raise
+            finally:
+                _let_go([els])
+        finally:
+            _let_go([got])
 
     def detail_identity_text(self) -> str:
         return self._identity_of(self.a["detail_identity_anchor"])
@@ -9255,12 +9511,15 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
 
     def open_item(self, index: int, digest: str | None = None) -> None:
         anchor = self.a["item_anchor"]
+        #: Every handle the press takes, let go once it is sent or halted.
+        held: list[Any] = []
 
         def click() -> Any:
             left = self.k._left_origin
             # The row is taken from the look that is checked: after any
             # dialog, right before the press.
-            items, now = self._rows()
+            items, now = self._rows(keep=True)
+            held.extend(items)
             if digest is not None and now != digest:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
             if not 0 <= int(index) < len(items):
@@ -9270,18 +9529,21 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 # A row of no height shows only what overflows it: that is
                 # what a person clicks, and the click reaches the row.
                 found = items[int(index)].evaluate_handle(_CLICK_TARGET_JS, skip)
+                held.append(found)
                 target = found.get_property("0").as_element()
                 hit = found.get_property("3").as_element()
+                chain = found.get_property("4")
+                held.extend([target, hit, chain])
                 if target is None or hit is None:
                     raise Escalation(
                         "STALE_PAGE", "the list item shows nothing to click"
                     )
                 target = self.k._bind(target, left)
-                x, y = (found.get_property(i).json_value() for i in ("1", "2"))
+                x, y = found.evaluate("f => [f[1], f[2]]")
                 # The elements from the one hit up to the row, taken in the
                 # task that found the point: a page changed after it is
                 # another chain.
-                at = (float(x), float(y), hit, found.get_property("4"))
+                at = (float(x), float(y), hit, chain)
                 # A point DevTools finds on a control inside a closed shadow
                 # root (a switch in the row's middle), disabled or not, is
                 # passed for the next.
@@ -9295,7 +9557,8 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 # every row's links and attributes too, and the row the
                 # same element: a hover that sends the row elsewhere, or
                 # changes another, is another list.
-                again, after = self._rows()
+                again, after = self._rows(keep=True)
+                held.extend(again)
                 if after != now or not again[int(index)].evaluate(
                     "(a, b) => a === b", row
                 ):
@@ -9305,7 +9568,10 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
 
             return self.k._click_now(target, anchor, at, row, same_list)
 
-        self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
+        try:
+            self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
+        finally:
+            _let_go(held)
 
     def detail_ready(self) -> bool:
         return self._shown(self.a["detail_ready_anchor"])
@@ -9319,6 +9585,11 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
 
     def read_detail(self) -> dict[str, str]:
         return self.read_fields()
+
+    def read_detail_snapshot(self) -> tuple[str, dict[str, str]]:
+        """The detail's identity header and fields, read in one task
+        (:meth:`_fields_with`)."""
+        return self._fields_with(self.a["detail_identity_anchor"])
 
     def back(self) -> None:
         k = self.k

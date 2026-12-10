@@ -823,12 +823,14 @@ for _name, _banner in (
     )
 #: A write already in flight when Save (which sends nothing) is clicked; its
 #: late 2xx answer and the line it shows belong to no click.
+#: The status shows below Save: the late answer never moves Save from
+#: under the pointer, which would halt the click before the press.
 _PAGES["/chart-inflight"] = (
-    '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
+    '<div id="header">Patient: LONG, JANE</div>'
     "<script>fetch('/save-slow', {method: 'POST', body: 'x'}).then(r => r.json())"
     ".then(d => { document.getElementById('status').innerText = "
     "'Saved note for LONG, JANE'; });</script>"
-    '<button id="save">Save</button>'
+    '<button id="save">Save</button><div id="status"></div>'
 )
 _PAGES["/pager-bad-copy"] = _PAGES["/pager"].replace(
     "document.getElementById('body').innerText", "'Some other text'"

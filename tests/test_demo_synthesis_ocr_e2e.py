@@ -4287,6 +4287,66 @@ def test_a_list_another_row_of_which_changes_on_hover_is_not_pressed(
         assert len(screen.clicks) == 1
 
 
+# --- Codex R48: the target read again last, after the list check ----------
+
+
+@pytest.mark.parametrize("covers", [True, False])
+def test_a_button_that_covers_the_row_while_the_list_is_read_is_not_pressed(
+    covers: bool,
+) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    # The list read with the pointer on row 0 takes a while; a "Delete"
+    # button comes over the row meanwhile. The row is read again off a
+    # capture taken after that read, right before the press: no press.
+    screen = _FakeScreen()
+
+    def png(color: str) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (400, 200), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    hovered, covered = png("#fefefe"), png("#fdfdfd")
+    screen.move = lambda x, y: setattr(screen, "png", hovered)  # type: ignore[method-assign]
+
+    def ocr(shot: bytes) -> list[Any]:
+        first = "Delete" if shot == covered else "Order"
+        return [
+            OcrWord(text=first, x=20, y=70, width=50, height=20),
+            OcrWord(text="Marker", x=20, y=120, width=60, height=20),
+        ]
+
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr,
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    _count, digest = pager.list_snapshot()
+    digest_on = pager._digest_on
+
+    def reading(shot: bytes) -> str:
+        got = digest_on(shot)
+        if covers and shot == hovered:
+            screen.png = covered
+        return got
+
+    pager._digest_on = reading  # type: ignore[method-assign]
+    if covers:
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert screen.clicks == []
+    else:
+        pager.open_item(0, digest)
+        assert len(screen.clicks) == 1
+
+
 @pytest.mark.parametrize(
     ("inks", "state"),
     [

@@ -1460,6 +1460,11 @@ class PixelAnchorKernel:
             # The capture with the pointer there must still be the screen
             # meant: a hover that changes another row is another list.
             check(hovered)
+            # That read takes a while: what is under the pointer is read
+            # again last, right before the press, off a capture taken once
+            # it was done: a button that came over the row meanwhile takes
+            # no press.
+            self._still_reads(anchor_id, index, self._capture_of(doc), point, read)
         self.require_same_document(doc, "the screen changed page under it")
         self._send_press_in_place(point, doc)
 
@@ -2352,6 +2357,17 @@ class _PixelListDetailPager(_PixelPager):
 
     def read_detail(self) -> dict[str, str]:
         return self.read_fields()
+
+    def read_detail_snapshot(self) -> tuple[str, dict[str, str]]:
+        """The detail's identity header and fields, OCR'd from one capture."""
+        png = self.k.screenshot()
+        anchor = self.a["detail_identity_anchor"]
+        labels = self.k.catalog.spec(anchor).identity_labels
+        header = ocr_word_breaks(self.k._anchor_text(anchor, png), labels)
+        fields = {
+            name: self.k._anchor_text(a, png) for name, a in self.a["fields"].items()
+        }
+        return header, fields
 
     def back(self) -> None:
         """Back to the list: its Back control, else the screen's own Back

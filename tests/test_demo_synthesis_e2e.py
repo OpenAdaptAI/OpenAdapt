@@ -9363,8 +9363,11 @@ def test_a_marker_and_row_only_playwright_parses_toggled_together_is_no_end(
 
         page.query_selector_all = toggling  # type: ignore[method-assign]
         assert pager.empty_without_items() is False
-        # The row gone for good, the marker alone shows: an empty list.
+        # The row gone for good, the marker alone shows: an empty list. (The
+        # toggle back may never have run: the watch already caught the first
+        # toggle, so the second round of queries was never made.)
         page.query_selector_all = query  # type: ignore[method-assign]
+        page.evaluate(toggle, True)
         page.evaluate("() => document.querySelector('.row').remove()")
         assert pager.empty_without_items() is True
     finally:
@@ -11002,6 +11005,344 @@ def test_a_hidden_row_that_is_also_a_marker_vetoes_no_shown_marker(
         "document.getElementById('m').style.display = 'block'",
         False,
     )
+
+
+# --- Codex R48: one look, one press, one instant ------------------------------
+
+
+def test_detail_identity_is_read_in_the_same_look_as_its_fields(env: Env) -> None:
+    # Codex R48: the pane showed record B ("Other n") while the fields were
+    # read and record A again while the header was checked: B's fields came
+    # back under A, every digest passing. The identity is read in the task
+    # that reads the fields: B's header is seen beside B's fields.
+    from openadapt.demo_synthesis import _FIELDS_JS
+
+    context, pager = _view_detail_pager(env)
+    try:
+        page = pager.k.page
+        evaluate = page.evaluate
+        swap = (
+            "b => { const n = window.opened[window.opened.length - 1];"
+            " document.getElementById('header').textContent ="
+            " b ? 'Other, Bob' : 'Rivera, Ana';"
+            " document.getElementById('title').textContent ="
+            " (b ? 'Other ' : 'Item ') + n; }"
+        )
+
+        def switching(js: str, *args: Any) -> Any:
+            if js != _FIELDS_JS or evaluate("document.getElementById('detail').hidden"):
+                return evaluate(js, *args)
+            evaluate(swap, True)
+            try:
+                return evaluate(js, *args)
+            finally:
+                evaluate(swap, False)
+
+        page.evaluate = switching  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            _view_details(pager)
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+def test_an_overlay_that_lands_while_the_list_is_checked_is_never_pressed(
+    env: Env,
+) -> None:
+    # Codex R48: the target under the pointer was checked before the whole
+    # list was read again; a button that came over row 0 during that read
+    # took the press. The target is checked last, right before the press.
+    site = _VIEW_DETAIL_SITE.replace(
+        "</script>",
+        "window.cover = () => { const b = document.createElement('button');"
+        " const r = list.children[0].getBoundingClientRect();"
+        " b.textContent = 'Delete'; b.style.cssText = 'position:fixed;left:0;"
+        "z-index:9;width:100vw;top:' + r.top + 'px;height:' + r.height + 'px';"
+        " b.onclick = () => window.opened.push('cover');"
+        " document.body.appendChild(b); };</script>",
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        _count, digest = pager.list_snapshot()
+        rows = pager._rows
+        calls: list[int] = []
+
+        def covering(*args: Any, **kwargs: Any) -> Any:
+            got = rows(*args, **kwargs)
+            calls.append(1)
+            if len(calls) == 2:
+                # The read once the pointer is on the row (same_list).
+                pager.k.page.evaluate("cover()")
+            return got
+
+        pager._rows = covering  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert pager.k.page.evaluate("window.opened") == []
+    finally:
+        context.close()
+
+
+_CHECKED_ROWS_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1><div id="list">'
+    '<div class="item" id="a"><input type="checkbox" checked> Row A</div>'
+    '<div class="item" id="b"><input type="checkbox"> Row B</div></div>'
+    '<div id="detail"><p class="opt"><input type="radio" name="o" checked>'
+    '<span class="t">A</span> <span class="s">Closed</span></p>'
+    '<p class="opt"><input type="radio" name="o">'
+    '<span class="t">B</span> <span class="s">Open</span></p></div>'
+    '<button id="next" disabled>Next</button><script>'
+    "window.pick = n => { document.querySelectorAll('#list input')"
+    ".forEach((c, i) => { c.checked = i === n; });"
+    " document.querySelectorAll('#detail input')"
+    ".forEach((c, i) => { c.checked = i === n; }); };"
+    "</script></body></html>"
+)
+
+
+@pytest.mark.parametrize("how", ["between", "and-back"])
+@pytest.mark.parametrize("what", ["rows", "fields"])
+def test_a_checked_state_set_by_script_between_queries_is_no_one_instant(
+    env: Env, what: str, how: str
+) -> None:
+    # Codex R48: a checkbox's .checked set by script between two queries of
+    # a selector only Playwright parses fires no mutation and no input
+    # event: rows and fields from two states were read as one (a list of
+    # 2 rows where 1 ever showed, "A / Open" where only A / Closed and
+    # B / Open were ever picked). Any such change, even set back, between
+    # the first query and the read is no account of the page.
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            _CHECKED_ROWS_SITE,
+            ("item", "next", "nextd", "header", "title", "status"),
+            {
+                "item": "#list >> .item:has(input:checked)",
+                "next": "#next:not([disabled])",
+                "nextd": "#next[disabled]",
+                "title": "#detail >> .opt:has(input:checked) .t",
+                "status": "#detail >> .opt:has(input:checked) .s",
+            },
+        )
+        pager = _PlaywrightListDetailPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="nextd",
+            identity_anchor="header",
+            detail_identity_anchor="header",
+            detail_ready_anchor="title",
+            empty_anchor=None,
+            fields={"title": "title", "status": "status"},
+        )
+        page = kernel.page
+        query = page.query_selector_all
+        calls: list[int] = []
+
+        def flipping(sel: str) -> Any:
+            calls.append(1)
+            if how == "and-back" and len(calls) == 1:
+                page.evaluate("pick(1)")
+            found = query(sel)
+            if len(calls) == 1:
+                page.evaluate(f"pick({0 if how == 'and-back' else 1})")
+            return found
+
+        page.query_selector_all = flipping  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            if what == "rows":
+                pager.list_snapshot()
+            else:
+                pager.read_detail()
+        assert exc.value.code in ("STALE_PAGE", "STALE_DETAIL")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "floated",
+    [
+        'button::before{content:"";float:left;width:140px;height:15px}',
+        "i{float:left;width:140px;height:15px}",
+    ],
+    ids=["pseudo", "child"],
+)
+def test_a_float_beside_block_generated_text_is_never_read_past(
+    env: Env, floated: str
+) -> None:
+    # Codex R48: an empty 140px ::before floated left beside a block ::after
+    # drew "From" at x=143, right of "To" at 83: the block placement
+    # returned before the float was looked at, and a, which shows "To
+    # From", was read "From To" and pressed. A float of some size, a
+    # generated box or a child, sets the text past knowing.
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left;"
+        "width:300px;height:24px;position:relative}"
+        f"{floated}button::after{{display:block}}"
+        '#a::after{content:"From"}#b::after{content:"To"}'
+        ".m{position:absolute;left:83px;top:0}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><i></i><span class="m">To</span></button> '
+        '<button id="b" class="option"><i></i><span class="m">From</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        with pytest.raises(Escalation):
+            kernel.probe_modal()
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+def test_a_row_that_resolves_elsewhere_once_hovered_is_never_pressed(
+    env: Env,
+) -> None:
+    # Codex R48: a row's href="1" resolved to /first/1 until the hover set
+    # the page's <base> to /second/: the attribute unchanged, the digest
+    # passed and /second/1 opened. Where each link resolves is part of
+    # what a row is.
+    site = (
+        _VIEW_DETAIL_SITE.replace(
+            "<html><body>",
+            '<html><head><base id="base" href="https://review.example/first/">'
+            "</head><body>",
+        )
+        .replace('href="#', 'href="')
+        .replace("a.getAttribute('href').slice(1)", "a.href")
+        .replace(
+            "</script>",
+            "list.children[0].addEventListener('pointerover', () =>"
+            " document.getElementById('base').href ="
+            " 'https://review.example/second/', {once: true});</script>",
+        )
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        with pytest.raises(Escalation) as exc:
+            _view_details(pager)
+        assert exc.value.code == "STALE_PAGE"
+        assert pager.k.page.evaluate("window.opened") == []
+    finally:
+        context.close()
+
+
+def test_a_marker_asking_text_inside_has_never_ends_on_hidden_text(
+    env: Env,
+) -> None:
+    # Codex R48: 'main:has(span:text-is("No rows"))' matched a page that
+    # painted "Loading" and kept "No rows" in a hidden span: the text asked
+    # inside :has() went unchecked and the list ended empty. What a nested
+    # text ask paints is not read here: no end, never [].
+    from openadapt.demo_synthesis import (
+        _PlaywrightListDetailPager,
+        collect_list_and_detail,
+    )
+
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<main><span>Loading</span><span style="display:none">No rows</span>'
+        '</main><div id="list"></div><button id="next" disabled>Next</button>'
+        "</body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "nextd", "header", "title", "empty"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "nextd": "#next[disabled]",
+                "empty": 'main:has(span:text-is("No rows"))',
+            },
+        )
+        assert kernel.page.locator('main:has(span:text-is("No rows"))').count() == 1
+        pager = _PlaywrightListDetailPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="nextd",
+            identity_anchor="header",
+            detail_identity_anchor="header",
+            detail_ready_anchor="title",
+            empty_anchor="empty",
+            fields={"title": "title"},
+        )
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_text_matches_holds_only_for_the_element_playwright_matches(
+    env: Env,
+) -> None:
+    # Codex R48: Playwright matches no <main> whose own child also matches
+    # :text-matches("No rows"), but the look took that one's painted span
+    # beside a clear <main> Playwright does match: selector and paint from
+    # two elements. Only the clear one is matched; inked, it ends the list.
+    page = (
+        '<main><span>No rows</span></main><main id="m" style="color:transparent">'
+        "No rows</main>"
+    )
+    _empty_check(
+        env,
+        page,
+        'main:text-matches("No rows")',
+        ".row",
+        False,
+        "document.getElementById('m').style.color = 'black'",
+        True,
+    )
+
+
+@pytest.mark.parametrize("item", ["#list .item", "#list >> .item"])
+def test_read_only_list_looks_leave_no_browser_handles(env: Env, item: str) -> None:
+    # Codex R48: each list snapshot left a handle on every row and three on
+    # the look (12 rows: 12 to 252 element handles over 20 snapshots). A
+    # count or digest takes the rows' data alone, and every handle made
+    # on the way is let go.
+    from playwright._impl._js_handle import JSHandle
+
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1><div id="list">'
+        + "".join(
+            f'<a class="item" href="#{n}" style="display:block">View {n}</a>'
+            for n in range(12)
+        )
+        + '</div><div id="detail" hidden><span id="title"></span>'
+        '<span id="status"></span><button id="back">Back</button></div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _view_detail_pager(env, site, item)
+    try:
+        objects = pager.k.page._impl_obj._connection._objects
+
+        def handles() -> int:
+            return sum(isinstance(o, JSHandle) for o in list(objects.values()))
+
+        first = pager.list_snapshot()
+        before = handles()
+        for _ in range(20):
+            assert pager.list_snapshot() == first
+            pager.item_count()
+            pager.page_digest()
+        assert handles() <= before
+    finally:
+        context.close()
 
 
 # ---------------------------------------------------------------------------
