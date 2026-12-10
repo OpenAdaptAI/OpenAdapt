@@ -93,6 +93,7 @@ from openadapt.demo_synthesis import (
     InterruptState,
     ModalSnapshot,
     _copy_matches,
+    _identity_matches,
     _origin_of,
     card_ocr_words,
     clear_interrupts,
@@ -2323,12 +2324,21 @@ class _PixelListDetailPager(_PixelPager):
         png = self.k.screenshot()
         return self._count_on(png), self._digest_on(png)
 
-    def open_item(self, index: int, digest: str | None = None) -> None:
+    def open_item(
+        self,
+        index: int,
+        digest: str | None = None,
+        identity: Mapping[str, str] | None = None,
+    ) -> None:
         """Click row ``index`` on a capture whose list reads as ``digest``
         (:meth:`page_digest`), taken after any dialog is answered, the row's
         point found on that same capture, and on the capture taken once the
         pointer is on the row: a list reordered meanwhile, or another row
-        changed by the hover, halts ``STALE_PAGE``, nothing clicked."""
+        changed by the hover, halts ``STALE_PAGE``, nothing clicked. On both
+        captures the list's identity header must show ``identity``, the
+        record the caller checked the list for, when given: one turned to
+        another record, before the pointer came or as it came, halts
+        ``WRONG_RECORD``, nothing clicked."""
         anchor = self.a["item_anchor"]
         meant = [digest]
 
@@ -2340,6 +2350,14 @@ class _PixelListDetailPager(_PixelPager):
                 meant[0] = now
             elif now != meant[0]:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
+            if identity:
+                header = self.a["identity_anchor"]
+                labels = self.k.catalog.spec(header).identity_labels
+                shown = ocr_word_breaks(self.k._anchor_text(header, png), labels)
+                if not _identity_matches(shown, identity):
+                    raise Escalation(
+                        "WRONG_RECORD", "identity header changed as the pointer came"
+                    )
 
         self.k._step(
             lambda: self.k._click_anchor(anchor, int(index), check=same_list),

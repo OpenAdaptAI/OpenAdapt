@@ -2721,13 +2721,22 @@ class ListDetailPager(Protocol):
         the rows counted are the rows the digest describes."""
         ...
 
-    def open_item(self, index: int, digest: str | None = None) -> None:
+    def open_item(
+        self,
+        index: int,
+        digest: str | None = None,
+        identity: Mapping[str, str] | None = None,
+    ) -> None:
         """Open row ``index`` of the list as it reads when the press is
         sent, after any dialog is answered, only while that list still
         reads as ``digest``: one reordered or shortened meanwhile halts
         ``STALE_PAGE``, nothing opened. The list's identity header must
-        read the same with the pointer on the row as before it moved, or
-        this halts ``WRONG_RECORD`` before the press."""
+        show ``identity``, the record the caller checked the list for,
+        before the pointer moves and again last before the press (with
+        none given, read the same with the pointer on the row as before it
+        moved), or this halts ``WRONG_RECORD`` with nothing pressed: a
+        header turned to another record before the pointer came is never
+        taken for the one meant."""
         ...
 
     def detail_ready(self) -> bool:
@@ -2898,7 +2907,7 @@ def collect_list_and_detail(
             # right before the press, after any dialog it answers first.
             if pager.list_snapshot() != (count, digest):
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
-            pager.open_item(index, digest)
+            pager.open_item(index, digest, expected)
             # Keep the digest that passed: the fields must come from it, so a
             # pane that shows the new item for a moment and then reverts is
             # caught by the check after the read.
@@ -4037,6 +4046,87 @@ class PlaywrightAnchorKernel:
                 "STALE_PAGE", "the page's closed shadow roots could not be read"
             ) from None
 
+    def _mark_formdata_heard(self) -> bool:
+        """Mark, for the next look at a list's forms (:data:`_ROWS_JS`'s
+        ``heard``), every node and the window the page listens on for a
+        form's ``formdata`` event, as DevTools finds them (a listener, an
+        ``onformdata`` handler, in a closed shadow root too): page code that
+        may change what a form sends at the press, which a look never runs.
+        The marks of the look before are cleared first. False where the
+        browser has no DevTools (every form then counts as heard);
+        ``STALE_PAGE`` where it does but does not answer."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        devtools = self._devtools()
+        if devtools is None:
+            return False
+        key = f"Symbol.for({json.dumps(_FORMDATA_HEARD_KEY)})"
+        group = "openadapt-formdata"
+        try:
+            found = devtools.send(
+                "Runtime.evaluate",
+                {
+                    "expression": f"document[{key}] = new WeakSet(), [document, window]",
+                    "objectGroup": group,
+                },
+            )
+            pair = found["result"]["objectId"]
+            doc, win = (
+                devtools.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": pair,
+                        "functionDeclaration": f"function() {{ return this[{i}]; }}",
+                        "objectGroup": group,
+                    },
+                )["result"]["objectId"]
+                for i in (0, 1)
+            )
+            heard: list[int] = []
+            for object_id, whole in ((doc, True), (win, False)):
+                listeners = devtools.send(
+                    "DOMDebugger.getEventListeners",
+                    {"objectId": object_id, "depth": -1, "pierce": True}
+                    if whole
+                    else {"objectId": object_id},
+                )["listeners"]
+                said = [x for x in listeners if x.get("type") == "formdata"]
+                nodes = [x.get("backendNodeId") for x in said] if whole else []
+                # One on the window, or on no node DevTools names: every
+                # form counts as heard.
+                if (said and not whole) or None in nodes:
+                    devtools.send(
+                        "Runtime.callFunctionOn",
+                        {
+                            "objectId": pair,
+                            "functionDeclaration": (
+                                f"function() {{ document[{key}].add(this[1]); }}"
+                            ),
+                        },
+                    )
+                heard.extend(n for n in nodes if n is not None)
+            for backend in heard:
+                node = devtools.send(
+                    "DOM.resolveNode",
+                    {"backendNodeId": backend, "objectGroup": group},
+                )["object"]["objectId"]
+                devtools.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": node,
+                        "functionDeclaration": (
+                            "function() { const d = this.ownerDocument || this;"
+                            f" if (d[{key}]) d[{key}].add(this); }}"
+                        ),
+                    },
+                )
+            devtools.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+        except (PlaywrightError, KeyError, TypeError):
+            raise Escalation(
+                "STALE_PAGE", "the page's form listeners could not be read"
+            ) from None
+        return True
+
     def _frames_true(
         self, handle: Any, x: float, y: float, px: float, py: float
     ) -> Any:
@@ -4066,6 +4156,7 @@ class PlaywrightAnchorKernel:
         at: tuple[float, float, Any, Any] | None = None,
         row: Any = None,
         recheck: Callable[[], None] | None = None,
+        last: Callable[[], None] | None = None,
     ) -> Any:
         """Click ``handle``, hovered first, committing or not.
 
@@ -4083,9 +4174,13 @@ class PlaywrightAnchorKernel:
         committing control's write is counted, and watched, from the press
         itself: a write the app sends on lookup or hover never confirms the
         click. ``recheck``, when given, is called with the pointer already
-        there, last before the press: it halts when what the pointer's
-        arrival changed (a list row's link, another row) is not the page the
-        press was meant for.
+        there, before what is under the pointer is checked: it halts when
+        what the pointer's arrival changed (a list row's link, another row)
+        is not the page the press was meant for. ``last``, when given, is
+        called after every other check, the last look at the page before
+        the button goes down (a list's identity header, ``WRONG_RECORD``):
+        a hover that turns it a moment later, while the rest is checked,
+        presses nothing.
         """
         self._pointer_moved()
         # A table row is pressed on no other control in it (:data:`_AIM_JS`),
@@ -4117,12 +4212,14 @@ class PlaywrightAnchorKernel:
                 _let_go_aim(mine)
                 skip += 1
             try:
-                return self._click_at(handle, anchor_id, aimed, row, controls, recheck)
+                return self._click_at(
+                    handle, anchor_id, aimed, row, controls, recheck, last
+                )
             finally:
                 # Aimed here, its handles are this click's alone.
                 _let_go_aim(mine)
         return self._click_at(
-            handle, anchor_id, self._lock_on(handle, at), row, controls, recheck
+            handle, anchor_id, self._lock_on(handle, at), row, controls, recheck, last
         )
 
     def _click_at(
@@ -4133,8 +4230,13 @@ class PlaywrightAnchorKernel:
         row: Any,
         controls: bool,
         recheck: Callable[[], None] | None,
+        last: Callable[[], None] | None = None,
     ) -> Any:
-        """:meth:`_click_now` once the point is locked on (``aimed``)."""
+        """:meth:`_click_now` once the point is locked on (``aimed``): it
+        halts ``STALE_PAGE`` for a control that does not take the press
+        where it was aimed, and whatever ``recheck`` and ``last`` halt
+        (``WRONG_RECORD`` for a list header turned to another record), with
+        nothing pressed."""
         # Disabled before the pointer comes, from the element hit up to the
         # page's root: never hovered, whatever its hover would clear.
         if not aimed[2].evaluate(_HIT_PRESSABLE_JS, row or handle):
@@ -4152,6 +4254,7 @@ class PlaywrightAnchorKernel:
                 text,
                 controls,
                 recheck,
+                last,
             )
         return None
 
@@ -4196,6 +4299,7 @@ class PlaywrightAnchorKernel:
         row_text: str | None = None,
         controls: bool = True,
         recheck: Callable[[], None] | None = None,
+        last: Callable[[], None] | None = None,
     ) -> None:
         """Press where the pointer rests on ``handle``, at ``aimed``
         (:meth:`_lock_on`), counting a committing control's write just
@@ -4209,8 +4313,11 @@ class PlaywrightAnchorKernel:
         (:data:`_HIT_PRESSABLE_JS`), and ``recheck`` pass, or this halts
         (``STALE_PAGE``) with nothing counted or pressed. ``recheck`` (a
         whole list read again) runs first and what is under the pointer is
-        checked last, right before the press: a button that comes over the
-        row while the list is read takes no press."""
+        checked after it: a button that comes over the row while the list
+        is read takes no press. ``last`` runs after all of them, the last
+        look before the button goes down, nothing asked of the browser
+        between it and the press: a list header a hover turns a moment
+        later, while the rest is checked, halts (``WRONG_RECORD``)."""
         hit = aimed[2]
         if recheck is not None:
             recheck()
@@ -4228,6 +4335,8 @@ class PlaywrightAnchorKernel:
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
+        if last is not None:
+            last()
         if commits:
             self._count_commit()
             self._arm_commit_watch()
@@ -5078,7 +5187,23 @@ _PW_QUERY_JS = (
     if (pqParsed.has(src)) return pqParsed.get(src);
     let i = 0;
     const space = c => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
-    const ws = () => { while (i < src.length && space(src[i])) i++; };
+    // A comment, as CSS tokenizes it: no token, but a boundary between
+    // two ("/**/" joins nothing: ".flag/**/.end" is one compound, kept
+    // whole for the browser to match); one left open is refused.
+    const opens = () => src[i] === '/' && src[i + 1] === '*';
+    const comment = () => {
+      const close = src.indexOf('*/', i + 2);
+      if (close === -1) throw pqNo('unclosed comment');
+      const from = i;
+      i = close + 2;
+      return src.slice(from, i);
+    };
+    const ws = () => {
+      while (i < src.length && (space(src[i]) || opens())) {
+        if (opens()) comment();
+        else i++;
+      }
+    };
     const combinator = () => i < src.length && '>+~'.includes(src[i]);
     const end = () => i >= src.length || src[i] === ',' || src[i] === ')'
       || combinator() || space(src[i]);
@@ -5103,6 +5228,7 @@ _PW_QUERY_JS = (
       const close = open === '[' ? ']' : ')';
       for (i++; i < src.length && src[i] !== close;) {
         if (src[i] === '\\') i = escapeEnd(src, i);
+        else if (opens()) comment();
         else if ('"\'(['.includes(src[i])) skip();
         else i++;
       }
@@ -5142,7 +5268,9 @@ _PW_QUERY_JS = (
       const fns = [];
       while (!end()) {
         const c = src[i];
-        if (c === '*') {
+        if (opens()) {
+          css += comment();
+        } else if (c === '*') {
           css += c;
           i++;
         } else if (c === '#' || c === '.') {
@@ -6347,13 +6475,29 @@ _LOOK_JS = (
     return [native || '*', subs];
   };
   const CSS_SPACE = /^[ \t\r\n\f]$/;
+  // Whether text holds a CSS comment (outside its strings and escapes).
+  const commented = text => {
+    for (let i = 0, quote = null; i < text.length; i++) {
+      if (text[i] === '\\') i = escapeEnd(text, i) - 1;
+      else if (quote) { if (text[i] === quote) quote = null; }
+      else if (text[i] === '"' || text[i] === "'") quote = text[i];
+      else if (text[i] === '/' && text[i + 1] === '*') return true;
+    }
+    return false;
+  };
   const parsed = new Map();
   // Selector groups, each a list of [combinator before, selector the
-  // browser matches, :is()/:where() lists].
+  // browser matches, :is()/:where() lists]. The whole selector trimmed
+  // first as Playwright trims a part (JavaScript's trim: a no-break space
+  // too, ".g\u00a0" is ".g"), its CSS then read by CSS whitespace alone.
+  // One with a comment, a token boundary that is no whitespace, is left
+  // to Playwright's own engine (pqAll), which reads it as Playwright does.
   const parse = (raw, inner) => {
     const key = (inner ? 'i:' : 'o:') + raw;
     if (parsed.has(key)) return parsed.get(key);
-    const sel = !inner && raw.startsWith('css=') ? raw.slice(4) : raw;
+    const trimmed = inner ? raw : raw.trim();
+    const sel = !inner && trimmed.startsWith('css=') ? trimmed.slice(4) : trimmed;
+    if (commented(sel)) throw new SyntaxError('openadapt: a comment is read by pqAll');
     probe.querySelector(sel);  // throws unless the whole selector is CSS
     const groups = [];
     let parts = [], cur = '', pending = null, depth = 0, quote = null, colon = -2;
@@ -6607,6 +6751,15 @@ _NOT_CSS = "openadapt:not-css"
 #: CSS counter's value).
 _UNREADABLE = "openadapt:unreadable"
 
+#: The page's ``formdata`` listeners, marked through DevTools before a look
+#: at a list's forms (:meth:`PlaywrightAnchorKernel._mark_formdata_heard`):
+#: page code that may change what a form sends at the press. What
+#: :data:`_ROWS_JS` returns to be asked again once they are marked, and
+#: what it reads a payload such code makes as.
+_FORMDATA_HEARD_KEY = "openadapt.formdataHeard"
+_ASK_HEARD = "openadapt:ask-formdata"
+_OPAQUE = "openadapt:opaque"
+
 #: The shown elements of one anchor, each as ``[rendered text, enabled]``,
 #: or with ``pick`` the first shown one itself (null for none), or with
 #: ``pick`` ``'any'`` only whether one shows, no text read. The selector is matched in the same task (:data:`_LOOK_JS`); one
@@ -6760,6 +6913,44 @@ _JS_TRIM = (
     + "".join(map(chr, range(0x2000, 0x200B)))
     + "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
+
+
+def _css_uncommented(css: str) -> str | None:
+    """``css`` with its comments taken out (outside its strings and
+    escapes), each where taking it out joins no two tokens: a comment is a
+    token boundary that is no whitespace (``.flag/**/.end`` is the one
+    compound ``.flag.end``, ``:has-text(/**/"x")`` asks ``"x"``). None for
+    one that would join two (``.fl/**/ag``, a name after an escape's
+    space) or is left open."""
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(css):
+        c = css[i]
+        if c == "\\":
+            out.append(css[i : i + 2])
+            i += 2
+            continue
+        if quote:
+            quote = None if c == quote else quote
+        elif c in "\"'":
+            quote = c
+        elif css.startswith("/*", i):
+            end = css.find("*/", i + 2)
+            if end == -1:
+                return None
+            after = css[end + 2 : end + 3]
+            before = out[-1][-1:] if out else ""
+            if not (
+                after in ("", *_CSS_SPACE, *".#:[],()>+~\"'")
+                or before in ("", *",(>+~")
+            ):
+                return None
+            i = end + 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _selector_parts(selector: str) -> list[tuple[str, str, int, bool]]:
@@ -6995,11 +7186,14 @@ def _css_marker_branches(selector: str) -> list[list[Any]] | None:
     ``.mark:has-text("No rows")`` is ``.mark`` saying "No rows". None for
     any other: ``main:has-text("x") p`` (an ask of ``main``, not of the
     ``p`` matched), ``:text`` (the smallest element holding it) or an ask
-    not read here."""
+    not read here, or one whose comments cannot be taken out
+    (:func:`_css_uncommented`)."""
     parts = _selector_parts(_visible_bare(selector))
     if len(parts) != 1 or parts[0][0] != "css" or parts[0][3]:
         return None
-    body = parts[0][1].strip(_JS_TRIM)
+    body = _css_uncommented(parts[0][1].strip(_JS_TRIM))
+    if body is None:
+        return None
     branches = _css_text_branches(body)
     found = [p for _css, ps in branches for p in ps]
     if not found or len(found) != _top_text_pseudos(body, nested=True):
@@ -7097,15 +7291,42 @@ def _text_ask(name: str, body: str) -> list[str] | None:
     return text + ["light"] if text is not None and name == "text:light" else text
 
 
+#: Playwright's engines whose body is itself a selector, as a JSON string
+#: (``internal:has="text=No rows"``).
+_NESTING_ENGINES = frozenset(
+    (
+        "internal:has",
+        "internal:has-not",
+        "internal:and",
+        "internal:or",
+        "internal:chain",
+    )
+)
+
+
 def _refuse_unported(selector: str) -> None:
     """Halt ``STALE_PAGE`` for a selector holding an engine the Playwright
     installed refuses (:data:`_PW_REFUSED_ENGINES`: ``text:light`` from
-    1.58 on), before Playwright itself is asked to match it: every look
-    refuses it alike, never one with Playwright's raw error."""
-    if any(name in _PW_REFUSED_ENGINES for name, *_r in _selector_parts(selector)):
-        raise Escalation(
-            "STALE_PAGE", "the selector uses an engine this Playwright refuses"
-        )
+    1.58 on), anywhere in it: in any ``>>`` part or in a selector nested in
+    one (:data:`_NESTING_ENGINES`, ``div >> internal:has="text:light=No
+    rows"``), before Playwright itself is asked to match it: every look
+    refuses it alike, never one with Playwright's raw error. A nested
+    selector no JSON string holds, which Playwright cannot read either,
+    is refused alike."""
+    for name, body, *_rest in _selector_parts(selector):
+        refused = name in _PW_REFUSED_ENGINES
+        if not refused and name in _NESTING_ENGINES:
+            try:
+                nested = json.loads(body)
+            except ValueError:
+                nested = None
+            refused = not isinstance(nested, str)
+            if not refused:
+                _refuse_unported(nested)
+        if refused:
+            raise Escalation(
+                "STALE_PAGE", "the selector uses an engine this Playwright refuses"
+            )
 
 
 def _text_chain(selector: str) -> list[list[Any]] | None:
@@ -7388,11 +7609,25 @@ _EMPTY_ALONE_JS = (
   // every clip around it (shownText): "LoadingNo rows" clipped to 7ch
   // shows "Loading".
   // Seen 'light' (a text:light marker), only the light tree it matches
-  // in, as rendered: a host's light children a slot takes, never its
-  // shadow root, so "No rows" painted there never says it for the host.
+  // in, as rendered: a host's light children a slot takes, in the order
+  // its shadow tree renders those slots (slotted), never its shadow
+  // root's own text, so "No rows" painted there never says it for the
+  // host, and "No " and "rows" slotted in reverse paint "rows No".
   const unslotted = n => !!(n.parentNode && n.parentNode.nodeType === 1
     && n.parentNode.shadowRoot && !n.assignedSlot);
-  const kids = (n, seen) => seen === 'light' ? [...n.childNodes].filter(c => !unslotted(c))
+  const slotted = host => {
+    const out = [];
+    const walk = node => {
+      for (const c of flatKids(node)) {
+        if (c.parentNode === host) out.push(c);
+        else if (c.nodeType === 1) walk(c);
+      }
+    };
+    walk(host);
+    return out;
+  };
+  const kids = (n, seen) => seen === 'light'
+    ? (n.shadowRoot ? slotted(n) : [...n.childNodes])
     : seen ? flatKids(n) : [...n.childNodes];
   const domText = (root, seen = false) => {
     const cache = caches[seen === 'light' ? 2 : seen ? 1 : 0];
@@ -7796,31 +8031,55 @@ _MODAL_READ_JS = (
   // does a flow-root, inline-block, flex, grid, a table, its cell or
   // caption, whatever keyword is beside it; and a block container (block,
   // flow, list-item and nothing inline) that is a multi-column container
-  // (a column count or width: "columns: 1" too), or has overflow other
-  // than visible or clip, or layout or paint containment, which set up
-  // nothing on an inline box; and a column spanner (column-span: all) in
-  // a multi-column container: no float inside one that does reaches a
-  // line outside it.
+  // (a column count or width: "columns: 1" too, on a box whose content the
+  // browser lays out in columns: a button, an output, a form control or a
+  // replaced element lays out none), or has overflow other than visible
+  // or clip, or layout or paint containment, which set up nothing on an
+  // inline box; and a column spanner (column-span: all) in a multi-column
+  // container, the nearest one above it, through ordinary block wrappers:
+  // never past one that keeps it from spanning (spanKept), as Chromium
+  // lays it out. No float inside one that does reaches a line outside it.
   const OWN_CONTEXT = /^(flow-root|inline-block|flex|inline-flex|grid|inline-grid|table|inline-table|table-cell|table-caption)$/;
   const BLOCK_CONTAINER = /^(block|flow|list-item)$/;
   const keywords = st => String(st.display).split(/[ \t\r\n\f]+/).filter(Boolean);
   const blockContainer = st => keywords(st).every(k => BLOCK_CONTAINER.test(k));
-  const multicol = st => blockContainer(st)
+  const NO_COLUMNS = new Set(['button', 'output', 'select', 'textarea', 'input', 'img',
+    'video', 'audio', 'iframe', 'canvas', 'embed', 'marquee', 'meter', 'progress']);
+  const multicol = (st, el) => blockContainer(st) && !NO_COLUMNS.has(el.localName)
     && (st.columnCount !== 'auto' || st.columnWidth !== 'auto');
-  const ownContext = (st, el = null) => {
+  // A box between a spanner and a multi-column container above it that
+  // keeps it from spanning, as Chromium lays it out: one of its own
+  // context or no block container, a float, or one transformed (transform,
+  // translate, rotate, scale, perspective), filtered (filter,
+  // backdrop-filter), with any will-change, containment or container
+  // type, or content-visibility: a spanner in it spans nothing.
+  const MOVED = ['transform', 'translate', 'rotate', 'scale', 'perspective', 'filter',
+    'backdropFilter'];
+  const spanKept = (us, up) => !blockContainer(us) || ownContext(us, up)
+    || us.float !== 'none' || MOVED.some(k => us[k] && us[k] !== 'none')
+    || (us.willChange || 'auto') !== 'auto' || (us.contain || 'none') !== 'none'
+    || (us.containerType || 'normal') !== 'normal'
+    || (us.contentVisibility || 'visible') !== 'visible';
+  const ownContext = (st, el) => {
     const ks = keywords(st);
     if (ks.includes('contents')) return false;
     if (/^(absolute|fixed)$/.test(st.position) || ks.some(k => OWN_CONTEXT.test(k))) {
       return true;
     }
     if (!blockContainer(st)) return false;
-    if (multicol(st)
+    if (multicol(st, el)
         || [st.overflowX, st.overflowY].some(o => o !== 'visible' && o !== 'clip')
         || /\b(layout|paint|strict|content)\b/.test(st.contain || '')) {
       return true;
     }
-    const up = el && st.columnSpan === 'all' ? flatParent(el) : null;
-    return !!up && up.nodeType === 1 && multicol(getComputedStyle(up));
+    if (st.columnSpan !== 'all') return false;
+    for (let up = flatParent(el); up && up.nodeType === 1; up = flatParent(up)) {
+      const us = getComputedStyle(up);
+      if (keywords(us).includes('contents')) continue;
+      if (multicol(us, up)) return true;
+      if (spanKept(us, up)) return false;
+    }
+    return false;
   };
   // A floated generated box (w) of n with some size.
   const floatedPseudo = (n, w) => {
@@ -8122,13 +8381,23 @@ _MOVED = "openadapt:moved"
 #: order, inside the row or not: its name, kind, value, checked, multiple,
 #: dirname and its direction, disabled (a fieldset's too), whether a
 #: datalist bars it, and each option's value, selected and disabled (an
-#: optgroup's too); a submit button's value only on the row itself, the
-#: one pressed), and the payload the browser builds for it (``new
-#: FormData(form)``: a form-associated element's ``setFormValue()``, a
-#: dirname's direction), a submit row's own share of it beside the row
-#: (``new FormData(form, row)`` less that): a hidden ``item_id`` turned
-#: ``B``, the selected option disabled, or a value set through
-#: ElementInternals, on hover is another row.
+#: optgroup's too, a file input's files by what each holds); a submit
+#: button's value only on the row itself, the one pressed, its name,
+#: value and dirname there), and its document's encoding: from these the
+#: browser builds what a form of native controls sends, so no payload is
+#: built for a look, which would run the page's ``formdata`` listeners.
+#: A form holding a form-associated element is read by its whole payload
+#: too (``new FormData(form)``: ``setFormValue()`` shows in no
+#: ``.value``), only where no page code listens for it being built
+#: (``heard``, :meth:`PlaywrightAnchorKernel._mark_formdata_heard`).
+#: Where page code does, what is sent is whatever it makes of it at the
+#: press: that form's payload, and a submit row's share, read
+#: :data:`_OPAQUE`, and the row is never pressed. A look that reads a
+#: submit row or a form-associated element in a form with ``heard`` null
+#: returns :data:`_ASK_HEARD` to be asked again once the listeners are
+#: marked. A hidden ``item_id`` turned ``B``, the selected option
+#: disabled, a file put in another's place or a value set through
+#: ElementInternals, on hover, is another row.
 #: Which elements match, which show, their order and what each is all come
 #: from this one task, a selector only Playwright parses matched there too
 #: (:data:`_PW_QUERY_JS`). One no task can match, or a list of selectors
@@ -8136,9 +8405,12 @@ _MOVED = "openadapt:moved"
 #: :data:`_NOT_CSS`: never found by a Playwright query apart from the read.
 #: :data:`_UNREADABLE` when a row cannot be read.
 _ROWS_JS = (
-    "([sel, keep]) => {"
+    "async ([sel, keep, heard]) => {"
     + _LOOK_JS
     + """
+  const OPAQUE = '"""
+    + _OPAQUE
+    + """';
   const KEEP = /^(id|name|href|xlink:href|action|formaction|formmethod|formtarget|formenctype|formnovalidate|form|src|value|title|for|aria-label|data-.*)$/;
   const LINK = /^(href|xlink:href|action|formaction|src)$/;
   const leads = (n, v) => {
@@ -8170,14 +8442,43 @@ _ROWS_JS = (
   // The form's controls, read past any control named "elements".
   const ELEMENTS = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get;
   const SUBMITS = /^(submit|image)$/;
+  // A file as the form sends it: its name, size, type and time, and what
+  // it holds (its bytes' SHA-256, or the bytes themselves where the page
+  // offers no digest), read once the look is taken: a File never changes,
+  // and one put in its place on hover, its name, size, type and time
+  // alike, is another File, read as it is. An empty one (no file chosen,
+  // which Chromium makes afresh, of a new time, at every look) by its name
+  // and type alone.
+  const pending = [];
+  const fileKey = v => {
+    if (v.name === '' && v.size === 0) return ['', 0, v.type];
+    const key = [v.name, v.size, v.type, v.lastModified, null];
+    pending.push([key, v]);
+    return key;
+  };
+  const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+  const contents = async v => {
+    let buf;
+    try {
+      buf = await v.arrayBuffer();
+    } catch (e) {
+      throw new Unreadable('file');
+    }
+    if (globalThis.crypto && crypto.subtle) {
+      return 'sha256:' + hex(await crypto.subtle.digest('SHA-256', buf));
+    }
+    if (buf.byteLength > 1048576) throw new Unreadable('file past reading here');
+    return 'bytes:' + hex(buf);
+  };
   // Each control as it takes part in what the form submits: its name,
   // kind, value (a submit button's never: only the one pressed is sent,
   // and that one is the row, its value read there), checked, multiple,
   // dirname, disabled (by a disabled fieldset too) and barred under a
   // datalist, each option's value, selected and disabled (by a disabled
-  // optgroup too), and a dirname control's direction (computed, and as
-  // HTML reads it): a selected option disabled on hover is no longer
-  // sent.
+  // optgroup too), a dirname control's direction (computed, and as HTML
+  // reads it) and a file input's files (fileKey): a selected option
+  // disabled on hover is no longer sent. From these alone the browser
+  // builds what a form of native controls sends.
   const direction = c => {
     let rtl = null;
     try {
@@ -8187,66 +8488,90 @@ _ROWS_JS = (
     }
     return [getComputedStyle(c).direction, rtl];
   };
-  const controls = f => [...ELEMENTS.call(f)].map(c => {
+  const controls = els => els.map(c => {
     const type = typeof c.type === 'string' ? c.type : '';
     const submits = (c.localName === 'button' && type === 'submit')
       || (c.localName === 'input' && SUBMITS.test(type));
+    const files = c.localName === 'input' && type === 'file'
+      ? (c.files && c.files.length ? [...c.files].map(fileKey) : 'none') : null;
     return [c.localName, attr.call(c, 'name'), type,
       submits ? null : typeof c.value === 'string' ? c.value : null,
       c.checked === true, c.multiple === true, attr.call(c, 'dirname'),
       c.matches(':disabled'), !!c.closest('datalist'),
       c.localName === 'select' ? [...c.options].map(o => [o.value, o.selected,
         o.disabled, o.matches(':disabled')]) : null,
-      attr.call(c, 'dirname') === null ? null : direction(c)];
+      attr.call(c, 'dirname') === null ? null : direction(c), files];
   });
-  // What the form submits, as the browser builds it (FormData: a
-  // form-associated element's ElementInternals.setFormValue(), a dirname
-  // control's direction, each control's effective state), a file as its
-  // name, size, type and time: a value set where no .value shows ("B"
-  // for "A" on hover) is another row. A payload no FormData can be built
-  // for is unreadable, never left out.
-  const entries = fd => [...fd].map(([k, v]) => JSON.stringify([k,
-    typeof v === 'string' ? v : [v.name, v.size, v.type, v.lastModified]]));
-  const payload = (f, by) => {
+  // Whether page code hears the form's payload being built (a formdata
+  // listener on it, on an element or root above it, or on the window, as
+  // DevTools found them right before this look: heard, marked by
+  // _mark_formdata_heard): it may change what is sent at the press in
+  // any way, past reading here. Asked of a look only once it reads a
+  // submit row or a form-associated element in a form (heard null: asked
+  // back, ASK); where the browser has no DevTools (heard false) every
+  // form is heard.
+  const ASK = {};
+  const HEARD = heard === true ? document[Symbol.for("""
+    + json.dumps(_FORMDATA_HEARD_KEY)
+    + """)] : null;
+  const heardBy = f => {
+    if (heard === null || heard === undefined) throw ASK;
+    if (!HEARD || HEARD.has(window)) return true;
+    for (let n = f; n; n = n.parentNode) if (HEARD.has(n)) return true;
+    return false;
+  };
+  // What the form submits past its native controls: a form-associated
+  // element's value (ElementInternals.setFormValue(), which no .value
+  // shows), read off the payload the browser builds (FormData, every
+  // entry of it) only where no page code hears it built; heard, past
+  // reading (opaque). A form of native controls alone is read by its
+  // controls: no payload is built for a look, no page listener run.
+  const NATIVE = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select',
+    'textarea']);
+  const payload = (f, els) => {
+    if (els.every(c => NATIVE.has(c.localName))) return null;
+    if (heardBy(f)) return OPAQUE;
+    let fd;
     try {
-      return entries(by ? new FormData(f, by) : new FormData(f));
+      fd = new FormData(f);
     } catch (e) {
       throw new Unreadable('form payload');
     }
+    return [...fd].map(([k, v]) => [k, typeof v === 'string' ? v : fileKey(v)]);
   };
   // Each form a row's elements belong to read once in this look, each
   // element naming it by its place in forms: rows sharing one form never
-  // each carry all of it.
-  const forms = [], formAt = new Map(), sent = new Map();
+  // each carry all of it. Its document's encoding too, which a hidden
+  // "_charset_" control sends.
+  const forms = [], formAt = new Map();
   const sends = f => {
     if (!formAt.has(f)) {
       const action = attr.call(f, 'action');
+      const els = [...ELEMENTS.call(f)];
       formAt.set(f, forms.length);
-      sent.set(f, payload(f));
       forms.push([action ? leads(f, action) : f.ownerDocument.URL,
         ...['method', 'target', 'enctype', 'accept-charset', 'novalidate', 'id', 'name']
-          .map(a => attr.call(f, a)), controls(f), sent.get(f)]);
+          .map(a => attr.call(f, a)), controls(els), payload(f, els),
+        f.ownerDocument.characterSet]);
     }
     return formAt.get(f);
   };
   // What a submit row adds to its form's payload when it is the one
-  // pressed (FormData with it as submitter, less the form's own): its
-  // name and value, its dirname's direction, an image's x and y. Only
-  // that much per row: rows sharing a form never each carry all of it.
+  // pressed: its name and value (an image's name alone: where it is
+  // pressed sets its x and y), its dirname and direction; the rest is the
+  // form's own (sends). One whose form page code hears built (heardBy)
+  // sends whatever that code makes of it: past reading (opaque), never
+  // pressed.
   const isSubmit = n => {
     const type = typeof n.type === 'string' ? n.type : '';
     return (n.localName === 'button' && type === 'submit')
       || (n.localName === 'input' && SUBMITS.test(type));
   };
-  const added = (f, n) => {
-    const left = new Map();
-    for (const e of sent.get(f)) left.set(e, (left.get(e) || 0) + 1);
-    const out = [];
-    for (const e of payload(f, n)) {
-      if (left.get(e)) left.set(e, left.get(e) - 1);
-      else out.push(e);
-    }
-    return out;
+  const share = (f, n) => {
+    if (heardBy(f)) return OPAQUE;
+    const image = n.localName === 'input' && n.type === 'image';
+    return [attr.call(n, 'name'), image || typeof n.value !== 'string' ? null : n.value,
+      attr.call(n, 'dirname'), attr.call(n, 'dirname') === null ? null : direction(n), image];
   };
   const identity = row => {
     const said = [];
@@ -8261,7 +8586,7 @@ _ROWS_JS = (
       if (typeof n.value === 'string') attrs.push(['.value', n.value]);
       const form = formOf(n);
       if (form) attrs.push(['.form', sends(form)]);
-      if (form && isSubmit(n)) attrs.push(['.sent', added(form, n)]);
+      if (form && isSubmit(n)) attrs.push(['.sent', share(form, n)]);
       said.push([n.localName, attrs]);
     }
     return said;
@@ -8278,9 +8603,15 @@ _ROWS_JS = (
       return ['openadapt:not-css', []];
     }
     const rows = els.map(el => (shown(el) ? [renderedText(el), identity(el)] : null));
+    // Every file the look took, read now: the Files themselves were taken
+    // in the one task above, and none changes.
+    await Promise.all(pending.map(async ([key, v]) => { key[4] = await contents(v); }));
     return [rows, keep ? els : null, forms];
   } catch (e) {
     if (e instanceof Unreadable) return ['openadapt:unreadable', []];
+    if (e === ASK) return ['"""
+    + _ASK_HEARD
+    + """', []];
     throw e;
   }
 }"""
@@ -10245,7 +10576,9 @@ class _PlaywrightPager:
 
 
 class _PlaywrightListDetailPager(_PlaywrightPager):
-    def _rows(self, keep: bool = False) -> tuple[list[Any], str]:
+    def _rows(
+        self, keep: bool = False, pressing: int | None = None
+    ) -> tuple[list[Any], str]:
         """One look at the list: its shown rows and the digest of what each
         one is (:data:`_ROWS_JS`), found, shown and read in one task: a row
         shown only once another went is never counted beside it. A
@@ -10261,6 +10594,14 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
 
         A row kept attached but hidden (opacity 0, ``visibility: hidden``,
         no box) is never counted or opened.
+
+        A look that reads a submit row or a form-associated element in a
+        form is taken again once the page's ``formdata`` listeners are
+        marked (:meth:`PlaywrightAnchorKernel._mark_formdata_heard`), so no
+        payload is ever built where page code would hear it; with
+        ``pressing``, the shown row of that index, about to be pressed,
+        halts ``STALE_PAGE`` when what it sends is page code's to make
+        (:data:`_OPAQUE`): never pressed.
         """
         k = self.k
         selector = k.catalog.spec(self.a["item_anchor"]).selector
@@ -10269,16 +10610,23 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         k._mark_closed_hidden()
 
         got = None
-        if keep:
-            got = k.page.evaluate_handle(_ROWS_JS, [selector, True])
-            try:
-                rows, forms = got.evaluate("g => [g[0], g[2] || []]")
-            except BaseException:
-                _let_go([got])
-                raise
-        else:
-            looked = k.page.evaluate(_ROWS_JS, [selector, False])
-            rows, forms = looked[0], looked[2] if len(looked) > 2 else []
+        heard: bool | None = None
+        while True:
+            if keep:
+                got = k.page.evaluate_handle(_ROWS_JS, [selector, True, heard])
+                try:
+                    rows, forms = got.evaluate("g => [g[0], g[2] || []]")
+                except BaseException:
+                    _let_go([got])
+                    raise
+            else:
+                looked = k.page.evaluate(_ROWS_JS, [selector, False, heard])
+                rows, forms = looked[0], looked[2] if len(looked) > 2 else []
+            if rows != _ASK_HEARD or heard is not None:
+                break
+            _let_go([got])
+            got = None
+            heard = k._mark_formdata_heard()
         try:
             k._still_home(left)
             if rows == _NOT_CSS:
@@ -10287,7 +10635,18 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 raise Escalation(
                     "STALE_PAGE", "the list shows rows that cannot be read"
                 )
+            if rows == _ASK_HEARD:
+                raise Escalation("STALE_PAGE", "the list's forms cannot be read")
             shown = [(i, row) for i, row in enumerate(rows) if row]
+            if (
+                pressing is not None
+                and 0 <= pressing < len(shown)
+                and [".sent", _OPAQUE]
+                in (a for _n, at in shown[pressing][1][1] for a in at)
+            ):
+                raise Escalation(
+                    "STALE_PAGE", "page code makes what the row's form sends"
+                )
             said = [json.dumps([" ".join(str(r[0]).split()), r[1]]) for _, r in shown]
             # The forms the rows name (by place), each read once in the look.
             said.append(json.dumps(forms))
@@ -10321,7 +10680,12 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         items, digest = self._rows()
         return len(items), digest
 
-    def open_item(self, index: int, digest: str | None = None) -> None:
+    def open_item(
+        self,
+        index: int,
+        digest: str | None = None,
+        identity: Mapping[str, str] | None = None,
+    ) -> None:
         anchor = self.a["item_anchor"]
         #: Every handle the press takes, let go once it is sent or halted.
         held: list[Any] = []
@@ -10330,13 +10694,30 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             left = self.k._left_origin
             # The row is taken from the look that is checked: after any
             # dialog, right before the press.
-            items, now = self._rows(keep=True)
+            items, now = self._rows(keep=True, pressing=int(index))
             held.extend(items)
-            # The record the list is for, as its header reads before the
-            # pointer moves: the rows leave it out. (A pager with no
-            # header declared has none to check; collection needs one.)
+            # The record the list is for: the one the caller checked
+            # (``identity``), else its header as it reads before the
+            # pointer moves. The rows leave it out. (A pager with no header
+            # declared has none to check; collection needs one.)
             has_header = bool(self.a.get("identity_anchor"))
-            header = self.identity_text() if has_header else None
+            header = self.identity_text() if has_header and not identity else None
+
+            def same_record() -> None:
+                if not has_header:
+                    return
+                shown = self.identity_text()
+                if not (
+                    _identity_matches(shown, identity) if identity else shown == header
+                ):
+                    raise Escalation(
+                        "WRONG_RECORD", "identity header changed as the pointer came"
+                    )
+
+            # A header already turned to another record before the pointer
+            # comes is never taken for the one meant: nothing is hovered.
+            if identity:
+                same_record()
             if digest is not None and now != digest:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
             if not 0 <= int(index) < len(items):
@@ -10377,7 +10758,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 # every row's links and attributes too, and the row the
                 # same element: a hover that sends the row elsewhere, or
                 # changes another, is another list.
-                again, after = self._rows(keep=True)
+                again, after = self._rows(keep=True, pressing=int(index))
                 held.extend(again)
                 if after != now or not again[int(index)].evaluate(
                     "(a, b) => a === b", row
@@ -10385,15 +10766,12 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                     raise Escalation(
                         "STALE_PAGE", "the list changed as the pointer came"
                     )
-                # And the record's header, last before the button goes
-                # down: a hover that turns only the header to another
-                # record ("Lopez, Ben") opens nothing on its list.
-                if has_header and self.identity_text() != header:
-                    raise Escalation(
-                        "WRONG_RECORD", "identity header changed as the pointer came"
-                    )
 
-            return self.k._click_now(target, anchor, at, row, same_list)
+            # The record's header is the last look before the button goes
+            # down (same_record), after every other check: a hover that
+            # turns only the header to another record ("Lopez, Ben"), at
+            # once or a moment later, opens nothing on its list.
+            return self.k._click_now(target, anchor, at, row, same_list, same_record)
 
         try:
             self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
