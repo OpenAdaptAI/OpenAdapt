@@ -343,7 +343,9 @@ def test_r79_a_value_shown_with_the_marker_s_text_is_digested(tmp_path: Path) ->
     # Before R79: the literal written into ``contradicted_values``.
     assert "synthetic-observed-value" not in logged
     ep = live._v3.ep(live.get_state("r", name))
-    want = rt._identity_digest(ep.record_salt, rt._CONTRADICTED, rt._squash(shown))
+    want = rt._ECHO_TAG + rt._identity_digest(
+        ep.record_salt, rt._CONTRADICTED, rt._squash(shown)
+    )
     assert want in logged
     assert rt._echo_digest(ep, "mode", rt._TEXT, shown, 1) == want
     restored = rt._RestoredDigest("ab")
@@ -409,16 +411,17 @@ def test_r79_a_child_never_hides_a_requested_history_field(
 
 
 def _index_entries(n: int) -> tuple[int, int]:
-    """Missing-row entries an index keeps after every row of ``n``, each
-    naming itself by a key of its own (a wrapper's path), looks itself up,
-    and the ``(row, key)`` entries the view holds."""
+    """Entries an index keeps of who shows each key (its runs: R81 keeps no
+    complement at all) after every row of ``n``, each naming itself by a key
+    of its own (a wrapper's path), looks itself up, and the ``(row, key)``
+    entries the view holds."""
     view = [{f"w{i}.id": frozenset({f"R{i}"})} for i in range(n)]
     index = rt._Index(view)
     for c in view:
         assert index.partners(c) == [
             x for x in view if next(iter(x)) not in c or x is c
         ]
-    return sum(len(v) for v in index._missing.values()), n
+    return sum(len(v) for v in index.runs.values()), n
 
 
 def test_r79_a_sparse_key_keeps_no_complement() -> None:
@@ -426,12 +429,11 @@ def test_r79_a_sparse_key_keeps_no_complement() -> None:
     for n in (16, 32, 64):
         kept, entries = _index_entries(n)
         assert kept <= entries, (n, kept)
-        assert kept == 0
     # A key most rows show keeps the few that miss it, never more than show it.
     view = [{"id": frozenset({f"R{i}"})} for i in range(6)] + [{"key": frozenset("K")}]
     index = rt._Index(view)
     assert index.partners({"id": frozenset({"R2"})}) == [view[2], view[6]]
-    assert sum(len(v) for v in index._missing.values()) == 1
+    assert sum(len(v) for v in index.runs.values()) == 2
 
 
 # -- P2 #9: shared text is read once in a full read-back ------------------------

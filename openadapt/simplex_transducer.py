@@ -1515,7 +1515,9 @@ class OpaqueCredentialVault:
         if isinstance(value, str):
             if not owned and isinstance(value, LoggedDigest):
                 return value  # random or SHA-256 hex: no secret, read back as is
-            return self._redact_text(str(value), items)
+            # The text JSON writes, a ``str`` enum's value too (``Active``,
+            # never ``Mode.ACTIVE``).
+            return self._redact_text(str.__str__(value), items)
         if isinstance(value, dict):
             return {
                 (self._redact_key(k, items) if owned else k): self._redact_inner(
@@ -1538,9 +1540,11 @@ class OpaqueCredentialVault:
     def _redact_key(self, key: Any, items: list[tuple[str, str]]) -> Any:
         """A caller's mapping key redacted as the WAL writes it: a number,
         ``True``, ``False`` or ``None`` as JSON names it (``"93827164"``,
-        ``"true"``), never redacted as the value it was and then written."""
+        ``"true"``), an enum as its value (``Active`` of a ``str`` enum, ``7``
+        of an ``int`` one), never redacted as the value it was and then
+        written."""
         if isinstance(key, str):
-            return self._redact_text(str(key), items)
+            return self._redact_text(str.__str__(key), items)
         if key is None or isinstance(key, (bool, int, float)):
             return self._redact_text(json.dumps(key), items)
         return key

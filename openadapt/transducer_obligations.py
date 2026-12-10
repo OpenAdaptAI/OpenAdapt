@@ -804,7 +804,23 @@ def _write_value_proven(
     written: Sequence[CompiledFieldObligation] = (),
     owned: bool = False,
 ) -> bool:
-    """A written value is proven by the read-back's field for its label.
+    """A written value is proven by the read-back's field for its label
+    (:func:`_write_verdict`)."""
+    return _write_verdict(ob, text, written, owned) is True
+
+
+def _write_verdict(
+    ob: CompiledFieldObligation,
+    text: str,
+    written: Sequence[CompiledFieldObligation] = (),
+    owned: bool = False,
+) -> bool | None:
+    """Whether the read-back's field for a written value's label proves it
+    (``True``), shows another value (``False``), or ``text`` shows no field
+    it reads at all (``None``): one part of a record (:func:`~openadapt.
+    transducer_fields.json_record_parts`) saying nothing of a write never
+    stands against another part that proves it, while one showing its
+    field with another value always does.
 
     When the instruction's label binds on the read-back (``Tax ID: X``), every
     bound value must equal the expected value under the strict matcher. When it
@@ -864,7 +880,7 @@ def _write_value_proven(
     if proven is not None:
         return proven
     if owned:
-        return False  # the whole read-back shows it under its own label
+        return None  # the whole read-back shows it under its own label
     # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
     # against ``Weight (Mg): 5``, whichever comes first, and so does an empty
     # one (``Zone<tab>| Rack: x`` shows ``Zone`` empty). A field another
@@ -889,7 +905,7 @@ def _write_value_proven(
                 break
         else:
             return True
-    return False
+    return False if by_label else None
 
 
 def _shows_own_label(ob: CompiledFieldObligation, text: str) -> bool:
@@ -1710,16 +1726,25 @@ def diff_readback_against_obligations(
     )
     # What each part shows, read once: the text records share (one string
     # for all of them) is judged once, never again for each record.
-    proved: dict[tuple[int, int], bool] = {}
+    proved: dict[tuple[int, int], bool | None] = {}
 
     def on(o: CompiledFieldObligation, parts: tuple[str, ...]) -> bool:
-        def one(p: str) -> bool:
+        # A write is proved on a record when a part of it proves it and none
+        # shows its field with another value (:func:`_write_verdict`): the
+        # shared ``Billing Currency: EUR`` never stands for a record's own
+        # ``"Billing Currency": "USD"``, as the two read together would not.
+        def one(p: str) -> bool | None:
             key = (id(p), id(o))
             if key not in proved:
-                proved[key] = _value_in_text(o, p, writes, id(o) in owned)
+                proved[key] = (
+                    _write_verdict(o, p, writes, id(o) in owned)
+                    if o.kind == "write" and o.expected_value
+                    else _value_in_text(o, p, writes, id(o) in owned)
+                )
             return proved[key]
 
-        return any(one(p) for p in parts)
+        got = [one(p) for p in parts]
+        return True in got and (o.kind != "write" or False not in got)
 
     def shown(parts: tuple[str, ...]) -> tuple[bool, int]:
         return all(on(o, parts) for o in identities), sum(

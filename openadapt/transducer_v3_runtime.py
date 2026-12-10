@@ -1531,10 +1531,22 @@ def _said(v: str) -> bool:
     return bool(_squash(v).rstrip("."))
 
 
-#: The longest run of periods (``...``) whose digest an older WAL logged is
-#: read as the digest of nothing on restore (:func:`_said`): R79's parent
-#: digested such a value as it did any other.
-_PERIODS = 64
+#: What every echo digest this code logs starts with (:func:`_echo_digest`):
+#: a WAL logged before it logged them untagged, of any value, ``.`` and
+#: ``.`` * 65 too, and a one-way digest never says which, so a restart reads
+#: an untagged one as naming none (:func:`_is_echo_digest`), which echoes
+#: nothing: never more than the running process held.
+_ECHO_TAG = "e2:"
+
+
+def _is_echo_digest(v: Any) -> bool:
+    """``v`` is an echo digest this code logs (:func:`_echo_digest`):
+    :data:`_ECHO_TAG`, then 64 hex digits (:func:`_is_hex`)."""
+    return (
+        isinstance(v, str)
+        and v.startswith(_ECHO_TAG)
+        and _is_hex(v[len(_ECHO_TAG) :], 64)
+    )
 
 
 def _echo_digest(
@@ -1552,7 +1564,7 @@ def _echo_digest(
     again, and one naming none is digested as none still, however many
     checkpoints and restarts follow: two of them never come back as one
     digest echoing the other. Every value shown live is digested, whatever
-    its text starts with."""
+    its text starts with, and tagged (:data:`_ECHO_TAG`)."""
     if isinstance(v, _RestoredDigest):
         return v.digest
     if not _said(v):
@@ -1569,7 +1581,7 @@ def _echo_digest(
             ),
             v,
         )
-    return _identity_digest(ep.record_salt, _CONTRADICTED, _squash(v))
+    return _ECHO_TAG + _identity_digest(ep.record_salt, _CONTRADICTED, _squash(v))
 
 
 def _restored_view(view: Any) -> int:
@@ -1679,22 +1691,27 @@ def _pinned(text: str, pins: Mapping[str, str]) -> str | None:
     return on_record(text, _pin_check(pins), _current)
 
 
-def _pin_check(pins: Mapping[str, str]) -> Callable[[str, str], bool]:
-    """Whether a record shows the pins (:func:`_shows_pins`), given the text
-    no record holds and its own (:func:`~openadapt.transducer_fields.
-    on_record`): every pin shown whole in one of them, and neither showing a
-    pinned field's label with another value. The shared text is judged once
-    for every record (:func:`_pins_in`), never copied into each."""
+def _pin_check(pins: Mapping[str, str]) -> Callable[[Sequence[str], str], bool]:
+    """Whether a record shows the pins (:func:`_shows_pins`), given the parts
+    it shares with others and its own text (:func:`~openadapt.
+    transducer_fields.on_record`): every pin shown whole in one of them, and
+    none showing a pinned field's label with another value. Each shared part
+    is judged once for every record sharing it (:func:`_pins_in`), never
+    copied into each."""
     memo: dict[int, tuple[str, frozenset[str], bool]] = {}
 
-    def shows(shared: str, own: str) -> bool:
-        hit = memo.get(id(shared))
-        if hit is None or hit[0] is not shared:
-            hit = (shared, *_pins_in(shared, pins))
-            memo[id(shared)] = hit
-        _s, there, clash = hit
+    def shows(shared: Sequence[str], own: str) -> bool:
+        there: set[str] = set()
+        for part in shared:
+            hit = memo.get(id(part))
+            if hit is None or hit[0] is not part:
+                hit = (part, *_pins_in(part, pins))
+                memo[id(part)] = hit
+            if hit[2]:
+                return False
+            there |= hit[1]
         here, against = _pins_in(own, pins)
-        return not (clash or against) and len(there | here) == len(pins)
+        return not against and len(there | here) == len(pins)
 
     return shows
 
@@ -2276,30 +2293,35 @@ class _Index:
     def __init__(self, view: Sequence[Mapping[str, frozenset[str]]]) -> None:
         self.view = view
         self.by: dict[str, dict[str, list[int]]] = {}
-        self.shown: dict[str, set[int]] = {}
+        # The candidates showing each key, as runs of places (``[start,
+        # end)``, in view order): never more runs than candidates showing it,
+        # so all kept are as many as the keys the candidates show.
+        self.runs: dict[str, list[list[int]]] = {}
+        self.shown: dict[str, int] = {}
         for i, c in enumerate(view):
             for k, values in c.items():
                 by = self.by.setdefault(k, {})
-                self.shown.setdefault(k, set()).add(i)
+                self.shown[k] = self.shown.get(k, 0) + 1
+                runs = self.runs.setdefault(k, [])
+                if runs and runs[-1][1] == i:
+                    runs[-1][1] = i + 1
+                else:
+                    runs.append([i, i + 1])
                 for x in values:
                     by.setdefault(x, []).append(i)
-        self._missing: dict[str, list[int]] = {}
 
-    def missing(self, k: str) -> list[int]:
-        """The candidates that show no value of ``k``: any of them may be met
-        with a record whatever it shows under ``k`` (:func:`_meet`). Read
-        once for each key looked up by, and kept only for a key at least as
-        many show as do not (:meth:`partners`), so all kept are never more
-        than the keys the candidates show: a view whose rows each show a key
-        of their own keeps none, never each row's complement for each."""
-        hit = self._missing.get(k)
-        if hit is not None:
-            return hit
-        at = self.shown[k]
-        out = [i for i in range(len(self.view)) if i not in at]
-        if len(out) <= len(at):
-            self._missing[k] = out
-        return out
+    def missing(self, k: str) -> Iterator[int]:
+        """The places of the candidates that show no value of ``k``, in view
+        order: any of them may be met with a record whatever it shows under
+        ``k`` (:func:`_meet`). Read off the gaps between the runs of those
+        showing it, each gap one place or more, so each place costs one
+        step and the first costs one, however many show ``k`` before it:
+        never a place showing it read, nor any list of them kept."""
+        at = 0
+        for start, end in self.runs[k]:
+            yield from range(at, start)
+            at = end
+        yield from range(at, len(self.view))
 
     def partners(
         self, ids: Mapping[str, frozenset[str]]
@@ -2312,44 +2334,36 @@ class _Index:
     ) -> Iterator[Mapping[str, frozenset[str]]]:
         """The candidates ``ids`` may be met with (:func:`_meet`): those
         holding one of its values of the key it shows that holds the fewest
-        of them, with those showing no value of that key, each once, in view
-        order; every one when it shows none. How many a key holds is counted
-        from its look-ups, never by reading the candidates, so a key every
-        candidate shares (``ref``) costs no more than one each candidate
-        holds alone. Yielded one by one, never gathered first: a reader that
-        stops at the first it meets (:func:`_disprove`) reads one, so many
-        records each meeting the first of many candidates are judged in time
-        linear in them."""
-        best: tuple[int, str, int] | None = None
+        of them, with those showing no value of that key (:meth:`missing`),
+        each once, in view order; every one when it shows none. How many a
+        key holds is counted from its look-ups, never by reading the
+        candidates, so a key every candidate shares (``ref``) costs no more
+        than one each candidate holds alone. Yielded one by one, never
+        gathered first, and never a candidate showing another value of that
+        key read nor stepped over one by one: a reader that stops at the
+        first it meets (:func:`_disprove`) reads one, so many records each
+        meeting the first of many candidates are judged in time linear in
+        them, however many show the key with another value before it."""
+        best: tuple[int, str] | None = None
         # The record's own keys alone, never every key the view holds: a view
         # whose rows each name themselves by another key costs no more.
         for k, values in ids.items():
             by = self.by.get(k)
             if by is None:
                 continue
-            lacking = len(self.view) - len(self.shown[k])
-            n = sum(len(by.get(x, ())) for x in values) + lacking
+            n = sum(len(by.get(x, ())) for x in values)
+            n += len(self.view) - self.shown[k]
             if best is None or n < best[0]:
-                best = (n, k, lacking)
+                best = (n, k)
         if best is None:
             yield from self.view
             return
-        _n, k, lacking = best
+        _n, k = best
         by = self.by[k]
-        if lacking > len(self.shown[k]):
-            # Most candidates lack it: every one but those holding another
-            # value of it, read in view order, never kept.
-            at = {i for x in ids[k] for i in by.get(x, ())}
-            shown = self.shown[k]
-            yield from (c for i, c in enumerate(self.view) if i in at or i not in shown)
-            return
         # Each look-up's places are in view order already: merged as read,
         # each once.
-        runs = [by.get(x, []) for x in ids[k]]
-        if lacking:
-            runs.append(self.missing(k))
         last = -1
-        for i in heapq.merge(*runs):
+        for i in heapq.merge(*(by.get(x, []) for x in ids[k]), self.missing(k)):
             if i != last:
                 last = i
                 yield self.view[i]
@@ -2575,42 +2589,55 @@ def _restored_records(
     confirmed or read back on (:meth:`TransducerV3Hooks.record_markers`),
     by its commit and control, as each of ``summaries`` (in the order their
     saves ran) logged them last, and return the salt their digests were
-    made with (:func:`_record_ids_of`), ``None`` when none logged one. An
-    older WAL's identity is read as one view (:func:`_logged_views`), its
-    plain keys and values made digests under ``salt`` when none was
-    logged, so its record still stands; views logged as none (a write
-    disproved: :func:`_disprove`) are none. A summary salted otherwise, or
-    a row not shaped as one, leaves it as it is. A salt or digest not
-    shaped as one (:func:`_is_hex`: redacted, cut short) compares as none
-    this run computes, so the write it was logged for is contradicted, its
-    views none, until a screen shows it again (fail closed), and that salt
-    is never this run's: a salt logged as no salt (``""``, ``null``,
-    ``17``) too, never read as none logged, and a candidate's digests
-    logged as none (``null``, ``[]``, ``"invalid"``), never read as a
-    candidate left out."""
-    shown = [m["write_record_salt"] for m in summaries if "write_record_salt" in m]
-    broken_salt = any(not _is_hex(x, 32) for x in shown)
-    logged_salt = next((x for x in shown if _is_hex(x, 32)), None)
-    salt = logged_salt or salt
+    made with (:func:`_record_ids_of`): the last one logged that is a salt
+    (:func:`_is_hex`), ``None`` when none is. Each summary's rows are read
+    under the salt it logged, else the one logged before it (the WAL logs
+    it once), else the first one logged after it. An older WAL's plain
+    identity is read as one view (:func:`_logged_views`), its plain keys and
+    values made digests under ``salt`` when none was logged, so its record
+    still stands; views logged as none (a write disproved:
+    :func:`_disprove`) are none. Whatever is not as logged leaves the
+    writes it may be for contradicted, their views none, until a later
+    summary logs them as they should be or a screen shows them again (fail
+    closed): a row's digests read under no salt, a salt that is none
+    (``""``, ``null``, ``17``, redacted, cut short) or another than the
+    one returned, so never kept under a salt this run made; a candidate's
+    digests that are none (``null``, ``[]``, ``"invalid"``) or a view
+    holding no candidate (``[[]]``); and rows that are no list of rows
+    (``null``), every write then, as which ones they were is not known."""
+    keys = [m["write_record_salt"] for m in summaries if "write_record_salt" in m]
+    valid = [x for x in keys if _is_hex(x, 32)]
+    run = valid[-1] if valid else None
+    salt = run or salt
+    every = [
+        tuple(str(x) for x in (w.commit_index, w.field_key, w.dom_id, w.selector,
+                               w.container))
+        for w in writes
+    ]  # fmt: skip
     logged: dict[tuple[str, ...], list[list[_Ids]] | None] = {}
+    own: Any = keys[0] if keys else None  # a salt logged after the rows it digests
     for summary in summaries:
-        own = summary.get("write_record_salt")
-        if not broken_salt and own is not None and own != logged_salt:
+        if "write_record_salt" in summary:
+            own = summary["write_record_salt"]
+        if "write_records" not in summary:
             continue
-        rows = summary.get("write_records")
-        for row in rows if isinstance(rows, list) else []:
-            if not (isinstance(row, list) and len(row) == 6):
-                continue
+        rows = summary["write_records"]
+        if not isinstance(rows, list) or not all(
+            isinstance(row, list) and len(row) == 6 for row in rows
+        ):
+            logged.update(dict.fromkeys(every))
+            continue
+        for row in rows:
             at = tuple(str(x) for x in row[:5])
-            if broken_salt or not _digests_well_formed(row[5]):
+            if not _digests_well_formed(row[5]) or (
+                _holds_digests(row[5]) and (own is None or own != run)
+            ):
                 logged[at] = None
                 continue
             views = _logged_views(row[5], salt)
             if views or row[5] == []:
                 logged[at] = views
-    for w in writes:
-        at = (w.commit_index, w.field_key, w.dom_id, w.selector, w.container)
-        key = tuple(str(x) for x in at)
+    for w, key in zip(writes, every):
         if key not in logged:
             continue
         views = logged[key]
@@ -2619,7 +2646,17 @@ def _restored_records(
             w.contradicted, w.read_back, w.confirmed = True, False, False
         else:
             w.record = views
-    return None if broken_salt else logged_salt
+    return run
+
+
+def _holds_digests(payload: Any) -> bool:
+    """A WAL row's views (:func:`_digests_well_formed`) hold a digest, made
+    under a salt: a candidate naming a key. An older WAL's plain map holds
+    none (:func:`_logged_views` makes its digests), nor do views of
+    candidates naming no identity (``[[{}]]``) or no views (``[]``)."""
+    if not isinstance(payload, list):
+        return False
+    return any(c for x in payload for c in ([x] if isinstance(x, Mapping) else x))
 
 
 def _digests_well_formed(payload: Any) -> bool:
@@ -2630,7 +2667,8 @@ def _digests_well_formed(payload: Any) -> bool:
     list of candidates, each value a list of one digest or more under a
     plain key. An older one's plain map holds none. A candidate whose
     digests are none (``null``, ``[]``, ``"invalid"``) is not shaped as one,
-    never read as one left out."""
+    never read as one left out, nor is a view holding no candidate (``[[]]``),
+    never read as no view logged."""
 
     def digests(v: Any) -> bool:
         return isinstance(v, list) and bool(v) and all(_is_hex(x, 64) for x in v)
@@ -2643,6 +2681,7 @@ def _digests_well_formed(payload: Any) -> bool:
         return all(digests(v) for c in payload for v in c.values())
     return all(
         isinstance(view, list)
+        and bool(view)
         and all(
             isinstance(c, Mapping)
             and all(_is_hex(k, 64) and digests(v) for k, v in c.items())
@@ -4997,10 +5036,30 @@ class TransducerV3Hooks:
         return set(ep.off_record_commits)
 
     def _restore_writes(self, state: EpisodeState, ep: V3EpisodeState) -> None:
-        """After a restart, rebuild each earlier commit's writes from the WAL."""
+        """After a restart, rebuild each earlier commit's writes from the WAL,
+        whole or not at all: a step that fails leaves ``ep`` as it was, its
+        writes not restored, so a retry restores them all again, never
+        verifying on half of what the WAL holds."""
         if ep.writes_restored or not state.loaded_from_cold_wal:
             return
+        before = {k: copy.copy(v) for k, v in vars(ep).items()}
+        flags = [(w, dict(vars(w))) for w in ep.writes]
+        try:
+            self._rebuild_writes(state, ep)
+        except BaseException:
+            for w, kept in flags:
+                vars(w).clear()
+                vars(w).update(kept)
+            vars(ep).clear()
+            vars(ep).update(before)
+            raise
         ep.writes_restored = True
+
+    def _rebuild_writes(self, state: EpisodeState, ep: V3EpisodeState) -> None:
+        """:meth:`_restore_writes`'s steps. A list of markers the WAL logged
+        that is no list (``contradicted_values`` logged as ``17``,
+        ``null``, ``{}``) leaves every write contradicted (fail closed),
+        never read as nothing logged."""
         from openadapt.simplex_transducer import (
             SagaState,
             _executed_seq,
@@ -5099,9 +5158,19 @@ class TransducerV3Hooks:
             # An earlier ambiguous Save a later file write or API call left
             # standing (:meth:`note_commit`).
             ep.ambiguous_save_commit = _int(summary.get("ambiguous_save_commit"))
+        broken = False
+
+        def listed(key: str) -> list[Any]:
+            nonlocal broken
+            got = summary.get(key, [])
+            if isinstance(got, list):
+                return got
+            broken = True
+            return []
+
         marked = {
             tuple(str(x) for x in m)
-            for m in summary.get("contradicted_writes") or []
+            for m in listed("contradicted_writes")
             if isinstance(m, list)
         }
         for w in ep.writes:
@@ -5114,33 +5183,20 @@ class TransducerV3Hooks:
         # (:func:`_echoes`); a WAL that logged none restores one marker for
         # each place, which echoes no other (fail closed).
         digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
-        # What R77 logged for an empty value, and R79's parent for a value
-        # saying nothing (:func:`_said`: ``.``, ``..``): the salted digest
-        # of it, under a salt this WAL logged (:func:`_echo_digest` now logs
-        # ``""``), which names no value either.
-        salts = {ep.record_salt} | {
-            rec.action_summary["write_record_salt"]
-            for rec in state.saga_commits
-            if isinstance(rec.action_summary, Mapping)
-            and isinstance(rec.action_summary.get("write_record_salt"), str)
-        }
-        nothing = {
-            _identity_digest(x, _CONTRADICTED, "." * k)
-            for x in salts
-            for k in range(_PERIODS + 1)
-        }
-        for m in summary.get("contradicted_values") or []:
+        for m in listed("contradicted_values"):
             if isinstance(m, list) and len(m) == 4 and isinstance(m[2], str):
                 at = (str(m[0]), str(m[1]))
-                # A digest of nothing (an empty value) restores as the bare
-                # marker, which echoes nothing (:func:`_echoes`).
-                # One not shaped as a digest (64 hex digits) names none.
-                named = _is_hex(m[2], 64) and m[2] not in nothing
+                # Only a digest this code logs names a value
+                # (:func:`_is_echo_digest`): one an older WAL logged, untagged,
+                # restores as the bare marker, which echoes nothing
+                # (:func:`_echoes`), as does a digest of nothing (an empty
+                # value) or one not shaped as one.
+                named = _is_echo_digest(m[2])
                 marker = _RestoredDigest(m[2] if named else "")
                 digests.setdefault(at, []).append((marker, _restored_view(m[3])))
         ep.reopened_fields = [
             (str(m[0]), str(m[1]), v, view)
-            for m in summary.get("contradicted_fields") or []
+            for m in listed("contradicted_fields")
             if isinstance(m, list) and len(m) == 2
             for v, view in digests.get((str(m[0]), str(m[1])), [(_RestoredDigest(), 0)])
         ]
@@ -5150,7 +5206,7 @@ class TransducerV3Hooks:
         # (:meth:`_persist_reopened`), never as the values.
         legacy = [
             (str(f[0]), str(f[1]), str(f[2]), 0)
-            for f in summary.get("reopened_fields") or []
+            for f in listed("reopened_fields")
             if isinstance(f, (list, tuple)) and len(f) in (3, 4)
         ]
         ep.reopened_fields += legacy
@@ -5183,6 +5239,9 @@ class TransducerV3Hooks:
             if not any(_value_is(v, w.value) for w in unlabelled):
                 for w in unlabelled:
                     w.contradicted, w.read_back, w.confirmed = True, False, False
+        if broken:
+            for w in live:
+                w.contradicted, w.read_back, w.confirmed = True, False, False
 
     def _persist_reopened(self, state: EpisodeState, ep: V3EpisodeState) -> None:
         """Log what stands against verification (:meth:`contradiction_markers`)

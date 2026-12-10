@@ -1482,7 +1482,11 @@ def record_ids(text: str) -> dict[str, frozenset[str]]:
     record as it is now (:func:`current_fields`, no history field read).
     Two records showing one such key with no value in common are two
     records (``ID: A`` and ``ID: B``), whatever other key they share
-    (:func:`ids_conflict`)."""
+    (:func:`ids_conflict`). An envelope's part of a record
+    (:class:`EnvelopePart`) names what that envelope does for the record
+    it holds."""
+    if isinstance(text, EnvelopePart):
+        return dict(text.ids)
     out: dict[str, set[str]] = {}
     rows = split_lines(without_history_fields(current_fields(text)))
     for n, line in enumerate(rows):
@@ -1574,6 +1578,23 @@ PRIMARY = "@primary."
 #: object above a record (``{"ID": "E", "record": {...}}``) names which
 #: envelope, never which record, so no record's identity is compared with it.
 ENVELOPE = "@envelope."
+
+
+class EnvelopePart(str):
+    """What an object above a record on its line keeps of its own
+    (:meth:`_OneRecord.apart`: ``{"Ref": "Beta"}`` of ``{"Ref": "Beta",
+    "a": {"ID": "A"}, "b": {"ID": "B"}}``), one string every record below
+    it shares, read as text by every reader, with the identity it names for
+    each record it holds (:func:`record_ids`): its envelope's
+    (``@envelope.ref``, :func:`_json_ids`), never the record's own, as the
+    record's line read whole names it."""
+
+    ids: dict[str, frozenset[str]]
+
+    def __new__(cls, text: str, ids: Mapping[str, frozenset[str]]) -> EnvelopePart:
+        out = super().__new__(cls, text)
+        out.ids = dict(ids)
+        return out
 
 
 def _record_chain(pairs: _Pairs) -> list[tuple[_Pairs, str]]:
@@ -1842,12 +1863,24 @@ def _archived(text: str, rows: list[str], found: _Found) -> set[int]:
     }
     heads, _owned = _headings(rows, lines)
     out = {n for n, ups in heads.items() if any(_history_heading(rows[u]) for u in ups)}
-    now = split_lines(without_history_fields(current_fields(text)))
+    now = _now_lines(text, rows)
     if len(now) == len(rows):
         out.update(
             n for n, row in enumerate(rows) if row.strip() and not now[n].strip()
         )
     return out
+
+
+def _now_lines(text: str, rows: list[str]) -> list[str]:
+    """The lines of ``text`` as the record is now (:func:`current_fields`,
+    :func:`without_history_fields`), one for each of ``rows`` (its lines)
+    when they stay put: a history block's last lines left blank are lines
+    still (``History:`` then ``  Ref:`` then ``    Old``), never trimmed as
+    a text's last line break is, so each line is read against its own.
+    Each reader keeps one line for each line it reads (:func:`split_lines`),
+    blank or not, so only blank last lines are ever fewer."""
+    now = split_lines(without_history_fields(current_fields(text)))
+    return now + [""] * (len(rows) - len(now))
 
 
 def _plain_heads(
@@ -1888,6 +1921,11 @@ def _plain_heads(
     for n, (pairs, paths, holds) in found.items():
         if n in past:
             continue
+        # A sub-entity's identity (``Owner``'s ``"Ref": "Old"``) is its own,
+        # read apart before any plain line is weighed against its line: it
+        # never parts ``Ref: Beta`` from the record holding it.
+        every = {(n, p) for p in paths}
+        paths = [p for p in paths if not _below_another((n, p), every)]
         for path in paths:
             node = pairs
             for i in path:
@@ -2042,12 +2080,22 @@ def _record_row(
 ) -> str:
     """``row``, a line holding the records at ``paths`` (every place on the
     way down to one ``holds``), with only those at ``keep``
-    (:func:`_project`): blank with none, as it is with all."""
+    (:func:`_project`): blank with none, as it is with all, at its own
+    indent (:func:`_lead`)."""
     if not keep:
         return ""
     if len(keep) == len(paths):
         return row
-    return _json_line(_project(pairs, keep, holds, paths))
+    return _lead(row) + _json_line(_project(pairs, keep, holds, paths))
+
+
+def _lead(row: str) -> str:
+    """The space ``row`` starts with: a record read apart from its line
+    (:func:`_record_row`, :meth:`_OneRecord.line`) stays where it was, so a
+    row a history block holds (``History:`` then ``  {"ID": "A", ...,
+    "Owner": {...}}``) stays history, never brought out to the record's
+    current lines."""
+    return row.removesuffix(row.lstrip())
 
 
 class _OneRecord:
@@ -2102,26 +2150,40 @@ class _OneRecord:
         object on the way down keeps of its own (:meth:`_kept`), and what
         each keeps, each one object of the keys down to it (``{"Notice":
         ...}``, ``{"g": {"Note": ...}}``), the same string for every record
-        below it: a line of many sibling records beside a long field shares
-        that field once, never copied into each record's line. ``None`` when
-        what one keeps names an identity (:func:`_json_ids`: an envelope's
-        ``ID``), which is read with the record it holds alone."""
+        below it (:class:`EnvelopePart`, an identity it names its
+        envelope's: ``{"ID": "E", "Ref": ...}``): a line of many sibling
+        records beside a long field shares that field once, never copied
+        into each record's line. ``None`` when the parts would not read as
+        the line does (:func:`_json_ids`): a key on the way naming history,
+        an object on the way keeping another object beside the one below
+        it, a record holding an identity below it, or one naming none of
+        its own below an object that names one, which is then the record's
+        own (:func:`_record_chain`)."""
         down: list[tuple[tuple[int, ...], _Pairs, int]] = []
         at: tuple[int, ...] = ()
         node = self.pairs
         for i in path:
+            if is_history_key(unquoted_label(str(node[i][0]))):
+                return None
             down.append((at, node, i))
             at, node = (*at, i), node[i][1]
         shown = _json_text(node)
+        record = node
         if any((*path, i) in self.holds for i in range(len(node))):
-            shown = "{" + ", ".join(self._kept(path, node)[1]) + "}"
+            places, parts = self._kept(path, node)
+            shown = "{" + ", ".join(parts) + "}"
+            record = _Pairs(node[i] for i in places)
+        record = _without_history_keys(record)
+        if len(_record_chain(record)) != 1:
+            return None
+        named = bool(_own_ids(record))
         fields: list[str] = []
         for at, node, i in reversed(down):
             shown = "{" + f"{json.dumps(node[i][0])}: {shown}" + "}"
             if at in self.records:
                 continue  # a sub-entity's parent: none of its own
             own = self._own(at, node)
-            if own is None:
+            if own is None or (isinstance(own, EnvelopePart) and own.ids and not named):
                 return None
             if own:
                 fields.append(own)
@@ -2129,25 +2191,33 @@ class _OneRecord:
 
     def _own(self, at: tuple[int, ...], node: _Pairs) -> str | None:
         """What the object at ``at`` keeps of its own (:meth:`_kept`), as
-        one object of the keys down to it, ``""`` when nothing, ``None``
-        when it names an identity: read once."""
+        one object of the keys down to it (:class:`EnvelopePart`, with the
+        identity it names as its envelope's), ``""`` when nothing, ``None``
+        when it keeps an object (:func:`_inner_objects`), which parts the
+        run of keys down to the record: read once."""
         if at in self.own:
             return self.own[at]
         places, parts = self._kept(at, node)
         out: str | None = ""
-        if parts:
-            kept = _Pairs(node[i] for i in places)
-            if any(True for _id in _json_ids(kept)):
-                out = None
-            else:
-                out = "{" + ", ".join(parts) + "}"
-                keys = self.pairs
-                wrap = []
-                for i in at:
-                    wrap.append(json.dumps(keys[i][0]))
-                    keys = keys[i][1]
-                for key in reversed(wrap):
-                    out = "{" + f"{key}: {out}" + "}"
+        kept = _Pairs(node[i] for i in places)
+        if _inner_objects(kept):
+            out = None
+        elif parts:
+            out = "{" + ", ".join(parts) + "}"
+            keys = self.pairs
+            wrap = []
+            above = ""
+            for i in at:
+                wrap.append(json.dumps(keys[i][0]))
+                down = label_key(unquoted_label(str(keys[i][0]))).strip(" :")
+                above = f"{above}{down}."
+                keys = keys[i][1]
+            for key in reversed(wrap):
+                out = "{" + f"{key}: {out}" + "}"
+            ids: dict[str, set[str]] = {}
+            for key, value in _own_ids(_without_history_keys(kept)):
+                ids.setdefault(f"{ENVELOPE}{above}{key}", set()).add(value)
+            out = EnvelopePart(out, {k: frozenset(v) for k, v in ids.items()})
         self.own[at] = out
         return out
 
@@ -2300,8 +2370,7 @@ def _record_lines(
 ) -> tuple[list[int], list[dict[int, str]]]:
     """The lines every record of ``found`` (at ``places``) keeps, by place,
     and what each keeps of its own, by place (:func:`json_records`): the
-    shared lines read once, never copied into each record's text by
-    :func:`on_record`, which judges them once."""
+    shared lines read once."""
     shared = _shared_lines(rows, found, blocks)
     heads, owned = _held(rows, found, blocks)
     below = _owned_lines(owned)
@@ -2313,7 +2382,7 @@ def _record_lines(
             own = {n: rows[n]}
         else:
             one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds, paths))
-            own = {n: one.line(path)}
+            own = {n: _lead(rows[n]) + one.line(path)}
         own.update((m, rows[m]) for m in blocks.get(n, ()))
         ups = heads.get(n, [])
         own.update((up, rows[up]) for up in ups)
@@ -2366,6 +2435,7 @@ def _record_parts(
     common = _joined(rows, _shared_lines(rows, found, blocks), {})
     groups: dict[tuple[int, ...], str] = {}
     alone: dict[int, _OneRecord] = {}
+    below_line: dict[int, str] = {}
     out: list[tuple[str, ...]] = []
     for n, path in places:
         pairs, paths, holds = found[n]
@@ -2391,15 +2461,23 @@ def _record_parts(
             parts.append(groups[key])
         if len(paths) == 1:
             own = {n: rows[n]}
+            own.update((m, rows[m]) for m in blocks.get(n, ()))
         else:
             one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds, paths))
             split = one.apart(path)
             if split is None:
-                own = {n: one.line(path)}
+                own = {n: _lead(rows[n]) + one.line(path)}
             else:
-                own = {n: split[0]}
+                own = {n: _lead(rows[n]) + split[0]}
                 parts.extend(split[1])
-        own.update((m, rows[m]) for m in blocks.get(n, ()))
+            # What the line holds below it, every record on it alike: one
+            # part they share, never copied into each.
+            if n not in below_line:
+                below_line[n] = _joined(
+                    rows, [], {m: rows[m] for m in blocks.get(n, ())}
+                )
+            if below_line[n]:
+                parts.append(below_line[n])
         own.update((up, rows[up]) for up in ups)
         parts.append(_joined(rows, [], own))
         out.append(tuple(parts))
@@ -2470,7 +2548,7 @@ def _past(
     past = {
         n for n, ups in heads.items() if any(_history_heading(rows[u]) for u in ups)
     }
-    now = split_lines(without_history_fields(current_fields(text)))
+    now = _now_lines(text, rows)
     if len(now) == len(rows):
         past.update(n for n in found if not now[n].strip())
     return past
@@ -2538,7 +2616,7 @@ def _joined(rows: list[str], shared: list[int], own: dict[int, str]) -> str:
 
 def on_record(
     text: str,
-    shows: Callable[[str, str], bool],
+    shows: Callable[[Sequence[str], str], bool],
     read: Callable[[str], str] = lambda t: t,
 ) -> str | None:
     """``text`` as the record ``shows`` reads (a pinned identity) is shown:
@@ -2554,11 +2632,14 @@ def on_record(
     is kept, though it shows the pins too (a ``Ref: Beta`` both share, or
     its own): a write it alone shows is never proved by the pin its parent
     shows, nor its own field or identity read against its parent's.
-    ``shows`` is given the text no record holds (one string, the same object
-    for every record, so it is judged once) and each record's own text,
-    never the two copied together for each record: judging many records
-    beside a long shared text is linear in the text. Each is given as
-    ``read`` reads it (what is current of it, history left out), while what
+    ``shows`` is given the parts a record shares with others
+    (:func:`_record_parts`: the text no record holds, what a heading holding
+    it holds beside it, what the objects on its line keep), each one string,
+    the same object for every record sharing it, so it is judged once, and
+    the record's own text, never copied together for each record: judging
+    many records beside a long shared text, or many under a heading holding
+    many lines, is linear in the text. Each is given as ``read`` reads it
+    (what is current of it, history left out), while what
     is kept is ``text``'s own lines (a field it names history and a write
     names too, ``Previous Balance``, stays); a record a history block holds
     (:func:`_past`) is never judged, and gone."""
@@ -2566,13 +2647,20 @@ def on_record(
     past = _past(text, rows, found, blocks) if len(places) > 1 else set()
     now = [at for at in places if at[0] not in past]
     if len(now) < 2:
-        return text if shows("", read(text)) else None
-    shared, owns = _record_lines(rows, found, places, blocks)
-    common = read(_joined(rows, shared, {}))
+        return text if shows((), read(text)) else None
+    seen: dict[int, tuple[str, str]] = {}
+
+    def once(part: str) -> str:
+        # Each shared part read once, the same object for every record.
+        hit = seen.get(id(part))
+        if hit is None or hit[0] is not part:
+            hit = seen[id(part)] = (part, read(part))
+        return hit[1]
+
     kept = {
         at
-        for at, own in zip(places, owns)
-        if at[0] not in past and shows(common, read(_joined(rows, [], own)))
+        for at, parts in zip(places, _record_parts(rows, found, places, blocks))
+        if at[0] not in past and shows([once(p) for p in parts[:-1]], read(parts[-1]))
     }
     # A record ``shows`` does not find is a sub-entity of one it finds when
     # a place above it on its line is kept: a look-up for each, never every
