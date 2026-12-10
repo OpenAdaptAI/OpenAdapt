@@ -32,6 +32,7 @@ from openadapt.simplex_transducer import (
     WriteAheadSagaLog,
 )
 from openadapt.transducer_fields import json_records, record_ids
+from openadapt.transducer_v3_runtime import _identity_digest
 from openadapt.transducer_write_intents import compile_write_obligations
 
 MODE_ZONE = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
@@ -135,12 +136,12 @@ def test_r71_an_older_wal_without_write_records_still_restores() -> None:
     from openadapt.transducer_v3_runtime import SavedWrite, _restored_records
 
     w = SavedWrite("input|mode", "Active", 1)
-    _restored_records([w], [{"write_records": "junk"}, {}])
-    assert w.record == {}
-    _restored_records(
-        [w], [{"write_records": [[1, "input|mode", "", "", "", {"id": ["A"]}]]}]
-    )
-    assert w.record == {"id": frozenset({"A"})}
+    assert _restored_records([w], [{"write_records": "junk"}, {}]) is None
+    assert w.record == []
+    row = [1, "input|mode", "", "", "", [{"id": ["d1"]}, {"id": ["d2"]}]]
+    logged = {"write_records": [row], "write_record_salt": "s"}
+    assert _restored_records([w], [logged]) == "s"
+    assert w.record == [{"id": frozenset({"d1"})}, {"id": frozenset({"d2"})}]
 
 
 # -- 2: a shortened label proves a write only when it is that one's alone ----
@@ -266,7 +267,10 @@ def test_r71_a_partial_read_back_keeps_a_known_id(third: str, verified: bool) ->
     tr._v3.mark_read_back(state, "ID: A | Ref: Beta | Mode: Active")
     tr._v3.mark_read_back(state, "Ref: Beta | Mode: Active")
     (mode,) = [w for w in tr._v3.ep(state).writes if w.value == "Active"]
-    assert mode.record.get("id") == frozenset({"A"})
+    salt = tr._v3.ep(state).record_salt
+    assert [c.get("id") for c in mode.record] == [
+        frozenset({_identity_digest(salt, "id", "A")})
+    ]
     tr._v3.mark_read_back(state, f"ID: {third} | Ref: Beta | Zone: Copper7")
     writes = [w for w in tr._v3.ep(state).writes if not w.superseded]
     assert all(w.read_back for w in writes) is verified

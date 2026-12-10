@@ -28,7 +28,7 @@ from openadapt.transducer_fields import (
     COMBINING_MARKS,
     FIELD_BARRIER,
     FIELD_PART,
-    HISTORY_WORDS,
+    HISTORY_LABEL_WORDS,
     IDENTITY_WORDS,
     URI_MASK,
     _field_spans,
@@ -359,7 +359,7 @@ def history_apart(label: str, other: str) -> bool:
     words = set(re.findall(r"[a-z]+", label.lower()))
     others = set(re.findall(r"[a-z]+", other.lower()))
     apart = words ^ others
-    return bool(words & others) and bool(apart & HISTORY_WORDS)
+    return bool(words & others) and bool(apart & HISTORY_LABEL_WORDS)
 
 
 def _abbreviated_label(label: str) -> str:
@@ -763,7 +763,10 @@ def _write_field(ob: CompiledFieldObligation, label: str) -> bool:
     # A word naming history on either side alone (``Balance`` for
     # ``Previous Balance``, ``Previous Balance`` for ``Balance``) is
     # another field: its history, or what is current beside it.
-    if not wanted & words or (words ^ _label_tokens(ob.label or "")) & HISTORY_WORDS:
+    if (
+        not wanted & words
+        or (words ^ _label_tokens(ob.label or "")) & HISTORY_LABEL_WORDS
+    ):
         return False
     notes = _label_notes(ob.label or "")
     return not notes or _label_notes(label) in (set(), notes)
