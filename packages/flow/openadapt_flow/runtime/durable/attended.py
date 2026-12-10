@@ -2311,14 +2311,14 @@ def _terminate_rejected_run(
     from openadapt_flow.transaction import classify_transaction_outcome
 
     with receipt_lock(run_dir) as run_dir:  # reentrant: report.save takes it
+        checkpoints = checkpoints.bound_to(run_dir)  # the run pinned, not the alias
         checkpoints.cas_pending(
             checkpoints.model_digest(pending),
             pending.model_copy(update={"status": "rejected"}),
         )
 
-        # Read the report directly rather than through the console's loader: the
-        # console is an optional extra and a presentation layer, and the runtime
-        # must not acquire a dependency on it to end a run.
+        # Read the report directly, not through the console's loader (an optional
+        # presentation extra the runtime must not depend on to end a run).
         try:
             report = RunReport.model_validate_json(
                 _sealed.read_text(run_dir / "report.json")

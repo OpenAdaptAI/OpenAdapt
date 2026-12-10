@@ -24,13 +24,20 @@ import json
 import os
 import re
 import stat
-import tempfile
 import threading
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterator,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 from openadapt_flow.verdict import (
     Obligations,
@@ -622,25 +629,11 @@ def _evidence_scope(
 
 
 def _write(path: Path, payload: Mapping[str, Any], *, private: bool = False) -> None:
+    """Publish a receipt file: in an encrypted run (the default) the receipt
+    is a structural file of its set, the private openings and the card are
+    sealed with it; in plaintext it is owner-only until it is complete."""
     data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    from openadapt_flow import sealed_set
-
-    if sealed_set.is_sealed_path(path):
-        # An encrypted run (the default): the receipt is a structural file of
-        # its set, the private openings and the card are sealed with it.
-        sealed_set.write_bytes(path, data)
-        return
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if not private:
-            os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    publish_file(path, data, mode=0o600 if private else 0o644)
 
 
 def write_receipt_record(
@@ -697,7 +690,13 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
 
     Gives the physical run directory it pinned: every read and write under
     the hold goes through it, never through the caller's name for the run,
-    which may be a link retargeted at another run meanwhile.
+    which may be a link retargeted at another run meanwhile. The caller's
+    name is checked first as it was given (a symbolic link, junction or
+    ``..`` inside a sealed set refuses, :class:`~.sealed_set.SealedSetError`),
+    never after resolving it, which would erase the step that leaves the set.
+    On POSIX the run directory is held open for the whole hold, and
+    :func:`publish_file` writes through that handle: a run renamed away and
+    replaced at its name meanwhile is never written into.
 
     A plaintext run's lock is :data:`LOCK_FILE` inside the run, so only the
     run directory need be writable (a read-only parent, a mount point); an
@@ -707,25 +706,132 @@ def receipt_lock(run_dir: Path) -> Iterator[Path]:
     different ``OPENADAPT_SEALED_LOCK_DIR``, at-rest homes, ``TMPDIR`` or
     ``HOME`` take the same one, on Windows too. Reentrant in one thread, by
     the run's device and inode (any spelling of it, another case on a
-    case-insensitive disk included): a caller that holds it across a state
-    change and the report it publishes (an attended rejection) saves that
-    report under the same hold."""
+    case-insensitive disk included) or the physical path it pinned: a caller
+    that holds it across a state change and the report it publishes (an
+    attended rejection) saves that report under the same hold."""
+    from openadapt_flow import sealed_set
+
+    sealed_set.sealed_root(Path(run_dir) / LOCK_FILE)  # before any resolution
     pinned = Path(os.path.realpath(os.fspath(run_dir)))
     key = _run_identity(pinned)
     held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
-    if key in held:
-        held[key][0] += 1
+    entry = held.get(key) or _held_at(pinned)
+    if entry is not None:
+        entry[0] += 1
         try:
-            yield held[key][1]
+            yield entry[1]
         finally:
-            held[key][0] -= 1
+            entry[0] -= 1
         return
-    with _take_receipt_lock(pinned):
-        held[key] = [1, pinned]
+    with _pin_directory(pinned) as handle, _take_receipt_lock(pinned):
+        held[key] = [1, pinned, handle]
         try:
+            _check_pinned(pinned, handle)
             yield pinned
         finally:
             del held[key]
+
+
+def _held_at(pinned: Path) -> Optional[list[Any]]:
+    """This thread's hold whose pinned run is ``pinned`` (by path: the run
+    may have been renamed away, and its name now another directory)."""
+    held: dict[Any, list[Any]] = _HELD.__dict__.setdefault("depth", {})
+    return next((e for e in held.values() if e[1] == pinned), None)
+
+
+@contextmanager
+def _pin_directory(run: Path) -> Iterator[Optional[int]]:
+    """An open handle on the run directory ``run`` (POSIX; None elsewhere,
+    or when it isn't there yet), never through a link."""
+    directory = getattr(os, "O_DIRECTORY", 0)
+    handle: Optional[int] = None
+    if os.name == "posix" and directory:
+        try:
+            handle = os.open(
+                run, os.O_RDONLY | directory | getattr(os, "O_NOFOLLOW", 0)
+            )
+        except FileNotFoundError:
+            handle = None
+    try:
+        yield handle
+    finally:
+        if handle is not None:
+            os.close(handle)
+
+
+def _check_pinned(run: Path, handle: Optional[int]) -> None:
+    """Refuse (``run_replaced``) when ``run`` no longer names the directory
+    the hold pinned: it was renamed away and another put at its name."""
+    if handle is None:
+        return
+    try:
+        same = os.path.samestat(os.stat(run), os.fstat(handle))
+    except OSError:
+        same = False
+    if not same:
+        raise ReceiptRecordError(
+            "run_replaced", f"{run} is no longer the run directory locked"
+        )
+
+
+def held_directory(run: Path) -> Optional[int]:
+    """The open handle this thread's :func:`receipt_lock` holds on ``run``
+    (the physical run it gave), else None; refused (``run_replaced``) once
+    ``run`` names another directory, so nothing is classified, read or
+    written by a name that has left the run. A write through the handle
+    still lands in the run held, never in a replacement, if the run is
+    replaced after this check."""
+    entry = _held_at(Path(run))
+    if entry is None:
+        return None
+    _check_pinned(Path(run), entry[2])
+    return entry[2]
+
+
+def publish_file(
+    path: Path, data: bytes, *, mode: int = 0o600, overwrite: bool = True
+) -> bool:
+    """Publish ``data`` as ``path``, a file of a run, whole or not at all
+    (:func:`~.private_file.write_private_atomically`): through the run's
+    sealed set when it is encrypted, once the run is checked to be the one
+    locked; in plaintext through the handle :func:`receipt_lock` holds on
+    it, so a run renamed away and replaced meanwhile is never written into.
+    With ``overwrite=False`` an existing file is kept (False)."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.private_file import write_private_atomically
+
+    handle = held_directory(path.parent)
+    if sealed_set.is_sealed_path(path):
+        if not overwrite and sealed_set.is_file(path):
+            return False
+        sealed_set.write_bytes(path, data, sealed_only=True)  # never plaintext
+        return True
+    return write_private_atomically(
+        path.parent, path.name, data, dir_fd=handle, mode=mode, overwrite=overwrite
+    )
+
+
+def rename_in_run(run: Path, source: str, target: str) -> None:
+    """Rename ``source`` to ``target`` in the plaintext run ``run`` (no
+    subdirectory) through the handle :func:`receipt_lock` holds on it."""
+    handle = held_directory(run)
+    if handle is None:
+        os.replace(run / source, run / target)
+        return
+    os.replace(source, target, src_dir_fd=handle, dst_dir_fd=handle)
+
+
+def unlink_in_run(path: Path) -> None:
+    """Remove ``path``, a file of a plaintext run, if it is there, through
+    the handle :func:`receipt_lock` holds on the run."""
+    handle = held_directory(path.parent)
+    try:
+        if handle is None:
+            os.unlink(path)
+        else:
+            os.unlink(path.name, dir_fd=handle)
+    except FileNotFoundError:
+        pass
 
 
 def _run_identity(run: Path) -> Any:
@@ -758,17 +864,27 @@ def save_report_bytes(run: Path, path: Path, payload: bytes) -> None:
     """Write ``payload`` as ``path``, a report in ``run`` (``RunReport.save``),
     under :func:`receipt_lock`: a Seal or receipt reads, signs and publishes
     under it too, so a report saved meanwhile (a replay into the same folder)
-    waits, and what they signed is still ``report.json`` when they publish."""
+    waits, and what they signed is still ``report.json`` when they publish.
+    The run's name is checked against sealed sets before the run directory
+    is made, so a link or ``..`` out of one never makes a plaintext one."""
     from openadapt_flow import report_writes, sealed_set
 
+    sealed_set.sealed_root(Path(run) / LOCK_FILE)
+    Path(run).mkdir(parents=True, exist_ok=True)
     with receipt_lock(run) as pinned:
         path = pinned / path.name
+        held_directory(pinned)  # still the run held, before it is classified
         if sealed_set.is_sealed_path(path):
-            # The run of a sealed bundle: the report is encrypted in memory.
-            sealed_set.write_bytes(path, payload)
+            publish_file(path, payload)  # the run of a sealed bundle
         else:
             report_writes.write_atomically(pinned, path, payload)
-    report_writes.note(run, payload)  # once on disk: signed later only if ours
+    report_writes.note(pinned, payload)  # once on disk: signed later only if ours
+
+
+#: A durable resume's terminal report, saved before it is installed as
+#: ``report.json``: while it is in the run, ``report.json`` is not the
+#: run's outcome.
+TERMINAL_CANDIDATE = ".report.terminal-candidate.json"
 
 
 def promote_report(run: Path, candidate: Path) -> None:
@@ -782,12 +898,24 @@ def promote_report(run: Path, candidate: Path) -> None:
     with receipt_lock(run) as pinned:
         candidate = pinned / candidate.name
         if sealed_set.is_sealed_path(candidate):
-            sealed_set.write_bytes(
-                pinned / "report.json", sealed_set.read_bytes(candidate)
-            )
+            publish_file(pinned / "report.json", sealed_set.read_bytes(candidate))
             sealed_set.unlink(candidate)
         else:
-            os.replace(candidate, pinned / "report.json")
+            rename_in_run(pinned, candidate.name, "report.json")
+
+
+def publish_resumed_report(
+    run: Path, candidate: Path, complete: Callable[[], None]
+) -> None:
+    """Settle a durable resume: install its terminal ``candidate`` as
+    ``report.json`` (:func:`promote_report`), then ``complete`` (consume the
+    pause), in one :func:`receipt_lock` hold. The pause is never cleared
+    while the pre-resume report is still ``report.json``, and no Seal or
+    receipt reads between the two; a crash between them leaves the pause,
+    which refuses signing (``restartable_run``)."""
+    with receipt_lock(run) as pinned:
+        promote_report(pinned, candidate)
+        complete()
 
 
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
@@ -877,12 +1005,26 @@ def _read_existing(path: Path) -> bytes:
 
 def settled_pause(run_dir: Path) -> Any:
     """The run's durable pause (None when it has none), refused while the
-    run can still continue (``restartable_run``) or its state can't be read
-    (``settlement_unknown``): only a settled run's report is signed."""
-    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+    run can still continue (``restartable_run``), while its state can't be
+    read (``settlement_unknown``), or while a durable resume's terminal
+    report is saved but not yet ``report.json`` (``resume_unpublished``):
+    only a settled run's report is signed.
+
+    No pause is "none" only when nothing is at either name of the pause
+    record (``ENOENT``) and no sealed index records one: a record that reads
+    as JSON ``null``, a directory, a link or anything unreadable there is
+    unknown state, never "settled"."""
+    from openadapt_flow.runtime.durable.checkpoint import (
+        ENC_SUFFIX,
+        PENDING_FILENAME,
+        CheckpointStore,
+    )
 
     try:
         pending = CheckpointStore(run_dir).read_pending()
+        names = (PENDING_FILENAME, PENDING_FILENAME + ENC_SUFFIX)
+        if pending is None and any(_run_entry(run_dir / name) for name in names):
+            raise ValueError("the durable pause record is unreadable")
     except Exception as exc:
         raise ReceiptRecordError(
             "settlement_unknown", "cannot read durable run state"
@@ -891,7 +1033,36 @@ def settled_pause(run_dir: Path) -> Any:
         raise ReceiptRecordError(
             "restartable_run", "the durable run can still continue"
         )
+    try:
+        unpublished = _run_entry(run_dir / TERMINAL_CANDIDATE)
+    except Exception as exc:
+        raise ReceiptRecordError(
+            "settlement_unknown", "cannot read durable run state"
+        ) from exc
+    if unpublished:
+        raise ReceiptRecordError(
+            "resume_unpublished",
+            "a durable resume's terminal report is not yet report.json",
+        )
     return pending
+
+
+def _run_entry(path: Path) -> bool:
+    """Whether anything is at ``path`` in a run: any entry (a dangling link
+    or a directory included), or a file its sealed set holds or its index
+    records. Only "no such file" is absent; anything that can't be looked
+    at raises."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import recorded_in_index
+
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        pass
+    if not sealed_set.is_sealed_path(path):
+        return False
+    return sealed_set.is_file(path) or recorded_in_index(path)
 
 
 def refuse_unpublished_rejection(pending: Any, report: Mapping[str, Any]) -> None:

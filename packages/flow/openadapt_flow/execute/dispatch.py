@@ -326,13 +326,13 @@ def _surface_replay(
     argv += ["--qualification-authority-file", str(authority)]
     report_path = run_dir / "report.json"
     try:
-        from openadapt_flow.receipt_record import receipt_lock
+        from openadapt_flow.receipt_record import receipt_lock, unlink_in_run
 
         # Only this run's report may be read back; cleared under the lock a
         # Seal or receipt holds while it signs and publishes the report.
         if run_dir.is_dir():
             with receipt_lock(run_dir) as pinned:
-                (pinned / report_path.name).unlink(missing_ok=True)
+                unlink_in_run(pinned / report_path.name)
     except (OSError, ValueError) as exc:
         raise DispatchError(
             "an earlier run report could not be cleared", pre_effect=True

@@ -2220,10 +2220,10 @@ class Replayer(
                 report_sha256 = self._durable_continuation_guard.prepare_terminal(
                     candidate
                 )
-                durable_run.complete()
-                from openadapt_flow.receipt_record import promote_report
+                from openadapt_flow.receipt_record import publish_resumed_report
 
-                promote_report(run_dir, candidate)  # under the run's receipt lock
+                # Installed, then the pause consumed, in one receipt-lock hold.
+                publish_resumed_report(run_dir, candidate, durable_run.complete)
                 from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
 
                 CheckpointStore._fsync_directory(run_dir)

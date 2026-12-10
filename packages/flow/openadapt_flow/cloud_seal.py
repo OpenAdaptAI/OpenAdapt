@@ -183,32 +183,37 @@ def _attach_receipt_locked(
     _keep_once(report_path.with_name("report.pre-seal.json"), raw)
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
-    tmp = report_path.with_name("report.json.seal-tmp")
-    tmp.write_text(
-        json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8"
-    )
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, report_path)
+    from openadapt_flow.receipt_record import publish_file
+
+    # Staged owner-only before its first byte (whatever the umask), fsynced,
+    # then renamed over report.json through the run's held handle.
+    data = json.dumps(report, indent=2, sort_keys=False) + "\n"
+    publish_file(report_path, data.encode("utf-8"))
     return report_path
 
 
 def _keep_once(path: Path, data: bytes) -> None:
     """Write ``data`` (the report bytes read above, never a second open) as
-    ``path`` unless it is already there: made exclusively, owner-only before
-    its first byte whatever the umask, and never through a link."""
-    from openadapt_flow.private_file import open_binary
+    ``path`` unless it is already there. The bytes are staged and fsynced in
+    an owner-only temporary file first and only then linked to ``path``,
+    which never replaces an existing file or writes through a link: a crash
+    leaves no backup or a complete one, never an empty one a retry keeps.
+    An empty regular file there (an older attach's interrupted backup) is no
+    report, so it is replaced."""
+    import stat
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = open_binary(path, flags, 0o600)
-    except FileExistsError:
-        return  # the first attach's backup is kept
-    with os.fdopen(descriptor, "wb") as handle:
-        if os.name == "posix":
-            os.fchmod(handle.fileno(), 0o600)
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
+    from openadapt_flow.receipt_record import held_directory, publish_file
+
+    if publish_file(path, data, overwrite=False):
+        return
+    handle = held_directory(path.parent)
+    found = (
+        os.lstat(path)
+        if handle is None
+        else os.stat(path.name, dir_fd=handle, follow_symlinks=False)
+    )
+    if stat.S_ISREG(found.st_mode) and found.st_size == 0:
+        publish_file(path, data)  # else the first attach's backup is kept
 
 
 def attach_from_cloud(

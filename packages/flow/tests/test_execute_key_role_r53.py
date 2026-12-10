@@ -348,7 +348,13 @@ def test_a_redacted_receipted_run_seals_again(tmp_path, home):
     redaction = redact_run(run)
     assert redaction.changed and redaction.kept is not None
     moved = set(redaction.moved_seals)
-    assert moved == {"seal.json", "receipt.json", "receipt.private.json"}
+    # R54: the receipt's public card moves aside with it.
+    assert moved == {
+        "seal.json",
+        "receipt.json",
+        "receipt.private.json",
+        "receipt.card.json",
+    }
     for name in moved:
         assert not (run / name).exists() and (redaction.kept / name).is_file()
     resealed = offline_seal.seal_run(run, home=home)
@@ -375,6 +381,7 @@ def test_an_attended_rejection_never_blocks_on_a_fifo_report(tmp_path):
         cas_pending=lambda *args: committed.append(args),
         model_digest=lambda pending: "digest",
     )
+    checkpoints.bound_to = lambda _run: checkpoints
     pending = types.SimpleNamespace(model_copy=lambda update: update)
     outcome = _in_thread(
         lambda: attended._terminate_rejected_run(run, checkpoints, pending),  # type: ignore[arg-type]

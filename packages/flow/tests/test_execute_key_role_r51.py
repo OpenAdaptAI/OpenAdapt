@@ -217,7 +217,10 @@ def test_the_replayer_promotes_through_the_locked_helper():
     from openadapt_flow.runtime import replayer
 
     source = inspect.getsource(replayer)
-    assert "promote_report(run_dir, candidate)" in source
+    # R54: installed and the pause consumed in one receipt-lock hold.
+    assert "publish_resumed_report(run_dir, candidate, durable_run.complete)" in (
+        source
+    )
     assert 'os.replace(candidate, run_dir / "report.json")' not in source
 
 
@@ -231,6 +234,7 @@ def test_an_attended_rejection_waits_for_the_receipt_lock(tmp_path):
     checkpoints = types.SimpleNamespace(
         cas_pending=lambda *args: None, model_digest=lambda pending: "digest"
     )
+    checkpoints.bound_to = lambda _run: checkpoints
     pending = types.SimpleNamespace(model_copy=lambda update: None)
     holder, release = _held(run)
     outcome: list[object] = []

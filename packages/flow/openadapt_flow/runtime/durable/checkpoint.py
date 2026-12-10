@@ -543,6 +543,15 @@ class CheckpointStore:
         # changed key, derives again. Every read still authenticates.
         self._container_keys: Optional["ContainerKeys"] = None
 
+    def bound_to(self, run_dir: Path | str) -> "CheckpointStore":
+        """This store for ``run_dir`` (the physical run a receipt lock
+        pinned), with the same given key: a store made from a link reads and
+        commits in the run the lock holds, never in one the link was
+        retargeted at meanwhile."""
+        if Path(run_dir) == self.run_dir:
+            return self
+        return CheckpointStore(run_dir, key=self._given_key)
+
     @property
     def key(self) -> Optional[str]:
         """This store's passphrase: the run's own inside a version 3 run (a

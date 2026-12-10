@@ -844,13 +844,12 @@ def _publish_seal(path: Path, payload: Mapping[str, Any]) -> None:
     """Write ``seal.json``; in an encrypted run through its sealed set, so the
     authenticated index records it (as it does ``receipt.json``) and a
     partial restore that drops it is never read as "not sealed"."""
-    from openadapt_flow import sealed_set
+    from openadapt_flow.receipt_record import publish_file
 
-    if sealed_set.is_sealed_path(path):
-        data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        sealed_set.write_bytes(path, data.encode("utf-8"))
-        return
-    _atomic_write_json(path, payload)
+    # In plaintext owner-only until complete, through the handle the
+    # receipt lock holds on the run.
+    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    publish_file(path, data.encode("utf-8"))
 
 
 def _index_stored_seal(path: Path, stored: bytes) -> None:
@@ -870,7 +869,9 @@ def _index_stored_seal(path: Path, stored: bytes) -> None:
             return
         if rel in sealed_set.open_set(root).indexed:
             return
-        sealed_set.write_bytes(path, stored)
+        from openadapt_flow.receipt_record import publish_file
+
+        publish_file(path, stored)  # once the run is checked to be the one held
     except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
         raise LocalSealError("existing_seal_unreadable", str(path)) from exc
 

@@ -6761,7 +6761,6 @@ class RunReport(BaseModel):
         filename: str = "report.json",
     ) -> Path:
         run = Path(run_dir)
-        run.mkdir(parents=True, exist_ok=True)
         if Path(filename).name != filename:
             raise ValueError("report filename must be one local file name")
         path = run / filename

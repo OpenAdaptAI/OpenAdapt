@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import stat
@@ -90,7 +91,12 @@ def windows_descriptor_has_private_acl(descriptor: int) -> bool:
         ) from exc
 
 
-__all__ = ["PrivateFileAclError", "open_binary", "windows_descriptor_has_private_acl"]
+__all__ = [
+    "PrivateFileAclError",
+    "open_binary",
+    "windows_descriptor_has_private_acl",
+    "write_private_atomically",
+]
 
 
 def read_regular_file(path: Path) -> bytes:
@@ -132,3 +138,75 @@ def _regular_entry(path: Path) -> os.stat_result:
     ):
         raise OSError(errno.EINVAL, "not a regular file", str(path))
     return seen
+
+
+def write_private_atomically(
+    directory: Path,
+    name: str,
+    data: bytes,
+    *,
+    dir_fd: int | None = None,
+    mode: int = 0o600,
+    overwrite: bool = True,
+) -> bool:
+    """Publish ``data`` as ``name`` in ``directory`` whole or not at all.
+
+    The bytes go into a fresh temporary file made exclusively, never through
+    a link, and owner-only (``0o600``, whatever the umask) before its first
+    byte; they are fsynced, given ``mode``, and only then take the final
+    name: by ``os.replace``, or with ``overwrite=False`` by a link that never
+    overwrites an existing file (False then, the existing file kept). A
+    crash at any point leaves the old file or the complete new one, never a
+    partial one. With ``dir_fd`` (an open handle on ``directory``) every
+    step goes through it, so a directory renamed away and replaced at its
+    name meanwhile is never written into."""
+    if dir_fd is not None and os.open not in os.supports_dir_fd:
+        dir_fd = None
+    base = Path(".") if dir_fd is not None else Path(directory)
+    temporary = os.fspath(base / f".{name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    final = os.fspath(base / name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = open_binary(temporary, flags, 0o600, dir_fd=dir_fd)
+    published = False
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if mode != 0o600 and os.name == "posix":
+                os.fchmod(handle.fileno(), mode)
+        if overwrite:
+            os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            published = True
+        else:
+            try:
+                os.link(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                published = True
+            except FileExistsError:
+                pass
+    finally:
+        if not published or not overwrite:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=dir_fd)
+    _fsync_directory(directory, dir_fd)
+    return published
+
+
+def _fsync_directory(directory: Path, dir_fd: int | None) -> None:
+    """Persist ``directory``'s entries where the platform can."""
+    if dir_fd is not None:
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+        return
+    try:
+        handle = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(handle)
+    except OSError:
+        pass
+    finally:
+        os.close(handle)

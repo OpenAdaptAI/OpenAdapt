@@ -168,9 +168,35 @@ def run_lock_path(run_dir: Path | str, purpose: str) -> Path:
     inside it, so it is no file of the run's sealed set. Derived from the run
     directory alone, so every process on the host, whatever its
     ``OPENADAPT_SEALED_LOCK_DIR``, at-rest home, ``TMPDIR`` or ``HOME``, and
-    every name for the run (a symlink, ``link/..``), takes the same file."""
+    every name for the run (a symlink, ``link/..``), takes the same file.
+
+    A run inside an enclosing sealed set (a run of a sealed bundle) has its
+    lock beside the outermost such set instead, named by the run's device
+    and inode: a lock file in the enclosing set would be a file its index
+    doesn't record, and fail its verification."""
     real = Path(os.path.realpath(os.fspath(run_dir)))
-    return real.parent / f".{real.name}.{purpose}.lock"
+    outer = _outermost_enclosing_set(real)
+    if outer is None or outer.parent == outer:
+        return real.parent / f".{real.name}.{purpose}.lock"
+    try:
+        found = os.stat(real)
+        identity = f"{found.st_dev}:{found.st_ino}".encode("ascii")
+    except OSError:
+        identity = os.fsencode(os.path.normcase(os.fspath(real)))
+    digest = hashlib.sha256(identity).hexdigest()[:32]
+    return outer.parent / f".{outer.name}.{digest}.{purpose}.lock"
+
+
+def _outermost_enclosing_set(real: Path) -> Path | None:
+    """The outermost sealed set or active writer root strictly above the
+    physical directory ``real``; None when it lies in none."""
+    from openadapt_flow import sealed_set
+
+    outer = None
+    for ancestor in real.parents:
+        if sealed_set.is_sealed(ancestor) or sealed_set.active_writer(ancestor):
+            outer = ancestor
+    return outer
 
 
 def sync_directory(path: Path) -> None:

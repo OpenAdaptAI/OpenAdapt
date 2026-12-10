@@ -17,6 +17,7 @@ owner-only state folder.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -287,11 +288,11 @@ def _write_run(
         },
         "tx": dict(tx),
     }
-    from openadapt_flow.receipt_record import receipt_lock
+    from openadapt_flow.receipt_record import publish_file, receipt_lock
 
+    data = (json.dumps(report, indent=2, sort_keys=True, default=str) + "\n").encode()
     with receipt_lock(run_dir) as pinned:  # as every report.json write is
-        write_private(pinned / "report.json", report)
-        os.chmod(pinned / "report.json", 0o644)
+        publish_file(pinned / "report.json", data, mode=0o644)
     if sign:
         try:
             from openadapt_flow.offline_seal import seal_home, signer_for

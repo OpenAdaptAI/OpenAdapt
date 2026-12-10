@@ -214,6 +214,7 @@ def test_a_signer_cannot_slip_between_rejection_and_terminal_report(tmp_path):
     checkpoints = types.SimpleNamespace(
         cas_pending=cas_pending, model_digest=lambda pending: "digest"
     )
+    checkpoints.bound_to = lambda _run: checkpoints
     pending = types.SimpleNamespace(model_copy=lambda update: None)
     outcome = _in_thread(
         lambda: attended._terminate_rejected_run(run, checkpoints, pending), 20

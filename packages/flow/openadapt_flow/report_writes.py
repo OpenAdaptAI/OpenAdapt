@@ -20,8 +20,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
-import os
-import secrets
 import threading
 from pathlib import Path
 from typing import Iterator, Optional
@@ -65,25 +63,10 @@ def written_here(run_dir: Path | str, raw: bytes) -> bool:
 
 
 def write_atomically(run: Path, path: Path, payload: bytes) -> None:
-    """Write ``payload`` to ``path`` (in ``run``) by rename, fsynced, mode 0600."""
-    temporary = run / (f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
-    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        try:
-            directory = os.open(run, os.O_RDONLY)
-        except OSError:
-            directory = None
-        if directory is not None:
-            try:
-                os.fsync(directory)
-            except OSError:
-                pass
-            finally:
-                os.close(directory)
-    finally:
-        temporary.unlink(missing_ok=True)
+    """Write ``payload`` to ``path`` (in ``run``) by rename, fsynced, mode 0600
+    from its first byte, through the handle a receipt lock holds on ``run``
+    (:func:`~openadapt_flow.receipt_record.receipt_lock`) when one does."""
+    from openadapt_flow.private_file import write_private_atomically
+    from openadapt_flow.receipt_record import held_directory
+
+    write_private_atomically(run, path.name, payload, dir_fd=held_directory(run))

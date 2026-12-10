@@ -1669,7 +1669,10 @@ def _locate(path: Path | str) -> tuple[Optional[str], str]:
                 current = os.path.dirname(current)
                 continue
             if os.path.isabs(name):  # an absolute link target's anchor
+                # A new anchor (``/``, a drive such as ``D:\\``, a UNC share)
+                # may be a set's root itself, as the path's own anchor may.
                 current = name
+                found = _set_root(current, writers)
                 continue
             step = os.path.join(current, name)
             ahead = _link_target(step)
