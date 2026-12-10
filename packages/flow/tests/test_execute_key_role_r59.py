@@ -117,6 +117,8 @@ def test_a_mode_000_backup_restored_after_the_open_is_untouched(tmp_path, monkey
     finally:
         os.chmod(backup, 0o600)
     assert backup.read_bytes() == restored
+    # The file opened, moved aside, never got a report byte written into it.
+    assert (tmp_path / "aside.json").read_bytes() == b'{"run_id": "r", "exe'
     assert (run / "report.json").read_bytes() == raw
     assert _temporaries(run) == []
 
