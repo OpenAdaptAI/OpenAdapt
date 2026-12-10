@@ -5847,13 +5847,29 @@ def test_a_button_in_a_disabled_fieldsets_first_legend_is_pressed(env: Env) -> N
         "Open</button></legend><button>Other</button></fieldset>"
         "<script>window.opens = 0;</script></body></html>"
     )
+    # The browser lets it take a press; the click waits for it as the
+    # Playwright installed reads it: enabled from 1.52, disabled before
+    # (1.44: any legend of a disabled fieldset), where nothing is pressed.
     context = env.browser.new_context()
     try:
         kernel = _site_kernel(context, site, ("header", "open"), {})
-        kernel.click("open")
-        assert kernel.page.evaluate("window.opens") == 1
+        kernel.timeout_ms = 1500
+        enabled = kernel.page.locator("#open").is_enabled()
+        assert enabled is _pw_at_installed((1, 52))
+        if enabled:
+            kernel.click("open")
+        else:
+            with pytest.raises(Exception):  # noqa: B017 - the enabled wait times out
+                kernel.click("open")
+        assert kernel.page.evaluate("window.opens") == (1 if enabled else 0)
     finally:
         context.close()
+
+
+def _pw_at_installed(at: tuple[int, int]) -> bool:
+    from openadapt import demo_synthesis as ds
+
+    return ds._pw_at(ds._installed_playwright(), at)
 
 
 # --- Codex R28: one rule per check for every caller -------------------------
@@ -15512,41 +15528,47 @@ def test_the_enabled_wait_retargets_and_reads_disabled_as_the_playwright_install
 
 
 @pytest.mark.parametrize(
-    ("element", "enabled"),
+    "element",
     [
-        (
-            '<fieldset disabled><legend><button id="t">x</button></legend></fieldset>',
-            True,
-        ),
-        (
-            '<select><optgroup disabled><option id="t">x</option></optgroup></select>',
-            False,
-        ),
-        (
-            "<script>customElements.define('x-face', class extends HTMLElement {"
-            " static formAssociated = true; });</script>"
-            '<x-face id="t" disabled>x</x-face>',
-            False,
-        ),
+        '<fieldset disabled><legend><button id="t">Open</button></legend></fieldset>',
+        '<select><optgroup disabled><option id="t">x</option></optgroup></select>',
+        "<script>customElements.define('x-face', class extends HTMLElement {"
+        " static formAssociated = true; });</script>"
+        '<x-face id="t" disabled>x</x-face>',
+        '<fieldset disabled><legend>L</legend><legend><button id="t">x</button>'
+        "</legend></fieldset>",
     ],
-    ids=["legend-button", "optgroup-option", "form-associated"],
+    ids=["legend-button", "optgroup-option", "form-associated", "second-legend"],
 )
-def test_the_enabled_wait_reads_native_disabled_as_the_browser_has_it(
-    env: Env, element: str, enabled: bool
+def test_the_enabled_wait_reads_native_disabled_as_the_playwright_installed(
+    env: Env, element: str
 ) -> None:
-    # Where an older Playwright reads native disabled other than the
-    # browser (1.44: a disabled fieldset's first legend disables, a
-    # disabled optgroup does not; any version: a disabled form-associated
-    # element is enabled), the wait reads :disabled, as the press lands.
+    # Codex R59: a button in a disabled fieldset's first legend is disabled
+    # to Playwright 1.44 (enabled from 1.52), and a disabled form-associated
+    # element enabled to every version; the wait read :disabled instead,
+    # and 1.44 pressed the legend's button. The wait reads native disabled
+    # as the Playwright installed does; whatever it reads, a control the
+    # browser disables takes no press.
     from openadapt.demo_synthesis import _ENABLED_JS
 
-    site = f'<!doctype html><html><body><h1 id="header">H</h1>{element}</body></html>'
+    site = (
+        f'<!doctype html><html><body><h1 id="header">H</h1>{element}'
+        "<script>window.clicks = 0; document.getElementById('t')"
+        ".addEventListener('click', () => window.clicks++);</script></body></html>"
+    )
     context = env.browser.new_context()
     try:
-        kernel = _site_kernel(context, site, ("header",), {})
-        handle = kernel.page.query_selector("#t")
+        kernel = _site_kernel(context, site, ("header", "t"), {})
+        kernel.timeout_ms = 1500
+        page = kernel.page
+        handle = page.query_selector("#t")
         assert handle is not None
+        enabled = page.locator("#t").is_enabled()
         assert handle.evaluate(_ENABLED_JS) is enabled
+        if not enabled or handle.evaluate("e => e.matches(':disabled')"):
+            with pytest.raises(Exception):  # noqa: B017 - a timeout or a halt
+                kernel.click("t")
+            assert page.evaluate("window.clicks") == 0
     finally:
         context.close()
 
@@ -15586,6 +15608,354 @@ def test_an_empty_marker_beside_many_contents_wrappers_reads_in_linear_time(
     # 16 times the wrappers in far under 256 (quadratic) times the time.
     assert took[1600] < 40 * max(took[100], 0.01), took
     assert took[6400] < 8 * max(took[800], 0.02), took
+
+
+# --- Codex R59: roots pushed after the document is sent, a control found ---
+# --- across open roots and by its role as the browser reads it, a painted --
+# --- empty-content separator, an unnamed empty File, native disabled as ----
+# --- the Playwright installed reads it, and two pieces per wrapper ---------
+
+_R59_ROLE_BUTTON_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="open" role="button" style="display:inline-block;width:80px;'
+    'height:30px">Open</div><script>'
+    "window.opens = 0; window.downs = 0; window.clicks = 0;"
+    "const host = document.getElementById('open');"
+    "host.addEventListener('click', () => window.opens++);"
+    "window.addEventListener('mousedown', () => window.downs++, true);"
+    "window.addEventListener('click', () => window.clicks++, true);"
+    "window.attach = () => { const r = host.attachShadow({mode: 'closed'});"
+    " r.innerHTML = '<button style=\"display:block;width:80px;height:30px;"
+    "margin:0;padding:0\">Preview</button>'; window.root = r; };"
+    "</script></body></html>"
+)
+
+
+def _r59_attach_after_document(kernel: Any, which: int, script: str) -> list[int]:
+    """Run ``script`` right after the ``which``-th whole read of the page's
+    shadow roots (:meth:`_roots_now`) gets DOM.getDocument's answer, before
+    the flush after it; the reads counted so far."""
+    now = kernel._roots_now
+    calls: list[int] = []
+
+    def roots_now(whole: bool = False) -> Any:
+        if whole:
+            calls.append(1)
+            if len(calls) == which:
+                devtools = kernel._devtools()
+                send = devtools.send
+
+                def sent(method: str, params: Any = None) -> Any:
+                    got = send(method, params)
+                    if method == "DOM.getDocument":
+                        del devtools.send
+                        kernel.page.evaluate(script)
+                    return got
+
+                devtools.send = sent
+        return now(whole)
+
+    kernel._roots_now = roots_now  # type: ignore[method-assign]
+    return calls
+
+
+@pytest.mark.parametrize("which", [1, 2], ids=["before-the-point", "last-look"])
+def test_a_closed_root_attached_right_after_the_document_is_sent_is_not_pressed(
+    env: Env, which: int
+) -> None:
+    # Codex R59: a closed root (a Preview button filling the host) attached
+    # to a div[role=button] "Open" right after DOM.getDocument answered in
+    # the last look's read of the roots: the flush after took it into the
+    # count, and Preview took a mousedown and a click. A root pushed once
+    # the document is sent, or since the count read before the point was
+    # checked, halts with nothing pressed.
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, _R59_ROLE_BUTTON_SITE, ("header", "open"), {})
+        calls = _r59_attach_after_document(kernel, which, "window.attach()")
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert len(calls) >= which
+        page = kernel.page
+        assert page.evaluate("[!!window.root, window.downs, window.clicks]") == [
+            True,
+            0,
+            0,
+        ]
+    finally:
+        context.close()
+
+
+def test_a_role_button_with_no_root_attached_still_opens(env: Env) -> None:
+    # The same control, no root attached: two whole reads, one press.
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, _R59_ROLE_BUTTON_SITE, ("header", "open"), {})
+        calls = _r59_attach_after_document(kernel, 99, "0")
+        kernel.click("open")
+        assert len(calls) == 2
+        assert kernel.page.evaluate("[window.downs, window.opens]") == [1, 1]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("script", "button"),
+    [
+        (
+            "const icon = root.querySelector('x-icon').attachShadow({mode: 'open'});"
+            "icon.innerHTML = '<span style=\"display:inline-block;width:40px;"
+            "height:20px\">+</span>';",
+            '<button aria-label="Open" style="padding:0;border:0"><x-icon'
+            ' style="display:inline-block"></x-icon></button>',
+        ),
+        (
+            "",
+            '<button aria-label="Open" style="padding:0;border:0"><span'
+            ' role="img&#9;button button" style="display:inline-block;width:40px;'
+            'height:20px">+</span></button>',
+        ),
+    ],
+    ids=["icon-in-an-open-root", "tab-between-roles"],
+)
+def test_a_closed_root_button_hit_through_an_open_root_or_a_tabbed_role_is_read_whole(
+    env: Env, script: str, button: str
+) -> None:
+    # Codex R59: the <span> hit in an <x-icon>'s open root in a closed-root
+    # <button aria-label="Open">, or a <span role="img<TAB>button button">
+    # (an img to the browser) in it: the walk up stopped at the open root,
+    # or took "button" for the span's role, and the button relabelled
+    # Preview was pressed. The walk crosses shadow roots, and reads a role
+    # split at any whitespace.
+    site = _closed_button_site(
+        script + "window.rerender = () => {"
+        " root.firstChild.setAttribute('aria-label', 'Preview'); };",
+        button,
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        _r55_change_after_aim(kernel, "window.rerender()")
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "button",
+    [
+        '<button aria-label="Open" style="padding:0;border:0"><x-icon'
+        ' style="display:inline-block"></x-icon></button>',
+        '<button aria-label="Open" style="padding:0;border:0"><span'
+        ' role="img&#9;button button" style="display:inline-block;width:40px;'
+        'height:20px">+</span></button>',
+    ],
+    ids=["icon-in-an-open-root", "tab-between-roles"],
+)
+def test_a_closed_root_button_hit_through_an_open_root_or_a_tabbed_role_opens(
+    env: Env, button: str
+) -> None:
+    # The same buttons, their labels unchanged: each is pressed once.
+    site = _closed_button_site(
+        "const icon = root.querySelector('x-icon');"
+        "if (icon) icon.attachShadow({mode: 'open'}).innerHTML ="
+        " '<span style=\"display:inline-block;width:40px;height:20px\">+</span>';",
+        button,
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        kernel.click("open")
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+_R59_PENDING_SVG = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60'"
+    " height='20'%3E%3Ctext x='0' y='15' font-size='14'%3EPending%3C/text%3E%3C/svg%3E"
+)
+
+
+def _r59_separator_site(rule: str) -> str:
+    """R58's flex box: light "No " (order 0) and "rows" (order 2) in a
+    display: contents span, slotted beside a display: contents shadow
+    element whose ::before is ``rule``."""
+    return _r54_light_site(
+        '<span style="display:contents"><span style="order:0">No </span>'
+        '<span style="order:2">rows</span></span>',
+        '<div style="display:flex;gap:4px"><slot></slot><b class="sep"'
+        ' style="display:contents"></b></div>'
+        f"<style>.sep::before {{ {rule} }}</style>",
+    )
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+def test_an_empty_content_separator_that_paints_parts_the_marker(
+    env: Env, marker: str
+) -> None:
+    # Codex R59: ::before { content: ""; order: 1 } 60x20 with an SVG
+    # background showing "Pending", on a display: contents element between
+    # "No " and "rows": its content "" was read as no box at all, and
+    # text=No rows (text:light=No rows on 1.44) ended the list with []. Only
+    # content none or normal makes no box; one that paints parts the text.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(
+        'content: ""; order: 1; width: 60px; height: 20px;'
+        f' background: url("{_R59_PENDING_SVG}") no-repeat'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        refused = marker.split("=")[0] in ds._PW_REFUSED_ENGINES
+        if not refused:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'content: ""; order: 1; display: block; width: 60px; height: 20px',
+        'content: ""; order: 1; display: block; width: 0; height: 20px;'
+        " background: red",
+        "content: none; order: 1; width: 60px; height: 20px; background: red",
+    ],
+    ids=["paints-nothing", "no-width", "content-none"],
+)
+def test_an_empty_content_separator_that_paints_nothing_leaves_the_marker(
+    env: Env, rule: str
+) -> None:
+    # A content "" box that paints nothing, or none of any width, and
+    # content: none (no box at all): "No rows" still reads together.
+    site = _r59_separator_site(rule)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+_R59_EMPTY_FACE = (
+    "customElements.define('x-face', class extends HTMLElement {"
+    " static formAssociated = true;"
+    " constructor() { super(); window.faceInternals = this.attachInternals(); } });"
+    "window.putEmpty = time => window.faceInternals.setFormValue("
+    "new File([], '', {lastModified: time}));"
+)
+
+
+@pytest.mark.parametrize("swap", [True, False], ids=["swapped", "kept"])
+def test_an_unnamed_empty_form_associated_file_swapped_while_files_are_read_sends_nothing(
+    env: Env, swap: bool
+) -> None:
+    # Codex R59: a form-associated element held new File([], "",
+    # {lastModified: 1000}); while the form's other file was read, another
+    # unnamed empty File (lastModified 2000) took its place, and was sent:
+    # an unnamed empty File was keyed by its name and type alone, never
+    # taken as a File. Every File a form holds is the very File again.
+    fields = (
+        '<input type="file" name="up"><x-face name="face"></x-face>'
+        '<input type="hidden" name="record" value="A">'
+    )
+    setup = (
+        _R53_FILE
+        + _R59_EMPTY_FACE
+        + _r57_while_read("putEmpty(2000)" if swap else "0")
+        + "window.addEventListener('load', () => { put('A'); putEmpty(1000); });"
+    )
+    context, pager, sent = _r53_form_pager(env, fields, "0", setup)
+    try:
+        page = pager.k.page
+        page.wait_for_function(
+            "!!window.faceInternals"
+            " && document.getElementById('f').elements.up.files.length"
+        )
+        _r55_change_after_aim(pager.k, "window.armed = true")
+        _count, digest = pager.list_snapshot()
+        if swap:
+            with pytest.raises(Escalation) as exc:
+                pager.open_item(0, digest)
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("window.changed") is True
+            assert sent == [] and page.url == "https://review.example/"
+        else:
+            pager.open_item(0, digest)
+            assert len(sent) == 1 and "face=&record=A" in sent[0]
+    finally:
+        context.close()
+
+
+def test_a_form_associated_payload_beside_an_empty_file_input_still_opens(
+    env: Env,
+) -> None:
+    # The empty File a payload holds for a file input with no file chosen
+    # is made afresh at every build: read by its name and type alone, the
+    # row opens.
+    fields = (
+        '<input type="file" name="up"><x-face name="face"></x-face>'
+        '<input type="hidden" name="record" value="A">'
+    )
+    setup = (
+        _R58_FACE_FILE + "window.addEventListener('load', () => putFace('A.txt', 'A'));"
+    )
+    context, pager, sent = _r53_form_pager(env, fields, "0", setup)
+    try:
+        pager.k.page.wait_for_function("!!window.faceInternals")
+        _count, digest = pager.list_snapshot()
+        pager.open_item(0, digest)
+        assert len(sent) == 1 and "face=A.txt" in sent[0]
+    finally:
+        context.close()
+
+
+def _r59_two_piece_site(n: int) -> str:
+    wrappers = '<span style="display:contents">Item <b>X</b></span>' * n
+    return _r57_wrapped_site(0).replace(
+        '<div id="wrap"></div>', f'<div id="wrap">{wrappers}</div>'
+    )
+
+
+def test_an_empty_marker_beside_many_two_piece_wrappers_reads_in_n_log_n(
+    env: Env,
+) -> None:
+    # Codex R59: each display: contents wrapper holding "Item <b>X</b>",
+    # two pieces with nothing shown between them, looked at every piece
+    # outside it for that gap: 800 and 1,600 wrappers took 1,286,394 and
+    # 5,132,794 visits, 6,400 about 4 s. What shows apart is sorted once
+    # per box in the order it paints; a gap is two binary searches.
+    took: dict[int, float] = {}
+    for n in (100, 800, 1600, 6400):
+        context, pager = _r51_list_pager(
+            env, _r59_two_piece_site(n), "#list .item", "text=No rows"
+        )
+        try:
+            assert pager.empty_without_items() is True
+            start = time.perf_counter()
+            assert pager.empty_without_items() is True
+            took[n] = time.perf_counter() - start
+        finally:
+            context.close()
+    # Under 1 s unloaded; on a machine slowed by other work, no more than
+    # n log n in its own 100-wrapper read.
+    assert took[6400] < max(1.0, 100 * took[100]), took
+    # 16 times the wrappers in far under 256 (quadratic) times the time.
+    assert took[1600] < 40 * max(took[100], 0.01), took
+    assert took[6400] < 12 * max(took[800], 0.02), took
 
 
 # ---------------------------------------------------------------------------
