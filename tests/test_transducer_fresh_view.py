@@ -16769,3 +16769,219 @@ def test_r69_another_form_s_control_still_stands_against_the_field_to_write(
     controls = [("#c", "Comment", "5", "a"), ("#o", "Dose", dose, "b")]
     _r69_view(tr, task, "Ref: Beta", controls)
     assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+R70_HISTORY_BLOCK = (
+    "Ref: Beta\nHistory\n"
+    '  {"ID":"Old1"}\n'
+    '  {"ID":"Old2","Mode":"Active","Zone":"Copper7"}\n'
+    '{"ID":"A","Mode":"Active"}\n'
+    '{"ID":"B","Zone":"Copper7"}'
+)
+
+
+@pytest.mark.parametrize("via", ["screen", "read_back", "evaluator"])
+def test_r70_a_history_heading_holds_every_row_of_its_block(via: str) -> None:
+    from openadapt.transducer_fields import json_records
+
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
+    old2 = '{"ID":"Old2","Mode":"Active","Zone":"Copper7"}'
+    (own,) = [r for r in json_records(R70_HISTORY_BLOCK) if old2 in r]
+    assert "History" in own
+    if via == "evaluator":
+        assert not _r44_ok(compile_write_obligations(prompt), R70_HISTORY_BLOCK)
+        return
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r69_run(f"r70-history-{via}", prompt, fields)
+    if via == "screen":
+        _r69_view(tr, task, R70_HISTORY_BLOCK)
+        assert _claim(tr, state) != "VERIFIED"
+    else:
+        assert tr._v3.unseen_writes(state, R70_HISTORY_BLOCK) != []
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"),
+    [
+        ("Ref: Beta\nHistory\n"
+         '  {"ID":"Old1"}\n  Audit log:\n    {"ID":"Old2","Mode":"Active",'
+         '"Zone":"Copper7"}\n{"ID":"A","Mode":"Active"}\n{"ID":"B","Zone":"Copper7"}',
+         False),
+        ("Ref: Beta\nHistory\n"
+         '  {"ID":"Old1"}\n  {"ID":"Old2"}\n'
+         '{"ID":"A","Mode":"Active","Zone":"Copper7"}\n{"ID":"B"}', True),
+    ],
+)  # fmt: skip
+def test_r70_nested_and_current_rows_below_a_history_block(
+    text: str, verified: bool
+) -> None:
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r69_run(f"r70-nested-{verified}", prompt, fields)
+    _r69_view(tr, task, text)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+    assert _r44_ok(compile_write_obligations(prompt), text) is verified
+
+
+R70_STATUS_PROMPT = (
+    "Open the record with Ref 'Beta' and set Shipping Status to 'Active' and set"
+    " Billing Status to 'Active'. Save it."
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "verified"),
+    [
+        ('{"ID":"A","Ref":"Beta","Shipping Status":"Active"}\n'
+         '{"ID":"B","Ref":"Beta","Billing Status":"Active"}', False),
+        ('{"ID":"A","Ref":"Beta","Shipping Status":"Active"}', False),
+        ('{"ID":"A","Ref":"Beta","Shipping Status":"Active",'
+         '"Billing Status":"Active"}\n{"ID":"B","Ref":"Beta"}', True),
+    ],
+)  # fmt: skip
+def test_r70_one_field_never_satisfies_two_obligations(
+    text: str, verified: bool
+) -> None:
+    obs = compile_write_obligations(R70_STATUS_PROMPT)
+    assert _r44_ok(obs, text) is verified
+    fields = [("#s", "Shipping Status", "Active")]
+    if verified:
+        fields.append(("#b", "Billing Status", "Active"))
+    tr, state, task = _r69_run(f"r70-status-{verified}", R70_STATUS_PROMPT, fields)
+    _r69_view(tr, task, text)
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize(
+    ("second", "verified"),
+    [
+        ('{"ID":"B","Ref":"Beta","Zone":"Copper7"}', False),
+        ('{"ID":"A","Ref":"Beta","Zone":"Copper7"}', True),
+        ('{"Ref":"Beta","Zone":"Copper7"}', True),
+    ],
+)
+@pytest.mark.parametrize("via", ["screen", "read_back"])
+def test_r70_separate_views_never_pool_two_record_ids(
+    second: str, verified: bool, via: str
+) -> None:
+    prompt = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
+    fields = [("#m", "Mode", "Active"), ("#z", "Zone", "Copper7")]
+    tr, state, task = _r69_run(f"r70-ids-{via}-{second}", prompt, fields)
+    first = '{"ID":"A","Ref":"Beta","Mode":"Active"}'
+    if via == "screen":
+        _r69_view(tr, task, first)
+        _r69_view(tr, task, second)
+        assert (_claim(tr, state) == "VERIFIED") is verified
+        return
+    tr._v3.mark_read_back(state, first)
+    tr._v3.mark_read_back(state, second)
+    writes = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert all(w.read_back for w in writes) is verified
+
+
+@pytest.mark.parametrize(("shown", "verified"), [("Failed", False), ("Ready", True)])
+@pytest.mark.parametrize("via", ["screen", "mark_read_back"])
+def test_r70_an_extra_write_s_reopened_label_reads_an_array_element(
+    shown: str, verified: bool, via: str
+) -> None:
+    prompt = "Open the record with Ref 'Beta' and set Mode to 'Active'. Save it."
+    fields = [("#m", "Mode", "Active", "a"), ("#o", "Order Status", "Ready", "a")]
+    tr, state, task = _r69_run(f"r70-reopened-{via}-{shown}", prompt, fields)
+    _r69_view(tr, task, "Ref: Beta", fields)
+    _r69_view(tr, task, "Ref: Beta", [("#o", "Status", "Ready", "a")])
+    text = f'Ref: Beta\n[{{"Status":"{shown}"}}]'
+    if via == "screen":
+        _r69_view(tr, task, text)
+    else:
+        tr._v3.mark_read_back(state, text)
+    (order,) = [w for w in tr._v3.ep(state).writes if w.value == "Ready"]
+    assert order.contradicted is not verified
+    assert (_claim(tr, state) == "VERIFIED") is verified
+
+
+@pytest.mark.parametrize(
+    ("write", "control", "element"),
+    [
+        ("Status", "Previous Status", "Status"),
+        ("Status", "Old Status", "Status"),
+        ("Status", "Other", "Status"),
+        ("Previous Balance", "Balance", "Balance"),
+    ],
+)
+@pytest.mark.parametrize("via", ["screen", "mark_read_back"])
+def test_r70_a_history_control_never_reads_a_current_write(
+    write: str, control: str, element: str, via: str
+) -> None:
+    prompt = f"Open the record with Ref 'Beta' and set {write} to 'Approved'. Save it."
+    fields = [("#s", write, "Approved", "a")]
+    tr, state, task = _r69_run(f"r70-prior-{via}-{control}", prompt, fields)
+    _r69_view(tr, task, f"Ref: Beta\n{write}: Approved")
+    assert _claim(tr, state) == "VERIFIED"
+    text = f'Ref: Beta\n[{{"{element}":"Failed"}}]'
+    controls = [("#p", control, "Failed", "a")]
+    if via == "screen":
+        _r69_view(tr, task, text, controls)
+    else:
+        _r69_view(tr, task, "Ref: Beta", controls)
+        tr._v3.mark_read_back(state, text)
+    assert _claim(tr, state) == "VERIFIED"
+
+
+def test_r70_possessives_in_one_note_scan_in_linear_wall_time() -> None:
+    from openadapt.transducer_fields import _open_quotes
+
+    def took(n: int, note: bool) -> float:
+        words = " ".join(["users' guide"] * n)
+        text = f"'See ({words})" if note else f"'See {words}"
+        best = 9.0
+        for _ in range(3):
+            start = time.perf_counter()
+            _open_quotes(text)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    # Inside a note each quote reads its line's end once, as one outside
+    # any note does: never the rest of the line searched again per quote.
+    times = [took(n, True) for n in (2000, 4000, 8000)]
+    assert times[2] <= 3 * times[1] and times[1] <= 3 * times[0]
+    assert times[2] <= 2 * took(8000, False) + 0.05
+
+
+def test_r70_a_wide_single_line_envelope_projects_in_linear_sibling_visits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from openadapt import transducer_fields
+
+    visits = [0]
+    projected = transducer_fields._projected
+
+    def counting(pairs: Any, *args: Any) -> Any:
+        visits[0] += len(pairs)
+        return projected(pairs, *args)
+
+    monkeypatch.setattr(transducer_fields, "_projected", counting)
+
+    def cost(n: int) -> tuple[int, float]:
+        visits[0] = 0
+        text = json.dumps({f"r{i}": {"Code": i} for i in range(n)})
+        start = time.perf_counter()
+        records = transducer_fields.json_records(text)
+        assert len(records) == n and '"r1": {"Code": 1}' in records[1]
+        return visits[0], time.perf_counter() - start
+
+    (v1, _t1), (v2, t2) = cost(2000), cost(4000)
+    assert v2 <= 2 * v1 + 10 and v2 <= 8 * 4000
+    assert t2 < 2.0
+
+
+def test_r70_the_whole_response_owns_a_field_on_every_record() -> None:
+    prompt = (
+        "Open the record with Ref 'Beta' and set Billing Status to 'Active'. Save it."
+    )
+    obs = compile_write_obligations(prompt)
+    split = '{"ID":"A","Ref":"Beta","Status":"Active"}\n{"ID":"B","Billing Status":"Active"}'
+    assert not _r44_ok(obs, split)
+    assert _r44_ok(obs, '{"ID":"A","Ref":"Beta","Status":"Active"}\n{"ID":"B"}')
+    assert _r44_ok(obs, '{"ID":"A","Ref":"Beta","Billing Status":"Active"}\n{"ID":"B"}')

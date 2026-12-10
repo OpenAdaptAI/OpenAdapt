@@ -56,7 +56,9 @@ from openadapt.transducer_fields import (
     label_key,
     mask_uris,
     mask_uris_but,
+    names_history,
     on_record,
+    record_ids,
     shows_whole_uri,
     starts_field,
     unquoted_label,
@@ -1173,31 +1175,53 @@ def _text_fields(
     ]
 
 
+def _history_apart(a: Collection[str], b: Collection[str]) -> bool:
+    """Two labels' words, one within the other, part where the words one
+    holds beyond the other name history (:func:`~openadapt.
+    transducer_fields.names_history`): ``Previous Status`` is never
+    ``Status``, nor ``Balance`` ``Previous Balance``."""
+    return names_history(" ".join(sorted(set(a) ^ set(b))))
+
+
 def _controls_show(
     label: str,
     forms: Collection[str],
     fields: Iterable[tuple[str, str, str, int]],
     names: Callable[[str], bool],
-) -> bool:
-    """A reopened control of the record, one of ``fields`` (remembered or on
-    this screen, never the record's text's, :data:`_TEXT`), shows the field
-    ``label`` reads: under ``label``, or under a label either holds all the
-    words of (``Status`` for ``Order Status``, ``Order Status`` for
-    ``Status``) that ``names`` the same field (labels as :func:`_norm_label`
-    reads them), in one of ``forms`` (any, with none) or reporting no form:
-    form B's ``Dose`` says nothing of form A's. An array's element showing
-    that field then stands against it (:func:`_field_entries`)."""
+) -> list[str]:
+    """The label, as shown, of each reopened control of the record, one of
+    ``fields`` (remembered or on this screen, never the record's text's,
+    :data:`_TEXT`), that shows the field ``label`` reads: under ``label``,
+    or under a label either holds all the words of (``Status`` for ``Order
+    Status``, ``Order Status`` for ``Status``) that ``names`` the same
+    field (labels as :func:`_norm_label` reads them), in one of ``forms``
+    (any, with none) or reporting no form: form B's ``Dose`` says nothing
+    of form A's. A label whose words beyond the other's name history
+    (:func:`~openadapt.transducer_fields.names_history`: ``Previous
+    Status`` beside ``Status``, ``Balance`` beside ``Previous Balance``) is
+    another field, its history or its current value, never this one. An
+    array's element showing that field under one of them then stands
+    against it (:func:`_field_entries`)."""
     words = set(_norm_label(label).split())
     if not words:
-        return False
+        return []
+    shown_as: list[str] = []
+    seen: set[str] = set()
     for shown, place, _value, _view in fields:
         if place == _TEXT or (forms and place and place not in forms):
             continue
         own_label = _norm_label(shown)
         own = set(own_label.split())
-        if own and (own <= words or words <= own) and names(own_label):
-            return True
-    return False
+        if (
+            own
+            and (own <= words or words <= own)
+            and not _history_apart(own, words)
+            and names(own_label)
+            and own_label not in seen
+        ):
+            seen.add(own_label)
+            shown_as.append(shown)
+    return shown_as
 
 
 def _saved_forms(typed: Sequence[SavedWrite], ep: V3EpisodeState) -> set[str]:
@@ -1268,20 +1292,23 @@ def _obligation_controlled(
     form nothing of it was saved in."""
     names, forms = scope
     norm = _norm_label(label)
-    return names(norm) and _controls_show(norm, forms, fields, names)
+    return names(norm) and bool(_controls_show(norm, forms, fields, names))
 
 
 def _write_controlled(
     w: SavedWrite,
     writes: Sequence[SavedWrite],
     fields: Iterable[tuple[str, str, str, int]],
-) -> bool:
-    """A reopened control of ``fields`` (remembered or on this screen) shows
-    ``w``'s field (:func:`_controls_show`), in the form it was saved in (any,
-    for one a Save two forms share saved), under its label or a shorter or
-    longer one that is no other saved write's own: an array's element
-    showing it stands against it (``[{"Dose": "9"}]``: :func:`_contradicts`),
-    a write named in the instruction or not."""
+) -> list[str]:
+    """The labels of the reopened controls of ``fields`` (remembered or on
+    this screen) that show ``w``'s field (:func:`_controls_show`), in the
+    form it was saved in (any, for one a Save two forms share saved), under
+    its label or a shorter or longer one that is no other saved write's own
+    and names no history beside it (``Previous Status`` is never
+    ``Status``'s): an array's element showing it under any of them stands
+    against it (``[{"Dose": "9"}]``, ``[{"Status": "Failed"}]`` for ``Order
+    Status`` reopened as ``Status``: :func:`_write_contradicted`), a write
+    named in the instruction or not."""
     own = _norm_label(_write_label(w))
     others = {
         _norm_label(_write_label(o))
@@ -1290,6 +1317,31 @@ def _write_controlled(
     } - {own}
     forms = set() if w.ambiguous or not w.container else {w.container}
     return _controls_show(own, forms, fields, lambda c: c == own or c not in others)
+
+
+def _write_contradicted(
+    text: str,
+    w: SavedWrite,
+    value: str,
+    siblings: Collection[str],
+    controls: Sequence[str],
+    control: bool = False,
+) -> bool:
+    """``text`` shows ``w``'s own field with another value than ``value``
+    (:func:`_contradicts`), or an array's element shows it so under the
+    label a reopened control of it showed (``controls``,
+    :func:`_write_controlled`: ``[{"Status": "Failed"}]`` once ``Order
+    Status`` is reopened as ``Status``), on a screen and in a read-back
+    alike. With ``control``, its own control shows it on this screen."""
+    own = _unit_source(w)
+    if _contradicts(text, own, value, siblings, control=control or bool(controls)):
+        return True
+    mine = _norm_label(own)
+    return any(
+        _contradicts(text, label, value, siblings, control=True)
+        for label in controls
+        if _norm_label(label) != mine
+    )
 
 
 def _text_read_again(
@@ -1322,6 +1374,7 @@ def _text_read_again(
         if words
         and own
         and (words <= own or own <= words)
+        and not _history_apart(own, words)
         and not (own < words and own_label in others)
     }
     return any(
@@ -1572,7 +1625,7 @@ def _one_record(
     reads: Sequence[tuple[SavedWrite, Collection[str]]],
     text: str,
     others: Sequence[tuple[SavedWrite, Collection[str]]] = (),
-) -> bool:
+) -> str | None:
     """One JSON record of ``text`` alone, with the text no record holds
     (:func:`~openadapt.transducer_fields.json_records`), reads back every
     write of ``reads``, each with its siblings' labels (:func:`_read_back_in`):
@@ -1585,10 +1638,11 @@ def _one_record(
     (:func:`_located`) reads back on that record by its own field alone
     (:func:`_read_back_own`), never by another field's value there
     (``"Mode": "Active"`` for a ``Zone`` that another record shows). A text
-    of fewer than two records is that one."""
+    of fewer than two records is that one. The record that does, else
+    ``None``."""
     records = json_records(text)
     if len(records) < 2:
-        return True
+        return text
     mine = {id(w) for w, _siblings in reads}
     stands = [(w, siblings, _located(w, text, siblings)) for w, siblings in reads]
     stands += [
@@ -1596,13 +1650,46 @@ def _one_record(
         for w, siblings in others
         if id(w) not in mine and _located(w, text, siblings)
     ]
-    return any(
-        all(
-            (_read_back_own if located else _read_back_in)(w, record, siblings)
-            for w, siblings, located in stands
-        )
-        for record in records
+    return next(
+        (
+            record
+            for record in records
+            if all(
+                (_read_back_own if located else _read_back_in)(w, record, siblings)
+                for w, siblings, located in stands
+            )
+        ),
+        None,
     )
+
+
+def _on_one_record(
+    reads: Sequence[tuple[SavedWrite, Collection[str]]],
+    text: str,
+    writes: Sequence[SavedWrite],
+) -> dict[str, frozenset[str]] | None:
+    """The record identity (:func:`~openadapt.transducer_fields.record_ids`)
+    of the one record of ``text`` that reads back every write of ``reads``
+    (:func:`_one_record`), else ``None``; ``None`` too when a saved write
+    already confirmed or read back on an explicitly other record (``ID:
+    A`` then this one's ``ID: B``, :attr:`SavedWrite.record`) is not read
+    back on this one: two screens never pool one record's ``Mode`` with
+    another's ``Zone``, as one screen showing both rows never does. A label
+    a saved write is typed into is a value, never an identity (``Code``)."""
+    record = _one_record(reads, text, _standing(writes))
+    if record is None:
+        return None
+    typed = {_norm_label(_write_label(w)) for w in writes}
+    ids = {k: v for k, v in record_ids(record).items() if k not in typed}
+    mine = {id(w) for w, _siblings in reads}
+    for w, siblings in _standing(writes):
+        if id(w) in mine or not (w.confirmed or w.read_back) or not w.record:
+            continue
+        if any(k in ids and not v & ids[k] for k, v in w.record.items()) and not (
+            _read_back_own(w, record, siblings)
+        ):
+            return None
+    return ids
 
 
 def _standing(writes: Sequence[SavedWrite]) -> list[tuple[SavedWrite, set[str]]]:
@@ -1985,6 +2072,11 @@ class SavedWrite:
     # nothing ever shows it saved, though another value there still stands
     # against it.
     ambiguous: bool = False
+    # The identity (``ID``, ``Record ID``: :func:`~openadapt.
+    # transducer_fields.record_ids`) of the record that confirmed it or read
+    # it back: a later screen of a record explicitly other (``ID: B``)
+    # never confirms another write beside it (:func:`_on_one_record`).
+    record: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -4484,13 +4576,13 @@ class TransducerV3Hooks:
                 or id(w) in unit_clash
                 # The value as saved, its case kept (``5 Mg``), never what a
                 # history header shows (:func:`current_fields`).
-                or _contradicts(
+                or _write_contradicted(
                     raw_text,
-                    _unit_source(w),
+                    w,
                     _squash(w.value),
                     siblings,
-                    control=bool(shown)
-                    or _write_controlled(w, ep.writes, ep.reopened_fields),
+                    _write_controlled(w, ep.writes, ep.reopened_fields),
+                    control=bool(shown),
                 )
             ):
                 # Its own control, reopened, shows another value, or the
@@ -4534,9 +4626,11 @@ class TransducerV3Hooks:
                 by_text.append((w, siblings))
         # Every write its text alone shows, on one JSON record of it, never
         # one record's ``Mode`` and another's ``Zone`` (:func:`_one_record`).
-        if by_text and _one_record(by_text, raw_text, _standing(ep.writes)):
+        ids = _on_one_record(by_text, raw_text, ep.writes) if by_text else None
+        if ids is not None:
             for w, _siblings in by_text:
                 w.confirmed = True
+                w.record = ids or w.record
         self._persist_reopened(state, ep)
         if pins and not refused:
             self._admit_reopened_record(state, ep, back)
@@ -4675,7 +4769,7 @@ class TransducerV3Hooks:
         ]
         # Read back on one JSON record of it, every one, or none is
         # (:func:`_one_record`), as :meth:`mark_read_back` reads them.
-        if reads and _one_record(reads, readback_text, _standing(writes)):
+        if reads and _on_one_record(reads, readback_text, writes) is not None:
             read = {id(w) for w, _siblings in reads}
             unseen = [w for w in unseen if id(w) not in read]
         return unknown + unseen
@@ -4736,10 +4830,8 @@ class TransducerV3Hooks:
             # 9``: :func:`_record_now`), as :func:`_read_back_in` reads it.
             # A reopened control of it, remembered, makes an array's element
             # showing its field stand against it (:func:`_write_controlled`).
-            control = _write_controlled(w, ep.writes, ep.reopened_fields)
-            if _contradicts(
-                readback_text, _unit_source(w), w.value, siblings, control=control
-            ):
+            controls = _write_controlled(w, ep.writes, ep.reopened_fields)
+            if _write_contradicted(readback_text, w, w.value, siblings, controls):
                 # The record shows its own field with another value (``Notes:
                 # Rejected``): that is saved now, whatever scope the read-back
                 # names and whatever an earlier screen confirmed.
@@ -4756,10 +4848,12 @@ class TransducerV3Hooks:
         # Read back: by a pinned record's read-back, as saved; by any, as no
         # longer contradicted; every write on one JSON record of it, never
         # each on its own (:func:`_one_record`).
-        if reads and _one_record(reads, readback_text, _standing(ep.writes)):
+        ids = _on_one_record(reads, readback_text, ep.writes) if reads else None
+        if ids is not None:
             for w, _siblings in reads:
                 w.contradicted = False
                 w.read_back = w.read_back or bool(pins)
+                w.record = ids or w.record
         self._persist_reopened(state, ep)
 
     def names_another_record(self, result: Any) -> bool:
@@ -4924,9 +5018,12 @@ class TransducerV3Hooks:
             return False
         fields = _confirmed_fields(ep.writes)
         own = [v for label, v in fields if label and label_names_obligation(ob, label)]
+        # A write to another obligation's own field is that one's alone
+        # (``Shipping Status = Active`` never meets ``Billing Status``).
+        others = {_norm_label(o.label) for o in ep.obligations if o is not ob}
         return value_in_confirmed_writes(
             ob.expected_value,
-            own or [v for _label, v in fields],
+            own or [v for label, v in fields if _norm_label(label) not in others],
             pins if ob.kind != "write" else (),
         )
 

@@ -49,6 +49,7 @@ from openadapt.transducer_fields import (
     label_key,
     mask_uris,
     names_a_field,
+    names_history,
     quoted_empty,
     shows_whole_uri,
     split_lines,
@@ -314,10 +315,18 @@ def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     (``Previous Notes``, ``Draft Comment``). Free-text fields are usually
     named for what they describe, so requiring every word to be a kind word
     rejected correct saves. Amounts, dates, codes and IDs keep the full rule.
+
+    A label whose words beyond the obligation's own, or the obligation's
+    beyond its, name history (:func:`~openadapt.transducer_fields.
+    names_history`) is another field: ``Balance`` never names ``Previous
+    Balance``, nor ``Old Status`` ``Status``.
     """
 
     words = re.findall(r"[a-z]+", _abbreviated_label(label))
     if not words:
+        return False
+    own = set(re.findall(r"[a-z]+", (ob.label or "").lower()))
+    if names_history(" ".join(sorted(set(words) ^ own))):
         return False
     allowed = _KIND_LABEL_WORDS.get(ob.kind, frozenset()) | set(
         re.findall(r"[a-z]+", (ob.label or "").lower())
@@ -567,6 +576,7 @@ def _value_in_text(
     ob: CompiledFieldObligation,
     text: str,
     written: Sequence[CompiledFieldObligation] = (),
+    full: str | None = None,
 ) -> bool:
     """True only when ``text`` proves the value (the shared strict matcher).
 
@@ -578,13 +588,17 @@ def _value_in_text(
     same prefix is not proof. Callers that only need to locate a value use
     :func:`_value_located`. ``written`` are the instruction's other
     obligations, whose writes never prove a fallback identity
-    (:func:`_identity_proven`).
+    (:func:`_identity_proven`), nor a write of another label
+    (:func:`_write_value_proven`). ``text`` may be one record of ``full``,
+    the whole read-back (:func:`~openadapt.transducer_fields.json_records`):
+    a field ``full`` shows under a write's own label owns it on every
+    record of it.
     """
 
     if not ob.expected_value:
         return False
     if ob.kind == "write":
-        return _write_value_proven(ob, text)
+        return _write_value_proven(ob, text, written, full)
     if ob.kind == "record_identity":
         return _identity_proven(ob, text, written)
     if ob.kind == "identifier" and _other_ids_with_prefix(ob, text):
@@ -739,7 +753,12 @@ def _write_field(ob: CompiledFieldObligation, label: str) -> bool:
     return not notes or _label_notes(label) in (set(), notes)
 
 
-def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
+def _write_value_proven(
+    ob: CompiledFieldObligation,
+    text: str,
+    written: Sequence[CompiledFieldObligation] = (),
+    full: str | None = None,
+) -> bool:
     """A written value is proven by the read-back's field for its label.
 
     When the instruction's label binds on the read-back (``Tax ID: X``), every
@@ -750,6 +769,14 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     label shares a word with the instruction's label. A value found inside a
     longer field, or only under an unrelated label, is not proof, so ``5``
     never verifies against ``Dose: 50 mg``.
+
+    One field proves one write: a field under another write's own label
+    (``written``: ``Shipping Status`` beside ``Billing Status``) is that
+    write's, never the shared-word fallback of this one, and once the whole
+    read-back ``full`` (of which ``text`` is one record) shows this write's
+    own label, only its own label proves it on any record of it, as the
+    whole read-back owns the fields: record A's ``Shipping Status`` never
+    stands in for the ``Billing Status`` record B shows.
     """
 
     # Never a field its own label names history, nor the value a history
@@ -790,12 +817,18 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     proven = _bound_write_proven(ob, text, own_units)
     if proven is not None:
         return proven
+    if full is not None and full != text and _shows_own_label(ob, full):
+        return False  # the whole read-back shows it under its own label
     # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
     # against ``Weight (Mg): 5``, whichever comes first, and so does an empty
-    # one (``Zone<tab>| Rack: x`` shows ``Zone`` empty).
+    # one (``Zone<tab>| Rack: x`` shows ``Zone`` empty). A field another
+    # write owns by its own label is never this one's.
+    owned = [o for o in written if o is not ob and o.kind == "write"]
     by_label: dict[str, list[str]] = {}
     for label, value in lines:
-        if _write_field(ob, label):
+        if _write_field(ob, label) and not any(
+            _own_write_label(o, label) for o in owned
+        ):
             by_label.setdefault(unit_label_key(label), []).append(value)
     for values in by_label.values():
         for value in values:
@@ -806,6 +839,16 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         else:
             return True
     return False
+
+
+def _shows_own_label(ob: CompiledFieldObligation, text: str) -> bool:
+    """``text`` shows a field under ``ob``'s own label (:func:`_own_write_label`),
+    the record as it is now, read as :func:`_write_value_proven` reads it."""
+    keep = ob.label or ""
+    now = without_history_fields(current_fields(text, keep=keep), keep=keep)
+    return any(
+        _own_write_label(ob, lb) for lb, _v in _field_parts(now, nested=True, keep=keep)
+    )
 
 
 def _other_form_contradicts(
@@ -1592,14 +1635,14 @@ def diff_readback_against_obligations(
 
     def shown(record: str) -> tuple[bool, int]:
         return all(_value_in_text(o, record, writes) for o in identities), sum(
-            _value_in_text(o, record, writes) for o in required
+            _value_in_text(o, record, writes, full=text) for o in required
         )
 
     records = json_records(text)
     own = max(records, key=shown) if len(records) > 1 else text
     for ob in required:
         if _value_in_text(ob, text, writes) and (
-            own == text or _value_in_text(ob, own, writes)
+            own == text or _value_in_text(ob, own, writes, full=text)
         ):
             ob.status = ObligationStatus.VERIFIED
             ob.observed_value = ob.expected_value

@@ -550,6 +550,10 @@ class _LabelScan:
         # Whether a label's end follows each word, by where the words are
         # filled up to (:meth:`ahead`): one read once is never read again.
         self.memos: dict[int, dict[int, bool]] = {}
+        # Where the line the last quote inside a note read ends, and from
+        # where it was looked up: a quote after it on that same line reads
+        # that end again, never the rest of the text searched once more.
+        self.stop = (-1, -1)
 
     def ahead(self, i: int) -> tuple[re.Match[str] | None, bool]:
         """What follows the quote at ``i`` (:data:`_AFTER_QUOTE`) and
@@ -572,8 +576,11 @@ class _LabelScan:
             )
         if self.lines is None:
             self.lines = _ParenView(self.masked, LINE_BREAKS)
-        stop = _LINE_BREAK.search(self.masked, i + 1)
-        end = stop.start() if stop else len(self.masked)
+        start, end = self.stop
+        if not start <= i + 1 <= end:
+            stop = _LINE_BREAK.search(self.masked, i + 1)
+            end = stop.start() if stop else len(self.masked)
+            self.stop = (i + 1, end)
         limit = min(self.lines.loose_after(i), end)
         after = _AFTER_QUOTE.match(self.masked, i + 1, end)
         memo = self.memos.setdefault(limit, {})
@@ -1362,6 +1369,35 @@ IDENTITY_WORDS = frozenset(
 )
 
 
+def record_ids(text: str) -> dict[str, frozenset[str]]:
+    """Each value ``text``, one record's (:func:`json_records`), shows under
+    a label naming a record's identity alone (:data:`IDENTITY_WORDS`:
+    ``ID``, ``Record ID``, ``Key``), by the label as labels compare
+    (:func:`label_key`), its spaces squashed and its case kept: a JSON key
+    at any depth (:func:`json_nested_fields`) or a field of a line, the
+    record as it is now (:func:`current_fields`, no history field read).
+    Two records showing one such label with no value in common are two
+    records (``ID: A`` and ``ID: B``)."""
+    out: dict[str, set[str]] = {}
+    for line in split_lines(without_history_fields(current_fields(text))):
+        pairs = json_fields(line)
+        if pairs is not None:
+            pairs += json_nested_fields(line) or []
+        else:
+            pairs = [
+                (m["label"], m["value"])
+                for part in split_fields(line)
+                for m in [field_match(part)]
+                if m is not None
+            ]
+        for k, v in pairs:
+            label = label_key(unquoted_label(k)).strip(" :")
+            value = " ".join(str(v).split())
+            if value and label and set(label.split()) <= IDENTITY_WORDS:
+                out.setdefault(label, set()).add(value)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
 def _inner_objects(pairs: _Pairs) -> list[tuple[int, _Pairs]]:
     """The place and value of each key of ``pairs``, a JSON object's, that
     holds an object, but for one naming history (:func:`is_history_key`)."""
@@ -1497,6 +1533,51 @@ def _record_row(
     return _json_line(_project(pairs, keep, holds))
 
 
+class _OneRecord:
+    """A line's JSON object (:func:`_json_pairs`) as each record it holds
+    reads alone (:func:`_project` with that one kept), ``holds`` every
+    place on the way down to one (:func:`_holding`): what each object on
+    the way down keeps (its own scalars, and what holds no record) is read
+    once for that object, never again for each record below it, so a line
+    of many sibling records projects each by its own path alone
+    (``{"r0": {...}, ..., "r3999": {...}}``), never by every sibling."""
+
+    def __init__(self, pairs: _Pairs, holds: set[tuple[int, ...]]) -> None:
+        self.pairs = pairs
+        self.holds = holds
+        self.kept: dict[tuple[int, ...], tuple[list[int], list[str]]] = {}
+
+    def line(self, path: tuple[int, ...]) -> str:
+        """The line with only the record at ``path``, as :func:`_project`
+        writes it."""
+        down: list[tuple[tuple[int, ...], _Pairs, int]] = []
+        at: tuple[int, ...] = ()
+        node = self.pairs
+        for i in path:
+            down.append((at, node, i))
+            at, node = (*at, i), node[i][1]
+        shown = _json_text(node)
+        for at, node, i in reversed(down):
+            places, parts = self._kept(at, node)
+            k = bisect.bisect_left(places, i)
+            mine = f"{json.dumps(node[i][0])}: {shown}"
+            shown = "{" + ", ".join([*parts[:k], mine, *parts[k:]]) + "}"
+        return shown
+
+    def _kept(self, at: tuple[int, ...], node: _Pairs) -> tuple[list[int], list[str]]:
+        """The place and JSON of each key of ``node``, the object at ``at``,
+        that holds no record nor any object holding one: read once."""
+        if at not in self.kept:
+            places, parts = [], []
+            for i, (k, v) in enumerate(node):
+                if isinstance(v, _Pairs) and (*at, i) in self.holds:
+                    continue
+                places.append(i)
+                parts.append(f"{json.dumps(k)}: {_json_value(v)}")
+            self.kept[at] = (places, parts)
+        return self.kept[at]
+
+
 def _heads_below(line: str) -> bool:
     """``line`` is a heading alone on its line that takes the next non-empty
     line as what it holds: a label with no value (``Notes:``, ``Audit
@@ -1513,24 +1594,47 @@ def _heads_below(line: str) -> bool:
 
 
 def _headings(rows: list[str], found: _Found) -> dict[int, list[int]]:
-    """The headings above each line of ``found`` (:func:`_heads_below`) that
-    hold it, by its place: those right above it, blank lines between them
-    or not (``History`` then ``{"Dose": "9"}``, ``Audit log:`` then
-    ``History:`` then it). A record's line gone takes them with it, none
-    left to take the line after it as what it holds."""
+    """The headings (:func:`_heads_below`) that hold each line of ``found``,
+    by its place: those right above it, blank lines between them or not
+    (``History`` then ``{"Dose": "9"}``, ``Audit log:`` then ``History:``
+    then it), and every heading whose block it is in, as
+    :func:`current_fields` reads one: each line indented past the heading,
+    or listed at its indent below one that is no list item itself, across
+    blank lines, up to a line that is neither, so every row of ``History``
+    then ``  {"ID": "Old1"}`` then ``  {"ID": "Old2", ...}`` is its, not
+    the first alone, nested blocks each their own heading's and every
+    heading's around it, with the headings stacked right above each. A
+    record's line gone takes them with it, but for one another kept line
+    is held by too (:func:`_alone`), none left to take the line after it
+    as what it holds."""
     out: dict[int, list[int]] = {}
-    for n in found:
-        up, mine = n - 1, []
-        while (
-            up >= 0
-            and up not in found
-            and (not rows[up].strip() or _heads_below(rows[up]))
+    # Each heading whose block is open: its indent, whether it is listed,
+    # its line, and the headings stacked right above it (``run[:k]``).
+    open_: list[tuple[int, bool, int, list[int], int]] = []
+    run: list[int] = []  # the headings right above the line read, in order
+    for n, row in enumerate(rows):
+        if not row.strip():
+            continue
+        m = _INDENTED.match(row)
+        assert m is not None  # it matches any line, empty or not
+        indent, listed = len(m.group(1).expandtabs()), bool(m.group(2))
+        while open_ and not (
+            indent > open_[-1][0]
+            or (listed and indent == open_[-1][0] and not open_[-1][1])
         ):
-            if rows[up].strip():
-                mine.append(up)
-            up -= 1
-        if mine:
-            out[n] = mine
+            open_.pop()
+        if n in found:
+            mine = dict.fromkeys(reversed(run))
+            for _i, _l, up, stacked, k in open_:
+                mine.update(dict.fromkeys([up, *reversed(stacked[:k])]))
+            if mine:
+                out[n] = list(mine)
+            run = []
+        elif _heads_below(row):
+            open_.append((indent, listed, n, run, len(run)))
+            run.append(n)
+        else:
+            run = []
     return out
 
 
@@ -1539,18 +1643,20 @@ def _alone(
 ) -> str:
     """``rows`` joined again with only the records of ``found`` whose place
     ``keep`` holds: every other JSON object on a line of its own gone,
-    line and all, with each heading holding it (:func:`_headings`), and
-    every other sibling object on a kept one gone, with all it holds
-    (:func:`_project`); what no record holds (text around them, the keys
-    beside and above sibling objects) stays."""
+    line and all, with each heading holding it (:func:`_headings`) that
+    holds no kept one, and every other sibling object on a kept one gone,
+    with all it holds (:func:`_project`); what no record holds (text
+    around them, the keys beside and above sibling objects) stays."""
     out = list(rows)
     heads = _headings(rows, found)
+    held: set[int] = set()
+    gone: set[int] = set()
     for n, (pairs, paths, holds) in found.items():
         mine = {p for p in paths if (n, p) in keep}
         out[n] = _record_row(rows[n], pairs, paths, holds, mine)
-        if not mine:
-            for up in heads.get(n, []):
-                out[up] = ""
+        (held if mine else gone).update(heads.get(n, []))
+    for up in gone - held:
+        out[up] = ""
     return "\n".join(out)
 
 
@@ -1573,10 +1679,15 @@ def json_records(text: str) -> list[str]:
     for up in (up for ups in heads.values() for up in ups):
         shared[up] = ""
     out = []
+    alone: dict[int, _OneRecord] = {}
     for n, path in places:
         pairs, paths, holds = found[n]
         own = list(shared)
-        own[n] = _record_row(rows[n], pairs, paths, holds, {path})
+        if len(paths) == 1:
+            own[n] = rows[n]
+        else:
+            one = alone.get(n) or alone.setdefault(n, _OneRecord(pairs, holds))
+            own[n] = one.line(path)
         for up in heads.get(n, []):
             own[up] = rows[up]
         out.append("\n".join(own))
@@ -1662,7 +1773,7 @@ def _json_line(pairs: list[tuple[str, object]]) -> str:
     return "{" + ", ".join(f"{json.dumps(k)}: {_json_value(v)}" for k, v in pairs) + "}"
 
 
-def _names_history(label: str) -> bool:
+def names_history(label: str) -> bool:
     """``label`` names a field's own history
     (:data:`_HISTORY_LABEL_WORDS`: ``Previous Name``, ``Was URL``)."""
     return bool(set(re.findall(r"[a-z0-9]+", label.lower())) & _HISTORY_LABEL_WORDS)
@@ -1969,7 +2080,7 @@ def without_history_fields(text: str, keep: str = "") -> str:
             # A label shown with no value heads what follows it, read by the
             # one rule a heading and a JSON key are (:func:`is_history_key`:
             # ``Audit log:`` then ``{"Ref": "Beta"}``).
-            names = _names_history if m and m["value"] else is_history_key
+            names = names_history if m and m["value"] else is_history_key
             if m and _drops_as_history(unquoted_label(m["label"]), keep, names):
                 # The separator before it too (``Status: Active | Previous
                 # Status: Old`` leaves ``Status: Active``, no ``|`` its value).
