@@ -1833,12 +1833,14 @@ def _archived(text: str, rows: list[str], found: _Found) -> set[int]:
     record beside it (``Ref: Beta`` over ``{"ID": "A"}``)."""
     if len(rows) < 2:
         return set()  # one line: no record beside another to part
-    lines = {
-        n: found.get(n)
+    # Every line a record's might be, as :func:`_records` marks a plain
+    # record's (a heading itself never: it holds the line below it).
+    lines: _Found = {
+        n: found.get(n) or (_Pairs(), [()], {()})
         for n, row in enumerate(rows)
         if row.strip() and (n in found or not _heads_below(row))
     }
-    heads, _owned = _headings(rows, lines)  # type: ignore[arg-type]
+    heads, _owned = _headings(rows, lines)
     out = {n for n, ups in heads.items() if any(_history_heading(rows[u]) for u in ups)}
     now = split_lines(without_history_fields(current_fields(text)))
     if len(now) == len(rows):
@@ -2548,9 +2550,10 @@ def on_record(
     when ``shows`` does not find the one record it holds. A sub-entity of a
     record it finds (``Owner`` of ``{"ID": "A", "Mode": ..., "Owner": {"ID":
     "S"}}``: :func:`_sub_entities`) names no other record beside it, but is
-    a record of its own: when ``shows`` does not find it alone it is gone,
-    all it holds with it, so a write it alone shows is never proved by the
-    pin its parent shows, nor its own identity read against its parent's.
+    a record of its own, and gone, all it holds with it, whenever its parent
+    is kept, though it shows the pins too (a ``Ref: Beta`` both share, or
+    its own): a write it alone shows is never proved by the pin its parent
+    shows, nor its own field or identity read against its parent's.
     ``shows`` is given the text no record holds (one string, the same object
     for every record, so it is judged once) and each record's own text,
     never the two copied together for each record: judging many records

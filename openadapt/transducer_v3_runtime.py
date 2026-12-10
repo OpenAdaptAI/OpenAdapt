@@ -1001,7 +1001,7 @@ def _values_equal_or_same_date(expected: str, observed: str, label: str = "") ->
     )
 
 
-def _value_is(shown: str, value: str, label: str = "") -> bool:
+def _value_is(shown: _Shown, value: _Shown, label: str = "") -> bool:
     """``shown``, a field's whole value, is ``value``, perhaps ending a
     sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
     if isinstance(shown, _RestoredDigest) or isinstance(value, _RestoredDigest):
@@ -1028,7 +1028,9 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     )
 
 
-def _all_are(entries: Sequence[tuple[str, str]], value: str, label: str = "") -> bool:
+def _all_are(
+    entries: Sequence[tuple[str, _Shown]], value: str, label: str = ""
+) -> bool:
     """Every ``(label as shown, value)`` entry is ``value`` (:func:`_value_is`),
     a unit judged by the saved or asked-for field ``label`` when given, never
     by the label as shown (``Weight (Mg)`` reads no ``mg``): a label shown
@@ -1147,6 +1149,11 @@ class _RestoredDigest:
 
     def __reduce__(self) -> tuple[Any, tuple[str]]:
         return (type(self), (self.digest,))
+
+
+#: A value a field shows: the text a screen showed, or a marker a restart
+#: restored (:class:`_RestoredDigest`), which is no text.
+_Shown = str | _RestoredDigest
 
 
 class LoggedDigest(str):
@@ -1495,7 +1502,7 @@ def _with_echoes_gone(
     ]
 
 
-def _echoes(shown: str, said: str, label: str = "") -> bool:
+def _echoes(shown: _Shown, said: _Shown, label: str = "") -> bool:
     """A control showing ``shown`` says what the record's text ``said`` in
     its view, as a write's value is compared with what is shown
     (:func:`_value_is`): ``https://x.test/path`` never echoes
@@ -1530,7 +1537,9 @@ def _said(v: str) -> bool:
 _PERIODS = 64
 
 
-def _echo_digest(ep: V3EpisodeState, label: str, place: str, v: str, view: int) -> str:
+def _echo_digest(
+    ep: V3EpisodeState, label: str, place: str, v: _Shown, view: int
+) -> str:
     """``v``, shown at ``place`` under ``label`` in ``view``, as the WAL logs
     it (:meth:`TransducerV3Hooks.contradiction_markers`): a digest salted
     with the episode's salt (:func:`_identity_digest`), never the value. A
@@ -3220,7 +3229,7 @@ class V3EpisodeState:
     # value, view) of each obligation field their read-back text showed; the
     # view counts the screens and read-backs seen (:attr:`views`), so a label
     # is judged beside what the same view showed, never an older one's.
-    reopened_fields: list[tuple[str, str, str, int]] = field(default_factory=list)
+    reopened_fields: list[tuple[str, str, _Shown, int]] = field(default_factory=list)
     views: int = 0
     # (view, place) -> every label that view showed there (each form's
     # controls apart, its text under _TEXT), kept when a later view replaces
