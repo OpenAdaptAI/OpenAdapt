@@ -1126,3 +1126,31 @@ def test_no_rows_counted_ends_the_list_only_on_one_look_at_marker_and_rows() -> 
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_PAGE"
+
+
+def test_a_list_reordered_before_an_item_opens_is_never_read_in_its_place() -> None:
+    # Codex R45: the rows turn over while the detail pane is looked at,
+    # before the first item opens, and turn back on Back: the first row
+    # opened would be item 3, never item 1, and item 3 read twice. The list
+    # must still read as counted when each row opens.
+    pager = ScriptedPager([[_item(1), _item(2), _item(3)]])
+    pager.next_states = [False]
+    ready = pager.detail_ready
+    order = list(pager.pages[0])
+    turns: list[int] = []
+
+    def reordering() -> bool:
+        if not turns:
+            turns.append(1)
+            pager.pages[0] = order[::-1]
+        return ready()
+
+    def restoring() -> None:
+        pager.open = None
+        pager.pages[0] = list(order)
+
+    pager.detail_ready = reordering  # type: ignore[method-assign]
+    pager.back = restoring  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"

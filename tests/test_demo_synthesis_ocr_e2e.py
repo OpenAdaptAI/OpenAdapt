@@ -5069,3 +5069,34 @@ def test_every_back_is_meant_for_the_document_first_shown(
         assert screen.backs == ([] if moves else [1])  # type: ignore[attr-defined]
     else:
         assert screen.keys == ([] if moves else ["Alt+ArrowLeft"])
+
+
+@pytest.mark.parametrize("moves", [False, True], ids=["held", "moved"])
+def test_a_back_control_is_clicked_only_on_the_document_first_shown(
+    monkeypatch: pytest.MonkeyPatch, moves: bool
+) -> None:
+    # Codex R45: with a Back control (back_anchor), the generation is asked
+    # before anything else is looked at too: a screen that moves on while
+    # the step looks for an error message is clicked nowhere, never at
+    # the control found on the document it moved to.
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    words = [OcrWord(text="Open Chart", x=40, y=80, width=60, height=18)]
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    check = kernel.error_banner_visible
+
+    def checking(*args: Any, **kwargs: Any) -> bool:
+        got = check(*args, **kwargs)
+        if moves:
+            screen.gen += 1
+        return got
+
+    kernel.error_banner_visible = checking  # type: ignore[method-assign]
+    pager = _PixelListDetailPager(
+        kernel, item_anchor="order_rows", back_anchor="open_chart", fields={}
+    )
+    pager.back()
+    assert screen.clicks == ([] if moves else [(70, 89)])

@@ -1397,7 +1397,9 @@ class PixelAnchorKernel:
         self.require_same_document(doc, "the screen changed page during OCR")
         self._send_click(point, doc)
 
-    def _click_anchor(self, anchor_id: str, index: int = 0) -> None:
+    def _click_anchor(
+        self, anchor_id: str, index: int = 0, expected_generation: int | None = None
+    ) -> None:
         """Click an anchor where the capture it was found on showed it.
 
         The pointer is brought there first, pressing nothing, and the
@@ -1409,7 +1411,9 @@ class PixelAnchorKernel:
         is sent only while the screen still shows the document that capture
         was taken of: a page change during OCR halts ``NAVIGATED``
         (``CROSS_ORIGIN`` off the bound origin) first. A text label on more
-        than one control halts ``ANCHOR_AMBIGUOUS``.
+        than one control halts ``ANCHOR_AMBIGUOUS``. ``expected_generation``:
+        the document the caller meant the click for; a capture of any other
+        is sent nothing.
         """
         if not self._can_move() or not callable(
             getattr(self.screen, "click_in_place", None)
@@ -1418,6 +1422,8 @@ class PixelAnchorKernel:
                 "STALE_PAGE", "the screen cannot check a control before pressing it"
             )
         shot = self._capture()
+        if expected_generation is not None and shot[1][1] != expected_generation:
+            return
         point, doc = self._anchor_point(anchor_id, index, shot)
         read = self._press_read(anchor_id, index, shot[0], point)
         self.require_same_document(doc, "the screen changed page during OCR")
@@ -2300,13 +2306,13 @@ class _PixelListDetailPager(_PixelPager):
         looked at, and is sent only while it still shows it, asked again
         right before it is sent (:meth:`_back_on`): one left meanwhile has
         gone back, whatever the page it lands on reads."""
-        back = self.a.get("back_anchor")
-        if back:
-            self.k._step(lambda: self.k._click_anchor(back), settle=True)
-            return
         screen = self.k.screen
         asked = getattr(screen, "generation", None)
         shown: int | None = asked() if callable(asked) else None
+        back = self.a.get("back_anchor")
+        if back:
+            self.k._step(lambda: self._click_back_on(shown, back), settle=True)
+            return
         if callable(getattr(screen, "back", None)):
             self.k._step(lambda: self._back_on(shown), settle=True)
             return
@@ -2326,6 +2332,15 @@ class _PixelListDetailPager(_PixelPager):
             self.k._step(
                 lambda: self._back_on(shown, _BACK_KEYS["darwin"]), settle=True
             )
+
+    def _click_back_on(self, shown: int | None, anchor_id: str) -> None:
+        """Click the Back control ``anchor_id`` only while the screen still
+        shows document ``shown``, asked right before it is found and bound
+        to the click (:meth:`_back_on`): a document left meanwhile has gone
+        back, and is clicked nowhere."""
+        if shown is not None and self.k.screen.generation() != shown:
+            return
+        self.k._click_anchor(anchor_id, expected_generation=shown)
 
     def _back_on(self, shown: int | None, key: str | None = None) -> None:
         """Go back (the screen's ``back()``, or Back ``key`` pressed) only

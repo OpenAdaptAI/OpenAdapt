@@ -3601,6 +3601,44 @@ def test_a_text_query_is_read_past_capture_and_trailing_filters(
     assert _selector_text(selector) == says
 
 
+@pytest.mark.parametrize(
+    ("selector", "says"),
+    [
+        ("*text=No rows >> i", ["contains", "No rows", ""]),
+        ('*text="No rows" >> nth=0 >> i', ["runs", "No rows", ""]),
+        ('main >> *css=p >> text="No rows"', ["contains", "No rows", ""]),
+        ('main:has-text("No rows"):visible', ["contains", "No rows", ""]),
+        ('p:text-is("No rows") >> visible=true', ["exact", "No rows", ""]),
+        ('p:text-matches("^No", "i"):first-child', ["regex", "^No", "i"]),
+        ('main:has-text("a)b"):visible', ["contains", "a)b", ""]),
+        ('main:not(:has-text("Loading"))', None),
+        ('main:has-text("No rows") p', None),
+    ],
+    ids=[
+        "capture-child",
+        "capture-filtered",
+        "capture-ancestor",
+        "has-text-then-visible",
+        "text-is",
+        "text-matches-mid",
+        "paren-in-quotes",
+        "inside-not",
+        "ancestor-compound",
+    ],
+)
+def test_a_captured_part_or_a_css_text_pseudo_class_is_what_is_asked(
+    selector: str, says: list[str] | None
+) -> None:
+    # Codex R45: Playwright returns a capture's element ("*text=No rows >>
+    # i" is the main holding "No rows"), and a CSS part's :has-text,
+    # :text, :text-is or :text-matches asks its text wherever it stands in
+    # the compound selector it returns, never inside another function or
+    # of an ancestor compound.
+    from openadapt.demo_synthesis import _selector_text
+
+    assert _selector_text(selector) == says
+
+
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
     # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
     # the ops': its name is screen text, shifted with the record's ID, while

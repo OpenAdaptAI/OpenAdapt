@@ -10066,6 +10066,243 @@ def test_the_empty_check_uses_no_locator_filter_newer_than_playwright_1_44(
         context.close()
 
 
+# --- Codex R45: right-edge placement, composed scrolls, fallback, nth ---
+
+
+def test_generated_text_with_no_child_in_flow_is_placed_where_its_indent_sets_it(
+    env: Env,
+) -> None:
+    # Codex R45: "From" is a 250px ::after indented 20px, with no child in
+    # flow ("To" is set absolutely at 180px): it is drawn 20px in, left of
+    # "To", never at the button's right edge. "To From" presses b.
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left;"
+        "width:300px;height:24px;position:relative}"
+        "button::after{display:inline-block;width:250px;text-indent:20px}"
+        '#a::after{content:"From"}#b::after{content:"To"}'
+        ".m{position:absolute;left:180px;top:0}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><span class="m">To</span></button> '
+        '<button id="b" class="option"><span class="m">From</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["From To", "To From"]
+        kernel.choose_modal_option("To From")
+        assert kernel.page.evaluate("window.presses") == ["b"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("scroll", "presses"), [(100, False), (0, True)], ids=["scrolled", "held"]
+)
+def test_a_button_slotted_into_a_closed_clip_scrolled_on_hover_is_not_pressed(
+    env: Env, scroll: int, presses: bool
+) -> None:
+    # Codex R45: an 8ch "SaveDrop" button is slotted into a 4ch clipping
+    # div around a slot of an outer closed root: "Save" shows. The
+    # pointer's arrival scrolls that div, which no light-DOM walk meets:
+    # "Drop" shows, the button held. Scrolled nowhere, it is pressed.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"><button style="padding:0;'
+        "border:0;width:8ch;height:30px;font:16px monospace;white-space:nowrap"
+        '">SaveDrop</button></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>div{display:inline-block;width:4ch;"
+        "overflow:hidden;vertical-align:top;font:16px monospace}</style>"
+        "<div><slot></slot></div>';"
+        "host.querySelector('button').onclick = () => window.opens++;"
+        "host.addEventListener('pointerenter', () => {"
+        f" root.querySelector('div').scrollLeft = {scroll}; }}, {{once: true}});"
+        "</script></body></html>"
+    )
+    _press_or_stale(env, site, presses)
+
+
+@pytest.mark.parametrize(
+    ("scroll", "presses"), [(100, False), (0, True)], ids=["scrolled", "held"]
+)
+def test_a_closed_button_in_a_body_scrolled_apart_from_the_page_is_not_pressed(
+    env: Env, scroll: int, presses: bool
+) -> None:
+    # Codex R45: the html element scrolls the page (document.scrollingElement)
+    # and a 4ch body clips an 8ch closed-root "SaveDrop" button: "Save"
+    # shows. The pointer's arrival scrolls the body alone: "Drop" shows.
+    site = (
+        '<!doctype html><html style="overflow:hidden"><body style="margin:0;'
+        'width:4ch;overflow:hidden;font:16px monospace;white-space:nowrap">'
+        '<h1 id="header" style="position:fixed;left:0;top:60px;margin:0;'
+        'font-size:16px">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{padding:0;border:0;width:8ch;"
+        "height:30px;font:16px monospace;white-space:nowrap}</style>"
+        "<button>SaveDrop</button>';"
+        "root.querySelector('button').onclick = () => window.opens++;"
+        "host.addEventListener('pointerenter', () => {"
+        f" document.body.scrollLeft = {scroll}; }}, {{once: true}});"
+        "</script></body></html>"
+    )
+    _press_or_stale(env, site, presses)
+
+
+def _empty_check(
+    env: Env, page: str, marker: str, item: str, before: bool, fix: str, after: bool
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site("", page)
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": marker, "item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is before
+        kernel.page.evaluate(f"() => {{ {fix}; }}")
+        assert pager.empty_without_items() is after
+    finally:
+        context.close()
+
+
+def test_a_row_of_no_size_shown_beside_its_marker_is_no_end_queried_apart(
+    env: Env,
+) -> None:
+    # Codex R45: checked, the "Status" checkbox is the marker and a 0x0
+    # div after it, its "Data row" overflowing it, the item: unchecked,
+    # neither shows. Each query of the item alone sees it unchecked: at no
+    # one instant is the marker alone, and the 0x0 row is no less an item
+    # for Playwright's visible=true missing it.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        "<style>#s:not(:checked) + div{display:none}</style>"
+        '<input id="s" type="checkbox" aria-label="Status" checked>'
+        '<div style="width:0;height:0;overflow:visible;white-space:nowrap">'
+        "Data row</div>",
+    )
+    marker = 'role=checkbox[checked=true][name="Status"]'
+    item = "role=checkbox[checked=true] >> xpath=following-sibling::div[1]"
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": marker, "item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        page = kernel.page
+        query = page.query_selector_all
+        check = "on => { document.getElementById('s').checked = on; }"
+
+        def unchecked_for_items(sel: str) -> Any:
+            if sel != item:
+                return query(sel)
+            page.evaluate(check, False)
+            try:
+                return query(sel)
+            finally:
+                page.evaluate(check, True)
+
+        page.query_selector_all = unchecked_for_items  # type: ignore[method-assign]
+        assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+def test_a_marker_of_no_size_beside_no_row_in_the_dom_ends_by_any_selector(
+    env: Env,
+) -> None:
+    # Codex R45: "No rows" overflows a 0x0 div and no element is a row at
+    # all: Playwright's visible=true is never forced on a marker that did
+    # not ask for it, so role=row (a selector only Playwright parses) ends
+    # the list as .row does. Faded, it shows nothing, and is no end.
+    _empty_check(
+        env,
+        '<main><div id="z" style="opacity:0;width:0;height:0;overflow:visible;'
+        'white-space:nowrap">No rows</div></main>',
+        "main >> text=No rows",
+        "role=row",
+        False,
+        "document.getElementById('z').style.opacity = '1'",
+        True,
+    )
+
+
+def test_an_input_value_indented_out_of_its_own_box_is_no_end(env: Env) -> None:
+    # Codex R45: a button input's "No rows" indented 500px out of its 80px
+    # box shows no pixel of it beside "Loading": no empty list. Indented
+    # nowhere, it shows, and is one.
+    _empty_check(
+        env,
+        '<input type="button" id="m" value="No rows" style="width:80px;'
+        'text-indent:500px;overflow:hidden;color:red"><span>Loading</span>',
+        "text=No rows",
+        ".row",
+        False,
+        "document.getElementById('m').style.textIndent = '0px'",
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["*text=No rows >> i", 'main:has-text("No rows"):visible'],
+    ids=["capture-child", "has-text-visible"],
+)
+def test_an_empty_marker_s_captured_or_pseudo_class_text_must_be_painted(
+    env: Env, marker: str
+) -> None:
+    # Codex R45: "*text=No rows >> i" matches the main its capture holds,
+    # and main:has-text("No rows"):visible asks it of main too: a clear
+    # "No rows" beside a painted "Loading" says none of it. Inked, it is
+    # the marker.
+    _empty_check(
+        env,
+        '<main id="m" style="color:transparent">No rows'
+        '<i style="color:black">Loading</i></main>',
+        marker,
+        ".row",
+        False,
+        "document.getElementById('m').style.color = 'black'",
+        True,
+    )
+
+
+def test_nth_takes_playwright_s_element_before_its_paint_is_checked(
+    env: Env,
+) -> None:
+    # Codex R45: two "No rows" under main, the first clear: nth=0 is
+    # Playwright's first, the clear one, never the first that paints. Its
+    # paint checked after, it is no end; inked, it is.
+    _empty_check(
+        env,
+        '<main><p id="m" style="color:transparent">No rows</p><p>No rows</p></main>',
+        "main >> text=No rows >> nth=0",
+        ".row",
+        False,
+        "document.getElementById('m').style.color = 'black'",
+        True,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
