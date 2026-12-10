@@ -1111,6 +1111,10 @@ def _label_note_opener(flat: str) -> list[int]:
     return opener
 
 
+#: What starts a value after a label (:func:`_field_spans`).
+_LABEL_SEPARATOR = re.compile(r"[:=\t]")
+
+
 def _field_spans(line: str) -> list[tuple[int, int]]:
     """Where each field of ``line`` starts and ends (:func:`split_fields`),
     never inside a URI nor inside a note in balanced parentheses, at any
@@ -1126,6 +1130,11 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
     flat = flat_parens(mask_uris(line)) if "(" in line else ""
     opener = _label_note_opener(flat) if flat else []
     spans, at = [], 0
+    # Where the field at ``scan[0]`` has been read for a separator up to,
+    # and where it holds its first one (``-1``: none yet): each field's
+    # label read once, however many breaks one note holds (``X (; Type: a;
+    # Type: a ...) Dose: x``), never copied.
+    scan = [-1, 0, -1]
     for m in _FIELD_BREAK.finditer(line):
         if m.start() < at or any(a <= m.start() < b for a, b in uris):
             continue
@@ -1134,10 +1143,14 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
         # after a list mark: a leading tab only indents it (``\tNote (test:
         # A) (inner; Dose: 9) Text: x``, ``-\tNote (test: A) ...``).
         # Read only when the note opens in this field: one opened before it,
-        # or outside any (``-1``), never copies the rest of the line.
+        # or outside any (``-1``), never reads the rest of the line.
         if o >= at:
-            head = flat[at:o]
-            if not re.search(r"[:=\t]", head[_LEAD_MARK.match(head).end() :]):
+            if scan[0] != at:
+                scan = [at, _LEAD_MARK.match(flat, at).end(), -1]
+            if scan[2] < 0 and scan[1] < o:
+                sep = _LABEL_SEPARATOR.search(flat, scan[1], o)
+                scan[1:] = [o, -1 if sep is None else sep.start()]
+            if scan[2] < 0:
                 continue  # inside a note of the label it is part of
         spans.append((at, m.start()))
         at = m.end()
@@ -1880,7 +1893,7 @@ def _archived(text: str, rows: list[str], found: _Found) -> set[int]:
         if row.strip() and (n in found or not _opens_block(row))
     }
     heads, _owned = _headings(rows, lines)
-    history = _LineTest(rows, _heads_history)  # each heading read once
+    history = _LineTest(rows, _heads_history_cut)  # each heading read once
     out = {n for n, ups in heads.items() if any(history(u) for u in ups)}
     now = _now_lines(text, rows)
     if len(now) == len(rows):
@@ -2395,6 +2408,9 @@ def _headings(
     # into every record below. Such a heading only ever goes with the one it
     # is stacked over, and one gone beside it kept holds nothing that reads.
     spare: dict[int, list[int]] = {}
+    # Whether a line heads history by its header alone once cut
+    # (:func:`_bare_history`), each read once.
+    bare = _LineTest(rows, _bare_history)
     for n, row in enumerate(rows):
         if not row.strip():
             continue
@@ -2410,16 +2426,25 @@ def _headings(
             if mine:
                 out[n] = list(mine)
             run = []
+            if _heads_history_cut(row):
+                # A record's line heading history inline (``ID: A |
+                # History: | Note: x``) holds its block as one alone does.
+                open_.append((indent, listed, n, [], 0))
             continue
         if open_:
             inside[n] = [up for _i, _l, up, _s, _k in open_]
         if _opens_block(row):
-            if run and _history_heading(rows[run[-1]]):
+            if run and bare(run[-1]):
                 up = run[-1]
                 if not _nests(_line_place(rows[up]), (indent, listed)):
-                    # Its block closed here: stacked over this one alone.
+                    # Its block closed here holding nothing: stacked over
+                    # this one alone when this heads history too, else it
+                    # holds nothing (``History:`` over ``Details:``).
                     run.pop()
-                    spare.setdefault(n, spare.pop(up, [])).append(up)
+                    stack = spare.pop(up, [])
+                    stack.append(up)
+                    if _heads_history_cut(row):
+                        spare[n] = stack
             open_.append((indent, listed, n, run, len(run)))
             run.append(n)
         else:
@@ -2463,7 +2488,8 @@ def _alone(
             out[m] = ""  # the lines a plain record gone holds go with it
     tops = _history_tops(rows, heads) if gone - held else set()
     owners: dict[int, int] | None = None
-    for up in gone - held:
+    for up in gone - held - set(found):
+        # A record's own line goes or stays with it (``ID: A | History:``).
         # The fields before an inline history header stay, the line's own
         # (:func:`_before_history`), but for those of a record gone, and so
         # does a label left with no value before it, in place, closed by
@@ -2562,6 +2588,8 @@ def _before_history(
     owners: dict[int, int] | None = None
     out: dict[int, tuple[str, int | None]] = {}
     for u in sorted(_history_tops(rows, heads)):
+        if u in found:
+            continue  # a record's own line is its own (``ID: A | History:``)
         line = _history_cut(rows[u])
         text = "" if line is None else _live_prefix(line)
         if text.strip():
@@ -3461,6 +3489,14 @@ def _heads_history_cut(line: str, keep: str = "") -> bool:
     """``line`` heads history as :func:`current_fields` reads it, cut after
     its first history header (:func:`_history_cut`)."""
     return _history_cut(line, keep) is not None
+
+
+def _bare_history(line: str) -> bool:
+    """``line`` heads history by its header alone once cut (:func:`_history_cut`):
+    ``History:``, or ``History: | Note: archived`` as ``History:`` alone,
+    never ``Note: x | History:``, whose fields before the header are its own."""
+    cut = _history_cut(line)
+    return cut is not None and _history_heading(cut)
 
 
 def _inline_history(line: str, keep: str = "") -> bool:

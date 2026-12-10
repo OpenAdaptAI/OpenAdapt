@@ -1709,7 +1709,43 @@ def _wal_write_known(fw: Any) -> bool:
         and isinstance(fw.get("value"), str)
         and all(k not in fw or isinstance(fw[k], str) for k in _WAL_WRITE_TEXTS)
         and all(k not in fw or isinstance(fw[k], bool) for k in _WAL_WRITE_FLAGS)
-        and ("executed_seq" not in fw or _is_index(fw["executed_seq"]))
+        and ("executed_seq" not in fw or _is_seq(fw["executed_seq"]))
+    )
+
+
+def _is_seq(x: Any) -> bool:
+    """``x`` is a commit or a seq a WAL logs (:func:`_is_index`), never below
+    ``0``: a seq ``-1`` never sorts a later save before an earlier one."""
+    return _is_index(x) and x >= 0
+
+
+#: The members of a save's summary a WAL logs (:class:`~openadapt.
+#: simplex_transducer.SimplexTransducer`) as text, as ``True`` or
+#: ``False``, and as a seq, and those of its ``submit_control``.
+_WAL_SUMMARY_TEXTS = ("type", "submitted_form")
+_WAL_SUMMARY_FLAGS = ("off_record", "ambiguous_save")
+_WAL_SUMMARY_SEQS = ("executed_seq", "ambiguous_save_commit")
+_WAL_CONTROL_TEXTS = ("selector", "dom_id")
+
+
+def _wal_summary_known(summary: Mapping[str, Any]) -> bool:
+    """Each member of ``summary``, a save's as a WAL logs it, logged (an older
+    writer left some out) in its own shape: a form as text, a flag as
+    ``True`` or ``False``, a seq as one (:func:`_is_seq`), ``raw_action`` a
+    map, and ``submit_control`` a map logging its selector and DOM id as
+    text. One in no shape it should be (``"ambiguous_save": null``,
+    ``"submitted_form": null``, ``{"selector": null}``) is a save not known:
+    never read as one not ambiguous, in no form, or on no control."""
+    control = summary.get("submit_control", {})
+    return (
+        all(k not in summary or isinstance(summary[k], str) for k in _WAL_SUMMARY_TEXTS)
+        and all(
+            k not in summary or isinstance(summary[k], bool) for k in _WAL_SUMMARY_FLAGS
+        )
+        and all(k not in summary or _is_seq(summary[k]) for k in _WAL_SUMMARY_SEQS)
+        and isinstance(summary.get("raw_action", {}), Mapping)
+        and isinstance(control, Mapping)
+        and all(isinstance(control.get(k, ""), str) for k in _WAL_CONTROL_TEXTS)
     )
 
 
@@ -5440,7 +5476,7 @@ class TransducerV3Hooks:
             # Whether this commit logged a write or control in no shape it
             # should be: its writes then not known (:attr:`V3EpisodeState.
             # unknown_write_commits`), every write contradicted too.
-            bad = False
+            bad = not _wal_summary_known(summary)
             # The control it submitted on, read as a live save reads it.
             logged = {
                 "type": summary.get("type"),
@@ -5550,7 +5586,10 @@ class TransducerV3Hooks:
         # One logged as no text (``["A"]``: :func:`_wal_place`) is a form
         # not known: the save stands as one a Save two forms share made,
         # never verified, never a form named ``['A']`` no screen shows.
-        submitted = _wal_place(summary.get("submitted_form"))
+        # One logged as no text or flag (``null``: :func:`_wal_summary_known`)
+        # is a save not known, ambiguous too.
+        known = _wal_summary_known(summary)
+        submitted = _wal_place(summary.get("submitted_form")) if known else None
         ep.submitted_form = submitted or ""
         if latest is not None and (
             submitted is None or summary.get("ambiguous_save") is True
@@ -5689,17 +5728,27 @@ class TransducerV3Hooks:
             return place == _TEXT or not w.container or place in ("", w.container)
 
         # Each stands as a value none of them holds (:class:`_RestoredDigest`)
-        # under every such write's label, judged as a screen's field is.
-        for place in unknown:
-            for w in live:
-                if fits(w, place):
-                    w.contradicted, w.read_back, w.confirmed = True, False, False
-                    ep.reopened_fields += [
-                        (label, place, _RestoredDigest(), 0)
-                        for label in dict.fromkeys(
-                            x for x in (w.label, _write_label(w)) if x.strip()
-                        )
-                    ]
+        # under every such write's label, judged as a screen's field is, at
+        # each place the write fits, looked up: a write in no form fits every
+        # place, many of them standing as every place (``""``) once, never
+        # once for each (``[null, "form<i>", ...]`` beside writes in none).
+        stands: dict[tuple[str, str], None] = {}
+        for w in live if unknown else ():
+            if w.container:
+                spots = [
+                    p for p in dict.fromkeys(("", _TEXT, w.container)) if p in unknown
+                ]
+            else:
+                spots = list(unknown) if len(unknown) == 1 else [""]
+            if spots:
+                w.contradicted, w.read_back, w.confirmed = True, False, False
+            stands.update(
+                ((label, place), None)
+                for place in spots
+                for label in (w.label, _write_label(w))
+                if label.strip()
+            )
+        ep.reopened_fields += [(lb, p, _RestoredDigest(), 0) for lb, p in stands]
 
         for w in live:
             label = _norm_label(_write_label(w))
