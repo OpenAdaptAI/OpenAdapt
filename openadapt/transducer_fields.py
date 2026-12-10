@@ -1443,21 +1443,22 @@ def _json_ids(pairs: _Pairs) -> Iterator[tuple[str, str]]:
     depth, a key naming history and all it holds never, nor an array's
     element (each a record of its own): its path the labels of the keys
     down to it from the record (:func:`_identity_key` for the last one), a
-    wrapper of one object passed through whatever sits beside it, unless it
-    names an identity of its own under a key its one object names one by
-    too (:func:`_json_id_leaves`): ``{"record": {"ID": "A"}}`` and ``{"Ref":
-    "Beta", "record": {"ID": "A"}}`` hold ``id`` ``A``, as ``{"ID": "A"}``
-    does, while ``{"ID": "A", "Owner": {"ID": "S"}}`` holds ``id`` ``A`` and
-    ``owner.id`` ``S``; an object or array never a value (``record`` holds
-    no ``{"ID": "A"}``)."""
+    wrapper of one object passed through whatever sits beside it, each key
+    of it by itself: under the wrapper's label only a key the object around
+    it names an identity by too (:func:`_json_id_leaves`): ``{"record":
+    {"ID": "A"}}`` and ``{"Ref": "Beta", "record": {"Ref": "Beta", "ID":
+    "A"}}`` hold ``id`` ``A``, as ``{"ID": "A"}`` does, while ``{"ID": "A",
+    "Owner": {"ID": "S"}}`` holds ``id`` ``A`` and ``owner.id`` ``S``; an
+    object or array never a value (``record`` holds no ``{"ID": "A"}``)."""
     yield from _json_id_leaves(_without_history_keys(pairs), "")
 
 
 def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
     """:func:`_json_ids` below ``path``, the labels down to ``node``: the
     scalars ``node`` names an identity by, then what each object it holds
-    names, under that object's key, but for the one object it holds, read
-    as ``node``'s own when no key of it is one ``node`` names one by."""
+    names, under that object's key, but for the one object it holds, each
+    key of which is read as ``node``'s own unless ``node`` names one by it
+    too (a repeated ``Ref`` never moves the ``ID`` beside it)."""
     own: list[tuple[str, str]] = []
     for k, v in node:
         if not isinstance(v, (_Pairs, list)) and v is not None:
@@ -1469,11 +1470,11 @@ def _json_id_leaves(node: _Pairs, path: str) -> list[tuple[str, str]]:
     out = [(f"{path}{k}", v) for k, v in own]
     mine = {k for k, _v in own}
     for i, v in inner:
-        below = _json_id_leaves(v, "")
-        if len(inner) > 1 or mine & {k for k, _v in below}:
-            down = label_key(unquoted_label(str(node[i][0]))).strip(" :")
-            below = [(f"{down}.{k}", x) for k, x in below]
-        out += [(f"{path}{k}", x) for k, x in below]
+        down = label_key(unquoted_label(str(node[i][0]))).strip(" :")
+        out += [
+            (f"{path}{down}.{k}" if len(inner) > 1 or k in mine else f"{path}{k}", x)
+            for k, x in _json_id_leaves(v, "")
+        ]
     return out
 
 
@@ -1615,7 +1616,9 @@ def _plain_heads(rows: list[str], found: _Found) -> list[int]:
     A`` beside ``ID: B``, or beside ``{"ID": "B"}``); none when no two do,
     so the lines of one record stay that record's whole, and a line every
     record shares (``Ref: Beta`` over rows of ``Ref`` ``Beta`` or none) is
-    every one's."""
+    every one's. A line indented past the record open above it names a field
+    of that record, never a record of its own, unless it names that record
+    apart (:func:`_outer_heads`: ``  Key: X`` under ``ID: A`` is ``A``'s)."""
     plain: dict[int, dict[str, set[str]]] = {}
     for n, row in enumerate(rows):
         if n in found or _json_whole(row) is not None:
@@ -1628,7 +1631,8 @@ def _plain_heads(rows: list[str], found: _Found) -> list[int]:
     if not plain:
         return []
     entries: list[tuple[int, dict[str, set[str]]]] = list(plain.items())
-    for _n, (pairs, paths, _h) in found.items():
+    whole: dict[int, dict[str, set[str]]] = {}  # each line of one JSON record
+    for n, (pairs, paths, _h) in found.items():
         for path in paths:
             node = pairs
             for i in path:
@@ -1638,7 +1642,54 @@ def _plain_heads(rows: list[str], found: _Found) -> list[int]:
                 ids.setdefault(k, set()).add(v)
             if ids:
                 entries.append((-1, ids))
-    return sorted({n for n in _apart(entries) if n >= 0})
+            if len(paths) == 1:
+                whole[n] = ids
+    heads = {n for n in _apart(entries) if n >= 0}
+    return _outer_heads(rows, heads, set(found), whole, plain)
+
+
+def _outer_heads(
+    rows: list[str],
+    heads: set[int],
+    objects: Collection[int],
+    whole: Mapping[int, dict[str, set[str]]],
+    plain: Mapping[int, dict[str, set[str]]],
+) -> list[int]:
+    """Each of ``heads``, plain lines naming records apart
+    (:func:`_plain_heads`), but for one indented past a record open above
+    it, a head or a JSON object of one record (``whole``, its identity by
+    line), that it names nothing apart from (``plain``, a plain line's
+    identity by line: ``ID: A`` then ``  Key: X``): a field of that
+    record. A blank line, or a line back at that record's indent or out,
+    ends it; one naming it apart (``ID: A`` then ``  ID: B``) is a record
+    of its own, as one at its indent is, and so is every JSON object on a
+    line of its own (``objects``)."""
+    out: list[int] = []
+    # The indent of the record open above and every identity it names.
+    open_: tuple[int, dict[str, set[str]]] | None = None
+    for n, row in enumerate(rows):
+        if not row.strip():
+            open_ = None
+            continue
+        m = _INDENTED.match(row)
+        assert m is not None  # it matches any line, empty or not
+        indent = len(m.group(1).expandtabs())
+        mine = plain.get(n) or whole.get(n) or {}
+        if (
+            open_ is not None
+            and n not in objects
+            and indent > open_[0]
+            and not ids_conflict(mine, open_[1])
+        ):
+            for k, v in mine.items():
+                open_[1].setdefault(k, set()).update(v)
+            continue  # a field of the record open above
+        open_ = None
+        if n in heads:
+            out.append(n)
+        if n in heads or n in whole:
+            open_ = (indent, {k: set(v) for k, v in mine.items()})
+    return out
 
 
 def _apart(entries: list[tuple[int, dict[str, set[str]]]]) -> set[int]:
@@ -1671,21 +1722,49 @@ def _apart(entries: list[tuple[int, dict[str, set[str]]]]) -> set[int]:
 def _blocks(
     rows: list[str], found: _Found, plain: Collection[int]
 ) -> dict[int, list[int]]:
-    """The lines each plain record of ``found``, at ``plain``
-    (:func:`_plain_heads`),
-    holds below the line it starts on: every line after it up to the next
-    record's, but for a heading over that one (:func:`_headings`), so
-    ``Mode: Active`` under ``ID: A`` is ``A``'s alone, never ``B``'s
-    below it, and ``A`` under ``ID:`` is the line it names."""
+    """The lines each record of ``found`` holds below the line it starts on:
+    a plain one's (at ``plain``: :func:`_plain_heads`) every line after it
+    up to the next record's, a JSON object's of one record the lines right
+    below it indented past it (:func:`_indented_below`), but for a heading
+    over the next record (:func:`_headings`), so ``Mode: Active`` under
+    ``ID: A``, or ``  Mode: Active`` under ``{"ID": "A"}``, is ``A``'s
+    alone, never ``B``'s below it, and ``A`` under ``ID:`` is the line it
+    names."""
     starts = sorted(found)
-    if not plain:
-        return {}
+    plain = set(plain)  # a look-up for each record, never a scan of them all
     heads, _owned = _headings(rows, found)
     over = {up for ups in heads.values() for up in ups}
     out: dict[int, list[int]] = {}
     for n, end in zip(starts, [*starts[1:], len(rows)]):
         if n in plain:
-            out[n] = [m for m in range(n + 1, end) if rows[m].strip() and m not in over]
+            mine = [m for m in range(n + 1, end) if rows[m].strip()]
+        elif len(found[n][1]) == 1:
+            mine = _indented_below(rows, n, end)
+        else:
+            continue  # sibling objects on one line: what is below is all theirs
+        mine = [m for m in mine if m not in over]
+        if mine:
+            out[n] = mine
+    return out
+
+
+def _indented_below(rows: list[str], n: int, end: int) -> list[int]:
+    """The lines of ``rows`` right below line ``n`` and before ``end``
+    indented past it, up to a blank line or one back at its indent or out:
+    what a JSON object's line holds below it as its own (``  Mode:
+    Active`` under ``{"ID": "A"}``)."""
+
+    def indent(row: str) -> int:
+        m = _INDENTED.match(row)
+        assert m is not None  # it matches any line, empty or not
+        return len(m.group(1).expandtabs())
+
+    top = indent(rows[n])
+    out = []
+    for m in range(n + 1, end):
+        if not rows[m].strip() or indent(rows[m]) <= top:
+            break
+        out.append(m)
     return out
 
 
@@ -1842,7 +1921,7 @@ def _alone(
     with all it holds (:func:`_project`); what no record holds (text
     around them, the keys beside and above sibling objects) stays."""
     out = list(rows)
-    heads, owned = _headings(rows, found)
+    heads, owned = _held(rows, found, blocks)
     held: set[int] = set()
     gone: set[int] = set()
     for n, (pairs, paths, holds) in found.items():
@@ -1873,15 +1952,19 @@ def json_records(text: str) -> list[str]:
     rows, found, places, blocks = _records(text)
     if len(places) < 2:
         return [text]
-    heads, owned = _headings(rows, found)
+    heads, owned = _held(rows, found, blocks)
     gone = set(found) | {up for ups in heads.values() for up in ups} | set(owned)
     gone.update(m for ms in blocks.values() for m in ms)
     # The lines every record's text keeps, read once: what no record, no
     # heading holding one, nor what such a heading holds is, a blank line
     # none (a run of left-out lines is one: :func:`_joined`), nor a divider
-    # (``---``, ``===``, ``___``: no letter nor digit), which holds no field
-    # and parts the rows beside it, read as the blank line it stands for.
-    shared = [n for n, row in enumerate(rows) if n not in gone and _holds_text(row)]
+    # (``---``, ``* * *``: :func:`_divider`), which holds no field and parts
+    # the rows beside it, read as the blank line it stands for.
+    shared = [
+        n
+        for n, row in enumerate(rows)
+        if n not in gone and row.strip() and not _divider(rows, n)
+    ]
     below = _owned_lines(owned)
     out = []
     alone: dict[int, _OneRecord] = {}
@@ -1906,10 +1989,50 @@ def json_records(text: str) -> list[str]:
     return out
 
 
-def _holds_text(row: str) -> bool:
-    """``row`` holds a letter or a digit: neither blank nor a divider alone
-    on its line (``---``, ``* * *``, ``___``)."""
-    return any(c.isalnum() for c in row)
+def current_records(text: str) -> list[str]:
+    """:func:`json_records` of ``text``, but for each record a history block
+    holds (:func:`current_fields` leaves its line blank: ``History:`` then
+    ``  {"ID": "Old"}``): what the record is now, never one it was, so a
+    record of history names no record a write may be on. ``[text]`` when
+    fewer than two are left."""
+    rows, _found, places, _blocks_ = _records(text)
+    if len(places) < 2:
+        return [text]
+    now = split_lines(current_fields(text))
+    texts = json_records(text)
+    if len(now) != len(rows):
+        return texts  # read otherwise than lines kept in place: every one
+    kept = [t for (n, _path), t in zip(places, texts) if now[n].strip()]
+    return kept if len(kept) > 1 else [text]
+
+
+#: What a divider alone on its line is drawn with, one of them repeated.
+_RULE_MARKS = frozenset("-=_*~#+.\u2500\u2501\u2550")
+
+
+def _divider(rows: list[str], n: int) -> bool:
+    """Line ``n`` of ``rows`` is a divider: one mark of :data:`_RULE_MARKS`
+    twice or more and nothing else, spaces aside (``---``, ``* * *``,
+    ``===``), never the value a label alone on the line above takes
+    (``Separator:`` then ``/`` or ``--``: :func:`_heads_below`)."""
+    marks = "".join(rows[n].split())
+    if len(marks) < 2 or len(set(marks)) != 1 or marks[0] not in _RULE_MARKS:
+        return False
+    above = next((rows[m] for m in range(n - 1, -1, -1) if rows[m].strip()), "")
+    return not (above and _heads_below(above))
+
+
+def _held(
+    rows: list[str], found: _Found, blocks: Mapping[int, list[int]]
+) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+    """The headings holding each record of ``found`` and the lines each
+    heading holding one holds (:func:`_headings`), but for a line a record's
+    block holds (``blocks``): ``Results:`` over ``  ID: A`` then ``
+    Mode: Active`` holds the heading line alone, ``Mode`` ``A``'s, never
+    handed to ``B`` beside it with the heading both share."""
+    heads, owned = _headings(rows, found)
+    mine = {m for ms in blocks.values() for m in ms}
+    return heads, {n: ups for n, ups in owned.items() if n not in mine}
 
 
 def _owned_lines(owned: dict[int, list[int]]) -> dict[int, list[int]]:

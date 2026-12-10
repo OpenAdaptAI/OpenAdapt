@@ -32,7 +32,7 @@ from openadapt.simplex_transducer import (
     WriteAheadSagaLog,
 )
 from openadapt.transducer_fields import json_records, record_ids
-from openadapt.transducer_v3_runtime import _identity_digest
+from openadapt.transducer_v3_runtime import _identity_digest, _key_digest
 from openadapt.transducer_write_intents import compile_write_obligations
 
 MODE_ZONE = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
@@ -136,12 +136,13 @@ def test_r71_an_older_wal_without_write_records_still_restores() -> None:
     from openadapt.transducer_v3_runtime import SavedWrite, _restored_records
 
     w = SavedWrite("input|mode", "Active", 1)
-    assert _restored_records([w], [{"write_records": "junk"}, {}]) is None
+    assert _restored_records([w], [{"write_records": "junk"}, {}], "t") is None
     assert w.record == []
     row = [1, "input|mode", "", "", "", [{"id": ["d1"]}, {"id": ["d2"]}]]
     logged = {"write_records": [row], "write_record_salt": "s"}
-    assert _restored_records([w], [logged]) == "s"
-    assert w.record == [{"id": frozenset({"d1"})}, {"id": frozenset({"d2"})}]
+    assert _restored_records([w], [logged], "t") == "s"
+    key = _key_digest("s", "id")  # the plain key a later WAL never logs
+    assert w.record == [[{key: frozenset({"d1"})}, {key: frozenset({"d2"})}]]
 
 
 # -- 2: a shortened label proves a write only when it is that one's alone ----
@@ -268,8 +269,8 @@ def test_r71_a_partial_read_back_keeps_a_known_id(third: str, verified: bool) ->
     tr._v3.mark_read_back(state, "Ref: Beta | Mode: Active")
     (mode,) = [w for w in tr._v3.ep(state).writes if w.value == "Active"]
     salt = tr._v3.ep(state).record_salt
-    assert [c.get("id") for c in mode.record] == [
-        frozenset({_identity_digest(salt, "id", "A")})
+    assert [[c.get(_key_digest(salt, "id")) for c in v] for v in mode.record] == [
+        [frozenset({_identity_digest(salt, "id", "A")})]
     ]
     tr._v3.mark_read_back(state, f"ID: {third} | Ref: Beta | Zone: Copper7")
     writes = [w for w in tr._v3.ep(state).writes if not w.superseded]

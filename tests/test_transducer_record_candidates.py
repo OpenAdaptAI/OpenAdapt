@@ -35,6 +35,7 @@ from openadapt.simplex_transducer import (
     WriteAheadSagaLog,
 )
 from openadapt.transducer_fields import json_records, record_ids
+from openadapt.transducer_v3_runtime import _key_digest
 from openadapt.transducer_write_intents import compile_write_obligations
 
 MODE_ZONE = R69_MODE_ZONE.format(mode="Active", zone="Copper7")
@@ -154,8 +155,10 @@ def test_r72_a_partial_read_back_joins_each_candidate() -> None:
     tr._v3.mark_read_back(state, PAIRS.replace('"Beta"', '"Beta","Mode":"Active"'))
     tr._v3.mark_read_back(state, "Ref: Beta | Mode: Active")
     (mode,) = [w for w in tr._v3.ep(state).writes if w.value == "Active"]
-    assert len(mode.record) == 2
-    assert all({"id", "key", "ref"} <= set(c) for c in mode.record)
+    salt = tr._v3.ep(state).record_salt
+    keys = {_key_digest(salt, k) for k in ("id", "key", "ref")}
+    ((one, two),) = mode.record  # one view of both rows, joined by the second
+    assert keys <= set(one) and keys <= set(two)
     tr._v3.mark_read_back(state, '{"ID":"A","Key":"Y","Ref":"Beta","Zone":"Copper7"}')
     (zone,) = [w for w in tr._v3.ep(state).writes if w.value == "Copper7"]
     assert not zone.read_back
