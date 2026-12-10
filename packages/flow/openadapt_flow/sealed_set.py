@@ -477,8 +477,22 @@ def _canonical(files: dict[str, dict[str, str]]) -> bytes:
     return json.dumps(files, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    """Replace ``path`` with ``data`` (ciphertext or structural only)."""
+def _atomic_write(path: Path, data: bytes, *, dir_fd: Optional[int] = None) -> None:
+    """Replace ``path`` with ``data`` (ciphertext or structural only). With
+    ``dir_fd`` (an open handle on ``path``'s directory) by its name in that
+    directory alone: a directory put at ``path``'s parent meanwhile is never
+    written into."""
+    if dir_fd is not None:
+        staged = f".{path.name}.{secrets.token_hex(6)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            with os.fdopen(os.open(staged, flags, 0o666, dir_fd=dir_fd), "wb") as fh:
+                fh.write(data)
+            os.replace(staged, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(staged, dir_fd=dir_fd)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     try:
@@ -581,16 +595,20 @@ def _recover_leftovers(
                 if _sha256(_read_entry(live)) == entry["sha256"]:
                     os.unlink(root / rel)  # committed: the spare is stale
                     continue
-            if entry is None and _read_entry(root / rel) == _NEW_ENTRY:
-                with suppress(FileNotFoundError):
-                    os.unlink(live)  # never indexed: the insertion is undone
-                os.unlink(root / rel)
-                continue
-            if (
-                entry is not None
-                and _sha256(_read_entry(root / rel)) == entry["sha256"]
-            ):
+            kept = _read_entry(root / rel)
+            if entry is not None and _sha256(kept) == entry["sha256"]:
                 os.replace(root / rel, live)  # the index never moved on
+                continue
+            if kept == _NEW_ENTRY or (
+                _NEW_ENTRY.startswith(kept) and not os.path.lexists(live)
+            ):
+                # A new-entry marker (or one cut off before its bytes, an
+                # older writer's, beside no file): the insertion never
+                # reached the index, even of a name an older index listed
+                # and that was removed since. It is undone.
+                with suppress(FileNotFoundError):
+                    os.unlink(live)
+                os.unlink(root / rel)
                 continue
             raise SealedSetError(
                 f"{root} holds {rel}, left by an interrupted write, that its "
@@ -617,19 +635,24 @@ def _keep_spare(original: Path, spare: Path) -> None:
 
 
 def _write_new_private(path: Path, data: bytes) -> None:
-    """Make ``path`` exclusively, owner-only, holding ``data``, fsynced."""
-    descriptor = _create_private(os.fspath(path), None)
+    """Make ``path`` owner-only, holding ``data``, whole or not at all: the
+    bytes go into a staging file made exclusively (which recovery
+    removes, :data:`_STAGED`), fsynced, and only then take the name, so a process cut
+    off at any byte never leaves a partial marker or spare."""
+    staged = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    descriptor = _create_private(os.fspath(staged), None)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(descriptor, view) :]
-        os.fsync(descriptor)
-    except BaseException:
-        os.close(descriptor)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(descriptor, view) :]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(staged, path)
+    finally:
         with suppress(FileNotFoundError):
-            os.unlink(path)
-        raise
-    os.close(descriptor)
+            os.unlink(staged)
 
 
 def _require_root(root: Path, identity: Optional[tuple[int, int]]) -> None:
@@ -646,6 +669,38 @@ def _require_root(root: Path, identity: Optional[tuple[int, int]]) -> None:
 
 
 # -- header ------------------------------------------------------------------
+
+
+@contextmanager
+def _pinned_root(
+    root: Path, identity: Optional[tuple[int, int]]
+) -> Iterator[Optional[int]]:
+    """A handle on the directory ``root`` (POSIX), opened without following
+    a link and checked to be the directory whose device and inode are
+    ``identity`` (:class:`SealedSetReplaced` otherwise), for writing into it
+    by name in it alone: a directory renamed away and replaced at ``root``
+    after this check is never written into. None when unbound, or where
+    there are no directory handles (``root`` is then checked by name,
+    :func:`_require_root`)."""
+    if identity is None:
+        yield None
+        return
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        _require_root(root, identity)
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        handle = os.open(root, flags)
+    except OSError as exc:
+        raise SealedSetReplaced(f"{root} is gone: {exc}") from exc
+    try:
+        found = os.fstat(handle)
+        if (found.st_dev, found.st_ino) != identity:
+            raise SealedSetReplaced(f"{root} is no longer the directory written to")
+        yield handle
+    finally:
+        os.close(handle)
 
 
 def is_sealed(root: Path | str) -> bool:
@@ -1448,11 +1503,15 @@ class SealedSetWriter:
         self._hashes.update(hashes)
         return True
 
-    def _write_header(self) -> None:
+    def _write_header(self, root_identity: Optional[tuple[int, int]] = None) -> None:
+        """Write the header; with ``root_identity`` through a handle on the
+        set's directory checked to be that directory (:func:`_pinned_root`),
+        never by its name again."""
         if isinstance(self._key, V3Key):
             self._key.stamp(self._header)
         raw = json.dumps(self._header, indent=2, sort_keys=True).encode("utf-8")
-        _atomic_write(self.root / HEADER, raw)
+        with _pinned_root(self.root, root_identity) as handle:
+            _atomic_write(self.root / HEADER, raw, dir_fd=handle)
         self._header_revision = _sha256(raw)
 
     @contextmanager
@@ -1610,6 +1669,10 @@ class SealedSetWriter:
                 )
                 settled = True
                 return digest
+            except SealedSetReplaced:
+                # The set's directory is another by now: nothing at its name
+                # is touched; the run's own next open recovers the spare.
+                raise
             except BaseException:
                 published = self._index_published(revision)
                 if published is None:
@@ -1756,8 +1819,8 @@ class SealedSetWriter:
     ) -> str:
         """:meth:`finalize` inside the mutation lock. ``transient`` names the
         files this writer itself keeps for a rollback (:meth:`commit`), never
-        part of the set; ``root_identity`` is checked right before the index
-        is written (:func:`_require_root`)."""
+        part of the set; the index is written only into the directory whose
+        device and inode are ``root_identity`` (:func:`_pinned_root`)."""
         if adopt_external:
             self._adopt_external()
         expected = {_physical(rel, c): rel for rel, c in self._codecs.items()}
@@ -1795,8 +1858,7 @@ class SealedSetWriter:
         self._header["set_digest"] = digest
         if self._new and isinstance(self._key, V3Key) and self.kind != "bundle":
             self._close_bucket()
-        _require_root(self.root, root_identity)
-        self._write_header()
+        self._write_header(root_identity)
         # A later finalize on this writer keeps what this one published.
         self._indexed = frozenset(indexed)
         return digest

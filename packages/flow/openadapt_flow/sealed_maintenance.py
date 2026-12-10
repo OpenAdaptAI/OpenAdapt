@@ -94,23 +94,39 @@ def lock_root() -> Path:
     return root
 
 
-#: The mutation locks this thread holds: canonical root -> [depth, the
-#: device and inode pinned].
+#: The mutation locks this thread holds: (process, the root's device and
+#: inode) -> [depth, the device and inode pinned]. Keyed by the directory
+#: itself, so another spelling of it (another case on a case-insensitive
+#: disk) is the same hold, and by process, so a child forked inside a hold
+#: never takes its parent's for its own.
 _HELD = threading.local()
+
+
+def _hold_key(root: Path) -> tuple[object, ...]:
+    """Who holds ``root``'s lock in this thread: this process and the
+    directory's device and inode (its path where it can't be looked at)."""
+    try:
+        found = os.lstat(root)
+    except OSError:
+        return (os.getpid(), os.fspath(root))
+    return (os.getpid(), found.st_dev, found.st_ino)
 
 
 @contextmanager
 def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
     """Kernel-released, no-follow lock; a stale lock file is not ownership.
 
-    Reentrant in one thread for one canonical root: a hold taken inside
-    another (rotation or retention opening the set, which recovers an
-    interrupted write under this lock) checks the root is still the
-    directory pinned (``source_directory_replaced``) and never waits on
-    its own lock; the outermost hold alone releases it."""
+    Reentrant in one thread of one process for one root directory (its
+    device and inode, whatever the spelling): a hold taken inside another
+    (rotation or retention opening the set, which recovers an interrupted
+    write under this lock) checks the root is still the directory pinned
+    (``source_directory_replaced``) and never waits on its own lock; the
+    outermost hold alone releases it. A child forked inside a hold waits
+    for the lock like any other process."""
     root = Path(os.path.normcase(os.path.realpath(root)))
-    held: dict[Path, list[Any]] = _HELD.__dict__.setdefault("roots", {})
-    entry = held.get(root)
+    held: dict[tuple[object, ...], list[Any]] = _HELD.__dict__.setdefault("roots", {})
+    key = _hold_key(root)
+    entry = held.get(key)
     if entry is not None:
         _same_directory(root, entry[1])
         entry[0] += 1
@@ -122,11 +138,11 @@ def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
         return
     with named_lock(os.fsencode(root), wait_s=wait_s) as deadline:
         with _root_directory_lock(root, deadline) as identity:
-            held[root] = [1, identity]
+            held[key] = [1, identity]
             try:
                 yield
             finally:
-                del held[root]
+                del held[key]
 
 
 def _same_directory(root: Path, identity: object) -> None:

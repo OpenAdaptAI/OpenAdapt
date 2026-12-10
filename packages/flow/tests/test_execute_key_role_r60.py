@@ -89,12 +89,12 @@ def _index_fails(monkeypatch: pytest.MonkeyPatch, nth: int) -> list[int]:
     real = sealed_set._atomic_write
     seen = [0]
 
-    def write(path: Path, data: bytes) -> None:
+    def write(path: Path, data: bytes, **kw: Any) -> None:
         if path.name == sealed_set.HEADER:
             seen[0] += 1
             if seen[0] == nth:
                 raise OSError(errno.ENOSPC, "No space left on device", str(path))
-        real(path, data)
+        real(path, data, **kw)
 
     monkeypatch.setattr(sealed_set, "_atomic_write", write)
     return seen

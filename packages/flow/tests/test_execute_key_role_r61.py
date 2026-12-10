@@ -62,10 +62,10 @@ _CRASH = textwrap.dedent(
     root, when = Path(sys.argv[1]), sys.argv[2]
     real = sealed_set._atomic_write
 
-    def write(path, data):
+    def write(path, data, **kw):
         if path.name == sealed_set.HEADER and when == "before":
             os._exit(61)
-        real(path, data)
+        real(path, data, **kw)
         if path.name == sealed_set.HEADER and when == "after":
             os._exit(61)
 

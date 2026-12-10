@@ -997,16 +997,22 @@ def publish_file(
     if held_sealed(path.parent):
         entry = _held_at(path.parent)
         identity = entry[5] if entry is not None else None
+        root_identity, check = _sealed_pins(
+            path,
+            identity if isinstance(identity, tuple) else None,
+            handle,
+            before_replace,
+        )
         # Never plaintext; the checks run inside the set's mutation lock.
         try:
             return sealed_set.write_bytes(
                 path,
                 data,
                 sealed_only=True,
-                before_replace=before_replace,
+                before_replace=check,
                 overwrite=overwrite,
                 expected=expected,
-                root_identity=identity if isinstance(identity, tuple) else None,
+                root_identity=root_identity,
             )
         except sealed_set.SealedSetReplaced as exc:
             raise ReceiptRecordError("run_replaced", str(exc)) from exc
@@ -1022,6 +1028,40 @@ def publish_file(
         before_replace=before_replace,
         exchange=exchange,
     )
+
+
+def _sealed_pins(
+    path: Path,
+    identity: Optional[tuple[int, int]],
+    handle: Optional[int],
+    before: Optional[Callable[[], None]],
+) -> tuple[Optional[tuple[int, int]], Optional[Callable[[], None]]]:
+    """The identity the sealed set holding ``path`` is checked against, and
+    the check to run in its writer's hold, for a run (``path.parent``)
+    pinned with ``identity``: the run's when the run is the set's own
+    directory; when the run lies inside the set (a bundle's qualification
+    report), the set's directory's own identity, and the run is checked
+    against its pin now and again in the hold (``run_replaced``)."""
+    from openadapt_flow import sealed_set
+
+    if identity is None:
+        return None, before
+    root, rel = sealed_set._locate(path)
+    if root is None or "/" not in rel:
+        return identity, before
+    run = path.parent
+    _check_pinned(run, handle, identity)
+    try:
+        found = os.lstat(root)
+    except OSError as exc:
+        raise ReceiptRecordError("run_replaced", f"{root} is gone: {exc}") from exc
+
+    def check() -> None:
+        _check_pinned(run, handle, identity)
+        if before is not None:
+            before()
+
+    return (found.st_dev, found.st_ino), check
 
 
 def rename_in_run(run: Path, source: str, target: str) -> None:

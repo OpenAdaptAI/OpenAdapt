@@ -20,6 +20,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -116,10 +117,10 @@ _CRASH = textwrap.dedent(
     root, rel, key = Path(sys.argv[1]), sys.argv[2], sys.argv[3] or None
     real = sealed_set._atomic_write
 
-    def write(path, data):
+    def write(path, data, **kw):
         if path.name == sealed_set.HEADER:
             os._exit(62)
-        real(path, data)
+        real(path, data, **kw)
 
     sealed_set._atomic_write = write
     sealed_set.write_bytes(root / rel, b'{"uncommitted": true}', key=key)
@@ -171,10 +172,10 @@ def test_a_rollback_that_cant_rename_keeps_its_spare(tmp_path, encrypted, monkey
     original = sealed_set.read_bytes(run / "report.json")
     real_write, real_replace = sealed_set._atomic_write, os.replace
 
-    def write(path: Path, data: bytes) -> None:
+    def write(path: Path, data: bytes, **kw: Any) -> None:
         if path.name == sealed_set.HEADER:
             raise OSError(errno.ENOSPC, "No space left on device", str(path))
-        real_write(path, data)
+        real_write(path, data, **kw)
 
     def replace(src, dst, **kwargs):  # type: ignore[no-untyped-def]
         if os.fspath(src).endswith(".rollback"):
@@ -200,8 +201,8 @@ def test_an_interrupt_after_the_index_keeps_the_new_file(
     run = _encrypted_run(tmp_path, "run")
     real_write = sealed_set._atomic_write
 
-    def write(path: Path, data: bytes) -> None:
-        real_write(path, data)
+    def write(path: Path, data: bytes, **kw: Any) -> None:
+        real_write(path, data, **kw)
         if path.name == sealed_set.HEADER:
             raise KeyboardInterrupt
 

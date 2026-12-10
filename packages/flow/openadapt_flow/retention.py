@@ -154,6 +154,19 @@ def _tree(root: Path) -> dict[str, os.stat_result]:
     return files
 
 
+def _has_header(root: Path) -> bool:
+    """Whether ``root`` holds a sealed-set header (a regular file, never
+    followed), looked at alone: the whole tree is inventoried only once the
+    set is opened, which recovers a write cut off in it (a hard-linked spare
+    :func:`_tree` would refuse)."""
+    try:
+        return stat.S_ISREG((root / sealed_set.HEADER).lstat().st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RetentionError("source_unreadable") from exc
+
+
 def _snapshot(root: Path, relative: str, prior: os.stat_result) -> RetentionTarget:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -206,7 +219,7 @@ def plan_retention(
     current = now.astimezone(timezone.utc)
     root = _root(run_dir)
     source_info = root.stat()
-    if sealed_set.HEADER not in _tree(root):
+    if not _has_header(root):
         raise RetentionError("encrypted_run_required")
     try:
         if sealed_set.read_header(root).get("version") == sealed_set.ENVELOPE_VERSION:

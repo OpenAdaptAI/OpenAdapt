@@ -184,7 +184,10 @@ def _attach_receipt_locked(
             "execution_mismatch", "report already bound to another execution"
         )
     backup = report_path.with_name("report.pre-seal.json")
-    kept = _keep_once(backup, raw, first=previous is None)
+    # A report that already holds a receipt is no pre-seal original: its
+    # backup must be the one the first attach kept.
+    first = previous is None and "execute_receipt" not in report
+    kept = _keep_once(backup, raw, first=first)
     report["cloud_execution_id"] = execution_id
     report["execute_receipt"] = dict(receipt)
     from openadapt_flow.receipt_record import publish_file
@@ -230,11 +233,20 @@ def _keep_once(path: Path, data: bytes, *, first: bool = True) -> _Kept:
     regular file (a link, FIFO or directory, which a backup restored
     meanwhile could replace), a file with another name (a hard link), one of
     mode ``000`` or that can't be read refuses (``backup_unreadable``), left
-    untouched. On a later attach the first one's backup is kept (an empty
-    one, which holds no report, is replaced)."""
+    untouched. On a later attach (``data`` already holds a receipt) the
+    first one's backup is kept; none there, or an empty one, refuses
+    (``backup_unreadable``): an attached report is never kept as the
+    pre-seal original."""
     from openadapt_flow.receipt_record import held_sealed, publish_file
 
-    if publish_file(path, data, overwrite=False):
+    if not first:
+        existing = _existing_backup(path)
+        if not existing:
+            raise CloudSealError(
+                "backup_unreadable",
+                f"report.json is already attached and {path.name} holds no report",
+            )
+    elif publish_file(path, data, overwrite=False):
         return _kept(path, data)
     if not held_sealed(path.parent):
         return _keep_plaintext(path, data, first=first)
@@ -405,15 +417,16 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
 
         def displaced(name: str, handle: Optional[int]) -> None:
             # The file the swap took from the backup's name: the one opened,
-            # unchanged but for the rename's change time, its only name.
+            # unchanged but for the rename's change time (its mode too: one
+            # made mode 000 meanwhile is put back), its only name.
             try:
                 old = os.stat(name, dir_fd=handle, follow_symlinks=False)
                 opened = os.fstat(descriptor)
                 same = (
                     os.path.samestat(old, opened)
                     and os.path.samestat(old, found)
-                    and (old.st_size, old.st_mtime_ns)
-                    == (found.st_size, found.st_mtime_ns)
+                    and (old.st_size, old.st_mtime_ns, stat.S_IMODE(old.st_mode))
+                    == (found.st_size, found.st_mtime_ns, stat.S_IMODE(found.st_mode))
                     and old.st_nlink == 1
                     and _read_from_start(descriptor) == existing
                 )
@@ -424,7 +437,14 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
                     "backup_unreadable", f"{path.name} was restored while repaired"
                 )
 
-        publish_file(path, data, before_replace=still_sole, exchange=displaced)
+        # Windows has no swap, and its handle is let go before the rename:
+        # ``still_sole`` there is the last check.
+        publish_file(
+            path,
+            data,
+            before_replace=still_sole,
+            exchange=None if _windows() else displaced,
+        )
         if open_fd and os.fstat(descriptor).st_nlink != 0:
             raise CloudSealError(
                 "backup_unreadable", f"{path.name} was linked while it was repaired"

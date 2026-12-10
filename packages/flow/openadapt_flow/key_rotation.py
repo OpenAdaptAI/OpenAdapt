@@ -17,7 +17,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from openadapt_flow import crypto, sealed_set
-from openadapt_flow.retention import RetentionTarget, _root, _snapshot, _tree
+from openadapt_flow.retention import (
+    RetentionTarget,
+    _has_header,
+    _root,
+    _snapshot,
+    _tree,
+)
 from openadapt_flow.sealed_maintenance import durable_replace, mutation_lock
 
 
@@ -58,7 +64,7 @@ def _explicit(key: str) -> None:
 def _verified(
     root: Path, key: str
 ) -> tuple[sealed_set.SealedSet, tuple[RetentionTarget, ...], RetentionTarget]:
-    if sealed_set.HEADER not in _tree(root):
+    if not _has_header(root):
         raise RotationError("sealed_set_required")
     # Opened first: a write cut off in the set is recovered (under its
     # mutation lock, reentrant for a commit that holds it) before the

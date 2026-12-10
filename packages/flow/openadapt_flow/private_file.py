@@ -540,8 +540,11 @@ def write_private_atomically(
     file the swap displaced: when
     it raises, the two are swapped back (the displaced file at its name
     again, losslessly) and it propagates; else the displaced file is
-    removed. Where no swap is supported it falls back to ``os.replace``
-    (``before_replace`` is then the last check)."""
+    removed; when the swap back fails the displaced file stays at the
+    temporary name, never removed. Where no swap is supported
+    ``before_replace`` runs again, the file at the name keeps a second name
+    while the bytes replace it, and ``exchange`` checks it there, as after
+    a swap (:func:`_swap_in`)."""
     if dir_fd is not None and os.open not in os.supports_dir_fd:
         dir_fd = None
     base = Path(".") if dir_fd is not None else Path(directory)
@@ -549,6 +552,7 @@ def write_private_atomically(
     final = os.fspath(base / name)
     descriptor = _create_private(temporary, dir_fd)
     published = False
+    kept: list[str] = []  # names holding a displaced file not yet back
     try:
         with os.fdopen(descriptor, "wb") as handle:
             if os.name == "posix":
@@ -561,8 +565,9 @@ def write_private_atomically(
         if before_replace is not None:
             before_replace()
         if overwrite and exchange is not None:
-            published = _exchange(temporary, final, dir_fd, exchange)
-        if overwrite and not published:
+            _swap_in(temporary, final, dir_fd, before_replace, exchange, kept)
+            published = True
+        elif overwrite:
             os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             published = True
         else:
@@ -582,34 +587,74 @@ def write_private_atomically(
                 except FileExistsError:
                     pass
     finally:
-        if not published or not overwrite or exchange is not None:
+        if temporary not in kept and (
+            not published or not overwrite or exchange is not None
+        ):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=dir_fd)
     _fsync_directory(directory, dir_fd)
     return published
 
 
-def _exchange(
+def _swap_in(
     temporary: str,
     final: str,
     dir_fd: int | None,
+    recheck: Optional[Callable[[], None]],
     check: Callable[[str, int | None], None],
-) -> bool:
-    """Swap ``temporary`` into ``final`` and run ``check`` on the file it
-    displaced (now at ``temporary``); swap back when ``check`` raises.
-    False where no swap is supported (nothing changed)."""
+    kept: list[str],
+) -> None:
+    """Put ``temporary`` at ``final`` and run ``check`` on the file it
+    displaced, put back at ``final`` when ``check`` raises. By an atomic
+    swap where there is one; elsewhere ``recheck`` runs again, the file at
+    ``final`` keeps a second name (a hard link), ``temporary`` replaces it
+    and ``check`` is given that second name. The displaced file is removed
+    only once ``check`` passes; one that can't be put back stays on disk
+    under the name it holds (listed in ``kept``), never removed."""
     try:
         rename_exchange(temporary, final, dir_fd=dir_fd)
+        displaced = temporary
     except OSError as exc:
-        if exc.errno in NO_EXCHANGE:
-            return False
-        raise
+        if exc.errno not in NO_EXCHANGE:
+            raise
+        displaced = _replace_keeping(temporary, final, dir_fd, recheck)
+    kept.append(displaced)
     try:
-        check(temporary, dir_fd)
+        check(displaced, dir_fd)
     except BaseException:
-        rename_exchange(temporary, final, dir_fd=dir_fd)
+        if displaced == temporary:
+            rename_exchange(temporary, final, dir_fd=dir_fd)
+        else:
+            os.replace(displaced, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        kept.remove(displaced)
         raise
-    return True
+    kept.remove(displaced)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(displaced, dir_fd=dir_fd)
+
+
+def _replace_keeping(
+    temporary: str,
+    final: str,
+    dir_fd: int | None,
+    recheck: Optional[Callable[[], None]],
+) -> str:
+    """Where no swap is supported: run ``recheck`` again, keep the file at
+    ``final`` under a second name, then replace ``final`` with
+    ``temporary``; gives that second name. A file system without hard links
+    refuses (``OSError``) rather than replace a file it can't check."""
+    if recheck is not None:
+        recheck()
+    spare = f"{temporary.removesuffix('.tmp')}.displaced.tmp"
+    follow = {} if _windows() else {"follow_symlinks": False}
+    os.link(final, spare, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, **follow)
+    try:
+        os.replace(temporary, final, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(spare, dir_fd=dir_fd)
+        raise
+    return spare
 
 
 def _fsync_directory(directory: Path, dir_fd: int | None) -> None:
