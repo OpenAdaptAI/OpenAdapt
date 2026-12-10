@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import heapq
 import inspect
 import json
 import re
@@ -1003,6 +1004,8 @@ def _values_equal_or_same_date(expected: str, observed: str, label: str = "") ->
 def _value_is(shown: str, value: str, label: str = "") -> bool:
     """``shown``, a field's whole value, is ``value``, perhaps ending a
     sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
+    if isinstance(shown, _RestoredDigest) or isinstance(value, _RestoredDigest):
+        return False  # a marker a restart restored is no value (fail closed)
     if _unit_case_differs(shown, value):
         return False  # ``5 mg`` is not ``5 Mg``, though the text compares in any case
     if not shows_whole_uri(value, shown):
@@ -1119,21 +1122,28 @@ _TEXT = "\x00text"
 _CONTRADICTED = "\x00contradicted"
 
 
-class _RestoredDigest(str):
+class _RestoredDigest:
     """A field's value a restart restored from the WAL: the salted digest it
-    logged (:func:`_echo_digest`), ``""`` when it logged none, read as
-    :data:`_CONTRADICTED` (with the digest), which no write's value is.
-    Told apart by its type, never by what its text starts with, so every
-    value a screen shows is digested, whatever it reads (``\x00contradicted:x``
-    too), and only a restored one keeps its digest as logged."""
+    logged (:func:`_echo_digest`), ``""`` when it logged none. No ``str``,
+    so it equals no value a screen shows nor any a write asks for (``\x00
+    contradicted`` too: :func:`_value_is`), only another restored with the
+    same digest; told apart by its type, never by its text, so every value
+    a screen shows is digested, whatever it reads, and only a restored one
+    keeps its digest as logged."""
 
-    digest: str
+    __slots__ = ("digest",)
 
-    def __new__(cls, digest: str = "") -> _RestoredDigest:
-        marker = f"{_CONTRADICTED}:{digest}" if digest else _CONTRADICTED
-        self = super().__new__(cls, marker)
+    def __init__(self, digest: str = "") -> None:
         self.digest = digest
-        return self
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _RestoredDigest) and other.digest == self.digest
+
+    def __hash__(self) -> int:
+        return hash((_RestoredDigest, self.digest))
+
+    def __repr__(self) -> str:
+        return f"_RestoredDigest({self.digest!r})"
 
     def __reduce__(self) -> tuple[Any, tuple[str]]:
         return (type(self), (self.digest,))
@@ -1512,6 +1522,12 @@ def _said(v: str) -> bool:
     """``v`` says something: more than spaces and the period a sentence may
     end with (``.``), as :func:`_echoes` and :func:`_echo_digest` read it."""
     return bool(_squash(v).rstrip("."))
+
+
+#: The longest run of periods (``...``) whose digest an older WAL logged is
+#: read as the digest of nothing on restore (:func:`_said`): R79's parent
+#: digested such a value as it did any other.
+_PERIODS = 64
 
 
 def _echo_digest(ep: V3EpisodeState, label: str, place: str, v: str, view: int) -> str:
@@ -2198,7 +2214,7 @@ def _jointly(
     assert base is not None
     left = sorted(
         (
-            [c for c in memo.index(view).partners(base) if _meet(base, c) is not None]
+            [c for c in memo.index(view).each(base) if _meet(base, c) is not None]
             for view in many.values()
         ),
         key=len,
@@ -2216,7 +2232,7 @@ def _jointly(
     # candidate of the first view queued before one is tried further.
     steps = 0
     stack: list[tuple[_Ids, Iterator[Mapping[str, frozenset[str]]]]] = [
-        (base, iter(index[0].partners(base)))
+        (base, index[0].each(base))
     ]
     while stack:
         merged, todo = stack[-1]
@@ -2232,7 +2248,7 @@ def _jointly(
             continue
         if len(stack) == len(left):
             return True
-        stack.append((both, iter(index[len(stack)].partners(both))))
+        stack.append((both, index[len(stack)].each(both)))
     return False
 
 
@@ -2278,14 +2294,23 @@ class _Index:
 
     def partners(
         self, ids: Mapping[str, frozenset[str]]
-    ) -> Sequence[Mapping[str, frozenset[str]]]:
+    ) -> list[Mapping[str, frozenset[str]]]:
+        """Every candidate :meth:`each` yields, as a list."""
+        return list(self.each(ids))
+
+    def each(
+        self, ids: Mapping[str, frozenset[str]]
+    ) -> Iterator[Mapping[str, frozenset[str]]]:
         """The candidates ``ids`` may be met with (:func:`_meet`): those
         holding one of its values of the key it shows that holds the fewest
         of them, with those showing no value of that key, each once, in view
         order; every one when it shows none. How many a key holds is counted
         from its look-ups, never by reading the candidates, so a key every
         candidate shares (``ref``) costs no more than one each candidate
-        holds alone."""
+        holds alone. Yielded one by one, never gathered first: a reader that
+        stops at the first it meets (:func:`_disprove`) reads one, so many
+        records each meeting the first of many candidates are judged in time
+        linear in them."""
         best: tuple[int, str, int] | None = None
         # The record's own keys alone, never every key the view holds: a view
         # whose rows each name themselves by another key costs no more.
@@ -2298,18 +2323,27 @@ class _Index:
             if best is None or n < best[0]:
                 best = (n, k, lacking)
         if best is None:
-            return self.view
+            yield from self.view
+            return
         _n, k, lacking = best
         by = self.by[k]
-        at = {i for x in ids[k] for i in by.get(x, ())}
         if lacking > len(self.shown[k]):
             # Most candidates lack it: every one but those holding another
             # value of it, read in view order, never kept.
+            at = {i for x in ids[k] for i in by.get(x, ())}
             shown = self.shown[k]
-            return [c for i, c in enumerate(self.view) if i in at or i not in shown]
+            yield from (c for i, c in enumerate(self.view) if i in at or i not in shown)
+            return
+        # Each look-up's places are in view order already: merged as read,
+        # each once.
+        runs = [by.get(x, []) for x in ids[k]]
         if lacking:
-            at.update(self.missing(k))
-        return [self.view[i] for i in sorted(at)]
+            runs.append(self.missing(k))
+        last = -1
+        for i in heapq.merge(*runs):
+            if i != last:
+                last = i
+                yield self.view[i]
 
 
 class _Views:
@@ -2424,7 +2458,7 @@ def _met(
     budget = _JOINT_STEPS + len(one) + len(other)
     out: dict[tuple[Any, ...], _Ids] = {}
     for c in one:
-        for d in index.partners(c):
+        for d in index.each(c):
             budget -= 1
             if budget < 0:
                 return None
@@ -2465,7 +2499,7 @@ def _disprove(
     # records shown are judged in time linear in them, never every pair.
     index = _Index(gone)
     views = [
-        [c for c in view if all(_meet(c, g) is None for g in index.partners(c))]
+        [c for c in view if all(_meet(c, g) is None for g in index.each(c))]
         for view in w.record
     ]
     w.record = [] if any(not view for view in views) else views
@@ -2541,21 +2575,18 @@ def _restored_records(
     shaped as one (:func:`_is_hex`: redacted, cut short) compares as none
     this run computes, so the write it was logged for is contradicted, its
     views none, until a screen shows it again (fail closed), and that salt
-    is never this run's."""
-    logged_salt = next(
-        (
-            x
-            for x in (m.get("write_record_salt") for m in summaries)
-            if isinstance(x, str) and x
-        ),
-        None,
-    )
-    broken_salt = logged_salt is not None and not _is_hex(logged_salt, 32)
+    is never this run's: a salt logged as no salt (``""``, ``null``,
+    ``17``) too, never read as none logged, and a candidate's digests
+    logged as none (``null``, ``[]``, ``"invalid"``), never read as a
+    candidate left out."""
+    shown = [m["write_record_salt"] for m in summaries if "write_record_salt" in m]
+    broken_salt = any(not _is_hex(x, 32) for x in shown)
+    logged_salt = next((x for x in shown if _is_hex(x, 32)), None)
     salt = logged_salt or salt
     logged: dict[tuple[str, ...], list[list[_Ids]] | None] = {}
     for summary in summaries:
         own = summary.get("write_record_salt")
-        if own is not None and own != logged_salt:
+        if not broken_salt and own is not None and own != logged_salt:
             continue
         rows = summary.get("write_records")
         for row in rows if isinstance(rows, list) else []:
@@ -2584,27 +2615,31 @@ def _restored_records(
 
 def _digests_well_formed(payload: Any) -> bool:
     """Every digest a WAL row's views hold (:func:`_logged_views`) is one
-    (:func:`_is_hex`): each key and value of a list of views, each value of
-    an older WAL's one list of candidates; an older one's plain map holds
-    none."""
+    (:func:`_is_hex`), and every candidate is shaped as one: a list of
+    views, each a list of candidates, each key a digest with a list of one
+    digest or more (``{}`` a record showing no identity); an older WAL's one
+    list of candidates, each value a list of one digest or more under a
+    plain key. An older one's plain map holds none. A candidate whose
+    digests are none (``null``, ``[]``, ``"invalid"``) is not shaped as one,
+    never read as one left out."""
+
+    def digests(v: Any) -> bool:
+        return isinstance(v, list) and bool(v) and all(_is_hex(x, 64) for x in v)
+
+    if isinstance(payload, Mapping):
+        return all(isinstance(v, list) and v for v in payload.values())
     if not isinstance(payload, list):
-        return True
-    if all(isinstance(c, Mapping) for c in payload):
-        return all(
-            _is_hex(x, 64)
-            for c in payload
-            for v in c.values()
-            if isinstance(v, list)
-            for x in v
-        )
+        return False
+    if payload and all(isinstance(c, Mapping) for c in payload):
+        return all(digests(v) for c in payload for v in c.values())
     return all(
-        _is_hex(k, 64) and all(_is_hex(x, 64) for x in v)
+        isinstance(view, list)
+        and all(
+            isinstance(c, Mapping)
+            and all(_is_hex(k, 64) and digests(v) for k, v in c.items())
+            for c in view
+        )
         for view in payload
-        if isinstance(view, list)
-        for c in view
-        if isinstance(c, Mapping)
-        for k, v in c.items()
-        if isinstance(v, list)
     )
 
 
@@ -5070,8 +5105,9 @@ class TransducerV3Hooks:
         # (:func:`_echoes`); a WAL that logged none restores one marker for
         # each place, which echoes no other (fail closed).
         digests: dict[tuple[str, str], list[tuple[str, int]]] = {}
-        # What R77 logged for an empty value: the salted digest of ``""``,
-        # under a salt this WAL logged (:func:`_echo_digest` now logs
+        # What R77 logged for an empty value, and R79's parent for a value
+        # saying nothing (:func:`_said`: ``.``, ``..``): the salted digest
+        # of it, under a salt this WAL logged (:func:`_echo_digest` now logs
         # ``""``), which names no value either.
         salts = {ep.record_salt} | {
             rec.action_summary["write_record_salt"]
@@ -5079,7 +5115,11 @@ class TransducerV3Hooks:
             if isinstance(rec.action_summary, Mapping)
             and isinstance(rec.action_summary.get("write_record_salt"), str)
         }
-        nothing = {_identity_digest(x, _CONTRADICTED, "") for x in salts}
+        nothing = {
+            _identity_digest(x, _CONTRADICTED, "." * k)
+            for x in salts
+            for k in range(_PERIODS + 1)
+        }
         for m in summary.get("contradicted_values") or []:
             if isinstance(m, list) and len(m) == 4 and isinstance(m[2], str):
                 at = (str(m[0]), str(m[1]))

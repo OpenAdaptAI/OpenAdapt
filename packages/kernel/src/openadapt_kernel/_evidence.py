@@ -187,44 +187,92 @@ def _fold(text: str) -> str:
     return "".join(_CASE_PEER.get(low, low) for low in (ch.lower()[0] for ch in text))
 
 
-def _phrase_end(text: str, folded: str, parts: list[str], start: int) -> int:
-    """Where ``parts``, the words of a value (:func:`_fold`), end when they
-    appear in ``text`` (``folded``) from ``start``, any run of spaces
-    between each two, else ``-1``: compared as strings, never compiled as a
-    pattern, so no value is kept in :mod:`re`'s cache."""
-    at = start
-    for k, part in enumerate(parts):
-        if k:
-            gap = at
-            while gap < len(text) and text[gap].isspace():
-                gap += 1
-            if gap == at:
-                return -1
-            at = gap
-        if not folded.startswith(part, at):
-            return -1
-        at += len(part)
-    return at
+#: A run of characters no space is: a token as :meth:`str.split` reads one
+#: (``\s`` is what :meth:`str.isspace` reads, as :func:`_spans` reads a gap).
+_CHUNK = re.compile(r"\S+")
+
+
+def _phrase_spans(text: str, folded: str, parts: list[str]) -> list[tuple[int, int]]:
+    """Where ``parts``, the words of a value (:func:`_fold`), two or more,
+    appear in ``text`` (``folded``) as whole tokens, any run of spaces
+    between each two: the first ending a run of characters no space is
+    (:data:`_CHUNK`) where a token may start, each between them a whole run,
+    the last starting one where a token may end. The runs between are found
+    by one pass over the text's runs (Knuth-Morris-Pratt over each run's
+    number), never compared again from each place one starts, so a value
+    repeating a word (``a a ... a b``) beside a text repeating it is read in
+    time linear in the two, every place found, overlapping or not; compared
+    as strings, never compiled as a pattern, so no value is kept in
+    :mod:`re`'s cache."""
+    runs = [(m.start(), m.end()) for m in _CHUNK.finditer(text)]
+    numbers: dict[str, int] = {}
+    seq = [numbers.setdefault(folded[a:b], len(numbers)) for a, b in runs]
+    middle = [numbers.get(p, -1) for p in parts[1:-1]]
+    if -1 in middle:
+        return []
+    first, last = parts[0], parts[-1]
+    k = len(middle)
+    # Each place the runs between the first word and the last start at.
+    if k:
+        fail = [0] * k
+        j = 0
+        for i in range(1, k):
+            while j and middle[i] != middle[j]:
+                j = fail[j - 1]
+            if middle[i] == middle[j]:
+                j += 1
+            fail[i] = j
+        starts = []
+        j = 0
+        for i, x in enumerate(seq):
+            while j and x != middle[j]:
+                j = fail[j - 1]
+            if x == middle[j]:
+                j += 1
+            if j == k:
+                starts.append(i - k + 1)
+                j = fail[j - 1]
+    else:
+        starts = list(range(1, len(seq)))
+    found: list[tuple[int, int]] = []
+    for at in starts:
+        if at < 1 or at + k >= len(runs):
+            continue
+        a, b = runs[at - 1]
+        start = b - len(first)
+        if start < a or not folded.startswith(first, start):
+            continue
+        if not (_AFTER_NON_WORD.match(text, start) and _left_ok(text, start)):
+            continue
+        tail = runs[at + k][0]
+        end = tail + len(last)
+        if folded.startswith(last, tail) and _right_ok(text, end):
+            found.append((start, end))
+    return found
 
 
 def _spans(value: str, text: str) -> list[tuple[int, int]]:
     """Where ``value`` appears in ``text`` as whole tokens, case ignored as
     :mod:`re` ignores it (``İ`` is ``i``: :func:`_fold`). Only a place a
     token may start at (:data:`_AFTER_NON_WORD`, :func:`_left_ok`) is
-    compared with the value, so a run of letters is read once, never again
-    from each of its characters."""
+    compared with a value of one word, so a run of letters is read once,
+    never again from each of its characters; a value of more is found by
+    one pass over the text's runs (:func:`_phrase_spans`)."""
 
     parts = [_fold(p) for p in value.split()]
     if not parts or not text:
         return []
     folded = _fold(text)
+    if len(parts) > 1:
+        return _phrase_spans(text, folded, parts)
+    (part,) = parts
     found: list[tuple[int, int]] = []
     for m in _AFTER_NON_WORD.finditer(text):
         start = m.start()
-        if not (folded.startswith(parts[0], start) and _left_ok(text, start)):
+        if not (folded.startswith(part, start) and _left_ok(text, start)):
             continue
-        end = _phrase_end(text, folded, parts, start)
-        if end > start and _right_ok(text, end):
+        end = start + len(part)
+        if _right_ok(text, end):
             found.append((start, end))
     return found
 

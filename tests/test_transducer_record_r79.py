@@ -170,7 +170,8 @@ def test_r79_a_digest_not_shaped_as_one_contradicts_its_write() -> None:
 def test_r79_a_logged_digest_passes_any_vault() -> None:
     vault = OpaqueCredentialVault({"pw": "0"})
     digest = rt.LoggedDigest("0a" * 32)
-    out = vault.redact({digest: [digest, "x0"], "k": digest})
+    # The WAL's own rows alone (R80): a caller's digest is redacted.
+    out = vault.redact_values({digest: [digest, "x0"], "k": digest})
     assert out == {digest: [digest, "xvault://pw"], "k": digest}
     assert vault.redact_values([digest, "0"]) == [digest, "vault://pw"]
 
@@ -268,7 +269,8 @@ def test_r79_a_run_of_letters_is_read_once(monkeypatch: pytest.MonkeyPatch) -> N
         assert _scan(monkeypatch, "a" * n, "a" * (2 * n)) == (1, 0)
         assert _scan(monkeypatch, "a" * n, "a" * n) == (1, 1)
     spaced = [_scan(monkeypatch, "a b", " ".join("a" * n))[0] for n in (64, 128, 256)]
-    assert spaced == [64, 128, 256]
+    # One place for each token, never more (R80: each run but the last).
+    assert spaced == [63, 127, 255]
     best = min(
         _timed(lambda: _evidence.occurrences("a" * 2048 + "b", "a" * 4096, kind="text"))
         for _ in range(5)

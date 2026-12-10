@@ -44,7 +44,7 @@ from openadapt.transducer_fields import (
     json_field_leaves,
     json_fields,
     json_nested_fields,
-    json_records,
+    json_record_parts,
     label_fold,
     label_key,
     literal_spans,
@@ -1685,38 +1685,50 @@ def diff_readback_against_obligations(
     writes = [*obligations, *written]
     text = readback_text or ""
     # Of two JSON records or more (:func:`~openadapt.transducer_fields.
-    # json_records`), one alone, with the text no record holds, shows every
-    # value: the identity and each write, never one record's write and
+    # json_record_parts`), one alone, with the text no record holds, shows
+    # every value: the identity and each write, never one record's write and
     # another's (``{"ID": "A01", "Dose": "5"}`` then ``{"ID": "B02", "Mode":
     # "Ready"}``), while what any record shows still stands against it.
-    identities = [o for o in required if o.kind == "record_identity"]
-
-    # Which writes the whole read-back shows under their own label, read
-    # once: each is then proven on a record by that label alone.
-    records = json_records(text)
-    owned = (
-        {id(o) for o in required if o.kind == "write" and _shows_own_label(o, text)}
-        if len(records) > 1
-        else set()
-    )
-
-    def shown(record: str) -> tuple[bool, int]:
-        return all(_value_in_text(o, record, writes) for o in identities), sum(
-            _value_in_text(o, record, writes, id(o) in owned) for o in required
-        )
-
-    own = max(records, key=shown) if len(records) > 1 else text
     # A sub-entity (``Owner`` of ``A01``) is no record beside the one it is
     # of: its own identity (``ID: S02``) never stands against the pin, nor
     # its own field (``Owner``'s ``Mode: Inactive``) against the record's
-    # write (``Mode: Active``). Every value is read against the records the
-    # text shows beside each other alone (:func:`~openadapt.
-    # transducer_fields.without_sub_entities`), as the runtime reads a pin.
-    beside = without_sub_entities(text) if len(records) > 1 else text
+    # write (``Mode: Active``), nor is it ever the record picked, its label
+    # ever the record's own. Every step reads the records the text shows
+    # beside each other alone (:func:`~openadapt.transducer_fields.
+    # without_sub_entities`), as the runtime reads a pin: the record picked,
+    # the labels it owns and every value proved on it.
+    identities = [o for o in required if o.kind == "record_identity"]
+    beside = without_sub_entities(text)
+    records = json_record_parts(beside)
+    many = len(records) > 1
+    # Which writes the read-back shows under their own label, read once:
+    # each is then proven on a record by that label alone.
+    owned = (
+        {id(o) for o in required if o.kind == "write" and _shows_own_label(o, beside)}
+        if many
+        else set()
+    )
+    # What each part shows, read once: the text records share (one string
+    # for all of them) is judged once, never again for each record.
+    proved: dict[tuple[int, int], bool] = {}
+
+    def on(o: CompiledFieldObligation, parts: tuple[str, ...]) -> bool:
+        def one(p: str) -> bool:
+            key = (id(p), id(o))
+            if key not in proved:
+                proved[key] = _value_in_text(o, p, writes, id(o) in owned)
+            return proved[key]
+
+        return any(one(p) for p in parts)
+
+    def shown(parts: tuple[str, ...]) -> tuple[bool, int]:
+        return all(on(o, parts) for o in identities), sum(
+            on(o, parts) for o in required
+        )
+
+    own = max(records, key=shown) if many else None
     for ob in required:
-        if _value_in_text(ob, beside, writes) and (
-            own == text or _value_in_text(ob, own, writes, id(ob) in owned)
-        ):
+        if _value_in_text(ob, beside, writes) and (own is None or on(ob, own)):
             ob.status = ObligationStatus.VERIFIED
             ob.observed_value = ob.expected_value
             verified.append(ob.field_id)

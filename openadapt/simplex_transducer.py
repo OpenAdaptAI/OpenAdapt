@@ -1479,8 +1479,10 @@ class OpaqueCredentialVault:
 
     def redact(self, value: Any) -> Any:
         """Scrub any raw vault secret values from strings or nested containers,
-        their keys too, but a salt or digest the WAL logs (:class:`~openadapt.
-        transducer_v3_runtime.LoggedDigest`), which holds no secret."""
+        their keys too, each read as JSON writes it (``{93827164: ...}`` as
+        ``"93827164"``, a number as its digits): a caller's own data, every
+        string of it redacted, a :class:`~openadapt.transducer_v3_runtime.
+        LoggedDigest` it hands in too."""
         with self._lock:
             items = list(self._secrets.items())
         if not items:
@@ -1489,36 +1491,59 @@ class OpaqueCredentialVault:
 
     def redact_values(self, value: Any) -> Any:
         """:meth:`redact` of every string ``value`` holds but a mapping's
-        keys: what a WAL record logs keeps its schema (``contradicted_fields``
-        stays itself whatever secret a vault holds), so a restart reads back
-        what the running process wrote. Only for what the code itself names
-        (its markers, its rows): a caller's own mapping (an action's
-        ``raw_action``) is :meth:`redact`-ed, keys and all."""
+        keys and a salt or digest the WAL logs (:class:`~openadapt.
+        transducer_v3_runtime.LoggedDigest`: random or SHA-256 hex, holding
+        no secret): what a WAL record logs keeps its schema
+        (``contradicted_fields`` stays itself whatever secret a vault holds),
+        so a restart reads back what the running process wrote. Only for
+        what the code itself names (its markers, its rows): a caller's own
+        mapping (an action's ``raw_action``) is :meth:`redact`-ed, keys,
+        numbers and digests all."""
         with self._lock:
             items = list(self._secrets.items())
         if not items:
             return value
-        return self._redact_inner(value, items, keys=False)
+        return self._redact_inner(value, items, owned=False)
 
     def _redact_inner(
-        self, value: Any, items: list[tuple[str, str]], keys: bool = True
+        self, value: Any, items: list[tuple[str, str]], owned: bool = True
     ) -> Any:
-        if isinstance(value, LoggedDigest):
-            return value  # random or SHA-256 hex: no secret, read back as is
+        """``value`` redacted: a caller's own (``owned``), each key and
+        scalar as JSON writes it, or the code's, its keys, numbers and
+        digests (:class:`~openadapt.transducer_v3_runtime.LoggedDigest`)
+        kept."""
         if isinstance(value, str):
-            return self._redact_text(value, items)
+            if not owned and isinstance(value, LoggedDigest):
+                return value  # random or SHA-256 hex: no secret, read back as is
+            return self._redact_text(str(value), items)
         if isinstance(value, dict):
             return {
-                (self._redact_inner(k, items) if keys else k): self._redact_inner(
-                    v, items, keys
+                (self._redact_key(k, items) if owned else k): self._redact_inner(
+                    v, items, owned
                 )
                 for k, v in value.items()
             }
         if isinstance(value, list):
-            return [self._redact_inner(v, items, keys) for v in value]
+            return [self._redact_inner(v, items, owned) for v in value]
         if isinstance(value, tuple):
-            return tuple(self._redact_inner(v, items, keys) for v in value)
+            return tuple(self._redact_inner(v, items, owned) for v in value)
+        if owned and (value is None or isinstance(value, (bool, int, float))):
+            # Written as its JSON text (``93827164``): that text redacted,
+            # the value kept as it is when no secret is in it.
+            shown = json.dumps(value)
+            clean = self._redact_text(shown, items)
+            return value if clean == shown else clean
         return value
+
+    def _redact_key(self, key: Any, items: list[tuple[str, str]]) -> Any:
+        """A caller's mapping key redacted as the WAL writes it: a number,
+        ``True``, ``False`` or ``None`` as JSON names it (``"93827164"``,
+        ``"true"``), never redacted as the value it was and then written."""
+        if isinstance(key, str):
+            return self._redact_text(str(key), items)
+        if key is None or isinstance(key, (bool, int, float)):
+            return self._redact_text(json.dumps(key), items)
+        return key
 
     def _redact_text(self, value: str, items: list[tuple[str, str]]) -> str:
         """``value`` redacted to a fixed point of :meth:`_redact_once`.
