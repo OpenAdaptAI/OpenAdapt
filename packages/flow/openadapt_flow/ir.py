@@ -6765,16 +6765,9 @@ class RunReport(BaseModel):
         if Path(filename).name != filename:
             raise ValueError("report filename must be one local file name")
         path = run / filename
-        payload = self.report_bytes()
-        from openadapt_flow import report_writes
-        from openadapt_flow import sealed_set as _sealed
+        from openadapt_flow.receipt_record import save_report_bytes
 
-        if _sealed.is_sealed_path(path):
-            # The run of a sealed bundle: the report is encrypted in memory.
-            _sealed.write_bytes(path, payload)
-        else:
-            report_writes.write_atomically(run, path, payload)
-        report_writes.note(run, payload)  # once on disk: signed later only if ours
+        save_report_bytes(run, path, self.report_bytes())  # under the run's lock
         return path
 
 

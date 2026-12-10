@@ -104,7 +104,8 @@ def test_a_denied_lock_mkdir_publishes_no_record(tmp_path: Path, monkeypatch):
     real_mkdir = os.mkdir
 
     def mkdir(path, *a, **k):
-        if os.fspath(path).endswith(keys._ROLE_LOCK_NAME):
+        # The lock is made as a staging directory beside it, named for it.
+        if os.path.basename(os.fspath(path)).startswith(keys._ROLE_LOCK_NAME):
             raise PermissionError(errno.EACCES, "add_subdirectory denied", path)
         return real_mkdir(path, *a, **k)
 

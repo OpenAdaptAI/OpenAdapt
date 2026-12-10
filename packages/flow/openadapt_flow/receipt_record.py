@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from collections import Counter
 from contextlib import AbstractContextManager
@@ -688,9 +689,25 @@ def receipt_lock(run_dir: Path) -> AbstractContextManager[None]:
 
     # An encrypted run's writes go through its sealed writer, which takes the
     # set's own lock per write; serialize receipts on a lock of their own.
-    if sealed_set.is_sealed(run_dir):
+    if sealed_set.is_sealed(run_dir) or sealed_set.active_writer(run_dir):
         return sealed_set.side_lock(run_dir, "receipt")
     return mutation_lock(run_dir)
+
+
+def save_report_bytes(run: Path, path: Path, payload: bytes) -> None:
+    """Write ``payload`` as ``path``, a report in ``run`` (``RunReport.save``),
+    under :func:`receipt_lock`: a Seal or receipt reads, signs and publishes
+    under it too, so a report saved meanwhile (a replay into the same folder)
+    waits, and what they signed is still ``report.json`` when they publish."""
+    from openadapt_flow import report_writes, sealed_set
+
+    with receipt_lock(run):
+        if sealed_set.is_sealed_path(path):
+            # The run of a sealed bundle: the report is encrypted in memory.
+            sealed_set.write_bytes(path, payload)
+        else:
+            report_writes.write_atomically(run, path, payload)
+    report_writes.note(run, payload)  # once on disk: signed later only if ours
 
 
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
@@ -747,6 +764,26 @@ def _refuse_other_seal(run_dir: Path, digest: str, chosen: "SealSigner") -> None
         _check_stored_seal(seal, digest, chosen)
     except LocalSealError as exc:
         raise ReceiptRecordError("sealed_elsewhere", str(exc)) from exc
+
+
+def _receipt_present(path: Path) -> bool:
+    """Whether a receipt file is in the run. In plaintext, only "no such
+    file" is absent: a FIFO, a link (one to nowhere included) or a
+    directory there is never overwritten as if there were none, and
+    refuses (``existing_unreadable``)."""
+    from openadapt_flow import sealed_set
+
+    if sealed_set.is_sealed_path(path):
+        return sealed_set.is_file(path)
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ReceiptRecordError("existing_unreadable", str(path)) from exc
+    if not stat.S_ISREG(found.st_mode):
+        raise ReceiptRecordError("existing_unreadable", f"{path} is no regular file")
+    return True
 
 
 def _read_existing(path: Path) -> bytes:
@@ -875,7 +912,8 @@ def _write_locked(
     out = run_dir / RECEIPT_FILE
     private = run_dir / PRIVATE_FILE
     legacy = None
-    present = sealed_set.is_file(out)
+    _receipt_present(private)  # refuses one that isn't a file, never replaced
+    present = _receipt_present(out)
     if not present:
         from openadapt_flow.offline_seal import recorded_in_index
 
@@ -1133,8 +1171,9 @@ def receipt_after_run(
 
 
 def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
-    """``run_dir/report.json``'s bytes, or None when there is none."""
-    from openadapt_flow import at_rest, crypto, sealed_set
+    """``run_dir/report.json``'s bytes, or None when there is none (or no one
+    readable report: :func:`report_bytes_or_refuse` refuses it)."""
+    from openadapt_flow import at_rest
     from openadapt_flow.crypto import CryptoError
     from openadapt_flow.offline_seal import ManifestUnreadable, refuse_two_reports
 
@@ -1142,13 +1181,12 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
         return None
     try:
         refuse_two_reports(Path(run_dir) / "report.json")
-        raw = sealed_set.read_bytes(Path(run_dir) / "report.json")
+        raw = report_bytes_or_refuse(run_dir)
     except (OSError, ValueError, CryptoError, at_rest.AtRestRefused):
         return None  # unreadable: nothing to sign
     except ManifestUnreadable:
-        return None  # two reports: no one report to sign
-    # Another store's ciphertext, returned as stored: no report to sign.
-    return None if crypto.is_encrypted(raw) else raw
+        return None  # two reports, or one that can't be read: none to sign
+    return raw
 
 
 def _plaintext_report(raw: bytes, path: Path) -> bytes:
@@ -1174,7 +1212,11 @@ def report_bytes_or_refuse(
     """
     from openadapt_flow import at_rest, sealed_set
     from openadapt_flow.crypto import CryptoError
-    from openadapt_flow.offline_seal import ManifestUnreadable, refuse_two_reports
+    from openadapt_flow.offline_seal import (
+        ManifestUnreadable,
+        read_regular_file,
+        refuse_two_reports,
+    )
 
     path = Path(run_dir) / "report.json"
     sealed = Path(f"{path}{sealed_set.SEALED_SUFFIX}")
@@ -1190,7 +1232,9 @@ def report_bytes_or_refuse(
         elif root is not None:
             raw = sealed_set.open_set(root).read_bytes(rel)
         else:
-            raw = path.read_bytes()
+            # Without blocking, and from a regular file only: a FIFO there
+            # would stall the caller (the receipt hook, under the run's lock).
+            raw = read_regular_file(path)
         return _plaintext_report(raw, path)
     except unreadable as exc:
         error = exc

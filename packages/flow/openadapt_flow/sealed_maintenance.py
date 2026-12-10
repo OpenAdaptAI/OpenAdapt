@@ -68,27 +68,42 @@ def _root_directory_lock(root: Path, deadline: float) -> Iterator[None]:
             os.close(descriptor)
 
 
-@contextmanager
-def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
-    """Kernel-released, no-follow lock; a stale lock file is not ownership."""
-    root = Path(os.path.normcase(os.path.realpath(root)))
+def lock_root() -> Path:
+    """The private directory every process's mutation locks live in (the
+    same for a service and a CLI whatever their at-rest home), made if
+    missing; refused (``unsafe_mutation_lock_directory``) unless it is ours
+    alone and reached through no symlink."""
     default = Path(tempfile.gettempdir()).resolve() / (
         "openadapt-sealed-mutation-"
         + hashlib.sha256(os.fsencode(Path.home())).hexdigest()[:16]
     )
-    lock_root = Path(
-        os.environ.get("OPENADAPT_SEALED_LOCK_DIR", str(default))
-    ).absolute()
-    if any(parent.is_symlink() for parent in (lock_root, *lock_root.parents)):
+    root = Path(os.environ.get("OPENADAPT_SEALED_LOCK_DIR", str(default))).absolute()
+    if any(parent.is_symlink() for parent in (root, *root.parents)):
         raise MaintenanceError("unsafe_mutation_lock_directory")
-    lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = lock_root.lstat()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = root.lstat()
     if not stat.S_ISDIR(directory.st_mode) or (
         os.name == "posix"
         and (directory.st_uid != os.geteuid() or directory.st_mode & 0o077)
     ):
         raise MaintenanceError("unsafe_mutation_lock_directory")
-    path = lock_root / (hashlib.sha256(os.fsencode(root)).hexdigest() + ".lock")
+    return root
+
+
+@contextmanager
+def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
+    """Kernel-released, no-follow lock; a stale lock file is not ownership."""
+    root = Path(os.path.normcase(os.path.realpath(root)))
+    with named_lock(os.fsencode(root), wait_s=wait_s) as deadline:
+        with _root_directory_lock(root, deadline):
+            yield
+
+
+@contextmanager
+def named_lock(name: bytes, *, wait_s: float = 10.0) -> Iterator[float]:
+    """The kernel-released lock file for ``name`` in :func:`lock_root`; gives
+    the wait's deadline. ``mutation_lock_busy`` once ``wait_s`` has passed."""
+    path = lock_root() / (hashlib.sha256(name).hexdigest() + ".lock")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     descriptor = open_binary(path, flags, 0o600)
     acquired = False
@@ -120,8 +135,7 @@ def mutation_lock(root: Path, *, wait_s: float = 10.0) -> Iterator[None]:
         current = path.lstat()
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise MaintenanceError("mutation_lock_replaced")
-        with _root_directory_lock(root, deadline):
-            yield
+        yield deadline
     finally:
         try:
             if acquired:

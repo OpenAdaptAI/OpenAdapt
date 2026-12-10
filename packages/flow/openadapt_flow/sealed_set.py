@@ -1513,7 +1513,14 @@ _STATE_LOCK = threading.RLock()
 
 
 def _abs(path: Path | str) -> str:
-    return os.path.abspath(os.fspath(path))
+    """``path`` with its directory resolved through the file system, never
+    lexically first: ``link/..`` is the link target's parent, the directory
+    every open reaches. A last component that is a name stays as it is, so
+    a link there is still the set's entry, never its target."""
+    head, tail = os.path.split(os.fspath(path))
+    if tail in ("", os.curdir, os.pardir):
+        return os.path.realpath(os.fspath(path))
+    return os.path.join(os.path.realpath(head), tail)
 
 
 @contextmanager
@@ -1776,23 +1783,23 @@ def write_bytes(
 def side_lock(path: Path | str, purpose: str) -> Iterator[None]:
     """A lock for one operation on ``path`` that also writes through the
     sealed set (whose writer takes the set's own lock for each write, and
-    can't be nested inside it): a private folder per physical directory and
-    purpose, so every name for one directory (``/var`` and ``/private/var``,
-    a symlink, another case on a case-insensitive disk) takes the same lock."""
-    from openadapt_flow import at_rest
+    can't be nested inside it): one per physical directory and purpose, so
+    every name for one directory (``/var`` and ``/private/var``, a symlink,
+    ``link/..``, another case on a case-insensitive disk) takes the same lock.
+    It lives with the set's own locks (:func:`~.sealed_maintenance.lock_root`),
+    never under a process's at-rest home: a service and a CLI with different
+    homes take the same one."""
+    from openadapt_flow.sealed_maintenance import named_lock
 
-    digest = hashlib.sha256(_physical_identity(path)).hexdigest()[:32]
-    lock_dir = at_rest._home() / "locks" / f"{purpose}-{digest}"
-    at_rest._private_dir(lock_dir.parent)
-    at_rest._private_dir(lock_dir)
-    with mutation_lock(lock_dir):
+    name = f"side:{purpose}:".encode("ascii") + _physical_identity(path)
+    with named_lock(name):
         yield
 
 
 def _physical_identity(path: Path | str) -> bytes:
     """What names ``path``'s directory whatever path reaches it: its device
     and inode while it exists, else its resolved, case-folded path."""
-    resolved = os.path.normcase(os.path.realpath(_abs(path)))
+    resolved = os.path.normcase(os.path.realpath(os.fspath(path)))
     try:
         found = os.stat(resolved)
     except FileNotFoundError:

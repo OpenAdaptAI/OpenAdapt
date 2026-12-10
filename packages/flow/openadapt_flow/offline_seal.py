@@ -396,15 +396,17 @@ def read_regular_file(path: Path) -> bytes:
     stall the reader, which holds the run's lock), and checked through the
     open descriptor before a byte is read: a FIFO, socket, device, directory
     or symlink raises ``OSError``."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    fd = os.open(path, flags)
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    # Where open can't refuse a link itself (Windows), the name is looked at
+    # first, and the file opened must be the one looked at.
+    seen = _regular_entry(path) if nofollow is None else None
+    fd = os.open(path, flags | (nofollow or 0))
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or (
+            seen is not None and not os.path.samestat(seen, found)
+        ):
             raise OSError(errno.EINVAL, "not a regular file", str(path))
         chunks = []
         while chunk := os.read(fd, 1 << 16):
@@ -412,6 +414,21 @@ def read_regular_file(path: Path) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+#: Windows: a symlink or junction, which ``os.lstat`` reports as a reparse point.
+_REPARSE_POINT = 0x400
+
+
+def _regular_entry(path: Path) -> os.stat_result:
+    """``os.lstat(path)``, refused (``OSError``) unless it is a regular file
+    and no link or reparse point."""
+    seen = os.lstat(path)
+    if not stat.S_ISREG(seen.st_mode) or (
+        getattr(seen, "st_file_attributes", 0) & _REPARSE_POINT
+    ):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    return seen
 
 
 def run_is_synthetic(
@@ -836,10 +853,23 @@ def _seal_locked(
         authorization_sha256=authorization[0] if authorization else None,
         scope_item=authorization[1] if authorization else None,
     )
-    _atomic_write_json(seal_path, seal.wire())
+    _publish_seal(seal_path, seal.wire())
     if enqueue:
         enqueue_for_batch(seal, home)
     return seal
+
+
+def _publish_seal(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write ``seal.json``; in an encrypted run through its sealed set, so the
+    authenticated index records it (as it does ``receipt.json``) and a
+    partial restore that drops it is never read as "not sealed"."""
+    from openadapt_flow import sealed_set
+
+    if sealed_set.is_sealed_path(path):
+        data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        sealed_set.write_bytes(path, data.encode("utf-8"))
+        return
+    _atomic_write_json(path, payload)
 
 
 def _check_stored_seal(seal: LocalSealV1, digest: str, signer: "SealSigner") -> None:
@@ -851,6 +881,10 @@ def _check_stored_seal(seal: LocalSealV1, digest: str, signer: "SealSigner") -> 
         keys = parse_key_registry([signer.registry_entry()])
     except KeyUnavailable as exc:
         raise LocalSealError(exc.code, str(exc)) from exc
+    if seal.subject_kind != "run-report":
+        # A file Seal over the same bytes is not a run's Seal: the public
+        # reader refuses it, so it is never kept as one.
+        raise LocalSealError("existing_seal_unreadable", "seal.json is not a run Seal")
     if seal.key_id != signer.key_id:
         raise LocalSealError("already_sealed", "seal.json was signed by another key")
     if not verify_local_seal(seal, digest, keys).ok:

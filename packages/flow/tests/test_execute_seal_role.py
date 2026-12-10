@@ -241,8 +241,9 @@ def test_consecutive_windows_handoffs_never_raise(tmp_path: Path, monkeypatch):
 def test_a_holder_evicted_before_writing_its_owner_never_holds(
     tmp_path: Path, monkeypatch
 ):
-    """A holder paused between mkdir and its owner file past the stale window
-    may be evicted; it then never holds the lock alongside the next holder."""
+    """A holder paused while filling its staging directory, past the stale
+    window, never holds the lock alongside the next holder: its lock is not
+    at the name yet, and installing it there never replaces another."""
     lock = tmp_path / "ed25519.pem.publish.lock"
     appeared, resume = threading.Event(), threading.Event()
     real_mkdir = os.mkdir
@@ -250,7 +251,8 @@ def test_a_holder_evicted_before_writing_its_owner_never_holds(
 
     def mkdir(path, *args, **kwargs):
         real_mkdir(path, *args, **kwargs)
-        if threading.current_thread() is paused and os.fspath(path) == str(lock):
+        name = os.path.basename(os.fspath(path))
+        if threading.current_thread() is paused and name.endswith(".staging"):
             appeared.set()
             resume.wait(10)
 
@@ -264,7 +266,7 @@ def test_a_holder_evicted_before_writing_its_owner_never_holds(
         assert appeared.wait(5)
         real_time = time.time
         monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
-        keys._break_stale_lock(lock)  # empty past the window: evicted
+        keys._break_stale_lock(lock)  # nothing at the name to evict
         assert not lock.exists()
         token = keys._acquire_owned_dir(lock)
         assert token is not None

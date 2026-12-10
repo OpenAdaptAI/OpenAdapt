@@ -133,7 +133,8 @@ def test_a_storage_error_locking_the_signer_dir_stops_the_bind(
     external_id = os.stat(external)
 
     def mkdir(path, *a, dir_fd=None, **k):
-        if os.fspath(path).endswith(keys._ROLE_LOCK_NAME) and dir_fd is not None:
+        name = os.path.basename(os.fspath(path))
+        if name.startswith(keys._ROLE_LOCK_NAME) and dir_fd is not None:
             st = os.fstat(dir_fd)
             if (st.st_dev, st.st_ino) == (external_id.st_dev, external_id.st_ino):
                 raise _eio(path)
@@ -290,23 +291,20 @@ def test_a_denied_owner_file_in_our_own_lock_raises(tmp_path: Path, monkeypatch)
 
 
 @_POSIX
-def test_a_denied_owner_file_in_another_holders_lock_contends(
+def test_a_denied_owner_file_in_our_staging_raises_and_leaves_nothing(
     tmp_path: Path, monkeypatch
 ):
+    # The owner file goes into our own staging directory, which nobody else
+    # holds: a denial there is raised, never waited on as contention.
     lock_dir = tmp_path / "x.lock"
-    other = f"{keys._OWNER_PREFIX}{os.getpid()}.feedface"
-    real_touch = keys._Lock.touch
 
     def touch(self, name: str) -> None:
-        if name.startswith(keys._OWNER_PREFIX) and name != other:
-            # Evicted meanwhile; the next holder's lock is here now.
-            real_touch(self, other)
-            raise PermissionError(errno.EACCES, "denied", name)
-        real_touch(self, name)
+        raise PermissionError(errno.EACCES, "denied", name)
 
     monkeypatch.setattr(keys._Lock, "touch", touch)
-    assert keys._acquire_owned_dir(lock_dir) is None
-    assert (lock_dir / other).exists()
+    with pytest.raises(PermissionError):
+        keys._acquire_owned_dir(lock_dir)
+    assert os.listdir(tmp_path) == []
 
 
 # 7. P2: staging recovery stops when its directory cannot be held.

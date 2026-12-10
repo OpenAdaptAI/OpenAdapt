@@ -404,13 +404,16 @@ def test_a_receipt_sealed_before_seal_signature_existed_is_served(tmp_path):
 
 
 def _pause_when_lock_appears(monkeypatch, lock_dir: Path):
-    """Pause the publishing thread the moment ``lock_dir`` first exists."""
+    """Pause the publishing thread the moment the staging directory it fills
+    before installing ``lock_dir`` first exists."""
     appeared, resume = threading.Event(), threading.Event()
     real_mkdir = os.mkdir
 
     def mkdir(path, *a, **k):
         real_mkdir(path, *a, **k)
-        if Path(path) == lock_dir and not appeared.is_set():
+        name = Path(path).name
+        staging = name.startswith(f"{lock_dir.name}.") and name.endswith(".staging")
+        if staging and not appeared.is_set():
             appeared.set()
             resume.wait(10)
 
@@ -421,9 +424,9 @@ def _pause_when_lock_appears(monkeypatch, lock_dir: Path):
 def test_a_publish_lock_without_its_owner_yet_is_kept_in_the_window(
     tmp_path: Path, monkeypatch
 ):
-    """A holder paused between creating its lock and recording its owner is
-    never evicted inside the stale window (past it, see
-    test_execute_seal_role: an evicted holder never holds)."""
+    """A holder paused while filling its lock is never evicted: the lock is
+    not at its name until it holds its owner file (see
+    test_execute_seal_role: a paused holder never holds alongside another)."""
     final = tmp_path / "ed25519.pem"
     lock_dir = tmp_path / "ed25519.pem.publish.lock"
     appeared, resume = _pause_when_lock_appears(monkeypatch, lock_dir)
@@ -433,9 +436,10 @@ def test_a_publish_lock_without_its_owner_yet_is_kept_in_the_window(
     try:
         assert appeared.wait(5)
         real_time = time.time
-        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 10)
+        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
+        assert not lock_dir.exists()  # never empty at its name
         keys._break_stale_lock(lock_dir)
-        assert lock_dir.is_dir()
+        assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".staging")]
     finally:
         resume.set()
     assert acquired.wait(5)

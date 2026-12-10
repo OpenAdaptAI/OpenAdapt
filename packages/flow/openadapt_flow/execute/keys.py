@@ -376,6 +376,130 @@ _PLACEHOLDERS = (f"{_LEGACY_PID}.tmp", _LEGACY_PID)
 _PLACEHOLDER_SENTINEL = "sentinel"
 
 
+class _DirPin:
+    """A lock directory held open by name where a directory can't be opened
+    as a descriptor to work in (Windows). There it is opened without delete
+    sharing, so while it is held no process can rename, replace or remove
+    it: the name names this directory throughout, what is in it is reached
+    by name in it, and it is removed only through that handle
+    (:meth:`remove`). Elsewhere (only where ``_LOCK_AT`` is off) it is held
+    as a descriptor whose identity the name must still show."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd = _open_pinned_dir(path)
+        try:
+            found = os.fstat(self._fd)
+            if not stat.S_ISDIR(found.st_mode) or (
+                getattr(found, "st_file_attributes", 0) & 0x400  # a reparse point
+            ):
+                raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(path))
+            if not self.is_current():
+                raise FileNotFoundError(errno.ENOENT, "replaced", str(path))
+        except BaseException:
+            os.close(self._fd)
+            raise
+
+    def is_current(self) -> bool:
+        """Whether the name still names the directory held."""
+        try:
+            return os.path.samestat(os.lstat(self.path), os.fstat(self._fd))
+        except OSError:
+            return False
+
+    def remove(self) -> None:
+        """Remove the directory held (empty only), never another at its name."""
+        if _PIN_DENIES_DELETE:
+            _delete_by_handle(self._fd)  # removed once this handle closes
+            return
+        if not self.is_current():
+            raise FileNotFoundError(errno.ENOENT, "replaced", str(self.path))
+        os.rmdir(self.path)
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+#: Whether a pinned directory's handle denies delete sharing (Windows), so
+#: it can be removed only through that handle.
+_PIN_DENIES_DELETE = sys.platform == "win32"
+#: How long a directory another waiter has pinned is waited for.
+_PIN_WAIT_S = 10.0
+
+
+def _open_pinned_dir(path: Path) -> int:
+    """A descriptor on the directory ``path``; on Windows its handle denies
+    delete sharing (so it can't be renamed or removed while open) and opens
+    a link or junction itself, never its target."""
+    if sys.platform != "win32":
+        flags = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        return os.open(path, os.O_RDONLY | flags)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    deadline = time.monotonic() + _PIN_WAIT_S
+    while True:
+        handle = create(
+            os.fspath(path),
+            0x00010000 | 0x0080,  # DELETE | FILE_READ_ATTRIBUTES
+            0x1 | 0x2,  # FILE_SHARE_READ | FILE_SHARE_WRITE: never FILE_SHARE_DELETE
+            None,
+            3,  # OPEN_EXISTING
+            0x02000000
+            | 0x00200000,  # BACKUP_SEMANTICS (a directory) | OPEN_REPARSE_POINT
+            None,
+        )
+        if handle is not None and handle != wintypes.HANDLE(-1).value:
+            break
+        code = ctypes.get_last_error()
+        # Pinned by another waiter judging it, for as long as that takes:
+        # wait, as for any holder; never taken for a lock that is gone.
+        if code != 32 or time.monotonic() >= deadline:  # ERROR_SHARING_VIOLATION
+            raise ctypes.WinError(code)
+        time.sleep(0.01)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY)  # type: ignore[attr-defined]
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+
+
+def _delete_by_handle(fd: int) -> None:
+    """Windows: mark the directory open as ``fd`` for deletion through that
+    handle (``FileDispositionInfo``); refused unless it is empty."""
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "no handle deletion here")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Disposition(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_info = kernel32.SetFileInformationByHandle
+    set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    set_info.restype = wintypes.BOOL
+    info = _Disposition(True)
+    handle = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined]
+    if not set_info(handle, 4, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 class _Lock:
     """A lock directory at ``path``, or (with ``dir_fd``) by its name in
     that open directory, so it is made, read and removed in that directory
@@ -388,7 +512,7 @@ class _Lock:
         dir_fd: int | None = None,
         *,
         held_fd: int | None = None,
-        held_stat: tuple[int, int, int] | None = None,
+        pin: _DirPin | None = None,
     ) -> None:
         self.path = Path(path)
         self.dir_fd = dir_fd if _LOCK_AT else None
@@ -396,24 +520,23 @@ class _Lock:
         #: The lock directory itself held open (:meth:`hold`): what is inside
         #: it is reached only through that one directory.
         self.held_fd = held_fd
-        #: Where it cannot be held open (Windows), the device, inode and
-        #: modification time :meth:`hold` saw at the name, which the name
-        #: must still show before anything in it is removed.
-        self.held_stat = held_stat
+        #: Where it cannot be held open to work in (Windows), the directory
+        #: pinned at its name (:class:`_DirPin`) for as long as it is held.
+        self.pin = pin
 
     @contextlib.contextmanager
     def hold(self) -> Iterator[_Lock]:
         """This lock directory opened once, and what is inside it reached
         through that one descriptor, so a newer lock made at the same name
         meanwhile is never touched. Where directories cannot be opened by
-        name (Windows), this lock, read by name, with the identity the name
-        showed now, which :meth:`is_held_generation` compares."""
+        name (Windows), this lock pinned at its name (:class:`_DirPin`): no
+        newer lock can take the name while it is held."""
         if not _LOCK_AT:
-            found = os.lstat(self.path)
-            yield _Lock(
-                self.path,
-                held_stat=(found.st_dev, found.st_ino, found.st_mtime_ns),
-            )
+            pin = _DirPin(self.path)
+            try:
+                yield _Lock(self.path, pin=pin)
+            finally:
+                pin.close()
             return
         fd = os.open(
             self.name,
@@ -427,39 +550,25 @@ class _Lock:
 
     def is_held_generation(self) -> bool:
         """Whether the name still names the directory :meth:`hold` opened
-        (or, where none is held open, still shows the identity it saw); one
-        that cannot be looked at, or a lock never held, is not known to."""
+        (or pinned); one that cannot be looked at, or a lock never held, is
+        not known to."""
+        if self.pin is not None:
+            return self.pin.is_current()
         try:
             if self.held_fd is not None:
                 return os.path.samestat(self.lstat(), os.fstat(self.held_fd))
-            if self.held_stat is not None:
-                found = self.lstat()
-                return (found.st_dev, found.st_ino, found.st_mtime_ns) == (
-                    self.held_stat
-                )
         except OSError:
             return False
         return False
 
-    def _changed_by_us(self) -> None:
-        """After a change of our own inside a lock held by name, the
-        modification time it now shows is the one held, while the name still
-        names the same directory."""
-        if self.held_stat is None:
-            return
-        try:
-            found = self.lstat()
-        except OSError:
-            return
-        if (found.st_dev, found.st_ino) == self.held_stat[:2]:
-            self.held_stat = (found.st_dev, found.st_ino, found.st_mtime_ns)
-
     def clear_held(self) -> None:
-        """:func:`_clear_unowned` on the lock directory :meth:`hold` holds:
-        what is inside it is reached only through it (or, by name, only
-        while the name still shows it), and its name is removed only if,
-        checked just before, it still names it, so a newer lock made at the
-        name meanwhile is never touched."""
+        """Remove the placeholders and then the lock directory :meth:`hold`
+        holds, only while it holds no owner file: what is inside it is
+        reached only through it (or, by name, only while it is pinned
+        there), and its name is removed only if, checked just before, it
+        still names it. A holder's lock is never empty
+        (:func:`_acquire_owned_dir`), so that removal can never take a
+        newer holder's lock made at the name meanwhile."""
         if not self.is_held_generation():
             return
         try:
@@ -476,7 +585,6 @@ class _Lock:
             if not self.is_held_generation():
                 return
             self.remove_placeholder(name)
-            self._changed_by_us()
         if self.is_held_generation():
             with contextlib.suppress(OSError):
                 self.rmdir()  # fails if a holder filled it meanwhile
@@ -494,6 +602,9 @@ class _Lock:
         os.chmod(self.name, mode, dir_fd=self.dir_fd)
 
     def rmdir(self) -> None:
+        if self.pin is not None:
+            self.pin.remove()  # through the handle held, never by name
+            return
         os.rmdir(self.name, dir_fd=self.dir_fd)
 
     def mtime(self) -> float:
@@ -595,153 +706,153 @@ _LOCK_AT = (
     )
 )
 
+#: A lock directory being filled before it is installed at the lock's name.
+_STAGING_SUFFIX = ".staging"
+
 
 def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | None:
     """Take ``lock_dir`` (by name in the open directory ``dir_fd``, where
-    given) by creating it, then record our ``owner.<pid>.<nonce>`` file and
-    the placeholders in it; the owner token on success, ``None`` while
+    given); our ``owner.<pid>.<nonce>`` token on success, ``None`` while
     somebody else holds it.
 
-    ``mkdir`` never replaces anything, an empty directory an older version
-    just created included, and on contention it raises ``FileExistsError``
-    on every platform, so only a real failure (a denied permission) is
-    raised. What is at ``lock_dir`` then is judged by one ``lstat``, which
-    never follows a symlink: a real directory is a holder, nothing there is
-    a holder that just released, and anything else (a file, or a symlink
-    even to a directory) no holder will ever release.
+    The lock is filled before it is at its name: a staging directory beside
+    it (named for our token, so nobody else touches it) gets our owner file
+    and the placeholders, and is then renamed to ``lock_dir`` without
+    replacing anything. A holder's lock is therefore never empty, from the
+    moment it is at the name until its holder releases it, so no ``rmdir``
+    by name (a stale-lock cleaner's, ours or an older version's) can ever
+    remove it, and nothing can be renamed over it. Where the file system has
+    no rename that never replaces, a plain rename is used: it replaces only
+    an empty directory, which is no holder of ours (an older publisher's,
+    just made, whose ``pid`` write then fails on our placeholders).
 
-    A holder stopped between ``mkdir`` and its owner file for longer than
-    the stale window may be evicted: its owner file then has nowhere to go,
-    or lands beside the next holder's files, and it backs off. An older
-    publisher's ``pid.tmp`` or ``pid`` already there is a holder too: the
-    placeholder cannot be made, and this one backs off."""
+    On contention the rename fails; what is at ``lock_dir`` is then judged
+    by one ``lstat``, which never follows a symlink: a real directory is a
+    holder, nothing there is a holder that just released, and anything else
+    (a file, or a symlink even to a directory) no holder will ever release.
+    An older publisher's ``pid.tmp`` or ``pid`` in its lock is a holder too.
+    A failure to make, fill or install the staging directory (a denied
+    permission, ``ENOSPC``) is raised, and the staging directory removed."""
     lock = _Lock(lock_dir, dir_fd)
     token = f"{_OWNER_PREFIX}{os.getpid()}.{os.urandom(8).hex()}"
+    stage = _Lock(
+        lock_dir.with_name(f"{lock_dir.name}.{token}{_STAGING_SUFFIX}"), dir_fd
+    )
     try:
-        lock.mkdir()
-    except FileExistsError:
-        try:
-            found = lock.lstat()
-        except FileNotFoundError:
-            return None  # the holder released it meanwhile
-        if stat.S_ISDIR(found.st_mode):
-            return None  # held
-        raise  # a non-directory no holder will ever release
+        stage.mkdir()
     except OSError as exc:
         if exc.errno in _READ_ONLY:
             raise LockDirReadOnly(exc.errno, exc.strerror, str(lock_dir)) from exc
         raise
+    installed = False
     try:
         # Made by us just now, so nobody else holds it: its mode is ours to
-        # set, whatever the umask left it (a 0777 umask makes it 000, where
-        # no owner can be recorded), and a failure to is raised.
-        lock.chmod(0o700)
-        made = lock.lstat()  # the directory we made, to tell a newer one by
-    except BaseException:
-        with contextlib.suppress(OSError):
-            lock.rmdir()
-        raise
-    try:
-        lock.touch(token)
-    except FileNotFoundError:
-        return None  # evicted before recording an owner: there is no lock
-    except PermissionError:
-        # Denied in a lock another holder has made since evicting us (its
-        # owner file there): contention. Denied in our own: raised, and our
-        # owner file (if any was made) and lock are removed, never stranded.
-        with contextlib.suppress(OSError):
-            lock.unlink(token)
-        if _held_by_other(lock, token, made):
-            return None
-        _clear_unowned(lock_dir, dir_fd=dir_fd)
-        raise
-    except BaseException:
-        # Our own owner file (created before a failed write or close) and our
-        # own lock, which no failure (ENOSPC, EIO) may strand: they would
-        # block every later caller. A storage failure is raised, never
-        # retried as contention.
-        with contextlib.suppress(OSError):
-            lock.unlink(token)
-        _clear_unowned(lock_dir, dir_fd=dir_fd)
-        raise
-    try:
+        # set, whatever the umask left it, and a failure to is raised.
+        stage.chmod(0o700)
+        stage.touch(token)
+        for name in _PLACEHOLDERS:
+            stage.make_placeholder(name)
         try:
-            for name in _PLACEHOLDERS:
-                lock.make_placeholder(name)
-            alone = sorted(lock.listdir()) == sorted((token, *_PLACEHOLDERS))
-        except (FileExistsError, FileNotFoundError):
-            # An older publisher's file, or a lock gone: contention.
-            alone = False
-        except PermissionError:
-            # Denied in a lock another holder has made since evicting us:
-            # contention. Denied in the lock we just made, which nobody else
-            # holds, is raised (and our lock removed below), never retried.
-            if not _held_by_other(lock, token, made):
+            _install_lock(stage, lock)
+        except OSError as exc:
+            if not isinstance(exc, FileExistsError) and exc.errno not in (
+                errno.EEXIST,
+                errno.ENOTEMPTY,
+            ):
                 raise
-            alone = False
-        if alone:
-            lock.chmod(0o500)
-            return token
-        # Recorded inside another holder's lock: back off.
-        with contextlib.suppress(FileNotFoundError, PermissionError):
-            lock.unlink(token)
-        _clear_unowned(lock_dir, dir_fd=dir_fd)
-        return None
-    except BaseException:
-        # Our owner file is never left behind a failed acquisition, where it
-        # would block every later caller for as long as this process lives.
-        with contextlib.suppress(OSError):
+            try:
+                found = lock.lstat()
+            except FileNotFoundError:
+                return None  # the holder released it meanwhile
+            if stat.S_ISDIR(found.st_mode):
+                return None  # held
+            raise FileExistsError(
+                errno.EEXIST, "a lock no holder releases", str(lock_dir)
+            ) from exc
+        installed = True
+        try:
+            # At its name now, and never empty there: only now read-only.
+            if _LOCK_AT:
+                with lock.hold() as held:
+                    held.chmod(0o500)
+                    if held.listdir().count(token) != 1:
+                        raise OSError(errno.EBUSY, "lock replaced", str(lock_dir))
+            else:
+                lock.chmod(0o500)  # never empty: nothing is renamed over it
+        except BaseException:
             _release_owned_dir(lock_dir, token, dir_fd=dir_fd)
-        raise
+            raise
+        return token
+    finally:
+        if not installed:
+            _discard_staging(stage, token)
 
 
-def _held_by_other(lock: _Lock, token: str, made: os.stat_result) -> bool:
-    """Whether another holder is seen in ``lock``, the lock we made (``made``
-    its ``lstat`` then): its name now names another directory, or holds
-    another owner file than ``token``. Only what is seen counts: a lock that
-    cannot be listed (``EACCES``) is not known to be another's, so a denial
-    in our own lock is raised (and the lock removed), never waited on as
-    contention."""
+def _install_lock(stage: _Lock, lock: _Lock) -> None:
+    """Rename the filled staging directory to the lock's name, never
+    replacing a lock there (see :func:`_acquire_owned_dir`)."""
     try:
-        if not os.path.samestat(lock.lstat(), made):
-            return True  # evicted, and the name taken by a newer lock
-        entries = lock.listdir()
+        if lock.dir_fd is not None:
+            _rename_noreplace_at(str(stage.name), str(lock.name), lock.dir_fd)
+        else:
+            _rename_noreplace(stage.path, lock.path)
+    except OSError as exc:
+        if exc.errno not in _NO_EXCLUSIVE_RENAME or isinstance(exc, FileExistsError):
+            raise
+        os.rename(stage.name, lock.name, src_dir_fd=lock.dir_fd, dst_dir_fd=lock.dir_fd)
+
+
+def _discard_staging(stage: _Lock, token: str) -> None:
+    """Remove our staging directory and what we put in it; it never held a
+    lock, and nobody else uses its name."""
+    with contextlib.suppress(OSError):
+        stage.chmod(0o700)
+    with contextlib.suppress(OSError):
+        stage.unlink(token)
+    for name in _PLACEHOLDERS:
+        stage.remove_placeholder(name)
+    with contextlib.suppress(OSError):
+        stage.rmdir()
+
+
+def _clear_dead_stagings(lock_dir: Path, dir_fd: int | None) -> None:
+    """Remove the staging directories a publisher that died before installing
+    its lock left beside ``lock_dir``: only those named for a process that is
+    gone, never one still filling its own."""
+    prefix = f"{lock_dir.name}.{_OWNER_PREFIX}"
+    try:
+        entries = os.listdir(
+            lock_dir.parent if dir_fd is None or not _LOCK_AT else dir_fd
+        )
     except OSError:
-        return False
-    return any(n.startswith(_OWNER_PREFIX) and n != token for n in entries)
+        return
+    for entry in entries:
+        if not (entry.startswith(prefix) and entry.endswith(_STAGING_SUFFIX)):
+            continue
+        token = entry[len(lock_dir.name) + 1 : -len(_STAGING_SUFFIX)]
+        try:
+            pid = int(token[len(_OWNER_PREFIX) :].split(".", 1)[0])
+        except ValueError:
+            continue
+        if not _pid_alive(pid):
+            _discard_staging(_Lock(lock_dir.with_name(entry), dir_fd), token)
 
 
 def _release_owned_dir(
     lock_dir: Path, token: str, *, dir_fd: int | None = None
 ) -> None:
     """Remove our owner file, then the placeholders and the directory only
-    while no owner file is left, so a lock somebody else now holds is never
-    removed."""
-    lock = _Lock(lock_dir, dir_fd)
-    with contextlib.suppress(OSError):
-        lock.chmod(0o700)
-    with contextlib.suppress(FileNotFoundError):
-        lock.unlink(token)
-    _clear_unowned(lock_dir, dir_fd=dir_fd)
-
-
-def _clear_unowned(lock_dir: Path, *, dir_fd: int | None = None) -> None:
-    """Remove ``lock_dir``'s placeholders and then ``lock_dir`` itself, only
-    while it holds no owner file; an older publisher's files stay."""
-    lock = _Lock(lock_dir, dir_fd)
+    while no owner file is left, all through the lock directory held open
+    (or pinned), so a lock somebody else now holds is never touched."""
     try:
-        entries = lock.listdir()
-    except OSError:
-        return
-    if any(name.startswith(_OWNER_PREFIX) for name in entries):
-        return
-    with contextlib.suppress(OSError):
-        lock.chmod(0o700)
-    for name in _PLACEHOLDERS:
-        if name in entries:
-            lock.remove_placeholder(name)
-    with contextlib.suppress(OSError):
-        lock.rmdir()  # fails if a holder filled it meanwhile
+        with _Lock(lock_dir, dir_fd).hold() as lock:
+            with contextlib.suppress(OSError):
+                lock.chmod(0o700)
+            with contextlib.suppress(FileNotFoundError):
+                lock.unlink(token)
+            lock.clear_held()
+    except (FileNotFoundError, NotADirectoryError):
+        return  # gone already: nothing of ours is left to remove
 
 
 def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
@@ -811,7 +922,6 @@ def _break_held_stale_lock(lock: _Lock) -> bool:
             lock.unlink(name)
         except FileNotFoundError:
             continue  # cleared by another waiter meanwhile
-        lock._changed_by_us()
         lock.clear_held()
     return False
 
@@ -878,7 +988,6 @@ def _break_held_legacy_lock(lock: _Lock) -> bool:
             if lock.is_file_at(name):
                 with contextlib.suppress(FileNotFoundError):
                     lock.unlink(name)
-                lock._changed_by_us()
     except OSError:
         return True
     lock.clear_held()
@@ -898,6 +1007,7 @@ def _owned_dir_lock(lock_dir: Path, *, dir_fd: int | None = None) -> Iterator[st
     given), published already owned, waiting for a live holder and clearing
     one that died (see above); given our owner file's name."""
     unreadable_since: float | None = None
+    _clear_dead_stagings(lock_dir, dir_fd)
     while True:
         token = _acquire_owned_dir(lock_dir, dir_fd=dir_fd)
         if token is not None:
