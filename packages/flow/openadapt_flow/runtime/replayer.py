@@ -2221,14 +2221,9 @@ class Replayer(
                     candidate
                 )
                 durable_run.complete()
-                if _sealed.is_sealed_path(candidate):
-                    # Encrypted run directory: the rename is a sealed rewrite.
-                    _sealed.write_bytes(
-                        run_dir / "report.json", _sealed.read_bytes(candidate)
-                    )
-                    _sealed.unlink(candidate)
-                else:
-                    os.replace(candidate, run_dir / "report.json")
+                from openadapt_flow.receipt_record import promote_report
+
+                promote_report(run_dir, candidate)  # under the run's receipt lock
                 from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
 
                 CheckpointStore._fsync_directory(run_dir)

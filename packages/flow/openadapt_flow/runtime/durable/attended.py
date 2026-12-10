@@ -2328,8 +2328,9 @@ def _terminate_rejected_run(
     report.transaction_outcome = outcome.value
     report.transaction_billable = outcome.is_billable
     report.transaction_platform_fault = outcome.is_platform_fault
-    # Atomic: a torn report.json would lose the only record this run is over.
-    _sealed.replace_bytes(run_dir / "report.json", report.report_bytes())
+    # Atomic, and under the run's receipt lock: a torn report.json would lose
+    # the only record this run is over, and a Seal never publishes over it.
+    report.save(run_dir)
     return outcome.value
 
 

@@ -806,9 +806,8 @@ def _seal_locked(
         raise LocalSealError("existing_seal_unreadable", f"{seal_path} is gone")
     if _on_disk(seal_path):
         try:
-            existing = LocalSealV1.model_validate(
-                loads_strict(read_regular_file(seal_path).decode("utf-8"))
-            )
+            stored = read_regular_file(seal_path)
+            existing = LocalSealV1.model_validate(loads_strict(stored.decode("utf-8")))
         except Exception as exc:
             raise LocalSealError("existing_seal_unreadable", str(seal_path)) from exc
         wanted = authorization or (None, None)
@@ -824,6 +823,7 @@ def _seal_locked(
             if signer is None:
                 signer = signer_factory() if signer_factory else signer_for(home)
             _check_stored_seal(existing, digest, signer)
+            _index_stored_seal(seal_path, stored)
             return existing
         if not replace_unanchored:
             raise LocalSealError(
@@ -870,6 +870,28 @@ def _publish_seal(path: Path, payload: Mapping[str, Any]) -> None:
         sealed_set.write_bytes(path, data.encode("utf-8"))
         return
     _atomic_write_json(path, payload)
+
+
+def _index_stored_seal(path: Path, stored: bytes) -> None:
+    """Record a verified ``seal.json`` (its bytes ``stored``) in an encrypted
+    run's authenticated index when that index doesn't name it yet (a Seal
+    written before Seals were indexed, or a crash between its write and the
+    set's finalize), so a retry leaves it where a partial restore that drops
+    it is never read as "not sealed". Held under the run's receipt lock."""
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
+
+    try:
+        root, rel, writer = sealed_set.resolve(path)
+        # An open writer indexes every file it holds when it finalizes; a
+        # finished set's own index is read, never what its open adopted.
+        if root is None or writer is not None:
+            return
+        if rel in sealed_set.open_set(root).indexed:
+            return
+        sealed_set.write_bytes(path, stored)
+    except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
+        raise LocalSealError("existing_seal_unreadable", str(path)) from exc
 
 
 def _check_stored_seal(seal: LocalSealV1, digest: str, signer: "SealSigner") -> None:
@@ -1257,13 +1279,25 @@ def _started_epoch(value: Any) -> Optional[int]:
 
 def _report_bytes(path: Path) -> bytes:
     """A run report's plaintext bytes, decrypted in memory when the run
-    directory is encrypted."""
+    directory is encrypted (:func:`read_run_file`)."""
     from openadapt_flow import sealed_set
 
     try:
-        return sealed_set.read_bytes(path)
+        return read_run_file(path)
     except sealed_set.SealedSetError as exc:
         raise OSError(str(exc)) from exc
+
+
+def read_run_file(path: Path) -> bytes:
+    """A file in a run read to sign, or check a signature over: through its
+    sealed set when the run is encrypted, else from a regular file only and
+    without blocking (:func:`read_regular_file`), so a FIFO or a link put in
+    its place never stalls a signer holding the run's lock."""
+    from openadapt_flow import sealed_set
+
+    if sealed_set.is_sealed_path(path):
+        return sealed_set.read_bytes(path)
+    return read_regular_file(path)
 
 
 def sealed_set_is_file(path: Path) -> bool:

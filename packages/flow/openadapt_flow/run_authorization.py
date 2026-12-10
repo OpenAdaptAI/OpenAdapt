@@ -551,7 +551,6 @@ def seal_authorized(
     ``signer_factory``, then this machine's Seal key), so a refused run never
     opens or makes one; the report sealed is exactly the one checked here.
     """
-    from openadapt_flow import at_rest, crypto, sealed_set
     from openadapt_flow.crypto import CryptoError
     from openadapt_flow.offline_seal import (
         LocalSealError,
@@ -562,6 +561,7 @@ def seal_authorized(
         seal_run,
         signer_for,
     )
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
 
     auth = verify(target)
     if not auth.ok or auth.statement is None:
@@ -571,12 +571,14 @@ def seal_authorized(
     except ManifestUnreadable as exc:
         raise LocalSealError(exc.code, str(exc)) from exc
     try:
-        # The plaintext report, in an encrypted run folder too.
-        raw = sealed_set.read_bytes(Path(run_dir) / "report.json")
-        if crypto.is_encrypted(raw):  # an envelope is never the report
-            raise ValueError("report.json is still encrypted")
+        # The plaintext report, in an encrypted run folder too; in plaintext
+        # from a regular file only, without blocking (a FIFO never stalls
+        # this), and never an envelope.
+        raw = report_bytes_or_refuse(run_dir)
+        if raw is None:
+            raise LocalSealError("report_missing", str(run_dir))
         report = parse_report(raw)
-    except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
+    except (ManifestUnreadable, OSError, ValueError, CryptoError) as exc:
         raise LocalSealError("report_unreadable", str(run_dir)) from exc
     try:
         if run_is_synthetic(Path(run_dir), raw, report=report):

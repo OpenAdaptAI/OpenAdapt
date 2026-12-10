@@ -151,7 +151,20 @@ def fetch_sealed_receipt(
 def attach_receipt(
     run_dir: Path, receipt: Mapping[str, Any], execution_id: str
 ) -> Path:
-    """Write ``receipt`` into ``run_dir/report.json``; keep the prior report."""
+    """Write ``receipt`` into ``run_dir/report.json``; keep the prior report.
+
+    Read, changed and replaced under the run's receipt lock, as every
+    replacement of ``report.json`` is, so a Seal or receipt never publishes
+    over a report replaced after it read it."""
+    from openadapt_flow.receipt_record import receipt_lock
+
+    with receipt_lock(Path(run_dir)):
+        return _attach_receipt_locked(run_dir, receipt, execution_id)
+
+
+def _attach_receipt_locked(
+    run_dir: Path, receipt: Mapping[str, Any], execution_id: str
+) -> Path:
     report_path = Path(run_dir) / "report.json"
     raw = report_path.read_text(encoding="utf-8")
     report = json.loads(raw)

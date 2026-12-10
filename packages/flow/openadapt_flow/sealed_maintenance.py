@@ -104,6 +104,16 @@ def named_lock(name: bytes, *, wait_s: float = 10.0) -> Iterator[float]:
     """The kernel-released lock file for ``name`` in :func:`lock_root`; gives
     the wait's deadline. ``mutation_lock_busy`` once ``wait_s`` has passed."""
     path = lock_root() / (hashlib.sha256(name).hexdigest() + ".lock")
+    with file_lock(path, wait_s=wait_s) as deadline:
+        yield deadline
+
+
+@contextmanager
+def file_lock(path: Path, *, wait_s: float = 10.0) -> Iterator[float]:
+    """The kernel-released lock on the file ``path`` (made if missing, never
+    through a symlink, one link only); gives the wait's deadline.
+    ``mutation_lock_busy`` once ``wait_s`` has passed. A file that can't be
+    made or opened (``EACCES``) raises its ``OSError``."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     descriptor = open_binary(path, flags, 0o600)
     acquired = False
@@ -150,6 +160,17 @@ def named_lock(name: bytes, *, wait_s: float = 10.0) -> Iterator[float]:
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
+
+
+def run_lock_path(run_dir: Path | str, purpose: str) -> Path:
+    """Where the per-run ``purpose`` lock of ``run_dir`` lives: beside the
+    physical run directory (``.<name>.<purpose>.lock`` in its parent), never
+    inside it, so it is no file of the run's sealed set. Derived from the run
+    directory alone, so every process on the host, whatever its
+    ``OPENADAPT_SEALED_LOCK_DIR``, at-rest home, ``TMPDIR`` or ``HOME``, and
+    every name for the run (a symlink, ``link/..``), takes the same file."""
+    real = Path(os.path.realpath(os.fspath(run_dir)))
+    return real.parent / f".{real.name}.{purpose}.lock"
 
 
 def sync_directory(path: Path) -> None:

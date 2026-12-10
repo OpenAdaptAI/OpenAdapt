@@ -51,10 +51,11 @@ import io
 import json
 import os
 import secrets
+import stat
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Final, Iterator, Literal, Optional
 
 from openadapt_flow import crypto
@@ -1543,42 +1544,117 @@ def writing(
         unregister_writer(writer)
 
 
+def _root_key(root: Path | str) -> str:
+    """The key a writer is registered under: its root's physical path, so
+    every name for the directory (a symlink to it, ``link/..``) finds it."""
+    return os.path.realpath(os.fspath(root))
+
+
 def register_writer(writer: SealedSetWriter) -> None:
     with _STATE_LOCK:
-        _WRITERS[_abs(writer.root)] = writer
+        _WRITERS[_root_key(writer.root)] = writer
 
 
 def unregister_writer(writer: SealedSetWriter) -> None:
     with _STATE_LOCK:
-        if _WRITERS.get(_abs(writer.root)) is writer:
-            _WRITERS.pop(_abs(writer.root), None)
+        if _WRITERS.get(_root_key(writer.root)) is writer:
+            _WRITERS.pop(_root_key(writer.root), None)
 
 
 def active_writer(root: Path | str) -> Optional[SealedSetWriter]:
     with _STATE_LOCK:
-        return _WRITERS.get(_abs(root))
+        return _WRITERS.get(_root_key(root))
+
+
+def _set_root(directory: str, writers: tuple[str, ...]) -> Optional[str]:
+    """``directory`` (a physical path) as a registered writer's key or a
+    sealed set's root; None when it is neither. A writer reached by another
+    spelling of its root (another case on a case-insensitive disk) is found
+    by device and inode."""
+    if directory in writers:
+        return directory
+    if not os.path.isfile(os.path.join(directory, HEADER)):
+        return None
+    try:
+        found = os.stat(directory)
+    except OSError:
+        return directory
+    for key in writers:
+        try:
+            if os.path.samestat(found, os.stat(key)):
+                return key
+        except OSError:
+            continue
+    return directory
+
+
+def _step_out(current: str, name: str) -> str:
+    """``current`` (a physical directory) joined with ``name`` through the
+    file system: a symlink is followed, ``..`` is the physical parent."""
+    if name == os.pardir:
+        return os.path.dirname(current)
+    step = os.path.join(current, name)
+    try:
+        linked = stat.S_ISLNK(os.lstat(step).st_mode)
+    except OSError:
+        return step  # not there (yet): nothing to resolve
+    return os.path.realpath(step) if linked else step
 
 
 def _locate(path: Path | str) -> tuple[Optional[str], str]:
-    """Return ``(root, rel)`` of the writer or sealed set holding ``path``."""
-    full = _abs(path)
+    """Return ``(root, rel)`` of the writer or sealed set holding ``path``.
+
+    The path is walked one component at a time. Above a set's root every
+    component is resolved through the file system (a symlink to the run,
+    ``link/..``), so any name for a run reaches its physical root and the
+    writer registered there. Below the root nothing is collapsed: a symlink
+    or a ``..`` there would lead out of (or around) the set, so it refuses
+    (:class:`SealedSetError`) rather than read or write anything, plaintext
+    above all. The nearest set owns the path: a writer on an ancestor
+    directory never shadows a sealed set nested closer to it. The last
+    component stays a name, so a link there is the set's entry, never its
+    target."""
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    parts = list(PurePath(raw).parts)
+    anchor, names = parts[0], parts[1:]
+    leaf = names.pop() if names and names[-1] != os.pardir else None
+    current = os.path.realpath(anchor)
+    found: Optional[str] = None
+    inside: list[str] = []
     with _STATE_LOCK:
-        writers = sorted(_WRITERS, key=len, reverse=True)
-    found = next((root for root in writers if full.startswith(root + os.sep)), None)
-    # The nearest set owns the path: a writer on an ancestor directory never
-    # shadows a sealed set nested closer to it.
-    current = os.path.dirname(full)
-    while found is None or len(current) > len(found):
-        if os.path.isfile(os.path.join(current, HEADER)):
-            found = current
-            break
-        parent = os.path.dirname(current)
-        if parent == current:
-            break
-        current = parent
+        writers = tuple(_WRITERS)  # the walk itself holds no lock
+    for index, name in enumerate(names, 1):
+        if found is None:
+            current = _step_out(current, name)
+            if index < len(names) or leaf is not None:
+                found = _set_root(current, writers)  # a trailing ".." is no root
+            continue
+        if name == os.pardir:
+            raise SealedSetError(
+                f"refusing {path}: '..' below sealed set {found} leaves it"
+            )
+        step = os.path.join(current, name)
+        try:
+            mode = os.lstat(step).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            mode = None  # not made yet: the writer makes it in the set
+        if mode is not None and stat.S_ISLNK(mode):
+            raise SealedSetError(
+                f"refusing {path}: {step} is a symbolic link inside sealed "
+                f"set {found}; nothing is read or written through it"
+            )
+        current = step
+        inside.append(name)
+        nested = _set_root(current, writers) if mode is not None else None
+        if nested is not None:
+            found, inside = nested, []
     if found is None:
+        full = current if leaf is None else os.path.join(current, leaf)
         return None, full
-    return found, full[len(found) + 1 :].replace(os.sep, "/")
+    rel = "/".join(inside + ([leaf] if leaf is not None else []))
+    return found, rel
 
 
 def open_set(root: Path | str, key: Optional[str] = None) -> SealedSet:
@@ -1656,9 +1732,9 @@ def is_sealed_path(path: Path | str) -> bool:
     """Whether ``path`` is, or is inside, a sealed set or active writer."""
     full = _abs(path)
     with _STATE_LOCK:
-        if full in _WRITERS:
+        if _root_key(path) in _WRITERS:
             return True
-    return is_sealed(full) or sealed_root(full) is not None
+    return is_sealed(full) or sealed_root(path) is not None
 
 
 def resolve(
@@ -1692,10 +1768,9 @@ def is_file(path: Path | str) -> bool:
 
 
 def exists(path: Path | str) -> bool:
-    full = _abs(path)
-    root, rel = _locate(full)
+    root, rel = _locate(path)
     if root is None:
-        return os.path.exists(full)
+        return os.path.exists(_abs(path))
     reader = _reader(root)
     return reader.is_file(rel) or reader.is_dir(rel)
 
@@ -1703,11 +1778,11 @@ def exists(path: Path | str) -> bool:
 def is_dir(path: Path | str) -> bool:
     full = _abs(path)
     with _STATE_LOCK:
-        if full in _WRITERS:
+        if _root_key(path) in _WRITERS:
             return True
     if is_sealed(full):
         return True
-    root, rel = _locate(full)
+    root, rel = _locate(path)
     if root is None:
         return os.path.isdir(full)
     return _reader(root).is_dir(rel)
@@ -1718,11 +1793,13 @@ def list_files(directory: Path | str, pattern: str = "*") -> list[Path]:
     (``fnmatch`` on the path relative to ``directory``)."""
     full = _abs(directory)
     with _STATE_LOCK:
-        writer = _WRITERS.get(full)
-    if writer is not None or is_sealed(full):
+        writer = _WRITERS.get(_root_key(directory))
+    if writer is not None:
+        root, prefix = _root_key(directory), ""
+    elif is_sealed(full):
         root, prefix = full, ""
     else:
-        root_opt, rel = _locate(full)
+        root_opt, rel = _locate(directory)
         if root_opt is None:
             base = Path(full)
             if not base.is_dir():
@@ -1785,14 +1862,16 @@ def side_lock(path: Path | str, purpose: str) -> Iterator[None]:
     sealed set (whose writer takes the set's own lock for each write, and
     can't be nested inside it): one per physical directory and purpose, so
     every name for one directory (``/var`` and ``/private/var``, a symlink,
-    ``link/..``, another case on a case-insensitive disk) takes the same lock.
-    It lives with the set's own locks (:func:`~.sealed_maintenance.lock_root`),
-    never under a process's at-rest home: a service and a CLI with different
-    homes take the same one."""
-    from openadapt_flow.sealed_maintenance import named_lock
+    ``link/..``) takes the same lock. It is a file beside the physical run
+    directory (:func:`~.sealed_maintenance.run_lock_path`), derived from the
+    directory alone: two processes with different
+    ``OPENADAPT_SEALED_LOCK_DIR``, at-rest homes, ``TMPDIR`` or ``HOME``
+    take the same one. The set's own lock directory is taken too, so one it
+    can't use refuses here, before anything is read."""
+    from openadapt_flow.sealed_maintenance import file_lock, named_lock, run_lock_path
 
     name = f"side:{purpose}:".encode("ascii") + _physical_identity(path)
-    with named_lock(name):
+    with named_lock(name), file_lock(run_lock_path(path, purpose)):
         yield
 
 

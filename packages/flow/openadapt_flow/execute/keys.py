@@ -741,9 +741,11 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
     try:
         stage.mkdir()
     except OSError as exc:
-        if exc.errno in _READ_ONLY:
-            raise LockDirReadOnly(exc.errno, exc.strerror, str(lock_dir)) from exc
-        raise
+        if exc.errno not in _READ_ONLY:
+            raise
+        if _held_where_read_only(lock):
+            return None  # a holder, or one that can't be judged: waited on
+        raise LockDirReadOnly(exc.errno, exc.strerror, str(lock_dir)) from exc
     installed = False
     try:
         # Made by us just now, so nobody else holds it: its mode is ours to
@@ -788,6 +790,40 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
             _discard_staging(stage, token)
 
 
+def _held_where_read_only(lock: _Lock) -> bool:
+    """Whether a lock may be held at ``lock``, judged where no staging
+    directory can be made beside it (a read-only parent): the lock there is
+    looked at before the parent is ever taken for one no lock is needed in.
+    Nothing there (``ENOENT``) is no holder; nor is a lock directory that
+    holds no owner file and no older publisher's ``pid``: a holder's lock is
+    never empty of its owner (:func:`_acquire_owned_dir`), so that is one
+    released whose name couldn't be removed. Anything else is held: a lock
+    with an owner (a dead one's is cleared by the waiter), and one that
+    can't be looked at or read, which the waiter gives up on once
+    :data:`_UNREADABLE_LOCK_WAIT_S` has passed. A file or a link at the name
+    is a lock no holder releases (``FileExistsError``)."""
+    try:
+        found = lock.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISDIR(found.st_mode):
+        raise FileExistsError(errno.EEXIST, "a lock no holder releases", str(lock.path))
+    try:
+        with lock.hold() as held:
+            entries = held.listdir()
+            if any(name.startswith(_OWNER_PREFIX) for name in entries):
+                return True
+            return any(
+                name in entries and held.is_file_at(name) for name in _PLACEHOLDERS
+            )
+    except FileNotFoundError:
+        return False  # released meanwhile
+    except OSError:
+        return True
+
+
 def _install_lock(stage: _Lock, lock: _Lock) -> None:
     """Rename the filled staging directory to the lock's name, never
     replacing a lock there (see :func:`_acquire_owned_dir`)."""
@@ -803,16 +839,25 @@ def _install_lock(stage: _Lock, lock: _Lock) -> None:
 
 
 def _discard_staging(stage: _Lock, token: str) -> None:
-    """Remove our staging directory and what we put in it; it never held a
-    lock, and nobody else uses its name."""
-    with contextlib.suppress(OSError):
-        stage.chmod(0o700)
-    with contextlib.suppress(OSError):
-        stage.unlink(token)
-    for name in _PLACEHOLDERS:
-        stage.remove_placeholder(name)
-    with contextlib.suppress(OSError):
-        stage.rmdir()
+    """Remove a staging directory and what was put in it; it never held a
+    lock, and nobody else uses its name. It is opened first without
+    following a symlink (or, on Windows, pinned, which refuses a link or
+    junction) and changed only through that handle: something else put at
+    the name, a link above all, is never followed, and its target's mode
+    and contents are never touched."""
+    try:
+        with stage.hold() as held:
+            with contextlib.suppress(OSError):
+                held.chmod(0o700)
+            with contextlib.suppress(OSError):
+                held.unlink(token)
+            for name in _PLACEHOLDERS:
+                held.remove_placeholder(name)
+            if held.is_held_generation():
+                with contextlib.suppress(OSError):
+                    held.rmdir()
+    except OSError:
+        return  # gone, or not a directory: nothing of a staging to remove
 
 
 def _clear_dead_stagings(lock_dir: Path, dir_fd: int | None) -> None:

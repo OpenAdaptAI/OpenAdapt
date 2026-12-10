@@ -710,6 +710,24 @@ def save_report_bytes(run: Path, path: Path, payload: bytes) -> None:
     report_writes.note(run, payload)  # once on disk: signed later only if ours
 
 
+def promote_report(run: Path, candidate: Path) -> None:
+    """Install ``candidate``, a report already saved in ``run``, as its
+    ``report.json`` (a durable resume's terminal report), under
+    :func:`receipt_lock` like every other replacement of ``report.json``, so
+    a Seal or receipt never publishes over a report replaced after it read
+    it. In an encrypted run the rename is a sealed rewrite."""
+    from openadapt_flow import sealed_set
+
+    with receipt_lock(run):
+        if sealed_set.is_sealed_path(candidate):
+            sealed_set.write_bytes(
+                run / "report.json", sealed_set.read_bytes(candidate)
+            )
+            sealed_set.unlink(candidate)
+        else:
+            os.replace(candidate, run / "report.json")
+
+
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
     """:func:`write_receipt_record`, and whether the demo key signed it: what
     the run's receipt line says, never re-read from its provenance."""
@@ -790,12 +808,9 @@ def _read_existing(path: Path) -> bytes:
     """A receipt file already in the run, read for comparison: through its
     sealed set, or, in plaintext, from a regular file only and without
     blocking (a FIFO there would stall the writer under the run's lock)."""
-    from openadapt_flow import sealed_set
-    from openadapt_flow.offline_seal import read_regular_file
+    from openadapt_flow.offline_seal import read_run_file
 
-    if sealed_set.is_sealed_path(path):
-        return sealed_set.read_bytes(path)
-    return read_regular_file(path)
+    return read_run_file(path)
 
 
 def _write_locked(
@@ -976,9 +991,7 @@ def _write_locked(
         ):
             raise ReceiptRecordError("existing_unreadable", "unrecognized receipt file")
         legacy = run_dir / "run-summary.json"
-        if sealed_set.is_file(legacy) and sealed_set.read_bytes(
-            legacy
-        ) != sealed_set.read_bytes(out):
+        if sealed_set.is_file(legacy) and _read_existing(legacy) != _read_existing(out):
             raise ReceiptRecordError(
                 "legacy_summary_conflict", "both summary files exist and differ"
             )
@@ -986,7 +999,14 @@ def _write_locked(
         envelope = r.sign_statement(statement, [(kid, chosen.sign)])
     except KeyUnavailable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
-    if sealed_set.read_bytes(path) != raw:
+    try:
+        # Read as before signing: from a regular file only, without blocking.
+        after = report_bytes_or_refuse(run_dir)
+    except ManifestUnreadable as exc:
+        raise ReceiptRecordError(
+            "report_changed", "report unreadable after signing"
+        ) from exc
+    if after != raw:
         raise ReceiptRecordError("report_changed", "report changed while signing")
     if legacy is not None and not sealed_set.is_file(legacy):
         # Preserve the original bytes; an error before envelope installation
@@ -1019,10 +1039,10 @@ def public_reveal(run_dir: Path) -> list[str]:
     try:
         # Through the sealed set, so an encrypted run's card opens the same
         # fields as a plaintext run's.
-        from openadapt_flow import sealed_set
+        from openadapt_flow.offline_seal import ManifestUnreadable
 
-        report = loads_strict(sealed_set.read_text(Path(run_dir) / "report.json"))
-    except (OSError, ValueError):
+        report = loads_strict((report_bytes_or_refuse(run_dir) or b"{}").decode())
+    except (OSError, ValueError, ManifestUnreadable):
         report = {}
     if (
         summary.get("provenance") == "synthetic-tutorial"
@@ -1489,7 +1509,7 @@ def verify_run_receipt(
     try:
         if not sealed_set.is_file(run_dir / RECEIPT_FILE):
             raise FileNotFoundError(RECEIPT_FILE)
-        envelope = loads_strict(sealed_set.read_text(run_dir / RECEIPT_FILE))
+        envelope = loads_strict(_read_existing(run_dir / RECEIPT_FILE))
     except FileNotFoundError:
         return r._refuse("unsigned", "no receipt.json")
     except (OSError, ValueError):
@@ -1498,7 +1518,7 @@ def verify_run_receipt(
     private = run_dir / PRIVATE_FILE
     if sealed_set.is_file(private):
         try:
-            openings = loads_strict(sealed_set.read_text(private))
+            openings = loads_strict(_read_existing(private))
         except (OSError, ValueError):
             return r._refuse("malformed", "receipt.private.json is not JSON")
     result = r.verify_receipt(envelope, registry, openings=openings)
@@ -1512,7 +1532,7 @@ def verify_run_receipt(
         if not sealed_set.is_file(path):
             continue
         try:
-            data = sealed_set.read_bytes(path)
+            data = _read_existing(path)
         except (OSError, sealed_set.SealedSetError):
             return r._refuse("malformed", "the covered report is unreadable")
         try:
