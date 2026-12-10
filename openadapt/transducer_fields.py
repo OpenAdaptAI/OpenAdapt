@@ -2379,13 +2379,23 @@ def _alone(
             lines.add(n)
         for m in blocks.get(n, ()) if not mine else ():
             out[m] = ""  # the lines a plain record gone holds go with it
+    tops = _history_tops(rows, heads) if gone - held else set()
+    owners: dict[int, int] | None = None
     for up in gone - held:
         # The fields before an inline history header stay, the line's own
-        # (:func:`_before_history`), but for those of a record gone.
-        line = _history_cut(rows[up]) if up in before else None
-        owner = before[up][1] if up in before else None
-        kept = owner is None or owner in lines
-        out[up] = _live_prefix(line, "", True) if line is not None and kept else ""
+        # (:func:`_before_history`), but for those of a record gone, and so
+        # does a label left with no value before it, in place, closed by
+        # :data:`FIELD_BARRIER` (``Mode: \x00`` of ``Mode: | History:``),
+        # never the line gone with the block, so no value below (``Active``)
+        # ever stands in for it on the record kept.
+        line = _history_cut(rows[up]) if up in tops else None
+        kept = "" if line is None else _live_prefix(line, "", True)
+        if kept and up in before:
+            owner = before[up][1]
+        elif kept:
+            owners = _owners(rows, found) if owners is None else owners
+            owner = owners.get(up)
+        out[up] = kept if kept and (owner is None or owner in lines) else ""
     for n, ups in owned.items():
         if not held.issuperset(ups):
             out[n] = ""  # what a heading gone held goes with it
@@ -2462,46 +2472,74 @@ def _before_history(
     inline (``Previous Balance: 5`` of ``Previous Balance: 5 | History:``:
     :func:`_heads_history`) and that no other heading holds, by place, as
     :func:`_live_prefix` keeps them, with the record whose block the line
-    sits in (:func:`_owner`), ``None`` for none: the line's own, so the
+    sits in (:func:`_owners`), ``None`` for none: the line's own, so the
     records of that block read them alone (``  Mode: Active | History:``
     under ``{"ID": "A"}`` is ``A``'s, never ``B``'s below the block), and
     every record reads those no record holds, those below the block too, as
     the whole text shows them, while the rows it holds are history."""
-    top = sorted({min(ups) for ups in heads.values() if ups})
-    starts = sorted(found)
-    blocks: dict[int, set[int]] = {}
+    owners: dict[int, int] | None = None
     out: dict[int, tuple[str, int | None]] = {}
-    for u in top:
+    for u in sorted(_history_tops(rows, heads)):
         line = _history_cut(rows[u])
         text = "" if line is None else _live_prefix(line)
         if text.strip():
-            out[u] = (text, _owner(rows, found, starts, u, blocks))
+            if owners is None:
+                owners = _owners(rows, found)  # read once, for every line
+            out[u] = (text, owners.get(u))
     return out
 
 
-def _owner(
-    rows: list[str],
-    found: _Found,
-    starts: list[int],
-    u: int,
-    blocks: dict[int, set[int]],
-) -> int | None:
-    """The record of ``found`` (starting at ``starts``) whose block line
-    ``u`` sits in, as :func:`_blocks` reads one but for the headings it
+def _history_tops(rows: list[str], heads: Mapping[int, list[int]]) -> set[int]:
+    """The outermost heading naming history (:func:`_heads_history_cut`)
+    over each record of ``heads``, past any ordinary heading holding it
+    (``Details:`` over ``  Mode: Active | History:``), each line read once
+    however many records it is over: none below it, all inside its block,
+    is ever current."""
+    history: dict[int, bool] = {}
+    top: set[int] = set()
+    for ups in heads.values():
+        for u in sorted(ups):
+            if u not in history:
+                history[u] = _heads_history_cut(rows[u])
+            if history[u]:
+                top.add(u)
+                break
+    return top
+
+
+def _owners(rows: list[str], found: _Found) -> dict[int, int]:
+    """The record of ``found`` whose block each other line of ``rows`` sits
+    in, by place, as :func:`_blocks` reads one but for the headings it
     leaves out: a plain record's every line up to the next record, a JSON
-    line's those indented past it (:func:`_indented_below`), each read once
-    into ``blocks`` however many lines ask; ``None`` for none."""
-    k = bisect.bisect_left(starts, u)
-    if not k:
-        return None
-    n = starts[k - 1]
-    pairs, paths, _holds = found[n]
-    if not pairs and paths == [()] and _json_pairs(rows[n]) is None:
-        return n  # a plain record holds every line up to the next one
-    if n not in blocks:
-        end = starts[k] if k < len(starts) else len(rows)
-        blocks[n] = set(_indented_below(rows, n, end))
-    return n if u in blocks[n] else None
+    line's every one indented past it (:func:`_indented_below`), past any
+    record nested deeper in its block and what that holds (``  History:``
+    then ``    {"ID": "Y"}`` under ``{"ID": "A"}``, then ``  Mode: Active
+    | History:``, is ``A``'s still, never left to ``B`` below as no
+    record's), read in one pass however many lines ask."""
+    out: dict[int, int] = {}
+    # Each JSON record whose block is open: its indent and its line.
+    open_: list[tuple[int, int]] = []
+    plain: int | None = None  # a plain record holding every line to the next
+    for n, row in enumerate(rows):
+        if not row.strip():
+            continue
+        m = _INDENTED.match(row)
+        assert m is not None  # it matches any line, empty or not
+        indent = len(m.group(1).expandtabs())
+        while open_ and indent <= open_[-1][0]:
+            open_.pop()
+        if n in found:
+            pairs, paths, _holds = found[n]
+            if not pairs and paths == [()] and _json_pairs(row) is None:
+                plain, open_ = n, []
+            else:
+                plain = None
+                open_.append((indent, n))
+        elif plain is not None:
+            out[n] = plain
+        elif open_:
+            out[n] = open_[-1][1]
+    return out
 
 
 def _live_prefix(line: str, keep: str = "", in_place: bool = False) -> str:
@@ -2527,7 +2565,8 @@ def _live_prefix(line: str, keep: str = "", in_place: bool = False) -> str:
     while end and _takes_next(line[spans[end - 1][0] : spans[end - 1][1]]):
         end -= 1
     if in_place and end < cut:
-        return line[: spans[cut - 1][1]].rstrip() + " " + FIELD_BARRIER
+        head = _trimmed(line[: spans[cut - 1][1]])
+        return head + ("" if head.endswith("\t") else " ") + FIELD_BARRIER
     return line[: spans[end - 1][1]] if end else ""
 
 
@@ -2617,8 +2656,13 @@ def _record_parts(
     # the history header a line heads history by (``History:`` of ``Note:
     # x | History:`` or ``History: | Ref:``), each at most one string however
     # many rows below take it, no space after it copied into each.
-    label = _LineTest(rows, lambda row: row[_label_cut(row)[1] :].rstrip())
+    label = _LineTest(rows, lambda row: _trimmed(row[_label_cut(row)[1] :]))
     header = _LineTest(rows, _history_label)
+    # Whether a history heading is its header alone (``History:``, never
+    # ``Note: x | History:``), read once however many archived rows below
+    # it ask, a padded heading never stripped again for each.
+    bare = _LineTest(rows, lambda row: _heads_history_cut(row) and _is_header(row))
+    indent = _LineTest(rows, lambda row: len(_lead(row).expandtabs()))
     # Each line a heading holding a record holds, by the innermost heading
     # holding it, and each archived heading's part (:func:`_heading_part`).
     inner: dict[int, list[int]] = {}
@@ -2633,19 +2677,30 @@ def _record_parts(
         # names history itself but for its header alone (``History:`` over
         # ``  Mode: Active | History:``), so nothing inside the block is
         # ever read as current: never every heading above again for each
-        # (``History:`` stacked many times).
+        # (``History:`` stacked many times). The heading above is the
+        # nearest one naming history whose block the heading sits in, by
+        # indent, past one stacked over it at its own indent (``History:``
+        # over ``  Audit log:`` then ``  Mode: Active | History:`` is under
+        # ``History:``, never ``Audit log:``, which holds no line at its
+        # indent), else the nearest above.
         chain = sorted(ups)
         mine = set(chain)
         out = []
-        over: int | None = None  # the nearest heading above naming history
+        last: int | None = None  # the nearest heading above naming history
+        # Those naming history whose indent each later one's is past, the
+        # nearest last, their indents rising: each pushed and popped once.
+        around: list[tuple[int, int]] = []
         for u in chain:
-            bare = history(u) and rows[u].strip() == header(u).strip()
-            at = (u, None if bare else over)
+            while around and around[-1][0] >= indent(u):
+                around.pop()
+            over = around[-1][1] if around else last
+            at = (u, None if bare(u) else over)
             if at not in heading_parts:
                 heading_parts[at] = _heading_part(rows, *at, mine, owned, inner, header)
             out.append(heading_parts[at])
             if history(u):
-                over = u
+                last = u
+                around.append((indent(u), u))
         return out
 
     out: list[tuple[str, ...]] = []
@@ -2811,7 +2866,24 @@ def _history_label(row: str) -> str:
     keeps of a heading above it naming history (:func:`_heading_part`)."""
     line = _history_cut(row)
     assert line is not None  # asked only of a line heading history
-    return _lead(row) + line[_label_cut(line)[1] :].rstrip()
+    return _lead(row) + _trimmed(line[_label_cut(line)[1] :])
+
+
+def _trimmed(label: str) -> str:
+    """``label``, a field shown with no value, without the space after it,
+    but for a tab that parts a label from its value (``Ref<tab>``,
+    ``Mode<tab>``: :data:`TAB_FIELD`), kept as one tab: such a label is
+    still one shown with no value, as ``Ref:`` is, never a bare word
+    (``Ref``) that takes no line below nor holds the barrier closing its
+    place."""
+    out = label.rstrip()
+    return out + "\t" if "\t" in label[len(out) :] else out
+
+
+def _is_header(row: str) -> bool:
+    """``row``, a line heading history, is its history header alone
+    (:func:`_history_label`: ``History:``, never ``Note: x | History:``)."""
+    return row.strip() == _history_label(row).strip()
 
 
 def _lead_of(

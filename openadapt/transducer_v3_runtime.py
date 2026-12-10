@@ -656,6 +656,23 @@ def _place(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _wal_place(value: Any) -> str | None:
+    """A form, frame, control or field key a WAL logged, as places compare
+    (:func:`_place`), ``""`` for none logged; ``None`` when it is no text (a
+    list, a map, a number, a bool): a place not known, never read as its
+    ``str`` (``["A"]`` as ``"['A']"``), which names no place a screen shows
+    and so would leave what one shows there unread."""
+    if value is None:
+        return ""
+    return _place(value) if isinstance(value, str) else None
+
+
+def _wal_text(value: Any) -> str:
+    """A control a WAL logged as it was (``"#m"``), ``""`` for none or one
+    logged as no text (:func:`_wal_place`), never its ``str``."""
+    return value if isinstance(value, str) else ""
+
+
 def _locator(at: Sequence[Any]) -> tuple[str, ...]:
     """A write's locator (its commit, field key, DOM id, selector and form)
     as locators compare: each its text, its form as places compare
@@ -778,6 +795,9 @@ def _field_entries(
     # obligation matcher reads them.
     for n, row in enumerate(rows):
         pairs = json_fields(row)
+        # Where the row's text ends, read once: what follows a field is
+        # blank when it starts there, never a copy of it for each field.
+        tail = len(row.rstrip())
         if pairs is not None:
             # A JSON object is read as JSON (:func:`~openadapt.
             # transducer_fields.json_fields`): each top-level key its own
@@ -817,9 +837,9 @@ def _field_entries(
                     out.append((unquoted_label(tab["label"]).strip(), _squash(value)))
                 continue
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
-            rest = row[b:]
-            lead = row[:a]
-            out += _part_entries(part, want, rest, (rows, n + 1, filled), bare, lead)
+            out += _part_entries(
+                part, want, row, (rows, n + 1, filled), bare, (a, b, tail)
+            )
     # One inside an array's element is another record's: it stands against
     # the record's own field, never in for one (:func:`~openadapt.
     # transducer_fields.element_fields_against`), a reopened control of it
@@ -830,19 +850,22 @@ def _field_entries(
 def _part_entries(
     part: str,
     want: str,
-    rest: str,
+    row: str,
     below: tuple[Sequence[str], int, dict[int, int]],
     bare: bool,
-    lead: str = "",
+    at_row: tuple[int, int, int] | None = None,
 ) -> list[tuple[str, str]]:
     """``(label as shown, value)`` of each field under ``want``
-    (:func:`label_key`) that ``part``, one field of a line its space
-    squashed, shows (:func:`_field_entries`), ``rest`` the rest of its line,
-    ``lead`` what comes before it on that line, and ``below`` the lines
-    under it, as all of them, where those under it start and where each
-    line's next non-empty one is (:func:`_below`), never a copy of the rest
-    for each field."""
+    (:func:`label_key`) that ``part``, one field of the line ``row`` its
+    space squashed, shows (:func:`_field_entries`), ``at_row`` where it
+    starts and ends on that line and where the line's text ends (all of
+    ``row`` when not given), and ``below`` the lines under it, as all of
+    them, where those under it start and where each line's next non-empty
+    one is (:func:`_below`): the line read by place, never a copy of what
+    comes before or after the field for each field on it."""
     rows, after, filled = below
+    start_at, end_at, tail = at_row or (0, len(row), len(row.rstrip()))
+    rest_blank = end_at >= tail  # nothing but space after it on its line
     out: list[tuple[str, str]] = []
     # Never a field inside a URL (``Link: https://example.test/item;
     # version=2`` shows no ``version``).
@@ -868,8 +891,10 @@ def _part_entries(
             alone = (
                 end is not None
                 and bare
-                and not (part[end:] + rest).strip()
-                and re.fullmatch(rf"[^\S\n]*{_LIST_MARK}", lead + part[:at]) is not None
+                and rest_blank
+                and not part[end:].strip()
+                and re.fullmatch(rf"[^\S\n]*{_LIST_MARK}", row[:start_at] + part[:at])
+                is not None
             )
             if (m or alone) and not any(a <= at < b for a, b in uris):
                 break
@@ -910,7 +935,7 @@ def _part_entries(
             # | Ref\tN7``), as the obligation matcher reads it.
             # Read only by a field ending its line: one with another field
             # after it on its line holds none, never searching below for it.
-            alone = not (part[m.end() :] + rest).strip()
+            alone = rest_blank and not part[m.end() :].strip()
             nxt = _below(rows, after, filled) if alone else ""
             span = value_below(nxt) if nxt else None
             value = nxt[span[0] : span[1]] if span else ""
@@ -2818,8 +2843,21 @@ def _restored_records(
         ):
             logged.update(dict.fromkeys(every))
             continue
+        # Each locator's views as this summary logged them: two rows of it
+        # that read as one locator (``"#form"`` and ``" #form "``:
+        # :func:`_locator`) logging other views name records not known, the
+        # write contradicted, never the later one's (``[]``) read alone.
+        here: dict[tuple[str, ...], Any] = {}
+        clash: set[tuple[str, ...]] = set()
         for row in rows:
             at = _locator(row)
+            if here.setdefault(at, row[5]) != row[5]:
+                clash.add(at)
+        for row in rows:
+            at = _locator(row)
+            if at in clash:
+                logged[at] = None
+                continue
             if not _digests_well_formed(row[5]) or (
                 _holds_digests(row[5]) and (own is None or own != run)
             ):
@@ -5284,6 +5322,9 @@ class TransducerV3Hooks:
         # forward from commit 1's first run (retried on another form) was
         # saved before commit 2's.
         entries: list[tuple[int, int, Any, Mapping[str, Any]]] = []
+        # A place the WAL logged as no text (:func:`_wal_place`): every
+        # write contradicted (``broken``, below).
+        malformed = False
         for rec in state.saga_commits:
             summary = (
                 rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
@@ -5298,13 +5339,28 @@ class TransducerV3Hooks:
             # The one it logged (an outer plan's, its ``raw_action`` empty),
             # else read from what it logged before that was kept.
             control = summary.get("submit_control")
+            submit = (
+                (_wal_place(control.get("selector")), _wal_place(control.get("dom_id")))
+                if isinstance(control, Mapping)
+                else None
+            )
+            if submit is not None and None in submit:
+                malformed = True  # a control not known, never its ``str``
             ep.commit_submits[rec.commit_index] = (
-                (str(control.get("selector") or ""), str(control.get("dom_id") or ""))
+                (_wal_text(control.get("selector")), _wal_text(control.get("dom_id")))
                 if isinstance(control, Mapping)
                 else _submit_control(logged)
             )
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
+                    # A write's key, control or form logged as no text is
+                    # one not known (:func:`_wal_place`): every write
+                    # contradicted, never a place read off its ``str``.
+                    if any(
+                        _wal_place(fw.get(k)) is None
+                        for k in ("field_key", "dom_id", "selector", "container")
+                    ):
+                        malformed = True
                     seq = (
                         _int(fw["executed_seq"])
                         if "executed_seq" in fw
@@ -5319,9 +5375,9 @@ class TransducerV3Hooks:
                 in_form=bool(fw.get("in_form", True)),
                 restored=True,
                 on_record=bool(fw.get("on_record", False)),
-                dom_id=str(fw.get("dom_id") or ""),
-                selector=str(fw.get("selector") or ""),
-                container=_place(fw.get("container")),
+                dom_id=_wal_text(fw.get("dom_id")),
+                selector=_wal_text(fw.get("selector")),
+                container=_wal_place(fw.get("container")) or "",
                 off_record=bool(fw.get("off_record", False)),
                 named=fw.get("named") is True,
                 label=str(fw.get("label") or ""),
@@ -5364,14 +5420,20 @@ class TransducerV3Hooks:
         latest = _latest_saved(state.saga_commits)
         summary = latest.action_summary if latest is not None else {}
         # The form the save that ran last submitted, typed into or not.
-        ep.submitted_form = _place(summary.get("submitted_form"))
-        if latest is not None and summary.get("ambiguous_save") is True:
+        # One logged as no text (``["A"]``: :func:`_wal_place`) is a form
+        # not known: the save stands as one a Save two forms share made,
+        # never verified, never a form named ``['A']`` no screen shows.
+        submitted = _wal_place(summary.get("submitted_form"))
+        ep.submitted_form = submitted or ""
+        if latest is not None and (
+            submitted is None or summary.get("ambiguous_save") is True
+        ):
             ep.ambiguous_save_commit = latest.commit_index
         elif latest is not None:
             # An earlier ambiguous Save a later file write or API call left
             # standing (:meth:`note_commit`).
             ep.ambiguous_save_commit = _int(summary.get("ambiguous_save_commit"))
-        broken = False
+        broken = malformed
 
         def listed(key: str, shaped: Callable[[Any], bool]) -> tuple[list[Any], bool]:
             # The members shaped as one, and whether all were. One that is
@@ -5469,8 +5531,11 @@ class TransducerV3Hooks:
         # (``reopened_fields``): what it holds still stands, judged here as a
         # screen is, and is logged again only as markers
         # (:meth:`_persist_reopened`), never as the values.
+        # A place logged as no text (``["#form"]``: :func:`_wal_place`) is
+        # one not known: what it held stands at every place (``""``), never
+        # at a form named ``['#form']`` no write is in.
         legacy = [
-            (str(f[0]), _place(f[1]), str(f[2]), 0)
+            (str(f[0]), _wal_place(f[1]) or "", str(f[2]), 0)
             for f in listed(
                 "reopened_fields",
                 lambda f: isinstance(f, (list, tuple)) and len(f) in (3, 4),
@@ -6020,6 +6085,11 @@ class TransducerV3Hooks:
             # key whose controls all agree, never an ambiguous one. An
             # equivalent value (``12/16/2026`` for ``2026-12-16``) is it.
             shown = shows.get(id(w), set())
+            # A value holding what the reader writes into the text
+            # (:func:`~openadapt.transducer_fields.holds_reader_mark`) is
+            # never one a screen shows: its reopened control showing it, the
+            # value as saved, confirms nothing of it (``Active\x00B``).
+            marked = holds_reader_mark(w.value) or any(map(holds_reader_mark, shown))
             label = _write_label(w)
             siblings = _sibling_labels(w, ep.writes)
             held = _write_controlled(w, ep.writes, ep.reopened_fields)
@@ -6074,7 +6144,7 @@ class TransducerV3Hooks:
                 if not self.owner._scope_names(state, back, w.commit_index):
                     continue
                 if controls:
-                    if shown:
+                    if shown and not marked:
                         by_control.append((w, siblings))
                 elif _read_back_in(w, raw_text, siblings):
                     # A short value too, under its own label (``Mode: On``),
@@ -6094,7 +6164,7 @@ class TransducerV3Hooks:
                 # write may be on with the others (``ID: B`` after ``ID: A``:
                 # :func:`_control_ids`).
                 w.confirmed = False
-                if shown:
+                if shown and not marked:
                     by_control.append((w, siblings))
             elif _read_back_in(w, raw_text, siblings):
                 # The read-back is not an editable form and shows the pinned

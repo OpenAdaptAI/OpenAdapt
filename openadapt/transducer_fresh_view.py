@@ -354,11 +354,15 @@ def value_in_confirmed_writes(
     the agent wrote and later saw on a saved screen: ``units 1`` is not met
     by ``units 12``. One holding what the reader writes into the text
     (:func:`~openadapt.transducer_fields.holds_reader_mark`) is never met:
-    a screen never shows the reader's marks."""
+    a screen never shows the reader's marks, nor is one met by a confirmed
+    value holding one."""
 
     want = _norm(expected)
     if not want or holds_reader_mark(expected):
         return False
+    # Nor is one met by a confirmed value holding one (``Active\x00B`` for
+    # ``Active``): no screen showed it.
+    confirmed = [v for v in confirmed if not holds_reader_mark(v)]
     # A pin as values compare, a URI in its own case (:func:`_norm_value`):
     # ``urn:example:abc`` is never ``urn:example:ABC``.
     if any(_norm_value(_squash(expected)) == _norm_value(_squash(p)) for p in pinned):

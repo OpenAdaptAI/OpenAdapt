@@ -1740,24 +1740,41 @@ class _Fold:
         self.labels = labels
         #: Each run one part longer, by that part (its ``id``), folded once.
         self.after: dict[int, _Fold] = {}
+        #: Each label's state on the run (:meth:`state`), read once: a run
+        #: one part longer reads it here, never down the whole run again.
+        self.states: dict[str, bool | None] = {}
+        #: Every label any run from the same first part shows: one none
+        #: shows is shown on no run, read without going down any.
+        self.shown: set[str] = parent.shown if parent else set()
         #: How many labels the run proves: shown, and the written value on
         #: every part showing it.
         self.proved = parent.proved if parent else 0
         for label, ok in labels.items():
             before = parent.state(label) if parent else None
             after = ok if before is None else before and ok
+            self.states[label] = after
             self.proved += (after is True) - (before is True)
+        self.shown.update(labels)
 
     def state(self, label: str) -> bool | None:
         """Whether ``label`` shows the written value on every part of the
-        run showing it, ``None`` when none does."""
-        out: bool | None = None
+        run showing it, ``None`` when none does: down the run only to the
+        first run that has read it (:attr:`states`), each run's read once,
+        so headings stacked many times, each a run one part longer, read
+        each label in time linear in them, never the run below again."""
+        if label not in self.shown:
+            return None
+        down: list[_Fold] = []
         fold: _Fold | None = self
-        while fold is not None:
+        while fold is not None and label not in fold.states:
+            down.append(fold)
+            fold = fold.parent
+        out = fold.states[label] if fold is not None else None
+        for fold in reversed(down):
             ok = fold.labels.get(label)
             if ok is not None:
                 out = ok if out is None else out and ok
-            fold = fold.parent
+            fold.states[label] = out
         return out
 
 
