@@ -29,6 +29,7 @@ from openadapt.transducer_fields import (
     FIELD_BARRIER,
     FIELD_PART,
     HISTORY_WORDS,
+    IDENTITY_WORDS,
     URI_MASK,
     _field_spans,
     _own_uri_end,
@@ -47,6 +48,7 @@ from openadapt.transducer_fields import (
     label_key,
     mask_uris,
     names_a_field,
+    on_record,
     quoted_empty,
     shows_whole_uri,
     split_lines,
@@ -646,7 +648,7 @@ def _field_parts(
 
     out: list[tuple[str, str]] = []
     elements: list[tuple[str, str]] = []
-    shown = current_fields(text).split("\n")
+    shown = current_fields(text, keep=keep).split("\n")
     for n, raw in enumerate(shown):
         pairs = json_fields(raw)
         if pairs is not None:
@@ -661,7 +663,7 @@ def _field_parts(
         spans = _field_spans(raw)
         for i, (a, b) in enumerate(spans):
             part = raw[a:b]
-            if history_header(part):
+            if history_header(part, keep):
                 break  # the rest of the line is history
             m = field_match(part)
             if not m or _in_uri(part, m) or not names_a_field(m["label"]):
@@ -758,7 +760,8 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     # (``Previous Balance``) keeps its own field and no other history
     # (:func:`~openadapt.transducer_fields.without_history_fields`), as the
     # runtime reads a write.
-    text = without_history_fields(current_fields(text), keep=ob.label or "")
+    keep = ob.label or ""
+    text = without_history_fields(current_fields(text, keep=keep), keep=keep)
     # A key nested inside a JSON object's value is a field too, at any depth
     # (``{"Record": {"Dose": "50"}}``), as every write and identity check
     # reads one (:func:`_field_parts`).
@@ -1294,10 +1297,9 @@ def _shows_identity(want: str, value: str) -> bool:
 
 
 #: Words a label names a record's identity with (``Ref``, ``Record ID``,
-#: ``URN``).
-_IDENTITY_WORDS = frozenset(
-    {"id", "ref", "reference", "record", "key", "code", "number", "uri", "urn", "mrn"}
-)
+#: ``URN``), the one set a JSON record is told by (:func:`~openadapt.
+#: transducer_fields.on_record`).
+_IDENTITY_WORDS = IDENTITY_WORDS
 
 
 def _identity_label_tokens(label: str) -> set[str]:
@@ -1581,8 +1583,24 @@ def diff_readback_against_obligations(
     verified: list[str] = []
     missing: list[CompiledFieldObligation] = []
     writes = [*obligations, *written]
+    text = readback_text or ""
+    # Of two JSON records or more, only those showing the record's identity
+    # prove any other value: a field of another record never does (``{"ID":
+    # "A01", "Ref": "Beta"}`` then ``{"ID": "B02", "Dose": "5"}``), while
+    # what any record shows still stands against it (:func:`~openadapt.
+    # transducer_fields.on_record`).
+    identities = [o for o in required if o.kind == "record_identity"]
+    own = (
+        on_record(text, lambda t: all(_value_in_text(o, t, writes) for o in identities))
+        if identities
+        else text
+    )
     for ob in required:
-        if _value_in_text(ob, readback_text or "", writes):
+        if _value_in_text(ob, text, writes) and (
+            ob.kind == "record_identity"
+            or own == text
+            or _value_in_text(ob, own, writes)
+        ):
             ob.status = ObligationStatus.VERIFIED
             ob.observed_value = ob.expected_value
             verified.append(ob.field_id)

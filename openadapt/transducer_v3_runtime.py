@@ -38,6 +38,7 @@ from openadapt.transducer_fields import (
     _LABEL_SEP,
     _LIST_MARK,
     _PAREN_FILL,
+    _TAB_AHEAD,
     _VALUE,
     COMBINING_MARKS,
     TAB_FIELD,
@@ -55,6 +56,7 @@ from openadapt.transducer_fields import (
     label_key,
     mask_uris,
     mask_uris_but,
+    on_record,
     shows_whole_uri,
     unquoted_label,
     uri_spans,
@@ -1047,7 +1049,7 @@ def _record_now(text: str, label: str) -> str:
     without_history_fields`), but ``label``'s own field when its own label
     names history (``Previous Balance``), never inside another history
     block (``Previous Entry:`` then ``{"Previous Balance": "5"}``)."""
-    return without_history_fields(current_fields(text), keep=label)
+    return without_history_fields(current_fields(text, keep=label), keep=label)
 
 
 def _sibling_labels(w: SavedWrite, writes: Sequence[SavedWrite]) -> set[str]:
@@ -1250,7 +1252,9 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     field_values_only`. A URL pin ending in its own ``.`` shows only with
     it (``https://q.test/AX.``: :func:`~openadapt.transducer_fields.
     shows_whole_uri`), and a URN pin ending in a bracket or quote only with
-    it, never the one around it (``(urn:example:P)``)."""
+    it, never the one around it (``(urn:example:P)``). Of two JSON records
+    or more (``{"ID": "A01", ...}`` then ``{"ID": "B02", ...}``), every one
+    shows the pins, or the text shows another record too."""
     text = without_history_fields(current_fields(text))
     if not _norm_text(text):
         return False
@@ -1311,7 +1315,11 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
             for _l, v in _field_entries(text, label, nested=True)
         ):
             return False
-    return True
+    # Of two JSON records or more on it (``{"ID": "A01", "Ref": "Beta"}``
+    # then ``{"ID": "B02", "Dose": "5"}``), each shows the pinned record, or
+    # it shows another beside it, and which one a value is saved on is not
+    # known (:func:`~openadapt.transducer_fields.on_record`).
+    return on_record(text, lambda t: _shows_pins(t, pins)) == text
 
 
 def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> bool:
@@ -1332,10 +1340,12 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     (``Previous: | Status: Active``,
     :func:`~openadapt.transducer_fields.current_fields`) is never read."""
     value = _norm_text(w.value)
-    text = current_fields(text)
+    label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
+    # A heading its own label names (``Previous Balance:`` then ``  9``) is
+    # its own field, never a history block (:func:`_record_now`).
+    text = current_fields(text, keep=label)
     if not value or not _norm_text(text):
         return False
-    label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     # Never a field its own label names history, nor the value a history
     # label alone on its line leaves to the line below it (``Previous
     # Entry:`` then ``{"Dose": "5"}``), read before its own field binds, as
@@ -1416,9 +1426,12 @@ def _read_back_own(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> 
 def _without_fields_naming(text: str, label: str) -> str:
     """``text`` without any field whose label holds ``label`` among other
     words (``Previous Notes:``, ``Notes history:``, ``Previous_Notes:``,
-    ``Previous Notes<tab>x``), value and all: one alone on its line takes the lines below it, up to a
-    blank line or another ``Label:`` (``Previous Notes:`` then ``Ships
-    Monday``), its first value line past any blank lines, as
+    ``Previous Notes<tab>x``, ``Other (mode: A) number<tab>x``: a
+    separator inside a note in parentheses is the label's), value and all:
+    one alone on its line takes the lines below it, up to a blank line or
+    another field (``Label:`` or ``Label<tab>``: ``Previous Notes:`` then
+    ``Ships Monday``, never ``Note<tab>x``), its first value line past any
+    blank lines, as
     :func:`~openadapt.transducer_fields.without_history_fields` reads one
     (``Previous Notes:``, a blank line, then ``Ships Monday``)."""
     # The label's words a whole run of the shown label's, as labels compare
@@ -1442,6 +1455,11 @@ def _without_fields_naming(text: str, label: str) -> str:
             json_rows.append((at, at + len(row)))
         rows.append(row)
     text = "\n".join(rows)
+    # Each field read on the text with what balanced parentheses hold
+    # filled (:func:`~openadapt.transducer_fields.flat_parens`), so a
+    # separator inside a note in its label (``Other (mode: A) number\t``)
+    # never ends that label; the text itself is what is kept.
+    flat = flat_parens(text)
     # Its separator a ``:``, ``=`` or tab alike (``Other number\tRefToken42``),
     # as every field reader parts one (:func:`~openadapt.transducer_fields.
     # field_match`).
@@ -1449,13 +1467,14 @@ def _without_fields_naming(text: str, label: str) -> str:
         rf"{_FIELD_START}[^\S\n]*([^\n\r|;,:=\t]*?)(?:[^\S\n]*[:=]|\t){_VALUE}",
         re.I,
     )
+    # Another field on a line of its own, a ``Label:`` or a ``Label<tab>``
+    # alike (``Note\tRefToken42``): never a value line of the one above.
+    starts = rf"(?!{_LABEL_AHEAD}|{_TAB_AHEAD})"
     # A value line below a history label alone on its line: up to a blank
-    # line or another ``Label:``.
-    below = re.compile(rf"[^\S\n]*[\n\r](?!{_LABEL_AHEAD})[^\S\n]*\S[^\n\r]*", re.I)
+    # line or another field.
+    below = re.compile(rf"[^\S\n]*[\n\r]{starts}[^\S\n]*\S[^\n\r]*", re.I)
     # A label with no value: its value is the next non-empty line.
-    first = re.compile(
-        rf"(?:[^\S\n]*[\n\r])+(?!{_LABEL_AHEAD})[^\S\n]*\S[^\n\r]*", re.I
-    )
+    first = re.compile(rf"(?:[^\S\n]*[\n\r])+{starts}[^\S\n]*\S[^\n\r]*", re.I)
 
     def json_free(more: re.Match[str] | None) -> TypeGuard[re.Match[str]]:
         # A value line found, crossing no JSON object on its own line: that
@@ -1465,9 +1484,9 @@ def _without_fields_naming(text: str, label: str) -> str:
         )
 
     out, at, pos = [], 0, 0
-    while want and (m := field.search(text, pos)):
+    while want and (m := field.search(flat, pos)):
         pos = m.start() + 1
-        if m.start() < at or not holds.search(label_key(m.group(1))):
+        if m.start() < at or not holds.search(label_key(text[m.start(1) : m.end(1)])):
             continue
         if any(a <= m.start() + 1 and m.start() < b for a, b in json_rows):
             continue  # inside a JSON object: read as JSON above

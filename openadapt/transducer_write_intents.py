@@ -67,9 +67,13 @@ _ACTION_VERBS = (
     r"|click|press|close|cancel|delete|remove|navigate|go|find|search|review"
     r"|print|send|create|toggle|enable|disable|upload|download|log|sign)"
 )
-#: Every determiner and possessive a noun phrase starts with (``the``,
-#: ``their``, ``those``), in any case.
-_DETERMINERS = r"(?i:the|an?|this|that|these|those|my|your|his|her|its|our|their)"
+#: Every determiner, possessive and quantifier a noun phrase starts with
+#: (``the``, ``their``, ``those``, ``each``, ``every``, ``either``,
+#: ``another``, ``any``), in any case.
+_DETERMINERS = (
+    r"(?i:the|an?|this|that|these|those|my|your|his|her|its|our|their|each"
+    r"|every|either|neither|another|any|some|all|both|no|several|many|few|such)"
+)
 #: A clause another verb starts after a checkbox's ``and``, never a checkbox
 #: label the same command goes on to: told by its shape, in its own case, as
 #: a verb is written mid-sentence. An action verb in lowercase (``read the
