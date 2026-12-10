@@ -67,6 +67,9 @@ _ACTION_VERBS = (
     r"|click|press|close|cancel|delete|remove|navigate|go|find|search|review"
     r"|print|send|create|toggle|enable|disable|upload|download|log|sign)"
 )
+#: Every determiner and possessive a noun phrase starts with (``the``,
+#: ``their``, ``those``), in any case.
+_DETERMINERS = r"(?i:the|an?|this|that|these|those|my|your|his|her|its|our|their)"
 #: A clause another verb starts after a checkbox's ``and``, never a checkbox
 #: label the same command goes on to: told by its shape, in its own case, as
 #: a verb is written mid-sentence. An action verb in lowercase (``read the
@@ -74,11 +77,12 @@ _ACTION_VERBS = (
 #: case before a determiner (``Read the Sync field``, ``Open the Orders
 #: box``), or any lowercase word before one (``inspect the Sync box``);
 #: never a label in its own capitals (``Read Receipts box``, ``Open Orders
-#: box``).
+#: box``). A verb is a word of its own, a space after it: one a hyphen joins
+#: to the next is a modifier (``read-only mode box``, ``check-in box``).
 _OTHER_VERB_CLAUSE = (
-    rf"(?-i:(?:{_ACTION_VERBS}|compare)\b"
-    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+(?:the|a|an|this|that|my|your)\b"
-    r"|(?!(?:the|a|an)\b)[a-z]+[^\S\n]+(?:the|a|an|this|that|my|your)\b)"
+    rf"(?-i:(?:{_ACTION_VERBS}|compare)(?=\s)"
+    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+{_DETERMINERS}\b"
+    rf"|(?!{_DETERMINERS}\b)[a-z]+[^\S\n]+{_DETERMINERS}\b)"
 )
 #: ``check`` as a verb: never the first word of the noun ``check box``.
 _CHECK = r"check(?![^\S\n]+box\b)"

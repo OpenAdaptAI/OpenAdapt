@@ -25,7 +25,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from openadapt._evidence import Verdict, evaluate_field, infer_kind
 from openadapt.transducer_cow_container import run_probes, synthesize_probes
@@ -46,8 +46,10 @@ from openadapt.transducer_fields import (
     _json_pairs,
     _Pairs,
     current_fields,
+    element_fields_against,
     flat_parens,
     fold_outside_uris,
+    json_element_fields,
     json_fields,
     json_nested_fields,
     label_key,
@@ -700,12 +702,14 @@ def _field_entries(
     value is read too, at any depth (``{"Record": {"Name": "Gamma"}}``
     shows ``Name``: :func:`~openadapt.transducer_fields.
     json_nested_fields`), so a pinned field shown there with another value
-    names another record."""
+    names another record; one inside an array's element only where the
+    record shows the field too, never alone."""
     want = label_key(label.strip().rstrip(":="))
     if not want:
         return []
     rows = str(text).split("\n")
     out: list[tuple[str, str]] = []
+    elements: list[tuple[str, str]] = []
     # Each line parted into its fields as shown, tabs and all, before any
     # space is squashed (:func:`_row_fields`): ``Note: Albion | Ref\tN7`` is
     # two fields, never one ``Note`` of ``Albion | Ref N7``, as the
@@ -719,7 +723,12 @@ def _field_entries(
             # a string holds no field of its own, as the obligation matcher
             # reads it.
             if nested:
-                pairs += json_nested_fields(row) or []
+                pairs += json_nested_fields(row, keep=label) or []
+                elements += [
+                    (unquoted_label(k).strip(), _squash(v))
+                    for k, v in json_element_fields(row, keep=label) or []
+                    if label_key(unquoted_label(k)) == want
+                ]
             out += [
                 (unquoted_label(k).strip(), _squash(v))
                 for k, v in pairs
@@ -749,7 +758,10 @@ def _field_entries(
             rest = row[b:]
             lead = row[:a]
             out += _part_entries(part, want, rest, rows[n + 1 :], bare, lead)
-    return out
+    # One inside an array's element is another record's: it stands against
+    # the record's own field, never in for one (:func:`~openadapt.
+    # transducer_fields.element_fields_against`).
+    return element_fields_against(out, elements)
 
 
 def _part_entries(
@@ -1403,8 +1415,8 @@ def _read_back_own(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> 
 
 def _without_fields_naming(text: str, label: str) -> str:
     """``text`` without any field whose label holds ``label`` among other
-    words (``Previous Notes:``, ``Notes history:``, ``Previous_Notes:``),
-    value and all: one alone on its line takes the lines below it, up to a
+    words (``Previous Notes:``, ``Notes history:``, ``Previous_Notes:``,
+    ``Previous Notes<tab>x``), value and all: one alone on its line takes the lines below it, up to a
     blank line or another ``Label:`` (``Previous Notes:`` then ``Ships
     Monday``), its first value line past any blank lines, as
     :func:`~openadapt.transducer_fields.without_history_fields` reads one
@@ -1430,8 +1442,12 @@ def _without_fields_naming(text: str, label: str) -> str:
             json_rows.append((at, at + len(row)))
         rows.append(row)
     text = "\n".join(rows)
+    # Its separator a ``:``, ``=`` or tab alike (``Other number\tRefToken42``),
+    # as every field reader parts one (:func:`~openadapt.transducer_fields.
+    # field_match`).
     field = re.compile(
-        rf"{_FIELD_START}[^\S\n]*([^\n\r|;,:=]*?)[^\S\n]*[:=]{_VALUE}", re.I
+        rf"{_FIELD_START}[^\S\n]*([^\n\r|;,:=\t]*?)(?:[^\S\n]*[:=]|\t){_VALUE}",
+        re.I,
     )
     # A value line below a history label alone on its line: up to a blank
     # line or another ``Label:``.
@@ -1440,6 +1456,14 @@ def _without_fields_naming(text: str, label: str) -> str:
     first = re.compile(
         rf"(?:[^\S\n]*[\n\r])+(?!{_LABEL_AHEAD})[^\S\n]*\S[^\n\r]*", re.I
     )
+
+    def json_free(more: re.Match[str] | None) -> TypeGuard[re.Match[str]]:
+        # A value line found, crossing no JSON object on its own line: that
+        # is a record of its own, read as JSON above.
+        return more is not None and not any(
+            more.start() < b and a < more.end() for a, b in json_rows
+        )
+
     out, at, pos = [], 0, 0
     while want and (m := field.search(text, pos)):
         pos = m.start() + 1
@@ -1448,15 +1472,17 @@ def _without_fields_naming(text: str, label: str) -> str:
         if any(a <= m.start() + 1 and m.start() < b for a, b in json_rows):
             continue  # inside a JSON object: read as JSON above
         end = m.end()
-        if not m.group(2).strip() and (line := first.match(text, end)):
+        # Shown with no value, it takes the next non-empty line, never a JSON
+        # object on its own line (``Other number:`` then ``{"Note": "x"}``):
+        # that is a record of its own, read as JSON above.
+        line = None if m.group(2).strip() else first.match(text, end)
+        if json_free(line):
             end = line.end()
         # Its value may go on below, inline value or not (``Previous Notes:
         # Prior entry`` then ``  Ships Monday``), never into a JSON object on
         # its own line (``Other number: stale`` then ``{"Note": "x"}``): that
         # is a record of its own, read as JSON above.
-        while (more := below.match(text, end)) and not any(
-            more.start() < b and a < more.end() for a, b in json_rows
-        ):
+        while json_free(more := below.match(text, end)):
             end = more.end()
         out.append(text[at : m.start()] + "\n")
         at = end

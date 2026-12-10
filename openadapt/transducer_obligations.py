@@ -34,10 +34,12 @@ from openadapt.transducer_fields import (
     _own_uri_end,
     _replace_uris,
     current_fields,
+    element_fields_against,
     field_match,
     history_header,
     iso_span,
     iter_uri_spans,
+    json_element_fields,
     json_field_leaves,
     json_fields,
     json_nested_fields,
@@ -449,6 +451,10 @@ def _bound_field(
     # a separator inside it once its tab is a space (``Ready\tState:
     # Closed``), read whole here.
     whole: list[str] = []
+    # Each value an array's element shows under ``label`` (:func:`~openadapt.
+    # transducer_fields.json_element_fields`): another record's, standing
+    # against a value the record shows, never in for one.
+    stops: list[str] = []
     if label:
         lines = []
         for line in text.split("\n"):
@@ -472,8 +478,13 @@ def _bound_field(
                 # A JSON object is read as JSON: each top-level key its own
                 # field, and each nested inside its value, at any depth,
                 # what a string holds no field of its own.
-                pairs += json_nested_fields(line) or []
+                pairs += json_nested_fields(line, keep=label) or []
                 whole += [v for k, v in pairs if key(k) == key(label)]
+                stops += [
+                    v
+                    for k, v in json_element_fields(line, keep=label) or []
+                    if key(k) == key(label)
+                ]
                 lines.append(_blank(line, 0, len(line)))
                 continue
             out, at = [], 0
@@ -505,6 +516,8 @@ def _bound_field(
             lines.append("".join([*out, line[at:]]))
         text = "\n".join(lines)
     result = evaluate_field(expected, text, label=label, kind=kind)
+    if stops and (whole or result.basis == "label"):
+        whole += stops
     if not whole:
         return result
     labelled = result.basis == "label"
@@ -595,7 +608,9 @@ _LABEL_STOPWORDS = frozenset(
 )
 
 
-def _field_parts(text: str, nested: bool = False) -> list[tuple[str, str]]:
+def _field_parts(
+    text: str, nested: bool = False, keep: str = ""
+) -> list[tuple[str, str]]:
     """``(label, value)`` for every ``Label: value`` or ``Label = value``
     field of a read-back, each of several on one line apart where the
     runtime's field reader parts them
@@ -623,15 +638,24 @@ def _field_parts(text: str, nested: bool = False) -> list[tuple[str, str]]:
     ``nested``, each key nested inside a JSON object's value is a field
     too, at any depth (``{"Record": {"Name": "Gamma"}}`` shows ``Name``:
     :func:`~openadapt.transducer_fields.json_nested_fields`), where a field
-    showing another value names another record."""
+    showing another value names another record, and so does one inside an
+    array's element where the record shows a field of its label (:func:`~
+    openadapt.transducer_fields.element_fields_against`), ``keep`` (a field asked for
+    whose own label names history: ``Previous Balance``) kept there as
+    :func:`~openadapt.transducer_fields.without_history_fields` keeps it."""
 
     out: list[tuple[str, str]] = []
+    elements: list[tuple[str, str]] = []
     shown = current_fields(text).split("\n")
     for n, raw in enumerate(shown):
         pairs = json_fields(raw)
         if pairs is not None:
             if nested:
-                pairs += json_nested_fields(raw) or []
+                pairs += json_nested_fields(raw, keep=keep) or []
+                elements += [
+                    (_squash(unquoted_label(k)), _squash(v))
+                    for k, v in json_element_fields(raw, keep=keep) or []
+                ]
             out += [(_squash(unquoted_label(k)), _squash(v)) for k, v in pairs]
             continue
         spans = _field_spans(raw)
@@ -656,7 +680,9 @@ def _field_parts(text: str, nested: bool = False) -> list[tuple[str, str]]:
                 span = value_below(nxt)
                 value = _squash(nxt[span[0] : span[1]]) if span else ""
             out.append((_squash(unquoted_label(m.group("label"))), value))
-    return out
+    # A field of an array's element is another record's: it stands against
+    # the record's own field of its label, never in for one.
+    return element_fields_against(out, elements)
 
 
 def _label_units(label: str) -> set[str]:
@@ -736,7 +762,7 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     # A key nested inside a JSON object's value is a field too, at any depth
     # (``{"Record": {"Dose": "50"}}``), as every write and identity check
     # reads one (:func:`_field_parts`).
-    lines = _field_parts(text, nested=True)
+    lines = _field_parts(text, nested=True, keep=ob.label or "")
     # The units the obligation's own label names (``Mg`` of ``Weight
     # (Mg)``), which a field matched by a shorter label must show too.
     own_units = _label_units(ob.label or "")

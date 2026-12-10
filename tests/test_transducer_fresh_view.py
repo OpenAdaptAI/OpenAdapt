@@ -15778,3 +15778,132 @@ def test_r64_a_possessive_lookahead_reads_quoted_and_symbol_labels(
     row = f"'Board Settings' {label}: {uri}"
     assert _shows_pins(row, {"record": uri})
     assert value_in_confirmed_writes(uri, [row])
+
+
+def test_r65_fields_of_separate_json_array_elements_never_make_one_record() -> None:
+    instruction = "Open the record with Ref 'Beta' and set Dose to '5'. Save it."
+    obs = compile_write_obligations(instruction)
+    split = '{"records":[{"ID":"A01","Ref":"Beta"},{"ID":"B02","Dose":"5"}]}'
+    assert not _r44_ok(obs, split)
+    tr, state = _reopen_run({"ref": "Beta"}, [("5", split)], instruction)
+    assert _claim(tr, state) != "VERIFIED"
+    one = '{"records":{"ID":"A01","Ref":"Beta","Dose":"5"}}'
+    assert _r44_ok(obs, one)
+    # An element's field still stands against the record's own (R64).
+    other = 'Ref: Beta\nDose: 5\n{"records":[{"ID":"B02","Dose":"9"}]}'
+    assert not _r44_ok(obs, other)
+    tr, state = _reopen_run({"ref": "Beta"}, [("5", other)], instruction)
+    assert _claim(tr, state) != "VERIFIED"
+
+
+def test_r65_a_stripped_history_heading_never_eats_the_json_row_below() -> None:
+    from openadapt.transducer_fields import current_fields
+
+    instruction = "Open the record with Ref 'Beta' and set Dose to '5'. Save it."
+    obs = compile_write_obligations(instruction)
+    text = 'Ref: Beta\nDose: 5\nHistory:\n  Dose: 2\n{"Dose":"9"}'
+    once = current_fields(text)
+    assert "History" not in once
+    assert current_fields(once) == once
+    assert '{"Dose":"9"}' in once
+    assert not _r44_ok(obs, text)
+    tr, state = _reopen_run({"ref": "Beta"}, [("5", text)], instruction)
+    assert _claim(tr, state) != "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "past",
+    [
+        "Audit log\n  Ref: Beta",
+        "Revisions\n  Ref: Beta",
+        'Audit log:\n{"Ref":"Beta"}',
+        "History:\n Ref: Beta",
+    ],
+)
+def test_r65_every_history_heading_shape_is_read_alike(past: str) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    instruction = "Open the record with Ref 'Beta' and set Dose to '5'. Save it."
+    obs = compile_write_obligations(instruction)
+    text = f"Dose: 5\n{past}"
+    assert not _shows_pins(text, {"ref": "Beta"})
+    assert not _r44_ok(obs, text)
+    tr, state = _reopen_run({"ref": "Beta"}, [("5", text)], instruction)
+    assert _claim(tr, state) != "VERIFIED"
+
+
+def test_r65_a_nested_history_named_target_is_kept_outside_history() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|previous balance", "5", 1, confirmed=True)
+    obs = compile_write_obligations("Set Previous Balance to '5'.")
+    bad = 'Previous Balance: 5\n{"Entry":{"Previous Balance":"9"}}'
+    assert not _read_back_in(w, bad)
+    assert not _r44_ok(obs, bad)
+    good = '{"Entry":{"Previous Balance":"5"}}'
+    assert _read_back_in(w, good)
+    assert _r44_ok(obs, good)
+    for past in (
+        '{"History":{"Previous Balance":"5"}}',
+        'Previous Entry:\n{"Previous Balance":"5"}',
+    ):
+        assert not _read_back_in(w, past)
+        assert not _r44_ok(obs, past)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "writes"),
+    [
+        (
+            "Check the Alerts box and read-only mode box.",
+            [("Alerts", "1"), ("read-only mode", "1")],
+        ),
+        ("Check the Alerts box and Read their Sync field.", [("Alerts", "1")]),
+        ("Check the Alerts box and Open our Orders box.", [("Alerts", "1")]),
+        ("Check the Alerts box and inspect those Sync boxes.", [("Alerts", "1")]),
+    ],
+)
+def test_r65_a_hyphenated_label_or_any_determiner_is_told_from_a_verb(
+    prompt: str, writes: list[tuple[str, str]]
+) -> None:
+    assert _r58_writes(prompt) == writes
+
+
+def test_r65_field_removal_reads_a_tab_and_keeps_the_json_row_below() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _read_back_in,
+        _without_fields_naming,
+    )
+
+    w = SavedWrite("input|number", "RefToken42", 1, confirmed=True)
+    assert not _read_back_in(w, "Other number: RefToken42")
+    assert not _read_back_in(w, "Other number\tRefToken42")
+    row = '{"Note":"RefToken42"}'
+    assert row in _without_fields_naming(f"Other number:\n{row}", "number")
+
+
+def test_r65_a_leading_indent_tab_is_no_value_separator() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|dose", "5", 1, confirmed=True)
+    obs = compile_write_obligations("Set Dose to '5'.")
+    for good in (
+        "Dose: 5\n\tNote (test: A) (inner; Dose: 9) Text: x",
+        "Dose: 5\n  Note (test: A) (inner; Dose: 9) Text: x",
+    ):
+        assert _read_back_in(w, good)
+        assert _r44_ok(obs, good)
+
+
+@pytest.mark.parametrize("label", ["“% Complete”", "# Units", "“Ref #”", "% Complete"])
+def test_r65_a_possessive_lookahead_reads_mixed_symbol_word_labels(
+    label: str,
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    row = f"'Board Settings' {label}: {uri}"
+    assert _shows_pins(row, {"record": uri})
+    assert value_in_confirmed_writes(uri, [row])

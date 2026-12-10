@@ -535,18 +535,19 @@ def _possessive(text: str, opened: int, i: int) -> bool:
 
 
 def _possessive_label() -> str:
-    """:data:`_POSSESSIVE_LABEL`'s label: words, or symbols alone, in one
-    pair of quotes or none, as :func:`_label_shown` reads a label."""
-    words = (
-        r"[^\W_][^\s:=|;,\x01]*"
-        r"(?:[^\S\n]+(?:[^\W_][^\s:=|;,\x01]*|\([^()\n]*\)))*"
-    )
-    # Symbols alone (:data:`_SYMBOL_LABEL`), never a masked URI's nor a
-    # note's filling (:data:`URI_MASK`, :data:`_PAREN_FILL`).
+    """:data:`_POSSESSIVE_LABEL`'s label: words and symbols in any mix
+    (``Ref``, ``# Units``, ``% Complete``, ``Ref #``, ``\u2605 \u2606``),
+    notes in parentheses among them, or anything but a quote or line break
+    in one pair of quotes (``\u201c% Complete\u201d``, ``"Ref #"``), as
+    :func:`_label_shown` reads a label."""
+    word = r"[^\W_][^\s:=|;,\x01]*"
+    # Symbols, never a masked URI's nor a note's filling (:data:`URI_MASK`,
+    # :data:`_PAREN_FILL`).
     symbols = r"[^\w\s|;,:=\"'\u201c\u201d\u2018\u2019\x01\x02]+"
-    label = rf"(?:{words}|{symbols}(?:[^\S\n]+{symbols})*)"
+    token = rf"(?:{word}|{symbols})"
+    label = rf"{token}(?:[^\S\n]+(?:{token}|\([^()\n]*\)))*"
     quoted = "|".join(
-        rf"{re.escape(a)}[^\S\n]*{label}[^\S\n]*{re.escape(b)}"
+        rf"{re.escape(a)}[^\n\x01{re.escape(a)}{re.escape(b)}]+{re.escape(b)}"
         for a, b in _LABEL_QUOTE_PAIRS
     )
     return rf"(?:{quoted}|{label})"
@@ -559,8 +560,9 @@ def _possessive_label() -> str:
 #: parentheses among them (``'Settings' Customer Order (Local) Reference
 #: Code:``, ``((v2))``, read on :func:`flat_parens`), none inside a masked
 #: URI (``\\x01``, :data:`URI_MASK`); one in quotes or of symbols alone
-#: too, as every reader reads a label (``'Settings' \u201cRef\u201d:``,
-#: ``'Settings' \u2605 \u2606:``: :func:`_label_shown`).
+#: too, words and symbols mixed, as every reader reads a label (``'Settings'
+#: \u201cRef\u201d:``, ``'Settings' \u2605 \u2606:``, ``'Settings' # Units:``,
+#: ``'Settings' \u201c% Complete\u201d:``: :func:`_label_shown`).
 _POSSESSIVE_LABEL = re.compile(rf"[^\S\n]+{_possessive_label()}(?:\t|[^\S\n]*[:=])")
 
 
@@ -787,7 +789,8 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
     parts it as ever (``Reaction: :(; Ref: urn:demo:AX)`` is two, and so
     is ``Reaction\trest (; Dose: 9)``, a tab field's). A value starts at a
     ``:``, ``=`` or tab outside any parentheses only: one inside a note
-    (``Note (test: A) (inner; Dose: 9) Text: x``) is the label's."""
+    (``Note (test: A) (inner; Dose: 9) Text: x``) is the label's, and a
+    space or tab before the label, indenting it, is none."""
     uris = uri_spans(line)
     flat = flat_parens(mask_uris(line)) if "(" in line else ""
     opener = _label_note_opener(flat) if flat else []
@@ -796,7 +799,9 @@ def _field_spans(line: str) -> list[tuple[int, int]]:
         if m.start() < at or any(a <= m.start() < b for a, b in uris):
             continue
         o = opener[m.start()] if opener else -1
-        if o >= at and not re.search(r"[:=\t]", flat[at:o]):
+        # Space before the label is none of its separators: a leading tab
+        # only indents it (``\tNote (test: A) (inner; Dose: 9) Text: x``).
+        if o >= at and not re.search(r"[:=\t]", flat[at:o].lstrip()):
             continue  # inside a note of the label it is part of
         spans.append((at, m.start()))
         at = m.end()
@@ -1002,31 +1007,86 @@ def _history_free(value: object, keep: str = "") -> object:
     return value
 
 
-def _nested_fields(value: object) -> Iterator[tuple[str, str]]:
+def _nested_fields(value: object, keep: str = "") -> Iterator[tuple[str, str]]:
     """``(key, value)`` of each key of every object ``value``, a JSON
-    value, holds below its own keys, at any depth, each value as a field
-    shows it (:func:`_json_text`), a key naming history and all it holds
-    never (:func:`_without_history_keys`)."""
+    value, holds below its own keys, at any depth of objects inside
+    objects, each value as a field shows it (:func:`_json_text`), a key
+    naming history and all it holds never (:func:`_without_history_keys`),
+    but ``keep``. Never a key of an array's element: each element is a
+    record of its own, its fields never joined to another's nor the
+    record around it (``{"records": [{"Ref": "Beta"}, {"Dose": "5"}]}``
+    shows no ``Ref`` nor ``Dose``)."""
     if isinstance(value, _Pairs):
-        for k, inner in _without_history_keys(value):
+        for k, inner in _without_history_keys(value, keep):
             yield str(k), _json_text(inner)
-            yield from _nested_fields(inner)
-    elif isinstance(value, list):
-        for inner in value:
-            yield from _nested_fields(inner)
+            yield from _nested_fields(inner, keep)
 
 
-def json_nested_fields(line: str) -> list[tuple[str, str]] | None:
+def json_nested_fields(line: str, keep: str = "") -> list[tuple[str, str]] | None:
     """``(key, value)`` of each key nested inside a top-level value of
     ``line`` when all of it is one JSON object (:func:`json_fields` reads
-    the top-level ones), at any depth, a key naming history and all it
-    holds never: ``{"Record": {"Name": "Gamma"}}`` shows ``Name``
-    ``Gamma``, as a top-level ``Name`` would; else ``None``."""
+    the top-level ones), at any depth of objects inside objects, never an
+    array's element's (:func:`_nested_fields`), a key naming history and
+    all it holds never: ``{"Record": {"Name": "Gamma"}}`` shows ``Name``
+    ``Gamma``, as a top-level ``Name`` would; else ``None``. ``keep``, a
+    field asked for whose own label names history (``Previous Balance``),
+    is kept outside any other history key (``{"Entry": {"Previous
+    Balance": "9"}}``), as :func:`without_history_fields` keeps it."""
     pairs = _json_pairs(line)
     if pairs is None:
         return None
     return [
-        field for _k, v in _without_history_keys(pairs) for field in _nested_fields(v)
+        field
+        for _k, v in _without_history_keys(pairs, keep)
+        for field in _nested_fields(v, keep)
+    ]
+
+
+def _element_fields(
+    value: object, keep: str = "", inside: bool = False
+) -> Iterator[tuple[str, str]]:
+    """``(key, value)`` of each key ``value``, a JSON value, holds inside an
+    array's element (``inside``: within one already), at any depth, a key
+    naming history and all it holds never, but ``keep``."""
+    if isinstance(value, _Pairs):
+        for k, inner in _without_history_keys(value, keep):
+            if inside:
+                yield str(k), _json_text(inner)
+            yield from _element_fields(inner, keep, inside)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _element_fields(inner, keep, True)
+
+
+def json_element_fields(line: str, keep: str = "") -> list[tuple[str, str]] | None:
+    """``(key, value)`` of each key inside an element of an array ``line``
+    holds, at any depth, when all of it is one JSON object, a key naming
+    history and all it holds never, but ``keep`` (as
+    :func:`json_nested_fields`); else ``None``. Each element is a record of
+    its own (``{"records": [{"Ref": "Beta"}, {"Dose": "5"}]}``): a field
+    there stands against the record's own field of its label showing
+    another value, never in for one (:func:`element_fields_against`)."""
+    pairs = _json_pairs(line)
+    if pairs is None:
+        return None
+    return [
+        field
+        for _k, v in _without_history_keys(pairs, keep)
+        for field in _element_fields(v, keep)
+    ]
+
+
+def element_fields_against(
+    fields: list[tuple[str, str]], elements: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """``fields``, the record's own, with each of ``elements``, fields of
+    an array's elements (:func:`json_element_fields`), whose label one of
+    ``fields`` shows too, as labels compare (:func:`label_key`): such a
+    field may stand against the record's own (``Dose: 5`` beside ``{"A":
+    [{"Dose": "50"}]}``), never prove what the record shows alone."""
+    shown = {label_key(unquoted_label(lb)) for lb, _v in fields}
+    return fields + [
+        (lb, v) for lb, v in elements if label_key(unquoted_label(lb)) in shown
     ]
 
 
@@ -1138,9 +1198,9 @@ _HISTORY_HEADING_WORDS = HISTORY_WORDS | {
 #: ``Was`` as a field's own label names it (``Was URL``).
 _HISTORY_KEY_WORDS = _HISTORY_HEADING_WORDS | {"was"}
 
-#: A line's indent, or a list mark that starts it (``  Status:``, ``-
-#: Status:``, ``1. Status:``).
-_INDENTED = re.compile(rf"([ \t]*)((?:{_BULLET}|\d{{1,3}}[.)])[ \t]+)?")
+#: A line's indent, any space but a line break (``\u00a0Status:``), or a
+#: list mark that starts it (``  Status:``, ``- Status:``, ``1. Status:``).
+_INDENTED = re.compile(rf"([^\S\r\n]*)((?:{_BULLET}|\d{{1,3}}[.)])[^\S\r\n]+)?")
 
 
 def is_history_key(label: str) -> bool:
@@ -1153,16 +1213,14 @@ def is_history_key(label: str) -> bool:
 
 
 def _history_heading(line: str) -> bool:
-    """``line`` is a history section's heading alone on its line: a history
-    header (:func:`history_header`: ``History:``, ``Previous:``, ``Prior
-    values``) or a ``Label:`` with no value naming a log (``Audit log:``,
-    ``Change log:``: :func:`is_history_key`)."""
+    """``line`` is a history section's heading alone on its line: a label
+    alone, bare or with no value, naming history by the one rule a JSON key
+    is read by (:func:`is_history_key`: ``History:``, ``Previous:``,
+    ``Prior values``, ``Audit log``, ``Change log:``, ``Revisions``)."""
     if len(_field_spans(line)) != 1 or not line.strip():
         return False
-    if history_header(line):
-        return True
     m = field_match(line)
-    return bool(m and not m["value"] and is_history_key(m["label"]))
+    return is_history_key(line if m is None else "" if m["value"] else m["label"])
 
 
 def current_fields(text: str) -> str:
@@ -1173,12 +1231,16 @@ def current_fields(text: str) -> str:
     ``  Status: Inactive`` or ``- Status: Inactive``), each indented past it
     or listed at its indent, across blank lines, up to a line that is
     neither (``- Status: Inactive`` back out of ``  History:``), each left
-    blank. So a reader that drops a history field's lines below it still
+    blank, and the heading with them: none is left to take a line after
+    them as its value, and what this returns reads the same again. A
+    heading holding no such line stays, its value the next line's
+    (:func:`without_history_fields`). So a reader that drops a history field's lines below it still
     does: the runtime's read-back and the obligation matcher read the
     record's current state alike."""
     lines: list[str] = []
     heading: int | None = None  # the indent of the history heading above
     listed = False  # that heading starts with a list mark of its own
+    head = 0  # where that heading's own line is in ``lines``
     for line in split_lines(text):
         m = _INDENTED.match(line)
         if heading is not None and not line.strip():
@@ -1192,6 +1254,11 @@ def current_fields(text: str) -> str:
             # that is no list item itself; one back at its indent or out
             # (``- Status: Inactive`` after ``  History:``) is the record's.
             if indent > heading or (m.group(2) and indent == heading and not listed):
+                # The heading goes with what it holds: no empty history
+                # label left to take a line after the block as its value
+                # (``History:``, ``  Dose: 2``, then ``{"Dose": "9"}``), and
+                # a text read twice reads the same.
+                lines[head] = ""
                 lines.append("")
                 continue
         heading = None
@@ -1206,6 +1273,7 @@ def current_fields(text: str) -> str:
         if _history_heading(line):
             heading = len(m.group(1).expandtabs())
             listed = bool(m.group(2))
+            head = len(lines)
         spans = _field_spans(line)
         cut = next(
             (i for i, (a, b) in enumerate(spans) if history_header(line[a:b])), None
@@ -1325,9 +1393,11 @@ def without_history_fields(text: str, keep: str = "") -> str:
         spans = _field_spans(line)
         for i, (a, b) in enumerate(spans):
             m = field_match(line[a:b])
-            if m and _drops_as_history(
-                unquoted_label(m["label"]), keep, _names_history
-            ):
+            # A label shown with no value heads what follows it, read by the
+            # one rule a heading and a JSON key are (:func:`is_history_key`:
+            # ``Audit log:`` then ``{"Ref": "Beta"}``).
+            names = _names_history if m and m["value"] else is_history_key
+            if m and _drops_as_history(unquoted_label(m["label"]), keep, names):
                 # The separator before it too (``Status: Active | Previous
                 # Status: Old`` leaves ``Status: Active``, no ``|`` its value).
                 a = spans[i - 1][1] if i else a
