@@ -3612,8 +3612,8 @@ def test_a_nested_text_ask_in_any_case_or_engine_is_never_read(selector: str) ->
 @pytest.mark.parametrize(
     ("selector", "says"),
     [
-        ('main:HAS-TEXT("No rows")', [["main", [["contains", "No rows", ""]]]]),
-        ('main:Text-Is("No rows")', [["main", [["runs", "No rows", ""]]]]),
+        ('main:HAS-TEXT("No rows")', [["css=main", [["contains", "No rows", ""]]]]),
+        ('main:Text-Is("No rows")', [["css=main", [["runs", "No rows", ""]]]]),
     ],
     ids=["upper-has-text", "mixed-text-is"],
 )

@@ -13427,6 +13427,577 @@ def test_a_button_with_columns_lays_out_none(env: Env) -> None:
         context.close()
 
 
+# --- Codex R54: one last look, whole header, composed form walk, ... -------
+
+
+def _r54_cover(page: Any) -> None:
+    """A button put over row 0, counting what reaches it (``covered``)."""
+    page.evaluate(
+        "() => { const r = document.querySelector('#list .item').getBoundingClientRect();"
+        " const b = document.createElement('button'); b.id = 'cover';"
+        " b.textContent = 'Delete';"
+        " b.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;"
+        "width:${r.width}px;height:${r.height}px;z-index:9`;"
+        " window.covered = 0;"
+        " for (const t of ['pointerdown', 'mousedown', 'click'])"
+        "  b.addEventListener(t, e => { window.covered++; e.stopPropagation(); });"
+        " document.body.appendChild(b); }"
+    )
+
+
+def test_a_button_that_covers_the_row_during_the_last_look_takes_no_press(
+    env: Env,
+) -> None:
+    # Codex R54: a pointerover handler put a button over row 0 while the
+    # pager read the identity header, after the hit test (61 ms on 1.61,
+    # 95 ms on 1.44): the button took the press and open_item() returned.
+    # The target and the header are read in one task, the last before the
+    # press: here the button comes once every other check passed.
+    context, pager = _view_detail_pager(env, _r53_header_site(""))
+    try:
+        kernel = pager.k
+        aimed = kernel._still_aimed
+
+        def still_aimed(*args: Any, **kwargs: Any) -> bool:
+            ok = aimed(*args, **kwargs)
+            if kernel.page.evaluate("!document.getElementById('cover')"):
+                _r54_cover(kernel.page)
+            return ok
+
+        kernel._still_aimed = still_aimed  # type: ignore[method-assign]
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest, {"last": "Rivera", "first": "Ana"})
+        assert exc.value.code == "STALE_PAGE"
+        page = kernel.page
+        assert page.evaluate("[window.covered, window.downs, window.opened]") == [
+            0,
+            0,
+            [],
+        ]
+    finally:
+        context.close()
+
+
+def test_a_button_scheduled_over_the_row_on_hover_takes_no_press(env: Env) -> None:
+    # Codex R54 as reported: the button is scheduled on pointerover, a
+    # moment later: whenever it lands before the last look, nothing is
+    # pressed; landing after the press, it was pressed nothing either.
+    site = _r53_header_site(
+        "list.children[0].addEventListener('pointerover', () => {"
+        " setTimeout(() => window.cover(), 20); }, {once: true});"
+    )
+    context, pager = _view_detail_pager(env, site)
+    try:
+        page = pager.k.page
+        page.evaluate(
+            "window.cover = () => {"
+            " const r = document.querySelector('#list .item').getBoundingClientRect();"
+            " const b = document.createElement('button'); b.id = 'cover';"
+            " b.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;"
+            "width:${r.width}px;height:${r.height}px;z-index:9`;"
+            " window.covered = 0;"
+            " for (const t of ['pointerdown', 'mousedown', 'click'])"
+            "  b.addEventListener(t, e => { window.covered++; e.stopPropagation(); });"
+            " document.body.appendChild(b); }"
+        )
+        _count, digest = pager.list_snapshot()
+        try:
+            pager.open_item(0, digest, {"last": "Rivera", "first": "Ana"})
+        except Escalation as exc:
+            assert exc.code == "STALE_PAGE"
+        page.wait_for_function("!!document.getElementById('cover')")
+        assert page.evaluate("window.covered") == 0
+    finally:
+        context.close()
+
+
+def test_a_header_whose_record_number_turns_on_hover_opens_nothing(
+    env: Env,
+) -> None:
+    # Codex R54: the run authorized the name shown ("Stone, Mira"); a hover
+    # turned only the header's record number, ID 100 to ID 200. The name
+    # still matched, and all three rows opened under ID 200. The whole
+    # header is held as it read before the pointer came, beside the record
+    # meant.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r53_header_site(
+        "list.children[0].addEventListener('pointerover', () => {"
+        " document.getElementById('header').textContent = 'Stone, Mira ID 200';"
+        " }, {once: true});"
+    ).replace("Rivera, Ana", "Stone, Mira ID 100")
+    context, pager = _view_detail_pager(env, site)
+    try:
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Stone", "first": "Mira"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "WRONG_RECORD"
+        page = pager.k.page
+        assert page.evaluate("[window.downs, window.opened]") == [0, []]
+    finally:
+        context.close()
+
+
+def _r54_slotted_form_site(face: bool) -> str:
+    """Three submit rows of a form slotted into a shadow root whose slot
+    hears its ``formdata`` (record=A turned B, ``window.fd`` counted),
+    with a form-associated element in the form when ``face``."""
+    inner = '<x-face name="face"></x-face>' if face else ""
+    site = _r51_form_site(
+        '<input type="hidden" name="record" value="A">' + inner, "0", rows=3
+    )
+    site = site.replace('<form id="f"', '<div id="host"><form id="f"', 1)
+    site = site.replace("</form>", "</form></div>", 1)
+    setup = (
+        "customElements.define('x-face', class extends HTMLElement {"
+        " static formAssociated = true;"
+        " constructor() { super(); this.attachInternals().setFormValue('v'); } });"
+        "window.fd = 0;"
+        "const root = document.getElementById('host').attachShadow({mode: 'open'});"
+        "root.innerHTML = '<div><slot></slot></div>';"
+        "root.querySelector('slot').addEventListener('formdata', e => {"
+        " window.fd++; e.formData.set('record', 'B'); });"
+    )
+    return site.replace("<script>", f"<script>{setup}", 1)
+
+
+@pytest.mark.parametrize("face", [False, True], ids=["native", "form-associated"])
+def test_a_formdata_listener_on_the_slot_a_form_renders_in_is_heard(
+    env: Env, face: bool
+) -> None:
+    # Codex R54: a native form rendered through a <slot> whose formdata
+    # listener turns record=A to B: the walk up from the form took
+    # parentNode, never the slot, so the row read as A and was pressed,
+    # Chromium sending B; with a form-associated element in the form,
+    # list_snapshot() itself built its payload, running the listener.
+    site = _r54_slotted_form_site(face)
+    context, pager = _view_detail_pager(env, site)
+    sent: list[str] = []
+
+    def detail(route: Any) -> None:
+        sent.append(route.request.url)
+        route.fulfill(content_type="text/html", body="<p>detail</p>")
+
+    context.route("https://review.example/detail**", detail)
+    try:
+        page = pager.k.page
+        count, digest = pager.list_snapshot()
+        assert count == 3
+        assert page.evaluate("window.fd") == 0
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.fd") == 0 and sent == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "name", ["parentNode", "parentElement", "assignedSlot", "host"]
+)
+def test_a_control_named_after_a_dom_property_never_hangs_a_look(
+    env: Env, name: str
+) -> None:
+    # Codex R54: <input name="parentNode"> in a submit form: form.parentNode
+    # was that input, whose parentNode was the form again, and the look
+    # never ended. Every walk up the page reads the DOM's own properties.
+    fields = f'<input type="hidden" name="{name}" value="x">'
+    context, pager, sent = _r53_form_pager(env, fields)
+    try:
+        started = time.perf_counter()
+        count, digest = pager.list_snapshot()
+        assert count == 3 and digest
+        assert time.perf_counter() - started < 2.0
+        pager.open_item(0, digest)
+        assert len(sent) == 1 and "row=0" in sent[0]
+    finally:
+        context.close()
+
+
+_R54_REPLACED = (
+    "customElements.define('x-face', class extends HTMLElement {"
+    " static formAssociated = true;"
+    " constructor() { super(); this.attachInternals().setFormValue('v'); } });"
+    "window.fd = 0;"
+    "window.swap = () => { const f = document.getElementById('f');"
+    " const c = f.cloneNode(true);"
+    " c.addEventListener('formdata', () => { window.fd++; });"
+    " f.replaceWith(c); };"
+    "document.getElementById('f').addEventListener('formdata', () => { window.fd++; });"
+)
+
+
+def _r54_replaced_site(every_frame: bool) -> str:
+    """Three submit rows (``form="f"``) outside form f, which holds a
+    form-associated element; ``swap()`` puts in its place a clone heard
+    before it is put in (``window.fd`` counts both), on every animation
+    frame with ``every_frame``."""
+    loop = (
+        "const again = () => { window.swap(); requestAnimationFrame(again); };"
+        "requestAnimationFrame(again);"
+        if every_frame
+        else ""
+    )
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<form id="f" action="/detail"><x-face name="face"></x-face></form>'
+        '<div id="list">'
+        + "".join(
+            f'<button class="item" form="f" name="row" value="{i}"'
+            f' style="display:block">View detail {i}</button>'
+            for i in range(3)
+        )
+        + '</div><div id="detail" hidden><span id="title"></span>'
+        '<span id="status"></span><button id="back">Back</button></div>'
+        f'<button id="next" disabled>Next</button><script>{_R54_REPLACED}{loop}'
+        "</script></body></html>"
+    )
+
+
+@pytest.mark.parametrize("every_frame", [False, True], ids=["once", "every-frame"])
+def test_a_form_replaced_after_its_listeners_were_read_is_never_built(
+    env: Env, every_frame: bool
+) -> None:
+    # Codex R54: each animation frame put in the form's place a clone
+    # whose formdata listener was added before it went in. DevTools read
+    # the listeners of the form it found; the look built the clone's
+    # payload, and a read-only list_snapshot() ran its listener. A payload
+    # is built only for the very form whose listeners were read, still
+    # where it was; any other is read as heard.
+    context, pager = _view_detail_pager(env, _r54_replaced_site(every_frame))
+    try:
+        kernel = pager.k
+        page = kernel.page
+        if not every_frame:
+            marking = kernel._mark_formdata_heard
+
+            def mark() -> bool:
+                heard = marking()
+                page.evaluate("window.swap()")
+                return heard
+
+            kernel._mark_formdata_heard = mark  # type: ignore[method-assign]
+        for _ in range(3):
+            try:
+                pager.list_snapshot()
+            except Escalation as exc:
+                assert exc.code == "STALE_PAGE"
+        assert page.evaluate("window.fd") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("fields", "change"),
+    [
+        (
+            '<textarea name="record" cols="5" wrap="soft">ABCDEFGHIJKLMNO</textarea>',
+            "f.elements.record.wrap = 'hard'",
+        ),
+        (
+            '<textarea name="record" cols="5" wrap="hard">ABCDEFGHIJKLMNO</textarea>',
+            "f.elements.record.cols = 8",
+        ),
+        (
+            '<textarea name="record" cols="5" wrap="hard">ABCDEFGHIJKLMNO</textarea>',
+            "f.elements.record.style.letterSpacing = '5px'",
+        ),
+        (
+            '<textarea name="record" cols="5" wrap="hard">ABCDEFGHIJKLMNO</textarea>',
+            "f.elements.record.style.width = '400px'",
+        ),
+    ],
+    ids=["soft-to-hard", "hard-cols", "hard-spacing", "hard-width"],
+)
+def test_a_hard_wrap_that_changes_what_a_textarea_sends_is_another_row(
+    env: Env, fields: str, change: str
+) -> None:
+    # Codex R54: a textarea turned from wrap="soft" to "hard" on hover sent
+    # ABCDEFG%0D%0AHIJKLMN%0D%0AO with .value unchanged. Chromium breaks a
+    # hard-wrapped value where its layout does: its wrap, its columns and
+    # what sets its lines (width, font, spacing) are read too.
+    context, pager, sent = _r53_form_pager(env, fields, change)
+    try:
+        _count, digest = pager.list_snapshot()
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest)
+        assert exc.value.code == "STALE_PAGE"
+        assert sent == []
+    finally:
+        context.close()
+
+
+def test_a_selector_body_after_its_engine_is_never_trimmed_again(env: Env) -> None:
+    # Codex R54: Playwright trims a part once; after "css=" a U+00A0 is a
+    # name character (" " a type selector), so it matches no .flag.
+    # The marker read trimmed the body again and ended the list.
+    marker = 'css= .flag:has-text("No rows")'
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"></div><div class="flag">No rows</div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        assert pager.k.page.locator(marker).count() == 0
+        assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+def test_a_second_branch_matching_hidden_text_never_ends_the_list(env: Env) -> None:
+    # Codex R54: with a second branch matching only a box showing "Loading"
+    # (its "No rows" hidden), the stripped first branch read the shown
+    # .flag and collection returned [].
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    marker = 'css= .flag:has-text("No rows"), .box:has-text("No rows")'
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"></div><div class="flag">No rows</div>'
+        '<div class="box">Loading<span hidden>No rows</span></div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        native = pager.k.page.query_selector_all(marker)
+        assert [e.inner_text() for e in native] == ["Loading"]
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+_R54_LIGHT_SITES = {
+    # "No " and "rows" slotted into a row-reverse flex box: "rows No".
+    "row-reverse": (
+        "<span>No </span><span>rows</span>",
+        '<div style="display:inline-flex;flex-direction:row-reverse"><slot></slot></div>',
+    ),
+    # Shadow text painted between the two slots: "No pending rows".
+    "shadow-between": (
+        '<span slot="a">No </span><span slot="b">rows</span>',
+        '<slot name="a"></slot><span>pending </span><slot name="b"></slot>',
+    ),
+    # Shadow text between two slots, set as a text node of the root.
+    "shadow-text-node": (
+        '<span slot="a">No </span><span slot="b">rows</span>',
+        '<slot name="a"></slot>pending <slot name="b"></slot>',
+    ),
+}
+
+
+def _r54_light_site(light: str, shadow: str) -> str:
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f'<div id="list"></div><div id="host">{light}</div>'
+        '<button id="next" disabled>Next</button><script>'
+        "document.getElementById('host').attachShadow({mode: 'open'}).innerHTML"
+        f" = {json.dumps(shadow)};"
+        "</script></body></html>"
+    )
+
+
+@pytest.mark.parametrize("case", sorted(_R54_LIGHT_SITES))
+def test_a_light_text_marker_never_reads_words_not_shown_together(
+    env: Env, case: str
+) -> None:
+    # Codex R54 (Playwright 1.44): "No " and "rows" slotted into a
+    # row-reverse flex box paint "rows No"; shadow text "pending" between
+    # two slots paints "No pending rows". text:light=No rows ended the
+    # list with [] for both. Light text is read in the order it paints,
+    # shadow text between two runs of it keeping them apart.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    marker = "text:light=No rows"
+    context, pager = _r51_list_pager(
+        env, _r54_light_site(*_R54_LIGHT_SITES[case]), "#list .item", marker
+    )
+    try:
+        if "text:light" not in ds._PW_REFUSED_ENGINES:
+            found = pager.k.page.locator(marker)
+            assert found.count() == 1 and found.is_visible()
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("light", "shadow"),
+    [
+        ("<span>No </span><span>rows</span>", "Status: <slot></slot>"),
+        (
+            "<span>No </span><span>rows</span>",
+            '<div style="display:flex"><slot></slot></div>',
+        ),
+        (
+            '<span slot="a">No </span><span slot="b">rows</span>',
+            '<slot name="a"></slot><slot name="b"></slot> (0)',
+        ),
+    ],
+    ids=["shadow-before", "flex-in-order", "shadow-after"],
+)
+def test_a_light_text_marker_still_reads_words_shown_together(
+    env: Env, light: str, shadow: str
+) -> None:
+    # Shadow text before or after the light text, or light text laid out in
+    # order, keeps "No rows" shown together: the marker still ends the
+    # list.
+    from openadapt import demo_synthesis as ds
+
+    marker = "text:light=No rows"
+    context, pager = _r51_list_pager(
+        env, _r54_light_site(light, shadow), "#list .item", marker
+    )
+    try:
+        if "text:light" in ds._PW_REFUSED_ENGINES:
+            with pytest.raises(Escalation):
+                pager.empty_without_items()
+            return
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "./**/flag",
+        ".fl/**/ag",
+        ".fl/* x */ag",
+        "di/**/v.flag",
+        '.fl/**/ag:has-text("No rows")',
+        "css=./**/flag",
+        ":is(.fl/**/ag)",
+        "[class/**/~=flag]",
+    ],
+)
+def test_a_css_comment_inside_a_name_is_read_as_playwright_reads_it(
+    env: Env, marker: str
+) -> None:
+    # Codex R54: Playwright drops a comment and joins what is on either
+    # side ("./**/flag" and ".fl/**/ag" are ".flag"); the pager refused
+    # both, STALE_PAGE.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"></div><div class="flag">No rows</div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        assert pager.k.page.locator(marker).count() == 1
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["./*flag", '.flag:has-te/**/xt("No rows")', ".\\66/**/6", ".fl/**/1"],
+    ids=["unclosed", "split-function", "escape-then-digit", "name-then-digit"],
+)
+def test_a_css_comment_playwright_cannot_read_is_refused(env: Env, marker: str) -> None:
+    # A comment left open, or one Playwright's parser cannot read across
+    # (a function name split by it, a digit after a name), is refused.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"></div><div class="flag f6">No rows</div>'
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        with pytest.raises(Escalation) as exc:
+            pager.empty_without_items()
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "will-change:opacity",
+        "will-change:contents",
+        "will-change:clip-path",
+        "contain:style",
+        "contain:inline-size",
+        "overflow:clip",
+        "opacity:.9",
+    ],
+)
+def test_a_column_spanner_in_a_wrapper_chromium_spans_through_keeps_its_float(
+    env: Env, wrapper: str
+) -> None:
+    # Codex R54: Chromium spans a column-span: all child 300px through a
+    # wrapper with will-change: opacity or contain: style; the pager
+    # refused the dialog, STALE_PAGE. Only what Chromium stops a spanner
+    # at keeps it from spanning.
+    site = _r53_spanner_site(f"<div style='{wrapper}'>{{}}</div>")
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        widths = kernel.page.evaluate(
+            "[...document.querySelectorAll('.s')].map(s => s.offsetWidth)"
+        )
+        assert widths == [300, 300]
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["Continue", "Cancel"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "transform-style:preserve-3d",
+        "offset-path:path('M0 0')",
+        "will-change:offset-path",
+        "will-change:opacity, filter",
+        "contain:size",
+    ],
+)
+def test_a_column_spanner_chromium_confines_keeps_no_float(
+    env: Env, wrapper: str
+) -> None:
+    # Codex R54: with transform-style: preserve-3d on the wrapper Chromium
+    # keeps the child to its 150px column; the pager took it as spanning
+    # and read both options.
+    site = _r53_spanner_site(f'<div style="{wrapper}">{{}}</div>')
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        widths = kernel.page.evaluate(
+            "[...document.querySelectorAll('.s')].map(s => s.offsetWidth)"
+        )
+        assert all(w < 300 for w in widths), widths
+        with pytest.raises(Escalation) as exc:
+            kernel.probe_modal()
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

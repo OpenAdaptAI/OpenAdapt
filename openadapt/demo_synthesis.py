@@ -4052,7 +4052,12 @@ class PlaywrightAnchorKernel:
         form's ``formdata`` event, as DevTools finds them (a listener, an
         ``onformdata`` handler, in a closed shadow root too): page code that
         may change what a form sends at the press, which a look never runs.
-        The marks of the look before are cleared first. False where the
+        The marks of the look before are cleared first, and every form on
+        the page is taken down with the path an event takes up from it
+        before any listener is read: a look reads by its listeners only
+        those very forms, still on that path, and takes any other (a clone
+        put in a form's place since, heard before it went in) as heard.
+        False where the
         browser has no DevTools (every form then counts as heard);
         ``STALE_PAGE`` where it does but does not answer."""
         from playwright.sync_api import Error as PlaywrightError
@@ -4061,14 +4066,33 @@ class PlaywrightAnchorKernel:
         if devtools is None:
             return False
         key = f"Symbol.for({json.dumps(_FORMDATA_HEARD_KEY)})"
+        forms = f"Symbol.for({json.dumps(_FORMDATA_FORMS_KEY)})"
         group = "openadapt-formdata"
+        # Every form on the page (in open shadow roots too) and the path an
+        # event takes up from it, taken before DevTools reads a listener: a
+        # form put in one's place after this, its listener added before it
+        # went in, is none of them, and is read as heard.
+        inventory = (
+            "(() => {"
+            + _UP_JS
+            + f"""
+  const forms = new WeakMap(), roots = [document];
+  for (let i = 0; i < roots.length; i++) {{
+    for (const e of roots[i].querySelectorAll('*')) {{
+      const root = domShadowRoot(e);
+      if (root) roots.push(root);
+      if (e instanceof HTMLFormElement) forms.set(e, domPath(e));
+    }}
+  }}
+  document[{forms}] = forms;
+  document[{key}] = new WeakSet();
+  return [document, window];
+}})()"""
+        )
         try:
             found = devtools.send(
                 "Runtime.evaluate",
-                {
-                    "expression": f"document[{key}] = new WeakSet(), [document, window]",
-                    "objectGroup": group,
-                },
+                {"expression": inventory, "objectGroup": group},
             )
             pair = found["result"]["objectId"]
             doc, win = (
@@ -4115,7 +4139,8 @@ class PlaywrightAnchorKernel:
                     {
                         "objectId": node,
                         "functionDeclaration": (
-                            "function() { const d = this.ownerDocument || this;"
+                            "function() { const d = Object.getOwnPropertyDescriptor("
+                            "Node.prototype, 'ownerDocument').get.call(this) || this;"
                             f" if (d[{key}]) d[{key}].add(this); }}"
                         ),
                     },
@@ -4156,7 +4181,7 @@ class PlaywrightAnchorKernel:
         at: tuple[float, float, Any, Any] | None = None,
         row: Any = None,
         recheck: Callable[[], None] | None = None,
-        last: Callable[[], None] | None = None,
+        header: tuple[str, Callable[[list[str]], None]] | None = None,
     ) -> Any:
         """Click ``handle``, hovered first, committing or not.
 
@@ -4176,11 +4201,14 @@ class PlaywrightAnchorKernel:
         click. ``recheck``, when given, is called with the pointer already
         there, before what is under the pointer is checked: it halts when
         what the pointer's arrival changed (a list row's link, another row)
-        is not the page the press was meant for. ``last``, when given, is
-        called after every other check, the last look at the page before
-        the button goes down (a list's identity header, ``WRONG_RECORD``):
-        a hover that turns it a moment later, while the rest is checked,
-        presses nothing.
+        is not the page the press was meant for. ``header``, when given, is
+        a list's identity header selector and its check: the header is read
+        in the last look before the button goes down, in the same task as
+        the control and the point (:data:`_LAST_LOOK_JS`), and the check
+        called with the text of each of its shown matches (``WRONG_RECORD``
+        for another record): a hover that turns it, or puts a button over
+        the control, a moment later, while the rest is checked, presses
+        nothing.
         """
         self._pointer_moved()
         # A table row is pressed on no other control in it (:data:`_AIM_JS`),
@@ -4213,13 +4241,13 @@ class PlaywrightAnchorKernel:
                 skip += 1
             try:
                 return self._click_at(
-                    handle, anchor_id, aimed, row, controls, recheck, last
+                    handle, anchor_id, aimed, row, controls, recheck, header
                 )
             finally:
                 # Aimed here, its handles are this click's alone.
                 _let_go_aim(mine)
         return self._click_at(
-            handle, anchor_id, self._lock_on(handle, at), row, controls, recheck, last
+            handle, anchor_id, self._lock_on(handle, at), row, controls, recheck, header
         )
 
     def _click_at(
@@ -4230,13 +4258,13 @@ class PlaywrightAnchorKernel:
         row: Any,
         controls: bool,
         recheck: Callable[[], None] | None,
-        last: Callable[[], None] | None = None,
+        header: tuple[str, Callable[[list[str]], None]] | None = None,
     ) -> Any:
         """:meth:`_click_now` once the point is locked on (``aimed``): it
         halts ``STALE_PAGE`` for a control that does not take the press
-        where it was aimed, and whatever ``recheck`` and ``last`` halt
-        (``WRONG_RECORD`` for a list header turned to another record), with
-        nothing pressed."""
+        where it was aimed, and whatever ``recheck`` and ``header``'s check
+        halt (``WRONG_RECORD`` for a list header turned to another record),
+        with nothing pressed."""
         # Disabled before the pointer comes, from the element hit up to the
         # page's root: never hovered, whatever its hover would clear.
         if not aimed[2].evaluate(_HIT_PRESSABLE_JS, row or handle):
@@ -4254,7 +4282,7 @@ class PlaywrightAnchorKernel:
                 text,
                 controls,
                 recheck,
-                last,
+                header,
             )
         return None
 
@@ -4299,7 +4327,7 @@ class PlaywrightAnchorKernel:
         row_text: str | None = None,
         controls: bool = True,
         recheck: Callable[[], None] | None = None,
-        last: Callable[[], None] | None = None,
+        header: tuple[str, Callable[[list[str]], None]] | None = None,
     ) -> None:
         """Press where the pointer rests on ``handle``, at ``aimed``
         (:meth:`_lock_on`), counting a committing control's write just
@@ -4314,34 +4342,67 @@ class PlaywrightAnchorKernel:
         (``STALE_PAGE``) with nothing counted or pressed. ``recheck`` (a
         whole list read again) runs first and what is under the pointer is
         checked after it: a button that comes over the row while the list
-        is read takes no press. ``last`` runs after all of them, the last
-        look before the button goes down, nothing asked of the browser
-        between it and the press: a list header a hover turns a moment
-        later, while the rest is checked, halts (``WRONG_RECORD``)."""
+        is read takes no press. Last of all, one task reads all of it again
+        (:meth:`_last_look`), list ``header`` too, nothing asked of the
+        browser between it and the press: a button put over the control,
+        or a header a hover turns, while the rest is checked, halts
+        (``STALE_PAGE``, ``WRONG_RECORD``)."""
         hit = aimed[2]
         if recheck is not None:
             recheck()
         if row_text is not None and self._row_text(row) != row_text:
             raise Escalation("STALE_PAGE", "the row's text changed under the pointer")
-        # Playwright takes aria-disabled from the DOM parent, not the slot a
-        # control renders in: both are asked.
-        if (
-            not handle.is_enabled()
-            or not handle.evaluate(_PRESSABLE_JS)
-            or not hit.evaluate(_HIT_PRESSABLE_JS, row or handle)
+        # aria-disabled is read up the DOM parents, as Playwright takes it,
+        # and up the slot a control renders in (_PRESSABLE_JS).
+        if not handle.evaluate(_PRESSABLE_JS) or not hit.evaluate(
+            _HIT_PRESSABLE_JS, row or handle
         ):
             raise Escalation("STALE_PAGE", "the control does not take a press")
         if not self._still_aimed(handle, aimed, row, controls):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
-        if last is not None:
-            last()
+        self._last_look(handle, aimed, row, row_text, controls, header)
         if commits:
             self._count_commit()
             self._arm_commit_watch()
         self.page.mouse.down()
         self.page.mouse.up()
+
+    def _last_look(
+        self,
+        handle: Any,
+        aimed: Aimed,
+        row: Any,
+        row_text: str | None,
+        controls: bool,
+        header: tuple[str, Callable[[list[str]], None]] | None,
+    ) -> None:
+        """The last look before the press, in one task
+        (:data:`_LAST_LOOK_JS`): ``handle`` still hit where ``aimed``,
+        painted and taking a press, ``row``'s text still ``row_text`` (case
+        kept), else ``STALE_PAGE``; then ``header``'s check, given the text
+        of each shown match of its selector read in that same task
+        (``STALE_PAGE`` for a header that task cannot read)."""
+        x, y, hit, chain, px, py, offsets, _node = aimed
+        aim = [hit, chain, row, x, y, px, py, offsets, controls]
+        ok, text, shown = handle.evaluate(
+            _LAST_LOOK_JS, [aim, row, header[0] if header else None]
+        )
+        if not ok:
+            raise Escalation(
+                "STALE_PAGE", "the control is no longer where the pointer rests"
+            )
+        if row_text is not None and (
+            text == _UNREADABLE or " ".join(str(text).split()) != row_text
+        ):
+            raise Escalation("STALE_PAGE", "the row's text changed under the pointer")
+        if header is not None:
+            if not isinstance(shown, list) or _UNREADABLE in shown:
+                raise Escalation(
+                    "STALE_PAGE", "the identity header cannot be read with the press"
+                )
+            header[1]([str(t) for t in shown])
 
     # -- kernel API -------------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
@@ -4665,10 +4726,66 @@ _CLOSED_CLIP_KEY = "openadapt.closedClips"
 #: ``inQuads`` whether a point is inside every quad; ``facing`` how a box
 #: shows, ``[fx, fy]``, -1 for an axis reflected, null when turned or
 #: skewed.
+#: The DOM's own walk up a page, read past any control a form names after
+#: one of its properties (``<input name="parentNode">`` is the form's
+#: ``parentNode``, whose ``parentNode`` is the form again: a walk that never
+#: ends): each step taken by the DOM's own getter (``domParentNode``,
+#: ``domParentElement``, ``domSlot``, ``domHost``, ``domShadowRoot``,
+#: ``domNodeType``), for a node of any frame. ``var``, so every script
+#: that takes it in, once or twice, declares it alike.
+_UP_JS = r"""
+  var domGet = (cls, name) => Object.getOwnPropertyDescriptor(cls.prototype, name).get;
+  var domNodeTypeOf = domGet(Node, 'nodeType');
+  var domParentNodeOf = domGet(Node, 'parentNode');
+  var domParentElementOf = domGet(Node, 'parentElement');
+  var domElementSlot = domGet(Element, 'assignedSlot');
+  var domTextSlot = domGet(Text, 'assignedSlot');
+  var domShadowRootOf = domGet(Element, 'shadowRoot');
+  var domHostOf = domGet(ShadowRoot, 'host');
+  var domNodeType = n => domNodeTypeOf.call(n);
+  var domParentNode = n => domParentNodeOf.call(n);
+  var domParentElement = n => domParentElementOf.call(n);
+  var domSlot = n => {
+    const t = domNodeType(n);
+    return t === 1 ? domElementSlot.call(n) : t === 3 ? domTextSlot.call(n) : null;
+  };
+  var domShadowRoot = n => domNodeType(n) === 1 ? domShadowRootOf.call(n) : null;
+  // The host of a shadow root; null for any other node.
+  var domHost = n => {
+    if (!n || domNodeType(n) !== 11) return null;
+    try {
+      return domHostOf.call(n);
+    } catch (e) {
+      return null;
+    }
+  };
+  // An element's own attributes and selector match, never a control a form
+  // names "hasAttribute", "getAttribute" or "matches".
+  var domHasAttr = (e, a) => Element.prototype.hasAttribute.call(e, a);
+  var domAttr = (e, a) => Element.prototype.getAttribute.call(e, a);
+  var domMatches = (e, sel) => Element.prototype.matches.call(e, sel);
+  // Up the tree a node renders in: its slot, else its parent element, else
+  // the host of the shadow root it is in.
+  var domFlatUp = n => domSlot(n) || domParentElement(n) || domHost(domParentNode(n)) || null;
+  // The nodes an event fired at n passes on its way up, n first, as the
+  // DOM builds its path: a node's slot when it is assigned one, else its
+  // parent, a shadow root's host, up to the document; each once.
+  var domPath = n => {
+    const out = [], seen = new Set();
+    for (let e = n; e && !seen.has(e);) {
+      seen.add(e);
+      out.push(e);
+      e = domSlot(e) || (domNodeType(e) === 11 ? domHost(e) : domParentNode(e));
+    }
+    return out;
+  };
+"""
+
+
 _QUAD_JS = (
-    """
-  const quadUp = e => e.assignedSlot || e.parentElement
-    || (e.parentNode && e.parentNode.host) || null;
+    _UP_JS
+    + """
+  const quadUp = e => domFlatUp(e);
   // Each node slotted into a closed shadow root, and each node in it, to
   // what the boxes around its slot do to it, out of reach of a walk from
   // it (assignedSlot is null there): ``clip``, ``quads`` and ``ells`` (an
@@ -5018,7 +5135,8 @@ _PW_REFUSED_ENGINES = (
 #: is set once a text predicate is evaluated: what a hidden element's text
 #: says took part in the match.
 _PW_QUERY_JS = (
-    r"""
+    _UP_JS
+    + r"""
   let pqAsked = false;
   const pqNo = why => new SyntaxError('openadapt: ' + why);
   const pqSkip = e => e.nodeName === 'SCRIPT' || e.nodeName === 'NOSCRIPT'
@@ -5108,10 +5226,9 @@ _PW_QUERY_JS = (
     const low = sel.toLowerCase();
     return {kind: 'lax', matcher: t => t.normalized.toLowerCase().includes(low)};
   };
-  const pqHost = e => e.parentElement
-    || (e.parentNode && e.parentNode.nodeType === 11 && e.parentNode.host) || null;
+  const pqHost = e => domParentElement(e) || domHost(domParentNode(e)) || null;
   const pqParent = (e, cx) => e === cx.scope ? null
-    : cx.pierce ? pqHost(e) : e.parentElement;
+    : cx.pierce ? pqHost(e) : domParentElement(e);
   const pqPrev = (e, cx) => e === cx.scope ? null : e.previousElementSibling;
   // Playwright's isElementVisible: a box of some size, visibility visible,
   // checkVisibility; with display: contents, a child that is.
@@ -5182,27 +5299,51 @@ _PW_QUERY_JS = (
   const PQ_OWN = new Set(['not', 'is', 'where', 'has', 'scope', 'light', 'visible',
     'text', 'text-matches', 'text-is', 'has-text']);
   const PQ_NOT_HERE = new Set(['above', 'below', 'right-of', 'left-of', 'near', 'nth-match']);
+  // CSS with its comments taken out (outside its strings), as Playwright's
+  // parser reads them: no token, the tokens on either side joined
+  // ("./**/flag" and ".fl/**/ag" are ".flag"), a hex escape just before
+  // one ended there. One left open, or one Playwright cannot read across
+  // (a name or escape before it, a digit or a function after it:
+  // ".fl/**/1", ":has-te/**/xt(...)"), is refused.
+  const pqUncomment = src => {
+    let out = '', last = '', quote = null;
+    for (let i = 0; i < src.length;) {
+      const c = src[i];
+      if (c === '\\') {
+        last = src.slice(i, escapeEnd(src, i));
+        out += last;
+        i += last.length;
+        continue;
+      }
+      if (quote) {
+        if (c === quote) quote = null;
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === '/' && src[i + 1] === '*') {
+        const close = src.indexOf('*/', i + 2);
+        if (close === -1) throw pqNo('unclosed comment');
+        i = close + 2;
+        const named = last[0] === '\\' || /^[-\w\u0080-\uffff]$/.test(last);
+        if (named && /^([0-9]|[-\w\u0080-\uffff\\]*\()/.test(src.slice(i))) {
+          throw pqNo('a comment Playwright cannot read across');
+        }
+        if (/^\\[0-9a-fA-F]{1,6}$/.test(last) && !out.endsWith(last + ' ')) out += ' ';
+        continue;
+      }
+      out += c;
+      last = c;
+      i++;
+    }
+    return out;
+  };
   const pqParsed = new Map();
-  const pqCss = src => {
-    if (pqParsed.has(src)) return pqParsed.get(src);
+  const pqCss = given => {
+    if (pqParsed.has(given)) return pqParsed.get(given);
+    const src = pqUncomment(given);
     let i = 0;
     const space = c => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
-    // A comment, as CSS tokenizes it: no token, but a boundary between
-    // two ("/**/" joins nothing: ".flag/**/.end" is one compound, kept
-    // whole for the browser to match); one left open is refused.
-    const opens = () => src[i] === '/' && src[i + 1] === '*';
-    const comment = () => {
-      const close = src.indexOf('*/', i + 2);
-      if (close === -1) throw pqNo('unclosed comment');
-      const from = i;
-      i = close + 2;
-      return src.slice(from, i);
-    };
     const ws = () => {
-      while (i < src.length && (space(src[i]) || opens())) {
-        if (opens()) comment();
-        else i++;
-      }
+      while (i < src.length && space(src[i])) i++;
     };
     const combinator = () => i < src.length && '>+~'.includes(src[i]);
     const end = () => i >= src.length || src[i] === ',' || src[i] === ')'
@@ -5228,7 +5369,6 @@ _PW_QUERY_JS = (
       const close = open === '[' ? ']' : ')';
       for (i++; i < src.length && src[i] !== close;) {
         if (src[i] === '\\') i = escapeEnd(src, i);
-        else if (opens()) comment();
         else if ('"\'(['.includes(src[i])) skip();
         else i++;
       }
@@ -5268,9 +5408,7 @@ _PW_QUERY_JS = (
       const fns = [];
       while (!end()) {
         const c = src[i];
-        if (opens()) {
-          css += comment();
-        } else if (c === '*') {
+        if (c === '*') {
           css += c;
           i++;
         } else if (c === '#' || c === '.') {
@@ -5332,7 +5470,7 @@ _PW_QUERY_JS = (
     const list = args();
     if (i < src.length || list.some(a => typeof a !== 'object')) throw pqNo('unexpected token');
     pqCheck(list);
-    pqParsed.set(src, list);
+    pqParsed.set(given, list);
     return list;
   };
   // Every function in parsed CSS, however deep, given the arguments its
@@ -5664,8 +5802,8 @@ _LOOK_JS = (
     + _ROLE_JS
     + _QUAD_JS
     + """
-  const parentOf = n => n.parentElement || (n.parentNode && n.parentNode.host) || null;
-  const flatParent = n => n.assignedSlot || parentOf(n);
+  const parentOf = n => domParentElement(n) || domHost(domParentNode(n)) || null;
+  const flatParent = n => domFlatUp(n);
   // checkVisibility walks the boxes a node renders in as layout does,
   // through a slot in a closed shadow root too, out of reach of the walk:
   // asked of the nearest element with a box (display: contents has none).
@@ -6757,6 +6895,7 @@ _UNREADABLE = "openadapt:unreadable"
 #: :data:`_ROWS_JS` returns to be asked again once they are marked, and
 #: what it reads a payload such code makes as.
 _FORMDATA_HEARD_KEY = "openadapt.formdataHeard"
+_FORMDATA_FORMS_KEY = "openadapt.formdataForms"
 _ASK_HEARD = "openadapt:ask-formdata"
 _OPAQUE = "openadapt:opaque"
 
@@ -6916,20 +7055,28 @@ _JS_TRIM = (
 
 
 def _css_uncommented(css: str) -> str | None:
-    """``css`` with its comments taken out (outside its strings and
-    escapes), each where taking it out joins no two tokens: a comment is a
-    token boundary that is no whitespace (``.flag/**/.end`` is the one
-    compound ``.flag.end``, ``:has-text(/**/"x")`` asks ``"x"``). None for
-    one that would join two (``.fl/**/ag``, a name after an escape's
-    space) or is left open."""
+    """``css`` with its comments taken out (outside its strings), as
+    Playwright's parser reads them: a comment is no token, and the tokens
+    on either side of it are joined (``./**/flag``, ``.fl/**/ag`` and
+    ``.flag/**/.end`` are ``.flag`` and ``.flag.end``; ``.flag /**/ .end``
+    keeps its spaces). A hex escape just before one is ended there
+    (``\\66/**/lag`` is ``f`` then ``lag``). None for one left open, or
+    one Playwright's parser cannot read across: a name or escape before it
+    and a digit or a function after it (``.fl/**/1``,
+    ``:has-te/**/xt(...)``)."""
+    hex_escape = re.compile(r"\\[0-9a-fA-F]{1,6}")
     out: list[str] = []
     quote: str | None = None
+    last = ""
     i = 0
     while i < len(css):
         c = css[i]
         if c == "\\":
-            out.append(css[i : i + 2])
-            i += 2
+            # An escape whole: a hex one with the one space that ends it.
+            m = re.match(r"\\(?:[0-9a-fA-F]{1,6}[ \t\r\n\f]?|.?)", css[i:], re.S)
+            last = m.group(0) if m else c
+            out.append(last)
+            i += len(last)
             continue
         if quote:
             quote = None if c == quote else quote
@@ -6939,16 +7086,17 @@ def _css_uncommented(css: str) -> str | None:
             end = css.find("*/", i + 2)
             if end == -1:
                 return None
-            after = css[end + 2 : end + 3]
-            before = out[-1][-1:] if out else ""
-            if not (
-                after in ("", *_CSS_SPACE, *".#:[],()>+~\"'")
-                or before in ("", *",(>+~")
-            ):
-                return None
             i = end + 2
+            named = last.startswith("\\") or bool(
+                re.fullmatch(r"[-\w\u0080-\U0010ffff]", last)
+            )
+            if named and re.match(r"[0-9]|[-\w\u0080-\U0010ffff\\]*\(", css[i:]):
+                return None
+            if hex_escape.fullmatch(last) and out[-1] != " ":
+                out.append(" ")
             continue
         out.append(c)
+        last = c
         i += 1
     return "".join(out)
 
@@ -7191,7 +7339,10 @@ def _css_marker_branches(selector: str) -> list[list[Any]] | None:
     parts = _selector_parts(_visible_bare(selector))
     if len(parts) != 1 or parts[0][0] != "css" or parts[0][3]:
         return None
-    body = _css_uncommented(parts[0][1].strip(_JS_TRIM))
+    # The part is trimmed once, as Playwright trims it; its body after
+    # "css=" is never trimmed again: a U+00A0 there is a name character
+    # ("css=\u00a0.flag" matches no .flag).
+    body = _css_uncommented(parts[0][1].strip(_CSS_SPACE))
     if body is None:
         return None
     branches = _css_text_branches(body)
@@ -7213,7 +7364,9 @@ def _css_marker_branches(selector: str) -> list[list[Any]] | None:
         css for css, _asks in out
     ):
         return None
-    return out
+    # Each branch matched as the body of a css= part: trimmed by nothing
+    # more (a leading U+00A0 stays a name character).
+    return [["css=" + css, asks] for css, asks in out]
 
 
 def _call_argument(css: str, start: int) -> tuple[str, int] | None:
@@ -7346,8 +7499,8 @@ def _text_chain(selector: str) -> list[list[Any]] | None:
     for name, body, _start, capture in parts:
         if capture:
             return None
-        if name == "css" and body.strip(_JS_TRIM):
-            steps.append(["css", body.strip(_JS_TRIM)])
+        if name == "css" and body.strip(_CSS_SPACE):
+            steps.append(["css", body.strip(_CSS_SPACE)])
         elif name in _TEXT_ENGINES:
             text = _text_ask(name, body)
             if text is None:
@@ -7579,7 +7732,7 @@ _EMPTY_ALONE_JS = (
   // rows" slotted into a clear or faded slot shows nothing.
   const slotUnseen = n => {
     const root = n.getRootNode();
-    for (let a = n.assignedSlot; a && a.getRootNode() !== root; a = flatParent(a)) {
+    for (let a = domSlot(n); a && a.getRootNode() !== root; a = flatParent(a)) {
       if (unseen(a)) return true;
     }
     return false;
@@ -7612,19 +7765,43 @@ _EMPTY_ALONE_JS = (
   // in, as rendered: a host's light children a slot takes, in the order
   // its shadow tree renders those slots (slotted), never its shadow
   // root's own text, so "No rows" painted there never says it for the
-  // host, and "No " and "rows" slotted in reverse paint "rows No".
-  const unslotted = n => !!(n.parentNode && n.parentNode.nodeType === 1
-    && n.parentNode.shadowRoot && !n.assignedSlot);
+  // host, and "No " and "rows" slotted in reverse paint "rows No". Shadow
+  // text that shows between two of them parts them (APART): "No " and
+  // "rows" in two slots with "pending" painted between say "No pending
+  // rows", never "No rows".
+  const APART = {};
+  const SEP = '\\u0000';
+  const unslotted = n => {
+    const p = domParentNode(n);
+    return !!(p && domShadowRoot(p) && !domSlot(n));
+  };
   const slotted = host => {
     const out = [];
     const walk = node => {
       for (const c of flatKids(node)) {
-        if (c.parentNode === host) out.push(c);
+        if (domParentNode(c) === host) out.push(c);
         else if (c.nodeType === 1) walk(c);
+        else if (c.nodeType === 3 && seenText(c) && shownText(c).trim()) out.push(APART);
       }
     };
     walk(host);
     return out;
+  };
+  // Whether box b, the first a node paints, is drawn before box a, the
+  // last the node before it paints, in reading order: on a line above,
+  // or on the same line before it (left of it, right of it right to
+  // left): a row-reverse flex box, a flex order or a float puts "rows"
+  // before "No ".
+  const range = document.createRange();
+  const boxes = n => {
+    range.selectNodeContents(n);
+    const rs = [...range.getClientRects()].filter(r => r.width > 0 || r.height > 0);
+    return rs.length ? [rs[0], rs[rs.length - 1]] : null;
+  };
+  const drawnBefore = (b, a, rtl) => {
+    if (b.bottom <= a.top + 1) return true;
+    if (b.top >= a.bottom - 1) return false;
+    return rtl ? b.right > a.right + 1 : b.left < a.left - 1;
   };
   const kids = (n, seen) => seen === 'light'
     ? (n.shadowRoot ? slotted(n) : [...n.childNodes])
@@ -7682,23 +7859,43 @@ _EMPTY_ALONE_JS = (
       const value = seen && hidden() ? '' : root.value;
       v = {full: value, runs: value ? [value] : []};
     } else {
-      let run = '';
+      // Seen, text is read as it paints: what is drawn apart (APART, or a
+      // node drawn before the one read before it) is set apart by SEP, no
+      // text, and parts the runs too: "No " and "rows" read in reverse
+      // paint never say "No rows" together.
+      const rtl = seen && root.nodeType === 1 && getComputedStyle(root).direction === 'rtl';
+      let run = '', last = null;
+      const apart = () => {
+        v.full += SEP;
+        if (run) v.runs.push(run);
+        run = '';
+      };
       for (const c of kids(root, seen)) {
+        if (c === APART) {
+          apart();
+          continue;
+        }
+        let t = '';
         if (c.nodeType === 3) {
-          const t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c) : '';
-          v.full += t;
-          run += t;
+          t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c) : '';
         } else if (c.nodeType !== 8) {
           if (run) v.runs.push(run);
           run = '';
-          if (c.nodeType === 1 && !(seen && slotUnseen(c))) {
-            v.full += domText(c, seen).full;
-          }
+          if (c.nodeType === 1 && !(seen && slotUnseen(c))) t = domText(c, seen).full;
         }
+        if (seen && t.replace(/\\u0000/g, '').trim()) {
+          const box = boxes(c);
+          if (box && last && drawnBefore(box[0], last, rtl)) apart();
+          if (box) last = box[1];
+        }
+        v.full += t;
+        if (c.nodeType === 3) run += t;
       }
       if (run) v.runs.push(run);
       if (!seen && root.shadowRoot) v.full += domText(root.shadowRoot).full;
     }
+    // The pieces of it drawn together, each with some text.
+    v.parts = v.full.split(SEP).filter(p => spaces(p));
     v.spaced = spaces(v.full);
     cache.set(root, v);
     return v;
@@ -7713,10 +7910,13 @@ _EMPTY_ALONE_JS = (
       rx.lastIndex = 0;
       return rx.test(t);
     };
-    return t => how === 'regex' ? test(t.full)
+    // Held by text drawn together: one piece of it (v.parts), never two
+    // set apart, joined.
+    const pieces = t => (t.parts.length ? t.parts : ['']);
+    return t => how === 'regex' ? pieces(t).some(test)
       : how === 'runs' ? (!want && !t.runs.length) || t.runs.some(r => spaces(r) === want)
-      : how === 'exact' ? t.spaced === want
-      : t.spaced.toLowerCase().includes(want.toLowerCase());
+      : how === 'exact' ? t.parts.length <= 1 && spaces(pieces(t)[0]) === want
+      : pieces(t).some(p => spaces(p).toLowerCase().includes(want.toLowerCase()));
   };
   // The elements a text query matches, as Playwright's text engine: each
   // whose text holds and none of whose children's does, or, for a quoted
@@ -7758,8 +7958,10 @@ _EMPTY_ALONE_JS = (
   // never the element itself, a text query within it or it itself, both
   // through open shadow roots; visible=true its visible=true; nth= the one
   // at that place.
-  const up = n => n.parentNode && n.parentNode.nodeType === 11 ? n.parentNode.host
-    : n.parentNode;
+  const up = n => {
+    const p = domParentNode(n);
+    return p && domNodeType(p) === 11 ? domHost(p) : p;
+  };
   const under = (el, scope, self) => {
     for (let n = self ? el : up(el); n; n = up(n)) if (n === scope) return true;
     return false;
@@ -8048,16 +8250,24 @@ _MODAL_READ_JS = (
   const multicol = (st, el) => blockContainer(st) && !NO_COLUMNS.has(el.localName)
     && (st.columnCount !== 'auto' || st.columnWidth !== 'auto');
   // A box between a spanner and a multi-column container above it that
-  // keeps it from spanning, as Chromium lays it out: one of its own
-  // context or no block container, a float, or one transformed (transform,
-  // translate, rotate, scale, perspective), filtered (filter,
-  // backdrop-filter), with any will-change, containment or container
-  // type, or content-visibility: a spanner in it spans nothing.
+  // keeps it from spanning, as Chromium (125 and 149 alike) lays it out:
+  // one of its own context or no block container, a float, or one
+  // transformed (transform, translate, rotate, scale, perspective,
+  // offset-path, transform-style: preserve-3d), filtered (filter,
+  // backdrop-filter), with layout, paint or size containment (contain:
+  // style or inline-size spans), a will-change naming one of those (never
+  // opacity, contents, position, clip-path, mask, ...), a container type,
+  // or content-visibility: a spanner in it spans nothing.
   const MOVED = ['transform', 'translate', 'rotate', 'scale', 'perspective', 'filter',
-    'backdropFilter'];
+    'backdropFilter', 'webkitBackdropFilter', 'offsetPath'];
+  const SPAN_CONTAIN = /^(layout|paint|size|strict|content)$/;
+  const SPAN_WILL = /^(transform|translate|rotate|scale|perspective|filter|backdrop-filter|contain|transform-style|offset-path)$/;
+  const tokens = v => String(v || '').split(/[\s,]+/).filter(Boolean);
   const spanKept = (us, up) => !blockContainer(us) || ownContext(us, up)
     || us.float !== 'none' || MOVED.some(k => us[k] && us[k] !== 'none')
-    || (us.willChange || 'auto') !== 'auto' || (us.contain || 'none') !== 'none'
+    || us.transformStyle === 'preserve-3d'
+    || tokens(us.willChange).some(t => SPAN_WILL.test(t))
+    || tokens(us.contain).some(t => SPAN_CONTAIN.test(t))
     || (us.containerType || 'normal') !== 'normal'
     || (us.contentVisibility || 'visible') !== 'visible';
   const ownContext = (st, el) => {
@@ -8488,6 +8698,25 @@ _ROWS_JS = (
     }
     return [getComputedStyle(c).direction, rtl];
   };
+  // A textarea's wrapping as it sends its value: its wrap, columns and
+  // rows, and where it wraps hard (Chromium breaks the value sent where
+  // its lines break), what lays its lines out: its box, font, spacing,
+  // white-space and breaking rules, indent, direction and whether it
+  // renders at all. "soft" turned "hard" on hover, its columns or its
+  // letter-spacing changed, sends another value under the same .value.
+  const LINES = ['display', 'font', 'letterSpacing', 'wordSpacing', 'whiteSpace',
+    'wordBreak', 'overflowWrap', 'lineBreak', 'hyphens', 'textIndent', 'tabSize',
+    'direction', 'writingMode', 'textOrientation', 'textTransform', 'fontFeatureSettings',
+    'fontVariationSettings', 'fontKerning', 'textRendering', 'boxSizing', 'paddingLeft',
+    'paddingRight', 'borderLeftWidth', 'borderRightWidth', 'width'];
+  const wrapping = c => {
+    if (c.localName !== 'textarea') return null;
+    const hard = String(c.wrap).toLowerCase() === 'hard';
+    const st = hard ? getComputedStyle(c) : null;
+    return [c.wrap, c.cols, c.rows, c.readOnly, hard ? [c.clientWidth, c.clientHeight,
+      c.scrollWidth, c.scrollHeight, !!c.checkVisibility && c.checkVisibility(),
+      ...LINES.map(k => st[k])] : null];
+  };
   const controls = els => els.map(c => {
     const type = typeof c.type === 'string' ? c.type : '';
     const submits = (c.localName === 'button' && type === 'submit')
@@ -8500,7 +8729,7 @@ _ROWS_JS = (
       c.matches(':disabled'), !!c.closest('datalist'),
       c.localName === 'select' ? [...c.options].map(o => [o.value, o.selected,
         o.disabled, o.matches(':disabled')]) : null,
-      attr.call(c, 'dirname') === null ? null : direction(c), files];
+      attr.call(c, 'dirname') === null ? null : direction(c), files, wrapping(c)];
   });
   // Whether page code hears the form's payload being built (a formdata
   // listener on it, on an element or root above it, or on the window, as
@@ -8511,14 +8740,26 @@ _ROWS_JS = (
   // back, ASK); where the browser has no DevTools (heard false) every
   // form is heard.
   const ASK = {};
-  const HEARD = heard === true ? document[Symbol.for("""
+  // Only the very forms DevTools was asked about (FORMS, taken before it
+  // read the listeners), each still on the path it was on then, are read
+  // by their listeners: one put in a form's place since (a clone heard
+  // before it went in), or moved under another node, is heard. The walk
+  // up is the event's own path (domPath: through the slot a form renders
+  // in, and the shadow root and host above it), read past any control
+  // named after a property ("parentNode").
+  const [HEARD, FORMS] = heard === true ? [document[Symbol.for("""
     + json.dumps(_FORMDATA_HEARD_KEY)
-    + """)] : null;
+    + """)], document[Symbol.for("""
+    + json.dumps(_FORMDATA_FORMS_KEY)
+    + """)]] : [null, null];
   const heardBy = f => {
     if (heard === null || heard === undefined) throw ASK;
-    if (!HEARD || HEARD.has(window)) return true;
-    for (let n = f; n; n = n.parentNode) if (HEARD.has(n)) return true;
-    return false;
+    if (!HEARD || !FORMS || HEARD.has(window)) return true;
+    const was = FORMS.get(f), path = domPath(f);
+    if (!was || was.length !== path.length || was.some((n, i) => n !== path[i])) {
+      return true;
+    }
+    return path.some(n => HEARD.has(n));
   };
   // What the form submits past its native controls: a form-associated
   // element's value (ElementInternals.setFormValue(), which no .value
@@ -8765,11 +9006,11 @@ _SNAPSHOT_JS = (
 #: control is not ``el`` itself (a checkbox inside a row ``el`` is another
 #: control): pressing the label presses that control.
 _HIT_JS = (
-    _FAN_JS
+    _UP_JS
+    + _FAN_JS
     + _ROLE_JS
     + """
-  const flatUp = e => e.assignedSlot || e.parentElement
-    || (e.parentNode && e.parentNode.host) || null;
+  const flatUp = e => domFlatUp(e);
   const hitIn = (doc, x, y) => {
     let hit = doc.elementFromPoint(x, y);
     while (hit && hit.shadowRoot) {
@@ -9102,8 +9343,7 @@ _CLOSED_SLOT_HIDDEN_JS = (
   };
   // Each box around the slot, up the walk, with how it clips.
   const boxes = [];
-  for (let e = this; e && !hidden; e = e.assignedSlot || e.parentElement
-       || (e.parentNode && e.parentNode.host) || null) {
+  for (let e = this; e && !hidden; e = domFlatUp(e)) {
     const s = getComputedStyle(e);
     if (s.display === 'none') {
       hidden = true;
@@ -9159,7 +9399,7 @@ _CLOSED_SLOT_HIDDEN_JS = (
   // escapes the static boxes around the slot as n would.
   const entering = (m, n) => {
     let pos = m.nodeType === 1 ? getComputedStyle(m).position : 'static';
-    for (let e = m === n ? null : m.parentElement; e; e = e.parentElement) {
+    for (let e = m === n ? null : domParentElement(m); e; e = domParentElement(e)) {
       const s = getComputedStyle(e);
       if (s.display !== 'contents'
           && !(pos === 'fixed' && !holdsFixed(s))
@@ -9174,7 +9414,7 @@ _CLOSED_SLOT_HIDDEN_JS = (
   // shadow root: what turns what renders in the slot, beyond the reach of
   // a walk from it (null on a motion path or in 3D).
   let chain = new DOMMatrix();
-  for (let e = this; e && chain; e = e.parentElement) {
+  for (let e = this; e && chain; e = domParentElement(e)) {
     const own = ownLinear(getComputedStyle(e));
     chain = own && own.multiply(chain);
   }
@@ -9846,10 +10086,10 @@ _HIT_PRESSABLE_JS = (
     + """
   let e = hit, below = true, aria = null, prev = null;
   while (e) {
-    const own = e.hasAttribute('aria-disabled')
-      ? e.getAttribute('aria-disabled').trim().toLowerCase() === 'true' : null;
-    if (e.hasAttribute('inert')) return false;
-    if (e.matches(':disabled') && !(e.localName === 'fieldset' && prev
+    const own = domHasAttr(e, 'aria-disabled')
+      ? domAttr(e, 'aria-disabled').trim().toLowerCase() === 'true' : null;
+    if (domHasAttr(e, 'inert')) return false;
+    if (domMatches(e, ':disabled') && !(e.localName === 'fieldset' && prev
         && prev === [...e.children].find(c => c.localName === 'legend'))) {
       return false;
     }
@@ -9902,17 +10142,27 @@ _ALL_PRESSABLE_JS = (
 )
 
 #: Whether a control takes a press: not :disabled, and no aria-disabled
-#: "true" on it or, nearest first, up the tree it renders in.
-_PRESSABLE_JS = """el => {
-  if (el.matches(':disabled')) return false;
-  for (let e = el; e; e = e.assignedSlot || e.parentElement
-       || (e.parentNode && e.parentNode.host) || null) {
-    if (e.hasAttribute('aria-disabled')) {
-      return e.getAttribute('aria-disabled').trim().toLowerCase() !== 'true';
+#: "true" on it or, nearest first, up the tree it renders in, nor up its
+#: DOM parents and shadow hosts, as Playwright takes it (Playwright's own
+#: ``is_enabled`` walks ``parentElement``, which a form's control named
+#: "parentElement" turns back on itself: it is never asked).
+_PRESSABLE_JS = (
+    "el => {"
+    + _UP_JS
+    + """
+  if (domMatches(el, ':disabled')) return false;
+  const nearest = up => {
+    for (let e = el; e; e = up(e)) {
+      if (domHasAttr(e, 'aria-disabled')) {
+        return domAttr(e, 'aria-disabled').trim().toLowerCase() !== 'true';
+      }
     }
-  }
-  return true;
+    return true;
+  };
+  return nearest(domFlatUp)
+    && nearest(e => domParentElement(e) || domHost(domParentNode(e)) || null);
 }"""
+)
 
 #: Whether a control paints: visible, and at an opacity above 0, as is
 #: every box it renders in (through the slot it renders in and across
@@ -9921,6 +10171,7 @@ _PRESSABLE_JS = """el => {
 #: opacity(0) filter hides a box at opacity 1; a url() filter may too).
 _PAINTED_JS = (
     "el => {"
+    + _UP_JS
     + _FILTER_HIDES_JS
     + r"""
   const own = getComputedStyle(el);
@@ -9929,8 +10180,7 @@ _PAINTED_JS = (
       && !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
     return false;
   }
-  for (let e = el; e; e = e.assignedSlot || e.parentElement
-       || (e.parentNode && e.parentNode.host) || null) {
+  for (let e = el; e; e = domFlatUp(e)) {
     const s = getComputedStyle(e);
     if (s.display !== 'contents' && parseFloat(s.opacity) <= 0) return false;
     if (filterHides(s.filter)) return false;
@@ -9942,7 +10192,10 @@ _PAINTED_JS = (
 #: A point in the viewport off the element (the corners first, then beside
 #: it), where the pointer can rest before coming onto it again; null for
 #: none.
-_OFF_POINT_JS = """el => {
+_OFF_POINT_JS = (
+    "el => {"
+    + _UP_JS
+    + """
   const r = el.getBoundingClientRect(), w = innerWidth, h = innerHeight;
   const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
   const on = (x, y) => {
@@ -9952,8 +10205,7 @@ _OFF_POINT_JS = """el => {
       if (!inner || inner === hit) break;
       hit = inner;
     }
-    for (let e = hit; e; e = e.assignedSlot || e.parentElement
-         || (e.parentNode && e.parentNode.host) || null) {
+    for (let e = hit; e; e = domFlatUp(e)) {
       if (e === el) return true;
     }
     return false;
@@ -9964,6 +10216,54 @@ _OFF_POINT_JS = """el => {
   }
   return null;
 }"""
+)
+
+#: The last look before a press, all in one task, nothing asked of the
+#: browser between it and the button going down but the press itself:
+#: whether control ``el`` is still as aimed (``aim``, :data:`_STILL_HIT_JS`:
+#: the same element hit at the point, the same chain up to it, the frames
+#: where they were), painted (:data:`_PAINTED_JS`) and taking a press, as
+#: does the element hit and each up from it (:data:`_PRESSABLE_JS`,
+#: :data:`_HIT_PRESSABLE_JS`), list ``row``'s text as rendered (null with
+#: no row), and the text of each shown match of identity header ``sel``
+#: (null with none; :data:`_NOT_CSS` for one no task can match): a button
+#: that comes over the row, or a header that turns, while any other check
+#: ran, is seen here, in the same task as the target. :data:`_UNREADABLE`
+#: in place of text that cannot be read.
+_LAST_LOOK_JS = (
+    "(el, [aim, row, sel]) => {"
+    + _LOOK_JS
+    + "\n  const stillHit = "
+    + _STILL_HIT_JS
+    + ";\n  const painted = "
+    + _PAINTED_JS
+    + ";\n  const pressable = "
+    + _PRESSABLE_JS
+    + ";\n  const hitPressable = "
+    + _HIT_PRESSABLE_JS
+    + """;
+  const read = n => {
+    try {
+      return renderedText(n);
+    } catch (e) {
+      if (e instanceof Unreadable) return 'openadapt:unreadable';
+      throw e;
+    }
+  };
+  const ok = stillHit(el, aim) && painted(el) && pressable(el)
+    && hitPressable(aim[0], row || el);
+  let header = null;
+  if (sel !== null) {
+    try {
+      header = shownMatching(sel).map(read);
+    } catch (e) {
+      if (e instanceof Unreadable) header = 'openadapt:unreadable';
+      else header = 'openadapt:not-css';
+    }
+  }
+  return [ok, row ? read(row) : null, header];
+}"""
+)
 
 
 class _PlaywrightPager:
@@ -10342,13 +10642,11 @@ class _PlaywrightPager:
                     raise Escalation(
                         "STALE_PAGE", "the control is no longer where the pointer rests"
                     )
-                # Playwright takes aria-disabled from the DOM parent, not the
-                # slot a control renders in: both are asked, and so is the
-                # element hit.
-                if (
-                    not handle.is_enabled()
-                    or not handle.evaluate(_PRESSABLE_JS)
-                    or not hit.evaluate(_HIT_PRESSABLE_JS, handle)
+                # aria-disabled is read up the DOM parents, as Playwright
+                # takes it, and up the slot a control renders in
+                # (_PRESSABLE_JS); so is the element hit.
+                if not handle.evaluate(_PRESSABLE_JS) or not hit.evaluate(
+                    _HIT_PRESSABLE_JS, handle
                 ):
                     raise Escalation(disabled, "the control does not take a press")
             finally:
@@ -10697,18 +10995,17 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             items, now = self._rows(keep=True, pressing=int(index))
             held.extend(items)
             # The record the list is for: the one the caller checked
-            # (``identity``), else its header as it reads before the
-            # pointer moves. The rows leave it out. (A pager with no header
-            # declared has none to check; collection needs one.)
+            # (``identity``), and its whole header as it reads before the
+            # pointer moves, both: a hover that turns only its record
+            # number ("ID 100" to "ID 200") under the name checked is
+            # another record. The rows leave it out. (A pager with no
+            # header declared has none to check; collection needs one.)
             has_header = bool(self.a.get("identity_anchor"))
-            header = self.identity_text() if has_header and not identity else None
+            header = self.identity_text() if has_header else None
 
-            def same_record() -> None:
-                if not has_header:
-                    return
-                shown = self.identity_text()
-                if not (
-                    _identity_matches(shown, identity) if identity else shown == header
+            def same_record(shown: str | None) -> None:
+                if shown != header or (
+                    identity and not _identity_matches(str(shown), identity)
                 ):
                     raise Escalation(
                         "WRONG_RECORD", "identity header changed as the pointer came"
@@ -10716,8 +11013,8 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
 
             # A header already turned to another record before the pointer
             # comes is never taken for the one meant: nothing is hovered.
-            if identity:
-                same_record()
+            if has_header:
+                same_record(header)
             if digest is not None and now != digest:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
             if not 0 <= int(index) < len(items):
@@ -10767,11 +11064,20 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                         "STALE_PAGE", "the list changed as the pointer came"
                     )
 
-            # The record's header is the last look before the button goes
-            # down (same_record), after every other check: a hover that
-            # turns only the header to another record ("Lopez, Ben"), at
-            # once or a moment later, opens nothing on its list.
-            return self.k._click_now(target, anchor, at, row, same_list, same_record)
+            # The record's header is read in the last look before the
+            # button goes down, in the task that checks the row is still
+            # what the pointer hits (same_record), after every other check:
+            # a hover that turns only the header to another record ("Lopez,
+            # Ben"), at once or a moment later, opens nothing on its list.
+            check = (
+                (
+                    self.k.catalog.spec(self.a["identity_anchor"]).selector,
+                    lambda texts: same_record(self._one_identity(texts)),
+                )
+                if has_header
+                else None
+            )
+            return self.k._click_now(target, anchor, at, row, same_list, check)
 
         try:
             self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)

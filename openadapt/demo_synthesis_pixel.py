@@ -1434,8 +1434,9 @@ class PixelAnchorKernel:
         the document the caller meant the click for; a capture of any other
         is sent nothing. ``check``: called with the capture the point is
         found on, before anything is sent, and again with the capture taken
-        once the pointer is there, before the press; it halts when either is
-        not the screen the caller meant to click (a list that reads
+        once the pointer is there, and on the last capture before the
+        press, the one the point is read on last; it halts when any is not
+        the screen the caller meant to click (a list or a header that reads
         otherwise).
         """
         if not self._can_move() or not callable(
@@ -1461,11 +1462,14 @@ class PixelAnchorKernel:
             # The capture with the pointer there must still be the screen
             # meant: a hover that changes another row is another list.
             check(hovered)
-            # That read takes a while: what is under the pointer is read
-            # again last, right before the press, off a capture taken once
-            # it was done: a button that came over the row meanwhile takes
-            # no press.
-            self._still_reads(anchor_id, index, self._capture_of(doc), point, read)
+            # That read takes a while: what is under the pointer, and the
+            # screen as meant (its list and header), are read again last,
+            # right before the press, both off one capture taken once it
+            # was done: a button that came over the row, or a header turned
+            # meanwhile, takes no press.
+            final = self._capture_of(doc)
+            self._still_reads(anchor_id, index, final, point, read)
+            check(final)
         self.require_same_document(doc, "the screen changed page under it")
         self._send_press_in_place(point, doc)
 
@@ -2334,13 +2338,18 @@ class _PixelListDetailPager(_PixelPager):
         (:meth:`page_digest`), taken after any dialog is answered, the row's
         point found on that same capture, and on the capture taken once the
         pointer is on the row: a list reordered meanwhile, or another row
-        changed by the hover, halts ``STALE_PAGE``, nothing clicked. On both
-        captures the list's identity header must show ``identity``, the
-        record the caller checked the list for, when given: one turned to
-        another record, before the pointer came or as it came, halts
+        changed by the hover, halts ``STALE_PAGE``, nothing clicked. On every
+        capture, the last one before the press too, the list's identity
+        header must read as it did on the first, whole, and show
+        ``identity``, the record the caller checked the list for, when
+        given: one turned to another record, or only its record number
+        turned ("ID 100" to "ID 200") under the name checked, before the
+        pointer came, as it came or right before the press, halts
         ``WRONG_RECORD``, nothing clicked."""
         anchor = self.a["item_anchor"]
         meant = [digest]
+        header = self.a.get("identity_anchor")
+        first: list[str] = []
 
         def same_list(png: bytes) -> None:
             # With no digest given, the list as first read here is the one
@@ -2350,14 +2359,18 @@ class _PixelListDetailPager(_PixelPager):
                 meant[0] = now
             elif now != meant[0]:
                 raise Escalation("STALE_PAGE", "list changed before the item opened")
-            if identity:
-                header = self.a["identity_anchor"]
-                labels = self.k.catalog.spec(header).identity_labels
-                shown = ocr_word_breaks(self.k._anchor_text(header, png), labels)
-                if not _identity_matches(shown, identity):
-                    raise Escalation(
-                        "WRONG_RECORD", "identity header changed as the pointer came"
-                    )
+            if not header:
+                return
+            labels = self.k.catalog.spec(header).identity_labels
+            shown = ocr_word_breaks(self.k._anchor_text(header, png), labels)
+            if not first:
+                first.append(shown)
+            if shown != first[0] or (
+                identity and not _identity_matches(shown, identity)
+            ):
+                raise Escalation(
+                    "WRONG_RECORD", "identity header changed as the pointer came"
+                )
 
         self.k._step(
             lambda: self.k._click_anchor(anchor, int(index), check=same_list),

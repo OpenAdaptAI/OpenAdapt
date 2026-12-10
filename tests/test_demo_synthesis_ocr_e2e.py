@@ -4347,6 +4347,102 @@ def test_a_button_that_covers_the_row_while_the_list_is_read_is_not_pressed(
         assert len(screen.clicks) == 1
 
 
+# --- Codex R54: the header read on the press's own capture, whole --------
+
+
+def _r54_header_pager(header_of: Any) -> tuple[Any, Any, Any]:
+    """A two-row pixel list under header ``header_of(shot)`` (its text on
+    each capture), the pointer's arrival turning the screen to ``hovered``
+    and the hover's list read to ``final``: ``(screen, pager, final)``."""
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+
+    def png(color: str) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (400, 200), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    hovered, final = png("#fefefe"), png("#fdfdfd")
+    screen.move = lambda x, y: setattr(screen, "png", hovered)  # type: ignore[method-assign]
+
+    def ocr(shot: bytes) -> list[Any]:
+        state = "final" if shot == final else "hovered" if shot == hovered else "first"
+        return [
+            OcrWord(text=header_of(state), x=20, y=16, width=300, height=22),
+            OcrWord(text="Order", x=20, y=70, width=50, height=20),
+            OcrWord(text="Marker", x=20, y=120, width=60, height=20),
+        ]
+
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr,
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelListDetailPager(
+        kernel, item_anchor="order_rows", identity_anchor="chart_header", fields={}
+    )
+    digest_on = pager._digest_on
+
+    def reading(shot: bytes) -> str:
+        got = digest_on(shot)
+        if shot == hovered:
+            screen.png = final
+        return got
+
+    pager._digest_on = reading  # type: ignore[method-assign]
+    return screen, pager, final
+
+
+@pytest.mark.parametrize("turns", [True, False])
+def test_a_header_turned_on_the_last_capture_before_the_press_opens_nothing(
+    turns: bool,
+) -> None:
+    # Codex R54: the row's pixels stay; the header turns "Stone Mira" to
+    # "North Cora" while the hovered list is read. The last capture, taken
+    # right before the press, showed "North Cora", but only the row was
+    # read on it: (45, 80) was pressed. The header is read on that same
+    # capture too.
+    def header_of(state: str) -> str:
+        return "North Cora" if turns and state == "final" else "Stone Mira"
+
+    screen, pager, _final = _r54_header_pager(header_of)
+    _count, digest = pager.list_snapshot()
+    identity = {"last": "Stone", "first": "Mira"}
+    if turns:
+        with pytest.raises(Escalation) as exc:
+            pager.open_item(0, digest, identity)
+        assert exc.value.code == "WRONG_RECORD"
+        assert screen.clicks == []
+    else:
+        pager.open_item(0, digest, identity)
+        assert len(screen.clicks) == 1
+
+
+@pytest.mark.parametrize("state", ["hovered", "final"])
+def test_a_header_whose_record_number_turns_as_the_pointer_comes_opens_nothing(
+    state: str,
+) -> None:
+    # Codex R54: only the header's record number turns (ID 100 to ID 200),
+    # the authorized name still shown. The whole header is held as it read
+    # before the pointer came.
+    def header_of(now: str) -> str:
+        turned = now == state or (state == "hovered" and now == "final")
+        return "Stone Mira ID 200" if turned else "Stone Mira ID 100"
+
+    screen, pager, _final = _r54_header_pager(header_of)
+    _count, digest = pager.list_snapshot()
+    with pytest.raises(Escalation) as exc:
+        pager.open_item(0, digest, {"last": "Stone", "first": "Mira"})
+    assert exc.value.code == "WRONG_RECORD"
+    assert screen.clicks == []
+
+
 @pytest.mark.parametrize(
     ("inks", "state"),
     [
