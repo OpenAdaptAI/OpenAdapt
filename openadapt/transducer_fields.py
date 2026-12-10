@@ -2047,21 +2047,69 @@ def _blocks(
     Active`` under ``ID: A``, or ``  Mode: Active`` under ``{"ID": "A"}``
     (a blank line between them or not) or under ``{"a": {...}, "b":
     {...}}``, is those records' alone, never shared with ``C`` below them,
-    and ``A`` under ``ID:`` is the line it names."""
+    and ``A`` under ``ID:`` is the line it names. A record history holds
+    nested deeper in the block (:func:`_live_ends`: ``  History:`` then ``
+    {"ID": "Y"}`` under ``ID: A`` or ``{"ID": "A"}``) never ends it: the
+    lines after it are the block's still (``  Mode: Active`` is ``A``'s,
+    never left to ``B`` below as no record's), while that record's line and
+    what history holds with it (:func:`_history_held`) are never its."""
     starts = sorted(found)
     plain = set(plain)  # a look-up for each record, never a scan of them all
-    heads, _owned = _headings(rows, found)
+    heads, owned = _headings(rows, found)
     over = {up for ups in heads.values() for up in ups}
+    past = _history_held(rows, heads, owned)
     out: dict[int, list[int]] = {}
-    for n, end in zip(starts, [*starts[1:], len(rows)]):
+    for n, end in zip(starts, _live_ends(rows, starts, past)):
         if n in plain:
             mine = [m for m in range(n + 1, end) if rows[m].strip()]
         else:
             mine = _indented_below(rows, n, end)
-        mine = [m for m in mine if m not in over]
+        mine = [m for m in mine if m not in over and m not in found and m not in past]
         if mine:
             out[n] = mine
     return out
+
+
+def _history_held(
+    rows: list[str],
+    heads: Mapping[int, list[int]],
+    owned: Mapping[int, list[int]],
+) -> set[int]:
+    """The lines of ``rows`` a heading naming history holds with a record
+    (:func:`_headings`: the record's line under it, ``heads``, and each
+    other line in its block, ``owned``): an archived record and what history
+    holds beside it, read once for each heading."""
+    history = _LineTest(rows, _heads_history_cut)
+    return {
+        n
+        for held in (heads, owned)
+        for n, ups in held.items()
+        if any(history(u) for u in ups)
+    }
+
+
+def _live_ends(rows: list[str], starts: list[int], past: Collection[int]) -> list[int]:
+    """Where the block of each record line of ``starts`` (in order) may run
+    to (:func:`_blocks`): the next record's line, but for one history holds
+    (``past``) nested deeper than it (``  History:`` then ``    {"ID":
+    "Y"}`` under ``ID: A``), which never ends it. Read from the last up,
+    each archived line kept while one shallower is asked: linear in them."""
+    ends = [len(rows)] * len(starts)
+    live = len(rows)  # the next record's line history holds none of
+    # The archived lines below the one read, each shallower than the one
+    # above it in the stack, the nearest last.
+    deeper: list[tuple[int, int]] = []
+    for i in range(len(starts) - 1, -1, -1):
+        n = starts[i]
+        indent = _line_place(rows[n])[0]
+        while deeper and deeper[-1][0] > indent:
+            deeper.pop()
+        ends[i] = min(live, deeper[-1][1]) if deeper else live
+        if n in past:
+            deeper.append((indent, n))
+        else:
+            live, deeper = n, []
+    return ends
 
 
 def _indented_below(rows: list[str], n: int, end: int) -> list[int]:
@@ -2289,6 +2337,23 @@ def _heads_below(line: str) -> bool:
     return _history_heading(line) if m is None else not m["value"].strip()
 
 
+def _line_place(row: str) -> tuple[int, bool]:
+    """Where ``row`` sits in the blocks of the headings above it: its indent
+    and whether it is a list item (``- Mode:``, ``1. Mode:``)."""
+    m = _INDENTED.match(row)
+    assert m is not None  # it matches any line, empty or not
+    return len(m.group(1).expandtabs()), bool(m.group(2))
+
+
+def _nests(outer: tuple[int, bool], inner: tuple[int, bool]) -> bool:
+    """A line placed at ``inner`` (:func:`_line_place`) sits in the block of
+    a heading placed at ``outer``, as :func:`current_fields` reads one:
+    indented past it, or listed at its indent below one that is no list
+    item itself (``History:`` then ``- Audit log:`` then ``- Mode:``, each
+    item ``History``'s, never one item's under the other)."""
+    return inner[0] > outer[0] or (inner[1] and inner[0] == outer[0] and not outer[1])
+
+
 def _headings(
     rows: list[str], found: _Found
 ) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
@@ -2319,13 +2384,8 @@ def _headings(
     for n, row in enumerate(rows):
         if not row.strip():
             continue
-        m = _INDENTED.match(row)
-        assert m is not None  # it matches any line, empty or not
-        indent, listed = len(m.group(1).expandtabs()), bool(m.group(2))
-        while open_ and not (
-            indent > open_[-1][0]
-            or (listed and indent == open_[-1][0] and not open_[-1][1])
-        ):
+        indent, listed = _line_place(row)
+        while open_ and not _nests(open_[-1][:2], (indent, listed)):
             open_.pop()
         if n in found:
             mine = dict.fromkeys(reversed(run))
@@ -2393,7 +2453,7 @@ def _alone(
         if kept and up in before:
             owner = before[up][1]
         elif kept:
-            owners = _owners(rows, found) if owners is None else owners
+            owners = _owners(rows, found, heads) if owners is None else owners
             owner = owners.get(up)
         out[up] = kept if kept and (owner is None or owner in lines) else ""
     for n, ups in owned.items():
@@ -2484,59 +2544,88 @@ def _before_history(
         text = "" if line is None else _live_prefix(line)
         if text.strip():
             if owners is None:
-                owners = _owners(rows, found)  # read once, for every line
+                owners = _owners(rows, found, heads)  # read once, for every line
             out[u] = (text, owners.get(u))
     return out
 
 
 def _history_tops(rows: list[str], heads: Mapping[int, list[int]]) -> set[int]:
-    """The outermost heading naming history (:func:`_heads_history_cut`)
-    over each record of ``heads``, past any ordinary heading holding it
-    (``Details:`` over ``  Mode: Active | History:``), each line read once
-    however many records it is over: none below it, all inside its block,
-    is ever current."""
-    history: dict[int, bool] = {}
+    """Each heading naming history (:func:`_heads_history_cut`) over a record
+    of ``heads`` that sits in the block of no other heading naming history
+    (:func:`_nests`, as :func:`current_fields` reads a block), past any
+    ordinary heading holding it (``Details:`` over ``  Mode: Active |
+    History:``): every one stacked at its own indent heads history of its
+    own, its fields before the header current (``History:`` then ``Mode: |
+    History:``, ``  History:`` then ``  Mode: Active | History:``), never
+    only the first, while one inside another's block (``History:`` over ``
+    Mode: Active | History:``, or ``- Mode: ...`` listed under it) is
+    history whole, none below it ever current. One pass over the lines,
+    each heading read once however many records it is over."""
+    ups = {u for us in heads.values() for u in us}
     top: set[int] = set()
-    for ups in heads.values():
-        for u in sorted(ups):
-            if u not in history:
-                history[u] = _heads_history_cut(rows[u])
-            if history[u]:
-                top.add(u)
-                break
+    # Each heading whose block is open: its place, and whether history holds
+    # it (it names history, or one whose block it sits in does).
+    open_: list[tuple[tuple[int, bool], bool]] = []
+    for n, row in enumerate(rows) if ups else ():
+        if not row.strip():
+            continue
+        at = _line_place(row)
+        while open_ and not _nests(open_[-1][0], at):
+            open_.pop()
+        if not _takes_next(row):
+            continue
+        inside = bool(open_) and open_[-1][1]
+        history = _heads_history_cut(row)
+        if history and n in ups and not inside:
+            top.add(n)
+        open_.append((at, inside or history))
     return top
 
 
-def _owners(rows: list[str], found: _Found) -> dict[int, int]:
+def _owners(
+    rows: list[str],
+    found: _Found,
+    heads: Mapping[int, list[int]] | None = None,
+) -> dict[int, int]:
     """The record of ``found`` whose block each other line of ``rows`` sits
     in, by place, as :func:`_blocks` reads one but for the headings it
     leaves out: a plain record's every line up to the next record, a JSON
     line's every one indented past it (:func:`_indented_below`), past any
     record nested deeper in its block and what that holds (``  History:``
-    then ``    {"ID": "Y"}`` under ``{"ID": "A"}``, then ``  Mode: Active
-    | History:``, is ``A``'s still, never left to ``B`` below as no
-    record's), read in one pass however many lines ask."""
+    then ``    {"ID": "Y"}`` under ``{"ID": "A"}`` or ``ID: A | Ref:
+    Beta``, then ``  Mode: Active | History:``, is ``A``'s still, never left
+    to ``B`` below as no record's): a record history holds (``heads``, the
+    headings over each: :func:`_headings`) nested deeper than a plain
+    record never ends it. Read in one pass however many lines ask."""
+    if heads is None:
+        heads = _headings(rows, found)[0]
+    history = _LineTest(rows, _heads_history_cut)
     out: dict[int, int] = {}
     # Each JSON record whose block is open: its indent and its line.
     open_: list[tuple[int, int]] = []
-    plain: int | None = None  # a plain record holding every line to the next
+    # A plain record holding every line to the next, and its indent.
+    plain: tuple[int, int] | None = None
     for n, row in enumerate(rows):
         if not row.strip():
             continue
-        m = _INDENTED.match(row)
-        assert m is not None  # it matches any line, empty or not
-        indent = len(m.group(1).expandtabs())
+        indent = _line_place(row)[0]
         while open_ and indent <= open_[-1][0]:
             open_.pop()
         if n in found:
             pairs, paths, _holds = found[n]
-            if not pairs and paths == [()] and _json_pairs(row) is None:
-                plain, open_ = n, []
+            if (
+                plain is not None
+                and indent > plain[1]
+                and any(history(u) for u in heads.get(n, ()))
+            ):
+                pass  # archived in the plain record's block: it goes on
+            elif not pairs and paths == [()] and _json_pairs(row) is None:
+                plain, open_ = (n, indent), []
             else:
                 plain = None
                 open_.append((indent, n))
         elif plain is not None:
-            out[n] = plain
+            out[n] = plain[0]
         elif open_:
             out[n] = open_[-1][1]
     return out
@@ -2662,7 +2751,7 @@ def _record_parts(
     # ``Note: x | History:``), read once however many archived rows below
     # it ask, a padded heading never stripped again for each.
     bare = _LineTest(rows, lambda row: _heads_history_cut(row) and _is_header(row))
-    indent = _LineTest(rows, lambda row: len(_lead(row).expandtabs()))
+    place = _LineTest(rows, _line_place)
     # Each line a heading holding a record holds, by the innermost heading
     # holding it, and each archived heading's part (:func:`_heading_part`).
     inner: dict[int, list[int]] = {}
@@ -2670,7 +2759,9 @@ def _record_parts(
         inner.setdefault(max(us), []).append(k)
     heading_parts: dict[tuple[int, int | None], str] = {}
 
-    def archived(ups: list[int]) -> list[str]:
+    chains: dict[tuple[int, ...], list[str]] = {}
+
+    def archived(ups: list[int], key: tuple[int, ...]) -> list[str]:
         # The history headings over an archived record, each a part of its
         # own with what it holds, every record under it sharing it, under
         # the nearest heading above it naming history alone, though it
@@ -2678,29 +2769,41 @@ def _record_parts(
         # ``  Mode: Active | History:``), so nothing inside the block is
         # ever read as current: never every heading above again for each
         # (``History:`` stacked many times). The heading above is the
-        # nearest one naming history whose block the heading sits in, by
-        # indent, past one stacked over it at its own indent (``History:``
-        # over ``  Audit log:`` then ``  Mode: Active | History:`` is under
-        # ``History:``, never ``Audit log:``, which holds no line at its
-        # indent), else the nearest above.
-        chain = sorted(ups)
-        mine = set(chain)
+        # nearest one naming history whose block the heading sits in
+        # (:func:`_nests`, as the whole text reads one), past one stacked
+        # over it at its own indent (``History:`` over ``  Audit log:`` then
+        # ``  Mode: Active | History:`` is under ``History:``, never ``Audit
+        # log:``, which holds no line at its indent, nor ``- Mode: ...``
+        # under ``- Audit log:``, both items of ``History:``), else the
+        # nearest above. A bare header holding nothing (``History:`` stacked
+        # many times) shows nothing past the first: one part for them all.
+        # Each chain is read once, however many archived rows it holds.
+        if key in chains:
+            return chains[key]
+        mine = set(ups)
         out = []
         last: int | None = None  # the nearest heading above naming history
-        # Those naming history whose indent each later one's is past, the
-        # nearest last, their indents rising: each pushed and popped once.
-        around: list[tuple[int, int]] = []
-        for u in chain:
-            while around and around[-1][0] >= indent(u):
+        # Those naming history whose blocks each later one sits in, the
+        # nearest last: each pushed and popped once.
+        around: list[tuple[tuple[int, bool], int]] = []
+        empty = False  # a bare header holding nothing is a part already
+        for u in sorted(ups):
+            while around and not _nests(around[-1][0], place(u)):
                 around.pop()
             over = around[-1][1] if around else last
             at = (u, None if bare(u) else over)
-            if at not in heading_parts:
-                heading_parts[at] = _heading_part(rows, *at, mine, owned, inner, header)
-            out.append(heading_parts[at])
+            alone = bare(u) and u not in inner
+            if not (alone and empty):
+                if at not in heading_parts:
+                    heading_parts[at] = _heading_part(
+                        rows, *at, mine, owned, inner, header
+                    )
+                out.append(heading_parts[at])
+                empty = empty or alone
             if history(u):
                 last = u
-                around.append((indent(u), u))
+                around.append((place(u), u))
+        chains[key] = out
         return out
 
     out: list[tuple[str, ...]] = []
@@ -2717,7 +2820,7 @@ def _record_parts(
             # Balance:`` then ``  5``) is read there, as in its whole text,
             # and no other field they hold is ever current.
             named = any(history(u) for u in ups)
-            out.append((common, *archived(ups)) if named else (common,))
+            out.append((common, *archived(ups, key)) if named else (common,))
             continue
         if key not in groups:
             # The headings holding it, and what they hold beside it when

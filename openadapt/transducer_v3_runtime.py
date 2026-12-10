@@ -48,6 +48,7 @@ from openadapt.transducer_fields import (
     _PAREN_FILL,
     _VALUE,
     COMBINING_MARKS,
+    FIELD_BARRIER,
     TAB_FIELD,
     _field_spans,
     _json_line,
@@ -57,6 +58,7 @@ from openadapt.transducer_fields import (
     current_fields,
     current_record_parts,
     element_fields_against,
+    field_match,
     flat_parens,
     fold_outside_uris,
     holds_reader_mark,
@@ -642,9 +644,14 @@ def _container_of(el: Mapping[str, Any]) -> str:
     container ``A`` submits form B). As places compare: space around it no
     part of it (``" #form "`` is ``#form``), so a write and a field shown in
     one form are in one place live and after a restart, whatever spelling a
-    screen or the WAL kept."""
+    screen or the WAL kept. One reported as no text (``form=["A"]``:
+    :func:`_place`) is a place not known, ``""``, never read past to a
+    ``container`` it may not be in."""
     for key in ("form", "container", "frame"):
-        place = _place(el.get(key))
+        value = el.get(key)
+        if value is not None and not isinstance(value, str):
+            return ""
+        place = _place(value)
         if place:
             return place
     return ""
@@ -652,8 +659,11 @@ def _container_of(el: Mapping[str, Any]) -> str:
 
 def _place(value: Any) -> str:
     """A form or frame as places compare: its text, space around it no part
-    of it (``" #form "`` is ``#form``)."""
-    return str(value or "").strip()
+    of it (``" #form "`` is ``#form``); ``""`` for none or one that is no
+    text (a list, a map, a number, a bool), never its ``str`` (``["A"]`` as
+    ``"['A']"``), which names no form a screen shows, so what one shows
+    there would go unread live and after a restart alike."""
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _wal_place(value: Any) -> str | None:
@@ -826,11 +836,13 @@ def _field_entries(
             # non-empty line's (:func:`~openadapt.transducer_fields.
             # value_below`) when it ends its line, else none: it is still
             # its field, as ``Zone:`` is, never left for another to stand in.
+            # Whether it ends its line is where the line's text ends
+            # (``tail``), never a copy of the rest of the line for each.
             tab = TAB_FIELD.match(row[a:b])
             if tab and tab["label"].strip():
                 if label_key(unquoted_label(tab["label"])) == want:
                     value = tab["value"]
-                    if not value.strip() and not row[b:].strip():
+                    if not value.strip() and b >= tail:
                         nxt = _below(rows, n + 1, filled)
                         span = value_below(nxt)
                         value = nxt[span[0] : span[1]] if span else ""
@@ -2025,12 +2037,69 @@ def _read_back_parts(
     )
 
 
+def _marked_closed(text: str) -> str:
+    """``text`` with each value it shows holding what the reader writes into
+    a text (:data:`~openadapt.transducer_fields.READER_MARKS`: ``\x00``,
+    ``\x01``, ``\x02``) shown as none: a JSON string holding one as
+    ``""`` (``{"Memo": "Active\\u0000B"}``, escaped or not), a field's value
+    as :data:`~openadapt.transducer_fields.FIELD_BARRIER` alone (``Memo:
+    Active\x00B``, the label kept, its place closed, so no line below
+    stands in for it), and text no field holds as that barrier too. A
+    screen never shows the reader's marks: a value holding one is no value
+    a write asked for, never parted at the mark into ``Active`` and ``B``
+    once read as fields (:func:`~openadapt.transducer_obligations.
+    field_values_only`). Text holding none is returned as it is."""
+    if "\\u" not in text and not holds_reader_mark(text):
+        return text
+    out = []
+    for line in text.split("\n"):
+        whole = _json_whole(line)
+        if whole is not None:
+            shown = _unmarked(whole)
+            if shown != whole:
+                lead = line.removesuffix(line.lstrip())
+                line = lead + _json_text(shown)
+        elif holds_reader_mark(line):
+            kept, at = [], 0
+            for a, b in _field_spans(line):
+                part = line[a:b]
+                if holds_reader_mark(part):
+                    m = field_match(part)
+                    part = (
+                        part[: m.start("value")] + FIELD_BARRIER
+                        if m is not None and m["label"].strip()
+                        else FIELD_BARRIER
+                    )
+                kept += [line[at:a], part]
+                at = b
+            line = "".join(kept) + line[at:]
+        out.append(line)
+    return "\n".join(out)
+
+
+def _unmarked(value: Any) -> Any:
+    """A JSON value as read (:func:`~openadapt.transducer_fields.
+    _json_whole`), each string in it holding a reader mark read as ``""``
+    (:func:`_marked_closed`), its keys and every other value as they are."""
+    if isinstance(value, _Pairs):
+        return _Pairs((k, _unmarked(v)) for k, v in value)
+    if isinstance(value, list):
+        return [_unmarked(v) for v in value]
+    if isinstance(value, str) and holds_reader_mark(value):
+        return ""
+    return value
+
+
 def _verbatim_in(w: SavedWrite, text: str) -> bool:
     """``w``'s value shows in ``text`` (its current fields: :func:`_reading`)
     where no field of its own does: whole, never under a field naming its
     own (:func:`_read_back_in`)."""
     if holds_reader_mark(w.value):
         return False  # the reader's own barrier or mask, never a value shown
+    # Nor any value a screen shows holding one (``{"Memo": "Active\x00B"}``):
+    # read as fields, it would part at the reader's own barrier, ``Active``
+    # standing for a write it never shows (:func:`_marked_closed`).
+    text = _marked_closed(text)
     value = _norm_text(w.value)
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
@@ -3530,6 +3599,12 @@ class V3EpisodeState:
     # Commits saved on a screen of another record (this process's, or the
     # WAL's after a restart), with or without a typed value.
     off_record_commits: set[int] = field(default_factory=set)
+    # Commits whose writes a cold WAL logged in no shape they should be (a
+    # ``field_writes`` that is no list, a write keyed by no text, a submit
+    # control that is no map): which values they saved is not known, so
+    # each stands unseen (:meth:`TransducerV3Hooks.unseen_writes`), never
+    # verified on what a screen shows, however few writes were restored.
+    unknown_write_commits: set[int] = field(default_factory=set)
     # Commit index -> the submit control it ran on (:func:`_submit_control`):
     # the same values sent to ``#save-draft`` and then ``#publish`` are two
     # saves, never one saved again.
@@ -5331,6 +5406,10 @@ class TransducerV3Hooks:
             )
             if summary.get("off_record") is True:
                 ep.off_record_commits.add(rec.commit_index)
+            # Whether this commit logged a write or control in no shape it
+            # should be: its writes then not known (:attr:`V3EpisodeState.
+            # unknown_write_commits`), every write contradicted too.
+            bad = False
             # The control it submitted on, read as a live save reads it.
             logged = {
                 "type": summary.get("type"),
@@ -5344,29 +5423,52 @@ class TransducerV3Hooks:
                 if isinstance(control, Mapping)
                 else None
             )
-            if submit is not None and None in submit:
-                malformed = True  # a control not known, never its ``str``
+            # One logged as no map (``["#save"]``), or a ``raw_action`` read
+            # in its place that is none (``[]``), is a control not known,
+            # never read as none submitted.
+            raw = summary.get("raw_action")
+            if (
+                (submit is not None and None in submit)
+                or (control is not None and submit is None)
+                or (
+                    control is None and raw is not None and not isinstance(raw, Mapping)
+                )
+            ):
+                bad = True  # a control not known, never its ``str``
             ep.commit_submits[rec.commit_index] = (
                 (_wal_text(control.get("selector")), _wal_text(control.get("dom_id")))
                 if isinstance(control, Mapping)
                 else _submit_control(logged)
             )
-            for fw in summary.get("field_writes") or []:
-                if isinstance(fw, Mapping) and fw.get("field_key"):
-                    # A write's key, control or form logged as no text is
-                    # one not known (:func:`_wal_place`): every write
-                    # contradicted, never a place read off its ``str``.
-                    if any(
-                        _wal_place(fw.get(k)) is None
-                        for k in ("field_key", "dom_id", "selector", "container")
-                    ):
-                        malformed = True
-                    seq = (
-                        _int(fw["executed_seq"])
-                        if "executed_seq" in fw
-                        else _executed_seq(rec)
-                    )
-                    entries.append((seq, rec.commit_index, rec, fw))
+            # Writes logged as no list (``17``), or one that is no map or
+            # whose key is no text (``[]``, ``0``, ``None``, ``" "``), are
+            # writes not known: every write contradicted, never one skipped
+            # as nothing logged, nor a ``TypeError``.
+            writes = summary.get("field_writes")
+            if writes is not None and not isinstance(writes, list):
+                bad, writes = True, []
+            for fw in writes or []:
+                key = fw.get("field_key") if isinstance(fw, Mapping) else None
+                if not (isinstance(key, str) and key.strip()):
+                    bad = True
+                    continue
+                # A write's control, form, value or label logged as no
+                # text is one not known (:func:`_wal_place`): every write
+                # contradicted, never a place read off its ``str``.
+                if any(
+                    _wal_place(fw.get(k)) is None
+                    for k in ("dom_id", "selector", "container", "value", "label")
+                ):
+                    bad = True
+                seq = (
+                    _int(fw["executed_seq"])
+                    if "executed_seq" in fw
+                    else _executed_seq(rec)
+                )
+                entries.append((seq, rec.commit_index, rec, fw))
+            if bad:
+                malformed = True
+                ep.unknown_write_commits.add(rec.commit_index)
         for seq, _idx, rec, fw in sorted(entries, key=lambda e: e[:2]):
             new = SavedWrite(
                 str(fw["field_key"]),
@@ -5534,13 +5636,21 @@ class TransducerV3Hooks:
         # A place logged as no text (``["#form"]``: :func:`_wal_place`) is
         # one not known: what it held stands at every place (``""``), never
         # at a form named ``['#form']`` no write is in.
-        legacy = [
-            (str(f[0]), _wal_place(f[1]) or "", str(f[2]), 0)
-            for f in listed(
-                "reopened_fields",
-                lambda f: isinstance(f, (list, tuple)) and len(f) in (3, 4),
-            )[0]
-        ]
+        # A label or value logged as no text (``None``, ``[]``, ``0``) names
+        # no field nor value known: it stands against every write in its
+        # place (every place, when that is no text too), never as a field
+        # named ``"None"`` no write is.
+        legacy: list[tuple[str, str, str, int]] = []
+        unknown: list[str] = []
+        for f in listed(
+            "reopened_fields",
+            lambda f: isinstance(f, (list, tuple)) and len(f) in (3, 4),
+        )[0]:
+            place = _wal_place(f[1]) or ""
+            if isinstance(f[0], str) and isinstance(f[2], str):
+                legacy.append((f[0], place, f[2], 0))
+            else:
+                unknown.append(place)
         ep.reopened_fields += legacy
         live = [
             w for w in ep.writes if not w.superseded and w.in_form and w.value.strip()
@@ -5548,6 +5658,19 @@ class TransducerV3Hooks:
 
         def fits(w: SavedWrite, place: str) -> bool:
             return place == _TEXT or not w.container or place in ("", w.container)
+
+        # Each stands as a value none of them holds (:class:`_RestoredDigest`)
+        # under every such write's label, judged as a screen's field is.
+        for place in unknown:
+            for w in live:
+                if fits(w, place):
+                    w.contradicted, w.read_back, w.confirmed = True, False, False
+                    ep.reopened_fields += [
+                        (label, place, _RestoredDigest(), 0)
+                        for label in dict.fromkeys(
+                            x for x in (w.label, _write_label(w)) if x.strip()
+                        )
+                    ]
 
         for w in live:
             label = _norm_label(_write_label(w))
@@ -6333,6 +6456,12 @@ class TransducerV3Hooks:
             if bare and not any(w.commit_index == bare for w in listed)
             else []
         )
+        # A commit whose writes the WAL logged in no shape they should be:
+        # which values it saved is not known, so never verified either.
+        unknown += [
+            SavedWrite("", "", i, ambiguous=True)
+            for i in sorted(self.ep(state).unknown_write_commits)
+        ]
         if not pins:
             # No record to read any value back on, but a Save two forms share
             # still saved one of them, and which is not known: never verified.

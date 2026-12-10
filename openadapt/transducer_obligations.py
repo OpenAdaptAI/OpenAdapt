@@ -1726,6 +1726,44 @@ def build_hold_done_prompt(missing: Sequence[CompiledFieldObligation]) -> str:
     return "\n".join(lines)
 
 
+class _Table:
+    """Each label's state on one run of :class:`_Fold` at a time, shared by
+    every run from the same first part: moved from the run it stands for
+    to another by undoing each part down to the run both start with, then
+    adding each part up to the other (:meth:`move`), so a run one part
+    longer, or a label read on the run just folded, costs its own part
+    alone, never a walk down the whole run (labels cycled many times)."""
+
+    def __init__(self) -> None:
+        #: Each label's state on the run at :attr:`at`, ``None`` for none.
+        self.states: dict[str, bool] = {}
+        self.at: _Fold | None = None
+
+    def move(self, to: _Fold | None) -> None:
+        """Stand for run ``to``: each part between the two runs read once."""
+        at, down = self.at, []
+
+        def depth(fold: _Fold | None) -> int:
+            return -1 if fold is None else fold.depth
+
+        while at is not to:
+            if depth(at) >= depth(to):
+                assert at is not None
+                for label, before in at.before.items():
+                    if before is None:
+                        self.states.pop(label, None)
+                    else:
+                        self.states[label] = before
+                at = at.parent
+            else:
+                assert to is not None
+                down.append(to)
+                to = to.parent
+        for fold in reversed(down):
+            self.states.update(fold.states)
+        self.at = down[0] if down else at
+
+
 class _Fold:
     """The fallback labels a run of parts records share shows for a write
     (:func:`diff_readback_against_obligations`), each with whether every
@@ -1733,49 +1771,49 @@ class _Fold:
     (``parent``) and one part more (``labels``), so a run is read once,
     only its last part's labels, never again the run before it (the text
     every record shares, many labels of it, beside many records each under
-    a heading of its own)."""
+    a heading of its own). Each label's state on the run is read from one
+    table every run from the same first part shares (:class:`_Table`),
+    never down the run to the part that last showed it."""
 
     def __init__(self, parent: _Fold | None, labels: dict[str, bool]) -> None:
         self.parent = parent
         self.labels = labels
+        self.depth: int = parent.depth + 1 if parent else 0
         #: Each run one part longer, by that part (its ``id``), folded once.
         self.after: dict[int, _Fold] = {}
-        #: Each label's state on the run (:meth:`state`), read once: a run
-        #: one part longer reads it here, never down the whole run again.
-        self.states: dict[str, bool | None] = {}
+        #: The labels' state shared by every run from the same first part.
+        self.table: _Table = parent.table if parent else _Table()
+        self.table.move(parent)
+        #: Each of this part's labels' state on the run before it, and on
+        #: this run: what :meth:`_Table.move` undoes and adds.
+        self.before: dict[str, bool | None] = {
+            label: self.table.states.get(label) for label in labels
+        }
+        self.states: dict[str, bool] = {}
         #: Every label any run from the same first part shows: one none
         #: shows is shown on no run, read without going down any.
         self.shown: set[str] = parent.shown if parent else set()
         #: How many labels the run proves: shown, and the written value on
         #: every part showing it.
-        self.proved = parent.proved if parent else 0
+        self.proved: int = parent.proved if parent else 0
         for label, ok in labels.items():
-            before = parent.state(label) if parent else None
+            before = self.before[label]
             after = ok if before is None else before and ok
             self.states[label] = after
             self.proved += (after is True) - (before is True)
         self.shown.update(labels)
+        self.table.move(self)
 
     def state(self, label: str) -> bool | None:
         """Whether ``label`` shows the written value on every part of the
-        run showing it, ``None`` when none does: down the run only to the
-        first run that has read it (:attr:`states`), each run's read once,
-        so headings stacked many times, each a run one part longer, read
-        each label in time linear in them, never the run below again."""
+        run showing it, ``None`` when none does: read from the table every
+        run from the same first part shares, moved to this run
+        (:meth:`_Table.move`), so labels cycled many times over headings
+        stacked many times are each read in time linear in them."""
         if label not in self.shown:
             return None
-        down: list[_Fold] = []
-        fold: _Fold | None = self
-        while fold is not None and label not in fold.states:
-            down.append(fold)
-            fold = fold.parent
-        out = fold.states[label] if fold is not None else None
-        for fold in reversed(down):
-            ok = fold.labels.get(label)
-            if ok is not None:
-                out = ok if out is None else out and ok
-            fold.states[label] = out
-        return out
+        self.table.move(self)
+        return self.table.states.get(label)
 
 
 def diff_readback_against_obligations(
