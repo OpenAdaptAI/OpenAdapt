@@ -3427,7 +3427,12 @@ class PlaywrightAnchorKernel:
         if handle is None:
             self._still_home(left)
             return None
-        return self._bind(handle, left)
+        try:
+            return self._bind(handle, left)
+        except BaseException:
+            # Refused (another origin, a page gone): never left behind.
+            _let_go([handle])
+            raise
 
     def _act(self, anchor_id: str, action: Callable[[Any], Any]) -> Any:
         """Resolve the anchor and run ``action`` on that element only.
@@ -4279,23 +4284,27 @@ class PlaywrightAnchorKernel:
     def read_table(self, anchor_id: str) -> list[dict[str, str]]:
         def read() -> list[dict[str, str]]:
             table = self._handle(anchor_id, wait=False)
-            if table is None or not table.is_visible():
-                return []
-            return table.evaluate(
-                """t => {
-                    const heads = [...t.querySelectorAll('thead th')].map(
-                        h => h.innerText.trim());
-                    return [...t.querySelectorAll('tbody tr')].map(tr => {
-                        const cells = [...tr.querySelectorAll('td')];
-                        const row = {};
-                        heads.forEach((h, i) => {
-                            row[h] = (cells[i] ? cells[i].innerText : '')
-                                .replace(/\\s+/g, ' ').trim();
+            try:
+                if table is None or not table.is_visible():
+                    return []
+                return table.evaluate(
+                    """t => {
+                        const heads = [...t.querySelectorAll('thead th')].map(
+                            h => h.innerText.trim());
+                        return [...t.querySelectorAll('tbody tr')].map(tr => {
+                            const cells = [...tr.querySelectorAll('td')];
+                            const row = {};
+                            heads.forEach((h, i) => {
+                                row[h] = (cells[i] ? cells[i].innerText : '')
+                                    .replace(/\\s+/g, ' ').trim();
+                            });
+                            return row;
                         });
-                        return row;
-                    });
-                }"""
-            )
+                    }"""
+                )
+            finally:
+                # The read is done with it: no handle outlives the step.
+                _let_go([table])
 
         return self._note_read(self._step(read), anchor_id)
 
@@ -4815,6 +4824,568 @@ _PAINTS_JS = r"""
   };
 """
 
+#: Playwright's own selector engine (1.61's ``querySelectorAll``), for
+#: :data:`_LOOK_JS`, matched in the task that reads what it finds: no
+#: Playwright query apart from the read, whose elements the page could
+#: change, by any means, before the read took them. ``pqAll(raw)`` takes a
+#: selector's ``>>`` parts as Playwright splits them, each in the elements
+#: the part before took, in Playwright's order: ``css`` (with
+#: Playwright's ``:has()``, ``:is()``, ``:where()``, ``:not()``,
+#: ``:scope``, ``:visible``, ``:has-text()``, ``:text()``, ``:text-is()``
+#: and ``:text-matches()``, any case, escapes decoded, through open shadow
+#: roots), ``css:light``, ``text``, ``text:light``, ``internal:text``,
+#: ``id``, ``data-testid``, ``data-test-id``, ``data-test`` (and their
+#: ``:light``), ``nth`` and ``visible``. Any other engine (``role``,
+#: ``xpath``, ``internal:has``, ...), a capture or a layout pseudo-class
+#: throws a SyntaxError: never matched here, the caller halts. ``pqAsked``
+#: is set once a text predicate is evaluated: what a hidden element's text
+#: says took part in the match.
+_PW_QUERY_JS = r"""
+  let pqAsked = false;
+  const pqNo = why => new SyntaxError('openadapt: ' + why);
+  const pqSkip = e => e.nodeName === 'SCRIPT' || e.nodeName === 'NOSCRIPT'
+    || e.nodeName === 'STYLE'
+    || !!(e.ownerDocument && e.ownerDocument.head && e.ownerDocument.head.contains(e));
+  const pqNorm = t => t.replace(/[​­]/g, '').trim().replace(/\s+/g, ' ');
+  const pqTexts = new Map();
+  // An element's text as Playwright's elementText reads it: all of it
+  // (its shadow root's after), each run right in it, a button or submit
+  // input's value; nothing of a script, style, noscript or the head.
+  const pqText = root => {
+    let v = pqTexts.get(root);
+    if (v) return v;
+    v = {full: '', normalized: '', immediate: []};
+    if (!pqSkip(root)) {
+      if (root instanceof HTMLInputElement && (root.type === 'submit' || root.type === 'button')) {
+        v = {full: root.value, normalized: pqNorm(root.value), immediate: [root.value]};
+      } else {
+        let run = '';
+        for (let c = root.firstChild; c; c = c.nextSibling) {
+          if (c.nodeType === 3) {
+            v.full += c.nodeValue || '';
+            run += c.nodeValue || '';
+          } else if (c.nodeType !== 8) {
+            if (run) v.immediate.push(run);
+            run = '';
+            if (c.nodeType === 1) v.full += pqText(c).full;
+          }
+        }
+        if (run) v.immediate.push(run);
+        if (root.shadowRoot) v.full += pqText(root.shadowRoot).full;
+        if (v.full) v.normalized = pqNorm(v.full);
+      }
+    }
+    pqTexts.set(root, v);
+    return v;
+  };
+  const pqTextOf = (el, m) => {
+    if (pqSkip(el) || !m(pqText(el))) return 'none';
+    for (let c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 1 && m(pqText(c))) return 'selfAndChildren';
+    }
+    if (el.shadowRoot && m(pqText(el.shadowRoot))) return 'selfAndChildren';
+    return 'self';
+  };
+  const pqUnquote = s => {
+    s = s.substring(1, s.length - 1);
+    const r = [];
+    for (let i = 0; i < s.length;) {
+      if (s[i] === '\\' && i + 1 < s.length) i++;
+      r.push(s[i++]);
+    }
+    return r.join('');
+  };
+  const pqStrict = want => t => (!want && !t.immediate.length)
+    || t.immediate.some(s => pqNorm(s) === want);
+  // A text= body read as Playwright's createTextMatcher reads it.
+  const pqTextMatcher = (sel, internal) => {
+    if (sel[0] === '/' && sel.lastIndexOf('/') > 0) {
+      const cut = sel.lastIndexOf('/');
+      const re = new RegExp(sel.substring(1, cut), sel.substring(cut + 1));
+      return {kind: 'regex', matcher: t => re.test(t.full)};
+    }
+    const unquote = internal ? s => JSON.parse(s) : pqUnquote;
+    let strict = false;
+    const n = sel.length;
+    if (n > 1 && sel[0] === '"' && sel[n - 1] === '"') {
+      sel = unquote(sel);
+      strict = true;
+    } else if (internal && n > 1 && sel[0] === '"' && sel[n - 2] === '"' && sel[n - 1] === 'i') {
+      sel = unquote(sel.substring(0, n - 1));
+    } else if (internal && n > 1 && sel[0] === '"' && sel[n - 2] === '"' && sel[n - 1] === 's') {
+      sel = unquote(sel.substring(0, n - 1));
+      strict = true;
+    } else if (n > 1 && sel[0] === "'" && sel[n - 1] === "'") {
+      sel = unquote(sel);
+      strict = true;
+    }
+    if (typeof sel !== 'string') throw pqNo('text is not a string');
+    sel = pqNorm(sel);
+    if (strict) {
+      return internal ? {kind: 'strict', matcher: t => t.normalized === sel}
+        : {kind: 'strict', matcher: pqStrict(sel)};
+    }
+    const low = sel.toLowerCase();
+    return {kind: 'lax', matcher: t => t.normalized.toLowerCase().includes(low)};
+  };
+  const pqHost = e => e.parentElement
+    || (e.parentNode && e.parentNode.nodeType === 11 && e.parentNode.host) || null;
+  const pqParent = (e, cx) => e === cx.scope ? null
+    : cx.pierce ? pqHost(e) : e.parentElement;
+  const pqPrev = (e, cx) => e === cx.scope ? null : e.previousElementSibling;
+  // Playwright's isElementVisible: a box of some size, visibility visible,
+  // checkVisibility; with display: contents, a child that is.
+  const pqVisible = el => {
+    const s = getComputedStyle(el);
+    if (s.display === 'contents') {
+      for (let c = el.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 1 && pqVisible(c)) return true;
+        if (c.nodeType === 3) {
+          const range = document.createRange();
+          range.selectNode(c);
+          const r = range.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return true;
+        }
+      }
+      return false;
+    }
+    if (el.checkVisibility && !el.checkVisibility()) return false;
+    if (s.visibility !== 'visible') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const pqSort = els => {
+    const entries = new Map(), roots = [], out = [];
+    const add = e => {
+      let entry = entries.get(e);
+      if (entry) return entry;
+      const p = pqHost(e);
+      if (p) add(p).children.push(e);
+      else roots.push(e);
+      entry = {children: [], taken: false};
+      entries.set(e, entry);
+      return entry;
+    };
+    for (const e of els) add(e).taken = true;
+    const visit = e => {
+      const entry = entries.get(e);
+      if (entry.taken) out.push(e);
+      if (entry.children.length > 1) {
+        const set = new Set(entry.children);
+        entry.children = [];
+        for (const first of [e.firstElementChild,
+          e.shadowRoot ? e.shadowRoot.firstElementChild : null]) {
+          for (let c = first; c && entry.children.length < set.size; c = c.nextElementSibling) {
+            if (set.has(c)) entry.children.push(c);
+          }
+        }
+      }
+      entry.children.forEach(visit);
+    };
+    roots.forEach(visit);
+    return out;
+  };
+  const pqCSS = (cx, css) => {
+    let out = [];
+    const query = root => {
+      out = out.concat([...root.querySelectorAll(css)]);
+      if (!cx.pierce) return;
+      if (root.shadowRoot) query(root.shadowRoot);
+      for (const e of root.querySelectorAll('*')) if (e.shadowRoot) query(e.shadowRoot);
+    };
+    query(cx.scope);
+    return out;
+  };
+  // Playwright's CSS, parsed as its parseCSS parses it: a list of complex
+  // selectors, each of simple ones ({css the browser matches, functions
+  // Playwright matches}) and the combinator after each.
+  const PQ_OWN = new Set(['not', 'is', 'where', 'has', 'scope', 'light', 'visible',
+    'text', 'text-matches', 'text-is', 'has-text']);
+  const PQ_NOT_HERE = new Set(['above', 'below', 'right-of', 'left-of', 'near', 'nth-match']);
+  const pqParsed = new Map();
+  const pqCss = src => {
+    if (pqParsed.has(src)) return pqParsed.get(src);
+    let i = 0;
+    const space = c => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+    const ws = () => { while (i < src.length && space(src[i])) i++; };
+    const combinator = () => i < src.length && '>+~'.includes(src[i]);
+    const end = () => i >= src.length || src[i] === ',' || src[i] === ')'
+      || combinator() || space(src[i]);
+    const ident = () => {
+      const from = i;
+      while (i < src.length) {
+        if (src[i] === '\\') i = escapeEnd(src, i);
+        else if (/[-\w]/.test(src[i]) || src.charCodeAt(i) > 0x7f) i++;
+        else break;
+      }
+      return src.slice(from, i);
+    };
+    // Past a quoted string or a bracketed or parenthesized run, its source.
+    const skip = () => {
+      const from = i, open = src[i];
+      if (open === '"' || open === "'") {
+        for (i++; i < src.length && src[i] !== open; i++) if (src[i] === '\\') i++;
+        if (i >= src.length) throw pqNo('unclosed string');
+        i++;
+        return src.slice(from, i);
+      }
+      const close = open === '[' ? ']' : ')';
+      for (i++; i < src.length && src[i] !== close;) {
+        if (src[i] === '\\') i = escapeEnd(src, i);
+        else if ('"\'(['.includes(src[i])) skip();
+        else i++;
+      }
+      if (i >= src.length) throw pqNo('unclosed ' + open);
+      i++;
+      return src.slice(from, i);
+    };
+    const string = () => {
+      const raw = skip(), q = raw[0];
+      let out = '';
+      for (let j = 1; j < raw.length - 1;) {
+        if (raw[j] === '\\') {
+          if (raw[j + 1] === '\n') { j += 2; continue; }
+          const stop = escapeEnd(raw, j);
+          out += unescapeCss(raw.slice(j, stop));
+          j = stop;
+        } else if (raw[j] === '\n' || raw[j] === q) {
+          throw pqNo('bad string');
+        } else {
+          out += raw[j++];
+        }
+      }
+      return out;
+    };
+    const args = () => {
+      const out = [];
+      for (;;) {
+        ws();
+        out.push(src[i] === '"' || src[i] === "'" ? string() : complex());
+        ws();
+        if (src[i] !== ',') return out;
+        i++;
+      }
+    };
+    const simple = () => {
+      let css = '';
+      const fns = [];
+      while (!end()) {
+        const c = src[i];
+        if (c === '*') {
+          css += c;
+          i++;
+        } else if (c === '#' || c === '.') {
+          i++;
+          const name = ident();
+          if (!name) throw pqNo('unexpected ' + c);
+          css += c + name;
+        } else if (c === '[') {
+          css += skip();
+        } else if (c === ':') {
+          if (src[i + 1] === ':') throw pqNo('a pseudo-element is no selector');
+          const [name, after] = pseudoAt(src, i);
+          if (!name || PQ_NOT_HERE.has(name)) throw pqNo('not matched here: :' + name);
+          const source = src.slice(i, after);
+          i = after;
+          if (src[i] === '(') {
+            if (PQ_OWN.has(name)) {
+              i++;
+              fns.push({name, args: args()});
+              ws();
+              if (src[i] !== ')') throw pqNo('unexpected token');
+              i++;
+            } else {
+              css += ':' + name + skip();
+            }
+          } else if (PQ_OWN.has(name)) {
+            fns.push({name, args: []});
+          } else {
+            css += source;
+          }
+        } else if (/[-\w\\]/.test(c) || src.charCodeAt(i) > 0x7f) {
+          css += ident();
+        } else {
+          throw pqNo('unexpected token');
+        }
+      }
+      if (!css && !fns.length) throw pqNo('unexpected token');
+      // A part the browser cannot parse is no selector: refused.
+      if (css) probe.querySelector(css);
+      return {css: css || undefined, fns};
+    };
+    const complex = () => {
+      const simples = [];
+      ws();
+      if (combinator()) simples.push({sel: {css: undefined, fns: [{name: 'scope', args: []}]}, comb: ''});
+      else simples.push({sel: simple(), comb: ''});
+      for (;;) {
+        ws();
+        if (combinator()) {
+          simples[simples.length - 1].comb = src[i++];
+          ws();
+        } else if (i >= src.length || src[i] === ',' || src[i] === ')') {
+          break;
+        }
+        simples.push({sel: simple(), comb: ''});
+      }
+      return {simples};
+    };
+    const list = args();
+    if (i < src.length || list.some(a => typeof a !== 'object')) throw pqNo('unexpected token');
+    pqParsed.set(src, list);
+    return list;
+  };
+  const pqScoped = s => s.simples.some(x => x.sel.fns.some(f => f.name === 'scope'));
+  const pqWiden = cx => {
+    if (cx.scope.nodeType !== 1) return cx;
+    const scope = pqHost(cx.scope);
+    return scope ? {...cx, scope, origin: cx.origin || cx.scope} : cx;
+  };
+  const pqList = a => {
+    if (!a.length || a.some(s => typeof s !== 'object')) throw pqNo('a selector list is wanted');
+    return a;
+  };
+  const pqString = a => {
+    if (a.length !== 1 || typeof a[0] !== 'string') throw pqNo('a single string is wanted');
+    return a[0];
+  };
+  const pqIs = {
+    matches: (el, a, cx) => pqList(a).some(s => pqMatches(el, s, cx)),
+    query: (cx, a) => {
+      let els = [];
+      for (const s of pqList(a)) els = els.concat(pqQuery(cx, s));
+      return a.length === 1 ? els : pqSort(els);
+    },
+  };
+  const PQ_ENGINES = {
+    is: pqIs,
+    where: pqIs,
+    has: {matches: (el, a, cx) => pqQuery({...cx, scope: el}, pqList(a)).length > 0},
+    scope: {
+      matches: (el, a, cx) => {
+        if (a.length) throw pqNo(':scope takes no argument');
+        const at = cx.origin || cx.scope;
+        return at.nodeType === 9 ? el === at.documentElement : el === at;
+      },
+      query: (cx, a) => {
+        if (a.length) throw pqNo(':scope takes no argument');
+        const at = cx.origin || cx.scope;
+        if (at.nodeType === 9) return at.documentElement ? [at.documentElement] : [];
+        return at.nodeType === 1 ? [at] : [];
+      },
+    },
+    not: {matches: (el, a, cx) => !pqMatches(el, pqList(a), cx)},
+    light: {
+      query: (cx, a) => pqQuery({...cx, pierce: false}, pqList(a)),
+      matches: (el, a, cx) => pqMatches(el, pqList(a), {...cx, pierce: false}),
+    },
+    visible: {
+      matches: (el, a) => {
+        if (a.length) throw pqNo(':visible takes no argument');
+        return pqVisible(el);
+      },
+    },
+    text: {
+      matches: (el, a) => {
+        const want = pqNorm(pqString(a)).toLowerCase();
+        pqAsked = true;
+        return pqTextOf(el, t => t.normalized.toLowerCase().includes(want)) === 'self';
+      },
+    },
+    'text-is': {
+      matches: (el, a) => {
+        const want = pqNorm(pqString(a));
+        pqAsked = true;
+        return pqTextOf(el, pqStrict(want)) !== 'none';
+      },
+    },
+    'text-matches': {
+      matches: (el, a) => {
+        if (!a.length || a.length > 2 || a.some(x => typeof x !== 'string')) {
+          throw pqNo(':text-matches takes a regex and its flags');
+        }
+        const re = new RegExp(a[0], a.length === 2 ? a[1] : undefined);
+        pqAsked = true;
+        return pqTextOf(el, t => re.test(t.full)) === 'self';
+      },
+    },
+    'has-text': {
+      matches: (el, a) => {
+        const want = pqNorm(pqString(a)).toLowerCase();
+        pqAsked = true;
+        return !pqSkip(el) && pqText(el).normalized.toLowerCase().includes(want);
+      },
+    },
+  };
+  const pqEngineMatches = (f, el, cx) => {
+    const e = PQ_ENGINES[f.name];
+    return e.matches ? e.matches(el, f.args, cx) : e.query(cx, f.args).includes(el);
+  };
+  const pqEngineQuery = (f, cx) => {
+    const e = PQ_ENGINES[f.name];
+    return e.query ? e.query(cx, f.args)
+      : pqCSS(cx, '*').filter(el => e.matches(el, f.args, cx));
+  };
+  const pqSimple = (el, s, cx) => el !== cx.scope && (!s.css || el.matches(s.css))
+    && s.fns.every(f => pqEngineMatches(f, el, cx));
+  const pqQuerySimple = (cx, s) => {
+    if (!s.fns.length) return pqCSS(cx, s.css || '*');
+    const css = s.css === '*' ? undefined : s.css;
+    let els, first = -1;
+    if (css !== undefined) {
+      els = pqCSS(cx, css);
+    } else {
+      first = s.fns.findIndex(f => PQ_ENGINES[f.name].query);
+      if (first === -1) first = 0;
+      els = pqEngineQuery(s.fns[first], cx);
+    }
+    for (const queryOnly of [false, true]) {
+      s.fns.forEach((f, k) => {
+        if (k !== first && !PQ_ENGINES[f.name].matches === queryOnly) {
+          els = els.filter(el => pqEngineMatches(f, el, cx));
+        }
+      });
+    }
+    return els;
+  };
+  const pqParents = (el, c, at, cx) => {
+    if (at < 0) return true;
+    const {sel, comb} = c.simples[at];
+    if (comb === '>' || comb === '+') {
+      const p = comb === '>' ? pqParent(el, cx) : pqPrev(el, cx);
+      return !!p && pqSimple(p, sel, cx) && pqParents(p, c, at - 1, cx);
+    }
+    const step = comb === '~' ? pqPrev : pqParent;
+    for (let p = step(el, cx); p; p = step(p, cx)) {
+      if (pqSimple(p, sel, cx)) {
+        if (pqParents(p, c, at - 1, cx)) return true;
+        if (c.simples[at - 1].comb === comb) break;
+      }
+    }
+    return false;
+  };
+  const pqMatches = (el, s, cx) => {
+    if (Array.isArray(s)) return pqIs.matches(el, s, cx);
+    if (pqScoped(s)) cx = pqWiden(cx);
+    const last = s.simples.length - 1;
+    return pqSimple(el, s.simples[last].sel, cx) && pqParents(el, s, last - 1, cx);
+  };
+  const pqQuery = (cx, s) => {
+    if (Array.isArray(s)) return pqIs.query(cx, s);
+    if (pqScoped(s)) cx = pqWiden(cx);
+    const last = s.simples.length - 1;
+    return pqQuerySimple(cx, s.simples[last].sel).filter(el => pqParents(el, s, last - 1, cx));
+  };
+  // A selector's >> parts as Playwright's parseSelectorString splits them.
+  const pqParts = selector => {
+    const parts = [];
+    let index = 0, start = 0, quote = null;
+    const append = () => {
+      const part = selector.substring(start, index).trim();
+      const eq = part.indexOf('=');
+      let name, body;
+      if (eq !== -1 && /^[a-zA-Z_0-9-+:*]+$/.test(part.substring(0, eq).trim())) {
+        name = part.substring(0, eq).trim();
+        body = part.substring(eq + 1);
+      } else if (part.length > 1 && (part[0] === '"' || part[0] === "'")
+          && part[part.length - 1] === part[0]) {
+        name = 'text';
+        body = part;
+      } else if (/^\(*\/\//.test(part) || part.startsWith('..')) {
+        name = 'xpath';
+        body = part;
+      } else {
+        name = 'css';
+        body = part;
+      }
+      if (name[0] === '*') throw pqNo('a capture is not matched here');
+      parts.push([name, body]);
+    };
+    if (!selector.includes('>>')) {
+      index = selector.length;
+      append();
+      return parts;
+    }
+    const textQuote = () => {
+      const m = selector.substring(start, index).match(/^\s*text\s*=(.*)$/);
+      return !!m && !!m[1];
+    };
+    while (index < selector.length) {
+      const c = selector[index];
+      if (c === '\\' && index + 1 < selector.length) {
+        index += 2;
+      } else if (c === quote) {
+        quote = null;
+        index++;
+      } else if (!quote && (c === '"' || c === "'" || c === '`') && !textQuote()) {
+        quote = c;
+        index++;
+      } else if (!quote && c === '>' && selector[index + 1] === '>') {
+        append();
+        index += 2;
+        start = index;
+      } else {
+        index++;
+      }
+    }
+    append();
+    return parts;
+  };
+  const pqTextEngine = (root, body, pierce, internal) => {
+    const {matcher, kind} = pqTextMatcher(body, internal);
+    pqAsked = true;
+    const out = [];
+    let missed = null;
+    const add = el => {
+      if (kind === 'lax' && missed && missed.contains(el)) return;
+      const m = pqTextOf(el, matcher);
+      if (m === 'none') missed = el;
+      if (m === 'self' || (m === 'selfAndChildren' && kind === 'strict' && !internal)) {
+        out.push(el);
+      }
+    };
+    if (root.nodeType === 1) add(root);
+    for (const el of pqCSS({scope: root, pierce}, '*')) add(el);
+    return out;
+  };
+  const pqEngine = (name, body, root) => {
+    if (name === 'css' || name === 'css:light') {
+      return pqQuery({scope: root, pierce: name === 'css'}, pqCss(body));
+    }
+    if (name === 'text' || name === 'text:light' || name === 'internal:text') {
+      return pqTextEngine(root, body, name !== 'text:light', name === 'internal:text');
+    }
+    const attr = /^(id|data-testid|data-test-id|data-test)(:light)?$/.exec(name);
+    if (attr) {
+      const css = `[${attr[1]}=${JSON.stringify(body)}]`;
+      probe.querySelector(css);
+      return pqQuery({scope: root, pierce: !attr[2]},
+        [{simples: [{sel: {css, fns: []}, comb: ''}]}]);
+    }
+    throw pqNo('the ' + name + ' engine is not matched here');
+  };
+  // Every element a selector matches, in Playwright's order.
+  const pqAll = raw => {
+    let roots = [document];
+    for (const [name, body] of pqParts(raw)) {
+      if (name === 'nth') {
+        const n = Number(body);
+        if (!body.trim() || !Number.isInteger(n)) throw pqNo('nth= takes a whole number');
+        roots = roots.slice(n === -1 ? roots.length - 1 : n,
+          n === -1 ? roots.length : n + 1);
+      } else if (name === 'visible') {
+        roots = roots.filter(r => r.nodeType === 1 && pqVisible(r) === (body === 'true'));
+      } else {
+        const next = new Set();
+        for (const r of roots) for (const el of pqEngine(name, body, r)) next.add(el);
+        roots = [...next];
+      }
+    }
+    return roots.filter(r => r.nodeType === 1);
+  };
+"""
+
+
 #: What the page shows, found the way a person sees it, for the scripts
 #: below. ``shown`` is an element on screen (``display: contents`` included:
 #: it has no box of its own but its children may); ``textShown`` a text node
@@ -4827,10 +5398,12 @@ _PAINTS_JS = r"""
 #: renders in), so ``aria-disabled="false"`` on a
 #: button overrides a ``"true"`` above it. ``matching`` finds a CSS selector
 #: (a ``css=`` prefix is allowed) through open shadow roots: ``#item #title``
-#: and ``:is(#item #title)`` match a title in the item's shadow root. It
-#: throws on a selector CSS cannot parse, and on ``:has()`` or a ``:not()``
-#: with a combinator, which the browser's own match would never take across
-#: a shadow root: the caller halts rather than read nothing.
+#: and ``:is(#item #title)`` match a title in the item's shadow root. A
+#: selector CSS cannot parse, ``:has()`` or a ``:not()`` with a combinator
+#: (which the browser's own match would never take across a shadow root)
+#: is matched by :data:`_PW_QUERY_JS` instead, as Playwright matches it, in
+#: the same task; one that cannot match either throws: the caller halts
+#: rather than read nothing.
 _LOOK_JS = (
     _BODY_CLIPS_JS
     + _FILTER_HIDES_JS
@@ -5718,7 +6291,13 @@ _LOOK_JS = (
   };
   let pool = null;
   const matching = raw => {
-    const groups = parse(raw, false);
+    let groups;
+    try {
+      groups = parse(raw, false);
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      return pqAll(raw);
+    }
     pool = pool || everything(document, []);
     return pool.filter(el => groups.some(parts => fits(el, parts, parts.length - 1)));
   };
@@ -5726,6 +6305,19 @@ _LOOK_JS = (
   // an :is()/:where() (":is(.a, .b)").
   const branches = groups => groups.length > 1
     || groups.some(parts => parts.some(p => p[2].some(branches)));
+  // Whether raw is CSS matched here holding a selector list, whose order
+  // across shadow roots may not be Playwright's; one Playwright's own
+  // engine matched (pqAll) is in its order.
+  const listed = raw => {
+    let groups;
+    try {
+      groups = parse(raw, false);
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      return false;
+    }
+    return branches(groups);
+  };
   // The shown matches of raw, in order. Playwright orders a selector list's
   // matches across shadow roots otherwise than a single selector's (each
   // shadow root's in place, not after the light DOM), so a list whose shown
@@ -5736,7 +6328,7 @@ _LOOK_JS = (
   const shownMatching = (raw, any = false) => {
     if (any) return matching(raw).some(shown);
     const els = matching(raw).filter(shown);
-    if (els.length > 1 && branches(parse(raw, false))
+    if (els.length > 1 && listed(raw)
         && new Set(els.map(e => e.getRootNode())).size > 1
         && new Set(els.map(e => renderedText(e).split(/\s+/).join(' ').trim())).size > 1) {
       throw new SyntaxError('openadapt: a selector list reads differently across trees');
@@ -5744,6 +6336,7 @@ _LOOK_JS = (
     return els;
   };
 """
+    + _PW_QUERY_JS
 )
 
 #: Where :data:`_WATCH_JS` keeps its watch of the page, on the document.
@@ -6088,58 +6681,6 @@ def _selector_parts(selector: str) -> list[tuple[str, str, int, bool]]:
     return parts
 
 
-def _selector_says(selector: str) -> list[list[Any]] | None:
-    """What a Playwright selector asks of the text of what it matches, as
-    a list of branches ``[css, asks]``: ``asks`` each ``[how, text,
-    flags]``, all of which an element the branch matches must hold;
-    ``css`` the branch without its text pseudo-classes, for telling which
-    branch an element matches (None: the one branch). ``how`` is ``runs``
-    for a quoted ``text=`` or ``:text-is`` (some run of text right in the
-    element, whitespace collapsed, case kept, as Playwright matches it: "No
-    rows" in ``<div>No rows <span>i</span>``), ``exact`` for a quoted
-    ``internal:text=`` (all its text), ``contains`` (any case) for an
-    unquoted ``text=``, ``:text`` or ``:has-text``, ``regex`` for a
-    ``/.../`` one or ``:text-matches`` (:func:`_text_query`). None for a
-    selector that asks nothing of its text, or one not read here. Its parts
-    (:func:`_selector_parts`) are read past the ``nth=`` and ``visible=``
-    filters it ends with, which take some of what the part before them
-    matched, never other text: the last left is read, its body as
-    Playwright takes it (``main >> text=No rows >> nth=0`` asks for "No
-    rows"; ``*text=No rows`` too). A CSS part is read branch by branch
-    (each of its commas'), every text pseudo-class of each branch's last
-    compound selector kept (``main:has-text("Loading"):has-text("No
-    rows")`` asks both). With a capture (``*``), Playwright matches the
-    captured part: its own ask is read (``*text=No rows >> i`` asks "No
-    rows" of the ``main`` it returns), else the ask after it, which the
-    captured element holds somewhere inside it: any case (``contains``),
-    unless a regex."""
-    parts = _selector_parts(_visible_bare(selector))
-    captured = next((i for i, p in enumerate(parts) if p[3]), None)
-    if captured is not None:
-        own = _part_says(*parts[captured][:2])
-        if own is not None:
-            return own
-    keep = len(parts)
-    while keep > 1 and parts[keep - 1][0] in ("nth", "visible"):
-        keep -= 1
-    says = _part_says(*parts[keep - 1][:2])
-    if says is not None and captured is not None:
-        for _css, asks in says:
-            asks[:] = [
-                ["contains", a[1], ""] if a[0] in ("runs", "exact") else a for a in asks
-            ]
-    return says
-
-
-def _engine_of(name: str) -> str:
-    """Selector part engine ``name`` (:func:`_selector_parts`) as what it
-    asks is read: any case, and ``css:light`` (CSS outside shadow roots)
-    as ``css``: ``css:light=main:has(span:text-is("x"))`` asks what
-    ``main:has(span:text-is("x"))`` does. Only for reading what a part asks
-    of text, never for matching it here."""
-    return name.lower().removesuffix(":light")
-
-
 def _pseudo_at(css: str, i: int) -> tuple[str, int]:
     """The pseudo-class named at ``css[i]`` (a colon), as CSS and
     Playwright read it: its escapes decoded (``:text\\-is`` and
@@ -6164,27 +6705,6 @@ def _pseudo_at(css: str, i: int) -> tuple[str, int]:
         else:
             break
     return "".join(name).lower(), j
-
-
-def _part_says(name: str, body: str) -> list[list[Any]] | None:
-    """What one selector part (:func:`_selector_parts`) asks of its
-    element's text, branch by branch (:func:`_selector_says`), or None."""
-    name = _engine_of(name)
-    if name in ("text", "internal:text"):
-        ask = _text_query(body, name == "internal:text")
-        return None if ask is None else [[None, [ask]]]
-    if name != "css":
-        return None
-    branches = _css_text_branches(body.strip(_JS_TRIM))
-    says = [[css, [_pseudo_ask(*p) for p in found]] for css, found in branches]
-    if not any(asks for _css, asks in says):
-        return None
-    if None in (a for _css, asks in says for a in asks):
-        # An argument not read here: no branch's ask is known.
-        return None
-    if len(says) == 1:
-        says[0][0] = None
-    return says
 
 
 def _pseudo_ask(pseudo: str, arg: str) -> list[str] | None:
@@ -6299,37 +6819,25 @@ def _top_text_pseudos(css: str, nested: bool = False) -> int:
     return count
 
 
-#: Playwright engines whose body is another selector, matched against
-#: elements other than the one returned (``internal:has="..."``), or which
-#: ask text of what is inside the element (``internal:has-text=``).
-_NESTING_ENGINES = frozenset(
+#: The engines an empty-list marker may use: those whose every ask of an
+#: element's text :data:`_EMPTY_ALONE_JS` reads as shown, or that ask none.
+#: Any other (``xpath=``, ``role=``, every ``internal:`` one) could match
+#: on text no one sees: a hidden "No rows" beside a shown "Loading".
+_MARKER_ENGINES = frozenset(
     {
-        "internal:has",
-        "internal:has-not",
-        "internal:and",
-        "internal:or",
-        "internal:chain",
-        "internal:has-text",
-        "internal:has-not-text",
+        "css",
+        "css:light",
+        "text",
+        "text:light",
+        "nth",
+        "visible",
+        *(
+            f"{name}{light}"
+            for name in ("id", "data-testid", "data-test-id", "data-test")
+            for light in ("", ":light")
+        ),
     }
 )
-
-
-def _nested_text_ask(name: str, body: str) -> bool:
-    """Whether selector part ``name``/``body`` (:func:`_selector_parts`)
-    asks something of the text of an element other than the one it
-    returns: a text pseudo-class inside a CSS function (``:has()``,
-    ``:is()``, ``:where()``, ``:not()``), or a nesting engine that names
-    text at all. What that element paints is not read here. The engine
-    and every pseudo-class are read in any case, ``css:light`` as ``css``
-    (:func:`_engine_of`, :func:`_pseudo_at`)."""
-    name = _engine_of(name)
-    if name == "css":
-        css = body.strip(_JS_TRIM)
-        return _top_text_pseudos(css, nested=True) > _top_text_pseudos(css)
-    return name in _NESTING_ENGINES and (
-        name.endswith("-text") or "text" in body.casefold()
-    )
 
 
 def _css_marker_branches(selector: str) -> list[list[Any]] | None:
@@ -6370,50 +6878,6 @@ def _css_marker_branches(selector: str) -> list[list[Any]] | None:
     ):
         return None
     return out
-
-
-def _text_steps(selector: str) -> list[tuple[str, list[list[Any]]]] | None:
-    """Each part of a selector Playwright matches that asks something of
-    its element's text (a text query, or CSS with a text pseudo-class), up
-    to its capture, as ``(prefix, says)``: ``prefix`` the selector up to
-    and with that part and the ``nth=`` and ``visible=`` parts right after
-    it (so Playwright's own query of it takes the element that part took
-    on the way, its order kept), ``says`` what that part asks
-    (:func:`_part_says`). None when a part's ask is not read here (a text
-    pseudo-class in an earlier compound, an argument not read): its paint
-    cannot be checked, and nothing it found holds; so is one that asks text
-    of an element it does not return (:func:`_nested_text_ask`:
-    ``main:has(span:text-is("No rows"))`` asks it of the span, hidden or
-    not, and returns the main)."""
-    parts = _selector_parts(selector)
-    captured = next((i for i, p in enumerate(parts) if p[3]), None)
-    last = len(parts) if captured is None else captured + 1
-    steps: list[tuple[str, list[list[Any]]]] = []
-    for at in range(last):
-        name, body, _start, _capture = parts[at]
-        if _nested_text_ask(name, body):
-            return None
-        name = _engine_of(name)
-        if name == "css":
-            pseudos = _top_text_pseudos(body.strip(_JS_TRIM))
-            if not pseudos:
-                continue
-            branches = _css_text_branches(body.strip(_JS_TRIM))
-            if sum(len(ps) for _css, ps in branches) != pseudos:
-                return None
-        elif name not in ("text", "internal:text"):
-            continue
-        says = _part_says(name, body)
-        if says is None:
-            return None
-        end = at + 1
-        while end < len(parts) and parts[end][0] in ("nth", "visible"):
-            end += 1
-        prefix = selector
-        if end < len(parts):
-            prefix = selector[: selector.rindex(">>", 0, parts[end][2])]
-        steps.append((prefix, says))
-    return steps
 
 
 def _call_argument(css: str, start: int) -> tuple[str, int] | None:
@@ -6479,7 +6943,7 @@ def _text_chain(selector: str) -> list[list[Any]] | None:
     """A selector of two or more parts, each CSS, a text query, ``nth=`` or
     ``visible=true`` (:func:`_selector_parts`), as the steps
     :data:`_EMPTY_ALONE_JS` matches it by in the task it looks in, as
-    Playwright does: ``["css", body, first]``, ``["text", [how, text,
+    Playwright does: ``["css", body]``, ``["text", [how, text,
     flags]]`` (:func:`_text_query`), ``["nth", index]``, ``["visible"]``:
     ``main >> text=No rows`` is read as ``text=No rows`` is, by what shows
     of it. None for one part, a capture, any other engine (``role=``,
@@ -6489,11 +6953,11 @@ def _text_chain(selector: str) -> list[list[Any]] | None:
     if len(parts) < 2 or parts[0][0] not in ("css", "text", "internal:text"):
         return None
     steps: list[list[Any]] = []
-    for at, (name, body, _start, capture) in enumerate(parts):
+    for name, body, _start, capture in parts:
         if capture:
             return None
         if name == "css" and body.strip(_JS_TRIM):
-            steps.append(["css", body.strip(_JS_TRIM), at == 0])
+            steps.append(["css", body.strip(_JS_TRIM)])
         elif name in ("text", "internal:text"):
             text = _text_query(body, name == "internal:text")
             if text is None:
@@ -6675,30 +7139,26 @@ _TEXT_PLACE_JS = r"""
 
 
 #: Whether, in one task, the empty marker shows and no item does, each
-#: given as ``[selector, found, text]`` as :data:`_SHOWN_JS` takes the
-#: first two: a selector that is one Playwright text query (``text``,
-#: :func:`_text_engine`) is matched here as Playwright matches it, in this
-#: task, never by elements an earlier query found: a row shown since a
-#: "Loading" page was queried is shown. A marker only Playwright finds must
-#: still say, in that task, what its selector asks of its text (``says``,
-#: :func:`_selector_says`): one turned "Loading" since its query is no end;
-#: and with ``watched``, nothing on the page may have changed since
-#: :data:`_WATCH_JS` began watching, before those queries (``moved``).
-#: A marker given ``strict`` (its selector ended ``>> visible=true``) is
-#: held to Playwright's visible=true too. A chain of CSS and text queries
-#: (``chain``, :func:`_text_chain`) is matched here too, part by part, each
-#: ``nth=`` where it is. A marker only Playwright matches has each text
-#: step on the path to it held to paint (``paint``: for each, what the
-#: elements Playwright took for the selector up to it say; False for an
-#: ask not read here, which never holds). A marker that is one CSS
-#: selector with text pseudo-classes in its last compounds (``bare``,
-#: :func:`_css_marker_branches`) is matched here, branch by branch.
-#: :data:`_NOT_CSS` for a selector only Playwright parses, none found.
+#: given as ``[selector, text, strict, chain]``, both matched here, in
+#: this task, never by elements an earlier query found: a row shown since
+#: a "Loading" page was looked at is shown. A selector that is one
+#: Playwright text query (``text``, :func:`_text_engine`) is matched as
+#: Playwright matches it; a marker one by its text as shown. A marker
+#: given ``strict`` (its selector ended ``>> visible=true``) is held to
+#: Playwright's visible=true too. A chain of CSS and text queries
+#: (``chain``, :func:`_text_chain`) is matched part by part, each ``nth=``
+#: where it is, a marker's text steps by their text as shown. A marker
+#: that is one CSS selector with text pseudo-classes in its last compounds
+#: (``bare``, :func:`_css_marker_branches`) is matched branch by branch and
+#: held to say it as shown. Any other marker is matched as Playwright
+#: matches it (:data:`_PW_QUERY_JS`) only while no text predicate took part
+#: (``pqAsked``): what a hidden element's text says never ends a list. An
+#: item is matched as Playwright matches it, or as a person reads it: none
+#: is missed. :data:`_NOT_CSS` for a selector no task can match.
 _EMPTY_ALONE_JS = (
-    "([empty, item, says, watched, bare]) => {"
+    "([empty, item, bare]) => {"
     + _LOOK_JS
     + _TEXT_PLACE_JS
-    + _TAKE_WATCH_JS
     + """
   const NOT_CSS = {};
   const spaces = t => t.replace(/[\u200b\u00ad]/g, '').trim().replace(/\\s+/g, ' ');
@@ -6862,79 +7322,17 @@ _EMPTY_ALONE_JS = (
       return seen || !(el.shadowRoot && holds(read(el.shadowRoot)));
     });
   };
-  // Whether an element still says what a selector asks of its text
-  // (sayingOf(says): branches [css, asks], from _selector_says), read in
-  // this task by its text as shown (seen), the walk a direct text= takes:
-  // 'runs' a run of text right in it (as Playwright's :text-is and quoted
-  // text= hold, never its descendants' text joined in DOM order), 'exact'
-  // all of it, 'contains' any case, 'regex' a match; any with no ask. A
-  // clear "No rows" beside a shown "Loading" says none of it. A branch the
-  // element matches (css null: the one branch) says it when every ask of
-  // that branch holds (main:has-text("Loading"):has-text("No rows") asks
-  // both); one branch saying it is enough, as Playwright matches either
-  // branch of a comma. Where no branch is known to match, but some the
-  // browser cannot read (a pseudo-class only Playwright knows) may, every
-  // one of those must hold.
-  const sayingOf = says => el => {
-    if (!says) return true;
-    const seen = domText(el, true);
-    const holds = a => asks(a)(seen);
-    const known = [], unknown = [];
-    for (const branch of says) {
-      if (branch[0] === null) {
-        known.push(branch);
-        continue;
-      }
-      try {
-        if (el.matches(branch[0])) known.push(branch);
-      } catch (e) {
-        unknown.push(branch);
-      }
-    }
-    if (known.length) return known.some(([, want]) => want.every(holds));
-    return unknown.length > 0 && unknown.every(([, want]) => want.every(holds));
-  };
-  const saying = sayingOf(says);
-  // Whether an element is visible as Playwright's visible=true takes it:
-  // its own box of some size, its visibility visible (with no box,
-  // display: contents, a child of its that is): a 0x0 flag whose
-  // "Loading" overflows it is not, whatever shows of it.
-  const pwVisible = el => {
-    const s = getComputedStyle(el);
-    if (s.display === 'contents') {
-      for (let c = el.firstChild; c; c = c.nextSibling) {
-        if (c.nodeType === 1 && pwVisible(c)) return true;
-        if (c.nodeType === 3) {
-          const range = document.createRange();
-          range.selectNodeContents(c);
-          const r = range.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) return true;
-        }
-      }
-      return false;
-    }
-    if (s.visibility !== 'visible') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  };
-  // A text query or CSS selector is matched anew in this task, elements
-  // found for it or not; one only Playwright parses takes those found
-  // (null: none, and NOT_CSS), each shown, and a marker saying what it
-  // asks. A text query's marker is matched by its text as shown (seen),
-  // never by hidden text; an item by either, as Playwright finds it or as
-  // a person reads it: none is missed. One that ended ">> visible=true"
-  // (strict) takes only what Playwright's visible=true takes too
-  // (pwVisible, pwFits).
-  const pwFits = strict => el => shown(el) && (!strict || pwVisible(el));
+  // What shows, and, for one that ended ">> visible=true" (strict), what
+  // Playwright's visible=true takes too (pqVisible: its own box of some
+  // size, so a 0x0 flag whose "Loading" overflows it is not).
+  const pwFits = strict => el => shown(el) && (!strict || pqVisible(el));
   // A chain (main >> text=No rows >> nth=0) matched part by part as
-  // Playwright matches it: its first part in the whole page; each CSS part
-  // after it one compound selector (no combinator, :scope, escape or
-  // function, as :not(div p): Playwright keeps all of a complex one inside
-  // the part before) matched within an
-  // element the part before matched, never it, a text query within it or
-  // it itself, both through open shadow roots; visible=true its
-  // visible=true; nth= the one at that place, only of one or none (an
-  // order of many may not be Playwright's). Anything else NOT_CSS.
+  // Playwright matches it, in its order: its first part in the whole page,
+  // each after it within each element the part before matched, one after
+  // another: a CSS part as Playwright's own engine matches it (pqEngine),
+  // never the element itself, a text query within it or it itself, both
+  // through open shadow roots; visible=true its visible=true; nth= the one
+  // at that place.
   const up = n => n.parentNode && n.parentNode.nodeType === 11 ? n.parentNode.host
     : n.parentNode;
   const under = (el, scope, self) => {
@@ -6955,29 +7353,23 @@ _EMPTY_ALONE_JS = (
     const raw = seen && steps.some(s => s[0] === 'nth');
     const ok = new Map();
     let els = null;
-    for (const [kind, arg, first] of steps) {
+    for (const [kind, arg] of steps) {
       if (kind === 'nth') {
-        if (els.length > 1) throw NOT_CSS;
         const at = arg < 0 ? els.length + arg : arg;
         els = at >= 0 && at < els.length ? [els[at]] : [];
       } else if (kind === 'visible') {
-        els = els.filter(pwVisible);
+        els = els.filter(pqVisible);
       } else {
-        let pool;
-        try {
-          if (kind === 'css' && !first) {
-            const groups = parse(arg, false);
-            if (groups.length !== 1 || groups[0].length !== 1
-                || /scope|[\\\\(]/i.test(arg)) throw NOT_CSS;
-          }
-          pool = kind === 'css' ? matching(arg) : textMatches(arg, seen && !raw);
-        } catch (e) {
-          if (e instanceof Unreadable) throw e;
-          throw NOT_CSS;
-        }
         const scopes = els;
         const self = kind === 'text';
-        els = scopes ? pool.filter(el => scopes.some(sc => under(el, sc, self))) : pool;
+        const pool = self ? textMatches(arg, seen && !raw) : null;
+        const next = new Set();
+        for (const sc of scopes || [document]) {
+          const found = self ? pool.filter(el => !scopes || under(el, sc, true))
+            : pqEngine('css', arg, sc);
+          for (const el of found) next.add(el);
+        }
+        els = [...next];
         if (raw) {
           const says = self ? asks(arg) : null;
           for (const el of els) {
@@ -6989,17 +7381,6 @@ _EMPTY_ALONE_JS = (
     }
     return raw ? els.filter(el => ok.get(el)) : els;
   };
-  // Of a marker only Playwright parses (paint: for each part of it that
-  // asks something of its text, [says, the elements Playwright found for
-  // the selector up to that part and the nth= and visible= right after
-  // it]), whether the element each such part took on the way to it says
-  // that part's text as shown (sayingOf): "main >> text=No rows >>
-  // i:is(.tag) >> nth=0" holds its i only under a painted "No rows".
-  // false: a part whose ask cannot be read, which never holds; null: none.
-  const painting = paint => paint === false ? () => false
-    : !paint ? () => true
-      : el => paint.every(([s, took]) => took.some(p => under(el, p, true)
-        && sayingOf(s)(p)));
   // A marker whose one CSS selector holds its text pseudo-classes only in
   // the last compound of each branch (bare: each branch's CSS without them
   // and its asks, from _css_marker_branches) is matched here, in this task,
@@ -7011,14 +7392,9 @@ _EMPTY_ALONE_JS = (
   const bareAny = strict => {
     const ok = pwFits(strict);
     return bare.some(([css, want]) => {
-      let els;
-      try {
-        els = matching(css);
-      } catch (e) {
-        if (e instanceof Unreadable) throw e;
-        throw NOT_CSS;
-      }
-      return els.some(el => ok(el) && want.every(a => {
+      pqAsked = false;
+      const els = matching(css);
+      return !pqAsked && els.some(el => ok(el) && want.every(a => {
         const holds = asks(a);
         if (!holds(domText(el)) || !holds(domText(el, true))) return false;
         if (a[3] !== 'self') return true;
@@ -7030,69 +7406,41 @@ _EMPTY_ALONE_JS = (
       }));
     });
   };
-  const any = ([sel, found, text, strict, chain, paint], check = () => true,
-    seen = false) => {
+  // The marker shows: by its text as shown where it asks text of what it
+  // returns, else as Playwright matches it, no text predicate taking part.
+  const marked = ([sel, text, strict, chain]) => {
     const ok = pwFits(strict);
-    if (text) {
-      return textMatches(text, true).some(ok)
-        || (!seen && textMatches(text).some(ok));
-    }
-    if (chain) {
-      return chained(chain, true).some(ok) || (!seen && chained(chain).some(ok));
-    }
-    try {
-      return matching(sel).some(ok);
-    } catch (e) {
-      if (e instanceof Unreadable) throw e;
-      if (seen && bare && found === null) return bareAny(strict);
-      if (found === null) throw NOT_CSS;
-    }
-    const painted = painting(paint);
-    return found.some(el => ok(el) && check(el) && painted(el));
+    if (text) return textMatches(text, true).some(ok);
+    pqAsked = false;
+    if (chain) return chained(chain, true).some(ok) && !pqAsked;
+    if (bare) return bareAny(strict);
+    const els = matching(sel);
+    return !pqAsked && els.some(ok);
   };
-  const moved = takeWatch();
+  // An item shows: as Playwright matches it, or as a person reads it.
+  const itemShown = ([sel, text, strict, chain]) => {
+    const ok = pwFits(strict);
+    if (matching(sel).some(ok)) return true;
+    if (text && textMatches(text, true).some(ok)) return true;
+    if (!chain) return false;
+    try {
+      return chained(chain, true).some(ok);
+    } catch (e) {
+      if (e !== NOT_CSS) throw e;
+      return false;
+    }
+  };
   try {
-    const alone = any(empty, saying, true) && !any(item);
-    return watched && moved ? 'openadapt:moved' : alone;
+    // Both looked at, whatever the marker shows: a selector no task can
+    // match is never left unread.
+    const shows = marked(empty), items = itemShown(item);
+    return shows && !items;
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
-    if (e === NOT_CSS) return 'openadapt:not-css';
-    throw e;
-  }
-}
-"""
-)
-
-#: Of the elements one Playwright query matched (``els``, a marker
-#: selector or'd with an item's), whether, in this one task, some show
-#: and every one shown is a marker just found (``marks``): a 0x0 row
-#: whose "Data row" overflows it shows beside the marker, and is no end.
-_ONLY_MARKERS_JS = (
-    "(els, marks) => {"
-    + _LOOK_JS
-    + """
-  try {
-    const seen = els.filter(shown);
-    return seen.length > 0 && seen.every(el => marks.includes(el));
-  } catch (e) {
-    if (e instanceof Unreadable) return false;
-    throw e;
-  }
-}
-"""
-)
-
-#: Whether, in this one task, none of ``els`` shows (:data:`_LOOK_JS`): a
-#: 0x0 row whose text overflows it shows; one ``display: none`` does not.
-#: False when what shows cannot be read.
-_NONE_SHOWN_JS = (
-    "els => {"
-    + _LOOK_JS
-    + """
-  try {
-    return !els.some(shown);
-  } catch (e) {
-    if (e instanceof Unreadable) return false;
+    if (e === NOT_CSS || e instanceof SyntaxError
+        || (e instanceof DOMException && e.name === 'SyntaxError')) {
+      return 'openadapt:not-css';
+    }
     throw e;
   }
 }
@@ -7238,6 +7586,62 @@ _MODAL_READ_JS = (
   const oneLine = (text, st, w, own = true) => {
     if (wraps(text, st, w, own)) throw new Unreadable('generated text on two lines');
   };
+  const px = (st, k) => parseFloat(st[k]) || 0;
+  const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
+    n + px(st, b === 'border' ? `border${side}Width` : `${b}${side}`), 0);
+  // Whether a box sets up a formatting context of its own (absolute or
+  // fixed; flow-root, inline-block, flex, grid, a table, its cell or
+  // caption; overflow other than visible or clip; layout or paint
+  // containment): no float inside it reaches a line outside it.
+  const OWN_CONTEXT = /^(flow-root|inline-block|flex|inline-flex|grid|inline-grid|table|inline-table|table-cell|table-caption)$/;
+  const ownContext = st => /^(absolute|fixed)$/.test(st.position)
+    || OWN_CONTEXT.test(st.display)
+    || [st.overflowX, st.overflowY].some(o => o !== 'visible' && o !== 'clip')
+    || /\b(layout|paint|strict|content)\b/.test(st.contain || '');
+  // A floated generated box (w) of n with some size.
+  const floatedPseudo = (n, w) => {
+    const st = getComputedStyle(n, w);
+    if (st.display === 'none' || /^(none|normal)$/.test(st.content)
+        || st.float === 'none') return false;
+    const t = pseudoText(n, w, '').trim();
+    return !!t || textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right') > 0
+      || parseFloat(st.width) > 0 || parseFloat(st.height) > 0;
+  };
+  // Halt (Unreadable) when a floated box of some size can push the line of
+  // el's ::before or ::after text (which) aside, as far down as it reaches,
+  // whatever either box's display: the other generated box, or an element
+  // anywhere inside el, or a generated box of one, however deep (in a
+  // display: contents wrapper too). An empty 140px ::before floated left
+  // puts a block ::after's "From" 140px further in, past knowing here. A
+  // box that sets up its own formatting context (ownContext) keeps every
+  // float inside it, its own generated boxes' too: an icon floated in an
+  // absolute wrapper moves no text outside it; floated itself, it does.
+  const floatsBeside = (el, which) => {
+    for (const w of ['::before', '::after']) {
+      if (w !== which && floatedPseudo(el, w)) {
+        throw new Unreadable('floated generated box beside the text');
+      }
+    }
+    const inside = [...flatKids(el)];
+    while (inside.length) {
+      const c = inside.shift();
+      if (c.nodeType !== 1) continue;
+      const cs = getComputedStyle(c);
+      if (cs.display === 'none') continue;
+      if (cs.float !== 'none') {
+        const r = c.getBoundingClientRect();
+        if (r.width > 0 || r.height > 0
+            || sides(cs, 'Left') + sides(cs, 'Right') > 0) {
+          throw new Unreadable('floated box beside the generated text');
+        }
+      }
+      if (ownContext(cs)) continue;
+      if (floatedPseudo(c, '::before') || floatedPseudo(c, '::after')) {
+        throw new Unreadable('floated generated box beside the generated text');
+      }
+      inside.push(...flatKids(c));
+    }
+  };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
   // out in flow, just before the element's first child in flow (::before)
@@ -7250,7 +7654,9 @@ _MODAL_READ_JS = (
   // moved past knowing, at the start (::before) or end (::after) of the
   // element's own content box; on its box with none. Its indent is read
   // first, wherever it is set: one past reading (placed) places it nowhere,
-  // at the right edge too, where its x is not moved by it.
+  // at the right edge too, where its x is not moved by it. A float that
+  // can push its line aside (floatsBeside) halts before any of it: a 1px
+  // block in flow beside a nested float never places the text after it.
   const pseudoPiece = (el, which) => {
     if (!shown(el)) return null;
     const text = pseudoText(el, which, '').split(/\s+/).filter(Boolean).join(' ');
@@ -7260,6 +7666,7 @@ _MODAL_READ_JS = (
     const ps = getComputedStyle(el, which), pp = k => parseFloat(ps[k]) || 0;
     const indent = placed(text, ps);
     oneLine(text, ps, boxWidth(ps));
+    floatsBeside(el, which);
     const range = document.createRange();
     const kids = flatKids(el);
     for (const c of before ? kids : kids.reverse()) {
@@ -7321,53 +7728,15 @@ _MODAL_READ_JS = (
   // size on a line of its own, or the other box, or any element inside the
   // element or a ::before or ::after of one, however deep (in a display:
   // contents wrapper too), floated with some size (it pushes the line
-  // aside, block or inline), it is past knowing: Unreadable.
+  // aside, block or inline), it is past knowing: Unreadable (floatsBeside,
+  // asked before any placement).
   const alonePlace = (el, which, q, s, text, ps) => {
     const px = (st, k) => parseFloat(st[k]) || 0;
-    const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
-      n + px(st, b === 'border' ? `border${side}Width` : `${b}${side}`), 0);
     const cl = q.left + px(s, 'borderLeftWidth') + px(s, 'paddingLeft');
     const cw = Math.max(0, q.right - px(s, 'borderRightWidth') - px(s, 'paddingRight')
       - cl);
     const apart = st => /^(absolute|fixed)$/.test(st.position) || st.float !== 'none';
     if (apart(ps)) throw new Unreadable('generated text set apart');
-    // A floated box of some size beside it, the other generated box, an
-    // element anywhere inside, or a generated box of one, pushes the
-    // line's text aside as far down as it reaches, whatever either box's
-    // display: an empty 140px ::before floated left, the element's own or a
-    // display: contents wrapper's, puts a block ::after's "From" 140px
-    // further in, past knowing here.
-    const floatedPseudo = (n, w) => {
-      const st = getComputedStyle(n, w);
-      if (st.display === 'none' || /^(none|normal)$/.test(st.content)
-          || st.float === 'none') return false;
-      const t = pseudoText(n, w, '').trim();
-      return !!t || textWidth(t, st) + sides(st, 'Left') + sides(st, 'Right') > 0
-        || parseFloat(st.width) > 0 || parseFloat(st.height) > 0;
-    };
-    for (const w of ['::before', '::after']) {
-      if (w !== which && floatedPseudo(el, w)) {
-        throw new Unreadable('floated generated box beside the text');
-      }
-    }
-    const inside = [...flatKids(el)];
-    while (inside.length) {
-      const c = inside.shift();
-      if (c.nodeType !== 1) continue;
-      const cs = getComputedStyle(c);
-      if (cs.display === 'none') continue;
-      if (cs.float !== 'none') {
-        const r = c.getBoundingClientRect();
-        if (r.width > 0 || r.height > 0
-            || sides(cs, 'Left') + sides(cs, 'Right') > 0) {
-          throw new Unreadable('floated box beside the generated text');
-        }
-      }
-      if (floatedPseudo(c, '::before') || floatedPseudo(c, '::after')) {
-        throw new Unreadable('floated generated box beside the generated text');
-      }
-      inside.push(...flatKids(c));
-    }
     const inner = (t, st, w) => st.display === 'inline' ? 0 : placed(t, st, w);
     if (!/^inline/.test(ps.display)) {
       const w = Math.min(Math.max(0, cw - sides(ps, 'Left') - sides(ps, 'Right')),
@@ -7502,8 +7871,8 @@ _MODAL_READ_JS = (
 """
 )
 
-#: What :data:`_ROWS_JS` returns when the page changed while Playwright
-#: found the elements it reads.
+#: What a look (:data:`_SHOWN_JS`) returns when the page changed while
+#: Playwright found the elements it reads.
 _MOVED = "openadapt:moved"
 
 #: The list's rows at one instant, as ``[rows, elements]`` (``elements``
@@ -7523,18 +7892,20 @@ _MOVED = "openadapt:moved"
 #: its action resolved, its method, target and enctype, and the element's
 #: own ``formaction``/``formmethod``/``formtarget``/``formenctype``: a
 #: submit row whose form's action turns ``/second`` on hover is another
+#: row. So does every control that form submits (``form.elements``, in
+#: order, inside the row or not: its name, kind, value, checked, disabled
+#: and selected options; a submit button's value only for the row itself,
+#: the one pressed): a hidden ``item_id`` turned ``B`` on hover is another
 #: row.
 #: Which elements match, which show, their order and what each is all come
-#: from this one task. A selector only Playwright parses, or a list of
-#: them matching in two trees (whose order may not be Playwright's), takes
-#: the elements Playwright found (``found``), only while nothing on the
-#: page changed since :data:`_WATCH_JS` began watching, before that query
-#: (:data:`_MOVED` else); with none found, :data:`_NOT_CSS`.
+#: from this one task, a selector only Playwright parses matched there too
+#: (:data:`_PW_QUERY_JS`). One no task can match, or a list of selectors
+#: matching in two trees (whose order may not be Playwright's), is
+#: :data:`_NOT_CSS`: never found by a Playwright query apart from the read.
 #: :data:`_UNREADABLE` when a row cannot be read.
 _ROWS_JS = (
-    "([sel, found, keep]) => {"
+    "([sel, keep]) => {"
     + _LOOK_JS
-    + _TAKE_WATCH_JS
     + """
   const KEEP = /^(id|name|href|xlink:href|action|formaction|formmethod|formtarget|formenctype|formnovalidate|form|src|value|title|for|aria-label|data-.*)$/;
   const LINK = /^(href|xlink:href|action|formaction|src)$/;
@@ -7564,11 +7935,23 @@ _ROWS_JS = (
     }
     return null;
   };
-  const sends = f => {
+  // The form's controls, read past any control named "elements".
+  const ELEMENTS = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get;
+  const SUBMITS = /^(submit|image)$/;
+  const controls = (f, row) => [...ELEMENTS.call(f)].map(c => {
+    const type = typeof c.type === 'string' ? c.type : '';
+    const submits = (c.localName === 'button' && type === 'submit')
+      || (c.localName === 'input' && SUBMITS.test(type));
+    return [c.localName, attr.call(c, 'name'), type,
+      submits && c !== row ? null : typeof c.value === 'string' ? c.value : null,
+      c.checked === true, c.matches(':disabled'),
+      c.localName === 'select' ? [...c.options].map(o => [o.value, o.selected]) : null];
+  });
+  const sends = (f, row) => {
     const action = attr.call(f, 'action');
     return [action ? leads(f, action) : f.ownerDocument.URL,
       ...['method', 'target', 'enctype', 'novalidate', 'id', 'name']
-        .map(a => attr.call(f, a))];
+        .map(a => attr.call(f, a)), controls(f, row)];
   };
   const identity = row => {
     const said = [];
@@ -7582,26 +7965,21 @@ _ROWS_JS = (
       }
       if (typeof n.value === 'string') attrs.push(['.value', n.value]);
       const form = formOf(n);
-      if (form) attrs.push(['.form', sends(form)]);
+      if (form) attrs.push(['.form', sends(form, n)]);
       said.push([n.localName, attrs]);
     }
     return said;
   };
   try {
-    let els = found;
-    if (found === null) {
-      try {
-        els = matching(sel);
-      } catch (e) {
-        if (e instanceof Unreadable) throw e;
-        return ['openadapt:not-css', []];
-      }
-      if (branches(parse(sel, false))
-          && new Set(els.map(e => e.getRootNode())).size > 1) {
-        return ['openadapt:not-css', []];
-      }
-    } else if (takeWatch()) {
-      return ['openadapt:moved', []];
+    let els;
+    try {
+      els = matching(sel);
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      return ['openadapt:not-css', []];
+    }
+    if (listed(sel) && new Set(els.map(e => e.getRootNode())).size > 1) {
+      return ['openadapt:not-css', []];
     }
     const rows = els.map(el => (shown(el) ? [renderedText(el), identity(el)] : null));
     return [rows, keep ? els : null];
@@ -7615,31 +7993,23 @@ _ROWS_JS = (
 #: The rendered text of the first shown match of each of ``sels`` ('' for
 #: none), or of every shown match where ``every`` says so (a detail's
 #: identity header, read beside its fields), all matched and read in this
-#: one task (:data:`_LOOK_JS`): a detail's title and status, and the
-#: record it is shown for, are never read off two renders. With
-#: ``found`` (the elements Playwright found for each, where one selector
-#: only Playwright parses), those, only while nothing on the page changed
-#: since :data:`_WATCH_JS` began watching, before those queries
-#: (:data:`_MOVED` else); with none found, :data:`_NOT_CSS` for a selector
-#: only Playwright parses. :data:`_UNREADABLE` for text that cannot be read.
+#: one task (:data:`_LOOK_JS`, a selector only Playwright parses by
+#: :data:`_PW_QUERY_JS`): a detail's title and status, and the record it is
+#: shown for, are never read off two renders. :data:`_NOT_CSS` when one
+#: selector cannot be matched in this task: no Playwright query apart from
+#: it is ever taken in its place. :data:`_UNREADABLE` for text that cannot
+#: be read.
 _FIELDS_JS = (
-    "([sels, found, every]) => {"
+    "([sels, every]) => {"
     + _LOOK_JS
-    + _TAKE_WATCH_JS
     + """
   try {
     let shownEls;
-    if (found === null) {
-      try {
-        shownEls = sels.map(a => shownMatching(a));
-      } catch (e) {
-        if (e instanceof Unreadable) throw e;
-        return 'openadapt:not-css';
-      }
-    } else if (takeWatch()) {
-      return 'openadapt:moved';
-    } else {
-      shownEls = found.map(els => els.filter(shown));
+    try {
+      shownEls = sels.map(a => shownMatching(a));
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      return 'openadapt:not-css';
     }
     return shownEls.map((els, i) => (every[i] ? els.map(el => renderedText(el))
       : els[0] ? renderedText(els[0]) : ''));
@@ -9087,18 +9457,26 @@ class _PlaywrightPager:
         return self._shown(self.a["item_anchor"])
 
     def empty_without_items(self) -> bool:
-        """Whether the empty marker shows and no item does, both in one
-        task (:data:`_EMPTY_ALONE_JS`): a row gone between two looks never
-        reads as an empty list. A CSS selector or a Playwright text query
-        (``text="Data row"``) is matched in that task, a ``>> visible=true``
-        it ends with taken there (only what shows counts): a marker and the
-        last row cleared together are never read one before the other.
-        Only another selector takes elements a query found before it."""
+        """Whether the empty marker shows and no item does, both matched and
+        read in one task (:data:`_EMPTY_ALONE_JS`): a row gone between two
+        looks never reads as an empty list. A selector only Playwright
+        parses is matched in that task too (:data:`_PW_QUERY_JS`); one no
+        task can match halts ``STALE_PAGE``, never found by Playwright
+        queries apart from it, which the page could change between, unseen.
+        A marker is held to the engines whose asks of text are read there
+        as shown (:data:`_MARKER_ENGINES`): any other (``xpath=``,
+        ``role=``, ``internal:has``) could vouch for hidden text, and halts
+        ``STALE_PAGE`` too."""
         empty = self.a.get("empty_anchor")
         if not empty:
             return False
         k = self.k
         raws = [k.catalog.spec(a).selector for a in (empty, self.a["item_anchor"])]
+        parts = _selector_parts(raws[0])
+        if any(
+            capture or name not in _MARKER_ENGINES for name, _b, _s, capture in parts
+        ):
+            raise Escalation("STALE_PAGE", "the empty marker cannot be read as shown")
         sels = [_visible_bare(raw) for raw in raws]
         # A marker that ended ">> visible=true" is held to Playwright's own
         # visible=true there (its box of some size); a row is any shown.
@@ -9106,146 +9484,14 @@ class _PlaywrightPager:
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
-        says = _selector_says(sels[0])
-        bare = _css_marker_branches(sels[0])
         looks = [
-            [sel, None, _text_engine(sel), tight, _text_chain(sel), None]
+            [sel, _text_engine(sel), tight, _text_chain(sel)]
             for sel, tight in zip(sels, strict, strict=True)
         ]
-        got = k.page.evaluate(_EMPTY_ALONE_JS, [*looks, says, False, bare])
-        #: Every handle Playwright's queries make, let go once read.
-        made: list[Any] = []
-
-        def query(sel: str) -> list[Any]:
-            found = k.page.query_selector_all(sel)
-            made.extend(found)
-            return found
-
-        watched = got == _NOT_CSS
-        try:
-            if watched:
-                # A selector only Playwright parses: the elements it finds now,
-                # each still checked for being shown in the one task, a marker
-                # found by its text for still saying it there, the rest matched
-                # anew there. Its queries are separate looks, so the page is
-                # watched from before them to that task: any change to it
-                # between (a "Loading" page queried for rows, both marker and
-                # rows shown by the task), even one changed back, and the
-                # elements found are no account of it, and no end.
-                def paint_of(sel: str) -> Any:
-                    # For each part of the marker that asks something of its
-                    # text, the elements Playwright takes for the selector up
-                    # to it and its nth=: the marker holds only under one that
-                    # paints that text (False: an ask not read, never held).
-                    steps = _text_steps(sel)
-                    if steps is None:
-                        return False
-                    return [
-                        [said, [k._bind(h, left) for h in query(pre)]]
-                        for pre, said in steps
-                    ]
-
-                k.page.evaluate(_WATCH_JS)
-                found = [
-                    [
-                        sel,
-                        None if text else [k._bind(h, left) for h in query(sel)],
-                        text,
-                        tight,
-                        None,
-                        None if text or i else paint_of(sel),
-                    ]
-                    for i, (sel, _none, text, tight, _chain, _paint) in enumerate(looks)
-                ]
-                got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True, bare])
-                if got is True and (found[0][1] is not None or found[1][1] is not None):
-                    # Each queried again after that task, the rows then the
-                    # marker: a state no node records (a checkbox's checked set
-                    # by script, a value, the focus) shows a row the watch never
-                    # saw come, or clears the marker with the last row in one
-                    # task, so the marker found shows only with none queried
-                    # after it is still found, after the rows, shown and saying
-                    # what it asks. These queries, the ones after them and
-                    # the last read are watched as the first were: a box
-                    # checked by script among them is no one instant.
-                    k.page.evaluate(_WATCH_JS)
-                    rows = found[1][1]
-                    if rows is not None:
-                        rows = [k._bind(h, left) for h in query(sels[1])]
-                    marker = found[0][1]
-                    if marker is not None:
-                        marker = [k._bind(h, left) for h in query(sels[0])]
-
-                    # Then both at one instant, as one Playwright query (has and
-                    # has_not, both in Playwright 1.44): the page's root holding
-                    # a marker (held to visible=true only when it asked for it)
-                    # and no item at all in its DOM, so a 0x0 row whose "Data
-                    # row" overflows it is an item, and a 0x0 "No rows" beside
-                    # no row a marker, its paint checked after. A page with rows
-                    # in its DOM, hidden or not, holds a marker alone only with a
-                    # marker (held to visible=true only when it asked for it, so
-                    # a 0x0 "No rows" overflowing it beside a hidden row is one),
-                    # no visible item and nothing both selectors match
-                    # (Locator.and_, in 1.34: a 0x0 row the marker's selector
-                    # takes too is an item beside it) in one query, and, in one
-                    # more, nothing shown that either selector matches
-                    # (Locator.or_, its every element read in one task) but the
-                    # markers just found. A marker and row shown and cleared
-                    # together, or a checkbox that is both marker and item
-                    # checked and unchecked, is never the marker alone at one
-                    # instant: it is no end, whatever each query alone found
-                    # before or after.
-                    page = k.page
-
-                    def shows(sel: str) -> Any:
-                        return page.locator(f"{sel} >> visible=true")
-
-                    root = page.locator(":root")
-                    marked = shows(sels[0]) if strict[0] else page.locator(sels[0])
-                    alone = (
-                        root.filter(has=marked)
-                        .filter(has_not=page.locator(sels[1]))
-                        .count()
-                        > 0
-                    )
-                    if not alone:
-                        both = page.locator(sels[0]).and_(page.locator(sels[1]))
-                        beside = root.filter(has=marked).filter(has_not=shows(sels[1]))
-                        alone = beside.filter(has_not=both).count() > 0
-                        if not alone and beside.count() > 0:
-                            # Only elements both take that do not show (a "No
-                            # rows" marker that is a hidden row too) are no item
-                            # beside the marker; one that shows, a 0x0 row whose
-                            # "Data row" overflows it too, is: each read in one
-                            # task.
-                            alone = both.evaluate_all(_NONE_SHOWN_JS) is True
-                        if alone:
-                            marks = query(sels[0])
-                            only = (
-                                page.locator(sels[0])
-                                .or_(page.locator(sels[1]))
-                                .evaluate_all(_ONLY_MARKERS_JS, marks)
-                            )
-                            alone = only is True
-                    again = [
-                        [
-                            sels[0],
-                            marker,
-                            looks[0][2],
-                            strict[0],
-                            None,
-                            None if marker is None else paint_of(sels[0]),
-                        ],
-                        [sels[1], rows, looks[1][2], False, None, None],
-                    ]
-                    got = alone and k.page.evaluate(
-                        _EMPTY_ALONE_JS, [*again, says, True, bare]
-                    )
-        finally:
-            if watched:
-                _end_watch(k.page)
-            _let_go(made)
+        got = k.page.evaluate(_EMPTY_ALONE_JS, [*looks, _css_marker_branches(sels[0])])
         k._still_home(left)
+        if got == _NOT_CSS:
+            raise Escalation("STALE_PAGE", "the list cannot be read in one look")
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
         return got is True
@@ -9260,8 +9506,9 @@ class _PlaywrightPager:
         its place) does not. Each field and the body count too, set apart
         from the item or not: a scroll that turns only a status shown beside
         the item ("In Error" to "Final") brings up another page. A
-        selector only Playwright parses takes the item's whole shown text,
-        and each field's and the body's, instead.
+        selector only Playwright parses is matched in the same task
+        (:data:`_PW_QUERY_JS`); one no task can match halts ``STALE_PAGE``:
+        texts read in separate looks could be two pages'.
         """
         k = self.k
         copy = self.a.get("copy_anchor")
@@ -9284,22 +9531,15 @@ class _PlaywrightPager:
             # A copy control whose label cannot be read is never left out.
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
         if got is None:
-            material = canonical_json(
-                {
-                    "item": self._text(self.a["item_anchor"]),
-                    "fields": [self._text(a) for a in anchors],
-                }
-            )
-            showing = []
-        else:
-            text, labels, showing, texts = got
-            material = canonical_json(
-                {
-                    "item": " ".join(str(text).split()),
-                    "copy": list(labels),
-                    "fields": [" ".join(str(t).split()) for t in texts],
-                }
-            )
+            raise Escalation("STALE_PAGE", "the page cannot be read in one look")
+        text, labels, showing, texts = got
+        material = canonical_json(
+            {
+                "item": " ".join(str(text).split()),
+                "copy": list(labels),
+                "fields": [" ".join(str(t).split()) for t in texts],
+            }
+        )
         stable = hashlib.sha256(material.encode("utf-8")).hexdigest()
         shown = (
             hashlib.sha256(canonical_json(list(showing)).encode("utf-8")).hexdigest()
@@ -9312,9 +9552,11 @@ class _PlaywrightPager:
         """Each field's text as shown (:meth:`_text`), all found and read in
         one task (:data:`_FIELDS_JS`): fields from two renders (a title read
         off one item, its status off the next) are never one item's. A
-        selector only Playwright parses is found by Playwright and read in
-        the next task, the page watched from before those queries: any
-        change between them halts ``STALE_DETAIL``."""
+        selector only Playwright parses is matched in that task too, as
+        Playwright matches it (:data:`_PW_QUERY_JS`); one no task can match
+        (``role=``, ``xpath=``) halts ``STALE_PAGE``, never found by
+        Playwright queries apart from the read, which the page could change
+        between, by any means, unseen."""
         return self._fields_with(None)[1]
 
     def _fields_with(self, identity: str | None) -> tuple[str, dict[str, str]]:
@@ -9332,18 +9574,10 @@ class _PlaywrightPager:
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
-        got = k.page.evaluate(_FIELDS_JS, [sels, None, every])
-        if got == _NOT_CSS:
-            with _watched(k.page) as made:
-                raws = []
-                for sel in sels:
-                    raws.append(k.page.query_selector_all(sel))
-                    made.extend(raws[-1])
-                found = [[k._bind(h, left) for h in raw] for raw in raws]
-                got = k.page.evaluate(_FIELDS_JS, [sels, found, every])
+        got = k.page.evaluate(_FIELDS_JS, [sels, every])
         k._still_home(left)
-        if got == _MOVED:
-            raise Escalation("STALE_DETAIL", "the fields changed while they were read")
+        if got == _NOT_CSS:
+            raise Escalation("STALE_PAGE", "the fields cannot be read in one look")
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
         header = self._one_identity(got.pop()) if identity is not None else ""
@@ -9718,9 +9952,9 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         """One look at the list: its shown rows and the digest of what each
         one is (:data:`_ROWS_JS`), found, shown and read in one task: a row
         shown only once another went is never counted beside it. A
-        selector only Playwright parses is found by Playwright and read in
-        the next task, the page watched from before that query: any change
-        between them halts ``STALE_PAGE``.
+        selector only Playwright parses is matched in that task too
+        (:data:`_PW_QUERY_JS`); one no task can match halts ``STALE_PAGE``,
+        never found by a Playwright query apart from the read.
 
         With ``keep``, each row is its element, bound to the authorized
         origin, for the caller to press and then dispose of
@@ -9737,28 +9971,20 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         left = k._left_origin
         k._mark_closed_hidden()
 
-        def look(found: Any) -> tuple[Any, Any]:
-            if not keep:
-                return k.page.evaluate(_ROWS_JS, [selector, found, False]), None
-            got = k.page.evaluate_handle(_ROWS_JS, [selector, found, True])
+        got = None
+        if keep:
+            got = k.page.evaluate_handle(_ROWS_JS, [selector, True])
             try:
-                return [got.evaluate("g => g[0]"), None], got
+                rows = got.evaluate("g => g[0]")
             except BaseException:
                 _let_go([got])
                 raise
-
-        read, got = look(None)
-        if read[0] == _NOT_CSS:
-            _let_go([got])
-            got = None
-            with _watched(k.page) as made:
-                made.extend(k.page.query_selector_all(selector))
-                read, got = look([k._bind(h, left) for h in made])
-        rows = read[0]
+        else:
+            rows = k.page.evaluate(_ROWS_JS, [selector, False])[0]
         try:
             k._still_home(left)
-            if rows == _MOVED:
-                raise Escalation("STALE_PAGE", "the list changed while it was read")
+            if rows == _NOT_CSS:
+                raise Escalation("STALE_PAGE", "the list cannot be read in one look")
             if rows == _UNREADABLE:
                 raise Escalation(
                     "STALE_PAGE", "the list shows rows that cannot be read"

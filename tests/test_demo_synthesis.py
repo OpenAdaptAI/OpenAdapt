@@ -3407,18 +3407,6 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys(
     assert wrapped.last_receipt.outcome == "confirmed"
 
 
-def _selector_text(selector: str) -> list[str] | None:
-    """The one ask of a selector of one branch asking one thing
-    (:func:`_selector_says`), or None for one that asks nothing."""
-    from openadapt.demo_synthesis import _selector_says
-
-    says = _selector_says(selector)
-    if says is None:
-        return None
-    assert len(says) == 1 and len(says[0][1]) == 1, says
-    return says[0][1][0]
-
-
 @pytest.mark.parametrize(
     ("selector", "want"),
     [
@@ -3450,7 +3438,6 @@ def test_a_quoted_text_query_is_read_with_its_escapes_undone(
     from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
-    assert _selector_text(selector) == want
 
 
 @pytest.mark.parametrize(
@@ -3480,8 +3467,6 @@ def test_a_text_query_is_unquoted_whole_as_playwright_unquotes_it(
     from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
-    assert _selector_text(selector) == want
-    assert _selector_text(f"{selector} >> visible=true") == want
 
 
 @pytest.mark.parametrize(
@@ -3506,7 +3491,6 @@ def test_a_text_query_is_spaced_and_parsed_as_playwright_s_javascript_does(
     from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
-    assert _selector_text(selector) == want
 
 
 @pytest.mark.parametrize(
@@ -3529,41 +3513,36 @@ def test_a_text_query_s_body_is_kept_verbatim_as_playwright_keeps_it(
     from openadapt.demo_synthesis import _text_engine
 
     assert _text_engine(selector) == want
-    assert _selector_text(selector) == want
 
 
 @pytest.mark.parametrize(
-    ("selector", "parts", "bare", "says"),
+    ("selector", "parts", "bare"),
     [
         (
             'main >> text="A >> B"',
             [("css", "main"), ("text", '"A >> B"')],
             'main >> text="A >> B"',
-            ["runs", "A >> B", ""],
         ),
         (
             "#marker >> visible= true",
             [("css", "#marker"), ("visible", " true")],
             "#marker >> visible= true",
-            None,
         ),
         (
             "#marker >> visible=true",
             [("css", "#marker"), ("visible", "true")],
             "#marker ",
-            None,
         ),
         (
             'text= "A >> B"',
             [("text", ' "A'), ("css", 'B"')],
             'text= "A >> B"',
-            None,
         ),
     ],
     ids=["quoted-chain", "visible-space", "visible", "quote-inside-body"],
 )
 def test_a_selector_is_split_into_parts_as_playwright_splits_it(
-    selector: str, parts: list[tuple[str, str]], bare: str, says: list[str] | None
+    selector: str, parts: list[tuple[str, str]], bare: str
 ) -> None:
     # Codex R43: Playwright 1.61's parseSelectorString: a >> inside quotes
     # splits nothing, but a quote after a text= body has begun opens none;
@@ -3573,22 +3552,19 @@ def test_a_selector_is_split_into_parts_as_playwright_splits_it(
 
     assert [p[:2] for p in _selector_parts(selector)] == parts
     assert _visible_bare(selector) == bare
-    assert _selector_text(selector) == says
 
 
 @pytest.mark.parametrize(
-    ("selector", "parts", "says"),
+    ("selector", "parts"),
     [
-        ("*text=No rows", [("text", "No rows", True)], ["contains", "No rows", ""]),
+        ("*text=No rows", [("text", "No rows", True)]),
         (
             "main >> *css=p >> text=No rows",
             [("css", "main", False), ("css", "p", True), ("text", "No rows", False)],
-            ["contains", "No rows", ""],
         ),
         (
             "main >> text=No rows >> nth=0",
             [("css", "main", False), ("text", "No rows", False), ("nth", "0", False)],
-            ["contains", "No rows", ""],
         ),
         (
             'role=main >> text="No rows" >> nth=-1 >> visible=true',
@@ -3598,93 +3574,17 @@ def test_a_selector_is_split_into_parts_as_playwright_splits_it(
                 ("nth", "-1", False),
                 ("visible", "true", False),
             ],
-            ["runs", "No rows", ""],
         ),
     ],
     ids=["capture", "capture-mid", "nth", "nth-visible"],
 )
-def test_a_text_query_is_read_past_capture_and_trailing_filters(
-    selector: str, parts: list[tuple[str, str, bool]], says: list[str]
+def test_a_selector_s_capture_is_split_off_as_playwright_splits_it(
+    selector: str, parts: list[tuple[str, str, bool]]
 ) -> None:
-    # Codex R44: Playwright strips a capture "*" off an engine's name, and
-    # what a chain's matched element must say is its text query's, past
-    # the nth= and visible=true filters after it.
+    # Codex R44: Playwright strips a capture "*" off an engine's name.
     from openadapt.demo_synthesis import _selector_parts
 
     assert [(p[0], p[1], p[3]) for p in _selector_parts(selector)] == parts
-    assert _selector_text(selector) == says
-
-
-@pytest.mark.parametrize(
-    ("selector", "says"),
-    [
-        ("*text=No rows >> i", ["contains", "No rows", ""]),
-        ('*text="No rows" >> nth=0 >> i', ["runs", "No rows", ""]),
-        ('main >> *css=p >> text="No rows"', ["contains", "No rows", ""]),
-        ('main:has-text("No rows"):visible', ["contains", "No rows", ""]),
-        ('p:text-is("No rows") >> visible=true', ["runs", "No rows", ""]),
-        ('p:text-matches("^No", "i"):first-child', ["regex", "^No", "i"]),
-        ('main:has-text("a)b"):visible', ["contains", "a)b", ""]),
-        ('main:not(:has-text("Loading"))', None),
-        ('main:has-text("No rows") p', None),
-    ],
-    ids=[
-        "capture-child",
-        "capture-filtered",
-        "capture-ancestor",
-        "has-text-then-visible",
-        "text-is",
-        "text-matches-mid",
-        "paren-in-quotes",
-        "inside-not",
-        "ancestor-compound",
-    ],
-)
-def test_a_captured_part_or_a_css_text_pseudo_class_is_what_is_asked(
-    selector: str, says: list[str] | None
-) -> None:
-    # Codex R45: Playwright returns a capture's element ("*text=No rows >>
-    # i" is the main holding "No rows"), and a CSS part's :has-text,
-    # :text, :text-is or :text-matches asks its text wherever it stands in
-    # the compound selector it returns, never inside another function or
-    # of an ancestor compound.
-    assert _selector_text(selector) == says
-
-
-@pytest.mark.parametrize(
-    ("selector", "says"),
-    [
-        (
-            'main:has-text("Loading"):has-text("No rows")',
-            [[None, [["contains", "Loading", ""], ["contains", "No rows", ""]]]],
-        ),
-        (
-            'main:has-text("No rows"), .missing',
-            [["main", [["contains", "No rows", ""]]], [".missing", []]],
-        ),
-        (
-            'main:has-text("No rows") , p:text-is("Empty")',
-            [
-                ["main", [["contains", "No rows", ""]]],
-                ["p", [["runs", "Empty", ""]]],
-            ],
-        ),
-        ('main:text-is("No rows")', [[None, [["runs", "No rows", ""]]]]),
-        ('main:has-text("a, b") p, .x', None),
-    ],
-    ids=["two-has-text", "comma-branch", "spaced-comma", "text-is-runs", "none"],
-)
-def test_every_text_pseudo_class_of_each_branch_is_asked(
-    selector: str, says: list[list[object]] | None
-) -> None:
-    # Codex R46: the second :has-text of a compound was dropped, and a comma
-    # cleared the first: each comma branch keeps every text pseudo-class of
-    # its last compound, all asked, with the branch (text pseudo-classes
-    # taken out) to tell which one an element matches. :text-is holds for a
-    # run of text right in the element, as Playwright matches it.
-    from openadapt.demo_synthesis import _selector_says
-
-    assert _selector_says(selector) == says
 
 
 @pytest.mark.parametrize(
@@ -3704,31 +3604,27 @@ def test_a_nested_text_ask_in_any_case_or_engine_is_never_read(selector: str) ->
     # refusal, which looked for lowercase names and the css engine alone.
     # Playwright reads pseudo-classes in any case, escaped or not, and
     # css:light as CSS: so is each read here, and none is held.
-    from openadapt.demo_synthesis import _css_marker_branches, _text_steps
+    from openadapt.demo_synthesis import _css_marker_branches
 
-    assert _text_steps(selector) is None
     assert _css_marker_branches(selector) is None
 
 
 @pytest.mark.parametrize(
     ("selector", "says"),
     [
-        ('main:HAS-TEXT("No rows")', [[None, [["contains", "No rows", ""]]]]),
-        ('main:Text-Is("No rows")', [[None, [["runs", "No rows", ""]]]]),
-        ('css:light=main:text-is("No rows")', [[None, [["runs", "No rows", ""]]]]),
+        ('main:HAS-TEXT("No rows")', [["main", [["contains", "No rows", ""]]]]),
+        ('main:Text-Is("No rows")', [["main", [["runs", "No rows", ""]]]]),
     ],
-    ids=["upper-has-text", "mixed-text-is", "css-light"],
+    ids=["upper-has-text", "mixed-text-is"],
 )
 def test_a_text_pseudo_class_is_asked_in_any_case_or_light_engine(
     selector: str, says: list[list[object]]
 ) -> None:
-    # Codex R49: the same ask in another case, or under css:light, is the
-    # same ask: its paint is checked as the lowercase css one's is.
-    from openadapt.demo_synthesis import _selector_says, _text_steps
+    # Codex R49: the same ask in another case is the same ask: its paint
+    # is checked as the lowercase one's is.
+    from openadapt.demo_synthesis import _css_marker_branches
 
-    assert _selector_says(selector) == says
-    steps = _text_steps(selector)
-    assert steps is not None and [s for _p, s in steps] == [says]
+    assert _css_marker_branches(selector) == says
 
 
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
