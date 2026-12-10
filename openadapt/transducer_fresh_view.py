@@ -34,6 +34,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from openadapt.transducer_fields import (
+    FIELD_BARRIER,
     current_fields,
     mask_uris_but,
     shows_whole_uri,
@@ -431,7 +432,11 @@ def evaluate_reopened_record(
         keyed,
         lambda v, p: _norm_value(_squash(v)) == _norm_value(_squash(p)),
     )
-    if not saved or not all(has_whole_token(p, shown) for p in pins):
+    # A pin holding the barrier between fields' values (``\x00``) is never
+    # read off it: shown nowhere.
+    if not saved or not all(
+        FIELD_BARRIER not in p and has_whole_token(p, shown) for p in pins
+    ):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))
     required = [o for o in obligations if o.required]

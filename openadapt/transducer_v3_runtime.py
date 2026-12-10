@@ -48,6 +48,7 @@ from openadapt.transducer_fields import (
     _PAREN_FILL,
     _VALUE,
     COMBINING_MARKS,
+    FIELD_BARRIER,
     TAB_FIELD,
     _field_spans,
     _json_line,
@@ -1160,8 +1161,9 @@ _Shown = str | _RestoredDigest
 class LoggedDigest(str):
     """A salt or salted digest the WAL logs (:meth:`TransducerV3Hooks.
     record_markers`, :meth:`TransducerV3Hooks.contradiction_markers`):
-    random or SHA-256 hex, holding nothing a screen showed nor any secret,
-    so a vault never redacts it (:meth:`~openadapt.simplex_transducer.
+    random or SHA-256 hex, or the runtime's own text place (:data:`_TEXT`),
+    holding nothing a screen showed nor any secret, so a vault never
+    redacts it (:meth:`~openadapt.simplex_transducer.
     OpaqueCredentialVault.redact`): a restart reads back the very digests
     the running process compares, whatever a secret holds (``0``)."""
 
@@ -1757,12 +1759,21 @@ def _pins_in(text: str, pins: Mapping[str, str]) -> tuple[frozenset[str], bool]:
         pin = _norm_text(value)
         label = _norm_text(str(key).replace("_", " "))
         url = url_key(str(value))
+        # What parts two fields' values (:data:`~openadapt.transducer_fields.
+        # FIELD_BARRIER`) is the reader's, never text a screen shows: a pin
+        # holding it (``\x00``) shows nowhere, never read off the barrier
+        # between ``Mode: Active`` and ``Zone: Copper7``.
+        barred = FIELD_BARRIER in str(value)
         if url:
             # A URL pin stands alone, its path, query and fragment in their
             # own case (``https://a.test/Case`` is not ``https://a.test/case``,
             # nor inside ``?next=https://a.test/Case``), wherever its label
             # shows it too.
-            if urls_shown(str(value), values) and shows_whole_uri(value, values):
+            if (
+                not barred
+                and urls_shown(str(value), values)
+                and shows_whole_uri(value, values)
+            ):
                 shown.add(key)
             if label and any(
                 url_key(v) != url or not shows_whole_uri(str(value), v)
@@ -1793,7 +1804,9 @@ def _pins_in(text: str, pins: Mapping[str, str]) -> tuple[frozenset[str], bool]:
         else:
             raw = mask_uris(values)
             flat, lined = _norm_text(raw), None
-        whole = _whole_token(pin, flat, uris=bool(uri_spans(value)), lined=lined)
+        whole = not barred and _whole_token(
+            pin, flat, uris=bool(uri_spans(value)), lined=lined
+        )
         # A unit in the case it was pinned in, read whole on the text as
         # shown, never folded (``5 mW`` is no ``5 MW``), as the reopened
         # check reads one (:func:`~openadapt.transducer_quantity.
@@ -1942,6 +1955,8 @@ def _verbatim_in(w: SavedWrite, text: str) -> bool:
     """``w``'s value shows in ``text`` (its current fields: :func:`_reading`)
     where no field of its own does: whole, never under a field naming its
     own (:func:`_read_back_in`)."""
+    if FIELD_BARRIER in w.value:
+        return False  # the reader's own barrier, never a value shown
     value = _norm_text(w.value)
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
@@ -2364,9 +2379,15 @@ class _Index:
         in turn, leap once each, never along every row the shared ``ref``
         allows before it. Each key's values are read once, those no
         candidate shows dropped (``ID`` of ``A`` beside many absent ones),
-        so a leap reads only the values that may meet one."""
+        so a leap reads only the values that may meet one, each from where
+        it last stood (:class:`_Cursor`), never all of them again for each
+        leap: many query values each on one row beside a shared key they
+        part from read each row once."""
         present = {
             k: [x for x in ids[k] if x in self.by[k]] for k in ids if k in self.by
+        }
+        cursors = {
+            k: _Cursor([self.by[k][x] for x in values]) for k, values in present.items()
         }
         keys = sorted(
             present,
@@ -2382,7 +2403,7 @@ class _Index:
         agreed = 0  # how many keys in a row allow ``at``
         j = 0
         while True:
-            got = self._allowed(keys[j], present[keys[j]], at)
+            got = self._allowed(keys[j], cursors[keys[j]], at)
             if got is None:
                 return False
             if got != at:
@@ -2392,19 +2413,13 @@ class _Index:
                 return True
             j = (j + 1) % len(keys)
 
-    def _allowed(self, k: str, values: Sequence[str], at: int) -> int | None:
+    def _allowed(self, k: str, held: _Cursor, at: int) -> int | None:
         """The first place at or after ``at`` key ``k`` allows for a record
-        showing ``values`` of it (:meth:`meets_any`): one holding one of
-        them, or none of ``k`` (:meth:`missing`), each found by a binary
-        search of its places, ``None`` when none is."""
-        best: int | None = None
-        by = self.by[k]
-        for x in values:
-            places = by.get(x)
-            if places:
-                i = bisect.bisect_left(places, at)
-                if i < len(places) and (best is None or places[i] < best):
-                    best = places[i]
+        showing the values ``held`` reads of it (:meth:`meets_any`): one
+        holding one of them (:meth:`_Cursor.first`), or none of ``k``
+        (:meth:`missing`), found by a binary search, ``None`` when none
+        is."""
+        best = held.first(at)
         runs = self.runs[k]
         # The run of those showing ``k`` holding ``at``, if any: the first
         # place none of them holds is where it ends.
@@ -2458,6 +2473,32 @@ class _Index:
             if i != last:
                 last = i
                 yield self.view[i]
+
+
+class _Cursor:
+    """The places of a record's values of one key (:meth:`_Index.meets_any`),
+    each value's own sorted list, read in order as the place asked for only
+    grows: the first place at or after it holding any of them, each list
+    searched from where it last stood and only when the place passes it, so
+    a look-up whose leaps pass many values, each on one row, reads each
+    once, never every value again for each leap."""
+
+    def __init__(self, lists: list[list[int]]) -> None:
+        self.lists = lists
+        self.heap = [(places[0], i, 0) for i, places in enumerate(lists) if places]
+        heapq.heapify(self.heap)
+
+    def first(self, at: int) -> int | None:
+        """The first place at or after ``at`` any list holds, ``None`` when
+        none does; ``at`` never less than the last asked for."""
+        heap = self.heap
+        while heap and heap[0][0] < at:
+            _p, i, pos = heapq.heappop(heap)
+            places = self.lists[i]
+            pos = bisect.bisect_left(places, at, pos + 1)
+            if pos < len(places):
+                heapq.heappush(heap, (places[pos], i, pos))
+        return heap[0][0] if heap else None
 
 
 class _Views:
@@ -5347,8 +5388,12 @@ class TransducerV3Hooks:
         values, whole = listed("contradicted_values", value)
         # A value at a place no field names (``["", ""]`` for ``Mode``) stood
         # against a write, which is not known: every write contradicted,
-        # never the value dropped.
-        at_fields = {located(m) for m in places}
+        # never the value dropped. Each place as it was validated (``"
+        # #form "`` as ``#form``, ``Mode`` as ``mode``), and once, however
+        # many times it is logged: what is restored is what was checked,
+        # never a spelling no write's container is, and no place restores
+        # its values again for each copy of it.
+        at_fields = dict.fromkeys(located(m) for m in places)
         if not whole or any(located(m) not in at_fields for m in values):
             broken = True
             values = []
@@ -5364,9 +5409,9 @@ class TransducerV3Hooks:
             marker = _RestoredDigest(m[2] if named else "")
             digests.setdefault(at, []).append((marker, views[m[3]]))
         ep.reopened_fields = [
-            (m[0], m[1], v, view)
-            for m in places
-            for v, view in digests.get(located(m), [(_RestoredDigest(), 0)])
+            (label, place, v, view)
+            for label, place in at_fields
+            for v, view in digests.get((label, place), [(_RestoredDigest(), 0)])
         ]
         # An older WAL logged what the record showed, values and all
         # (``reopened_fields``): what it holds still stands, judged here as a
@@ -6633,13 +6678,22 @@ class TransducerV3Hooks:
             for at, shown in self._contradicting_shown(ob, ep).items():
                 if at != ("", ""):
                     fields.setdefault(at, set()).update(shown)
+
+        def logged(place: str) -> str:
+            # The text's own place is the runtime's marker, no screen's:
+            # never redacted (``\x00text`` beside a vault holding ``text``),
+            # so a restart reads it back as the running process wrote it.
+            return LoggedDigest(place) if place == _TEXT else place
+
         return {
             "contradicted_writes": [
                 [w.commit_index, w.field_key, w.dom_id, w.selector, w.container]
                 for w in ep.writes
                 if w.contradicted and w.in_form and not w.superseded
             ],
-            "contradicted_fields": sorted([label, place] for label, place in fields),
+            "contradicted_fields": sorted(
+                [label, logged(place)] for label, place in fields
+            ),
             # Each value shown there as a salted digest, with its view: a
             # restart tells two values that differed (a control's ``Pending``
             # beside the text's ``Inactive``) apart, as the running process
@@ -6647,7 +6701,7 @@ class TransducerV3Hooks:
             "contradicted_values": sorted(
                 [
                     label,
-                    place,
+                    logged(place),
                     LoggedDigest(_echo_digest(ep, label, place, v, view)),
                     view,
                 ]

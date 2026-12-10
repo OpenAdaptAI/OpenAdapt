@@ -1825,13 +1825,18 @@ def diff_readback_against_obligations(
         # labels alone read against them: a label proves when it is shown
         # and contradicted on none, so many records beside many shared
         # labels, each under a heading of its own, are judged in time linear
-        # in them, the labels of a part every record shares read once.
+        # in them, the labels of a part every record shares read once. A
+        # label folds alike in any order, so the parts run from the one
+        # showing most labels down: a shared envelope of many labels is
+        # folded first, once, whatever its place among a record's parts,
+        # never again under each sibling group read before it.
+        shares = [g if isinstance(g, dict) else {} for g in got[:-1]]
+        order = sorted(range(len(shares)), key=lambda i: -len(shares[i]))
         fold: _Fold | None = None
-        for i in range(len(parts) - 1):
-            key = (id(o), *(id(p) for p in parts[: i + 1]))
+        for at, i in enumerate(order):
+            key = (id(o), *(id(parts[j]) for j in order[: at + 1]))
             if key not in folded:
-                g = got[i]
-                folded[key] = _Fold(fold, g if isinstance(g, dict) else {})
+                folded[key] = _Fold(fold, shares[i])
             fold = folded[key]
         mine = got[-1] if isinstance(got[-1], dict) else {}
         if fold is None:
