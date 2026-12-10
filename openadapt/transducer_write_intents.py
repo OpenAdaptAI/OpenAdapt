@@ -78,14 +78,16 @@ _DETERMINERS = (
 #: label the same command goes on to: told by its shape, in its own case, as
 #: a verb is written mid-sentence. An action verb in lowercase (``read the
 #: Sync field``, ``read Sync box``, ``compare the Sync field``), one in any
-#: case before a determiner (``Read the Sync field``, ``Open the Orders
-#: box``), or any lowercase word before one (``inspect the Sync box``);
-#: never a label in its own capitals (``Read Receipts box``, ``Open Orders
-#: box``). A verb is a word of its own, a space after it: one a hyphen joins
-#: to the next is a modifier (``read-only mode box``, ``check-in box``).
+#: case before a word in lowercase, as a verb's object starts (``Read the
+#: Sync field``, ``Read one Sync field``, ``Read more than one Sync field``,
+#: ``Open only the Sync box``) or a determiner in any case, or any lowercase
+#: word before one (``inspect the Sync box``); never a label in its own
+#: capitals (``Read Receipts box``, ``Open Orders box``). A verb is a word
+#: of its own, a space after it: one a hyphen joins to the next is a
+#: modifier (``read-only mode box``, ``check-in box``).
 _OTHER_VERB_CLAUSE = (
     rf"(?-i:(?:{_ACTION_VERBS}|compare)(?=\s)"
-    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+{_DETERMINERS}\b"
+    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+(?:[a-z]|{_DETERMINERS}\b)"
     rf"|(?!{_DETERMINERS}\b)[a-z]+[^\S\n]+{_DETERMINERS}\b)"
 )
 #: ``check`` as a verb: never the first word of the noun ``check box``.

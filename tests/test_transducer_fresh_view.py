@@ -16066,3 +16066,160 @@ def test_r66_a_possessive_lookahead_reads_adjacent_symbols_and_words(
     row = f"'Board Settings' {label}: {uri}"
     assert _shows_pins(row, {"record": uri})
     assert value_in_confirmed_writes(uri, [row])
+
+
+@pytest.mark.parametrize(
+    "split",
+    [
+        '{"Request ID":"R01","a":{"ID":"A01","Ref":"Beta"},"b":{"ID":"B02","Dose":"5"}}',
+        '{"Ref":"Beta"}\n{"Name":"Other","Dose":"5"}',
+    ],
+)
+def test_r67_every_json_object_line_and_sibling_object_is_its_own_record(
+    split: str,
+) -> None:
+    from openadapt.transducer_fields import json_records
+
+    assert len(json_records(split)) == 2
+    for alone in json_records(split):
+        assert len(json_records(alone)) == 1
+    assert _r66_rejected(split)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "text"),
+    [
+        (
+            "Set Dose to '5' and set Mode to 'Ready'. Save it.",
+            '{"ID":"A01","Dose":"5"}\n{"ID":"B02","Mode":"Ready"}',
+        ),
+        (
+            "Open the record with Ref 'Beta' and set Dose to '5' and set Mode to"
+            " 'Ready'. Save it.",
+            '{"ID":"A01","Ref":"Beta","Dose":"5"}\n'
+            '{"ID":"B02","Ref":"Beta","Mode":"Ready"}',
+        ),
+    ],
+)
+def test_r67_one_json_record_satisfies_every_obligation(prompt: str, text: str) -> None:
+    obs = compile_write_obligations(prompt)
+    assert not _r44_ok(obs, text)
+    whole = text.replace('"}\n{"ID":"B02"', '","Mode":"Ready"}\n{"ID":"B02"')
+    assert _r44_ok(compile_write_obligations(prompt), whole)
+
+
+def test_r67_field_removal_keeps_a_top_level_json_array_whole() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _read_back_in,
+        _without_fields_naming,
+    )
+
+    w = SavedWrite("input|number", "RefToken42", 1, confirmed=True)
+    text = '[{"Other number":"4","Note":"RefToken42"}]'
+    assert not _read_back_in(w, text)
+    assert _without_fields_naming(text, "number") == '[{"Note": "RefToken42"}]'
+
+
+def test_r67_a_caption_after_a_json_value_is_a_line_of_its_own() -> None:
+    from openadapt.transducer_fields import split_lines
+
+    text = '[\n{"Ref":"Beta","Dose":"5"}\n] (1 result)'
+    assert split_lines(text) == ['[\n{"Ref":"Beta","Dose":"5"}\n]', " (1 result)"]
+    assert _r66_rejected(text)
+    assert _r66_verified('{"Ref":"Beta","Dose":"5"} (1 result)')
+
+
+def test_r67_an_array_element_stands_against_a_reopened_control() -> None:
+    tr, state = _reopen_run(
+        {"ref": "Beta"}, [("5", 'Ref: Beta\n[{"Dose":"9"}]')], R66_PROMPT
+    )
+    assert _claim(tr, state) != "VERIFIED"
+    tr, state = _reopen_run(
+        {"ref": "Beta"}, [("5", 'Ref: Beta\n[{"Dose":"5"}]')], R66_PROMPT
+    )
+    assert _claim(tr, state) == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Dose: 5\nHistory\nAudit log\n{"Ref":"Beta"}',
+        'Dose: 5\nHistory\nAudit log:\n{"Ref":"Beta"}',
+        'Dose: 5\nHistory:\nAudit log\nChange log\n{"Ref":"Beta"}',
+    ],
+)
+def test_r67_stacked_bare_history_headings_keep_history_pending(text: str) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    assert not _shows_pins(text, {"ref": "Beta"})
+    assert _r66_rejected(text)
+
+
+def _r67_balance_run(name: str) -> tuple[SimplexTransducer, Any]:
+    plan = {"fields": [{"selector": "#b", "name": "Previous Balance", "value": "5"}],
+            "submit_selector": "#save", "submit_dom_id": ""}  # fmt: skip
+    commit = {"type": "fill_form", "is_commit": True, "raw_action": {"form_plan": plan}}
+    tr = SimplexTransducer(
+        _Agent([commit] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    save = {"selector": "#save", "tag": "button", "text": "Save", "id": "save"}
+    tr.act(_screen(_input("#b", "Previous Balance", ""), save), _task(name))
+    return tr, tr.get_state("r", name)
+
+
+@pytest.mark.parametrize(
+    ("text", "contradicted"),
+    [
+        ("Name: Delta Co\nPrevious Balance:\n  9", True),
+        ("Name: Delta Co\nPrevious Entry:\n  Previous Balance: 9", False),
+    ],
+)
+def test_r67_mark_read_back_keeps_the_write_named_by_a_history_label(
+    text: str, contradicted: bool
+) -> None:
+    tr, state = _r67_balance_run(f"r67-balance-{contradicted}")
+    tr._v3.mark_read_back(state, "Name: Delta Co\nPrevious Balance: 5")
+    (w,) = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert w.read_back and not w.contradicted
+    tr._v3.mark_read_back(state, text)
+    assert w.contradicted is contradicted
+    assert w.read_back is not contradicted
+
+
+def test_r67_possessive_lookahead_is_linear_on_prose() -> None:
+    import time
+
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    prose = "'See users' configuration instructions at urn:demo:X'"
+    start = time.perf_counter()
+    value_in_confirmed_writes("urn:demo:X'", [prose])
+    assert time.perf_counter() - start < 0.05
+    longer = "'See users' " + "configuration " * 40 + "at urn:demo:X'"
+    start = time.perf_counter()
+    value_in_confirmed_writes("urn:demo:X'", [longer])
+    assert time.perf_counter() - start < 0.05
+
+
+@pytest.mark.parametrize(
+    "clause",
+    ["Read one Sync field", "Read more than one Sync field", "Open only the Sync box"],
+)
+def test_r67_an_action_verb_before_a_lowercase_word_starts_a_clause(
+    clause: str,
+) -> None:
+    assert _r58_writes(f"Check the Alerts box and {clause}.") == [("Alerts", "1")]
+    assert ("Read Receipts", "1") in _r58_writes(
+        "Check the Alerts box and Read Receipts box."
+    )
+
+
+@pytest.mark.parametrize("label", ["€Amount", "#Units", "Note"])
+def test_r67_field_removal_stops_at_any_field_field_match_reads(label: str) -> None:
+    from openadapt.transducer_v3_runtime import _without_fields_naming
+
+    kept = _without_fields_naming(f"Other number:\n{label}\tRefToken42", "number")
+    assert f"{label}\tRefToken42" in kept

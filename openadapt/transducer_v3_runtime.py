@@ -33,18 +33,17 @@ from openadapt.transducer_dual_egress import EgressDecision
 from openadapt.transducer_fields import (
     _FIELD_START,
     _IN_LABEL,
-    _LABEL_AHEAD,
     _LABEL_HEAD,
     _LABEL_SEP,
     _LIST_MARK,
     _PAREN_FILL,
-    _TAB_AHEAD,
     _VALUE,
     COMBINING_MARKS,
     TAB_FIELD,
     _field_spans,
     _json_line,
-    _json_pairs,
+    _json_text,
+    _json_whole,
     _Pairs,
     current_fields,
     element_fields_against,
@@ -58,6 +57,7 @@ from openadapt.transducer_fields import (
     mask_uris_but,
     on_record,
     shows_whole_uri,
+    starts_field,
     unquoted_label,
     uri_spans,
     uris_of,
@@ -685,7 +685,11 @@ _COLON_LABEL_REST = re.compile(
 
 
 def _field_entries(
-    text: str, label: str, bare: bool = True, nested: bool = False
+    text: str,
+    label: str,
+    bare: bool = True,
+    nested: bool = False,
+    control: bool = False,
 ) -> list[tuple[str, str]]:
     """``(label as shown, value)`` of every field ``text`` shows under
     ``label`` at the start of a line or field (``Name: Delta Co``), the case
@@ -705,7 +709,8 @@ def _field_entries(
     shows ``Name``: :func:`~openadapt.transducer_fields.
     json_nested_fields`), so a pinned field shown there with another value
     names another record; one inside an array's element only where the
-    record shows the field too, never alone."""
+    record shows the field too, in the text or, with ``control``, in its own
+    reopened control, never alone."""
     want = label_key(label.strip().rstrip(":="))
     if not want:
         return []
@@ -762,8 +767,9 @@ def _field_entries(
             out += _part_entries(part, want, rest, rows[n + 1 :], bare, lead)
     # One inside an array's element is another record's: it stands against
     # the record's own field, never in for one (:func:`~openadapt.
-    # transducer_fields.element_fields_against`).
-    return element_fields_against(out, elements)
+    # transducer_fields.element_fields_against`), a reopened control of it
+    # (``control``) its field too.
+    return element_fields_against(out, elements, [label] if control else [])
 
 
 def _part_entries(
@@ -1012,7 +1018,11 @@ def _same_unit(shown: str, label: str) -> bool:
 
 
 def _contradicts(
-    text: str, label: str, value: str, siblings: Collection[str] = ()
+    text: str,
+    label: str,
+    value: str,
+    siblings: Collection[str] = (),
+    control: bool = False,
 ) -> bool:
     """``text`` shows the field ``label``, and a value it shows there is not
     the whole ``value`` (:func:`_value_is`): an explicitly empty field
@@ -1020,13 +1030,16 @@ def _contradicts(
     history, and ``Dose: 50`` beside ``Dose: 5`` is another value. A field
     shown under a saved sibling's exact label (``siblings``,
     :func:`_sibling_labels`: ``Weight (Mg)`` beside this ``Weight (mg)``)
-    is that sibling's, never this one's, as on a reopened form."""
-    own = _own_entries(text, label, siblings)
+    is that sibling's, never this one's, as on a reopened form. With
+    ``control``, its own reopened control shows the field: an array's
+    element showing it with another value stands against it too
+    (``[{"Dose": "9"}]``: :func:`_field_entries`)."""
+    own = _own_entries(text, label, siblings, control)
     return bool(own) and not _all_are(own, value, label)
 
 
 def _own_entries(
-    text: str, label: str, siblings: Collection[str] = ()
+    text: str, label: str, siblings: Collection[str] = (), control: bool = False
 ) -> list[tuple[str, str]]:
     """The fields ``text`` shows under ``label`` (:func:`_field_entries`)
     but those shown under a saved unit-case sibling's exact label
@@ -1035,7 +1048,8 @@ def _own_entries(
     record as it is now is read (:func:`_record_now`), a key nested inside
     a JSON object's value too (``{"Record": {"Dose": "50"}}``), as the
     obligation matcher reads a written field."""
-    own = _field_entries(_record_now(text, label), label, nested=True) if label else []
+    now = _record_now(text, label)
+    own = _field_entries(now, label, nested=True, control=control) if label else []
     return [e for e in own if _unit_label(e[0]) not in siblings]
 
 
@@ -1440,17 +1454,19 @@ def _without_fields_naming(text: str, label: str) -> str:
     # character alike (``Previous Ca\u0302\u0301p`` holds ``C\u1ea5p``).
     want = label_key(label)
     holds = re.compile(rf"(?<![^\W_]){re.escape(want)}(?![^\W_]|[{COMBINING_MARKS}])")
-    # A JSON object on its line is read as JSON first, each key holding the
-    # label dropped from it at any depth, value and all, and the object
-    # written again whole (``{"Note": {"RefToken42": "x", "Other number":
-    # "x"}}`` keeps ``RefToken42``'s key): never sliced as text, nor read
-    # for a field after.
+    # A JSON object or array on its line is read as JSON first, each key
+    # holding the label dropped from it at any depth, value and all, and the
+    # value written again whole (``{"Note": {"RefToken42": "x", "Other
+    # number": "x"}}`` keeps ``RefToken42``'s key, ``[{"Other number": "4",
+    # "Note": "x"}]`` its ``Note``): never sliced as text, nor read for a
+    # field after.
     rows, json_rows = [], []
     for row in str(text).split("\n"):
-        pairs = _json_pairs(row) if want else None
-        if pairs is not None:
-            kept = _without_keys_holding(pairs, holds)
-            row = _json_line(kept) if kept != pairs else row
+        value = _json_whole(row) if want else None
+        if value is not None:
+            kept = _without_keys_holding(value, holds)
+            if kept != value:
+                row = _json_line(kept) if isinstance(kept, _Pairs) else _json_text(kept)
             at = sum(len(r) + 1 for r in rows)
             json_rows.append((at, at + len(row)))
         rows.append(row)
@@ -1467,20 +1483,22 @@ def _without_fields_naming(text: str, label: str) -> str:
         rf"{_FIELD_START}[^\S\n]*([^\n\r|;,:=\t]*?)(?:[^\S\n]*[:=]|\t){_VALUE}",
         re.I,
     )
-    # Another field on a line of its own, a ``Label:`` or a ``Label<tab>``
-    # alike (``Note\tRefToken42``): never a value line of the one above.
-    starts = rf"(?!{_LABEL_AHEAD}|{_TAB_AHEAD})"
     # A value line below a history label alone on its line: up to a blank
     # line or another field.
-    below = re.compile(rf"[^\S\n]*[\n\r]{starts}[^\S\n]*\S[^\n\r]*", re.I)
+    below = re.compile(r"[^\S\n]*[\n\r](?P<line>[^\S\n]*\S[^\n\r]*)")
     # A label with no value: its value is the next non-empty line.
-    first = re.compile(rf"(?:[^\S\n]*[\n\r])+{starts}[^\S\n]*\S[^\n\r]*", re.I)
+    first = re.compile(r"(?:[^\S\n]*[\n\r])+(?P<line>[^\S\n]*\S[^\n\r]*)")
 
     def json_free(more: re.Match[str] | None) -> TypeGuard[re.Match[str]]:
-        # A value line found, crossing no JSON object on its own line: that
-        # is a record of its own, read as JSON above.
-        return more is not None and not any(
-            more.start() < b and a < more.end() for a, b in json_rows
+        # A value line found, crossing no JSON value on its own line (a
+        # record of its own, read as JSON above), nor another field on a
+        # line of its own, as every reader tells one (:func:`~openadapt.
+        # transducer_fields.starts_field`: ``Note\tRefToken42``,
+        # ``\u20acAmount\tRefToken42``): never a value line of the one above.
+        return (
+            more is not None
+            and not starts_field(more["line"])
+            and not any(more.start() < b and a < more.end() for a, b in json_rows)
         )
 
     out, at, pos = [], 0, 0
@@ -1508,23 +1526,20 @@ def _without_fields_naming(text: str, label: str) -> str:
     return "".join(out) + text[at:]
 
 
-def _without_keys_holding(pairs: _Pairs, holds: re.Pattern[str]) -> _Pairs:
-    """``pairs``, a JSON object's, without any key at any depth whose label
-    ``holds`` matches as labels compare (:func:`~openadapt.
-    transducer_fields.label_key`), value and all."""
-
-    def kept(value: object) -> object:
-        if isinstance(value, _Pairs):
-            return _without_keys_holding(value, holds)
-        if isinstance(value, list):
-            return [kept(v) for v in value]
-        return value
-
-    return _Pairs(
-        (k, kept(v))
-        for k, v in pairs
-        if not holds.search(label_key(unquoted_label(str(k))))
-    )
+def _without_keys_holding(value: object, holds: re.Pattern[str]) -> object:
+    """``value``, a JSON value (an object's pairs, an array or a scalar),
+    without any key at any depth whose label ``holds`` matches as labels
+    compare (:func:`~openadapt.transducer_fields.label_key`), value and
+    all, inside an array's elements too."""
+    if isinstance(value, _Pairs):
+        return _Pairs(
+            (k, _without_keys_holding(v, holds))
+            for k, v in value
+            if not holds.search(label_key(unquoted_label(str(k))))
+        )
+    if isinstance(value, list):
+        return [_without_keys_holding(v, holds) for v in value]
+    return value
 
 
 #: Where :attr:`V3EpisodeState.plan_labels` keeps a plan field's name by its
@@ -4265,10 +4280,11 @@ class TransducerV3Hooks:
                 # The value as saved, its case kept (``5 Mg``), never what a
                 # history header shows (:func:`current_fields`).
                 or _contradicts(
-                    current,
+                    raw_text,
                     _unit_source(w),
                     _squash(w.value),
                     siblings,
+                    control=bool(shown),
                 )
             ):
                 # Its own control, reopened, shows another value, or the
@@ -4281,7 +4297,7 @@ class TransducerV3Hooks:
             elif (
                 # Its own field, never only a sibling's (``Weight (Mg): 5``
                 # for this ``Weight (mg)``): :func:`_own_entries`.
-                (shown or _own_entries(current, label, siblings))
+                (shown or _own_entries(raw_text, label, siblings))
                 and not refused
                 and self.owner._scope_names(state, back, w.commit_index)
             ):
@@ -4499,14 +4515,17 @@ class TransducerV3Hooks:
                 continue  # a draft in a form not saved stands for nothing
             scoped = commit_ids is None or w.commit_index in commit_ids
             siblings = _sibling_labels(w, ep.writes)
-            if _contradicts(current, _unit_source(w), w.value, siblings):
+            # Each write's own field read on the read-back as shown, its own
+            # label never a history heading (``Previous Balance:`` then ``
+            # 9``: :func:`_record_now`), as :func:`_read_back_in` reads it.
+            if _contradicts(readback_text, _unit_source(w), w.value, siblings):
                 # The record shows its own field with another value (``Notes:
                 # Rejected``): that is saved now, whatever scope the read-back
                 # names and whatever an earlier screen confirmed.
                 w.confirmed = w.read_back = False
                 w.contradicted = True
             elif w.contradicted and not (
-                scoped and _read_back_own(w, current, siblings)
+                scoped and _read_back_own(w, readback_text, siblings)
             ):
                 # Only its own field showing it again clears what its own
                 # field showed; a value elsewhere on the page never does.

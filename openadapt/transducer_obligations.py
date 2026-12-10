@@ -44,11 +44,11 @@ from openadapt.transducer_fields import (
     json_field_leaves,
     json_fields,
     json_nested_fields,
+    json_records,
     label_fold,
     label_key,
     mask_uris,
     names_a_field,
-    on_record,
     quoted_empty,
     shows_whole_uri,
     split_lines,
@@ -1297,8 +1297,7 @@ def _shows_identity(want: str, value: str) -> bool:
 
 
 #: Words a label names a record's identity with (``Ref``, ``Record ID``,
-#: ``URN``), the one set a JSON record is told by (:func:`~openadapt.
-#: transducer_fields.on_record`).
+#: ``URN``).
 _IDENTITY_WORDS = IDENTITY_WORDS
 
 
@@ -1584,22 +1583,23 @@ def diff_readback_against_obligations(
     missing: list[CompiledFieldObligation] = []
     writes = [*obligations, *written]
     text = readback_text or ""
-    # Of two JSON records or more, only those showing the record's identity
-    # prove any other value: a field of another record never does (``{"ID":
-    # "A01", "Ref": "Beta"}`` then ``{"ID": "B02", "Dose": "5"}``), while
-    # what any record shows still stands against it (:func:`~openadapt.
-    # transducer_fields.on_record`).
+    # Of two JSON records or more (:func:`~openadapt.transducer_fields.
+    # json_records`), one alone, with the text no record holds, shows every
+    # value: the identity and each write, never one record's write and
+    # another's (``{"ID": "A01", "Dose": "5"}`` then ``{"ID": "B02", "Mode":
+    # "Ready"}``), while what any record shows still stands against it.
     identities = [o for o in required if o.kind == "record_identity"]
-    own = (
-        on_record(text, lambda t: all(_value_in_text(o, t, writes) for o in identities))
-        if identities
-        else text
-    )
+
+    def shown(record: str) -> tuple[bool, int]:
+        return all(_value_in_text(o, record, writes) for o in identities), sum(
+            _value_in_text(o, record, writes) for o in required
+        )
+
+    records = json_records(text)
+    own = max(records, key=shown) if len(records) > 1 else text
     for ob in required:
         if _value_in_text(ob, text, writes) and (
-            ob.kind == "record_identity"
-            or own == text
-            or _value_in_text(ob, own, writes)
+            own == text or _value_in_text(ob, own, writes)
         ):
             ob.status = ObligationStatus.VERIFIED
             ob.observed_value = ob.expected_value
