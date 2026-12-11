@@ -10,11 +10,17 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from openadapt_flow import win32_files
 from openadapt_flow.binary_open import open_binary
 
 
 class PrivateFileAclError(ValueError):
     """The active platform cannot prove that a private file has a safe ACL."""
+
+
+#: The service identities a private file's DACL may also allow: SYSTEM
+#: and the Administrators group.
+_SERVICE_SIDS = ("S-1-5-18", "S-1-5-32-544")
 
 
 def windows_descriptor_has_private_acl(descriptor: int) -> bool:
@@ -23,15 +29,17 @@ def windows_descriptor_has_private_acl(descriptor: int) -> bool:
     try:
         import msvcrt
 
-        import ntsecuritycon
-        import win32api
-        import win32con
-        import win32security
-
         get_osfhandle = getattr(msvcrt, "get_osfhandle", None)
         if not callable(get_osfhandle):
             raise AttributeError("Windows descriptor conversion is unavailable")
         handle = get_osfhandle(descriptor)
+        win32security = _pywin32_security()
+        if win32security is None:
+            return _advapi32_private_acl(handle)
+        import ntsecuritycon
+        import win32api
+        import win32con
+
         security = win32security.GetSecurityInfo(
             handle,
             win32security.SE_FILE_OBJECT,
@@ -50,8 +58,7 @@ def windows_descriptor_has_private_acl(descriptor: int) -> bool:
             return False
         allowed = (
             current,
-            win32security.ConvertStringSidToSid("S-1-5-18"),
-            win32security.ConvertStringSidToSid("S-1-5-32-544"),
+            *(win32security.ConvertStringSidToSid(sid) for sid in _SERVICE_SIDS),
         )
         for index in range(dacl.GetAceCount()):
             header, mask, sid = dacl.GetAce(index)
@@ -63,11 +70,57 @@ def windows_descriptor_has_private_acl(descriptor: int) -> bool:
             if mask and not any(win32security.EqualSid(sid, item) for item in allowed):
                 return False
         return True
-    except (ImportError, OSError, AttributeError) as exc:
+    except (ImportError, OSError, AttributeError, win32_files.Win32Error) as exc:
         raise PrivateFileAclError(
             "Windows private-file ACL verification is unavailable; install the "
             "OpenAdapt Windows runtime"
         ) from exc
+
+
+def _advapi32_private_acl(handle: int) -> bool:
+    """:func:`windows_descriptor_has_private_acl` through ``advapi32`` (a
+    Windows without pywin32), its checks the same, SIDs compared as
+    strings."""
+    security = _advapi32()
+    owner, _protected, aces = security.handle_security(handle)
+    current = security.current_user_sid()
+    if owner != current or aces is None:
+        return False
+    allowed = (current, *_SERVICE_SIDS)
+    for ace_type, mask, sid in aces:
+        if ace_type == win32_files.ACCESS_DENIED_ACE_TYPE:
+            continue
+        if ace_type != win32_files.ACCESS_ALLOWED_ACE_TYPE:
+            return False
+        if mask and sid not in allowed:
+            return False
+    return True
+
+
+def _pywin32_security() -> Optional[Any]:
+    """pywin32's ``win32security`` when it imports, else ``None``
+    (:func:`_advapi32` instead): every security check takes one or the
+    other, never a mix of their SIDs. pywin32's other modules are then
+    imported where they are needed, and refuse if they can't be."""
+    try:
+        import win32security
+    except ImportError:
+        return None
+    return win32security
+
+
+def _advapi32() -> win32_files.Security:
+    """The security calls through ``advapi32`` by ``ctypes``, on Windows
+    only; refused (:class:`PrivateFileError`) elsewhere or when they can't
+    be loaded: nothing is taken as private unchecked."""
+    if _windows():
+        try:
+            return win32_files.advapi32_security()
+        except (OSError, AttributeError):
+            pass
+    raise PrivateFileError(
+        errno.EACCES, "Windows security checks need the OpenAdapt Windows runtime"
+    )
 
 
 __all__ = [
@@ -152,10 +205,16 @@ def _private_security_attributes() -> object:
     """Windows ``SECURITY_ATTRIBUTES`` with a protected DACL that grants the
     current user alone full access: no inherited ACE, so a file made with it
     is private before its first byte whatever the directory grants.
-    Refused (:class:`PrivateFileError`) when it can't be built."""
+    Without pywin32 it is built through ``advapi32``
+    (:meth:`~.win32_files.Security.private_attributes`), to be closed once
+    the file is made. Refused (:class:`PrivateFileError`) when it can't be
+    built."""
     try:
+        win32security = _pywin32_security()
+        if win32security is None:
+            security = _advapi32()
+            return security.private_attributes(security.current_user_sid())
         import ntsecuritycon
-        import win32security
 
         user = _current_user_sid()
         dacl = win32security.ACL()
@@ -179,10 +238,13 @@ def _private_security_attributes() -> object:
 
 
 def _current_user_sid() -> Any:
-    """The current process user's SID (Windows)."""
+    """The current process user's SID (Windows): pywin32's, or without it
+    its string through ``advapi32``."""
+    win32security = _pywin32_security()
+    if win32security is None:
+        return _advapi32().current_user_sid()
     import win32api
     import win32con
-    import win32security
 
     token = win32security.OpenProcessToken(
         win32api.GetCurrentProcess(), win32con.TOKEN_QUERY
@@ -214,13 +276,19 @@ def _handle_dacl(descriptor: int) -> tuple[bool, list[tuple[int, Any]], Any]:
     """The open file ``descriptor``'s effective DACL as Windows reports it:
     whether it is protected (no inherited ACE) and each ACE's type and SID
     (no DACL at all is unprotected and grants everyone), and its owner's
-    SID (an owner is granted ``WRITE_DAC`` whatever the DACL says)."""
+    SID (an owner is granted ``WRITE_DAC`` whatever the DACL says). SIDs
+    are pywin32's, or without it strings through ``advapi32``."""
     import msvcrt
 
-    import win32security
-
+    handle = msvcrt.get_osfhandle(descriptor)  # type: ignore[attr-defined]
+    win32security = _pywin32_security()
+    if win32security is None:
+        owner_sid, is_protected, entries = _advapi32().handle_security(handle)
+        if entries is None:
+            return False, [], owner_sid
+        return is_protected, [(kind, sid) for kind, _mask, sid in entries], owner_sid
     found = win32security.GetSecurityInfo(
-        msvcrt.get_osfhandle(descriptor),  # type: ignore[attr-defined]
+        handle,
         win32security.SE_FILE_OBJECT,
         win32security.OWNER_SECURITY_INFORMATION
         | win32security.DACL_SECURITY_INFORMATION,
@@ -287,9 +355,7 @@ def _open_new_windows(path: str, attributes: object) -> int:
     with ``attributes`` and give a raw-byte descriptor for writing it."""
     import msvcrt
 
-    import win32con
-    import win32file
-
+    _pywintypes, win32con, win32file = _win32()
     handle = win32file.CreateFile(
         path,
         win32con.GENERIC_READ | win32con.GENERIC_WRITE,
@@ -497,7 +563,11 @@ def _create_private(path: str, dir_fd: int | None) -> int:
     refused before anything is made when that DACL can't be built."""
     if _windows():
         attributes = _private_security_attributes()  # before the file exists
-        return _create_new_windows(path, attributes)
+        try:
+            return _create_new_windows(path, attributes)
+        finally:
+            if isinstance(attributes, win32_files.SecurityAttributes):
+                attributes.close()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     return open_binary(path, flags, 0o600, dir_fd=dir_fd)
 
