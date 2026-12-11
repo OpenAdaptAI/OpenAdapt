@@ -258,3 +258,85 @@ def test_a_renamed_file_keeps_its_budget(
     failures, _notes = ratchet.check(root, "HEAD")
     renamed = [f for f in failures if "renamed from a.py" in f]
     assert bool(renamed) is fails
+
+
+# --- the ceiling for files outside the table ----------------------------------
+
+CEILING = ratchet.CEILING
+
+
+def _ceiling_repo(tmp_path: Path, files: dict[str, int]) -> Path:
+    return _base(_repo(tmp_path, "| `a.py` | 10 |\n", {"a.py": 10, **files}))
+
+
+def _add(root: Path, name: str, lines: int) -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n" * lines, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["openadapt/new.py", "packages/flow/openadapt_flow/new.py", "packages/x/src/n.ts"],
+)
+def test_a_new_file_over_the_ceiling_fails(tmp_path: Path, name: str) -> None:
+    root = _ceiling_repo(tmp_path, {})
+    _add(root, name, CEILING + 1)
+    failures, _notes = ratchet.check(root, "HEAD")
+    assert len(failures) == 1 and failures[0].startswith(f"{name}: new file")
+    # Committed on the branch, it still fails against the base.
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "add")
+    assert len(ratchet.check(root, "HEAD^1")[0]) == 1
+
+
+def test_a_new_file_at_the_ceiling_passes(tmp_path: Path) -> None:
+    root = _ceiling_repo(tmp_path, {})
+    _add(root, "openadapt/new.py", CEILING)
+    assert ratchet.check(root, "HEAD")[0] == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "docs/big.py",
+        "openadapt/data.json",
+        "packages/x/node_modules/dep/index.ts",
+        "packages/x/dist/bundle.ts",
+        "packages/x/src/types.d.ts",
+    ],
+)
+def test_files_outside_the_ceiling_rule_are_skipped(tmp_path: Path, name: str) -> None:
+    root = _ceiling_repo(tmp_path, {})
+    _add(root, name, CEILING + 100)
+    assert ratchet.check(root, "HEAD")[0] == []
+
+
+def test_growing_a_file_across_the_ceiling_fails(tmp_path: Path) -> None:
+    root = _ceiling_repo(tmp_path, {"openadapt/mod.py": CEILING - 100})
+    _write(root, "openadapt/mod.py", CEILING + 100)
+    failures, _notes = ratchet.check(root, "HEAD")
+    assert len(failures) == 1 and "past the 1500-line ceiling" in failures[0]
+
+
+def test_a_file_already_over_the_ceiling_is_grandfathered(tmp_path: Path) -> None:
+    root = _ceiling_repo(tmp_path, {"openadapt/big.py": CEILING + 100})
+    _write(root, "openadapt/big.py", CEILING + 200)
+    failures, notes = ratchet.check(root, "HEAD")
+    assert failures == []
+    assert any("already over the 1500-line ceiling" in note for note in notes)
+    _write(root, "openadapt/big.py", CEILING + 50)
+    failures, notes = ratchet.check(root, "HEAD")
+    assert failures == [] and not any("ceiling" in note for note in notes)
+
+
+def test_a_renamed_file_over_the_ceiling_is_not_new(tmp_path: Path) -> None:
+    root = _ceiling_repo(tmp_path, {"openadapt/big.py": CEILING + 100})
+    _git(root, "mv", "openadapt/big.py", "openadapt/moved.py")
+    assert ratchet.check(root, "HEAD")[0] == []
+
+
+def test_the_ceiling_needs_a_base(tmp_path: Path) -> None:
+    root = _ceiling_repo(tmp_path, {})
+    _add(root, "openadapt/new.py", CEILING + 1)
+    assert ratchet.check(root)[0] == []

@@ -32,8 +32,8 @@ uvx --python 3.12 openadapt@latest quickstart
   the on-screen read-back as its only verifier; nothing reads the app's
   database.
 - **Run it against a faulty server.** The demo server keeps the encounter
-  but drops its note and still reports success. The screen after the save
-  looks right and shows the note; the reopened record doesn't have it.
+  but its saved record is missing the note. The screen after the save
+  shows the note; the reopened record doesn't have it.
   OpenAdapt stops, doesn't mark the save done, and leaves the record for a
   person to check.
 - **Kill the runner mid-batch, then restart it.** A batch of two new notes runs

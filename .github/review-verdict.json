@@ -3,12 +3,14 @@
   "status_context": "review-verdict",
   "protected_paths_manifest": ".github/agent-safety-manifest.json",
   "sources": ["issue_comment", "pull_request_review"],
+  "max_review_rounds": 2,
+  "note": "Review rounds are capped at max_review_rounds. After the cap, a REQUEST CHANGES or BLOCK must cite external evidence (a failing test, a CI run or a reproduction); style or speculative findings become follow-up issues. See docs/maintainers/review-verdict-rollout.md.",
   "authors": [
     {
       "login": "abrichr",
-      "reviewers": ["Grok", "Codex"],
+      "reviewers": ["Claude", "Codex", "Grok", "Gemini"],
       "native_reviews": false,
-      "note": "Founder account. Grok and Codex post their reviews from it today, so each comment must name its reviewer in a From: line."
+      "note": "Founder account. All four reviewers post their reviews from it today, so each comment must name its reviewer in a From: line. An Author-Vendor: line in the pull request body drops that vendor's own reviews."
     }
   ]
 }

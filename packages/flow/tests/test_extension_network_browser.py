@@ -497,3 +497,193 @@ def test_real_chrome_save_that_finishes_during_popup_admission_is_kept(
     ]
     assert [s["url"] for s in saves] == [server + "/api/stream"]
     assert len(_popup_ids(worker)) == 1
+
+
+# --- Host access is every http(s) page and nothing else (OpenAdapt#2805) -----
+#
+# The manifest grants http://*/* and https://*/*, so Chrome names a tab's URL
+# only on a web page. A popup that leaves the web (about:blank, a data: page,
+# a browser page) shows no URL, and loses capture for good.
+
+
+def _wait_for_popups(worker, page, count: int) -> list[int]:
+    for _ in range(50):
+        ids = _popup_ids(worker)
+        if len(ids) >= count:
+            return ids
+        page.wait_for_timeout(100)
+    return _popup_ids(worker)
+
+
+def _saves(worker) -> list[str]:
+    return [
+        m["evidence"]["url"]
+        for m in worker.evaluate("() => globalThis.__posted")
+        if m.get("evidence") and m["evidence"].get("kind") == "network_save"
+    ]
+
+
+def test_real_chrome_popup_stays_tracked_across_web_pages(extension, server):
+    """A sign-in popup that moves between sites keeps capture on each."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    port = server.rsplit(":", 1)[1]
+    with context.expect_page() as opened:
+        recorded.evaluate("(url) => { window.open(url); }", server + "/popup")
+    popup = opened.value
+    popup.wait_for_load_state()
+    tracked = _wait_for_popups(worker, popup, 1)
+    assert len(tracked) == 1
+    for url in (f"http://mail.example.test:{port}/sso", server + "/back"):
+        popup.goto(url)
+        popup.wait_for_load_state()
+        popup.wait_for_timeout(300)
+        assert _popup_ids(worker) == tracked
+    _use_page(popup)
+    for _ in range(50):
+        if _saves(worker):
+            break
+        popup.wait_for_timeout(100)
+    assert _saves(worker) == [server + "/api/send"]
+
+
+_OFF_WEB = {
+    "about_blank": "about:blank",
+    "data_page": "data:text/html,<p>notes</p>",
+    "browser_page": "chrome://version/",
+}
+
+
+@pytest.mark.parametrize("leave_to", list(_OFF_WEB))
+def test_real_chrome_popup_that_leaves_the_web_is_evicted(extension, server, leave_to):
+    """Chrome hides the URL of a page the extension has no host access to; a
+    popup that loads one is evicted, and the webmail it shows next is the
+    user's own."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    with context.expect_page() as opened:
+        recorded.evaluate("(url) => { window.open(url); }", server + "/popup")
+    popup = opened.value
+    popup.wait_for_load_state()
+    assert len(_wait_for_popups(worker, popup, 1)) == 1
+    hidden = worker.evaluate(
+        "async () => (await chrome.tabs.query({})).filter((t) => !t.url).length"
+    )
+    popup.goto(_OFF_WEB[leave_to])
+    popup.wait_for_timeout(500)
+    assert (
+        worker.evaluate(
+            "async () => (await chrome.tabs.query({})).filter((t) => !t.url).length"
+        )
+        == hidden + 1
+    )
+    assert _popup_ids(worker) == []
+    port = server.rsplit(":", 1)[1]
+    popup.goto(f"http://mail.example.test:{port}/inbox")
+    _use_page(popup)
+    popup.wait_for_timeout(800)
+    assert _popup_ids(worker) == []
+    assert _kinds(worker) == []
+
+
+_FAKE_HOST = """(state) => {
+  globalThis.__hostState = state;
+  globalThis.__posted = globalThis.__posted || [];
+  chrome.runtime.connectNative = () => {
+    const listeners = [];
+    return {
+      postMessage(m) {
+        const msg = JSON.parse(JSON.stringify(m));
+        if (msg.type !== 'COPILOT_GET_STATE') {
+          globalThis.__posted.push(msg);
+          return;
+        }
+        const reply = {
+          type: 'COPILOT_STATE', request_id: msg.request_id, ok: true,
+          state: globalThis.__hostState,
+        };
+        setTimeout(() => listeners.forEach((fn) => fn(reply)), 0);
+      },
+      onMessage: { addListener: (fn) => listeners.push(fn) },
+      onDisconnect: { addListener() {} },
+    };
+  };
+}"""
+
+
+def _sync_run(panel, tab_id: int) -> dict:
+    return panel.evaluate(
+        "(tabId) => chrome.runtime.sendMessage({type: 'COPILOT_SYNC_STATE', tabId})",
+        tab_id,
+    )
+
+
+def _run_state(worker) -> dict:
+    return worker.evaluate(
+        """() => {
+          const api = __openadaptExtensionBackground;
+          return {tab: api.activeRunTabId, popups: api.trackedPopups.map((p) => p.childTabId)};
+        }"""
+    )
+
+
+def test_real_chrome_run_tab_and_its_popup_on_web_pages(extension, server):
+    """A Co-Pilot run on a web page: its popup is in scope while it stays on
+    web pages, the run tab survives a worker restart, and the run's end
+    retires both."""
+    context, worker = extension
+    worker.evaluate(_FAKE_HOST, {"run_id": "run-1", "status": "running"})
+    ext_id = worker.url.split("/")[2]
+    run_page = context.new_page()
+    run_page.goto(server + "/form")
+    run_tab = _tab_id(worker, server + "/form")
+    panel = context.new_page()
+    panel.goto(f"chrome-extension://{ext_id}/sidepanel.html")
+    run_page.bring_to_front()
+    assert _sync_run(panel, run_tab)["ok"] is True
+    assert _run_state(worker) == {"tab": run_tab, "popups": []}
+
+    port = server.rsplit(":", 1)[1]
+    with context.expect_page() as opened:
+        run_page.evaluate("(url) => { window.open(url); }", server + "/popup")
+    popup = opened.value
+    popup.wait_for_load_state()
+    popup_id = _wait_for_popups(worker, popup, 1)
+    assert len(popup_id) == 1
+    popup.goto(f"http://mail.example.test:{port}/sso")
+    popup.wait_for_load_state()
+    popup.wait_for_timeout(300)
+    assert _run_state(worker) == {"tab": run_tab, "popups": popup_id}
+
+    # The worker restarts: the run comes back to its own tab with its popup.
+    worker.evaluate("() => { globalThis.__beforeRestart = true; }")
+    cdp = context.new_cdp_session(panel)
+    cdp.send("ServiceWorker.enable")
+    cdp.send("ServiceWorker.stopAllWorkers")
+    panel.wait_for_timeout(500)
+    # Any message wakes the new worker; Playwright keeps the same handle.
+    panel.evaluate(
+        "() => chrome.runtime.sendMessage({type: 'COPILOT_GET_POPUP_STATE'})"
+    )
+    assert worker.evaluate("() => globalThis.__beforeRestart === undefined") is True
+    worker.evaluate(_FAKE_HOST, {"run_id": "run-1", "status": "running"})
+    assert _sync_run(panel, run_tab)["ok"] is True
+    assert _run_state(worker) == {"tab": run_tab, "popups": popup_id}
+
+    # The popup leaves the web: out of the run for good.
+    popup.goto("about:blank")
+    popup.wait_for_timeout(500)
+    assert _run_state(worker) == {"tab": run_tab, "popups": []}
+    popup.goto(server + "/popup")
+    popup.wait_for_timeout(500)
+    assert _sync_run(panel, run_tab)["ok"] is True
+    assert _run_state(worker) == {"tab": run_tab, "popups": []}
+
+    # Stop: the run's end unbinds its tab.
+    worker.evaluate(
+        "() => { globalThis.__hostState = {run_id: 'run-1', outcome: 'aborted_by_human'}; }"
+    )
+    assert _sync_run(panel, run_tab)["ok"] is True
+    assert _run_state(worker) == {"tab": None, "popups": []}

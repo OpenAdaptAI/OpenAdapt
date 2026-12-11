@@ -184,10 +184,7 @@ def test_producer_and_consumer_share_the_shard_count_and_current_run_artifacts()
     jobs = _workflow()["jobs"]
     classify = jobs["scope"]["steps"][-1]["run"]
     assert classify.index('echo "flow_unit_shards=') < classify.index("all() {")
-    assert (
-        'if [ "$EVENT_NAME" = pull_request ]; then unit_shards=4; else unit_shards=2; fi'
-        in classify
-    )
+    assert "unit_shards=4\n" in classify
     unit = jobs["flow-unit"]
     assert (
         "needs.scope.outputs.flow_unit_shards" in unit["strategy"]["matrix"]["include"]

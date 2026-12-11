@@ -258,3 +258,14 @@ def test_sop_tokens_are_whole_tokens():
     assert evaluate_readback_against_sop(contract, "Note signed by Dr A").passed
     assert not evaluate_readback_against_sop(contract, "Note unsigned").passed
     assert not evaluate_readback_against_sop(contract, "Note co-signed-pending").passed
+
+
+def test_r31_a_dom_id_only_plan_still_submits() -> None:
+    plan = FormSubmitPlan(
+        fields=[FormFieldWrite(selector="#a", field_name="Dose", value="5")],
+        submit_dom_id="save",
+    )
+    steps = expand_form_plan_to_steps(plan)
+    assert [s["action"] for s in steps] == ["fill", "click"]
+    assert steps[-1]["dom_id"] == "save" and steps[-1]["is_commit"] is True
+    assert "dom_id" not in expand_form_plan_to_steps(_plan())[-1]

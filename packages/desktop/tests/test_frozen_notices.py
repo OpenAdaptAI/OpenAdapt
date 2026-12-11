@@ -357,23 +357,59 @@ def test_known_binary_runtime_boundary_rejects_permissive_wrapper_metadata(
         )
 
 
-def test_reviewed_matplotlib_dual_license_uses_exact_ftl_evidence() -> None:
-    matplotlib = distribution("matplotlib")
-    evidence = notices.license_evidence(matplotlib)
-
-    assert notices.COPYLEFT_LICENSE_RE.search("\n".join(evidence))
-    assert not notices.has_unapproved_copyleft_evidence(
-        "matplotlib",
-        str(matplotlib.version),
-        evidence,
+def _dual_license_distribution(tmp_path: Path) -> FakeDistribution:
+    return FakeDistribution(
+        tmp_path / "dual",
+        "dual-licensed",
+        version="3.11.1",
+        license_expression="FTL OR GPL-2.0-or-later",
     )
 
 
-def test_reviewed_dual_license_rejects_any_metadata_drift() -> None:
+def _review_dual_license(monkeypatch: pytest.MonkeyPatch, dist: FakeDistribution) -> None:
+    evidence = "\n".join(notices.license_evidence(dist))
+    monkeypatch.setattr(
+        notices,
+        "REVIEWED_PERMISSIVE_DUAL_LICENSE_EVIDENCE",
+        {("dual-licensed", "3.11.1"): hashlib.sha256(evidence.encode("utf-8")).hexdigest()},
+    )
+
+
+def test_reviewed_dual_license_uses_exact_permissive_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dist = _dual_license_distribution(tmp_path)
+    _review_dual_license(monkeypatch, dist)
+    evidence = notices.license_evidence(dist)
+
+    assert notices.COPYLEFT_LICENSE_RE.search("\n".join(evidence))
+    assert not notices.has_unapproved_copyleft_evidence("dual-licensed", "3.11.1", evidence)
+
+
+def test_reviewed_dual_license_rejects_any_metadata_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dist = _dual_license_distribution(tmp_path)
+    _review_dual_license(monkeypatch, dist)
+    evidence = notices.license_evidence(dist)
+
     assert notices.has_unapproved_copyleft_evidence(
-        "matplotlib",
+        "dual-licensed",
         "3.11.1",
-        ["License: FTL OR GPL-2.0-or-later\nchanged"],
+        [*evidence, "changed"],
+    )
+    assert notices.has_unapproved_copyleft_evidence("dual-licensed", "3.11.2", evidence)
+
+
+def test_unreviewed_dual_license_is_rejected(tmp_path: Path) -> None:
+    dist = _dual_license_distribution(tmp_path)
+
+    assert notices.has_unapproved_copyleft_evidence(
+        "dual-licensed",
+        "3.11.1",
+        notices.license_evidence(dist),
     )
 
 

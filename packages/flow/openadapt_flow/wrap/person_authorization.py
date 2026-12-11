@@ -11,8 +11,8 @@ at a terminal, so instead of a separate signing step it asks one question,
    anyone to an existing roster: an approver already on it does that
    (``openadapt-flow jit approver add``);
 2. writes the statement for exactly this run (the task, the app's origins,
-   the inputs by digest, the text the task declares and the one record it may
-   write) and signs it with that key.
+   the inputs by digest, the text the task declares, the one record it may
+   write and the actions it may never take) and signs it with that key.
 
 The key is encrypted under ``$OPENADAPT_JIT_KEY_PASSPHRASE`` when it is set,
 else under a passphrase derived from this computer's local at-rest key
@@ -47,6 +47,31 @@ __all__ = ["PersonAuthorizationError", "approver_id_for", "person_teach_authorit
 APPROVER_KEY_DIR = "approver-keys"
 #: Where ``wrap`` writes the statements it signs inside the key directory.
 STATEMENT_DIR = "teach-authorizations"
+
+#: Actions the statement forbids, none of which typing values and saving one
+#: record should need. ``delete_request`` refuses every HTTP DELETE to the
+#: app before it is sent, so the first save the gate allows is not a delete
+#: on the consented record. A delete sent another way (a POST, a method
+#: override header) is left to the read-back, and an app whose save also
+#: sends a DELETE of its own (releasing an edit lock) is refused, failing
+#: closed. Drag and new windows stay allowed: an app may open its editor in a
+#: window, or need a drag to reach a field.
+FORBIDDEN_ACTIONS = (
+    "paste",
+    "right_click",
+    "download",
+    "file_upload",
+    "delete_request",
+)
+
+#: How the consent names each forbidden action.
+_FORBIDDEN_WORDS = {
+    "paste": "paste",
+    "right_click": "right-click",
+    "download": "download files",
+    "file_upload": "upload files",
+    "delete_request": "send a delete request",
+}
 
 
 class PersonAuthorizationError(RuntimeError):
@@ -140,12 +165,14 @@ def _spec(setup: Any, values: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
             },
             "fields": {},
         },
+        "forbidden": {"actions": list(FORBIDDEN_ACTIONS)},
     }
     try:
         ta.Task.model_validate(spec["task"])
         for bound in [*spec["inputs"].values(), *spec["constants"]]:
             ta.Bound.model_validate(bound)
         ta.Writes.model_validate(spec["writes"])
+        ta.Forbidden.model_validate(spec["forbidden"])
     except ValidationError as exc:
         raise PersonAuthorizationError(
             "teach_auth_malformed",
@@ -176,6 +203,11 @@ def _consent_text(spec: Mapping[str, Any], values: Mapping[str, str]) -> list[st
     if constants:
         lines.append(f"  type  {', '.join(repr(c) for c in constants)}")
     lines.append(f"  save  one record where {identity}")
+    forbidden = [_FORBIDDEN_WORDS[a] for a in spec["forbidden"]["actions"]]
+    if forbidden:
+        listed = ", ".join(forbidden[:-1])
+        listed = f"{listed} or {forbidden[-1]}" if listed else forbidden[0]
+        lines.append(f"It may never {listed}.")
     return lines
 
 
@@ -288,6 +320,19 @@ def person_teach_authority(
                 raise PersonAuthorizationError(
                     "teach_auth_pending_draft", f"{stale} ({exc.code})"
                 ) from exc
+            # A statement signed before an action joined the forbidden list
+            # allows that action now: it no longer covers this run.
+            missing = set(spec["forbidden"]["actions"]) - set(
+                check.statement.forbidden.actions
+            )
+            if missing:
+                raise PersonAuthorizationError(
+                    "teach_auth_pending_draft",
+                    f"{kept_dir} holds a teach authorization from an earlier "
+                    "attempt that doesn't forbid everything this run must "
+                    f"forbid ({', '.join(sorted(missing))}). Remove "
+                    f"{Path(kept_dir or '.').parent} to teach this task again",
+                )
             out(f"Using the permission you gave for this task earlier ({kept}).")
             return reused
     else:

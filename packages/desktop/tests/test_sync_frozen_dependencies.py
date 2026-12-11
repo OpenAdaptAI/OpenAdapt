@@ -13,14 +13,14 @@ from scripts.sync_frozen_dependencies import frozen_dependency_environment
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_every_platform_requires_fixed_cryptography_50() -> None:
+def test_every_platform_requires_fixed_cryptography_range() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     requirements = [
         Requirement(value) for value in project["dependencies"] if value.startswith("cryptography")
     ]
 
     assert len(requirements) == 1
-    assert str(requirements[0].specifier) == "<51,>=50"
+    assert str(requirements[0].specifier) == "<52,>=50"
     assert requirements[0].marker is None
 
 

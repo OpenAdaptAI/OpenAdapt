@@ -101,8 +101,10 @@ _BLANK_JS = """(el) => {
 class ScreenOnlyRecordCheck:
     """The weak-effect stand-in: a verifier that only declares a screen read.
 
-    It has no other method; the engine must refuse it on its declared tier
-    before it reads or writes anything.
+    It declares check level 1 (``same_screen``), below the level 2 check that
+    reopens the record in the app's own screens. It has no other method; the
+    engine must refuse it on its declared tier before it reads or writes
+    anything.
     """
 
     verification_tier = VerificationTier.IMMEDIATE_SCREEN

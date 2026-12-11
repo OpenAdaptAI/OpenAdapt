@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "OpenAdapt: Open Source Generative Process Automation"
+message: "If you use OpenAdapt in your research or work, please cite the preferred paper below (or this software repository)."
+type: software
+authors:
+  - family-names: "Abrich"
+    given-names: "Richard"
+    affiliation: "MLDSAI Inc. / OpenAdapt.AI"
+repository-code: "https://github.com/OpenAdaptAI/OpenAdapt"
+url: "https://openadapt.ai"
+license: MIT
+date-released: "2023-05-01"
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Abrich"
+      given-names: "Richard"
+      affiliation: "MLDSAI Inc. / OpenAdapt.AI"
+  title: "Screenshots Are Not State: Transactional Verification and Compilation for GUI Agents"
+  year: 2026
+  journal: "arXiv preprint arXiv:2611.39728"
+  url: "https://arxiv.org/abs/2611.39728"
+  identifiers:
+    - type: other
+      value: "arXiv:2611.39728"
+      description: "arXiv preprint identifier"

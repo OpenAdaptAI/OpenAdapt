@@ -44,16 +44,74 @@ to nothing.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
+from openadapt.transducer_fields import COMBINING_MARKS, label_key
 from openadapt.transducer_obligations import CompiledFieldObligation
+from openadapt.transducer_quantity import _norm_value, _squash, unit_label_key
 
 __all__ = ["compile_write_obligations"]
 
 _WRITE_VERBS = r"(?:set|change|update|make|switch|move|correct|amend)"
 _ENTER_VERBS = r"(?:enter|type|put|write|input|fill\s+in|add)"
 _SELECT_VERBS = r"(?:select|choose|pick)"
+#: A verb that starts a clause of its own, never a checkbox's label: what
+#: comes after ``and`` beginning with one (``and read the Sync field``,
+#: ``and open the Sync box``) is another step, no checkbox the command
+#: before goes on to.
+_ACTION_VERBS = (
+    rf"(?:{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill|clear|edit|read"
+    r"|open|view|inspect|verify|confirm|copy|get|note|record|save|submit"
+    r"|click|press|close|cancel|delete|remove|navigate|go|find|search|review"
+    r"|print|send|create|toggle|enable|disable|upload|download|log|sign)"
+)
+#: Every determiner, possessive and quantifier a noun phrase starts with
+#: (``the``, ``their``, ``those``, ``each``, ``every``, ``either``,
+#: ``another``, ``any``), in any case.
+_DETERMINERS = (
+    r"(?i:the|an?|this|that|these|those|my|your|his|her|its|our|their|each"
+    r"|every|either|neither|another|any|some|all|both|no|several|many|few|such)"
+)
+
+
+def _char_class(chars: list[str]) -> str:
+    """``chars``, in order, as one character class, each run of
+    consecutive characters a range (``a-z``)."""
+    runs: list[list[str]] = []
+    for ch in chars:
+        if runs and ord(ch) == ord(runs[-1][-1]) + 1:
+            runs[-1].append(ch)
+        else:
+            runs.append([ch])
+    ranges = [re.escape(r[0]) + (f"-{re.escape(r[-1])}" if r[1:] else "") for r in runs]
+    return f"[{''.join(ranges)}]"
+
+
+#: Any lowercase letter, of any script, as ``str.islower`` reads one
+#: (``\u00fc`` of ``\u00fcber``, never only ``[a-z]``): no cased letter is
+#: past U+1FFFF.
+_LOWER = _char_class([c for c in map(chr, range(0x20000)) if c.islower()])
+
+#: A clause another verb starts after a checkbox's ``and``, never a checkbox
+#: label the same command goes on to: told by its shape, in its own case, as
+#: a verb is written mid-sentence. An action verb in lowercase (``read the
+#: Sync field``, ``read Sync box``, ``compare the Sync field``), one in any
+#: case before a word in lowercase, as a verb's object starts (``Read the
+#: Sync field``, ``Read one Sync field``, ``Read more than one Sync field``,
+#: ``Open only the Sync box``) or a determiner in any case, or any lowercase
+#: word before one (``inspect the Sync box``); never a label in its own
+#: capitals (``Read Receipts box``, ``Open Orders box``). A verb is a word
+#: of its own, a space after it: one a hyphen joins to the next is a
+#: modifier (``read-only mode box``, ``check-in box``).
+_OTHER_VERB_CLAUSE = (
+    rf"(?-i:(?:{_ACTION_VERBS}|compare)(?=\s)"
+    rf"|(?i:{_ACTION_VERBS}|compare)[^\S\n]+(?:{_LOWER}|{_DETERMINERS}\b)"
+    rf"|(?!{_DETERMINERS}\b){_LOWER}+[^\S\n]+{_DETERMINERS}\b)"
+)
+#: ``check`` as a verb: never the first word of the noun ``check box``.
+_CHECK = r"check(?![^\S\n]+box\b)"
 # "and the balance exceeds 500" or "and the balance over 500" compares a value;
 # it is not a field to write. A comparison word right before the value counts
 # ("over 500"), but not one that starts a label ("the Over Limit Fee 25").
@@ -88,10 +146,20 @@ _LEADING = re.compile(
     r"new|record'?s?)\s+)+",
     re.I,
 )
+#: A word of a label or noun, its combining marks part of it (``Cafe\u0301``,
+#: ``\u0915\u093e``): none is ``\w``, yet each is part of the word it marks.
+_W = rf"[\w{COMBINING_MARKS}]"
+#: The first character of a field's label: a letter or a digit (``2FA``,
+#: ``Option 1\ufe0f\u20e3``), every pattern that reads a label alike; a
+#: label holds a letter somewhere (:func:`_clean_label`), never a number alone.
+_LABEL_LEAD = r"[^\W_]"
+#: A noun before a value (``record``, ``Cafe\u0301``): letters and their marks.
+_NOUN = rf"[^\W\d_](?:[^\W\d_]|[{COMBINING_MARKS}])*"
 _TRAILING = re.compile(r"\s+(?:field|value|box|checkbox|check\s+box|setting)s?$", re.I)
-_OWNER = re.compile(r"^.*?\b\w+'s\s+", re.I)
+_OWNER = re.compile(rf"^.*?\b{_W}+'s\s+", re.I)
 _OF_RECORD = re.compile(
-    r"\s+(?:of|for|on)\s+(?:(?:the|this|that|its|their|a|an)\b|[a-z]+\s+⟦\d+⟧).*$", re.I
+    rf"\s+(?:of|for|on)\s+(?:(?:the|this|that|its|their|a|an)\b|{_NOUN}\s+⟦\d+⟧).*$",
+    re.I,
 )
 _CREATE_BEFORE_WITH = re.compile(
     r"\b(?:create|add|register|new|set\s+up|make|set|update|change|fill)\b", re.I
@@ -100,6 +168,9 @@ _CREATE_BEFORE_WITH = re.compile(
 _UI_NOUNS = (
     "value|text|phrase|word|button|tab|link|option|menu|field|label|section|page|list"
 )
+#: Words that name a record's identity field after ``with`` ("with ID 'A'",
+#: "with Ref 'A'", "with record number 'A'").
+_ID_NOUNS = "code|id|number|name|ref|reference|key|uri|urn|mrn"
 _PRONOUN_START = frozenset(
     {"our", "my", "your", "we", "us", "i", "you", "they", "them"}
 )
@@ -115,6 +186,97 @@ def _protect(text: str) -> tuple[str, list[str]]:
         return f"⟦{len(values) - 1}⟧"
 
     return _QUOTED.sub(sub, text), values
+
+
+#: A word of a checkbox's label: any characters but space, a clause's ``,``
+#: or ``;`` or a placeholder, never ending a sentence (``TLS 1.3+``, ``C++``,
+#: ``(v2)``).
+_BOX_WORD = r"[^\s,;⟦]*[^\s,;⟦.!?]"
+
+#: The noun a checkbox's label may end at (``the Terms and Conditions
+#: box``, ``... field``), one set for every pattern that reads one.
+_BOX_NOUN = r"(?:checkbox|check\s+box|box|field)"
+
+#: An ``and``/``then`` before another command (``and uncheck``, ``then
+#: uncheck``, ``and set Zone to``): never inside one checkbox's label
+#: (``Check Alerts then uncheck Sync field`` is two). A checkbox verb is a
+#: command by itself, a whole word (``and Marketing`` is no ``mark``); any
+#: other verb only with the value it writes in its own clause (``and set
+#: Zone to``, ``and enter 'x'``), its target ending in a checkbox noun only
+#: right before that ``to`` (``and set Mode field to 'X'``), never past one
+#: otherwise, so a label's own word (``the Search and Update box and set
+#: Mode to 'X'``, ``the Search and Update field and the Sync box``) is
+#: never one.
+_AND_COMMAND = (
+    rf"(?:and[^\S\n]+then|and|then)[^\S\n]+"
+    rf"(?:(?:(?:un)?(?:{_CHECK}|tick|mark)|toggle)\b"
+    rf"|(?:clear|enable|disable|{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill)"
+    rf"[^\S\n]+(?:⟦|(?:(?!\b{_BOX_NOUN}\b)[^.,;!?\n]"
+    rf"|\b{_BOX_NOUN}\b(?=[^\S\n]+(?:to|as|into|in)\b))*?"
+    rf"\b(?:to|as|into|in)\b))"
+)
+
+#: The end of a checkbox's clause right after its noun: a sentence or clause
+#: mark, the line's end, or a word that starts what follows (``box and
+#: ...``, ``box to agree``), never more of a label (``the Track and Field
+#: Events box`` names one box).
+_BOX_END = (
+    r"(?=[^\S\n]*(?:[.,;:!?)\n]|$)"
+    r"|[^\S\n]+(?:and|then|or|to|for|on|in|of|under|next|before|after)\b)"
+)
+
+#: A noun that only ever names a checkbox, never a word of its label as
+#: ``field`` may be (``the Track and Field of Play box``).
+_BOX_ONLY_NOUN = r"(?:checkbox|check\s+box|box)"
+
+#: A checkbox noun that ends its clause outright: one that only ever names a
+#: checkbox (:data:`_BOX_ONLY_NOUN`) before any end (:data:`_BOX_END`), or
+#: ``field`` before a sentence or clause mark, the line's end or a word that
+#: starts another clause (``the Search and Update field and the Sync box``),
+#: never before a word that goes on naming it (``the Track and Field of
+#: Play box``).
+_CLAUSE_NOUN = (
+    rf"(?:{_BOX_ONLY_NOUN}\b{_BOX_END}"
+    r"|field\b(?=[^\S\n]*(?:[.,;:!?)\n]|$)|[^\S\n]+(?:and|then|or|to)\b))"
+)
+
+#: A checkbox named before its ``box`` (``check the Option (v2) box``), no
+#: second command inside its label (:data:`_AND_COMMAND`), its noun the last
+#: one that ends its clause (:data:`_BOX_END`: ``the Track and Field of Play
+#: box`` names one box), never past one that ends a clause itself (``the
+#: Alerts box and the Sync box`` names ``Alerts``, ``the Search and Update
+#: field and the Sync box`` ``Search and Update``: :data:`_CLAUSE_NOUN`).
+#: The next checkbox the same command goes on to is named so too, after
+#: its noun and ``and``, ``the`` or none after it (``the Terms and
+#: Conditions`` of ``the Alerts box and the Terms and Conditions box``,
+#: ``Terms and Conditions`` of ``the Alerts box and Terms and Conditions
+#: box``, ``Read Receipts`` of ``the Alerts box and Read Receipts box``),
+#: never a clause of another verb (:data:`_OTHER_VERB_CLAUSE`: ``and read
+#: the Sync field``, ``and compare the Sync field``).
+_BOX_LABEL = re.compile(
+    rf"\b((?:(?:un)?(?:{_CHECK}|tick)(?:ing)?\s+(?:the\s+)?"
+    rf"|{_BOX_NOUN}[^\S\n]+and[^\S\n]+(?:the[^\S\n]+)?(?!{_OTHER_VERB_CLAUSE})))"
+    rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
+    rf"(?:[^\S\n]+(?!{_AND_COMMAND}|{_CLAUSE_NOUN}){_BOX_WORD})*)"
+    rf"(?=[^\S\n]+{_BOX_NOUN}\b{_BOX_END})",
+    re.I,
+)
+
+
+def _protect_box_labels(text: str, values: list[str]) -> str:
+    """``text`` with each checkbox label a clause break would part
+    (:data:`_CLAUSE_SPLIT`: ``Option (v2)``, ``Terms and Conditions``) put
+    in ``values`` and replaced with its placeholder, as a quoted one is
+    (:func:`_protect`): ``box`` ends it, so it is read whole."""
+
+    def sub(m: re.Match[str]) -> str:
+        label = m.group("label")
+        if not _CLAUSE_SPLIT.search(label) or not _clean_label(label):
+            return m.group()
+        values.append(label)
+        return f"{m.group(1)}⟦{len(values) - 1}⟧"
+
+    return _BOX_LABEL.sub(sub, text)
 
 
 def _value(m: re.Match[str], values: list[str], name: str = "v") -> str | None:
@@ -135,7 +297,13 @@ def _val_rx(name: str = "v") -> str:
     )
 
 
-def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
+def _clean_label(
+    raw: str, values: list[str] | None = None, trailing: bool = True
+) -> str | None:
+    """``raw`` as a field's label, or ``None``. With ``trailing``, one
+    control noun ending it is dropped (``Notes field``); without, the
+    caller has already dropped the one it ends in, and the label is kept
+    whole (``Track and Field`` of ``the Track and Field box``)."""
     label = raw.strip().strip(",:;.-").strip()
     old_value = r"(?:⟦\d+⟧|\d[\d/.,-]*)"
     from_tail = re.search(rf"\bfrom\s+(?:the\s+)?{old_value}\s+(?P<l>.+)$", label, re.I)
@@ -145,11 +313,18 @@ def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
     label = _OWNER.sub("", label)
     label = _OF_RECORD.sub("", label)
     label = _LEADING.sub("", label)
-    label = _TRAILING.sub("", label).strip().strip(",:;.-").strip()
+    if trailing:
+        label = _TRAILING.sub("", label)
+    label = label.strip().strip(",:;.-").strip()
     only = re.fullmatch(r"⟦(\d+)⟧", label)
     if only and values is not None:
         label = values[int(only.group(1))]  # a quoted label: "the 'Level' value"
-    if not label or "⟦" in label or not re.match(r"[^\W\d_]", label):
+    if (
+        not label
+        or "⟦" in label
+        or not re.match(_LABEL_LEAD, label)
+        or not re.search(r"[^\W\d_]", label)
+    ):
         return None
     words = label.split()
     if len(words) > 5 or words[0].lower() in _PRONOUN_START:
@@ -173,15 +348,21 @@ def compile_write_obligations(
     out: list[CompiledFieldObligation] = []
     seen: set[tuple[str, str, str]] = set()
 
-    def add(kind: str, label: str, value: str | None) -> None:
+    def add(kind: str, label: str, value: str | None, fallback: bool = False) -> None:
         if value is None:
             return
-        value = (
-            str(value).strip().rstrip(".") if kind != "write" else str(value).strip()
-        )
+        # A quoted value is all its own, a trailing ``.`` too (``with Ref
+        # 'https://a.test/?op=.'``): every identity is quoted.
+        value = str(value).strip()
         if not value:
             return
-        key = (kind, label.lower(), value.lower())
+        # A label in one spelling of each character (NFC), its value never:
+        # ``Zone e\u0301 Code`` is ``Zone \u00e9 Code``.
+        label = unicodedata.normalize("NFC", label)
+        # Labels and values as each compares: a unit's case kept in both
+        # (``Weight (Mg)`` is not ``Weight (mg)``, ``5 Mg`` not ``5 mg``), a
+        # URI's too, the rest in any case (``status`` is ``Status``).
+        key = (kind, unit_label_key(label), _norm_value(_squash(value)))
         if key in seen:
             return
         seen.add(key)
@@ -192,6 +373,7 @@ def compile_write_obligations(
                 label=label,
                 expected_value=value,
                 exact_match=True,
+                fallback=fallback,
             )
         )
 
@@ -200,8 +382,11 @@ def compile_write_obligations(
             continue
         add("write", str(key), str(val))
 
+    # The instruction as typed: a quoted value is never respelled
+    # (``'https://r.test/Cafe\u0301'`` is not ``'https://r.test/Caf\u00e9'``).
     text = task_instruction or ""
     protected, values = _protect(text)
+    protected = _protect_box_labels(protected, values)
 
     # Numbered or bulleted "Label: value" lines under a write request.
     lines = protected.splitlines()
@@ -211,11 +396,13 @@ def compile_write_obligations(
         if m:
             if cue_open:
                 label = _clean_label(m.group("label"), values)
-                raw = m.group("v")
+                # A sentence's period ends an unquoted value, never a quoted
+                # one's own (``'https://a.test/P?op=.'``).
+                raw = m.group("v").strip().rstrip(".")
                 for i, v in enumerate(values):
                     raw = raw.replace(f"⟦{i}⟧", v)
                 if label:
-                    add("write", label, raw.strip().rstrip("."))
+                    add("write", label, raw.strip())
             continue
         if line.strip():
             cue_open = bool(_LIST_CUE.search(line))
@@ -246,26 +433,43 @@ def compile_write_obligations(
     # The label must open with "the"/"its"/...: "and call extension 4421" is
     # another step, not a field.
     continued_rx = re.compile(
-        rf"^(?:the|its|their|his|her|a|an)\s+(?P<label>[^\W\d_][\w /&.-]{{0,60}}?)"
+        rf"^(?:the|its|their|his|her|a|an)\s+"
+        rf"(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS} /&.-]{{0,60}}?)"
         rf"\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
         re.I,
     )
     select_rx = re.compile(
         rf"\b{_SELECT_VERBS}\s+{_val_rx()}\s+(?:as|for|in)\s+(?P<label>.+)$", re.I
     )
+    # A checkbox's label: words of any characters but space (``TLS 1.3+``,
+    # ``C++``, ``A/B``, ``Option (v2)``), the clause already parted at its
+    # sentence and clause breaks; :func:`_clean_label` wants a letter in it.
     check_rx = re.compile(
-        r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?(?:⟦(?P<ph>\d+)⟧|(?P<label>[A-Z][\w ]{0,40}?))"
-        r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
+        rf"\b(?P<un>un)?(?:{_CHECK}|tick)(?:ing)?\s+(?:the\s+)?"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
+        rf"(?:\s+(?P<noun>{_BOX_NOUN}))?\s*$",
+        re.I,
+    )
+    # Another checkbox the same command goes on to (``Check the Search and
+    # Update field and the Sync box``): a clause that is only a label and
+    # its checkbox noun, right after a checkbox's, ``the`` before it or
+    # none, never a clause another verb starts (``read the Sync field``).
+    box_rx = re.compile(
+        rf"^(?:the\s+)?(?!{_OTHER_VERB_CLAUSE})"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
+        rf"\s+{_BOX_NOUN}\s*$",
         re.I,
     )
     with_pair_rx = re.compile(
-        rf"(?P<label>[A-Za-z][\w/&.-]*(?:\s+[A-Za-z][\w/&.-]*){{0,4}})\s+{_val_rx()}"
+        rf"(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS}/&.-]*"
+        rf"(?:\s+{_LABEL_LEAD}[\w{COMBINING_MARKS}/&.-]*){{0,4}})\s+{_val_rx()}"
     )
 
     for sentence in _sentences(protected):
         clauses = [c for c in _CLAUSE_SPLIT.split(sentence) if c and c.strip()]
         writing = False
         with_list = False
+        checked: str | None = None  # the value the checkbox before set
         for clause in clauses:
             clause = clause.strip().rstrip(".!?,;").strip()
             hit = False
@@ -316,18 +520,32 @@ def compile_write_obligations(
                     if label:
                         add("write", label, _value(m, values))
                         hit = True
+            box = None
             if not hit:
                 m = check_rx.search(clause)
+                if m:
+                    box = "0" if m.group("un") else "1"
+                elif checked is not None:
+                    # A checkbox the one before goes on to, by the same
+                    # command (``... and the Sync box``).
+                    m, box = box_rx.search(clause), checked
                 if m:
                     label = (
                         values[int(m.group("ph"))]
                         if m.group("ph")
                         else m.group("label")
                     )
-                    label = _clean_label(label or "")
+                    # At most one control noun ends a checkbox's label: one
+                    # already dropped (``box`` of ``the Track and Field
+                    # box``, or one a placeholder's label ended at) leaves
+                    # the rest whole (``Track and Field``).
+                    dropped = bool(m.group("ph") or m.groupdict().get("noun"))
+                    dropped = dropped or m.re is box_rx
+                    label = _clean_label(label or "", trailing=not dropped)
                     if label:
-                        add("write", label, "0" if m.group("un") else "1")
+                        add("write", label, box)
                         hit = True
+            checked = box if hit and box is not None else None
             with_at = re.search(r"\bwith\b", clause, re.I)
             if not hit and (
                 with_list
@@ -350,28 +568,78 @@ def compile_write_obligations(
     # The record the writes go to.
     ident_rxs = (
         re.compile(
-            rf"\b[a-z]+\s+(?:named|called|titled)\s+{_PH.format(name='v_ph')}", re.I
+            rf"\b{_NOUN}\s+(?:named|called|titled)\s+{_PH.format(name='v_ph')}", re.I
         ),
         re.compile(
-            rf"\bwith\s+(?:\w+\s+)?(?:code|id|number|name)\s+{_PH.format(name='v_ph')}",
+            rf"\bwith\s+(?P<id_label>(?:{_W}+\s+)?(?:{_ID_NOUNS}))\s+"
+            rf"{_PH.format(name='v_ph')}",
             re.I,
         ),
         re.compile(
-            rf"\bfor\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
+            rf"\bfor\s+(?!(?:{_UI_NOUNS})\b){_NOUN}\s+{_PH.format(name='v_ph')}", re.I
         ),
-        re.compile(rf"\bwhose\s+[\w ]{{1,40}}?\s+is\s+{_PH.format(name='v_ph')}", re.I),
+        re.compile(
+            rf"\bwhose\s+(?P<id_label>(?:{_W}| ){{1,40}}?)\s+is\s+"
+            rf"{_PH.format(name='v_ph')}",
+            re.I,
+        ),
         re.compile(
             rf"\bfor\s+(?:company|organization|organisation)\s+{_PH.format(name='v_ph')}",
             re.I,
         ),
         re.compile(
-            rf"\bthe\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
+            rf"\bthe\s+(?!(?:{_UI_NOUNS})\b){_NOUN}\s+{_PH.format(name='v_ph')}", re.I
         ),
     )
-    written = {o.expected_value.lower() for o in out if o.kind == "write"}
+    # Values as they compare, a URI in its own case (``urn:example:ABC`` is
+    # never a written ``urn:example:abc``), each under the field written.
+    written = {
+        (_label_key(o.label), _norm_value(_squash(o.expected_value)))
+        for o in out
+        if o.kind == "write"
+    }
+    # Each identity once per field the instruction names for it (``Ref`` of
+    # ``whose Ref is 'urn:example:ABC'``, ``Record ID`` of ``with Record ID
+    # 'A'``), so a read-back's own field showing another record refutes it,
+    # and ``Ref`` and ``Key`` both of ``with Ref 'A' whose Key is 'A'``. Only
+    # that field's own write of the value stands for it: ``Set Note to
+    # 'Alpha'`` never does for ``with Ref 'Alpha'``. A value the instruction
+    # gives no field for is the ``record``'s, a fallback, never an own field
+    # (``Record: 123`` names no other record than ``named 'Alpha'``), kept
+    # whatever a write holds (``Set Note to 'urn:example:A'`` never stands
+    # for ``named 'urn:example:A'``), but where a named field holds it.
+    identities: dict[tuple[str, str], tuple[str, str]] = {}
     for rx in ident_rxs:
         for m in rx.finditer(protected):
             value = values[int(m.group("v_ph"))]
-            if value.lower() not in written:
-                add("record_identity", "record", value)
+            named = m.groupdict().get("id_label")
+            label = _identity_label(named) if named else None
+            key = _norm_value(_squash(value))
+            if label:
+                if (_label_key(label), key) not in written:
+                    identities.pop(("", key), None)
+                    identities.setdefault((_label_key(label), key), (label, value))
+            elif not any(k == key for _l, k in identities):
+                identities[("", key)] = ("record", value)
+    for (field, _key), (label, value) in identities.items():
+        add("record_identity", label, value, fallback=not field)
     return out
+
+
+def _label_key(label: str) -> str:
+    """``label`` as labels compare (:func:`~openadapt.transducer_fields.
+    label_key`)."""
+    return label_key(label)
+
+
+def _identity_label(raw: str) -> str | None:
+    """The field an identity is named by (:func:`_clean_label`), a leading
+    ``Record`` kept (``Record ID``, ``Record Locator``, ``Record ID field``
+    reads ``Record ID``): that is the field's name, never only ``ID``."""
+    label = _clean_label(raw)
+    whole = _TRAILING.sub("", " ".join(raw.split())).strip()
+    if label:
+        named = re.search(rf"\brecord\s+{re.escape(label)}$", whole, re.I)
+        if named:
+            return whole[named.start() :]
+    return label

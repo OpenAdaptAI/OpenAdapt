@@ -17,6 +17,15 @@ failures as warnings and exits 0, which is what a push to main does. The
 nightly run and a local run enforce the absolute check. ``policy`` maps a CI
 event to these options for the root test.
 
+Files outside the table have a ceiling: with ``--base``, a ``.py`` or ``.ts``
+file under ``openadapt/`` or ``packages/`` that the change adds may not pass
+1,500 lines, and one the change grows may not cross from 1,500 or fewer to
+more. A file already above the ceiling on the base is grandfathered: growing
+it prints a note asking for a budget row, and adding that row pins it. Without
+a base the check can't tell new files from old ones, so the ceiling applies
+only with ``--base``. Generated and vendored trees (``node_modules``,
+``dist``, ``build``, ``.d.ts``) are left out.
+
 Usage: python scripts/check_file_size_ratchet.py [--root PATH] [--base REF]
        [--report-only]
 """
@@ -35,6 +44,10 @@ DOC = Path("packages/flow/docs/design/DECOMPOSITION.md")
 BEGIN = "<!-- size-ratchet:begin -->"
 END = "<!-- size-ratchet:end -->"
 ROW = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*(\d+)\s*\|\s*$")
+CEILING = 1500
+CEILING_ROOTS = ("openadapt/", "packages/")
+CEILING_SUFFIXES = (".py", ".ts")
+CEILING_SKIP = re.compile(r"(^|/)(node_modules|dist|build)/|\.d\.ts$")
 
 
 @dataclass(frozen=True)
@@ -124,6 +137,88 @@ def renamed_from(root: Path, base: str) -> dict[str, str]:
     return renames
 
 
+def under_ceiling_rule(path: str) -> bool:
+    return (
+        path.startswith(CEILING_ROOTS)
+        and path.endswith(CEILING_SUFFIXES)
+        and not CEILING_SKIP.search(path)
+    )
+
+
+def changed_since(root: Path, base: str) -> dict[str, str | None]:
+    """Path -> its path on ``base`` (None when new) for files changed since it.
+
+    Covers committed and working-tree changes, renames, and untracked files.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-status", "-M", base],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"git diff against {base!r} failed: {result.stderr.strip()}")
+    changed: dict[str, str | None] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        status = fields[0][:1]
+        if status == "R" and len(fields) == 3:
+            changed[fields[2]] = fields[1]
+        elif status in ("A", "C") and len(fields) >= 2:
+            changed[fields[-1]] = None
+        elif status == "M" and len(fields) == 2:
+            changed[fields[1]] = fields[1]
+    untracked = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for path in untracked.stdout.splitlines():
+        changed.setdefault(path, None)
+    return changed
+
+
+def ceiling_failures(
+    root: Path, base: str, listed: set[str]
+) -> tuple[list[str], list[str]]:
+    """(failures, notes) for files outside the table that end above ``CEILING``.
+
+    A new file over the ceiling, or one this change grew across it, fails. A
+    file already over it on the base is grandfathered: growth is a note.
+    """
+    failures: list[str] = []
+    notes: list[str] = []
+    for path, origin in sorted(changed_since(root, base).items()):
+        if path in listed or not under_ceiling_rule(path):
+            continue
+        if not (root / path).is_file():
+            continue
+        lines = count_lines(root / path)
+        if lines <= CEILING:
+            continue
+        old = read_at(root, base, origin) if origin else None
+        if old is None:
+            failures.append(
+                f"{path}: new file with {lines} lines, over the {CEILING}-line "
+                "ceiling for new modules. Split it into smaller modules."
+            )
+            continue
+        before = old.count(b"\n")
+        if before <= CEILING:
+            failures.append(
+                f"{path}: grew from {before} to {lines} lines, past the "
+                f"{CEILING}-line ceiling. Put new code in a new module."
+            )
+        elif lines > before:
+            notes.append(
+                f"{path}: grew from {before} to {lines} lines; it was already "
+                f"over the {CEILING}-line ceiling on the base. To pin it, add a "
+                f"row to {DOC} at its base size."
+            )
+    return failures, notes
+
+
 def policy(env: Mapping[str, str]) -> tuple[str | None, bool]:
     """(base, report_only) for a CI event; nightly and local runs are strict.
 
@@ -142,6 +237,7 @@ def check(root: Path, base: str | None = None) -> tuple[list[str], list[str]]:
     With ``base``, an over-budget or missing file fails only when the change
     from ``base`` grew it, removed it or changed its budget row, and raising a
     budget or dropping the row of a file that still exists always fails.
+    With ``base``, files outside the table also meet ``CEILING``.
     """
     budgets = parse_budgets((root / DOC).read_text(encoding="utf-8"))
     before = base_budgets(root, base) if base else {}
@@ -206,6 +302,10 @@ def check(root: Path, base: str | None = None) -> tuple[list[str], list[str]]:
                 f"{budget.path}: {lines} lines, budget {budget.lines}. "
                 f"Lower the budget to {lines} in {DOC}."
             )
+    if base is not None:
+        over, grandfathered = ceiling_failures(root, base, listed)
+        failures.extend(over)
+        notes.extend(grandfathered)
     return failures, notes
 
 

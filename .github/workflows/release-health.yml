@@ -18,6 +18,12 @@ name: Release health
 # uploaded raw audio waveforms to a third party, merged to main, and sat
 # unreleased while PyPI's only installable version still contained it.
 #
+# Lanes (.github/release-health.json): the launcher, openadapt-flow and
+# Desktop. The flow lane counts only commits under packages/flow/ and alerts
+# on version drift: packages/flow/pyproject.toml on main ahead of the newest
+# openadapt-flow-v* tag past its grace window, the state a red main left
+# behind when it froze releases without anyone noticing.
+#
 # Three triggers, one script:
 #   schedule      -- the actual detector. Bounds "how long can a releasable fix
 #                    sit unnoticed" to ~7h instead of "until someone looks".

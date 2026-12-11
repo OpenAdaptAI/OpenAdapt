@@ -243,10 +243,6 @@ def test_frozen_notice_inventory_binds_concrete_archive_bytes(
         "third_party/python/fastapi/001-LICENSE": b"fastapi MIT\n",
         "third_party/python/starlette/001-LICENSE.md": b"starlette BSD\n",
         "third_party/python/uvicorn/001-LICENSE.md": b"uvicorn BSD\n",
-        "third_party/python/alembic/001-LICENSE": b"alembic MIT\n",
-        "third_party/python/mako/001-LICENSE": b"mako MIT\n",
-        "third_party/python/pympler/001-LICENSE": b"Apache\n",
-        "third_party/python/pympler/002-NOTICE": b"Pympler notice\n",
         "third_party/python/sqlalchemy/001-LICENSE": b"sqlalchemy MIT\n",
         verify.PYINSTALLER_NOTICE_MEMBER: bootloader_notice,
     }

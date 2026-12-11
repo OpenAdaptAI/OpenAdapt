@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -36,6 +37,17 @@ from benchmark.tx_acid import (  # noqa: E402
 from benchmark.tx_acid.baselines import _http_json_request  # noqa: E402
 from openadapt_flow.tx.types import TxTask  # noqa: E402
 
+# Wall-clock bounds in unit shards turn runner load into a red main (#2843):
+# loaded CI runners have measured 782-849 ms for a seed that takes well under
+# 400 ms on an idle machine. Unit tests keep only a generous sanity ceiling
+# that catches pathological regressions (e.g. a commit per row); the tight
+# seed budget runs only when OPENADAPT_TX_ACID_PERF=1 is set.
+_SEED_SANITY_CEILING_MS = 15_000.0
+_SEED_PERF_BUDGET_MS = 400.0
+# Generous deadline for background workers to reach the op floor; the poll
+# exits as soon as the floor is reached, so healthy runs stay fast.
+_BG_OPS_DEADLINE_S = 15.0
+
 
 def test_import_boundary_zero_vision_or_ml_imports() -> None:
     """Ensure benchmark/tx_acid contains zero vision/ML imports."""
@@ -63,7 +75,7 @@ def test_clinical_chart_server_wal_pagination_and_normalization() -> None:
     with ClinicalChartServer(seed_rows=1_000) as srv:
         assert srv.journal_mode().lower() == "wal"
         assert srv.count_rows() == 1_000
-        assert srv.seed_duration_ms < 400.0
+        assert srv.seed_duration_ms < _SEED_SANITY_CEILING_MS
 
         # Collection GET caps page size at 200 and exposes links.next without snapshot token
         status, _, page = _http_json_request(
@@ -248,15 +260,15 @@ def test_claims_ledger_server_occ_phone_and_iso_date_normalization() -> None:
 
 
 def test_50k_seed_speed_and_8_worker_background_concurrency() -> None:
-    """Verify <400ms 50k-row bulk seed and lock-free 8-worker concurrency across all 3 servers."""
+    """Verify a complete 50k-row bulk seed and lock-free 8-worker concurrency across all 3 servers."""
     with ClinicalChartServer(seed_rows=50_000) as srv_50k:
         assert srv_50k.count_rows() == 50_000
-        assert srv_50k.seed_duration_ms < 400.0
+        assert srv_50k.seed_duration_ms < _SEED_SANITY_CEILING_MS
 
     for cls in (ClinicalChartServer, ReplaceTaskServer, ClaimsLedgerServer):
         with cls(seed_rows=1_000) as srv:
             with BackgroundTrafficGenerator(srv, num_workers=8, interval_s=0.001) as bg:
-                deadline = time.perf_counter() + 0.5
+                deadline = time.perf_counter() + _BG_OPS_DEADLINE_S
                 while bg.ops_completed < 24 and time.perf_counter() < deadline:
                     time.sleep(0.005)
                 # Perform concurrent foreground O(1) read while workers hammer SQLite WAL
@@ -271,6 +283,17 @@ def test_50k_seed_speed_and_8_worker_background_concurrency() -> None:
             assert bg.errors == [], (
                 f"Unexpected SQLite/HTTP concurrency errors: {bg.errors}"
             )
+
+
+@pytest.mark.skipif(
+    os.environ.get("OPENADAPT_TX_ACID_PERF") != "1",
+    reason="wall-clock seed budget; set OPENADAPT_TX_ACID_PERF=1 on an idle machine",
+)
+def test_50k_seed_perf_budget() -> None:
+    """Opt-in perf check: the 50k-row bulk seed finishes within the 400 ms budget."""
+    with ClinicalChartServer(seed_rows=50_000) as srv_50k:
+        assert srv_50k.count_rows() == 50_000
+        assert srv_50k.seed_duration_ms < _SEED_PERF_BUDGET_MS
 
 
 def test_fault_injecting_proxy_all_6_write_faults_plus_occ_race() -> None:

@@ -1019,12 +1019,213 @@ def test_a_plaintext_draft_block_stays_on_its_own_thread(
 
     worker = threading.Thread(target=other)
     worker.start()
-    with at_rest.plaintext_draft("a JIT draft"):
+    with at_rest.plaintext_draft("a JIT draft", root=tmp_path / "draft"):
         assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
         inside.set()
         done.wait(5)
     worker.join(5)
     assert seen == [True]
+
+
+def test_a_plaintext_draft_covers_only_its_own_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exception is bound to the draft's directory, not to the context:
+    an unrelated bundle written inside the block (or by an asyncio task that
+    inherits the context) still seals."""
+
+    import asyncio
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    draft_dir, other_dir = tmp_path / "draft", tmp_path / "other"
+
+    async def from_a_task() -> list[bool]:
+        async def write(path: Path) -> bool:
+            return at_rest.seal_new("a compiled bundle", path)
+
+        return [
+            await asyncio.create_task(write(draft_dir / "bundle")),
+            await asyncio.create_task(write(other_dir / "bundle")),
+        ]
+
+    with at_rest.plaintext_draft("a JIT draft", root=draft_dir):
+        assert not at_rest.seal_new("a compiled bundle", draft_dir)
+        assert not at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        assert at_rest.seal_new("a compiled bundle", other_dir)
+        # A sibling whose name starts with the root's is not inside it.
+        assert at_rest.seal_new("a compiled bundle", tmp_path / "draft-other")
+        # A path that climbs out of the root is not inside it.
+        assert at_rest.seal_new("a compiled bundle", draft_dir / ".." / "other")
+        assert asyncio.run(from_a_task()) == [False, True]
+
+
+def test_a_task_that_outlives_its_plaintext_draft_block_seals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ContextVar.reset`` restores only the exiting context. A task started
+    inside the block holds a copy that still named the draft, so a write it
+    made after the block closed was plaintext."""
+
+    import asyncio
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    draft_dir = tmp_path / "draft"
+
+    async def main() -> tuple[bool, bool]:
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def child() -> tuple[bool, bool]:
+            before = at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+            started.set()
+            await resume.wait()
+            after = at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+            return before, after
+
+        with at_rest.plaintext_draft("a JIT draft", root=draft_dir):
+            task = asyncio.create_task(child())
+            await started.wait()
+        assert at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        resume.set()
+        return await task
+
+    before, after = asyncio.run(main())
+    assert before is False
+    assert after is True
+
+
+def test_a_forked_child_of_a_plaintext_draft_block_seals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fork()`` copies the open handle (``active=True``) into the child,
+    where the parent closing the block can never clear it, so a forked worker
+    wrote plaintext for as long as it lived. The exception holds only in the
+    process that opened the block."""
+
+    import os
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    draft_dir = tmp_path / "draft"
+    parent = os.getpid()
+    with at_rest.plaintext_draft("a JIT draft", root=draft_dir):
+        assert not at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        monkeypatch.setattr(os, "getpid", lambda: parent + 1)
+        assert at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        monkeypatch.setattr(os, "getpid", lambda: parent)
+        assert not at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+
+
+def _bare_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+) -> list[Any]:
+    """Recordings whose capture does nothing, to watch only the at-rest choice."""
+
+    import importlib
+
+    from openadapt_flow import at_rest
+
+    compile_agent_module = importlib.import_module("openadapt_flow.jit.compile_agent")
+    Recording = compile_agent_module.Recording
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Recording, "_enter_capture", lambda self: self)
+    monkeypatch.setattr(Recording, "_exit_capture", lambda self, *exc: False)
+    return [
+        Recording(
+            SimpleNamespace(
+                withhold_credentials=False, program_dir=tmp_path / f"program{i}"
+            ),
+            {},
+            {},
+            "test",
+        )
+        for i in range(count)
+    ]
+
+
+def test_a_capture_writes_plaintext_without_touching_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The capture's plaintext choice is not an environment variable: a child
+    process it starts and every later write keep the default."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    (rec,) = _bare_recordings(tmp_path, monkeypatch, 1)
+    before = dict(os.environ)
+    inside = threading.Event()
+    done = threading.Event()
+    seen: list[bool] = []
+
+    def other() -> None:
+        inside.wait(5)
+        seen.append(at_rest.seal_new("a compiled bundle", tmp_path / "other"))
+        done.set()
+
+    worker = threading.Thread(target=other)
+    worker.start()
+    with rec:
+        assert dict(os.environ) == before
+        assert not at_rest.seal_new("a compiled bundle", tmp_path / "program0")
+        # A write outside the program directory keeps sealing.
+        assert at_rest.seal_new("a compiled bundle", tmp_path / "draft")
+        inside.set()
+        done.wait(5)
+    worker.join(5)
+    # Another thread kept sealing while the capture was open.
+    assert seen == [True]
+    assert dict(os.environ) == before
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "after")
+
+
+def test_overlapping_captures_leave_plaintext_off_whatever_order_they_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two captures in one process, the first ending first: with the process
+    wide opt-out, the second restored the first's setting and left plaintext
+    on for the rest of the process."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    first, second = _bare_recordings(tmp_path, monkeypatch, 2)
+    started = threading.Event()
+    first_ended = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            with second:
+                started.set()
+                first_ended.wait(5)
+                assert not at_rest.seal_new(
+                    "a compiled bundle", tmp_path / "program1" / "bundle"
+                )
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_second)
+    with first:
+        worker.start()
+        started.wait(5)
+    first_ended.set()
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "between")
+    worker.join(5)
+    assert errors == []
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "after")
+    assert at_rest.OPT_OUT_ENV not in os.environ
+    assert at_rest.ENCRYPT_ENV not in os.environ
 
 
 def test_strict_mode_refuses_the_draft_recompile(

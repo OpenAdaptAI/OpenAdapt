@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openadapt-desktop"
-version = "0.35.5"
+version = "0.35.6"
 description = "The OpenAdapt desktop app and local engine: record a data-entry task, run it on a list, and check each saved record"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -64,9 +64,10 @@ dependencies = [
     "packaging>=24",
     # Qualification evidence is signed locally. Version 50 fixes
     # PYSEC-2026-3552 and the other known advisories on the former Intel macOS
-    # pin. PyPI has no Intel wheel, so frozen builds compile it from the locked
-    # source archive against the static Homebrew OpenSSL libraries.
-    "cryptography>=50,<51",
+    # pin; the lock carries 51. PyPI has no Intel wheel, so frozen builds
+    # compile the locked source archive (Rust 1.85 or newer) against the static
+    # Homebrew OpenSSL libraries.
+    "cryptography>=50,<52",
     "loguru",
     "psutil",
     # Pure-Python, dependency-free, BSD-licensed QR encoder. The mobile

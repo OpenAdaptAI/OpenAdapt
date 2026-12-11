@@ -197,17 +197,15 @@ COPYLEFT_LICENSE_RE = re.compile(
     r"GNU (?:AFFERO |LESSER )?GENERAL PUBLIC LICENSE)",
     re.IGNORECASE,
 )
-# Matplotlib's wheel metadata embeds the full notices for its bundled
-# components. FreeType is offered under ``FTL OR GPL-2.0-or-later``; OpenAdapt
-# redistributes it under the permissive FTL alternative. Keep this exception
-# bound to the exact reviewed version and complete metadata bytes so a future
-# Matplotlib release, platform-specific metadata drift, or a newly introduced
-# copyleft-only component fails closed and requires a fresh review.
-REVIEWED_PERMISSIVE_DUAL_LICENSE_EVIDENCE = {
-    ("matplotlib", "3.11.1"): (
-        "a000c9b0ba20e722b42edf7081b936cc8f9fa5f62d4265b4fd0c45826d633a65"
-    ),
-}
+# A distribution whose license metadata names a copyleft license only as one
+# alternative of a dual license (for example ``FTL OR GPL-2.0-or-later``) may
+# be redistributed under its permissive alternative after review. Bind each
+# exception to the exact reviewed version and the sha256 of its complete
+# metadata bytes, ``(name, version) -> sha256``, so any release, platform
+# metadata drift, or newly introduced copyleft-only component fails closed and
+# requires a fresh review. The frozen closure currently needs none: Matplotlib,
+# the last entry, left it when openadapt-capture 1.4.0 dropped the dependency.
+REVIEWED_PERMISSIVE_DUAL_LICENSE_EVIDENCE: dict[tuple[str, str], str] = {}
 # Some upstream wheels omit their concrete license file even though their
 # source release carries one. Do not replace that missing file with a broad
 # metadata-only allowance. Pin the exact distribution version, upstream commit,
@@ -339,9 +337,6 @@ REQUIRED_NOTICE_TOKENS: dict[str, tuple[str, ...]] = {
     "fastapi": ("license",),
     "starlette": ("license",),
     "uvicorn": ("license",),
-    "alembic": ("license",),
-    "mako": ("license",),
-    "pympler": ("license", "notice"),
     "sqlalchemy": ("license",),
 }
 FIRST_PARTY_MIT_FALLBACK = frozenset(

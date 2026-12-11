@@ -1018,7 +1018,7 @@ def confirm_params(
                 "a JIT draft (its recording and bundle are plaintext by design)",
                 program,
             )
-            with at_rest.plaintext_draft("a JIT draft"):
+            with at_rest.plaintext_draft("a JIT draft", root=program):
                 apply_decisions(
                     candidate["compiled_recording"],
                     bundle,
@@ -1305,9 +1305,9 @@ def admit(
 ) -> dict[str, Any]:
     """A person admits a DRAFT and the signed admission manifest is written.
 
-    Needs an interactive terminal (stdin and stdout), the same as
-    ``jit admit --principal``: a name with no terminal behind it could come
-    from any script or agent. Headless callers use :func:`admit_with_key`.
+    Needs an interactive terminal: stdin, and stdout or stderr (``wrap``
+    keeps stdout for its JSON result). A name with no terminal behind it
+    could come from any script or agent. Headless callers use :func:`admit_with_key`.
 
     Refuses unless the review, the read-back coverage and a passing canary
     are all for the bundle's current digest, there are no placeholder

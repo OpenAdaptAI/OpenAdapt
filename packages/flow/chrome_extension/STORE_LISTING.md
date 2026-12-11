@@ -106,16 +106,25 @@ keys, passwords, authorization headers, cookies, tokens, and query secrets are
 redacted locally before leaving the extension; response bodies are never
 captured, and nothing is sent to remote or cloud servers.
 
-### Host Permissions (`<all_urls>`)
+### Host Permissions (`http://*/*`, `https://*/*`)
 
 Users run structured form workflows across a wide variety of self-hosted,
 internal, and third-party web portals (such as carrier quoting portals, EHRs,
-and enterprise web apps) whose domains cannot be enumerated in advance. Outside
-an active user-initiated recording or co-pilot run, the extension performs no
-background page scanning, popup tracking, or network capture. Host access is
-used solely during an active run or user-invoked side panel session to render
-field highlights, detect sign-in/MFA walls on the active run's tab, and relay
-locally redacted workflow evidence to the local desktop runtime.
+and enterprise web apps) whose domains cannot be enumerated in advance. Host
+access covers web pages only (`http` and `https`), not local files or other
+schemes. Outside an active user-initiated recording or co-pilot run, the
+extension performs no background page scanning, popup tracking, or network
+capture. During a run or recording, host access is used only on the run's or
+recording's tab and the tabs and popups opened from it, such as a sign-in
+window: to detect sign-in/MFA walls and relay locally redacted workflow
+evidence to the local desktop runtime. Capture stops on these tabs when the
+run or recording ends or its tab closes. Field highlights appear only on the
+run's tab and the tabs and popups opened from it; when a run ends, its final
+highlights stay on the tab it ran on until that tab closes or another run
+starts. Other tabs are never captured and never receive highlights. The
+content script runs
+in every frame of a page because many EHRs and portals put their forms inside
+iframes.
 
 ### Remote Code Certification
 

@@ -46,6 +46,7 @@ from openadapt.demo_synthesis import (  # noqa: E402
     canonical_json,
     collect_paginated,
     compile_record_program,
+    item_digest_of,
     item_file_name,
     load_synthesized_program,
     parse_record,
@@ -467,6 +468,51 @@ def test_identity_match_uses_whole_tokens() -> None:
     )
 
 
+def test_identifiers_with_digits_match_with_their_case() -> None:
+    # aB12 and Ab12 are two identifiers: only the digits make one an ID.
+    assert not _identity_matches("SYNTH Ab12", {"l": "SYNTH", "id": "aB12"})
+    assert _identity_matches("SYNTH aB12", {"l": "SYNTH", "id": "aB12"})
+    assert not _identity_matches("SYNTH p-100A", {"l": "SYNTH", "id": "P-100a"})
+    assert _identity_matches("SYNTH P-100a", {"l": "SYNTH", "id": "P-100a"})
+    # Names still match a header in capitals.
+    assert _identity_matches(
+        "HARTWELL, MAREN MRN 4471029",
+        {"f": "Maren", "l": "Hartwell", "m": "4471029"},
+    )
+    assert _identity_matches("synth aB12", {"l": "SYNTH", "id": "aB12"})
+
+
+def test_identifiers_differing_only_in_case_stay_two_identity_values() -> None:
+    from openadapt.demo_synthesis import _distinct_identity
+
+    identity = {"l": "SYNTH", "a": "aB12", "b": "Ab12"}
+    # Deduplicated under the same case rule as the match: two identifiers.
+    assert _distinct_identity(identity) == ["SYNTH", "aB12", "Ab12"]
+    # Plain words still fold: "long" adds nothing to "Jane Long".
+    assert _distinct_identity({"a": "Jane Long", "b": "long"}) == ["Jane Long"]
+
+    class Pager(_CopyPager):
+        def identity_text(self) -> str:
+            return "SYNTH aB12"
+
+    # Without the fix, Ab12 folds into aB12 and this header passes.
+    with pytest.raises(Escalation, match="WRONG_RECORD"):
+        collect_paginated(Pager("", ""), identity=identity, settle_s=0)  # type: ignore[arg-type]
+
+
+def test_identity_match_and_dedup_fold_case_alike() -> None:
+    from openadapt.demo_synthesis import _distinct_identity
+
+    # One case fold (str.casefold) for both: "Straße" is "STRASSE", while
+    # "KIR" and "Kır" stay two words, so one "KIR" never counts as both.
+    assert _identity_matches("STRASSE 12", {"a": "Straße"})
+    assert _identity_matches("Straße", {"a": "STRASSE"})
+    expected = {"a": "KIR", "b": "Kır"}
+    assert _distinct_identity(expected) == ["KIR", "Kır"]
+    assert not _identity_matches("KIR KIR", expected)
+    assert _identity_matches("KIR, Kır", expected)
+
+
 class _OnePagePager:
     def identity_text(self) -> str:
         return "Longer 91234"
@@ -526,6 +572,9 @@ class FakeKernel:
     def require_origin(self) -> None:
         return None
 
+    def on_origin(self) -> bool:
+        return True
+
     def settle_writes(self) -> bool:
         return True
 
@@ -544,6 +593,12 @@ class FakeKernel:
 
     def screenshot(self) -> bytes:
         return b"png"
+
+    def is_visible(self, anchor_id: str) -> bool:
+        return True
+
+    def wait(self, seconds: float) -> None:
+        return None
 
     def click(self, anchor_id: str) -> None:
         if self.catalog.spec(anchor_id).commits:
@@ -768,12 +823,14 @@ for _name, _banner in (
     )
 #: A write already in flight when Save (which sends nothing) is clicked; its
 #: late 2xx answer and the line it shows belong to no click.
+#: The status shows below Save: the late answer never moves Save from
+#: under the pointer, which would halt the click before the press.
 _PAGES["/chart-inflight"] = (
-    '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
+    '<div id="header">Patient: LONG, JANE</div>'
     "<script>fetch('/save-slow', {method: 'POST', body: 'x'}).then(r => r.json())"
     ".then(d => { document.getElementById('status').innerText = "
     "'Saved note for LONG, JANE'; });</script>"
-    '<button id="save">Save</button>'
+    '<button id="save">Save</button><div id="status"></div>'
 )
 _PAGES["/pager-bad-copy"] = _PAGES["/pager"].replace(
     "document.getElementById('body').innerText", "'Some other text'"
@@ -1219,6 +1276,35 @@ def test_load_checks_the_bundle_digest_and_exact_anchor_definitions(
     meta_path.write_text(json.dumps(meta))
     with pytest.raises(Escalation, match="PROGRAM_META_MISMATCH"):
         load_synthesized_program(program_path, catalog=_catalog(), input_fields=SCHEMA)
+
+
+@pytest.mark.parametrize(
+    ("saved", "loaded"), [((), ("A",)), (("A",), ()), (("A",), ("B",))]
+)
+def test_load_checks_the_identity_labels_each_anchor_was_verified_with(
+    tmp_path: Path, saved: tuple[str, ...], loaded: tuple[str, ...]
+) -> None:
+    import dataclasses
+
+    def catalog(labels: tuple[str, ...]) -> AnchorCatalog:
+        cat = _catalog()
+        cat.anchors["go"] = dataclasses.replace(
+            cat.anchors["go"], identity_labels=labels
+        )
+        return cat
+
+    _, result = _synthesize(tmp_path, catalog=catalog(saved))
+    program_path = tmp_path / "program.py"
+    meta_path = save_program(result, program_path)
+    recorded = json.loads(meta_path.read_text())["anchors"]
+    go = next(a for a in recorded if a["anchor_id"] == "go")
+    assert go.get("identity_labels", []) == list(saved)
+    load_synthesized_program(program_path, catalog=catalog(saved), input_fields=SCHEMA)
+    # The same anchor with other identity labels splits headers differently.
+    with pytest.raises(Escalation, match="ANCHOR_CHANGED"):
+        load_synthesized_program(
+            program_path, catalog=catalog(loaded), input_fields=SCHEMA
+        )
 
 
 def test_identity_needs_contiguous_phrases_and_distinct_values() -> None:
@@ -2096,6 +2182,799 @@ def test_a_non_committing_copy_is_still_retried() -> None:
         assert Pager.copies == clicks
 
 
+class _CopyPager:
+    """One page whose visible body and clipboard text a test sets."""
+
+    def __init__(self, visible: str, copied: str) -> None:
+        self.visible, self.copied = visible, copied
+
+    def identity_text(self) -> str:
+        return "LONG, JANE MRN 123"
+
+    def is_empty(self) -> bool:
+        return False
+
+    def page_digest(self) -> str:
+        return "d1"
+
+    def read_fields(self) -> dict[str, str]:
+        return {}
+
+    def visible_body(self) -> str:
+        return self.visible
+
+    def copy_body(self, sentinel: str) -> str:
+        return self.copied
+
+    def next_state(self) -> bool:
+        return False
+
+    def wait(self, seconds: float) -> None:
+        return None
+
+
+class _SwitchDuringReadPager(_CopyPager):
+    """Record A12's last page turns into record B34's while it is read."""
+
+    def __init__(self, when: str, change: str) -> None:
+        super().__init__("note of A12", "note of A12")
+        self.when, self.change = when, change
+        self.header, self.digest = "SYNTH A12", "page of A12"
+
+    def _switch(self) -> None:
+        if self.change == "record":
+            self.header = "SYNTH B34"
+        self.digest = "page of B34"
+        self.visible = self.copied = "note of B34"
+
+    def identity_text(self) -> str:
+        return self.header
+
+    def page_digest(self) -> str:
+        return self.digest
+
+    def read_fields(self) -> dict[str, str]:
+        fields = {"title": "note of A12"}
+        if self.when == "read":
+            self._switch()
+        return fields
+
+    def copy_body(self, sentinel: str) -> str:
+        copied = self.copied
+        if self.when == "copy":
+            self._switch()
+            # A record switch lands just after the copy; a page switch lands
+            # before the clipboard is filled.
+            if self.change == "page":
+                copied = self.copied
+        return copied
+
+
+@pytest.mark.parametrize(
+    ("when", "change", "code"),
+    [
+        ("read", "record", "WRONG_RECORD"),
+        ("read", "page", "STALE_PAGE"),
+        ("copy", "record", "WRONG_RECORD"),
+        # The clipboard holds B34's note, which is not the body checked.
+        ("copy", "page", "STALE_CLIPBOARD"),
+    ],
+)
+def test_a_page_that_changes_during_its_read_or_copy_is_refused(
+    when: str, change: str, code: str
+) -> None:
+    # Next is disabled: no later page check could catch the switch instead.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _SwitchDuringReadPager(when, change),  # type: ignore[arg-type]
+            identity={"l": "SYNTH", "id": "A12"},
+            settle_s=0,
+        )
+    assert exc.value.code == code
+
+
+class _FieldsOfAnotherItemPager(_CopyPager):
+    """The title is read while item B shows; the body once item A is back."""
+
+    def __init__(self) -> None:
+        super().__init__("Body A", "Body A")
+        self.title_reads = 0
+
+    def read_fields(self) -> dict[str, str]:
+        self.title_reads += 1
+        return {"title": "Title B" if self.title_reads == 1 else "Title A"}
+
+
+def test_a_pager_read_field_by_field_never_mixes_two_items() -> None:
+    # Header and page digest show item A on both looks; without reading the
+    # item's content again this returns Title B beside Body A.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _FieldsOfAnotherItemPager(),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+
+
+def test_a_snapshot_whose_digest_is_not_its_content_is_refused() -> None:
+    from openadapt.demo_synthesis import item_digest_of
+
+    class Pager(_CopyPager):
+        def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
+            digest = item_digest_of({"title": "Title A"}, "Body A")
+            return "LONG, JANE MRN 123", {"title": "Title B"}, "Body A", digest
+
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            Pager("Body A", "Body A"),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+
+
+class _LegacyPager(_CopyPager):
+    """A pager with no snapshot: another record with the same note loads as
+    its Next control is looked at, and shows Next disabled."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.header = "LONG, JANE MRN 123"
+
+    def identity_text(self) -> str:
+        return self.header
+
+    def next_state(self) -> bool:
+        self.header = "LONG, JOHN MRN 456"
+        return False
+
+
+def test_a_record_switch_during_the_next_lookup_halts_without_a_snapshot() -> None:
+    # The item's fields and body read again are the same: only the identity
+    # header shows the other record. Without that check this returns one
+    # note filed under MRN 123 and ends the list on MRN 456's Next.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _LegacyPager(),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "WRONG_RECORD"
+
+
+class _PositionMovesOnNextLookupPager(_CopyPager):
+    """A pager with no snapshot whose two notes differ only in their position
+    label: the second shows, with Next disabled, as Next is looked at."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.position = "Item 1 of 2"
+
+    def page_digest(self) -> str:
+        return self.position
+
+    def next_state(self) -> bool:
+        self.position = "Item 2 of 2"
+        return False
+
+
+def test_a_page_change_during_the_next_lookup_halts_without_a_snapshot() -> None:
+    # Fields, body and header read again are the same: only the page digest
+    # shows the other note. Ending there returns one note of two.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _PositionMovesOnNextLookupPager(),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+
+
+class _DigestMovesOnHoverPager(_CopyPager):
+    """Three items; items 1 and 2 share fields and body, and only the page
+    digest tells them apart. Item 2 takes the screen as the pointer reaches
+    Next, before it is pressed."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.at = 1
+        self.pointed = False
+
+    def empty_shown(self) -> bool:
+        return False
+
+    def page_digest(self) -> str:
+        return f"page {self.at}"
+
+    def visible_body(self) -> str:
+        return "Same note." if self.at < 3 else "Last note."
+
+    def copy_body(self, sentinel: str) -> str:
+        return self.visible_body()
+
+    def next_state(self) -> bool:
+        return self.at < 3
+
+    def point_at_next(self) -> None:
+        if not self.pointed:
+            self.pointed = True
+            self.at = 2
+
+    def advance(self) -> None:
+        self.at += 1
+
+
+def test_a_page_change_as_the_pointer_reaches_next_halts_without_a_snapshot() -> None:
+    # Fields, body and header read again after the hover are item 1's: only
+    # the page digest shows item 2. Pressing Next would skip it.
+    pager = _DigestMovesOnHoverPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
+class _FourValueSnapshotHoverPager(_DigestMovesOnHoverPager):
+    """:class:`_DigestMovesOnHoverPager` read from a four-value snapshot,
+    which gives no item text to tell items 1 and 2 apart."""
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
+        body = self.visible_body()
+        return self.identity_text(), {}, body, item_digest_of({}, body)
+
+
+def test_a_four_value_snapshot_still_has_its_page_digest_checked_on_hover() -> None:
+    # The snapshot read again after the hover is item 1's: only the page
+    # digest shows item 2. Pressing Next would skip it.
+    pager = _FourValueSnapshotHoverPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
+class _CopyBringsUpTwinPager(_CopyPager):
+    """Two items alike in fields and body; the copy copies item 1 and shows
+    item 2, whose Next is disabled. Only the page digest tells them apart."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.at = 1
+
+    def empty_shown(self) -> bool:
+        return False
+
+    def page_digest(self) -> str:
+        return f"page {self.at}"
+
+    def copy_body(self, sentinel: str) -> str:
+        self.at = 2
+        return self.copied
+
+    def next_state(self) -> bool:
+        return self.at < 2
+
+
+def test_a_copy_that_brings_up_a_twin_item_halts_without_item_text() -> None:
+    # Ending on item 2's disabled Next would return one item of two.
+    pager = _CopyBringsUpTwinPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
+class _TwinDuringSecondSnapshotPager(_CopyBringsUpTwinPager):
+    """Twin items told apart only by the page digest; item 2 takes the screen
+    during the second snapshot, the one that checks the item read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.snapshots = 0
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
+        self.snapshots += 1
+        if self.snapshots == 2:
+            self.at = 2
+        body = self.visible
+        return self.identity_text(), {}, body, item_digest_of({}, body), ""
+
+    def copy_body(self, sentinel: str) -> str:
+        return self.copied
+
+
+def test_a_page_switch_during_the_second_snapshot_never_resets_the_baseline() -> None:
+    # Item 2's digest, taken after the switch, would pass every later check
+    # and its disabled Next would end the list on one item of two.
+    pager = _TwinDuringSecondSnapshotPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
+def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
+    return collect_paginated(
+        _CopyPager(visible, copied),  # type: ignore[arg-type]
+        identity={"last": "Long", "mrn": "123"},
+        settle_s=0,
+        ocr_spacing=ocr_spacing,
+    )
+
+
+def test_paging_waits_for_the_next_page_and_never_ends_on_a_blank_one() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, pages: list[str], loading: int, marker: bool) -> None:
+            super().__init__("", "")
+            self.pages, self.at = pages, 0
+            self.loading_polls, self.loading = loading, 0
+            self.marker = marker
+
+        def _body(self) -> str:
+            return "" if self.loading else self.pages[self.at]
+
+        def is_empty(self) -> bool:
+            return not self._body()
+
+        def empty_shown(self) -> bool:
+            return self.marker and not self.loading and not self.pages[self.at]
+
+        def page_digest(self) -> str:
+            return self._body()
+
+        def visible_body(self) -> str:
+            return self._body()
+
+        def copy_body(self, sentinel: str) -> str:
+            return self._body()
+
+        def next_state(self) -> bool:
+            return self.at < len(self.pages) - 1
+
+        def advance(self) -> None:
+            self.at += 1
+            self.loading = self.loading_polls
+
+        def wait(self, seconds: float) -> None:
+            self.loading = max(0, self.loading - 1)
+
+    def run(pages: list[str], loading: int = 0, marker: bool = False) -> list[str]:
+        out = collect_paginated(
+            Pager(pages, loading, marker),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+        )
+        return [o["text"] for o in out]
+
+    # The old page's rows are gone while the next one loads: keep waiting.
+    assert run(["note one", "note two"], loading=2) == ["note one", "note two"]
+    # Still blank when the wait runs out: halt, never a partial list.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run(["note one", "note two"], loading=50)
+    # A blank page after Next with no empty marker halts too.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run(["note one", ""])
+    # The catalog's empty marker is a real end of the list.
+    assert run(["note one", ""], marker=True) == ["note one"]
+
+
+def test_paging_never_turns_past_max_pages() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, pages: list[str]) -> None:
+            super().__init__("", "")
+            self.pages, self.at = pages, 0
+
+        def empty_shown(self) -> bool:
+            return False
+
+        def page_digest(self) -> str:
+            return self.pages[self.at]
+
+        def visible_body(self) -> str:
+            return self.pages[self.at]
+
+        def copy_body(self, sentinel: str) -> str:
+            return self.pages[self.at]
+
+        def next_state(self) -> bool:
+            return self.at < len(self.pages) - 1
+
+        def advance(self) -> None:
+            self.at += 1
+
+    def run(pager: Pager, max_pages: int) -> list[str]:
+        out = collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+            max_pages=max_pages,
+        )
+        return [o["text"] for o in out]
+
+    # One page allowed and Next still enabled: halt, never turned.
+    pager = Pager(["note one", "note two"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        run(pager, 1)
+    assert pager.at == 0
+    assert run(Pager(["note one", "note two"]), 2) == ["note one", "note two"]
+
+
+def test_scrolling_never_reads_past_max_pages() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, pages: list[str]) -> None:
+            super().__init__("", "")
+            self.pages, self.at, self.copies = pages, 0, 0
+
+        def empty_shown(self) -> bool:
+            return False
+
+        def page_digest(self) -> str:
+            return self.pages[self.at]
+
+        def visible_body(self) -> str:
+            return self.pages[self.at]
+
+        def copy_body(self, sentinel: str) -> str:
+            self.copies += 1
+            return self.pages[self.at]
+
+        def next_state(self) -> None:
+            return None
+
+        def advance(self) -> None:
+            self.at = min(self.at + 1, len(self.pages) - 1)
+
+    def run(pager: Pager, max_pages: int) -> list[str]:
+        out = collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+            max_pages=max_pages,
+        )
+        return [o["text"] for o in out]
+
+    # Scroll mode, one page allowed: the scroll brings up a second page,
+    # never read or copied.
+    pager = Pager(["note one", "note two"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        run(pager, 1)
+    assert pager.copies == 1
+    # The scroll leaves the one page in place: the list ended within bound.
+    assert run(Pager(["note one"]), 1) == ["note one"]
+    assert run(Pager(["note one", "note two"]), 2) == ["note one", "note two"]
+
+
+class _OneItemScrollPager(_CopyPager):
+    """Scroll mode, one item then ``after`` ("" for the empty marker)."""
+
+    def __init__(self, pages: list[str]) -> None:
+        super().__init__("", "")
+        self.pages, self.at, self.copies = pages, 0, 0
+
+    def is_empty(self) -> bool:
+        return not self.pages[self.at]
+
+    def empty_shown(self) -> bool:
+        return not self.pages[self.at]
+
+    def page_digest(self) -> str:
+        return self.pages[self.at]
+
+    def visible_body(self) -> str:
+        return self.pages[self.at]
+
+    def copy_body(self, sentinel: str) -> str:
+        self.copies += 1
+        return self.pages[self.at]
+
+    def next_state(self) -> None:
+        return None
+
+    def advance(self) -> None:
+        self.at = min(self.at + 1, len(self.pages) - 1)
+
+
+def _scroll_run(pager: _OneItemScrollPager, max_pages: int) -> list[str]:
+    out = collect_paginated(
+        pager,  # type: ignore[arg-type]
+        identity={"last": "Long", "mrn": "123"},
+        settle_polls=3,
+        settle_s=0,
+        max_pages=max_pages,
+    )
+    return [o["text"] for o in out]
+
+
+@pytest.mark.parametrize("max_pages", [0, -1])
+def test_no_page_allowed_reads_and_copies_nothing(max_pages: int) -> None:
+    # Codex R33: max_pages=0 never reads or copies page 1: an item on
+    # screen halts, an empty list ends.
+    pager = _OneItemScrollPager(["note one"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        _scroll_run(pager, max_pages)
+    assert pager.copies == 0
+    assert _scroll_run(_OneItemScrollPager([""]), max_pages) == []
+
+
+@pytest.mark.parametrize("max_pages", [1, 2])
+def test_a_scroll_to_the_empty_marker_on_the_last_page_ends_the_list(
+    max_pages: int,
+) -> None:
+    # Codex R33: the probe scroll past the one page allowed brings up the
+    # empty marker: the list ended there, its one item kept.
+    pager = _OneItemScrollPager(["note one", ""])
+    assert _scroll_run(pager, max_pages) == ["note one"]
+    assert pager.copies == 1
+
+
+class _MarkerBesideItemPager(_OneItemScrollPager):
+    """Codex R34: the scroll brings up "note two" with the empty marker
+    beside it."""
+
+    def is_empty(self) -> bool:
+        return self.at > 0 or not self.pages[self.at]
+
+    def empty_shown(self) -> bool:
+        return self.at > 0
+
+    def has_item(self) -> bool:
+        return bool(self.pages[self.at])
+
+
+def test_an_item_beside_the_empty_marker_past_the_last_page_is_no_end() -> None:
+    pager = _MarkerBesideItemPager(["note one", "note two"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        _scroll_run(pager, 1)
+    # With pages to go, the page is neither read nor taken as the end.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        _scroll_run(_MarkerBesideItemPager(["note one", "note two"]), 2)
+
+
+class _HeaderOnlyScrollPager(_OneItemScrollPager):
+    """Codex R34: the scroll turns only the identity header to another
+    record's, the item and the page digest alike."""
+
+    def identity_text(self) -> str:
+        return "LONG, JANE MRN 123" if self.at == 0 else "SHORT, BOB MRN 456"
+
+    def advance(self) -> None:
+        self.at = 1
+
+
+def test_a_scroll_that_turns_only_the_header_does_not_end_the_list() -> None:
+    pager = _HeaderOnlyScrollPager(["note one", "note one"])
+    with pytest.raises(Escalation, match="WRONG_RECORD"):
+        _scroll_run(pager, 5)
+
+
+def test_dialog_words_take_interactive_with_flow_4_2_ocr_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # openadapt-flow 4.2.0's OcrWord has six fields, no ``interactive``.
+    import dataclasses
+
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import ocr_word
+
+    @dataclasses.dataclass(frozen=True)
+    class OcrWord:
+        text: str
+        x: int = 0
+        y: int = 0
+        width: int = 0
+        height: int = 0
+        confidence: float = 1.0
+
+    monkeypatch.setattr(card, "OcrWord", OcrWord)
+    word = ocr_word(text="Continue", x=1, y=2, width=3, height=4, interactive=True)
+    assert isinstance(word, OcrWord)
+    assert (word.text, word.width, word.interactive) == ("Continue", 3, True)
+    assert ocr_word(text="Save changes?").interactive is False
+    # Flow's own OcrWord is used as it is when it has the field (4.3 on);
+    # 4.2.0's, which has not, gets a subclass of it that has.
+    monkeypatch.undo()
+    word = ocr_word(text="Continue", interactive=True)
+    assert isinstance(word, card.OcrWord) and word.interactive is True
+    if any(f.name == "interactive" for f in dataclasses.fields(card.OcrWord)):
+        assert type(word) is card.OcrWord
+
+
+def test_paging_waits_for_a_first_page_still_loading() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, body: str, loading: int, marker: bool) -> None:
+            super().__init__("", "")
+            self.body, self.loading, self.marker = body, loading, marker
+
+        def _body(self) -> str:
+            return "" if self.loading else self.body
+
+        def is_empty(self) -> bool:
+            return not self._body()
+
+        def empty_shown(self) -> bool:
+            return self.marker and not self.loading and not self.body
+
+        def page_digest(self) -> str:
+            return self._body()
+
+        def visible_body(self) -> str:
+            return self._body()
+
+        def copy_body(self, sentinel: str) -> str:
+            return self._body()
+
+        def wait(self, seconds: float) -> None:
+            self.loading = max(0, self.loading - 1)
+
+    def run(body: str, loading: int, marker: bool) -> list[str]:
+        out = collect_paginated(
+            Pager(body, loading, marker),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+        )
+        return [o["text"] for o in out]
+
+    # A marker is declared: the first page's rows are waited for.
+    assert run("note one", loading=2, marker=True) == ["note one"]
+    # Neither rows nor the marker before the wait runs out: halt.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run("note one", loading=50, marker=True)
+    # The marker on the first page is a truly empty list.
+    assert run("", loading=0, marker=True) == []
+    # No marker declared: the first row, arriving after 2 polls, is waited for.
+    assert run("note one", loading=2, marker=False) == ["note one"]
+    # No marker declared and no row ever arrives: halt, never an empty list.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run("note one", loading=50, marker=False)
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run("", loading=0, marker=False)
+
+
+def test_paging_checks_identity_again_after_the_first_page_loads() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, body: str, marker: bool) -> None:
+            super().__init__("", "")
+            self.body, self.marker = body, marker
+            self.loading, self.header = 2, "Long 123"
+
+        def identity_text(self) -> str:
+            return self.header
+
+        def _body(self) -> str:
+            return "" if self.loading else self.body
+
+        def is_empty(self) -> bool:
+            return not self._body()
+
+        def empty_shown(self) -> bool:
+            return self.marker and not self.loading and not self.body
+
+        def page_digest(self) -> str:
+            return self._body()
+
+        def visible_body(self) -> str:
+            return self._body()
+
+        def copy_body(self, sentinel: str) -> str:
+            return self._body()
+
+        def wait(self, seconds: float) -> None:
+            # Record B finishes loading while record A's header was shown.
+            self.loading = max(0, self.loading - 1)
+            if not self.loading:
+                self.header = "Long 456"
+
+    for body, marker in (("note of B", False), ("", True)):
+        with pytest.raises(Escalation, match="WRONG_RECORD"):
+            collect_paginated(
+                Pager(body, marker),  # type: ignore[arg-type]
+                identity={"last": "Long", "mrn": "123"},
+                settle_polls=3,
+                settle_s=0,
+            )
+
+
+def test_every_paged_item_is_charged_even_with_no_skip_statuses() -> None:
+    from openadapt.demo_synthesis import _ACTIVE_BUDGET, _WorkBudget
+
+    class Pager(_CopyPager):
+        def __init__(self, pages: int) -> None:
+            super().__init__("", "")
+            self.pages, self.at = pages, 0
+
+        def page_digest(self) -> str:
+            return f"page {self.at}"
+
+        def visible_body(self) -> str:
+            return f"note {self.at}"
+
+        def copy_body(self, sentinel: str) -> str:
+            return f"note {self.at}"
+
+        def empty_shown(self) -> bool:
+            return False
+
+        def next_state(self) -> bool:
+            return self.at < self.pages - 1
+
+        def advance(self) -> None:
+            self.at += 1
+
+    def run(pages: int, max_steps: int) -> int:
+        token = _ACTIVE_BUDGET.set(_WorkBudget(max_steps))
+        try:
+            return len(
+                collect_paginated(
+                    Pager(pages),  # type: ignore[arg-type]
+                    identity={"last": "Long", "mrn": "123"},
+                    skip_statuses=[],
+                    settle_s=0,
+                )
+            )
+        finally:
+            _ACTIVE_BUDGET.reset(token)
+
+    assert run(5, 5) == 5
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        run(6, 5)
+
+
+@pytest.mark.parametrize("ocr_spacing", [False, True])
+def test_a_copy_that_splits_a_number_never_matches(ocr_spacing: bool) -> None:
+    # "1 25 mg" is not "125 mg", whether the screen was read from the DOM
+    # or by OCR.
+    for visible, copied in (("125 mg", "1 25 mg"), ("1 25 mg", "125 mg")):
+        with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+            _copy(visible, copied, ocr_spacing=ocr_spacing)
+    # Nor a number split from its unit by OCR.
+    with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+        _copy("Give 125mg daily", "Give 125 mg daily", ocr_spacing=True)
+
+
+def test_dom_copies_compare_on_normalized_whitespace_only() -> None:
+    out = _copy("Give  125 mg\n daily", " Give 125 mg daily ", ocr_spacing=False)
+    assert out == [{"text": " Give 125 mg daily "}]
+    # A lost word space is a difference on a DOM-read screen.
+    with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+        _copy("Thepatient was seen", "The patient was seen", ocr_spacing=False)
+
+
+def test_ocr_copies_tolerate_a_lost_space_between_words() -> None:
+    out = _copy(
+        "Thepatient wasseen, 125 mg", "The patient was seen, 125 mg", ocr_spacing=True
+    )
+    assert out == [{"text": "The patient was seen, 125 mg"}]
+    # Any other difference still fails.
+    with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+        _copy(
+            "The patient was seen, 12.5 mg",
+            "The patient was seen, 125 mg",
+            ocr_spacing=True,
+        )
+
+
 @pytest.mark.parametrize(
     ("path", "acknowledged"),
     [
@@ -2334,6 +3213,9 @@ def test_a_page_cycle_halts_before_copying_a_page_again() -> None:
             self.copies.append(self.page_digest())
             return self.visible_body()
 
+        def empty_shown(self) -> bool:
+            return False
+
         def next_state(self) -> bool:
             return True
 
@@ -2523,3 +3405,271 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys(
     assert holder["output"]["row_id"] == "r1"
     assert wrapped.last_receipt is not None
     assert wrapped.last_receipt.outcome == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('internal:text="Caf\\u00e9"s', ["exact", "Café", ""]),
+        ('text="say \\"hi\\""', ["runs", 'say "hi"', ""]),
+        ("text='it\\'s'", ["runs", "it's", ""]),
+        ('internal:text="No\\trows"i', ["contains", "No rows", ""]),
+        ('text="Caf\\u00e9"', ["runs", "Cafu00e9", ""]),
+        ('"Caf\\u00e9"', ["runs", "Cafu00e9", ""]),
+        ('text="a\\\\b"', ["runs", "a\\b", ""]),
+    ],
+    ids=[
+        "unicode-escape",
+        "escaped-quote",
+        "single-quoted",
+        "tab-escape",
+        "public-unicode-kept",
+        "bare-unicode-kept",
+        "public-backslash",
+    ],
+)
+def test_a_quoted_text_query_is_read_with_its_escapes_undone(
+    selector: str, want: list[str]
+) -> None:
+    # Codex R39: Playwright reads a double-quoted internal:text as JSON
+    # reads it, so "Caf\\u00e9" is "Café". Codex R40: a public text= (or a
+    # bare quoted string) only drops each backslash, keeping the character
+    # after it: "Caf\\u00e9" is "Cafu00e9".
+    from openadapt.demo_synthesis import _text_engine
+
+    assert _text_engine(selector) == want
+
+
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('text="Say "go""', ["runs", 'Say "go"', ""]),
+        ("text='it's'", ["runs", "it's", ""]),
+        ('internal:text="Another\\q row"s', None),
+        ("internal:text='No rows'", None),
+        ('text="No rows"i', ["contains", '"No rows"i', ""]),
+    ],
+    ids=[
+        "inner-double-quotes",
+        "inner-single-quote",
+        "internal-bad-json",
+        "internal-single-quoted",
+        "public-suffix-literal",
+    ],
+)
+def test_a_text_query_is_unquoted_whole_as_playwright_unquotes_it(
+    selector: str, want: list[str] | None
+) -> None:
+    # Codex R41: Playwright unquotes a text= body wrapped whole in one kind
+    # of quote, inner quotes kept (text="Say "go"" is Say "go"); an
+    # internal:text JSON cannot read, or single-quoted, is refused there, so
+    # it is never matched here: Playwright raises its error.
+    from openadapt.demo_synthesis import _text_engine
+
+    assert _text_engine(selector) == want
+
+
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('text="Invoice\ufeffrow"', ["runs", "Invoice row", ""]),
+        ("text=Invoice\u3000\u00a0row", ["contains", "Invoice row", ""]),
+        ('text="Invoice\x1crow"', ["runs", "Invoice\x1crow", ""]),
+        ('internal:text="i', None),
+        ('internal:text="s', None),
+        ('internal:text="', ["contains", '"', ""]),
+    ],
+    ids=["bom", "ideographic-nbsp", "file-separator", "bad-i", "bad-s", "lone-quote"],
+)
+def test_a_text_query_is_spaced_and_parsed_as_playwright_s_javascript_does(
+    selector: str, want: list[str] | None
+) -> None:
+    # Codex R42: Playwright collapses JavaScript's whitespace (\s: U+FEFF
+    # too, never U+001C), and reads internal:text="i as the "..."i form
+    # around an unterminated JSON string, which it refuses: never matched
+    # here. A lone quote is plain text to it.
+    from openadapt.demo_synthesis import _text_engine
+
+    assert _text_engine(selector) == want
+
+
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('text= "Invoice row"', ["contains", '"Invoice row"', ""]),
+        ('internal:text= "Invoice row"', ["contains", '"Invoice row"', ""]),
+        ('internal:text="i﻿', None),
+        ('﻿text="No rows"﻿', ["runs", "No rows", ""]),
+    ],
+    ids=["public-space", "internal-space", "bom-unterminated", "bom-trimmed"],
+)
+def test_a_text_query_s_body_is_kept_verbatim_as_playwright_keeps_it(
+    selector: str, want: list[str] | None
+) -> None:
+    # Codex R43: Playwright trims a part as JavaScript's trim() does (U+FEFF
+    # too) and keeps the body after "=" verbatim: text= "Invoice row" asks
+    # for the quotes too, and internal:text="i﻿ is internal:text="i, which
+    # it refuses.
+    from openadapt.demo_synthesis import _text_engine
+
+    assert _text_engine(selector) == want
+
+
+@pytest.mark.parametrize(
+    ("selector", "parts", "bare"),
+    [
+        (
+            'main >> text="A >> B"',
+            [("css", "main"), ("text", '"A >> B"')],
+            'main >> text="A >> B"',
+        ),
+        (
+            "#marker >> visible= true",
+            [("css", "#marker"), ("visible", " true")],
+            "#marker >> visible= true",
+        ),
+        (
+            "#marker >> visible=true",
+            [("css", "#marker"), ("visible", "true")],
+            "#marker ",
+        ),
+        (
+            'text= "A >> B"',
+            [("text", ' "A'), ("css", 'B"')],
+            'text= "A >> B"',
+        ),
+    ],
+    ids=["quoted-chain", "visible-space", "visible", "quote-inside-body"],
+)
+def test_a_selector_is_split_into_parts_as_playwright_splits_it(
+    selector: str, parts: list[tuple[str, str]], bare: str
+) -> None:
+    # Codex R43: Playwright 1.61's parseSelectorString: a >> inside quotes
+    # splits nothing, but a quote after a text= body has begun opens none;
+    # only a visible=true part, its body exactly "true", is Playwright's
+    # visible=true.
+    from openadapt.demo_synthesis import _selector_parts, _visible_bare
+
+    assert [p[:2] for p in _selector_parts(selector)] == parts
+    assert _visible_bare(selector) == bare
+
+
+@pytest.mark.parametrize(
+    ("selector", "parts"),
+    [
+        ("*text=No rows", [("text", "No rows", True)]),
+        (
+            "main >> *css=p >> text=No rows",
+            [("css", "main", False), ("css", "p", True), ("text", "No rows", False)],
+        ),
+        (
+            "main >> text=No rows >> nth=0",
+            [("css", "main", False), ("text", "No rows", False), ("nth", "0", False)],
+        ),
+        (
+            'role=main >> text="No rows" >> nth=-1 >> visible=true',
+            [
+                ("role", "main", False),
+                ("text", '"No rows"', False),
+                ("nth", "-1", False),
+                ("visible", "true", False),
+            ],
+        ),
+    ],
+    ids=["capture", "capture-mid", "nth", "nth-visible"],
+)
+def test_a_selector_s_capture_is_split_off_as_playwright_splits_it(
+    selector: str, parts: list[tuple[str, str, bool]]
+) -> None:
+    # Codex R44: Playwright strips a capture "*" off an engine's name.
+    from openadapt.demo_synthesis import _selector_parts
+
+    assert [(p[0], p[1], p[3]) for p in _selector_parts(selector)] == parts
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'main:has(span:TEXT-IS("No rows"))',
+        'main:HAS(span:Has-Text("No rows"))',
+        'main:has(span:text\\-is("No rows"))',
+        'main:has(span:t\\65xt-is("No rows"))',
+        'css:light=main:has(span:text-is("No rows"))',
+        'main >> css:light=div:has(p:TEXT-MATCHES("No rows"))',
+    ],
+    ids=["upper", "mixed", "escaped", "hex-escaped", "css-light", "chained-light"],
+)
+def test_a_nested_text_ask_in_any_case_or_engine_is_never_read(selector: str) -> None:
+    # Codex R49: :TEXT-IS and css:light= slipped past the nested-text
+    # refusal, which looked for lowercase names and the css engine alone.
+    # Playwright reads pseudo-classes in any case, escaped or not, and
+    # css:light as CSS: so is each read here, and none is held.
+    from openadapt.demo_synthesis import _css_marker_branches
+
+    assert _css_marker_branches(selector) is None
+
+
+@pytest.mark.parametrize(
+    ("selector", "says"),
+    [
+        ('main:HAS-TEXT("No rows")', [["css=main", [["contains", "No rows", ""]]]]),
+        ('main:Text-Is("No rows")', [["css=main", [["runs", "No rows", ""]]]]),
+    ],
+    ids=["upper-has-text", "mixed-text-is"],
+)
+def test_a_text_pseudo_class_is_asked_in_any_case_or_light_engine(
+    selector: str, says: list[list[object]]
+) -> None:
+    # Codex R49: the same ask in another case is the same ask: its paint
+    # is checked as the lowercase one's is.
+    from openadapt.demo_synthesis import _css_marker_branches
+
+    assert _css_marker_branches(selector) == says
+
+
+def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
+    # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
+    # the ops': its name is screen text, shifted with the record's ID, while
+    # item_anchor, a real parameter, is kept.
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    trace = DemoTrace(
+        {"row_id": "R123"},
+        [
+            {
+                "op": "collect_paginated",
+                "args": {"item_anchor": "go", "R123_anchor": "go"},
+                "result": [],
+            }
+        ],
+        {"status": "OK"},
+    )
+    out = shift_trace(
+        trace,
+        shifter,
+        input_schema={"row_id": "identifier"},
+        output_schema=OUT_SCHEMA,
+        catalog=_catalog(),
+    )
+    args = out["events"][0]["args"]
+    assert "item_anchor" in args
+    assert "R123" not in canonical_json(out["events"])
+
+
+def test_the_kernel_argument_names_are_the_collectors_parameters() -> None:
+    # Codex R40: the names kept as parameters are exactly those the kernels'
+    # collect_paginated and collect_list_and_detail take, so a new one is
+    # never shifted as text, nor an unknown "*_anchor" kept.
+    import inspect
+
+    from openadapt.demo_synthesis import _KERNEL_ARG_NAMES, PlaywrightAnchorKernel
+    from openadapt.demo_synthesis_pixel import PixelAnchorKernel
+
+    taken = {
+        name
+        for kernel in (PlaywrightAnchorKernel, PixelAnchorKernel)
+        for op in ("collect_paginated", "collect_list_and_detail")
+        for name, p in inspect.signature(getattr(kernel, op)).parameters.items()
+        if p.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    assert taken <= _KERNEL_ARG_NAMES
+    assert {n for n in _KERNEL_ARG_NAMES if n.endswith("_anchor")} <= taken

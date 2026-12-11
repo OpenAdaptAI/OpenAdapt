@@ -100,20 +100,24 @@ App 15368 is GitHub Actions, the app the current checks are pinned to.
 ## Review verdict
 
 review-verdict.yml publishes a commit status named `review-verdict`. It
-reads the Grok and Codex review comments, so a pull request can't merge
+reads the Claude, Codex, Grok and Gemini review comments, so a pull request can't merge
 over an open REQUEST CHANGES the way #2769 did.
 
 - A pull request that changes no path in `.github/agent-safety-manifest.json`
   passes with "no protected paths". The manifest is the one list of
   protected paths. It covers the verifier, receipts and seals, replay and
   commit confirmation, `wrap_sdk.py`, the transducer, `packages/kernel/**`
-  and `.github/workflows/**`.
+  and the required-check, release and token-writing workflows.
 - Otherwise the newest review from an account in `.github/review-verdict.json`,
-  with a `From: Grok` or `From: Codex` line, must name the current head in
+  with a `From:` line naming one of the four reviewers, must name the current head in
   its `Reviewed-Head:` line and say exactly `APPROVE`. A conditional approval,
   BLOCK, REQUEST CHANGES, a stale head or no review fails.
-- A REQUEST CHANGES at the current head stands until the same reviewer
-  approves. Another reviewer's APPROVE doesn't clear it.
+- A REQUEST CHANGES that still covers the head stands until the same
+  reviewer approves, or until any reviewer approves a newer head SHA.
+  Another reviewer's APPROVE of the same SHA doesn't clear it.
+- An `Author-Vendor:` line in the pull request body drops that vendor's own
+  reviews. Review rounds are capped at two; after that a blocker needs
+  external evidence (`docs/maintainers/review-verdict-rollout.md`).
 - A review stays current across merges from main when each merge is clean
   and the pull request's own diff is unchanged.
 - In the merge queue the check re-reads the comments for every queued pull
@@ -132,9 +136,9 @@ gh workflow run review-verdict.yml --repo OpenAdaptAI/OpenAdapt -f pull_request=
 Until an admin adds `review-verdict` to the required checks, it reports but
 doesn't block. The steps are in `docs/maintainers/review-verdict-rollout.md`.
 protected-safety-review.yml stays manual-only. Both read the same manifest.
-The one rule it has that `review-verdict` lacks is the author-vendor rule (the
-reviewer's vendor must differ from the author's), so decide about that rule
-before deleting it.
+`review-verdict` applies its author-vendor rule only when the pull request
+body has an `Author-Vendor:` line; the old workflow also read the vendor from
+the branch prefix.
 
 ## Jobs by tier
 
@@ -147,7 +151,8 @@ before deleting it.
 | packages.yml | `verify-clean-install` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
 | packages.yml | `flow-lint`, `flow-critical`, `flow-onprem-offline` | yes | yes | yes |
 | ci.yml | `smoke` (with the file-size ratchet against the base and the generated-page check), `ci` | yes | yes | no |
-| packages.yml | `flow-unit` | 3 shards packed by measured time, fast lane (without `nightly_only.txt`) | no | 2 shards, without the `live ` entries (nightly runs them) |
+| packages.yml | `flow-unit` | 4 shards packed by measured time, fast lane (without `nightly_only.txt`) | 4 shards | 4 shards, without the `live ` entries (nightly runs them) |
+| packages.yml | `flow-default-at-rest` (4 shards under the encrypted default; core at-rest tests stay in `flow-unit` shard 1 on PRs) | no | no | yes, without `tests/e2e` |
 | packages.yml | `flow-native-census` | no | no | Windows and macOS |
 | packages.yml | `flow-new-python` (OCR, vision and identity tests, browser tutorial) | no | no | Python 3.13 and 3.14 |
 | packages.yml | `capture-linux` | Python 3.12 | Python 3.12 | Python 3.11 (ubuntu-22.04), 3.12 |

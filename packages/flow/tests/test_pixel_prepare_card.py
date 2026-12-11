@@ -197,6 +197,71 @@ def test_diff_popup_region_returns_none_for_identical_small_or_mismatched_frames
     assert diff_popup_region(before_png, _encode_png(smaller)) is None
 
 
+def _adjacent_button_card(*, interactive: bool) -> dict[str, Any]:
+    # Element boxes of a real web dialog: two 36 px tall buttons whose borders
+    # are 10 px apart, as an accessibility tree or DOM reports them.
+    words = [
+        OcrWord(text="Delete this comment?", x=20, y=30, width=180, height=18),
+        OcrWord(
+            text="Cancel", x=200, y=90, width=80, height=36, interactive=interactive
+        ),
+        OcrWord(text="Yes", x=290, y=90, width=60, height=36, interactive=interactive),
+    ]
+    return extract_pixel_prepare_card(
+        before_png=None,
+        after_png=_encode_png(Image.new("RGB", (400, 160), color=(255, 255, 255))),
+        portal_origin="https://app.example",
+        field_label="Dialog Choice",
+        ocr_fn=lambda _png: words,
+    )
+
+
+def test_adjacent_buttons_10px_apart_stay_two_options():
+    card = _adjacent_button_card(interactive=True)
+    slot = card["unresolved_slots"][0]
+    assert slot["allowed_enum_options"] == ["Cancel", "Yes"]
+    assert slot["reason"] == "Delete this comment?"
+
+
+def test_adjacent_unmarked_boxes_10px_apart_still_read_as_one_label():
+    # Without the control mark, a 10 px gap between 36 px boxes is word
+    # spacing, so the boxes form one label. This is the case the mark fixes.
+    card = _adjacent_button_card(interactive=False)
+    options = card["unresolved_slots"][0]["allowed_enum_options"]
+    assert "Cancel Yes" in options
+    assert "Cancel" not in options
+
+
+def test_interactive_mark_survives_mapping_input():
+    words = [
+        {"text": "Delete this comment?", "x": 20, "y": 30, "width": 180, "height": 18},
+        {
+            "text": "Cancel",
+            "x": 200,
+            "y": 90,
+            "width": 80,
+            "height": 36,
+            "interactive": True,
+        },
+        {
+            "text": "Yes",
+            "x": 290,
+            "y": 90,
+            "width": 60,
+            "height": 36,
+            "interactive": True,
+        },
+    ]
+    card = extract_pixel_prepare_card(
+        before_png=None,
+        after_png=_encode_png(Image.new("RGB", (400, 160), color=(255, 255, 255))),
+        portal_origin="https://app.example",
+        field_label="Dialog Choice",
+        ocr_fn=lambda _png: words,
+    )
+    assert card["unresolved_slots"][0]["allowed_enum_options"] == ["Cancel", "Yes"]
+
+
 def test_extract_citrix_modal_prepare_card_crops_and_extracts_options():
     before_png, after_png, (_, _, mw, mh) = _make_citrix_modal_fixture()
     captured_sizes: list[tuple[int, int]] = []

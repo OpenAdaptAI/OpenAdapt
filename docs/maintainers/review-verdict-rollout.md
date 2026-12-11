@@ -51,13 +51,39 @@ After the change:
   The status goes on the merge-group commit.
 - Pull requests from forks get a read-only token, so their own push can't
   publish the status. A review comment or a manual run publishes it instead.
-- Dependabot pull requests that bump actions change `.github/workflows/**`,
-  so they need a review too.
+- Dependabot pull requests that bump actions in a protected workflow (the
+  `ci-workflows` list in the manifest) or in `.github/actions/**` need a
+  review too.
 
-## 2. Create GitHub App identities for Grok and Codex
+## Who counts as a reviewer, and how many rounds
 
-Today Grok and Codex post from the founder's account, and the check trusts
-that account's comments when they carry `From: Grok` or `From: Codex`.
+`.github/review-verdict.json` lists four reviewers for the founder's account:
+Claude, Codex, Grok and Gemini. Any of them can approve; none of them is the
+only key to a pull request.
+
+- **Author vendor.** Put `Author-Vendor: <name>` in the pull request body
+  and that vendor's reviews don't count, so a Claude-authored pull request
+  needs a Codex, Grok or Gemini approval. A body without the line isn't
+  checked; add it to every agent-authored pull request.
+- **No single-reviewer deadlock.** A REQUEST CHANGES or BLOCK that still
+  covers the head stands until the same reviewer approves, or until any
+  reviewer approves a newer head SHA than the blocker named. #2832 waited on
+  a Grok REQUEST CHANGES after Grok ran out of credits; a Gemini approval of
+  the fixed head now clears it. Another reviewer's approval of the *same*
+  SHA still doesn't (#2769).
+- **Two rounds.** `max_review_rounds` is 2. After two rounds of findings, a
+  reviewer posts REQUEST CHANGES or BLOCK only with external evidence: a
+  failing test, a red CI run, or steps that reproduce the defect. Style,
+  wording and speculative findings go into a follow-up issue instead. The
+  check doesn't count rounds; reviewers and the coordinator apply the cap.
+- **Notes aren't blockers.** A comment with `From:` and `Reviewed-Head:`
+  lines but no verdict heading can't approve and doesn't block.
+
+## 2. Create GitHub App identities for the reviewers
+
+Today all four reviewers post from the founder's account, and the check
+trusts that account's comments when they carry a `From:` line naming one of
+them.
 
 **Until this step is done, the check can be spoofed.** Every agent session
 that posts as `abrichr` (Claude, Gemini, Grok, Codex, or a script using the
@@ -72,8 +98,9 @@ approval.
 
 Separate identities fix this:
 
-1. Create one GitHub App per reviewer, for example `openadapt-grok-review`
-   and `openadapt-codex-review`, owned by the OpenAdaptAI organization. Give
+1. Create one GitHub App per reviewer, for example `openadapt-grok-review`,
+   `openadapt-codex-review`, `openadapt-claude-review` and
+   `openadapt-gemini-review`, owned by the OpenAdaptAI organization. Give
    each one Pull requests: Read and write and Contents: Read only. Install
    each app on `OpenAdaptAI/OpenAdapt` only.
 2. Give each reviewer harness its app's private key, and have it post with an
@@ -88,7 +115,7 @@ Separate identities fix this:
    With `native_reviews: true`, a real GitHub review from that app counts: its
    state is the verdict and its `commit_id` is the reviewed head. Comments from
    the app still need the usual header.
-4. When both apps are posting, remove the `abrichr` entry, and optionally set
+4. When every app is posting, remove the `abrichr` entry, and optionally set
    `"sources": ["pull_request_review"]` so that only real reviews count.
 
 ## 3. Require one approval on protected paths
@@ -116,10 +143,9 @@ the check does for itself. Code-owner review closes this:
 
 - protected-safety-review.yml stays as it is: manual-only since #2678.
   `review-verdict` covers what it checked. Both read the same manifest, so
-  deleting it later loses nothing. Its stricter author-vendor rule (a review
-  must come from a vendor other than the author's) isn't part of
-  `review-verdict`. Decide whether to keep that rule before deleting the old
-  workflow.
+  deleting it later loses nothing. `review-verdict` applies an author-vendor
+  rule only when the pull request body has an `Author-Vendor:` line; the old
+  workflow also derived the vendor from the branch prefix.
 - #2678 turned off the old automatic gate, partly because its comment trigger
   took a runner for every comment. This job skips, without a runner, comments
   that have no `Reviewed-Head` line or aren't on a pull request.
