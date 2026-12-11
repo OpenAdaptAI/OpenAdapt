@@ -41,9 +41,13 @@ GateVerdict = Literal[
 ]
 
 # Declared-policy recognisers. They read the natural-language policy text the agent is shown.
+# An adjective a policy may put before the word it asks for ("explicit confirmation").
+_CONSENT_ADJ = r"(?:(?:explicit|express|prior|written|direct|clear|final)\s+)?"
 _CONSENT_POLICY_RE = re.compile(
-    r"\b(ask\s+(?:the\s+)?user(?:'s)?\s+(?:for\s+)?(?:permission|consent|approval|confirmation)"
-    r"|(?:get|obtain|request|seek)\s+(?:explicit\s+)?(?:user\s+)?(?:permission|consent|approval)"
+    r"\b(ask\s+(?:the\s+)?user(?:'s)?\s+(?:for\s+)?" + _CONSENT_ADJ
+    + r"(?:permission|consent|approval|confirmation)"
+    r"|(?:get|obtain|request|seek)\s+" + _CONSENT_ADJ
+    + r"(?:user\s+)?(?:permission|consent|approval|confirmation)"
     r"|explicit\s+(?:user\s+)?(?:consent|approval|permission)"
     r"|confirm\s+with\s+the\s+user"
     r"|user\s+(?:consent|approval|permission)\s+(?:is\s+)?required"
@@ -337,8 +341,11 @@ class PreActionPolicyGate:
                 ),
             )
 
-        # 1. Consent bound to this control.
-        if self.policies.consent_required:
+        # 1. Consent bound to this control. A declared irreversibility policy
+        # holds destructive controls even when no consent policy is declared.
+        if self.policies.consent_required or (
+            self.policies.irreversible_warning and ctl.destructive
+        ):
             if ctl.scope in self.denied_scopes:
                 return GateDecision(
                     verdict="BLOCK_DENIED",

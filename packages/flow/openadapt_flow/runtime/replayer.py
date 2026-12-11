@@ -10179,22 +10179,19 @@ class Replayer(
         """
 
         dialog = step.dialog
-        workflow = kwargs.get("workflow")
-        guarded = bool(getattr(workflow, "dialogs_recorded", False))
-        if guarded:
-            watch = getattr(self.backend, "watch_dialogs", None)
-            if callable(watch):
-                # The recording saw every dialog the demonstration met, so
-                # from the first action on the backend answers every dialog
-                # and none is dismissed unseen by a default handler.
-                watch()
-            # A dialog the page raised after the previous step finished.
-            late = self._unexpected_dialog_error(step, kwargs.get("result"))
-            if late is not None:
-                return late
+        watch = getattr(self.backend, "watch_dialogs", None)
+        if callable(watch):
+            # Every browser run answers every dialog from the first action on,
+            # so none is dismissed unseen by a default handler, whether or not
+            # the recording captured dialogs (#2808).
+            watch()
+        # A dialog the page raised after the previous step finished.
+        late = self._unexpected_dialog_error(step, kwargs.get("result"))
+        if late is not None:
+            return late
         if dialog is None:
             error = self._act_without_dialog(step, resolution, params, **kwargs)
-            if error is not None or not guarded:
+            if error is not None:
                 return error
             return self._unexpected_dialog_error(step, kwargs.get("result"))
         arm = getattr(self.backend, "arm_dialog", None)

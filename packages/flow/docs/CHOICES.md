@@ -134,13 +134,13 @@ document the click's authority. New recordings also bind the dialog kind,
 so an alert or prompt cannot borrow a confirm answer merely by showing the
 same message.
 
-A program compiled from such a recording (`dialogs_recorded` in
-`workflow.json`) has the backend answer every dialog from the first action
-on. A dialog that no step expects is dismissed, never accepted, and the run
-stops with `dialog_unexpected`, checked after each step and before the next.
-An unexpected `beforeunload` warning is dismissed as well: unsaved edits
-stay on the original page and the run stops. Programs compiled before this
-keep their previous behaviour. A `prompt()` that needs typed text stops
+Every browser run has the backend answer every dialog from the first action
+on, whether or not the program was compiled from such a recording
+(`dialogs_recorded` in `workflow.json`). A dialog that no step expects is
+dismissed, never accepted, and the run stops with `dialog_unexpected`,
+checked after each step and before the next. An unexpected `beforeunload`
+warning is dismissed as well: unsaved edits stay on the original page and
+the run stops. A `prompt()` that needs typed text stops
 the recording; it is not a recordable action. A screenshot taken while a
 dialog is open waits for it to be answered (up to 2 minutes for a person in
 a headed recording).
