@@ -796,9 +796,20 @@ class EffectChecks(_Base):
         halt = getattr(self, "_post_save_halt", None)
         if halt and not read_only:
             # The record, reopened, doesn't show every value this save typed.
+            # Still read the record back (read-only: no compensation while
+            # halting) so the report keeps what the system of record showed.
             self._post_save_halt = None
+            record_halt = (
+                self._verify_effects(
+                    step, before, result, effects, verifier, read_only=True
+                )
+                if (verifier or self.effect_verifier) is not None
+                else None
+            )
+            result.effect_verified = False
+            result.safety_halt = True
             result.failure_category = "safety_halt"
-            return halt
+            return f"{halt}; {record_halt}" if record_halt else halt
         if verifier is None:
             verifier = self.effect_verifier
         assert verifier is not None  # guaranteed by the caller
