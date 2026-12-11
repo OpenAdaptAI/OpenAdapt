@@ -1019,7 +1019,7 @@ def test_narrow_terminal_stacks_and_never_boxes_a_wrapped_command(root):
     wide = [line for line in lines if len(line) > 60]
     seal = (root / "run-1" / "seal.html").resolve().as_uri()
     assert wide == [f"Open it  {seal}"]
-    assert "› claude mcp add openadapt -- openadapt agent serve" in lines
+    assert "› claude mcp add openadapt -- openadapt agent serve" in output
 
 
 def test_a_terminal_animates_and_a_recording_does_not(root):
