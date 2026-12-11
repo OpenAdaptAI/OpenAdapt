@@ -18312,6 +18312,11 @@ def test_text_wrapped_beside_generated_text_in_its_own_box_reads_whole(
         context.close()
 
 
+#: The header and Next set clear of "No rows": only the ::before is near it.
+_R68_AWAY = (
+    "h1, #next { position: absolute; top: 300px; margin: 0 } #next { left: 300px }"
+)
+
 #: Wrapped "No rows" under generated text drawn past the room its box takes
 #: in flow (a ::before held to height 0), or set over an absolute "No rows"
 #: by a box around it whose ::before lays out in flow (Gemini R68).
@@ -18336,13 +18341,14 @@ _R68_OVERLAID = {
     "body-over-absolute": (
         "<style>body { margin: 0; font: 16px/24px monospace } body::before {"
         ' content: "Pending"; display: block; margin-top: 30px; margin-left:'
-        " 30px }</style>"
+        f" 30px }} {_R68_AWAY}</style>"
         '<div style="position:absolute;top:30px;left:0;width:40px">No rows</div>'
     ),
     "short-body-over-absolute": (
         "<style>body { margin: 0; height: 18px; padding-top: 1px;"
         ' font: 16px/24px monospace } body::before { content: "Pending";'
-        " display: block; margin-top: 20px; margin-left: 30px }</style>"
+        " display: block; margin-top: 20px; margin-left: 30px }"
+        f" {_R68_AWAY}</style>"
         '<div style="position:absolute;top:21px;left:0;width:40px">No rows</div>'
     ),
 }
