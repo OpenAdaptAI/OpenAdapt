@@ -136,9 +136,9 @@ gh workflow run review-verdict.yml --repo OpenAdaptAI/OpenAdapt -f pull_request=
 Until an admin adds `review-verdict` to the required checks, it reports but
 doesn't block. The steps are in `docs/maintainers/review-verdict-rollout.md`.
 protected-safety-review.yml stays manual-only. Both read the same manifest.
-The one rule it has that `review-verdict` lacks is the author-vendor rule (the
-reviewer's vendor must differ from the author's), so decide about that rule
-before deleting it.
+`review-verdict` applies its author-vendor rule only when the pull request
+body has an `Author-Vendor:` line; the old workflow also read the vendor from
+the branch prefix.
 
 ## Jobs by tier
 
@@ -151,7 +151,8 @@ before deleting it.
 | packages.yml | `verify-clean-install` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
 | packages.yml | `flow-lint`, `flow-critical`, `flow-onprem-offline` | yes | yes | yes |
 | ci.yml | `smoke` (with the file-size ratchet against the base and the generated-page check), `ci` | yes | yes | no |
-| packages.yml | `flow-unit` | 3 shards packed by measured time, fast lane (without `nightly_only.txt`) | no | 2 shards, without the `live ` entries (nightly runs them) |
+| packages.yml | `flow-unit` | 4 shards packed by measured time, fast lane (without `nightly_only.txt`) | 4 shards | 4 shards, without the `live ` entries (nightly runs them) |
+| packages.yml | `flow-default-at-rest` (4 shards under the encrypted default; core at-rest tests stay in `flow-unit` shard 1 on PRs) | no | no | yes, without `tests/e2e` |
 | packages.yml | `flow-native-census` | no | no | Windows and macOS |
 | packages.yml | `flow-new-python` (OCR, vision and identity tests, browser tutorial) | no | no | Python 3.13 and 3.14 |
 | packages.yml | `capture-linux` | Python 3.12 | Python 3.12 | Python 3.11 (ubuntu-22.04), 3.12 |

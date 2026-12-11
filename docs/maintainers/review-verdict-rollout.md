@@ -51,8 +51,9 @@ After the change:
   The status goes on the merge-group commit.
 - Pull requests from forks get a read-only token, so their own push can't
   publish the status. A review comment or a manual run publishes it instead.
-- Dependabot pull requests that bump actions change `.github/workflows/**`,
-  so they need a review too.
+- Dependabot pull requests that bump actions in a protected workflow (the
+  `ci-workflows` list in the manifest) or in `.github/actions/**` need a
+  review too.
 
 ## Who counts as a reviewer, and how many rounds
 
