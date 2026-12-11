@@ -148,6 +148,7 @@ class _ConfirmingHost:
     _governed_asset_mutation: Optional[str]
     _handle_interstitials: Any
     _last_duplicate_check: Optional[Any]
+    _last_settle_settled: Optional[bool]
     _last_duplicate_outcome: Optional[str]
     _mapped_selection_readback_region: Any
     _pc_page_scale: Any
@@ -261,7 +262,7 @@ class Confirming(_Base):
                 )
         # (1) Readiness: never act on a frame that never settled.
         before_png, readiness_error, settled = self._wait_starting_state_settled(
-            before_png
+            before_png, step
         )
         result.starting_state_settled = settled
         if readiness_error is not None:
@@ -460,6 +461,37 @@ class Confirming(_Base):
         except Exception:
             return None
         return value if isinstance(value, str) else None
+
+    def _typing_entry_refusal(
+        self,
+        workflow: Workflow,
+        step: Step,
+        baseline_field_value: Optional[str],
+        result: StepResult,
+    ) -> Optional[str]:
+        """Refuse a TYPE step before its first keystroke, or None.
+
+        A text field that already holds text is refused (#2807): a recording
+        keeps no pre-type value for a text field, so replay expects the empty
+        field it typed into. A search box that kept its last query, or a draft
+        the app restored, would turn "Jones" into "SmithJones". An option
+        selection types into a control that always shows a value, so it is
+        exempt. Then the locale and keyboard layout are rechecked.
+        """
+
+        if not baseline_field_value or step.selection_commit_key is not None:
+            locale_refusal = self._require_locale_invariants_before_keyboard(workflow)
+            if locale_refusal is not None:
+                result.safety_halt = True
+                result.failure_category = "safety_halt"
+            return locale_refusal
+        result.input_verified = False
+        result.safety_halt = True
+        result.failure_category = "safety_halt"
+        return (
+            f"Step '{step.id}' ({step.intent}): the field already holds text "
+            "before typing; typing would add to it, not replace it — run halted"
+        )
 
     def _typed_input_landed(
         self,
@@ -1511,7 +1543,7 @@ class Confirming(_Base):
 
     @timed_span("settle")
     def _wait_starting_state_settled(
-        self, before_png: bytes
+        self, before_png: bytes, step: Optional[Step] = None
     ) -> tuple[bytes, Optional[str], Optional[bool]]:
         """Readiness gate: refuse to act on a frame that never settled.
 
@@ -1521,11 +1553,30 @@ class Confirming(_Base):
         settledness, or an invalid/erroring settle result HALTs gracefully rather
         than acting on an arbitrary mid-transition frame.
 
+        With the gate off (unprofiled and Demo runs), the entry frame came
+        from a proceed-anyway settle. Its settledness is still recorded, and
+        an irreversible step on a frame that never settled halts: a page kept
+        busy by a long poll or stream must not get a save clicked on a frame
+        that may still be changing (#2813).
+
         Returns ``(frame, None)`` when ready (or when the gate is off), else
         ``(frame, halt_reason)``.
         """
         if not self.require_settled:
-            return before_png, None, None
+            settled = getattr(self, "_last_settle_settled", None)
+            self._last_settle_settled = None
+            if settled is False and step is not None and step.risk == "irreversible":
+                return (
+                    before_png,
+                    (
+                        "The screen never stopped changing before the "
+                        f"irreversible step '{step.id}' ({step.intent}) - "
+                        "refusing to act on a frame that may still be changing; "
+                        "run halted (starting state not ready)."
+                    ),
+                    False,
+                )
+            return before_png, None, settled
         fn = getattr(self.vision, "wait_settled_result", None)
         if not callable(fn):
             return (
