@@ -18483,6 +18483,144 @@ def test_text_wrapped_far_from_a_marker_sized_by_its_text_reads_whole(
         context.close()
 
 
+#: "No rows" wrapped 200px above a box whose ::before draws no text: a
+#: status dot, a divider, a border caret, a checkbox, a 2px rule, a dot
+#: holding one collapsed space.
+_R70_CLEAR = {
+    "status-dot": (
+        '.status::before { content: ""; display: inline-block; width: 8px;'
+        " height: 8px; border-radius: 50%; background: green; margin-right: 6px }",
+        "status",
+    ),
+    "divider": (
+        'h2::after { content: ""; display: block; width: 40px; height: 2px;'
+        " background: #0070f3 }",
+        None,
+    ),
+    "border-caret": (
+        '.drop::after { content: ""; display: inline-block; width: 0; height: 0;'
+        " border: 5px solid transparent; border-top-color: #333 }",
+        "drop",
+    ),
+    "border-box-checkbox": (
+        '.chk::before { content: ""; display: inline-block; box-sizing:'
+        " border-box; width: 12px; height: 12px; border: 2px solid #333 }",
+        "chk",
+    ),
+    "line-height-rule": (
+        '.rule::before { content: ""; display: block; height: 2px;'
+        " line-height: 2px; background: #ccc }",
+        "rule",
+    ),
+    "space-dot": (
+        '.dot::before { content: " "; display: inline-block; width: 8px;'
+        " height: 8px; background: green }",
+        "dot",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R70_CLEAR))
+def test_text_wrapped_far_from_generated_boxes_without_text_reads_whole(
+    env: Env, case: str
+) -> None:
+    # Gemini R70: a ::before or ::after drawing no text (content "" or one
+    # collapsed space) set lower than its font or smaller than a line was
+    # read as laying a line out past its box, painting anywhere, and parted
+    # "No rows" 200px away. It draws no text over anything: one marker.
+    rule, cls = _R70_CLEAR[case]
+    attr = f' class="{cls}"' if cls else ""
+    tag = "h2" if cls is None else "span"
+    context, pager = _r51_list_pager(
+        env,
+        _r64_site(
+            f"<style>{rule}</style>"
+            f'<div style="width:40px;{_R65_MONO}">No rows</div>'
+            f'<div style="margin-top:200px"><{tag}{attr}>Ready</{tag}></div>'
+        ),
+        "#list .item",
+        "text=No rows",
+    )
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+#: Wrapped "No rows" beside or under generated text laid out past its box:
+#: wrapped to more lines than its height holds under overflow-x: clip, set
+#: past its width by a text-indent, or set over "No rows" in the one grid
+#: cell they share (Gemini R70).
+_R70_OVERLAID = {
+    "clip-x-wrapped-lines": (
+        '<style>.host::before { content: "Top Pending"; display: block;'
+        " width: 40px; height: 24px; overflow-x: clip; overflow-y: visible;"
+        " margin-left: 30px }</style>"
+        f'<div class="host" style="width:160px;{_R65_MONO}">{_R66_FLOW}</div>'
+    ),
+    "indented-past-its-width": (
+        "<style>body { margin: 0; display: flex; font: 16px/24px monospace }"
+        ' body::before { content: "Pending"; display: block; width: 70px;'
+        f" text-indent: 40px; white-space: nowrap }} {_R68_AWAY}</style>"
+        '<div style="width:40px">No rows</div>'
+    ),
+    "outdented-before-its-box": (
+        "<style>body { margin: 0; font: 16px/24px monospace } .host {"
+        " display: flex; flex-direction: row-reverse; justify-content: flex-end }"
+        ' .host::before { content: "Pending"; display: block; width: 70px;'
+        f" text-indent: -60px; white-space: nowrap }} {_R68_AWAY}</style>"
+        '<div class="host"><div style="width:40px">No rows</div></div>'
+    ),
+    "grid-same-cell": (
+        "<style>.host { display: grid; width: 160px; font: 16px/24px monospace }"
+        ' .host::before { content: "Pending"; grid-area: 1 / 1; margin-left: 30px }'
+        " .msg { grid-area: 1 / 1; width: 40px }</style>"
+        '<div class="host"><div class="msg">No rows</div></div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R70_OVERLAID))
+def test_text_wrapped_beside_generated_text_past_its_box_or_cell_is_parted(
+    env: Env, case: str
+) -> None:
+    # Gemini R70: a ::before wrapped to two lines held to one's height (its
+    # overflow-x clipped, its overflow-y not), or indented past its width
+    # (or out before its box), paints "Pending" on "No rows"; a ::before set
+    # in the grid cell "No rows" is set in paints over it. Each was read as
+    # laid out apart from "No rows" and the list ended with []. Each parts
+    # it.
+    context, pager = _r51_list_pager(
+        env, _r64_site(_R70_OVERLAID[case]), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+def test_text_wrapped_in_an_auto_placed_grid_below_its_header_reads_whole(
+    env: Env,
+) -> None:
+    # Gemini R70: a grid whose ::before is auto-placed lays "Pending" out
+    # in a row of its own above "No rows": one marker.
+    context, pager = _r51_list_pager(
+        env,
+        _r64_site(
+            "<style>.host { display: grid; width: 160px;"
+            " font: 16px/24px monospace }"
+            ' .host::before { content: "Pending"; margin-left: 30px }</style>'
+            '<div class="host"><div style="width:40px">No rows</div></div>'
+        ),
+        "#list .item",
+        "text=No rows",
+    )
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
 #: Puts a <slot> in a new open shadow root, the page's first when none was.
 _R68_SLOT = (
     "window.slots = 0; window.slot = () => { const h ="

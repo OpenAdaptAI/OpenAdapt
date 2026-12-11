@@ -8780,11 +8780,24 @@ _EMPTY_ALONE_JS = (
   // text's: a "+" or "*" blockified in a flex or grid box, an inline-block
   // one) holds it all. Content whose text is not read (a counter, an
   // image, vertical text) spills only from a box set to no room at all.
+  // Content drawing no glyph ("", one collapsed space: a status dot, a
+  // divider, a border caret) lays no line out past anything. Its text
+  // wraps in the box's width even where only its overflow-y is visible
+  // ("Top Pending" 40px wide under overflow-x: clip is two lines), and
+  // its first line is set in from its start by its text-indent: "Pending"
+  // indented 40px in a 70px box paints 37px past it; one outdented past
+  // its start's padding and border paints before it.
   const inkOut = (e, w) => {
     const ps = getComputedStyle(e, w);
     if (SIDES.some(d => parseFloat(ps['margin' + d]) < 0)) return true;
     const openX = ps.overflowX === 'visible', openY = ps.overflowY === 'visible';
     const font = parseFloat(ps.fontSize), line = parseFloat(ps.lineHeight);
+    const tokens = contentTokens(ps.content);
+    const parts = tokens.some(t => IMAGE_FN.test(t.fn || ''))
+      || !/^horizontal/.test(ps.writingMode || 'horizontal-tb')
+      ? [null] : quoteText(e, w, ps, tokens);
+    const unread = parts.some(t => t === null);
+    if (!unread && (!(font > 0) || !parts.join('').trim())) return false;
     if (openY && line < font) return true;
     const room = (v, a, b) => {
       const n = parseFloat(v);
@@ -8792,14 +8805,17 @@ _EMPTY_ALONE_JS = (
       return ps.boxSizing !== 'border-box' ? n : n - [`padding${a}`, `padding${b}`,
         `border${a}Width`, `border${b}Width`].reduce((t, k) => t + (parseFloat(ps[k]) || 0), 0);
     };
-    const wide = openX ? room(ps.width, 'Left', 'Right') : null;
+    const wrapW = room(ps.width, 'Left', 'Right');
+    const wide = openX ? wrapW : null;
     const high = openY ? room(ps.height, 'Top', 'Bottom') : null;
     if (wide === null && high === null) return false;
-    const tokens = contentTokens(ps.content);
-    const parts = tokens.some(t => IMAGE_FN.test(t.fn || ''))
-      || !/^horizontal/.test(ps.writingMode || 'horizontal-tb')
-      ? [null] : quoteText(e, w, ps, tokens);
-    if (parts.some(t => t === null)) return (wide !== null && wide <= 0) || (high !== null && high <= 0);
+    if (unread) return (wide !== null && wide <= 0) || (high !== null && high <= 0);
+    // An inline box (no set width) takes no text-indent.
+    const indent = wrapW === null ? 0 : cssLength(ps.textIndent, wrapW);
+    if (indent === null) return true;
+    const start = ps.direction === 'rtl' ? 'Right' : 'Left';
+    if (openX && -indent > (parseFloat(ps['padding' + start]) || 0)
+      + (parseFloat(ps[`border${start}Width`]) || 0) + 1) return true;
     let text = parts.join('');
     if (ps.textTransform === 'uppercase') text = text.toUpperCase();
     else if (ps.textTransform === 'lowercase') text = text.toLowerCase();
@@ -8809,13 +8825,15 @@ _EMPTY_ALONE_JS = (
     const wraps = ps.textWrapMode ? ps.textWrapMode !== 'nowrap' : !/^(nowrap|pre)$/.test(ws);
     const split = /anywhere|break-word/.test(ps.overflowWrap || '')
       || /break-all|break-word/.test(ps.wordBreak || '');
-    const fits = wide === null ? Infinity : wide + 1;
-    let lines = 0, widest = 0;
+    const fits = wrapW === null ? Infinity : wrapW + 1;
+    // The first line's indent, 0 once it is set.
+    let lead = indent, lines = 0, widest = 0;
     const set = t => {
-      const n = measured(t, ps);
-      if (split && n > fits && wide > 0) {
-        lines += Math.ceil(n / wide);
-        widest = Math.max(widest, wide);
+      const n = measured(t, ps) + lead;
+      lead = 0;
+      if (split && n > fits && wrapW > 0) {
+        lines += Math.ceil(n / wrapW);
+        widest = Math.max(widest, wrapW);
       } else {
         lines++;
         widest = Math.max(widest, n);
@@ -8823,14 +8841,14 @@ _EMPTY_ALONE_JS = (
     };
     for (let hard of (breaks ? text.split('\\n') : [text])) {
       if (!spaces) hard = hard.replace(/[ \\t\\n]+/g, ' ').trim();
-      if (!wraps || wide === null) {
+      if (!wraps || wrapW === null) {
         set(hard);
         continue;
       }
       let cur = null;
       for (const word of hard.split(' ')) {
         const next = cur === null ? word : `${cur} ${word}`;
-        if (cur === null || measured(next, ps) <= fits) cur = next;
+        if (cur === null || measured(next, ps) + lead <= fits) cur = next;
         else {
           set(cur);
           cur = word;
@@ -8840,7 +8858,7 @@ _EMPTY_ALONE_JS = (
     }
     // A normal line is never lower than its font.
     const lh = Number.isFinite(line) ? line : font;
-    return (wide !== null && widest > fits) || (high !== null && lines * lh > high + 1);
+    return (wide !== null && widest > wide + 1) || (high !== null && lines * lh > high + 1);
   };
   const spills = (e, gen) => {
     if (gen.some(w => inkOut(e, w))) return true;
@@ -9297,11 +9315,19 @@ _EMPTY_ALONE_JS = (
   // around what it holds is set off its place in flow (``off``, or offFlow
   // from p up: an absolute "No rows", or one moved by a relative offset, a
   // transform or a negative margin): that content is laid out apart from
-  // it no longer, and paints anywhere in the box or what overflows it.
+  // it no longer, and paints anywhere in the box or what overflows it. A
+  // grid's generated content set in a cell an item from p up is set in
+  // (either placed in the grid, not auto-placed: both at grid-area 1 / 1)
+  // stacks on that item, inside the grid's box alone.
+  const PLACED = ['gridRowStart', 'gridRowEnd', 'gridColumnStart', 'gridColumnEnd'];
+  const placed = s => PLACED.some(k => s[k] && s[k] !== 'auto');
+  const stacked = (p, c, w) => /^(inline-)?grid$/.test(getComputedStyle(p).display)
+    && (placed(getComputedStyle(c)) || placed(getComputedStyle(p, w)));
   const flowGen = (p, off) => {
     const out = [];
-    for (; p && p.nodeType === 1; p = flatParent(p)) {
-      if (off && ['::before', '::after'].some(w => generated(p, w))) {
+    for (let c = null; p && p.nodeType === 1; c = p, p = flatParent(p)) {
+      if (['::before', '::after'].some(w => generated(p, w)
+        && (off || (c && stacked(p, c, w))))) {
         const pr = p.getBoundingClientRect();
         out.push({top: pr.top, left: pr.left,
           bottom: pr.top + Math.max(pr.height, p.scrollHeight),
