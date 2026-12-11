@@ -18312,6 +18312,250 @@ def test_text_wrapped_beside_generated_text_in_its_own_box_reads_whole(
         context.close()
 
 
+#: Wrapped "No rows" under generated text drawn past the room its box takes
+#: in flow (a ::before held to height 0), or set over an absolute "No rows"
+#: by a box around it whose ::before lays out in flow (Gemini R68).
+_R68_OVERLAID = {
+    "zero-height-host": (
+        '<style>.host::before { content: "Pending"; display: block; height: 0;'
+        f' margin-left: 30px }}</style><div class="host" style="width:160px;'
+        f'{_R65_MONO}">{_R66_FLOW}</div>'
+    ),
+    "zero-height-body": (
+        "<style>body { margin: 0; font: 16px/24px monospace } body::before {"
+        ' content: "Pending"; display: block; height: 0; margin-left: 30px }'
+        " h1 { position: absolute; top: 300px; margin: 0 }</style>"
+        '<div style="width:40px">No rows</div>'
+    ),
+    "zero-height-root": (
+        '<style>html::before { content: "Pending"; display: block; height: 0;'
+        " margin-left: 30px } body { margin: 0; font: 16px/24px monospace }"
+        " h1 { position: absolute; top: 300px; margin: 0 }</style>"
+        '<div style="width:40px">No rows</div>'
+    ),
+    "body-over-absolute": (
+        "<style>body { margin: 0; font: 16px/24px monospace } body::before {"
+        ' content: "Pending"; display: block; margin-top: 30px; margin-left:'
+        " 30px }</style>"
+        '<div style="position:absolute;top:30px;left:0;width:40px">No rows</div>'
+    ),
+    "short-body-over-absolute": (
+        "<style>body { margin: 0; height: 18px; padding-top: 1px;"
+        ' font: 16px/24px monospace } body::before { content: "Pending";'
+        " display: block; margin-top: 20px; margin-left: 30px }</style>"
+        '<div style="position:absolute;top:21px;left:0;width:40px">No rows</div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R68_OVERLAID))
+def test_text_wrapped_under_generated_text_drawn_past_its_box_is_parted(
+    env: Env, case: str
+) -> None:
+    # Gemini R68: a ::before held to height 0 (on a box around "No rows",
+    # the body or the root) lays out nothing and paints "Pending" on the
+    # first line of what follows; the body's ::before in flow paints on an
+    # absolute "No rows", which flows nowhere below it. Each was read as
+    # laid out apart from "No rows" and the list ended with []. Each parts
+    # it.
+    context, pager = _r51_list_pager(
+        env, _r64_site(_R68_OVERLAID[case]), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+#: Puts a <slot> in a new open shadow root, the page's first when none was.
+_R68_SLOT = (
+    "window.slots = 0; window.slot = () => { const h ="
+    " document.createElement('div'); document.body.append(h);"
+    " h.attachShadow({mode: 'open'}).innerHTML = '<slot></slot>';"
+    " window.slots++; };"
+)
+
+
+def _dom_watched(kernel: Any) -> dict[str, Any]:
+    """Watch ``kernel``: ``sent`` lists each pointer move, press or wheel
+    turn sent while DevTools may watch the page's DOM (a DOM command since
+    the last ``DOM.disable``) or a hit is held, and ``on`` says whether it
+    may now. Chromium 159's renderer crashes when page code a hover, press
+    or scroll runs puts in its first <slot> while it does (Gemini R68)."""
+    state: dict[str, Any] = {"on": False, "sent": []}
+    devtools = kernel._devtools
+
+    def watched() -> Any:
+        session = devtools()
+        if session is not None and not getattr(session, "_r68", False):
+            send = session.send
+
+            def tracked(method: str, params: Any = None) -> Any:
+                if method.startswith("DOM."):
+                    state["on"] = method != "DOM.disable"
+                return send(method, params)
+
+            session.send = tracked
+            session._r68 = True
+        return session
+
+    kernel._devtools = watched  # type: ignore[method-assign]
+    mouse = kernel.page.mouse
+    for name in ("move", "down", "up", "wheel"):
+
+        def guard(*a: Any, _do: Any = getattr(mouse, name), _n: str = name) -> Any:
+            if state["on"] or kernel._held:
+                state["sent"].append(_n)
+            return _do(*a)
+
+        setattr(mouse, name, guard)
+    return state
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("when", ["press", "hover", "after"])
+@pytest.mark.parametrize("where", ["light", "closed"])
+def test_a_first_slot_put_in_by_a_click_crashes_nothing(
+    env: Env, where: str, when: str
+) -> None:
+    # Gemini R68: the press went down with DevTools watching the page's DOM
+    # (it rested only after the press), and a click handler putting in the
+    # page's first <slot> crashed Chromium 159; DOM.disable on the crashed
+    # page then hung. DevTools rests before the pointer comes and again
+    # before the button goes down; nothing is held after the press.
+    run = {
+        "press": "window.slot();",
+        "hover": "",
+        "after": "setTimeout(window.slot, 50);",
+    }[when]
+    hover = "window.slot()" if when == "hover" else ""
+    button = (
+        f'<button id="b" onpointerenter="{hover}"'
+        f' onclick="window.opens++; {run}">Open</button>'
+    )
+    if where == "light":
+        body = button.replace('id="b"', 'id="open"')
+        script = ""
+    else:
+        body = '<div id="open" style="display:inline-block"></div>'
+        script = (
+            "const r = document.getElementById('open')"
+            ".attachShadow({mode: 'closed'}); r.innerHTML = "
+            + json.dumps(button)
+            + "; r.getElementById('b').onclick = () => { window.opens++; "
+            + run
+            + " };"
+            + (" r.getElementById('b').onpointerenter = window.slot;" if hover else "")
+        )
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f"{body}<script>window.opens = 0; {_R68_SLOT} {script}</script>"
+        "</body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        state = _dom_watched(kernel)
+        kernel.click("open")
+        kernel.page.wait_for_function("window.slots > 0", timeout=5000)
+        assert kernel.page.evaluate("[window.opens, window.slots]") == [1, 1]
+        assert state["sent"] == [] and state["on"] is False
+        assert kernel._held is False
+    finally:
+        context.close()
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("where", ["light", "closed"])
+def test_a_first_slot_put_in_as_a_pager_points_and_turns_crashes_nothing(
+    env: Env, where: str
+) -> None:
+    # Gemini R68: point_at_body() left a hit inside a closed root held and
+    # DevTools watching (light DOM too), and point_at_next(), advance(),
+    # point_at_copy() and copy_body() moved and pressed with it watching:
+    # a hover, a press or page code after them putting in the page's first
+    # <slot> crashed Chromium 159. None moves, presses or scrolls with it
+    # watching, and none returns with it watching or a hit held.
+    site = _scroll_site("window.slot();").replace(' style="display:none">Next', ">Next")
+    if where == "closed":
+        site = site.replace(
+            '<pre id="body">Body A</pre>', '<div id="body"></div>'
+        ).replace(
+            "<script>",
+            "<script>document.getElementById('body').attachShadow({mode:"
+            " 'closed'}).innerHTML = '<pre>Body A</pre>';",
+            1,
+        )
+    site = site.replace("<script>", f"<script>{_R68_SLOT}", 1)
+    context, pager = _scroll_pager(env, site)
+    try:
+        k = pager.k
+        page = k.page
+        state = _dom_watched(k)
+        page.evaluate(
+            "document.getElementById('body').addEventListener('pointerenter',"
+            " window.slot, {once: true});"
+            " document.getElementById('next').onclick = () => {"
+            " setTimeout(window.slot, 50); };"
+            " document.getElementById('copy').addEventListener('click',"
+            " window.slot);"
+        )
+        pager.point_at_body()
+        assert k._held is False and state["on"] is False
+        assert page.evaluate("window.slots") == 1
+        pager.point_at_next()
+        assert k._held is False and state["on"] is False
+        pager.advance()
+        page.wait_for_function("window.slots > 1", timeout=5000)
+        assert k._held is False and state["on"] is False
+        pager.point_at_copy()
+        pager.copy_body("sentinel")
+        assert page.evaluate("[window.copies, window.slots]") == [1, 3]
+        assert state["sent"] == [] and state["on"] is False
+        assert k._held is False
+    finally:
+        context.close()
+
+
+def test_a_press_halted_after_its_hit_is_held_leaves_nothing_held(
+    env: Env,
+) -> None:
+    # Gemini R68: a lock-on or a press halted after the hit inside a closed
+    # root was held left it held, and DevTools watching the page's DOM for
+    # every read after. Neither outlives the halt.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        " const r = document.getElementById('open').attachShadow({mode:"
+        " 'closed'}); r.innerHTML = '<button>Open</button>';"
+        " r.querySelector('button').onclick = () => window.opens++;"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        state = _dom_watched(kernel)
+        handle = kernel._handle("open")
+        at = kernel._aim(handle)
+        aimed = kernel._lock_on(handle, at)
+        assert kernel._held is False and state["on"] is False
+
+        def halt() -> None:
+            # The hit was held as the press began.
+            assert kernel._held is True
+            raise Escalation("STALE_PAGE", "halted")
+
+        kernel.page.mouse.move(aimed[4], aimed[5])
+        with pytest.raises(Escalation):
+            kernel._press_here(handle, aimed, False, recheck=halt)
+        assert kernel._held is False and state["on"] is False
+        assert state["sent"] == []
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

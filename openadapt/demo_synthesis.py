@@ -3204,6 +3204,11 @@ class PlaywrightAnchorKernel:
         #: The DevTools session on :attr:`page` (:meth:`_devtools`), and the
         #: page it is on.
         self._devtools_on: tuple[Any, Any] = (None, None)
+        #: Whether DevTools may watch the page's DOM since it last rested
+        #: (:meth:`_dom_rest`), and the page whose renderer crashed, if any:
+        #: a crashed page is never asked to rest (it never answers).
+        self._dom_armed = False
+        self._crashed: Any = None
         #: How many shadow roots DevTools has pushed (attached to an element
         #: already on the page, closed ones too) or popped, or documents it
         #: replaced, and that count when :meth:`_mark_formdata_heard` last
@@ -3408,6 +3413,7 @@ class PlaywrightAnchorKernel:
         _let_go_aim(self.pointer_hit)
         self.pointer_at, self.pointer_hit = None, None
         self._held = False
+        self._dom_rest()
 
     def _still_home(self, left_before: int) -> None:
         """Halt if the page left the authorized origin since ``left_before``."""
@@ -3913,21 +3919,27 @@ class PlaywrightAnchorKernel:
         disabled control inside a closed shadow root is locked on, for the
         caller to pass over; without, it halts as any disabled box does."""
         x, y, hit, chain = at
-        if not handle.evaluate(_PAINTED_JS):
-            raise Escalation("STALE_PAGE", "the control is hidden")
-        top = handle.evaluate(_TO_TOP_JS, [x, y])
-        if top is None:
-            raise Escalation("STALE_PAGE", "the frame the control is in is covered")
-        node = self._node_at(handle, x, y, float(top[0]), float(top[1]), top[2])
-        if node is None or (
-            not controls and isinstance(node, tuple) and node[3] is False
-        ):
-            raise Escalation(
-                "STALE_PAGE",
-                "the control renders in a box that is disabled, hidden, turned"
-                " or faded",
-            )
-        self._held = self._hold_hit(node, x, y)
+        # Nothing is held from here to the press: the hit is held once the
+        # pointer rests on it (_press_here), and DevTools rests as the
+        # pointer comes (_dom_rest).
+        self._held = False
+        try:
+            if not handle.evaluate(_PAINTED_JS):
+                raise Escalation("STALE_PAGE", "the control is hidden")
+            top = handle.evaluate(_TO_TOP_JS, [x, y])
+            if top is None:
+                raise Escalation("STALE_PAGE", "the frame the control is in is covered")
+            node = self._node_at(handle, x, y, float(top[0]), float(top[1]), top[2])
+            if node is None or (
+                not controls and isinstance(node, tuple) and node[3] is False
+            ):
+                raise Escalation(
+                    "STALE_PAGE",
+                    "the control renders in a box that is disabled, hidden, turned"
+                    " or faded",
+                )
+        finally:
+            self._dom_rest()
         return x, y, hit, chain, float(top[0]), float(top[1]), top[2], node
 
     def _hold_hit(self, node: Any, x: float, y: float) -> bool:
@@ -4076,28 +4088,46 @@ class PlaywrightAnchorKernel:
                 ):
                     session.on(event, self._root_pushed)
             self._devtools_on = (session, self.page)
+            if session is not None:
+                page_on = self.page
+
+                def crashed(_page: Any = None) -> None:
+                    self._crashed = page_on
+
+                with contextlib.suppress(PlaywrightError, AttributeError):
+                    page_on.on("crash", crashed)
+        # Any question to it may have DevTools watch the DOM until it rests.
+        self._dom_armed = session is not None
         return session
 
     def _root_pushed(self, _event: Any = None) -> None:
         self._roots_pushed += 1
 
     def _dom_rest(self) -> None:
-        """Let DevTools stop watching the page's DOM (``DOM.disable``) between
+        """Let DevTools stop watching the page's DOM (``DOM.disable``) after
         reads, unless a hit is held for a press (:meth:`_hold_hit`), whose
-        roots are counted up to the press: Chromium 159's renderer crashes
-        when a page puts its first ``<slot>`` in a shadow root while the
-        DOM domain a pierced ``DOM.getDocument`` turned on watches it. A
-        root attached while it rests is never pushed, so the count moves on
-        here (:meth:`_root_pushed`): closed roots found before are found
-        again before a read relies on them (:meth:`_heard_fresh`), the next
-        ``DOM.getDocument`` watching the page again."""
+        roots are counted up to the last look before it (:meth:`_press_here`
+        rests right after, before the button goes down): Chromium 159's
+        renderer crashes when a page puts its first ``<slot>`` in a shadow
+        root while the DOM domain a pierced ``DOM.getDocument`` turned on
+        watches it, so no pointer move, press or scroll is ever sent with
+        it watching. A root attached while it rests is never pushed, so the
+        count moves on here (:meth:`_root_pushed`): closed roots found
+        before are found again before a read relies on them
+        (:meth:`_heard_fresh`), the next ``DOM.getDocument`` watching the
+        page again. Nothing when it rests already, and nothing is sent to
+        a page closed or crashed, which would never answer."""
         from playwright.sync_api import Error as PlaywrightError
 
         session, page = self._devtools_on
-        if session is None or page is not self.page or self._held:
+        if not self._dom_armed or session is None or self._held:
             return
-        with contextlib.suppress(PlaywrightError):
-            session.send("DOM.disable")
+        self._dom_armed = False
+        if page is not self.page:
+            return
+        if self._crashed is not page and not page.is_closed():
+            with contextlib.suppress(PlaywrightError):
+                session.send("DOM.disable")
         self._root_pushed()
 
     def _roots_unmoved(self) -> bool:
@@ -4577,6 +4607,10 @@ class PlaywrightAnchorKernel:
         it read, halts (``STALE_PAGE``, ``WRONG_RECORD``)."""
         try:
             hit = aimed[2]
+            # Held with the pointer already on it, DevTools watching from
+            # here to the last look: what the pointer's arrival changed
+            # there is another hit (_still_aimed).
+            self._held = self._hold_hit(aimed[7], aimed[0], aimed[1])
             if recheck is not None:
                 recheck()
             if row_text is not None and self._row_text(row) != row_text:
@@ -4606,6 +4640,10 @@ class PlaywrightAnchorKernel:
             self._last_look(
                 handle, aimed, row, row_text, controls, header, identity, roots
             )
+            # The last look read, DevTools rests before the button goes
+            # down: the press may run page code that puts in a <slot>.
+            self._held = False
+            self._dom_rest()
             if commits:
                 self._count_commit()
                 self._arm_commit_watch()
@@ -8717,11 +8755,30 @@ _EMPTY_ALONE_JS = (
       || [ps.transform, ps.translate, ps.rotate, ps.scale].some(v => v && v !== 'none');
   };
   const SIDES = ['Top', 'Right', 'Bottom', 'Left'];
+  // Whether e is set off its own place in flow: out of it (absolute,
+  // fixed), offset or transformed from it. What a box around it lays out
+  // in flow (its ::before) is then laid out apart from e no longer.
+  const offFlow = e => {
+    const s = getComputedStyle(e);
+    if (s.position === 'absolute' || s.position === 'fixed') return true;
+    if (s.position !== 'static'
+      && SIDES.some(d => parseFloat(s[d.toLowerCase()]) || 0)) return true;
+    return [s.transform, s.translate, s.rotate, s.scale].some(v => v && v !== 'none');
+  };
+  // Whether generated content (ps) draws past the room its box takes in
+  // flow, unclipped: a box held lower or narrower than its font (height,
+  // max-height, width, max-width or line-height below it: height: 0
+  // lays out nothing and paints "Pending" on what follows), or set off
+  // by a negative margin.
+  const inkOut = ps => {
+    if (SIDES.some(d => parseFloat(ps['margin' + d]) < 0)) return true;
+    const font = parseFloat(ps.fontSize), below = v => parseFloat(v) < font;
+    return (ps.overflowY === 'visible'
+      && [ps.height, ps.maxHeight, ps.lineHeight].some(below))
+      || (ps.overflowX === 'visible' && [ps.width, ps.maxWidth].some(below));
+  };
   const spills = (e, gen) => {
-    if (gen.some(w => {
-      const ps = getComputedStyle(e, w);
-      return SIDES.some(d => parseFloat(ps['margin' + d]) < 0);
-    })) return true;
+    if (gen.some(w => inkOut(getComputedStyle(e, w)))) return true;
     // The page's root and body overflow into the viewport, which scrolls
     // them: a tall page is no spill.
     const doc = e.ownerDocument;
@@ -9163,6 +9220,21 @@ _EMPTY_ALONE_JS = (
           if ((i >= si && i < end) || (i < si && page.all[i].end >= end)) continue;
           if (crosses(b)) boxes.push(b);
         }
+      }
+      // A box around scope, scope or one between set off its place in flow
+      // (offFlow: an absolute "No rows"): what the box lays out in flow
+      // (its ::before, the body's too) is laid out apart from scope no
+      // longer, and paints anywhere in the box or what overflows it.
+      let off = false;
+      for (let p = scope; p && p.nodeType === 1; p = flatParent(p)) {
+        if (off && ['::before', '::after'].some(w => generated(p, w))) {
+          const pr = p.getBoundingClientRect();
+          const b = {top: pr.top, left: pr.left,
+            bottom: pr.top + Math.max(pr.height, p.scrollHeight),
+            right: pr.left + Math.max(pr.width, p.scrollWidth)};
+          if (crosses(b)) boxes.push(b);
+        }
+        off = off || offFlow(p);
       }
     }
     got.over[rtl] = boxIndex(boxes.map(ranked(scope, rtl).place));
@@ -12999,6 +13071,8 @@ class _PlaywrightPager:
                     raise Escalation(disabled, "the control does not take a press")
             finally:
                 _let_go([handle])
+                # Read, DevTools rests before the press or move after it.
+                self.k._dom_rest()
 
     def _press_in_place(
         self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
@@ -13201,6 +13275,8 @@ class _PlaywrightPager:
                 raise Escalation(
                     "STALE_PAGE", "Next showed after the page was read without it"
                 )
+            # DevTools rests before the page scrolls (_dom_rest).
+            k._dom_rest()
             k.page.mouse.wheel(0, 600)
             return
 
