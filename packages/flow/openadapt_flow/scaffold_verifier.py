@@ -130,6 +130,9 @@ class WriteCandidate:
     payload: dict[str, str] = field(default_factory=dict)
     #: Observed idempotency key (field, value) when the record carried one.
     idempotency: Optional[tuple[str, str]] = None
+    #: Why the capture doesn't show everything the write sent (a minimized
+    #: capture withheld fields, or a body it couldn't read), or None.
+    unseen: Optional[str] = None
 
     @property
     def observed_delta(self) -> bool:
@@ -298,12 +301,16 @@ def _candidate_from_request(
         ).items():
             if value in demonstrated_values:
                 payload.setdefault(key, value)
+    unseen = next(
+        (why for why in map(rcs._write_unseen, requests) if why is not None), None
+    )
     return WriteCandidate(
         step_id=step_id,
         action=action,
         label=label,
         basis=f"observed mutating request to the app ({shown})",
         payload=payload,
+        unseen=unseen,
     )
 
 
@@ -573,6 +580,13 @@ def _effect_block_lines(candidate: WriteCandidate) -> list[str]:
         lines.append(
             "      TODO: stable-identifier  # fields that identify the intended"
             " record across runs"
+        )
+    if candidate.unseen:
+        # The draft lists only what the capture kept; say what it couldn't see.
+        lines.append(
+            "    # Not the whole request: "
+            + " ".join(candidate.unseen.split())
+            + ". TODO check the fields it withheld."
         )
     lines.append("    postconditions:")
     if candidate.payload:
