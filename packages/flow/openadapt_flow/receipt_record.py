@@ -508,10 +508,12 @@ def build_statement(
     return statement, openings
 
 
-def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """One ``{step_id, checked_how}`` per write result, from its own effect
-    evidence and post-save screen check, by the same rule the run report's
-    ``readback`` block uses (:func:`openadapt_flow.readback_ladder.summarize_report`)."""
+def readback_block(report: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The ``readback`` block for a report written as a mapping (not through
+    the replayer), by the replayer's rule
+    (:func:`openadapt_flow.readback_ladder.summarize_report`); None for a run
+    that made no save. A producer that writes its own ``report.json`` with
+    writes adds it, or its receipt can't say VERIFIED (#2855)."""
 
     from types import SimpleNamespace
 
@@ -539,12 +541,18 @@ def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 post_save_screen=result.get("post_save_screen"),
             )
         )
-    summary = summarize_report(
+    return summarize_report(
         SimpleNamespace(results=results), VerificationTier.IMMEDIATE_SCREEN
     )
+
+
+def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One ``{step_id, checked_how}`` per write result, from its own effect
+    evidence and post-save screen check (:func:`readback_block`)."""
+
     return [
         {"step_id": save["step_id"], "checked_how": save["checked_how"]}
-        for save in (summary or {}).get("saves") or ()
+        for save in (readback_block(report) or {}).get("saves") or ()
     ]
 
 
