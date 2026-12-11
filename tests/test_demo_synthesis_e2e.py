@@ -9546,6 +9546,12 @@ def test_an_empty_marker_s_text_the_screen_never_shows_is_no_end(
     # leaves, it is no empty list; shown, it is.
     from openadapt.demo_synthesis import _PlaywrightPager
 
+    if "<slot></slot>'" in fix and int(env.browser.version.split(".")[0]) >= 159:
+        # Chromium 159's renderer crashes when a page puts the first <slot>
+        # in a shadow root DevTools has read (DOM.getDocument with pierce);
+        # 149 sends DOM.distributedNodesUpdated. Reading less would let a
+        # closed root attached in a shadow tree go unseen.
+        pytest.xfail("Chromium 159 crashes on a first <slot> in a pierced root")
     marker = "main >> text=No rows"
     site = _scroll_site("", page)
     context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
@@ -11232,8 +11238,6 @@ def test_read_only_list_looks_leave_no_browser_handles(env: Env, item: str) -> N
     # the look (12 rows: 12 to 252 element handles over 20 snapshots). A
     # count or digest takes the rows' data alone, and every handle made
     # on the way is let go.
-    from playwright._impl._js_handle import JSHandle
-
     site = (
         '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1><div id="list">'
         + "".join(
@@ -11246,11 +11250,7 @@ def test_read_only_list_looks_leave_no_browser_handles(env: Env, item: str) -> N
     )
     context, pager = _view_detail_pager(env, site, item)
     try:
-        objects = pager.k.page._impl_obj._connection._objects
-
-        def handles() -> int:
-            return sum(isinstance(o, JSHandle) for o in list(objects.values()))
-
+        handles = _live_handles(pager.k.page)
         first = pager.list_snapshot()
         before = handles()
         for _ in range(20):
@@ -11268,10 +11268,15 @@ def test_read_only_list_looks_leave_no_browser_handles(env: Env, item: str) -> N
 def _live_handles(page: Any) -> Any:
     """A count of the JSHandles and ElementHandles Playwright holds for
     ``page``'s connection, live now."""
-    from playwright._impl._js_handle import JSHandle
-
-    objects = page._impl_obj._connection._objects
-    return lambda: sum(isinstance(o, JSHandle) for o in list(objects.values()))
+    # The handle class taken from a live handle: Playwright's private module
+    # for it moved in 1.65.
+    sample = page.evaluate_handle("1")
+    handle_type = type(sample._impl_obj)
+    sample.dispose()
+    connection = getattr(getattr(page, "_impl_obj", None), "_connection", None)
+    assert connection is not None
+    objects = connection._objects
+    return lambda: sum(isinstance(o, handle_type) for o in list(objects.values()))
 
 
 def _refused_unqueried(page: Any, look: Any) -> None:
@@ -17997,6 +18002,140 @@ def test_a_table_row_is_clicked_on_a_gridcell_in_its_cell(env: Env) -> None:
         kernel = _site_kernel(context, site, ("header", "results"), {})
         kernel.click_row("results", 0)
         assert kernel.page.evaluate("[window.previews, window.opens]") == [0, 1]
+    finally:
+        context.close()
+
+
+# --- Codex R66: generated overlays on boxed elements, text at a span's ---
+# --- first character, and an empty run query over lazy wrapped text -------
+
+_R66_FLOW = '<div style="width:40px;display:flow-root">No rows</div>'
+_R66_BOX = f'<div style="position:relative;width:160px;{_R65_MONO}">'
+
+#: "No rows" wrapped, an absolute ::before from a box with display: contents
+#: unset painting over it: an empty <span>, an ancestor, a header beside it.
+_R66_OVERLAID = {
+    "empty-span": (
+        '<style>.ov::before { content: "Pending"; position: absolute; top: 0;'
+        f' left: 30px }}</style>{_R66_BOX}<span class="ov"></span>{_R66_FLOW}</div>'
+    ),
+    "empty-span-plain-block": (
+        '<style>.ov::before { content: "Pending"; position: absolute; top: 0;'
+        f' left: 30px }}</style>{_R66_BOX}<span class="ov"></span>'
+        '<div style="width:40px">No rows</div></div>'
+    ),
+    "ancestor": (
+        '<style>.host::before { content: "Pending"; position: absolute; top: 0;'
+        f' left: 30px }}</style><div class="host" style="position:relative;'
+        f'width:160px;{_R65_MONO}">{_R66_FLOW}</div>'
+    ),
+    "header-beside": (
+        '<style>.hdr::before { content: "Pending"; position: absolute;'
+        f' top: 24px; left: 30px }}</style>{_R66_BOX}<div class="hdr">Title</div>'
+        f"{_R66_FLOW}</div>"
+    ),
+    "transformed": (
+        '<style>.hdr::before { content: "Pending"; display: inline-block;'
+        " transform: translate(30px, 24px) }</style>"
+        f'{_R66_BOX}<div class="hdr" style="height:24px"></div>{_R66_FLOW}</div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R66_OVERLAID))
+def test_text_wrapped_under_a_boxed_elements_generated_overlay_is_parted(
+    env: Env, case: str
+) -> None:
+    # Codex R66: only a display: contents element's positioned ::before was
+    # taken to paint anywhere; one on an empty <span>, on an ancestor, or on
+    # a header beside "No rows" was its element's box (none for the empty
+    # span), and "No rows" read whole: the list ended with [].
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(
+        env, _r64_site(_R66_OVERLAID[case]), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_text_wrapped_beside_an_in_flow_generated_marker_reads_whole(
+    env: Env,
+) -> None:
+    # A header's ::before in flow paints in the header's own box, clear of
+    # "No rows": one marker.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    body = (
+        '<style>.hdr::before { content: "*" }</style>'
+        f'{_R66_BOX}<div class="hdr">Title</div>{_R66_FLOW}</div>'
+    )
+    context, pager = _r51_list_pager(
+        env, _r64_site(body), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+#: Hebrew and Arabic first words as entities (the test site names no charset).
+_R66_HE = "&#x5e9;&#x5dc;&#x5d5;&#x5dd;"
+_R66_AR = "&#x644;&#x627; &#x635;&#x641;&#x648;&#x641;"
+
+
+@pytest.mark.parametrize(
+    ("body", "empty"),
+    [
+        (
+            '<div dir="rtl" style="position:relative;width:160px;'
+            f'{_R65_MONO}"><span style="position:absolute;top:0;left:95px">X</span>'
+            f"{_R66_HE} No rows abcdefghij abcdefghij abcdefghij</div>",
+            "text=\u05e9\u05dc\u05d5\u05dd",
+        ),
+        (
+            f'<div dir="rtl" style="width:160px;{_R65_MONO}">'
+            '<b class="g" style="display:contents"></b>'
+            f"{_R66_AR} No rows abcdefghij abcdefghij abcdefghij</div>"
+            "<style>.g::before { content: 'x' }</style>",
+            "text=\u0644\u0627 \u0635\u0641\u0648\u0641",
+        ),
+        (
+            '<div id="outer"><div id="wrap" style="width:120px;'
+            f'{_R65_MONO}"><span style="float:right">Pending</span>'
+            "<span>No rows wrapped</span></div></div>",
+            '#outer >> text=""',
+        ),
+    ],
+    ids=["rtl-first-word", "arabic-first-words", "empty-runs"],
+)
+def test_lazy_wrapped_text_reads_as_read_cut(env: Env, body: str, empty: str) -> None:
+    # Codex R66: text held at the very first character of a wrapped span
+    # was read cut where nothing parts it (a cut at its start taken as
+    # inside it), and an empty run query (text="") over lazy wrapped text
+    # was refused before it was read cut. Read whole or cut, it holds.
+    context, pager = _r51_list_pager(env, _r64_site(body), "#list .item", empty)
+    try:
+        assert pager.empty_without_items() is True
     finally:
         context.close()
 

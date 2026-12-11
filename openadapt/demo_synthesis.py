@@ -3946,8 +3946,19 @@ class PlaywrightAnchorKernel:
             return False
         try:
             with _object_group(devtools, "openadapt-hold") as group:
+                root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
+                    "root"
+                ]
+                # A hit on ::before/::after text is held as the element it
+                # renders in: Chromium 159 resolves a pseudo-element to a
+                # CSSPseudoElement, no node at all, where earlier ones gave
+                # an element under it.
                 found = devtools.send(
-                    "DOM.resolveNode", {"backendNodeId": node[0], "objectGroup": group}
+                    "DOM.resolveNode",
+                    {
+                        "backendNodeId": _pseudo_owner(root, node[0]),
+                        "objectGroup": group,
+                    },
                 )
                 # The closed shadow roots around the hit (the walk up from it
                 # crosses the slot a node renders in inside one) and in the
@@ -3957,9 +3968,6 @@ class PlaywrightAnchorKernel:
                 # press (_press_here); one attached while detached and put
                 # in place of a box around the hit is another chain
                 # (_hit_held).
-                root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})[
-                    "root"
-                ]
                 sent = self._roots_pushed
                 roots = [
                     devtools.send(
@@ -8550,8 +8558,14 @@ _EMPTY_ALONE_JS = (
   // may be any) or past its box. Content of strings, attr() and
   // no-open-quote or no-close-quote alone is all a script can read the
   // text of: open-quote with quotes "Pending" "End" draws "Pending".
+  // A ::before or ::after set out of the box it renders in (positioned or
+  // transformed), or one on a box with no area, paints where no box of
+  // the page says, over any text at all: OVERLAID, every line of a scope it
+  // is in or near set apart (an absolute "Pending" from an empty <span>,
+  // an ancestor or a header beside a flow-root parts its wrapped "No
+  // rows"). One in flow, on a box with area, is that box.
   const DRAWN = /^(input|textarea|select|img|svg|canvas|video|meter|progress|iframe|object|embed)$/;
-  const UNPLACED = {};
+  const UNPLACED = {}, OVERLAID = {};
   const fadedUp = e => {
     for (let p = e; p; p = flatParent(p)) {
       const s = getComputedStyle(p);
@@ -8658,17 +8672,24 @@ _EMPTY_ALONE_JS = (
     const got = depths.get(e);
     return got && got[w] !== undefined ? got[w] : 0;
   };
+  const movedOut = (e, w) => {
+    const ps = getComputedStyle(e, w);
+    return ps.position !== 'static'
+      || [ps.transform, ps.translate, ps.rotate, ps.scale].some(v => v && v !== 'none');
+  };
   const drawsApart = e => {
     if (skipped(e) || unseen(e) || slotUnseen(e) || cutOut(e)) return null;
+    const made = () => ['::before', '::after'].filter(w => generated(e, w));
     if (getComputedStyle(e).display === 'contents') {
-      return ['::before', '::after'].some(w => generated(e, w)) ? UNPLACED : null;
+      const gen = made();
+      return gen.some(w => movedOut(e, w)) ? OVERLAID : gen.length ? UNPLACED : null;
     }
     if (getComputedStyle(e).visibility !== 'visible') return null;
     if (e.checkVisibility && !e.checkVisibility({checkOpacity: true,
       checkVisibilityCSS: true})) return null;
-    const drawn = DRAWN.test(e.localName) || ['::before', '::after'].some(w => generated(e, w));
-    const r = e.getBoundingClientRect();
-    return drawn && r.width > 0 && r.height > 0 ? [r] : null;
+    const gen = made(), r = e.getBoundingClientRect(), area = r.width > 0 && r.height > 0;
+    if (gen.length && (!area || gen.some(w => movedOut(e, w)))) return OVERLAID;
+    return (DRAWN.test(e.localName) || gen.length) && area ? [r] : null;
   };
   // Every box a node is laid out in, each line of wrapped text its own:
   // "Status Pending" wrapped onto two rows sits on both.
@@ -8701,8 +8722,8 @@ _EMPTY_ALONE_JS = (
           apart.push({i: entry.i, box: boxOf(c), text: true});
         } else if (c.nodeType === 1) {
           const drawn = drawsApart(c);
-          if (drawn === UNPLACED) {
-            apart.push({i: entry.i, box: null, unplaced: true});
+          if (drawn === UNPLACED || drawn === OVERLAID) {
+            apart.push({i: entry.i, box: null, unplaced: true, moved: drawn === OVERLAID});
           } else if (drawn) {
             apart.push({i: entry.i, box: drawn.map(r => ({top: r.top, bottom: r.bottom,
               left: r.left, right: r.right}))});
@@ -9013,11 +9034,11 @@ _EMPTY_ALONE_JS = (
   // grouped by height (each group boxes up to h tall, sorted by top), so
   // the boxes crossing a band are found by a binary search a group: no
   // context looks at every box of the page. The walk indices of those
-  // with no place (UNPLACED) are kept apart (page.unplaced).
+  // with no place (UNPLACED, OVERLAID) are kept apart (page.unplaced).
   const pageBoxes = page => {
     if (!page.boxes) {
       const groups = new Map();
-      page.unplaced = page.apart.filter(x => x.unplaced).map(x => x.i);
+      page.unplaced = page.apart.filter(x => x.unplaced);
       for (const x of page.apart) {
         for (const b of x.box || []) {
           if (!(b.right > b.left && b.bottom > b.top)) continue;
@@ -9041,9 +9062,10 @@ _EMPTY_ALONE_JS = (
   // scope's lines as rtl reads (ranked) and held in one index, once a scope
   // and direction. One with no place (UNPLACED: a display: contents
   // element's ::before) outside scope paints in the box around it, held
-  // as that box, unless set out of it (positioned or transformed: absolute,
-  // anywhere), when it may paint over any of it: ``unbounded``, every line
-  // set apart. None when scope is the page's root.
+  // as that box, unless OVERLAID (positioned or transformed, absolute
+  // anywhere, or on a box with no area), when it may paint over any of it:
+  // ``unbounded``, every line set apart; one on scope or a box around it
+  // too. None when scope is the page's root.
   const overScope = (scope, rtl) => {
     const got = leaves(scope);
     if (!got.over) got.over = {};
@@ -9068,14 +9090,11 @@ _EMPTY_ALONE_JS = (
       const crosses = b => b.bottom > r.top && b.top < r.bottom && b.right > r.left
         && b.left < r.right;
       const groups = pageBoxes(page);
-      for (const i of page.unplaced) {
-        if (i >= si && i < end) continue;
+      unbounded = drawsApart(top) === OVERLAID;
+      for (const {i, moved} of page.unplaced) {
+        if (i > si && i < end) continue;
         const el = page.all[i].c;
-        unbounded = unbounded || ['::before', '::after'].some(w => {
-          const ps = getComputedStyle(el, w);
-          return generated(el, w) && (ps.position !== 'static'
-            || [ps.transform, ps.translate, ps.rotate, ps.scale].some(v => v && v !== 'none'));
-        });
+        unbounded = unbounded || moved;
         const around = boxAround(el), b = around && around.getBoundingClientRect();
         if (b && crosses(b)) boxes.push({top: b.top, bottom: b.bottom, left: b.left, right: b.right});
       }
@@ -9122,7 +9141,7 @@ _EMPTY_ALONE_JS = (
       const k = at.has(a) ? apartFrom(apart, at.get(a)) : apart.length;
       if (k < apart.length && apart[k].i === at.get(a)) {
         if (apart[k].box) mine.push(...placedOf(apart[k]));
-        else looseMine++;
+        else if (!apart[k].moved) looseMine++;
       }
     }
     const ours = boxIndex(mine), over = overScope(scope, rtl);
@@ -9319,7 +9338,9 @@ _EMPTY_ALONE_JS = (
       if (!t.lazy.length) return holds(t);
       const now = holds(t);
       if (how === 'exact') return now && holds(t.eager());
-      if (how === 'runs') return t.runs.some(r => spaces(r).includes(want)) && holds(t.eager());
+      if (how === 'runs') {
+        return (now || t.runs.some(r => spaces(r).includes(want))) && holds(t.eager());
+      }
       if (how === 'regex') {
         return (now || /[\\^$]|\\\\[bB]|\\(\\?<?[=!]/.test(want) || /y/.test(flags || ''))
           && holds(t.eager());
@@ -9386,7 +9407,7 @@ _EMPTY_ALONE_JS = (
         if (!spans.some(sp => {
           const a = Math.max(s, sp.at) - sp.at, b = Math.min(e, sp.at + sp.len) - sp.at;
           if (b <= a) return false;
-          const inside = s > sp.at;
+          const inside = s >= sp.at;
           return cutUpTo(sp, inside ? a + 1 : 0, b) > cutUpTo(sp, 0, inside ? a + 1 : 0);
         })) return true;
       }
@@ -11640,6 +11661,28 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
     if aria is True:
         return pressless
     return hit, text, control, True, held
+
+
+def _pseudo_owner(root: Any, key: int) -> int:
+    """DevTools node ``key`` of document ``root``, or the element it is
+    generated on when it is a pseudo-element (``::before``, ``::after``, a
+    ``::marker`` of one too)."""
+    owner: dict[int, int] = {}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        for pseudo in node.get("pseudoElements", []):
+            owner[pseudo["backendNodeId"]] = node["backendNodeId"]
+        stack.extend(
+            node.get("pseudoElements", [])
+            + node.get("shadowRoots", [])
+            + node.get("children", [])
+        )
+        if "contentDocument" in node:
+            stack.append(node["contentDocument"])
+    while key in owner:
+        key = owner[key]
+    return key
 
 
 def _closed_roots_held(root: Any, hit: int) -> list[int]:
