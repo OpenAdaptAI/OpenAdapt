@@ -637,6 +637,10 @@ def cmd_run_self_repair(
             "a worklist run halts after earlier items saved; repair a worklist "
             "with WorklistQueue (docs/SELF_REPAIR.md)"
         )
+    if refusal is None and getattr(getattr(cfg, "idempotency", None), "key_env", None):
+        # The local ledger (openadapt_flow.local_idempotency) would refuse
+        # the repaired rerun under the same key; run it plainly instead.
+        refusal = "an idempotency key allows one run of this operation"
     if refusal is not None:
         if mode == "auto":
             print(
