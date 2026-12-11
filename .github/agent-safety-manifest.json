@@ -133,9 +133,26 @@
     },
     {
       "id": "ci-workflows",
-      "rationale": "Workflows and composite actions run with repository tokens and decide which checks a pull request must pass.",
+      "rationale": "The required-check workflows and the ones they call, the review-gate, security-scan and release workflows, every workflow that writes with a repository token or uses a secret, and the composite actions decide which checks a pull request must pass and what gets published. Test-only and benchmark workflows that hold read-only tokens are left out.",
       "paths": [
-        ".github/workflows/**",
+        ".github/workflows/ci.yml",
+        ".github/workflows/main.yml",
+        ".github/workflows/nightly.yml",
+        ".github/workflows/packages.yml",
+        ".github/workflows/desktop-test.yml",
+        ".github/workflows/desktop-build.yml",
+        ".github/workflows/desktop-replay.yml",
+        ".github/workflows/platform-manifest.yml",
+        ".github/workflows/production-lifecycle.yml",
+        ".github/workflows/review-verdict.yml",
+        ".github/workflows/protected-safety-review.yml",
+        ".github/workflows/secret-scan.yml",
+        ".github/workflows/dependency-review.yml",
+        ".github/workflows/codeql.yml",
+        ".github/workflows/refresh-generated.yml",
+        ".github/workflows/notify-docs.yml",
+        ".github/workflows/signpath-test-sign.yml",
+        ".github/workflows/*release*.yml",
         ".github/actions/**"
       ]
     }

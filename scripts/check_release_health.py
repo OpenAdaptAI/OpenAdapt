@@ -41,6 +41,15 @@ Detectors (per configured release lane in ``.github/release-health.json``):
                          never started at all.
   unpublished-release    the newest release tag's version is absent from PyPI
                          after the CDN grace window.
+  version-drift          a lane with ``version_file`` (openadapt-flow) has a
+                         version on main higher than its newest release tag,
+                         no release run is in flight, and the commit that set
+                         it is older than the grace window: a merged bump that
+                         never published, as when a red main froze releases.
+
+A lane with ``track_paths`` counts only the commits since its tag that touch
+those paths, so a package in this monorepo is not blamed for the launcher's
+commits. openadapt-flow tracks ``packages/flow/`` this way.
 
 Everything that can be transient warns or stays silent instead:
 
@@ -73,6 +82,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -327,6 +337,12 @@ def evaluate(state: dict[str, Any], report: Report) -> Report:
 
         # -- unpublished-release --------------------------------------------
         _check_pypi(report, lane, now, grace_pypi, remediation)
+
+        # -- version-drift --------------------------------------------------
+        grace_drift = timedelta(hours=float(lane.get("version_drift_grace_hours", 6)))
+        _check_version_drift(
+            report, lane, now, grace_drift, bool(active_runs), remediation
+        )
 
     return report
 
@@ -600,6 +616,68 @@ def _check_pypi(
     )
 
 
+def _check_version_drift(
+    report: Report,
+    lane: dict[str, Any],
+    now: datetime,
+    grace: timedelta,
+    runs_in_flight: bool,
+    remediation: str,
+) -> None:
+    lane_id = lane["id"]
+    if not lane.get("version_file"):
+        return
+    main_version = lane.get("main_version")
+    tag_version = lane.get("latest_tag_version")
+    if not main_version:
+        report.warn(
+            f"[{lane_id}] could not read the version from {lane['version_file']} "
+            "on main; skipping the version-drift comparison."
+        )
+        return
+    if not tag_version:
+        report.warn(f"[{lane_id}] main is at {main_version} and no tag exists yet.")
+        return
+    if version_key(main_version) == version_key(tag_version):
+        report.note(f"[{lane_id}] main's version {main_version} is tagged.")
+        return
+    if version_key(main_version) < version_key(tag_version):
+        report.warn(
+            f"[{lane_id}] main's version {main_version} is below the newest tag "
+            f"{lane.get('latest_tag')}."
+        )
+        return
+    if runs_in_flight:
+        return
+    bumped_at = parse_time(lane.get("main_version_date"))
+    age = now - bumped_at if bumped_at else None
+    if age is not None and age < grace:
+        report.note(
+            f"[{lane_id}] main is at {main_version}, ahead of "
+            f"{lane.get('latest_tag')} for {humanize(age)}; inside the "
+            f"{humanize(grace)} grace window."
+        )
+        return
+    shown = humanize(age) if age is not None else "an unknown time"
+    lines = [
+        f"`{lane['version_file']}` on `main` says **{main_version}**, but the "
+        f"newest release tag is `{lane.get('latest_tag')}`. The bump has been on "
+        f"main for **{shown}** and no release run is in flight.",
+        "",
+        "A merged version bump is the release authorization, so something "
+        "stopped the publish: usually a red Packages run on main.",
+    ]
+    if remediation:
+        lines += ["", "```sh", remediation, "```"]
+    report.alert(
+        "version-drift",
+        lane_id,
+        f"main is at {main_version} but the newest tag is "
+        f"{lane.get('latest_tag')} ({shown})",
+        "\n".join(lines),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Live state collection
 # ---------------------------------------------------------------------------
@@ -704,6 +782,9 @@ def collect_state(config: dict[str, Any], report: Report) -> dict[str, Any]:
                 "tag_without_release_grace_hours", 3
             ),
             "pypi_lag_grace_minutes": lane_config.get("pypi_lag_grace_minutes", 30),
+            "version_drift_grace_hours": lane_config.get(
+                "version_drift_grace_hours", 6
+            ),
             "remediation": lane_config.get("remediation", ""),
             "pypi_package": lane_config.get("pypi_package"),
             "tags_without_release": orphans,
@@ -718,10 +799,18 @@ def collect_state(config: dict[str, Any], report: Report) -> dict[str, Any]:
             lane_state["latest_tag_date"] = _tag_date(repository, latest_name)
             if lane_config.get("tracks_main"):
                 lane_state["commits_since_tag"] = _commits_since(
-                    repository, latest_name, branch
+                    repository,
+                    latest_name,
+                    branch,
+                    lane_config.get("track_paths") or (),
                 )
         else:
             lane_state["commits_since_tag"] = []
+
+        version_file = lane_config.get("version_file")
+        if version_file:
+            lane_state["version_file"] = version_file
+            lane_state.update(_main_version(repository, branch, version_file))
 
         if lane_config.get("pypi_package"):
             lane_state["pypi"] = fetch_pypi(lane_config["pypi_package"])
@@ -812,7 +901,29 @@ def _tag_date(repository: str, name: str) -> str | None:
     return committer.get("date")
 
 
-def _commits_since(repository: str, base: str, head: str) -> list[dict[str, Any]]:
+def _main_version(repository: str, branch: str, path: str) -> dict[str, Any]:
+    """The ``version = "..."`` in ``path`` on ``branch``, and when it last changed."""
+    payload = github_get(f"/repos/{repository}/contents/{path}", {"ref": branch})
+    try:
+        text = base64.b64decode(payload.get("content") or "").decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+    if not match:
+        return {}
+    history = github_get(
+        f"/repos/{repository}/commits", {"sha": branch, "path": path, "per_page": 1}
+    )
+    date = None
+    if isinstance(history, list) and history:
+        date = ((history[0].get("commit") or {}).get("committer") or {}).get("date")
+    return {"main_version": match.group(1), "main_version_date": date}
+
+
+def _commits_since(
+    repository: str, base: str, head: str, paths: Iterable[str] = ()
+) -> list[dict[str, Any]]:
+    """Commits in ``base...head``; with ``paths``, only those touching them."""
     payload = github_get(f"/repos/{repository}/compare/{base}...{head}")
     commits = []
     for commit in payload.get("commits") or []:
@@ -825,6 +936,20 @@ def _commits_since(repository: str, base: str, head: str) -> list[dict[str, Any]
                 "date": committer.get("date"),
             }
         )
+    paths = list(paths)
+    if paths and commits:
+        dates = sorted(c["date"] for c in commits if c.get("date"))
+        params: dict[str, Any] = {"sha": head}
+        if dates:
+            params["since"] = dates[0]
+        touched = {
+            item["sha"]
+            for path in paths
+            for item in github_paginate(
+                f"/repos/{repository}/commits", {**params, "path": path}
+            )
+        }
+        commits = [c for c in commits if c["sha"] in touched]
     return commits
 
 
@@ -1314,6 +1439,74 @@ def self_test() -> int:
     check(
         "Merge commits and free text -> no bump",
         bump_level("Merge pull request #1 from x", options) is None,
+    )
+
+    print("D. openadapt-flow version and commit drift")
+    flow_lane = {
+        "id": "flow",
+        "tracks_main": False,
+        "tag_pattern": r"^openadapt-flow-v(\d+\.\d+\.\d+)$",
+        "pypi_package": "openadapt-flow",
+        "latest_tag": "openadapt-flow-v4.2.0",
+        "latest_tag_version": "4.2.0",
+        "latest_tag_date": "2026-07-20T00:00:00+00:00",
+        "pypi": {"reachable": True, "latest": "4.2.0", "versions": ["4.2.0"]},
+        "version_file": "packages/flow/pyproject.toml",
+        "main_version": "4.3.0",
+        "main_version_date": "2026-07-26T00:00:00+00:00",
+    }
+    check(
+        "flow bump on main, untagged past grace -> alert",
+        _detectors(_state(lane=flow_lane)) == {"version-drift"},
+    )
+    check(
+        "flow bump on main inside the grace window -> quiet",
+        _detectors(
+            _state(lane={**flow_lane, "main_version_date": "2026-07-27T19:00:00+00:00"})
+        )
+        == set(),
+    )
+    check(
+        "flow bump with a release run in flight -> quiet",
+        _detectors(
+            _state(
+                lane={
+                    **flow_lane,
+                    "runs": [{"id": 1, "status": "in_progress", "conclusion": None}],
+                }
+            )
+        )
+        == set(),
+    )
+    check(
+        "flow main version equals the newest tag -> quiet",
+        _detectors(_state(lane={**flow_lane, "main_version": "4.2.0"})) == set(),
+    )
+    unreadable = Report()
+    evaluate(_state(lane={**flow_lane, "main_version": None}), unreadable)
+    check(
+        "unreadable flow version -> warning, not alert",
+        not unreadable.alerts and bool(unreadable.warnings),
+    )
+    check(
+        "flow commits on main with no bump stay with unreleased-work",
+        _detectors(
+            _state(
+                lane={
+                    **flow_lane,
+                    "tracks_main": True,
+                    "main_version": "4.2.0",
+                    "commits_since_tag": [
+                        {
+                            "sha": "c" * 40,
+                            "message": "fix(flow): refuse a stale seal",
+                            "date": "2026-07-21T00:00:00+00:00",
+                        }
+                    ],
+                }
+            )
+        )
+        == {"unreleased-work"},
     )
 
     print()

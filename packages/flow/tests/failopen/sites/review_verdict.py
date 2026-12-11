@@ -1,7 +1,7 @@
 """scripts/ci/review_verdict.evaluate (C1 C2 C3): the review-verdict check.
 
 The results are the review comments on a pull request that changes a
-protected path. The check passes only when the newest Grok or Codex review
+protected path. The check passes only when the newest recognized review
 approves the current head. An empty comment list, a dropped approval, a
 blocking copy of an approval, a perturbed head, a heading nobody listed and a
 merge-from-main probe that raises must all fail.

@@ -158,8 +158,12 @@ jobs:
           GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          # Both the matrix and the claims consumer use this exact count.
-          if [ "$EVENT_NAME" = pull_request ]; then unit_shards=4; else unit_shards=2; fi
+          # Both the matrix and the claims consumer use this exact count. Every
+          # event uses four shards, so a pull request, the merge queue and main
+          # pack the same files into the same shards: with two on main, a test
+          # that passed in shard 2/4 on the pull request met different
+          # neighbours in shard 2/2 and broke main after merging.
+          unit_shards=4
           echo "flow_unit_shards=$unit_shards" >> "$GITHUB_OUTPUT"
           all() {
             for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify kernel capture privacy desktop tray program_graph seal_view wrap_ts weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
@@ -203,7 +207,8 @@ jobs:
           # data/asset files under benchmark/, examples/, and chrome_extension/ skip
           # the duplicate 4-shard run. An AST test in tests/test_ci_efficiency_gating.py
           # enforces that zero .py files are excluded and 100% of at-rest importers
-          # select true.
+          # select true. flow-default-at-rest itself now runs only after merging,
+          # so on PRs this output records the selection and packages-gate skips it.
           if [ "$EVENT_NAME" != pull_request ] && [ "$EVENT_NAME" != merge_group ]; then
             flow_at_rest="$flow"
             flow_onprem="$flow"
@@ -737,17 +742,17 @@ jobs:
 
   flow-default-at-rest:
     # The whole flow suite under the product default: encryption at rest on
-    # (no plaintext opt-out). Runs on PRs that touch encryption/storage/durable/
-    # sealing/harness/lock/types/workflow paths (saving a duplicate 4-shard run
-    # on unrelated Flow PRs while flow-unit shard 1 still runs the 21 core
-    # encrypted-at-rest tests) and on every push to main that touches Flow.
-    # Tests that read or plant plaintext files directly, and known open
-    # limitations, are skipped in this mode (tests/default_at_rest_skips.txt, #2423).
+    # (no plaintext opt-out). Post-merge tier: every push to main that touches
+    # Flow, the nightly schedule and a dispatch. Pull requests and the merge
+    # queue skip it to keep four more runners free; flow-unit shard 1 still
+    # runs the core encrypted-at-rest tests (rollback, checkpoints, keys and
+    # durable authority) on every pull request, and packages-gate treats this
+    # job as post-merge only. Tests that read or plant plaintext files
+    # directly, and known open limitations, are skipped in this mode
+    # (tests/default_at_rest_skips.txt, #2423).
     name: flow default at rest (shard ${{ matrix.shard }}/${{ matrix.of }})
     needs: scope
-    # PR (when flow_at_rest=true) and push-to-main (when flow=true); skips
-    # merge_group and nightly/dispatch (avoids untriaged nightly e2e under encrypted mode).
-    if: (github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.draft != true && needs.scope.outputs.flow_at_rest == 'true'
+    if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.scope.outputs.flow_at_rest == 'true'
     runs-on: ubuntu-latest
     # The nightly tier (a schedule or a dispatch) also measures coverage,
     # which slows the suite by about a third; it gets 60 minutes.
@@ -875,15 +880,12 @@ jobs:
         run: |
           set -euo pipefail
           # Everything outside tests/e2e, minus the installer self-test and the
-          # long qualification campaign. The nightly run (a schedule, or a
-          # dispatch) also takes all of tests/e2e; pull requests and main run
-          # the end-to-end tests flow-critical names. flow_shards.py packs the
-          # files by their measured time (scripts/ci/flow_test_durations.json)
-          # and lists each shard longest first; every file lands in exactly
-          # one shard.
-          e2e=(-not -path 'tests/e2e/*')
-          case "$EVENT_NAME" in schedule|workflow_dispatch) e2e=() ;; esac
-          find tests -name 'test_*.py' "${e2e[@]}" \
+          # long qualification campaign, on every event: the end-to-end tests
+          # are not triaged under encryption yet, so the nightly run leaves
+          # them out here too. flow_shards.py packs the files by their
+          # measured time (scripts/ci/flow_test_durations.json) and lists each
+          # shard longest first; every file lands in exactly one shard.
+          find tests -name 'test_*.py' -not -path 'tests/e2e/*' \
             -not -path 'tests/test_install_playwright_browser.py' \
             -not -path 'tests/test_qualification_gate_campaign.py' \
             -not -path 'tests/golden_runs/test_golden_runs.py' \
@@ -920,9 +922,9 @@ jobs:
     # the group.
     if: github.event.pull_request.draft != true && (needs.scope.outputs.flow == 'true' || (github.event_name == 'merge_group' && needs.scope.outputs.verify == 'true'))
     runs-on: ubuntu-latest
-    # Push runs on main and merge-queue runs execute the full 2-shard suite
-    # (up to ~42m on a shard), and nightly/dispatch runs also measure coverage;
-    # give all of them 60 minutes while keeping the 4-shard PR fast lane at 40.
+    # Push runs on main and merge-queue runs execute the full suite (the
+    # `main` lane), and nightly/dispatch runs also measure coverage; give all
+    # of them 60 minutes while keeping the PR fast lane at 40.
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event_name == 'merge_group') && 60 || 40 }}
     strategy:
       fail-fast: false
@@ -930,10 +932,10 @@ jobs:
         # Each shard runs one pytest-xdist worker per vCPU (four on
         # ubuntu-latest) and pays about 35 s of setup. Files are packed by
         # measured time (scripts/ci/flow_shards.py), so the shards finish
-        # together. A pull request's fast lane takes four shards: with three,
-        # the identity, wire and verifier tests it must keep held each shard
-        # near 12 minutes of tests (run 44684203094). The full suite on main
-        # and nightly takes two.
+        # together. Every event takes four shards: with three, a pull
+        # request's identity, wire and verifier tests held each shard near 12
+        # minutes (run 44684203094), and the same count on main keeps each
+        # file's shard neighbours identical before and after merging.
         include: ${{ fromJSON(needs.scope.outputs.flow_unit_shards == '4' && '[{"shard":1,"of":4},{"shard":2,"of":4},{"shard":3,"of":4},{"shard":4,"of":4}]' || '[{"shard":1,"of":2},{"shard":2,"of":2}]') }}
     defaults:
       run:
@@ -2354,12 +2356,11 @@ jobs:
               "flow-native-census",
               "flow-linux-atspi",
               "flow-new-python",
+              "flow-default-at-rest",
           }
           # Merge queue runs flow-unit too so semantic merge conflicts across
           # concurrent PRs touching flow/types/verify cannot land on main.
           not_in_queue = set()
-          # PR and push-to-main only: skipped in merge queue and nightly runs.
-          pr_or_push_only = {"flow-default-at-rest"}
           # PR tier only: checks a pull request's own diff.
           pr_only = set()
           scope = needs["scope"]
@@ -2383,7 +2384,6 @@ jobs:
               off_tier = (
                   ((pr_tier or queue_tier) and name in post_merge_only)
                   or (queue_tier and name in not_in_queue)
-                  or ((not pr_tier and event != "push") and name in pr_or_push_only)
                   or (not pr_tier and name in pr_only)
               )
               if result == "skipped" and selected and not off_tier:

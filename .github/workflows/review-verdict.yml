@@ -1,8 +1,8 @@
 name: Review verdict
 
 # Publishes the `review-verdict` commit status. A pull request that changes
-# a protected path (.github/agent-safety-manifest.json) needs the newest Grok
-# or Codex review to approve its current head. The rule is in the docstring
+# a protected path (.github/agent-safety-manifest.json) needs the newest
+# Claude, Codex, Grok or Gemini review to approve its current head. The rule is in the docstring
 # of scripts/ci/review_verdict.py; the rollout steps are in
 # docs/maintainers/review-verdict-rollout.md.
 #

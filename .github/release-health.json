@@ -7,6 +7,7 @@
     "The tag run publishes through the protected pypi environment and verifies",
     "the PyPI and GitHub bytes. The detector remains state-based: it asks",
     "whether a release is still unpublished, not whether one run failed.",
+    "openadapt-flow releases from packages/flow through release-package.yml: merging a reviewed version bump authorizes the publish, which tags openadapt-flow-vX.Y.Z. Its lane counts only commits that touch packages/flow/ (track_paths), and version-drift alerts when the version in packages/flow/pyproject.toml on main stays ahead of the newest tag past the grace window, as when a red main froze releases.",
     "openadapt-desktop releases from packages/desktop: desktop-release.yml publishes one openadapt-desktop-vX.Y.Z release per version with the wheel, sdist, and native installers, and the same wheel and sdist to PyPI. It does not track main, because unrelated packages share main; the desktop release-intent check in packages.yml stops a feat or fix from merging without a version bump."
   ],
   "repository": "OpenAdaptAI/OpenAdapt",
@@ -31,6 +32,25 @@
       "tag_without_release_grace_hours": 1,
       "pypi_lag_grace_minutes": 30,
       "remediation": "# First merge the reviewed version, changelog, lockfile, and candidate state. Then create the tag from exact main.\ngh workflow run release-and-publish.yml --repo OpenAdaptAI/OpenAdapt --ref main -f version=<reviewed-version>\n# If that exact tag run partially failed, rerun it. Do not create a recovery tag.\ngh run rerun --repo OpenAdaptAI/OpenAdapt <tag-run-id>"
+    },
+    {
+      "id": "flow",
+      "name": "openadapt-flow (PyPI)",
+      "tag_pattern": "^openadapt-flow-v(\\d+\\.\\d+\\.\\d+)$",
+      "release_workflows": [
+        "release-package.yml"
+      ],
+      "pypi_package": "openadapt-flow",
+      "tracks_main": true,
+      "track_paths": [
+        "packages/flow/"
+      ],
+      "version_file": "packages/flow/pyproject.toml",
+      "unreleased_grace_hours": 72,
+      "version_drift_grace_hours": 6,
+      "tag_without_release_grace_hours": 6,
+      "pypi_lag_grace_minutes": 30,
+      "remediation": "# A merged bump publishes after a green Packages run on main. If main is red, fix main first; then:\ngh workflow run release-package.yml --repo OpenAdaptAI/OpenAdapt --ref main -f package=flow\n# Unreleased fixes with no bump: open a reviewed PR that bumps packages/flow/pyproject.toml and CHANGELOG.md."
     },
     {
       "id": "desktop",
