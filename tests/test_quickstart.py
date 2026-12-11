@@ -1012,14 +1012,18 @@ def test_terminal_without_hyperlinks_prints_the_whole_file_address(root, width):
 
 
 def test_narrow_terminal_stacks_and_never_boxes_a_wrapped_command(root):
-    output = _visible(_rich(root, {}, width=60))
-    lines = output.splitlines()
-    # Only links or commands longer than the terminal width overflow unboxed,
-    # and the MCP command line itself carries no border characters.
-    wide = [line for line in lines if len(line) > 60]
+    # At width=60 the shortened command fits on one line inside the box, so
+    # only the long file:// link overflows unboxed.
+    output_60 = _visible(_rich(root, {}, width=60))
+    wide_60 = [line for line in output_60.splitlines() if len(line) > 60]
     seal = (root / "run-1" / "seal.html").resolve().as_uri()
-    assert wide == [f"Open it  {seal}"]
-    assert "› claude mcp add openadapt -- openadapt agent serve" in output
+    assert wide_60 == [f"Open it  {seal}"]
+    assert "│  claude mcp add openadapt -- openadapt agent serve  │" in output_60
+
+    # When the terminal is narrower than the boxed command, it drops the box
+    # and leaves the command on one unboxed line so copy-paste carries no borders.
+    output_50 = _visible(_rich(root, {}, width=50))
+    assert "› claude mcp add openadapt -- openadapt agent serve" in output_50
 
 
 def test_a_terminal_animates_and_a_recording_does_not(root):
