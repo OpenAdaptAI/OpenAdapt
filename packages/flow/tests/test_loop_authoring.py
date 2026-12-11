@@ -101,8 +101,8 @@ def _typed_note_body() -> Workflow:
 
 
 def _encounter_body() -> Workflow:
-    """A single-demonstration 'save encounter' body: type the patient id, type
-    the note, then save -- the save is a consequential write with typed,
+    """A single-demonstration 'save encounter' body: type the patient id, tab
+    to the note field and type the note, then save -- the save is a consequential write with typed,
     PARAM-BOUND system-of-record effects (so each record is verified against the
     value it actually wrote, RFC §Effect / P0-3)."""
     return Workflow(
@@ -113,6 +113,13 @@ def _encounter_body() -> Workflow:
                 intent="type <patient_id>",
                 action=ActionKind.TYPE,
                 param="patient_id",
+            ),
+            Step(
+                id="next_field",
+                intent="move to the note field",
+                action=ActionKind.KEY,
+                key="Tab",
+                risk="reversible",
             ),
             Step(
                 id="type_note",
@@ -183,6 +190,8 @@ class _RowWritingBackend(FakeBackend):
 
     def press(self, key):
         super().press(key)
+        if key != "Enter":
+            return
         patient_id, note = self._typed[0], self._typed[1]
         written = self._corrupt.get(patient_id, patient_id)
         requests.post(
@@ -192,6 +201,7 @@ class _RowWritingBackend(FakeBackend):
         )
         self.posted.append((written, note))
         self._typed = []
+        self._text_value = ""  # the saved form opens empty for the next record
 
 
 def _vision_confirms_saved() -> FakeVision:

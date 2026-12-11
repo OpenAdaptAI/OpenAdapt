@@ -112,15 +112,15 @@ def test_a_missing_record_halts_as_indeterminate(tmp_path, monkeypatch):
 def _clicks_only_workflow():
     """A check that clicks away and back: no reload, no search."""
     wf = _workflow()
-    steps = wf.steps[:3] + [
+    steps = wf.steps[:4] + [
         Step(
-            id="step_003",
+            id="step_004",
             intent="click 'History' tab",
             action=ActionKind.CLICK,
             anchor=_anchor(10, 10),
         ),
         Step(
-            id="step_004",
+            id="step_005",
             intent="click 'Encounter' tab",
             action=ActionKind.CLICK,
             anchor=_anchor(50, 60),
@@ -132,7 +132,7 @@ def _clicks_only_workflow():
 def test_a_stale_buffer_check_without_reset_is_refused_at_compile(tmp_path):
     # Two clicks used to count as re-opening the record (tier 3). Switching
     # tabs in a client-side page re-renders the same buffer, so it is refused.
-    rec = _recording(tmp_path, n_events=5)
+    rec = _recording(tmp_path, n_events=6)
     with pytest.raises(CheckError, match="without first throwing away"):
         apply_check(_clicks_only_workflow(), rec, vision=_marked_screen(SHOWS))
 
@@ -142,7 +142,7 @@ def test_a_new_search_is_recognized_as_the_reset(tmp_path):
         _workflow(), _recording(tmp_path), vision=_marked_screen(SHOWS)
     )
     assert (outcome.reset, outcome.reset_evidence) == ("new_search", "detected")
-    spec = updated.steps[2].effects[0].readback
+    spec = updated.steps[3].effects[0].readback
     assert spec.demonstrated and spec.reset == ReadbackReset(
         kind="new_search", at=1, evidence="detected"
     )
@@ -180,13 +180,13 @@ def test_a_close_key_with_nothing_after_it_is_not_a_reset():
 
 def test_a_declared_reset_is_recorded_as_declared(tmp_path):
     rec = tmp_path / "rec"
-    _recording(tmp_path, n_events=5)
+    _recording(tmp_path, n_events=6)
     marks = load_check(rec)
     write_check(
         rec,
-        start_event=3,
+        start_event=4,
         fields=marks.fields,
-        reset=DeclaredReset(kind="reload", event=3),
+        reset=DeclaredReset(kind="reload", event=4),
     )
     updated, outcome = apply_check(
         _clicks_only_workflow(), rec, vision=_marked_screen(SHOWS)
@@ -196,11 +196,11 @@ def test_a_declared_reset_is_recorded_as_declared(tmp_path):
 
 def test_a_reset_declared_outside_the_check_is_refused(tmp_path):
     rec = tmp_path / "rec"
-    _recording(tmp_path, n_events=5)
+    _recording(tmp_path, n_events=6)
     marks = load_check(rec)
     write_check(
         rec,
-        start_event=3,
+        start_event=4,
         fields=marks.fields,
         reset=DeclaredReset(kind="reload", event=1),
     )
@@ -272,7 +272,7 @@ def _spec(*, reset="default", kind="code", admitted=False, region=MRN_BOX):
         effect = _effect(spec)
         wf = _workflow().model_copy(
             update={
-                "steps": [_workflow().steps[2].model_copy(update={"effects": [effect]})]
+                "steps": [_workflow().steps[3].model_copy(update={"effects": [effect]})]
             }
         )
         wf, _ = admit_check(wf, admitted_by="reviewer")
@@ -349,7 +349,7 @@ def test_an_agent_cannot_admit_a_check(who):
     effect = _effect(_spec())
     wf = _workflow().model_copy(
         update={
-            "steps": [_workflow().steps[2].model_copy(update={"effects": [effect]})]
+            "steps": [_workflow().steps[3].model_copy(update={"effects": [effect]})]
         }
     )
     with pytest.raises(CheckError, match="not a person"):
@@ -370,7 +370,7 @@ def test_the_check_records_who_demonstrated_it(tmp_path):
     data = json.loads(meta.read_text()) if meta.is_file() else {}
     meta.write_text(json.dumps({**data, "demonstrated_by": "agent"}))
     updated, _ = apply_check(_workflow(), rec, vision=_marked_screen(SHOWS))
-    step = updated.steps[2]
+    step = updated.steps[3]
     spec = step.effects[0].readback
     assert spec.demonstrated_by == "agent"
     from openadapt_flow.compiler.readback_authoring import describe_check
@@ -382,7 +382,7 @@ def test_a_check_without_reset_cannot_be_admitted():
     effect = _effect(_spec(reset=None))
     wf = _workflow().model_copy(
         update={
-            "steps": [_workflow().steps[2].model_copy(update={"effects": [effect]})]
+            "steps": [_workflow().steps[3].model_copy(update={"effects": [effect]})]
         }
     )
     with pytest.raises(CheckError, match="no state reset"):
@@ -463,7 +463,7 @@ def test_the_compiler_infers_a_code_field(tmp_path):
     rec = _recording(tmp_path)
     shows = {NOTE_BOX: SHOWS[NOTE_BOX], VISIT_BOX: "ENC-2041"}
     updated, _ = apply_check(wf, rec, vision=_marked_screen(shows))
-    kinds = [f.value_kind for f in updated.steps[2].effects[0].readback.fields]
+    kinds = [f.value_kind for f in updated.steps[3].effects[0].readback.fields]
     assert kinds == ["text", "code"]
 
 
@@ -490,7 +490,7 @@ def _verify_structure(element, expected="MG44O8"):
     effect = _effect(spec.model_copy(update={"admission": None}))
     wf = _workflow().model_copy(
         update={
-            "steps": [_workflow().steps[2].model_copy(update={"effects": [effect]})]
+            "steps": [_workflow().steps[3].model_copy(update={"effects": [effect]})]
         }
     )
     wf, _ = admit_check(wf, admitted_by="reviewer")
@@ -608,7 +608,7 @@ def test_admit_needs_the_typed_word(tmp_path):
         _admit_args(bundle), ask=lambda _: "y", interactive=lambda: True
     )
     assert code == 1
-    assert Workflow.load(bundle).steps[2].effects[0].readback.admission is None
+    assert Workflow.load(bundle).steps[3].effects[0].readback.admission is None
 
 
 def test_a_person_admits_at_the_terminal_and_it_is_recorded(tmp_path, capsys):
@@ -619,7 +619,7 @@ def test_a_person_admits_at_the_terminal_and_it_is_recorded(tmp_path, capsys):
         _admit_args(bundle), ask=lambda _: "admit", interactive=lambda: True
     )
     assert code == 0
-    spec = Workflow.load(bundle).steps[2].effects[0].readback
+    spec = Workflow.load(bundle).steps[3].effects[0].readback
     assert spec.admitted()
     assert spec.admission.admitted_by == "Richard"
     assert spec.admission.role == "person"

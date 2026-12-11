@@ -1,17 +1,21 @@
 {
   "schema_version": 2,
-  "content_digest": "71c9b3814d9d84d7c7a25dc03acd9f9533fa3b04b080aea5220693c975f1d723",
+  "content_digest": "acef8907da2784a211ae9065cce6938345d0a6bde6d2f5784e86d698b3a7e9dc",
   "file_hashes": {},
   "provenance": {
-    "compiler_version": "1.19.0",
+    "compiler_version": "4.2.0",
     "source_recording_sha256": null,
+    "sanitized_from_digest": null,
     "compiler_config_sha256": null,
     "created_at": "2026-07-21T00:00:00+00:00",
     "policy_name": null,
     "certified": false,
     "certification_status": null,
     "certified_at": null,
-    "expires_at": null
+    "expires_at": null,
+    "certification_invalidated_at": null,
+    "certification_invalidation_reason": null,
+    "governed_authorization_template": null
   },
   "encrypted": false
 }

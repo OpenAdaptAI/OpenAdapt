@@ -35,14 +35,20 @@ def _save_step() -> Step:
 def test_a_navigation_click_showing_a_typed_value_gets_no_readback():
     # Opening a chart shows a run input in a stable region; the click saved
     # nothing.
-    mined = mine_step_effects({"kind": "click"}, _reopen("step_000"), exclude_texts=(NOTE,))
+    mined = mine_step_effects(
+        {"kind": "click"}, _reopen("step_000"), exclude_texts=(NOTE,)
+    )
     assert mined.disposition == "none"
     assert mined.effects == []
 
 
 def test_the_readback_guard_lists_the_saves_label():
     save = _save_step()
-    steps = [save, _plain_click("step_001", (10, 10)), _plain_click("step_002", (20, 10))]
+    steps = [
+        save,
+        _plain_click("step_001", (10, 10)),
+        _plain_click("step_002", (20, 10)),
+    ]
     assert derive_different_path_readback(steps + [_reopen()]) == 1
     assert save.effects[0].readback.guard.commit_labels == ["Save"]
 

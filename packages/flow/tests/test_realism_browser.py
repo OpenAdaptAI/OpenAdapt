@@ -318,9 +318,9 @@ def test_an_unrecorded_dialog_halts_a_save_with_no_postcondition(
     )
     try:
         assert not report.success, _summary(report)
-        assert any(
-            "dialog_unexpected" in (r.error or "") for r in report.results
-        ), _summary(report)
+        assert any("dialog_unexpected" in (r.error or "") for r in report.results), (
+            _summary(report)
+        )
         assert page.locator("#status").inner_text() == "Not saved"
     finally:
         page.close()

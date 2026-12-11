@@ -168,6 +168,7 @@ def default_certifying_policy(
         return profile_contract.default_policy
     return DEFAULT_POLICY
 
+
 # Gate identifiers (stable strings a caller / test can assert on).
 GATE_CERTIFICATION = "certification"
 GATE_PROFILE = "execution_profile"

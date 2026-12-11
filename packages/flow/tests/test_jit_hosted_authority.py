@@ -403,8 +403,12 @@ def test_run_and_resume_recheck_the_locally_admitted_policy(
     from openadapt_flow.cli_program_dispatch import restore_verified_program_dispatch
     from openadapt_flow.policy import load_policy, policy_contract_sha256
 
+    from openadapt_flow.run_gate import SCREEN_ONLY_POLICY
+
     replay_handoff = _capture_replay_handoff(monkeypatch)
-    policy = "clinical-write"
+    # Naming no policy, a deployment with no database or API certifies under
+    # screen-write (#2859), so the program is admitted under that policy.
+    policy = SCREEN_ONLY_POLICY
     options = ()
     if setting != "default":
         file = tmp_path / "site.yaml"

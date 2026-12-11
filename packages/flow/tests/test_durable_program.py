@@ -684,7 +684,7 @@ def _patient_effect() -> Effect:
 
 def _branch_loop_workflow(patients: list[str]) -> Workflow:
     """BRANCH (mode == "go") -> LOOP over ``queue``; the body TYPEs each row's
-    patient and writes a per-row effect."""
+    patient, which writes a per-row effect, then tabs to the next row's field."""
     body = ProgramGraph(
         entry="b_type",
         states={
@@ -698,6 +698,18 @@ def _branch_loop_workflow(patients: list[str]) -> Workflow:
                     param="patient",
                     risk="irreversible",
                     effects=[_patient_effect()],
+                ),
+                transitions=[Transition(target="b_tab")],
+            ),
+            "b_tab": State(
+                id="b_tab",
+                kind=StateKind.ACTION,
+                step=Step(
+                    id="b_tab",
+                    intent="press Tab",
+                    action=ActionKind.KEY,
+                    key="Tab",
+                    risk="reversible",
                 ),
                 transitions=[Transition(target="b_end")],
             ),
@@ -773,10 +785,11 @@ def _run_branch_loop_to_pause(tmp_path, *, refute="Bob", before_input=False):
             result for result in reversed(report.results) if result.step_id == "b_type"
         )
         assert failed.delivery_attempted is False
-        assert backend.actions == [("type", "Alice")]
+        assert backend.actions == [("type", "Alice"), ("press", "Tab")]
         prefix = CheckpointStore(run_dir).program_checkpoints()
-        assert len(prefix) == 1 and prefix[0].bound_params["patient"] == "Alice"
-        assert pending.program_checkpoint_seq == 1
+        assert [c.verified_state_id for c in prefix] == ["b_type", "b_tab"]
+        assert all(c.bound_params["patient"] == "Alice" for c in prefix)
+        assert pending.program_checkpoint_seq == 2
         assert pending.program_frames[-1].loop.row_index == 1
     return report, run_dir, bundle, verifier
 
@@ -801,11 +814,12 @@ def test_program_loop_keeps_each_action_frame_across_checkpoints(tmp_path):
 
     assert report.success is True
     before_paths = [result.before_png for result in report.results]
-    assert len(before_paths) == 2
+    assert len(before_paths) == 4  # each row's write and Tab
     assert None not in before_paths
-    assert len(set(before_paths)) == 2
+    assert len(set(before_paths)) == 4
     before_bytes = [(run_dir / path).read_bytes() for path in before_paths if path]
-    assert before_bytes[0] != before_bytes[1]
+    # The second row's write keeps its own frame, not the first row's.
+    assert before_bytes[0] != before_bytes[2]
     checkpoint_paths = [
         checkpoint.before_png
         for checkpoint in CheckpointStore(run_dir).program_checkpoints()
@@ -823,11 +837,16 @@ def test_program_pauses_midloop_checkpoints_interpreter_state(tmp_path):
     assert report.terminal_outcome in ("halt", "escalate")
 
     store = CheckpointStore(run_dir)
-    # A durable interpreter checkpoint was written for the VERIFIED first row
-    # (Alice) -- capturing the frame stack, not a step index.
+    # Durable interpreter checkpoints were written for the VERIFIED first row
+    # (Alice) -- its write, then its Tab -- capturing the frame stack, not a
+    # step index.
     last = store.last_program_checkpoint()
     assert last is not None
-    assert last.verified_state_id == "b_type"
+    assert [c.verified_state_id for c in store.program_checkpoints()] == [
+        "b_type",
+        "b_tab",
+    ]
+    assert last.verified_state_id == "b_tab"
     # OUTER -> INNER: top program at the loop state, then the loop-body frame
     # carrying the loop cursor at row 0 (Alice).
     assert [f.graph_id for f in last.frames] == ["__program__", "body"]
@@ -850,7 +869,7 @@ def test_program_pauses_midloop_checkpoints_interpreter_state(tmp_path):
     assert pending.program_frames[-1].loop.row_index == 1
     assert pending.params["patient"] == "Bob"
     assert pending.program_frames[-1].params["patient"] == "Bob"
-    assert pending.program_checkpoint_seq == last.seq == 1
+    assert pending.program_checkpoint_seq == last.seq == 2
     assert last.bound_params["patient"] == "Alice"
     failed = next(r for r in reversed(report.results) if r.step_id == "b_type")
     assert failed.ok is False and failed.effect_verified is False
@@ -888,7 +907,12 @@ def test_program_resume_restores_interpreter_and_completes(tmp_path):
     assert resumed.started_at == manifest.created_at
     # RESTORED from interpreter state: the already-confirmed row (Alice) was NOT
     # re-typed; the paused row onward (Bob, Cara) was -- in order.
-    assert resume_backend.actions == [("type", "Bob"), ("type", "Cara")]
+    assert resume_backend.actions == [
+        ("type", "Bob"),
+        ("press", "Tab"),
+        ("type", "Cara"),
+        ("press", "Tab"),
+    ]
     # The pause was cleared when the approved resume started.
     assert CheckpointStore(run_dir).read_pending() is None
 
@@ -944,7 +968,12 @@ def test_program_wall_clock_stepping_back_keeps_durable_history_ordered(
         approval=_approval(bundle, run_dir),
     )
     assert resumed.success is True
-    assert resume_backend.actions == [("type", "Bob"), ("type", "Cara")]
+    assert resume_backend.actions == [
+        ("type", "Bob"),
+        ("press", "Tab"),
+        ("type", "Cara"),
+        ("press", "Tab"),
+    ]
 
 
 def test_an_exact_program_checkpoint_retry_during_a_pause_is_accepted(tmp_path):
@@ -1380,10 +1409,10 @@ def test_clean_program_run_checkpoints_each_state(tmp_path):
     )
     assert report.success is True
     store = CheckpointStore(run_dir)
-    # One interpreter checkpoint per verified action state (one per loop row).
+    # One interpreter checkpoint per verified action state (two per loop row).
     cps = store.program_checkpoints()
-    assert [c.verified_state_id for c in cps] == ["b_type", "b_type"]
-    assert [c.seq for c in cps] == [1, 2]
+    assert [c.verified_state_id for c in cps] == ["b_type", "b_tab"] * 2
+    assert [c.seq for c in cps] == [1, 2, 3, 4]
     assert store.read_pending() is None
     assert report.model_calls == 0  # $0 runtime preserved
 
