@@ -672,10 +672,7 @@ def more_lines(steps: NextSteps, root: Path, seal_page: Optional[Path]) -> list[
         f"Try it on your own app: {steps.record}",
     ]
     if steps.verify_snippet:
-        lines.append(
-            f"Verify Playwright/CUA writes: "
-            f"{steps.verify_snippet}"
-        )
+        lines.append(f"Verify Playwright/CUA writes: {steps.verify_snippet}")
     if steps.verify:
         lines.append(f"Check every receipt again: {steps.verify}")
     if seal_page is not None:
