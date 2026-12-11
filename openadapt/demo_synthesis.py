@@ -3403,9 +3403,11 @@ class PlaywrightAnchorKernel:
 
     def _pointer_moved(self) -> None:
         """The pointer may have moved off where a pager left it: nothing is
-        pressed there, and the aim held for it is let go."""
+        pressed there, and the aim held for it is let go, as is the hit held
+        for a press (:meth:`_hold_hit`)."""
         _let_go_aim(self.pointer_hit)
         self.pointer_at, self.pointer_hit = None, None
+        self._held = False
 
     def _still_home(self, left_before: int) -> None:
         """Halt if the page left the authorized origin since ``left_before``."""
@@ -4079,6 +4081,25 @@ class PlaywrightAnchorKernel:
     def _root_pushed(self, _event: Any = None) -> None:
         self._roots_pushed += 1
 
+    def _dom_rest(self) -> None:
+        """Let DevTools stop watching the page's DOM (``DOM.disable``) between
+        reads, unless a hit is held for a press (:meth:`_hold_hit`), whose
+        roots are counted up to the press: Chromium 159's renderer crashes
+        when a page puts its first ``<slot>`` in a shadow root while the
+        DOM domain a pierced ``DOM.getDocument`` turned on watches it. A
+        root attached while it rests is never pushed, so the count moves on
+        here (:meth:`_root_pushed`): closed roots found before are found
+        again before a read relies on them (:meth:`_heard_fresh`), the next
+        ``DOM.getDocument`` watching the page again."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        session, page = self._devtools_on
+        if session is None or page is not self.page or self._held:
+            return
+        with contextlib.suppress(PlaywrightError):
+            session.send("DOM.disable")
+        self._root_pushed()
+
     def _roots_unmoved(self) -> bool:
         """Whether no shadow root was pushed since :meth:`_mark_formdata_heard`
         last found the closed ones, every event DevTools sent before a
@@ -4204,6 +4225,8 @@ class PlaywrightAnchorKernel:
             raise Escalation(
                 "STALE_PAGE", "the page's closed shadow roots could not be read"
             ) from None
+        finally:
+            self._dom_rest()
 
     def _mark_formdata_heard(self) -> bool:
         """Set up, for the next look at a list's forms (:data:`_ROWS_JS`'s
@@ -4552,37 +4575,46 @@ class PlaywrightAnchorKernel:
         turns, a row's link turned, while the rest is checked, a component
         put in place of a box around the hit, or a closed root attached as
         it read, halts (``STALE_PAGE``, ``WRONG_RECORD``)."""
-        hit = aimed[2]
-        if recheck is not None:
-            recheck()
-        if row_text is not None and self._row_text(row) != row_text:
-            raise Escalation("STALE_PAGE", "the row's text changed under the pointer")
-        # aria-disabled is read up the DOM parents, as Playwright takes it,
-        # and up the slot a control renders in (_PRESSABLE_JS).
-        if not handle.evaluate(_PRESSABLE_JS) or not hit.evaluate(
-            _HIT_PRESSABLE_JS, row or handle
-        ):
-            raise Escalation("STALE_PAGE", "the control does not take a press")
-        # Every root on the page before the point is checked, the whole
-        # document sent first: one DevTools pushes from here to the press,
-        # right after this read or the last look's, halts (_last_look).
-        roots = self._roots_now(whole=True)
-        if self._held and roots is not None and roots != self._held_roots:
-            # A shadow root attached since the hit was held, its slot
-            # perhaps taking the hit into a control the hold never walked.
-            raise Escalation(
-                "STALE_PAGE", "a shadow root was attached since the hit was held"
+        try:
+            hit = aimed[2]
+            if recheck is not None:
+                recheck()
+            if row_text is not None and self._row_text(row) != row_text:
+                raise Escalation(
+                    "STALE_PAGE", "the row's text changed under the pointer"
+                )
+            # aria-disabled is read up the DOM parents, as Playwright takes it,
+            # and up the slot a control renders in (_PRESSABLE_JS).
+            if not handle.evaluate(_PRESSABLE_JS) or not hit.evaluate(
+                _HIT_PRESSABLE_JS, row or handle
+            ):
+                raise Escalation("STALE_PAGE", "the control does not take a press")
+            # Every root on the page before the point is checked, the whole
+            # document sent first: one DevTools pushes from here to the press,
+            # right after this read or the last look's, halts (_last_look).
+            roots = self._roots_now(whole=True)
+            if self._held and roots is not None and roots != self._held_roots:
+                # A shadow root attached since the hit was held, its slot
+                # perhaps taking the hit into a control the hold never walked.
+                raise Escalation(
+                    "STALE_PAGE", "a shadow root was attached since the hit was held"
+                )
+            if not self._still_aimed(handle, aimed, row, controls):
+                raise Escalation(
+                    "STALE_PAGE", "the control is no longer where the pointer rests"
+                )
+            self._last_look(
+                handle, aimed, row, row_text, controls, header, identity, roots
             )
-        if not self._still_aimed(handle, aimed, row, controls):
-            raise Escalation(
-                "STALE_PAGE", "the control is no longer where the pointer rests"
-            )
-        self._last_look(handle, aimed, row, row_text, controls, header, identity, roots)
-        if commits:
-            self._count_commit()
-            self._arm_commit_watch()
-        self.page.mouse.down()
-        self.page.mouse.up()
+            if commits:
+                self._count_commit()
+                self._arm_commit_watch()
+            self.page.mouse.down()
+            self.page.mouse.up()
+        finally:
+            # Pressed or halted, the hit is held no longer.
+            self._held = False
+            self._dom_rest()
 
     def _last_look(
         self,
@@ -8468,11 +8500,13 @@ _EMPTY_ALONE_JS = (
   };
   // Under a clip-path, a clip or a mask (masked: which shownText does not
   // cut by), what shows of text is not known: none of it is taken to show.
+  // A display: contents element makes no box for one to cut.
   const shaped = new Map();
   const cutOut = e => {
     if (!e || e.nodeType !== 1) return false;
     if (!shaped.has(e)) {
-      shaped.set(e, masked(getComputedStyle(e)) || cutOut(flatParent(e)));
+      const s = getComputedStyle(e);
+      shaped.set(e, (s.display !== 'contents' && masked(s)) || cutOut(flatParent(e)));
     }
     return shaped.get(e);
   };
@@ -8558,12 +8592,16 @@ _EMPTY_ALONE_JS = (
   // may be any) or past its box. Content of strings, attr() and
   // no-open-quote or no-close-quote alone is all a script can read the
   // text of: open-quote with quotes "Pending" "End" draws "Pending".
-  // A ::before or ::after set out of the box it renders in (positioned or
-  // transformed), or one on a box with no area, paints where no box of
-  // the page says, over any text at all: OVERLAID, every line of a scope it
-  // is in or near set apart (an absolute "Pending" from an empty <span>,
-  // an ancestor or a header beside a flow-root parts its wrapped "No
-  // rows"). One in flow, on a box with area, is that box.
+  // A ::before or ::after set out of the box it renders in (positioned,
+  // floated, on an offset path or transformed), one spilling past it (a
+  // negative margin, or a margin or size reaching out of a box that clips
+  // nothing), or one on a box with no area, paints where no box of the page
+  // says, over any text at all: OVERLAID, every line of a scope it is in
+  // or near set apart (an absolute "Pending" from an empty <span>, an
+  // ancestor or a header beside a flow-root parts its wrapped "No rows").
+  // One in flow, inside a box with area, is that box, whether or not the
+  // box itself is visible: a ::before set visibility: visible shows on a
+  // hidden element.
   const DRAWN = /^(input|textarea|select|img|svg|canvas|video|meter|progress|iframe|object|embed)$/;
   const UNPLACED = {}, OVERLAID = {};
   const fadedUp = e => {
@@ -8674,22 +8712,41 @@ _EMPTY_ALONE_JS = (
   };
   const movedOut = (e, w) => {
     const ps = getComputedStyle(e, w);
-    return ps.position !== 'static'
+    return ps.position !== 'static' || ps.float !== 'none'
+      || (!!ps.offsetPath && ps.offsetPath !== 'none')
       || [ps.transform, ps.translate, ps.rotate, ps.scale].some(v => v && v !== 'none');
+  };
+  const SIDES = ['Top', 'Right', 'Bottom', 'Left'];
+  const spills = (e, gen) => {
+    if (gen.some(w => {
+      const ps = getComputedStyle(e, w);
+      return SIDES.some(d => parseFloat(ps['margin' + d]) < 0);
+    })) return true;
+    // The page's root and body overflow into the viewport, which scrolls
+    // them: a tall page is no spill.
+    const doc = e.ownerDocument;
+    if (e === doc.documentElement || e === doc.body) return false;
+    const s = getComputedStyle(e);
+    if (s.overflowX !== 'visible' && s.overflowY !== 'visible') return false;
+    if (/paint|strict|content/.test(s.contain)) return false;
+    return e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight;
   };
   const drawsApart = e => {
     if (skipped(e) || unseen(e) || slotUnseen(e) || cutOut(e)) return null;
-    const made = () => ['::before', '::after'].filter(w => generated(e, w));
+    const gen = ['::before', '::after'].filter(w => generated(e, w));
     if (getComputedStyle(e).display === 'contents') {
-      const gen = made();
       return gen.some(w => movedOut(e, w)) ? OVERLAID : gen.length ? UNPLACED : null;
     }
-    if (getComputedStyle(e).visibility !== 'visible') return null;
-    if (e.checkVisibility && !e.checkVisibility({checkOpacity: true,
-      checkVisibilityCSS: true})) return null;
-    const gen = made(), r = e.getBoundingClientRect(), area = r.width > 0 && r.height > 0;
-    if (gen.length && (!area || gen.some(w => movedOut(e, w)))) return OVERLAID;
-    return (DRAWN.test(e.localName) || gen.length) && area ? [r] : null;
+    // Rendered at all (no display: none or opacity 0 around it): visibility
+    // is the element's own, which its ::before may set back to visible.
+    if (e.checkVisibility && !e.checkVisibility({checkOpacity: true})) return null;
+    const shown = getComputedStyle(e).visibility === 'visible'
+      && (!e.checkVisibility || e.checkVisibility({checkVisibilityCSS: true}));
+    const r = e.getBoundingClientRect(), area = r.width > 0 && r.height > 0;
+    if (gen.length && (!area || gen.some(w => movedOut(e, w)) || spills(e, gen))) {
+      return OVERLAID;
+    }
+    return ((shown && DRAWN.test(e.localName)) || gen.length) && area ? [r] : null;
   };
   // Every box a node is laid out in, each line of wrapped text its own:
   // "Status Pending" wrapped onto two rows sits on both.
@@ -9065,7 +9122,8 @@ _EMPTY_ALONE_JS = (
   // as that box, unless OVERLAID (positioned or transformed, absolute
   // anywhere, or on a box with no area), when it may paint over any of it:
   // ``unbounded``, every line set apart; one on scope or a box around it
-  // too. None when scope is the page's root.
+  // too. Scope the page's root, only its own OVERLAID ::before
+  // (html::before) is.
   const overScope = (scope, rtl) => {
     const got = leaves(scope);
     if (!got.over) got.over = {};
@@ -9075,7 +9133,8 @@ _EMPTY_ALONE_JS = (
     const boxes = [];
     const page = top !== scope ? leaves(top) : null;
     const si = page ? page.at.get(scope) : undefined;
-    let unbounded = false;
+    // The page's root, scope itself too: its html::before set anywhere.
+    let unbounded = drawsApart(top) === OVERLAID;
     if (si !== undefined) {
       const end = page.all[si].end, sr = scope.getBoundingClientRect();
       const r = {top: sr.top, bottom: sr.bottom, left: sr.left, right: sr.right};
@@ -9090,7 +9149,6 @@ _EMPTY_ALONE_JS = (
       const crosses = b => b.bottom > r.top && b.top < r.bottom && b.right > r.left
         && b.left < r.right;
       const groups = pageBoxes(page);
-      unbounded = drawsApart(top) === OVERLAID;
       for (const {i, moved} of page.unplaced) {
         if (i > si && i < end) continue;
         const el = page.all[i].c;
@@ -11457,6 +11515,11 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
             shown = nodes[key]
             break
         key = up.get(key)
+    # A hit on ::before/::after text of no control reads its element's:
+    # Chromium 159 resolves a pseudo-element to a CSSPseudoElement, no
+    # element whose style a script can take.
+    while shown.get("pseudoType") and shown["backendNodeId"] in up:
+        shown = nodes[up[shown["backendNodeId"]]]
     aimed = shown["backendNodeId"]
     styles: dict[int, tuple[bool, bool, str, str]] = {}
     control_box: list[float] = []
@@ -13268,6 +13331,8 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 _let_go([els])
         finally:
             _let_go([got])
+            # The forms' marks read, DevTools stops watching the page.
+            k._dom_rest()
 
     def detail_identity_text(self) -> str:
         return self._identity_of(self.a["detail_identity_anchor"])

@@ -8898,10 +8898,15 @@ def _closed_label_site(style: str, label: str, hover: str) -> str:
     )
 
 
-def _press_or_stale(env: Env, site: str, presses: bool) -> None:
+def _press_or_stale(
+    env: Env, site: str, presses: bool, unhovered: str | None = None
+) -> None:
     context = env.browser.new_context()
     try:
         kernel = _site_kernel(context, site, ("header", "open"), {})
+        if unhovered is not None:
+            # The page as it is before the pointer comes, its hover unrun.
+            assert kernel.page.evaluate(unhovered) is True
         if presses:
             kernel.click("open")
             assert kernel.page.evaluate("window.opens") == 1
@@ -9546,12 +9551,6 @@ def test_an_empty_marker_s_text_the_screen_never_shows_is_no_end(
     # leaves, it is no empty list; shown, it is.
     from openadapt.demo_synthesis import _PlaywrightPager
 
-    if "<slot></slot>'" in fix and int(env.browser.version.split(".")[0]) >= 159:
-        # Chromium 159's renderer crashes when a page puts the first <slot>
-        # in a shadow root DevTools has read (DOM.getDocument with pierce);
-        # 149 sends DOM.distributedNodesUpdated. Reading less would let a
-        # closed root attached in a shadow tree go unseen.
-        pytest.xfail("Chromium 159 crashes on a first <slot> in a pierced root")
     marker = "main >> text=No rows"
     site = _scroll_site("", page)
     context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
@@ -10081,9 +10080,13 @@ def test_a_closed_button_in_a_body_scrolled_apart_from_the_page_is_not_pressed(
     # Codex R45: the html element scrolls the page (document.scrollingElement)
     # and a 4ch body clips an 8ch closed-root "SaveDrop" button: "Save"
     # shows. The pointer's arrival scrolls the body alone: "Drop" shows.
+    # Chromium 159 on Linux puts the pointer at (0, 0) as a page loads (a
+    # trusted pointerenter there): the button is set below that point, its
+    # hover run only by the pointer the click brings.
     site = (
         '<!doctype html><html style="overflow:hidden"><body style="margin:0;'
-        'width:4ch;overflow:hidden;font:16px monospace;white-space:nowrap">'
+        "padding-top:100px;width:4ch;overflow:hidden;font:16px monospace;"
+        'white-space:nowrap">'
         '<h1 id="header" style="position:fixed;left:0;top:60px;margin:0;'
         'font-size:16px">Rivera, Ana</h1>'
         '<div id="open" style="display:inline-block"></div><script>'
@@ -10098,7 +10101,7 @@ def test_a_closed_button_in_a_body_scrolled_apart_from_the_page_is_not_pressed(
         f" document.body.scrollLeft = {scroll}; }}, {{once: true}});"
         "</script></body></html>"
     )
-    _press_or_stale(env, site, presses)
+    _press_or_stale(env, site, presses, "document.body.scrollLeft === 0")
 
 
 def _empty_check(
@@ -14480,7 +14483,9 @@ def _r56_late_closed_root_site(face: bool = True) -> str:
     return site.replace(heard, heard + " };")
 
 
-@pytest.mark.parametrize("when", ["after-the-mark", "before-the-last-look"])
+@pytest.mark.parametrize(
+    "when", ["after-the-mark", "before-the-last-look", "while-devtools-rests"]
+)
 def test_a_closed_root_attached_to_a_host_after_the_mark_is_heard(
     env: Env, when: str
 ) -> None:
@@ -14508,8 +14513,20 @@ def test_a_closed_root_attached_to_a_host_after_the_mark_is_heard(
                 return heard
 
             kernel._mark_formdata_heard = mark  # type: ignore[method-assign]
-        else:
+        elif when == "before-the-last-look":
             _r55_change_after_aim(kernel, "window.attach()")
+        else:
+            # Codex R67: attached once the list is read again and DevTools
+            # stops watching the page's DOM (DOM.disable), so none is
+            # pushed: the root and its slot are heard all the same.
+            counting = kernel._roots_now
+
+            def roots_now(whole: bool = False) -> int | None:
+                if whole:
+                    page.evaluate("window.attach()")
+                return counting(whole)
+
+            kernel._roots_now = roots_now  # type: ignore[method-assign]
         count, digest = pager.list_snapshot()
         assert count == 3
         assert page.evaluate("window.fd") == 0
@@ -18134,6 +18151,161 @@ def test_lazy_wrapped_text_reads_as_read_cut(env: Env, body: str, empty: str) ->
     # inside it), and an empty run query (text="") over lazy wrapped text
     # was refused before it was read cut. Read whole or cut, it holds.
     context, pager = _r51_list_pager(env, _r64_site(body), "#list .item", empty)
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+# --- Codex R67: clicks on a non-control's generated text in Chromium 159, ---
+# --- and generated overlays a hidden host, the root, a float, an offset ---
+# --- path, a box-less clip or a margin set over wrapped text ---------------
+
+
+def _r67_generated_row_site(which: str, closed: bool) -> str:
+    """A 200x40 ``div`` drawn by its ``::{which}`` text alone ("Row One"),
+    counting its clicks; in a closed shadow root of ``#open`` when
+    ``closed``, else ``#open`` itself."""
+    style = (
+        f"<style>.item {{ width: 200px; height: 40px }} .item::{which} {{"
+        ' content: "Row One"; display: block; width: 200px; height: 40px }</style>'
+    )
+    item = '<div class="item" onclick="window.opens++"></div>'
+    if not closed:
+        body = style + item.replace('class="item"', 'id="open" class="item"')
+        script = ""
+    else:
+        body = '<div id="open" style="display:inline-block"></div>'
+        script = (
+            "const root = document.getElementById('open')"
+            ".attachShadow({mode: 'closed'});"
+            f"root.innerHTML = {json.dumps(style + item)};"
+        )
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f"{body}<script>window.opens = 0;{script}</script></body></html>"
+    )
+
+
+@pytest.mark.parametrize("which", ["before", "after"])
+@pytest.mark.parametrize("closed", [False, True], ids=["light", "closed"])
+def test_a_row_drawn_by_its_generated_text_alone_is_clicked(
+    env: Env, which: str, closed: bool
+) -> None:
+    # Codex R67: a click on a <div> (no control) hit its ::before, and the
+    # hit's text was read off the pseudo-element itself: Chromium 159
+    # resolves it to a CSSPseudoElement, getComputedStyle threw, and the
+    # click halted STALE_PAGE. Its element's text is read.
+    _press_or_stale(env, _r67_generated_row_site(which, closed), True)
+
+
+_R67_FLOW_SHOWN = (
+    '<div style="width:40px;display:flow-root;visibility:visible">No rows</div>'
+)
+
+#: "No rows" wrapped, a ::before painting over it that the reads before took
+#: for nothing or for its element's box.
+_R67_OVERLAID = {
+    "hidden-sibling": (
+        '<style>.ov { visibility: hidden } .ov::before { content: "Pending";'
+        " visibility: visible; position: absolute; top: 0; left: 30px }</style>"
+        f'{_R66_BOX}<span class="ov"></span>{_R66_FLOW}</div>'
+    ),
+    "hidden-ancestor": (
+        '<style>.host { visibility: hidden } .host::before { content: "Pending";'
+        " visibility: visible; position: absolute; top: 0; left: 30px }</style>"
+        f'<div class="host" style="position:relative;width:160px;{_R65_MONO}">'
+        f"{_R67_FLOW_SHOWN}</div>"
+    ),
+    "root": (
+        '<style>html::before { content: "Pending"; position: absolute;'
+        " top: 36px; left: 0 } body { margin: 0 }"
+        f" h1 {{ margin: 0; {_R65_MONO} }}</style>"
+        f'<div style="width:40px;{_R65_MONO}">No rows</div>'
+    ),
+    "float": (
+        '<style>.hdr::before { content: "Pending"; float: left; margin-top: 30px'
+        f' }}</style>{_R66_BOX}<div class="hdr" style="height:24px;'
+        f'display:flow-root"></div>{_R66_FLOW}</div>'
+    ),
+    "offset-path": (
+        '<style>.hdr::before { content: "Pending"; display: block;'
+        ' offset-path: path("M 30 36 L 31 36") }</style>'
+        f'{_R66_BOX}<div class="hdr" style="height:24px"></div>{_R66_FLOW}</div>'
+    ),
+    "contents-clipped": (
+        "<style>.g { display: contents; clip-path: inset(50%) } .g::before {"
+        ' content: "Pending"; position: absolute; top: 0; left: 30px }</style>'
+        f'{_R66_BOX}<b class="g"></b>{_R66_FLOW}</div>'
+    ),
+    "contents-masked": (
+        "<style>.g { display: contents; mask: linear-gradient(transparent,"
+        ' transparent) } .g::before { content: "Pending"; position: absolute;'
+        f" top: 0; left: 30px }}</style>{_R66_BOX}<b class='g'></b>{_R66_FLOW}</div>"
+    ),
+    "margin": (
+        "<style>.hdr { height: 18px; padding-top: 1px } .hdr::before { content:"
+        ' "Pending"; display: block; margin-top: 20px; margin-left: 30px }</style>'
+        f'{_R66_BOX}<div class="hdr"></div>{_R66_FLOW}</div>'
+    ),
+    "negative-margin": (
+        "<style>.hdr { height: 24px; padding-top: 1px } .hdr::before { content:"
+        ' "Pending"; display: block; margin-top: -40px; margin-left: 30px }</style>'
+        f'{_R66_BOX}{_R66_FLOW}<div class="hdr"></div></div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R67_OVERLAID))
+def test_text_wrapped_under_a_generated_overlay_of_any_kind_is_parted(
+    env: Env, case: str
+) -> None:
+    # Codex R67: "Pending" painted over wrapped "No rows" from a ::before
+    # set visible on a hidden element, on the page's root, floated, on an
+    # offset path, on a display: contents element under a clip-path or
+    # mask (which cut no box), or pushed out of its box by a margin: each
+    # was read as nothing there or as its element's box, and the list
+    # ended with []. Each parts "No rows".
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(
+        env, _r64_site(_R67_OVERLAID[case]), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<style>.hdr { visibility: hidden } .hdr::before { content: "*";'
+        f' visibility: visible }}</style>{_R66_BOX}<div class="hdr">Title</div>'
+        f"{_R66_FLOW}</div>",
+        '<style>body::before { content: "*" }</style>'
+        '<div style="height:3000px"></div>'
+        f'<div style="width:40px;display:flow-root;{_R65_MONO}">No rows</div>',
+    ],
+    ids=["hidden-header", "tall-page"],
+)
+def test_text_wrapped_beside_generated_text_in_its_own_box_reads_whole(
+    env: Env, body: str
+) -> None:
+    # A ::before in flow inside its element's box (a hidden header's,
+    # shown), or the body's on a page taller than the viewport, paints
+    # clear of "No rows": one marker.
+    context, pager = _r51_list_pager(
+        env, _r64_site(body), "#list .item", "text=No rows"
+    )
     try:
         assert pager.empty_without_items() is True
     finally:
