@@ -423,13 +423,16 @@ def build_statement(
     from openadapt_flow.check_level import VERIFIED_WORD
 
     scope = _evidence_scope(report, outcome, lines)
-    if (
-        scope is None
-        and outcome == VERIFIED_WORD
-        and isinstance(report.get("readback"), Mapping)
-    ):
-        # Receipts say VERIFIED only on a level 3 or 4 read (check_level).
-        outcome, reason = "UNKNOWN", "below_verified_level"
+    has_readback = isinstance(report.get("readback"), Mapping)
+    if scope is None and outcome == VERIFIED_WORD and (has_readback or lines):
+        # Receipts say VERIFIED only on a level 3 or 4 read (check_level). A
+        # report with writes but no readback block states no level at all:
+        # only a run that wrote nothing keeps the older shape.
+        outcome, reason = (
+            ("UNKNOWN", "below_verified_level")
+            if has_readback
+            else ("UNKNOWN", "incomplete_write_coverage")
+        )
         scope = _evidence_scope(report, outcome, lines)
     bundle = report.get("bundle_content_digest")
     bundle = bundle if isinstance(bundle, str) and _SHA256.fullmatch(bundle) else None
@@ -564,8 +567,8 @@ def _evidence_scope(
 
     None for a ``VERIFIED`` receipt whose evidence doesn't reach the word
     ``VERIFIED`` (the caller then lowers the outcome), and for a ``VERIFIED``
-    report with no ``readback`` block (made no save, or written before the
-    block existed), which keeps its earlier receipt shape.
+    report with no ``readback`` block. The caller keeps the earlier receipt
+    shape for that only when the run has no write lines.
     """
     try:
         from openadapt_types.evidence_scope import predicate_evidence_scope_problem
