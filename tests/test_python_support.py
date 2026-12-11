@@ -580,6 +580,6 @@ def test_quickstart_offers_the_agent_command_only_when_it_works(
         result = runner.invoke(cli_main, ["quickstart", "--out", "qs"])
 
     assert result.exit_code == 0, result.output
-    assert (printed == ["openadapt agent serve --allow-run"]) is serves
+    assert (printed == ["openadapt agent serve"]) is serves
     if not serves:
         assert printed == ["openadapt agent serve --bundles qs/bundle"]

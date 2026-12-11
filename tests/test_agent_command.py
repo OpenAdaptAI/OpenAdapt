@@ -73,7 +73,7 @@ def test_quickstart_prints_the_launcher_agent_command(monkeypatch, supported_pyt
         result = runner.invoke(cli_main, ["quickstart", "--out", "qs"])
 
     assert result.exit_code == 0, result.output
-    assert printed == ["openadapt agent serve --allow-run"]
+    assert printed == ["openadapt agent serve"]
     assert not _ENGINE_AGENT_COMMAND.search(printed[0])
 
 

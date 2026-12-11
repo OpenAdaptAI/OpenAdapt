@@ -4,6 +4,31 @@
 
 This is the llms.txt for the OpenAdapt monorepo (github.com/OpenAdaptAI/OpenAdapt). Start with the capability map: https://github.com/OpenAdaptAI/OpenAdapt/blob/main/CAPABILITIES.md. It lists every capability with its status (released, or on main), its evidence (real app or synthetic) and where it lives. Measured results: OpenEMR referral entry in 3.3 s with the API step and 22.5 s on screen against 36.5 s for a computer-use agent, 18 of 18 saved correctly; 200 synthetic openIMIS claims (148 completed and verified with no model calls, 50 paused for human review, 2 stopped, and 0 saved wrong); 30 of 30 bad saves an agent reported as done flagged by the read-back. The systems each result ran on: https://github.com/OpenAdaptAI/OpenAdapt/blob/main/packages/flow/docs/LIMITS.md#validated-on.
 
+## Quickstart
+
+Install with `pip install openadapt` (Python 3.11 to 3.14). Wrap any Python function, tool or agent in two lines, save its signed receipt, and check it:
+
+```python
+import openadapt
+
+safe_save = openadapt.wrap(save_chart_note, check=lambda out, *a, **kw: out.get("saved") is True)
+safe_save(patient_id="PT-104", note="Follow-up scheduled")
+safe_save.last_receipt.save("receipt.json")
+```
+
+```bash
+openadapt trust init              # once: this computer's signing key; without a terminal it uses a 0600 file
+openadapt verify receipt.json     # same as: openadapt verify receipt receipt.json
+```
+
+Give Claude Code the sandbox workflow as a local MCP server (other MCP clients run `openadapt agent serve` over stdio):
+
+```bash
+claude mcp add openadapt -- uvx --python 3.12 openadapt@latest agent serve
+```
+
+`openadapt quickstart` runs the whole story on a bundled demo app in a few minutes, including the first browser start.
+
 ## OpenAdapt in ten capabilities
 
 Each capability is implemented in the
@@ -110,8 +135,8 @@ Only `done` is a success. Results come from openadapt-flow's `transaction_outcom
 
 `openadapt-agent serve` with no flags is a sandbox: one workflow, `add_triage_note`, on MockMed, a synthetic clinic app. The `sandbox_case` input picks the outcome: `normal` (done), `duplicate_record` (needs_review), `false_saved_banner` and `timeout_after_save` (not_sure_if_saved), `app_offline` (did_not_run). Install the `tutorial` extra to drive the synthetic app with the real engine; otherwise results are simulated and say so.
 
-- From PyPI: `claude mcp add --scope user openadapt -- uvx --python 3.12 openadapt-agent serve`. This only registers the server; Claude Code starts it at the next `claude` session. Then ask it to run `add_triage_note` with a made-up note and a request id.
-- Requires openadapt-flow 2.1.0 or later (2.2.0 is current on PyPI), which installs with openadapt-agent.
+- From PyPI: `claude mcp add openadapt -- uvx --python 3.12 openadapt@latest agent serve`. This only registers the server; Claude Code starts it at the next `claude` session. Then ask it to run `add_triage_note` with a made-up note and a request id.
+- `pip install openadapt` installs openadapt-agent and the openadapt-flow release it needs.
 
 ## Modes and older surfaces
 
