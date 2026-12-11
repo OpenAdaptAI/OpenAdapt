@@ -30,7 +30,6 @@ workflow to the SAME deterministic replayer, never to a free-form agent.
 
 from __future__ import annotations
 
-import sys as _sys
 import types as _types
 from collections.abc import Mapping
 from datetime import datetime
@@ -38,6 +37,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+# This module itself, by its literal name. Imported before ``resume`` is
+# defined, so the package can't name the function yet and the import finds
+# this loading module; it is made callable at the end.
+import openadapt_flow.runtime.durable.resume as _this
 from openadapt_flow.action_evidence import AUTOMATED_GUI_ACTUATIONS
 from openadapt_flow.ir import ExecutionTargetKind, RunReport, Step, Workflow
 from openadapt_flow.policy import effects_for_actuation
@@ -1825,4 +1828,4 @@ class _CallableModule(_types.ModuleType):
         return self.__dict__["resume"](*args, **kwargs)
 
 
-_sys.modules[__name__].__class__ = _CallableModule
+_this.__class__ = _CallableModule

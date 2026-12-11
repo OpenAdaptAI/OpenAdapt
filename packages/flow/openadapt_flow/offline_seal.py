@@ -61,6 +61,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
 )
 
@@ -79,7 +80,6 @@ from openadapt_flow.private_file import (  # noqa: F401  (re-exported)
 )
 
 if TYPE_CHECKING:
-    from openadapt_flow.runtime.durable.checkpoint import RunManifest
     from openadapt_flow.seal_anchor import AnchorVerification, LogKey
     from openadapt_flow.seal_keys import SealSigner
 
@@ -409,11 +409,18 @@ def recorded_in_index(path: Path) -> bool:
         raise ManifestUnreadable(str(path)) from exc
 
 
+class _Manifest(Protocol):
+    """A durable run manifest, as far as :func:`run_is_synthetic` reads it."""
+
+    @property
+    def synthetic_app(self) -> bool: ...
+
+
 def run_is_synthetic(
     run_dir: Path | str,
     report_bytes: Optional[bytes] = None,
     *,
-    manifest: Optional["RunManifest"] = None,
+    manifest: Optional[_Manifest] = None,
     report: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """Whether a run folder was a run on a synthetic app. Read-only.
@@ -433,16 +440,11 @@ def run_is_synthetic(
     looked at: two at once, or one that isn't a regular file, is unreadable.
     """
     from openadapt_flow.crypto import CryptoError
-    from openadapt_flow.runtime.durable.checkpoint import (
-        ENC_SUFFIX,
-        MANIFEST_FILENAME,
-        CheckpointStore,
-    )
+    from openadapt_flow.receipt_record import manifest_paths, read_manifest
 
     run = Path(run_dir)
-    store = CheckpointStore(run)
-    path = store.checkpoints_dir / MANIFEST_FILENAME
-    present = [p for p in (path, Path(f"{path}{ENC_SUFFIX}")) if _manifest_entry(p)]
+    path, encrypted = manifest_paths(run)
+    present = [p for p in (path, encrypted) if _manifest_entry(p)]
     if len(present) > 1:
         # The reader prefers one; the other may be the record that says so.
         # A manifest the caller read is one of them, so this holds for it too,
@@ -457,13 +459,13 @@ def run_is_synthetic(
     if manifest is not None:
         return bool(getattr(manifest, "synthetic_app", False))
     if not present:
-        if any(recorded_in_index(p) for p in (path, Path(f"{path}{ENC_SUFFIX}"))):
+        if any(recorded_in_index(p) for p in (path, encrypted)):
             # The authenticated index says the run had a manifest (a partial
             # restore, say): gone is not "no manifest".
             raise ManifestUnreadable(str(path))
         return False  # no manifest here: the report and the marker decided
     try:
-        manifest = store.read_manifest()
+        manifest = read_manifest(run)
     except (OSError, ValueError, RuntimeError, CryptoError) as exc:
         raise ManifestUnreadable(str(path)) from exc
     if manifest is None:  # JSON null, or gone since it was looked at

@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from openadapt_types.receipt import ReceiptVerification, RoleKey
 
     from openadapt_flow.ir import RunReport
+    from openadapt_flow.runtime.durable.checkpoint import RunManifest
     from openadapt_flow.seal_keys import SealSigner
 
 RECEIPT_FILE = "receipt.json"
@@ -2119,6 +2120,26 @@ def _both_absent(*paths: Path) -> bool:
             pass  # can't be looked at: not known to be absent
         return False
     return True
+
+
+def manifest_paths(run_dir: Path) -> tuple[Path, Path]:
+    """The durable manifest's plaintext and encrypted names in ``run_dir``,
+    for :func:`~.offline_seal.run_is_synthetic`."""
+    from openadapt_flow.runtime.durable.checkpoint import (
+        ENC_SUFFIX,
+        MANIFEST_FILENAME,
+        CheckpointStore,
+    )
+
+    path = CheckpointStore(run_dir).checkpoints_dir / MANIFEST_FILENAME
+    return path, Path(f"{path}{ENC_SUFFIX}")
+
+
+def read_manifest(run_dir: Path) -> Optional["RunManifest"]:
+    """``run_dir``'s durable manifest, read as the run's store reads it."""
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+
+    return CheckpointStore(run_dir).read_manifest()
 
 
 def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:

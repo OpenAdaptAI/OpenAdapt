@@ -40,7 +40,6 @@
     "openadapt_flow.ir -> openadapt_flow.approval_mode.model",
     "openadapt_flow.ir -> openadapt_flow.qualification",
     "openadapt_flow.ir -> openadapt_flow.qualification_faults",
-    "openadapt_flow.ir -> openadapt_flow.sealed_set",
     "openadapt_flow.jit.cli -> openadapt_flow.cli_hints",
     "openadapt_flow.offline_seal -> openadapt_flow.cli_hints",
     "openadapt_flow.policy -> openadapt_flow.runtime.effects",

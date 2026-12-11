@@ -8,10 +8,25 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
-from openadapt_flow import win32_files
-from openadapt_flow.binary_open import open_binary
+if TYPE_CHECKING:
+    # Imported where it is used: an import of this module stays cheap.
+    from openadapt_flow import win32_files
+
+
+def open_binary(
+    path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    flags: int,
+    mode: int | None = None,
+    *,
+    dir_fd: int | None = None,
+) -> int:
+    """:func:`~.binary_open.open_binary`, imported where it is called so an
+    import of this module stays cheap."""
+    from openadapt_flow.binary_open import open_binary as opener
+
+    return opener(path, flags, mode, dir_fd=dir_fd)
 
 
 class PrivateFileAclError(ValueError):
@@ -25,6 +40,7 @@ _SERVICE_SIDS = ("S-1-5-18", "S-1-5-32-544")
 
 def windows_descriptor_has_private_acl(descriptor: int) -> bool:
     """Require an opened Windows file to be private to its service identity."""
+    from openadapt_flow import win32_files
 
     try:
         import msvcrt
@@ -81,6 +97,8 @@ def _advapi32_private_acl(handle: int) -> bool:
     """:func:`windows_descriptor_has_private_acl` through ``advapi32`` (a
     Windows without pywin32), its checks the same, SIDs compared as
     strings."""
+    from openadapt_flow import win32_files
+
     security = _advapi32()
     owner, _protected, aces = security.handle_security(handle)
     current = security.current_user_sid()
@@ -114,6 +132,8 @@ def _advapi32() -> win32_files.Security:
     only; refused (:class:`PrivateFileError`) elsewhere or when they can't
     be loaded: nothing is taken as private unchecked."""
     if _windows():
+        from openadapt_flow import win32_files
+
         try:
             return win32_files.advapi32_security()
         except (OSError, AttributeError):
@@ -562,6 +582,8 @@ def _create_private(path: str, dir_fd: int | None) -> int:
     through a link): on Windows with a protected owner-only DACL built first,
     refused before anything is made when that DACL can't be built."""
     if _windows():
+        from openadapt_flow import win32_files
+
         attributes = _private_security_attributes()  # before the file exists
         try:
             return _create_new_windows(path, attributes)
