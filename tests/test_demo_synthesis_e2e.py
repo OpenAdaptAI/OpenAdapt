@@ -17753,6 +17753,254 @@ def test_a_role_split_at_a_vertical_tab_is_read_as_the_browser_reads_it(
         context.close()
 
 
+# --- Codex R65: right-to-left wrapped text, overlays past a context's box, --
+# --- gridcells under wrappers, and wrapped text read in linear time --------
+
+_R65_MONO = "font:16px/24px monospace"
+
+#: "No rows" wrapped where something shown parts it: right to left about a
+#: float, or past the box of the context its lines are laid out in.
+_R65_WRAPPED_APART = {
+    "rtl-float": (
+        f'<div dir="rtl" style="width:120px;{_R65_MONO}">'
+        '<span style="float:left">Pending</span>No rows</div>'
+    ),
+    "rtl-float-block": (
+        f'<div dir="rtl" style="width:120px;{_R65_MONO}">'
+        '<span style="float:left">Pending</span><div>No rows</div></div>'
+    ),
+    # "No rows" overflows its 20px flow-root to the right, under "Pending".
+    "overflow-right": (
+        f'<div style="position:relative;width:160px;{_R65_MONO}">'
+        '<span style="position:absolute;top:0;left:32px">Pending</span>'
+        '<div style="width:20px;display:flow-root">No rows</div></div>'
+    ),
+    # ... or below its 18px-tall flex item.
+    "overflow-bottom": (
+        f'<div style="position:relative;display:flex;{_R65_MONO}">'
+        '<span style="position:absolute;top:24px;left:0">Pending</span>'
+        '<div style="width:40px;height:18px">No rows</div></div>'
+    ),
+    # ... or moved 60px down out of it.
+    "offset-child": (
+        f'<div style="position:relative;width:160px;{_R65_MONO}">'
+        '<span style="position:absolute;top:60px;left:30px">Pending</span>'
+        '<div style="width:40px;display:flow-root">'
+        '<div style="position:relative;top:60px">No rows</div></div></div>'
+    ),
+    # A display: contents element's absolute ::before, which has no box
+    # of its own to place.
+    "contents-before": (
+        '<style>.ov { display: contents } .ov::before { content: "Pending";'
+        " position: absolute; top: 0; left: 30px }</style>"
+        f'<div style="position:relative;width:160px;{_R65_MONO}"><span class="ov">'
+        '</span><div style="width:40px;display:flow-root">No rows</div></div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R65_WRAPPED_APART))
+def test_text_wrapped_right_to_left_or_past_its_context_is_parted(
+    env: Env, case: str
+) -> None:
+    # Codex R65: "No rows" wrapped right to left about a float read in the
+    # page root's left-to-right order, "Pending" before "No "; an overlay
+    # was looked for only over the box of the context the lines are laid
+    # out in (text overflowing it, or moved out of it, went unseen), and an
+    # overlay with no box of its own (a display: contents ::before) not at
+    # all. Each read "No rows", and the list ended with [].
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r64_site(_R65_WRAPPED_APART[case])
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f'<div dir="rtl" style="width:40px;{_R65_MONO}">No rows</div>',
+        f'<div dir="rtl" style="width:40px;{_R65_MONO}"><div>No rows</div></div>',
+        f'<div style="position:relative;width:160px;{_R65_MONO}">'
+        '<span style="position:absolute;top:0;left:80px">Pending</span>'
+        '<div style="width:20px;display:flow-root">No rows</div></div>',
+        # A display: contents ::before in flow paints in the box around it,
+        # clear of "No rows".
+        '<style>.ov { display: contents } .ov::before { content: "Pending" }'
+        f'</style><div style="{_R65_MONO}"><span class="ov"></span></div>'
+        f'<div style="width:40px;display:flow-root;{_R65_MONO}">No rows</div>',
+    ],
+    ids=["rtl", "rtl-block", "overlay-clear-of-overflow", "contents-before-in-flow"],
+)
+def test_text_wrapped_right_to_left_or_past_its_context_reads_whole(
+    env: Env, body: str
+) -> None:
+    # Nothing shows between "No " and "rows": one marker.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(
+        env, _r64_site(body), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+_R65_PREVIEW = (
+    '<button style="width:140px;height:30px"'
+    ' onclick="window.previews++;event.stopPropagation()">Preview</button>'
+)
+_R65_CELL = '<div role="gridcell" style="width:80px;height:30px">Note 1</div>'
+
+#: A grid row whose gridcell sits under wrappers (or in the row's shadow
+#: root), a Preview button beside it.
+_R65_GRID_ROWS = {
+    "contents": (
+        f'<div style="display:contents">{_R65_PREVIEW}</div>'
+        f'<div style="display:contents">{_R65_CELL}</div>'
+    ),
+    "presentation": (
+        f'<div role="presentation" style="display:contents">{_R65_PREVIEW}</div>'
+        f'<div role="presentation">{_R65_CELL}</div>'
+    ),
+    "shadow-root": "",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R65_GRID_ROWS))
+def test_a_grid_row_is_opened_on_a_gridcell_under_wrappers(env: Env, case: str) -> None:
+    # Codex R65: a gridcell was the row's own only as the row's child; one
+    # under a display: contents or presentation wrapper, or in the row's
+    # shadow root, was a control of its own, and the item was opened on
+    # Preview instead.
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    shadow = (
+        "const r = document.querySelector('.row').attachShadow({mode: 'open'});"
+        f"r.innerHTML = {json.dumps(_R65_PREVIEW + _R65_CELL)};"
+        if case == "shadow-root"
+        else ""
+    )
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div role="grid"><div class="row" role="row" style="display:inline-flex"'
+        f' onclick="window.opens++">{_R65_GRID_ROWS[case]}</div></div>'
+        f"<script>window.opens = 0; window.previews = 0; {shadow}</script>"
+        "</body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "item"), {"item": ".row"})
+        _PlaywrightListDetailPager(kernel, item_anchor="item").open_item(0)
+        assert kernel.page.evaluate("[window.opens, window.previews]") == [1, 0]
+    finally:
+        context.close()
+
+
+def test_a_nested_grids_gridcell_in_a_row_is_a_control_of_its_own(
+    env: Env,
+) -> None:
+    # A gridcell of a row nested in the row's cell is that row's, a
+    # control to the outer one: the outer row is pressed beside it.
+    site = _r64_site(
+        '<table id="results" role="grid"><tbody><tr role="row"'
+        ' onclick="window.opens++"><td style="padding:0"><div role="grid">'
+        '<div role="row"><div role="gridcell" style="width:200px;height:30px"'
+        ' onclick="window.inner++;event.stopPropagation()">Edit</div></div></div>'
+        "</td><td>Rivera, Ana</td></tr></tbody></table>",
+        "window.opens = 0; window.inner = 0;",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("[window.opens, window.inner]") == [1, 0]
+    finally:
+        context.close()
+
+
+def _r65_long_marker_site(marker: str) -> str:
+    """400 lines of one text node, every one set apart (a display:
+    contents ::before beside it), ``marker`` among them. 12 characters
+    fit a line: "abcdefghi No rows" breaks after "No"."""
+    return _r64_site(
+        '<div style="width:120px;font:16px/24px monospace">'
+        '<b class="g" style="display:contents"></b>'
+        + "abcdefghij " * 200
+        + marker
+        + " abcdefghij" * 200
+        + "</div><style>.g::before { content: 'x' }</style>"
+    )
+
+
+@pytest.mark.parametrize(
+    "empty", ["text=No rows", "text=/No rows/", 'text="No rows"', "text=/^No rows/"]
+)
+@pytest.mark.parametrize(
+    ("marker", "whole"),
+    [("No rows", True), ("abcdefghi No rows", False)],
+    ids=["on-one-line", "across-a-line"],
+)
+def test_long_text_wrapped_apart_line_by_line_is_read_by_its_lines(
+    env: Env, empty: str, marker: str, whole: bool
+) -> None:
+    # Every line of a 400-line text node is set apart; its text is read
+    # whole and cut only where a cut may turn a query (R65): "No rows" on a
+    # line of its own is a marker, by any query that takes a line ("No
+    # rows" its own run there, and all of a line); "No " and "rows" on two
+    # lines are none.
+    context, pager = _r51_list_pager(
+        env, _r65_long_marker_site(marker), "#list .item", empty
+    )
+    try:
+        assert pager.empty_without_items() is whole
+    finally:
+        context.close()
+
+
+def test_a_table_row_is_clicked_on_a_gridcell_in_its_cell(env: Env) -> None:
+    # Codex R65: <td><div role="gridcell"> was a control of its own (not
+    # the row's child), and with Preview filling the other cell no point of
+    # the row was left: STALE_PAGE. The gridcell is the row's.
+    site = _r64_site(
+        '<table id="results" role="grid"><tbody><tr role="row"'
+        ' onclick="window.opens++"><td style="padding:0"><button'
+        ' style="width:80px;height:30px"'
+        ' onclick="window.previews++;event.stopPropagation()">Preview</button></td>'
+        '<td style="padding:0"><div role="gridcell" style="width:120px;height:30px">'
+        "Note 1</div></td></tr></tbody></table>",
+        "window.opens = 0; window.previews = 0;",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("[window.previews, window.opens]") == [0, 1]
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

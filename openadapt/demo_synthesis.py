@@ -5000,19 +5000,43 @@ _INTERACTIVE_TAGS = frozenset({"button", "select", "textarea", "summary"})
 #: case, that names a concrete role, an interactive one
 #: (:data:`_INTERACTIVE_ROLES`). A ``<span role="img button">`` filling a
 #: row's cell is an image, the row's; a ``role="combobox"`` in it a control.
-#: A gridcell that is a cell of the row pressed (``row``, its parent) is
-#: the row's own: a grid's row is pressed on its cells; one set deeper, in
-#: a cell, is a control of its own.
+#: A gridcell that is a cell of the row pressed (``row``) is the row's own:
+#: a grid's row is pressed on its cells, however deep in the tree it renders
+#: in (under a display: contents or presentation wrapper, a grid's
+#: ``<td>``, the row's shadow root). One in a plain table's cell, or in a
+#: row, a table or a control nested in the row's cell, is a control of its
+#: own.
 _ROLE_JS = (
     "\n  const ROLE_SHOWN = new Set("
     + json.dumps(sorted(_SHOWN_ROLES))
     + ");\n  const CONTROL_ROLES = new Set("
     + json.dumps(sorted(_INTERACTIVE_ROLES))
     + r""");
+  const firstRole = e => (e.getAttribute('role') || '').toLowerCase()
+    .split(/[ \t\n\v\f\r]+/).find(t => ROLE_SHOWN.has(t));
+  const ROW_PARTS = new Set(['row', 'rowgroup', 'grid', 'treegrid', 'table', 'cell',
+    'columnheader', 'rowheader']);
+  // Whether gridcell e is a cell of row: up the tree it renders in, only
+  // through boxes of no role of a table or a control (a wrapper, a
+  // presentation one, a gridcell, a grid's <td>) to row.
+  const rowsCell = (e, row) => {
+    for (let a = domFlatUp(e); a && a.nodeType === 1; a = domFlatUp(a)) {
+      if (a === row) return true;
+      const role = firstRole(a);
+      if (role === 'gridcell') continue;
+      const gridTd = !role && a.localName === 'td' && (() => {
+        const t = a.closest('table');
+        return !!t && /^(grid|treegrid)$/.test(firstRole(t) || '');
+      })();
+      if (ROW_PARTS.has(role) || CONTROL_ROLES.has(role)
+        || (!role && !gridTd && /^(tr|tbody|thead|tfoot|table|td|th)$/.test(a.localName))
+        || a.matches('button, a[href], input, select, textarea')) return false;
+    }
+    return false;
+  };
   const roleControl = (e, row = null) => {
-    const role = (e.getAttribute('role') || '').toLowerCase().split(/[ \t\n\v\f\r]+/)
-      .find(t => ROLE_SHOWN.has(t));
-    return CONTROL_ROLES.has(role) && !(role === 'gridcell' && !!row && e.parentNode === row);
+    const role = firstRole(e);
+    return CONTROL_ROLES.has(role) && !(role === 'gridcell' && !!row && rowsCell(e, row));
   };
 """
 )
@@ -6548,8 +6572,11 @@ _LOOK_JS = (
   // With cuts (line boxes of n's wrapped text that something shown sets
   // apart from the line before: painted), a \\u0000 before the first
   // character set on each: "No " and "rows" wrapped about a float
-  // "Pending" read "No \\u0000rows".
-  const shownText = (n, cuts = null) => {
+  // "Pending" read "No \\u0000rows". Each character is looked at alone,
+  // and a range's boxes cost Chromium every line of n's block: with
+  // whole, a caller that resolves the cuts itself (lazy) takes n's text
+  // uncut, told so.
+  const shownText = (n, cuts = null, lazy = null) => {
     if (!textShown(n)) return '';
     const clip = clipBox(n), range = document.createRange();
     range.selectNodeContents(n);
@@ -6558,6 +6585,10 @@ _LOOK_JS = (
         && [...range.getClientRects()].every(x => x.left >= l
         && x.right <= r && x.top >= t && x.bottom <= b);
     if (whole && !cuts) return n.data;
+    if (whole && lazy) {
+      lazy();
+      return n.data;
+    }
     const cutAt = cuts ? cutFinder(n, cuts) : null;
     let out = '', at = 0, cut = -1;
     for (const ch of n.data) {
@@ -8406,7 +8437,7 @@ _EMPTY_ALONE_JS = (
   // or an opacity(0) filter), nor text set visibility: hidden or with no
   // ink (inked: a clear color, no shadow or stroke): "No rows" in two
   // hidden, faded or clear spans beside a shown "Loading" is none of it.
-  const caches = [new Map(), new Map(), new Map()];
+  const caches = [new Map(), new Map(), new Map()], eagerCaches = [null, new Map(), new Map()];
   const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE', 'TEMPLATE'].includes(e.nodeName)
     || !!(e.ownerDocument.head && e.ownerDocument.head.contains(e));
   const unseen = e => {
@@ -8809,9 +8840,10 @@ _EMPTY_ALONE_JS = (
       }
       return dominance[name];
     };
-    // Those set on line k (to it from before, with lo < x) or, past it,
-    // at the end of line k (from it on, with hi > y).
-    const startsAt = (k, x) => cnt(loAt.get(k), x);
+    // Those set on line k (to it from before, with lo <= x: one starting
+    // where the piece does paints over it) or, past it, at the end of line
+    // k (from it on, with hi > y).
+    const startsAt = (k, x) => cnt(loAt.get(k), x, true);
     const endsAt = (k, y) => {
       const list = hiAt.get(k);
       return list ? list.length - cnt(list, y, true) : 0;
@@ -8848,11 +8880,13 @@ _EMPTY_ALONE_JS = (
   // (placer) and held in one index (boxIndex); ``place`` places any box
   // among them; ``loose`` holds the walk indices of the entries with no
   // place (UNPLACED, or text with no box), which part any two pieces they
-  // are not under.
-  const ranked = scope => {
+  // are not under. Across a line as rtl reads (scope's direction unless
+  // given: wrapped text reads in its own, a dir="rtl" <div> in a
+  // left-to-right root's context right to left).
+  const ranked = (scope, rtl = getComputedStyle(scope).direction === 'rtl') => {
     const got = leaves(scope);
-    if (got.ranked) return got.ranked;
-    const rtl = getComputedStyle(scope).direction === 'rtl';
+    if (!got.ranked) got.ranked = {};
+    if (got.ranked[rtl]) return got.ranked[rtl];
     const loose = [], frags = [];
     for (const x of got.apart) {
       if (!x.box) loose.push(x.i);
@@ -8861,8 +8895,8 @@ _EMPTY_ALONE_JS = (
     const place = placer(makeLines(frags.filter(f => f[1]).map(f => f[0])), rtl);
     const placedOf = x => (x.box || []).filter(b => b.right > b.left && b.bottom > b.top)
       .map(place);
-    got.ranked = {place, placedOf, loose, index: boxIndex(got.apart.flatMap(placedOf))};
-    return got.ranked;
+    got.ranked[rtl] = {place, placedOf, loose, index: boxIndex(got.apart.flatMap(placedOf))};
+    return got.ranked[rtl];
   };
   const cmpKey = (p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2];
   // How many of a sorted list fall before ``at`` (``key`` gets it of
@@ -8978,10 +9012,12 @@ _EMPTY_ALONE_JS = (
   // Every shown box of the page (leaves of its root) with its walk index,
   // grouped by height (each group boxes up to h tall, sorted by top), so
   // the boxes crossing a band are found by a binary search a group: no
-  // context looks at every box of the page.
+  // context looks at every box of the page. The walk indices of those
+  // with no place (UNPLACED) are kept apart (page.unplaced).
   const pageBoxes = page => {
     if (!page.boxes) {
       const groups = new Map();
+      page.unplaced = page.apart.filter(x => x.unplaced).map(x => x.i);
       for (const x of page.apart) {
         for (const b of x.box || []) {
           if (!(b.right > b.left && b.bottom > b.top)) continue;
@@ -8997,32 +9033,64 @@ _EMPTY_ALONE_JS = (
     }
     return page.boxes;
   };
-  // Boxes from outside formatting context scope that paint over its box
+  // Boxes from outside formatting context scope that paint over its text
   // (an absolute "Pending" from the page set over a flow-root's lines):
   // each shown box of the page neither in scope nor around it that crosses
-  // scope's, placed among scope's lines (ranked) and held in one index,
-  // once a scope. None when scope is the page's root.
-  const overScope = scope => {
+  // scope's box or a line of text in it (text overflowing scope, or moved
+  // out of it by an offset or a transform, is painted there), placed among
+  // scope's lines as rtl reads (ranked) and held in one index, once a scope
+  // and direction. One with no place (UNPLACED: a display: contents
+  // element's ::before) outside scope paints in the box around it, held
+  // as that box, unless set out of it (positioned or transformed: absolute,
+  // anywhere), when it may paint over any of it: ``unbounded``, every line
+  // set apart. None when scope is the page's root.
+  const overScope = (scope, rtl) => {
     const got = leaves(scope);
-    if (got.over) return got.over;
+    if (!got.over) got.over = {};
+    if (got.over[rtl]) return got.over[rtl];
     let top = scope;
     for (let p = flatParent(top); p && p.nodeType === 1; p = flatParent(p)) top = p;
     const boxes = [];
     const page = top !== scope ? leaves(top) : null;
     const si = page ? page.at.get(scope) : undefined;
+    let unbounded = false;
     if (si !== undefined) {
-      const end = page.all[si].end, r = scope.getBoundingClientRect();
-      for (const {h, list, tops} of pageBoxes(page)) {
+      const end = page.all[si].end, sr = scope.getBoundingClientRect();
+      const r = {top: sr.top, bottom: sr.bottom, left: sr.left, right: sr.right};
+      for (const x of got.apart) {
+        for (const b of (x.text && x.box) || []) {
+          r.top = Math.min(r.top, b.top);
+          r.bottom = Math.max(r.bottom, b.bottom);
+          r.left = Math.min(r.left, b.left);
+          r.right = Math.max(r.right, b.right);
+        }
+      }
+      const crosses = b => b.bottom > r.top && b.top < r.bottom && b.right > r.left
+        && b.left < r.right;
+      const groups = pageBoxes(page);
+      for (const i of page.unplaced) {
+        if (i >= si && i < end) continue;
+        const el = page.all[i].c;
+        unbounded = unbounded || ['::before', '::after'].some(w => {
+          const ps = getComputedStyle(el, w);
+          return generated(el, w) && (ps.position !== 'static'
+            || [ps.transform, ps.translate, ps.rotate, ps.scale].some(v => v && v !== 'none'));
+        });
+        const around = boxAround(el), b = around && around.getBoundingClientRect();
+        if (b && crosses(b)) boxes.push({top: b.top, bottom: b.bottom, left: b.left, right: b.right});
+      }
+      for (const {h, list, tops} of groups) {
         for (let j = countBefore(tops, r.top - h, (v, w) => v - w);
           j < list.length && list[j].b.top < r.bottom; j++) {
           const {b, i} = list[j];
           if ((i >= si && i < end) || (i < si && page.all[i].end >= end)) continue;
-          if (b.bottom > r.top && b.right > r.left && b.left < r.right) boxes.push(b);
+          if (crosses(b)) boxes.push(b);
         }
       }
     }
-    got.over = boxIndex(boxes.map(ranked(scope).place));
-    return got.over;
+    got.over[rtl] = boxIndex(boxes.map(ranked(scope, rtl).place));
+    got.over[rtl].unbounded = unbounded;
+    return got.over[rtl];
   };
   // The line boxes of text node c, wrapped onto lines, that something
   // shown sets apart from the line before (shownText's cuts): what shows
@@ -9046,7 +9114,8 @@ _EMPTY_ALONE_JS = (
     if (!scope || scope.nodeType !== 1) return null;
     const {at, apart} = leaves(scope);
     if (!at.has(c)) return null;
-    const {place, placedOf, loose, index} = ranked(scope);
+    const rtl = getComputedStyle(flatParent(c)).direction === 'rtl';
+    const {place, placedOf, loose, index} = ranked(scope, rtl);
     const mine = [];
     let looseMine = 0;
     for (let a = c; a && a !== scope; a = flatParent(a)) {
@@ -9056,11 +9125,11 @@ _EMPTY_ALONE_JS = (
         else looseMine++;
       }
     }
-    const ours = boxIndex(mine), over = overScope(scope);
+    const ours = boxIndex(mine), over = overScope(scope, rtl);
     const shows = count => count(index) - count(ours) + count(over) > 0;
     const cuts = box.filter((b, j) => {
       if (!j) return false;
-      if (loose.length > looseMine) return true;
+      if (loose.length > looseMine || over.unbounded) return true;
       const p = place(box[j - 1]), q = place(b);
       if (p.s1 === q.s0) return shows(ix => ix.on(p.s1, p.hi, q.lo));
       return p.s1 < q.s0 && shows(ix => ix.across(p.s1, p.hi, q.s0, q.lo));
@@ -9106,11 +9175,11 @@ _EMPTY_ALONE_JS = (
     }
     return kids(n, seen);
   };
-  const domText = (root, seen = false) => {
-    const cache = caches[seen === 'light' ? 2 : seen ? 1 : 0];
+  const domText = (root, seen = false, eager = false) => {
+    const cache = (eager ? eagerCaches : caches)[seen === 'light' ? 2 : seen ? 1 : 0];
     let v = cache.get(root);
     if (v) return v;
-    v = {full: '', runs: []};
+    v = {full: '', runs: [], lazy: []};
     if (root.nodeType === 1 && (skipped(root) || (seen && (unseen(root) || unslotted(root))))) {
       // none
     } else if (root.localName === 'input' && (['submit', 'button'].includes(root.type)
@@ -9157,7 +9226,7 @@ _EMPTY_ALONE_JS = (
           || r.bottom > cb || outside(rs);
       };
       const value = seen && hidden() ? '' : root.value;
-      v = {full: value, runs: value ? [value] : []};
+      v = {full: value, runs: value ? [value] : [], lazy: []};
     } else {
       // Seen, text is read as it paints: what is drawn apart (APART, or a
       // node drawn before the one read before it) is set apart by SEP, no
@@ -9177,18 +9246,21 @@ _EMPTY_ALONE_JS = (
           apart();
           continue;
         }
-        let t = '', cut = null;
+        let t = '', cut = null, lazy = [];
         if (c.nodeType === 3) {
           if (deep.has(c)) {
             if (run) v.runs.push(run);
             run = '';
           }
           cut = seen && seenText(c) ? wrapCuts(c) : null;
-          t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c, cut) : '';
+          const later = cut && !eager ? () => { lazy = [{n: c, at: 0, cuts: cut}]; } : null;
+          t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c, cut, later) : '';
         } else if (c.nodeType !== 8) {
           if (run) v.runs.push(run);
           run = '';
-          if (c.nodeType === 1 && !(seen && slotUnseen(c))) t = domText(c, seen).full;
+          if (c.nodeType === 1 && !(seen && slotUnseen(c))) {
+            ({full: t, lazy} = domText(c, seen, eager));
+          }
         }
         if (seen && t.replace(/\\u0000/g, '').trim()) {
           const box = boxes(c);
@@ -9197,6 +9269,9 @@ _EMPTY_ALONE_JS = (
         }
         // Text read apart where it wraps about something shown (wrapCuts)
         // parts the runs there too.
+        for (const x of lazy) {
+          v.lazy.push({n: x.n, at: x.at + v.full.length, len: x.len || t.length, cuts: x.cuts});
+        }
         (cut ? t.split(SEP) : [t]).forEach((p, j) => {
           if (j) apart();
           v.full += p;
@@ -9209,6 +9284,9 @@ _EMPTY_ALONE_JS = (
     // The pieces of it drawn together, each with some text.
     v.parts = v.full.split(SEP).filter(p => spaces(p));
     v.spaced = spaces(v.full);
+    // Read with every wrapped line's cuts resolved (shownText, a character
+    // at a time), for a query the lazy spans leave open (asks).
+    v.eager = () => domText(root, seen, true);
     cache.set(root, v);
     return v;
   };
@@ -9225,10 +9303,96 @@ _EMPTY_ALONE_JS = (
     // Held by text drawn together: one piece of it (v.parts), never two
     // set apart, joined.
     const pieces = t => (t.parts.length ? t.parts : ['']);
-    return t => how === 'regex' ? pieces(t).some(test)
+    const holds = t => how === 'regex' ? pieces(t).some(test)
       : how === 'runs' ? (!want && !t.runs.length) || t.runs.some(r => spaces(r) === want)
       : how === 'exact' ? t.parts.length <= 1 && spaces(pieces(t)[0]) === want
       : pieces(t).some(p => spaces(p).toLowerCase().includes(want.toLowerCase()));
+    // Text with wrapped lines read whole (lazy: their cuts unresolved) is
+    // read cut only where a cut may turn the answer, as cutting only ever
+    // splits a piece: exact text (one piece equal to want, short) cut
+    // holds only if whole it does; a run equal to want is in a run read
+    // whole; a regex with no anchor, word edge, lookaround or sticky flag
+    // matches a piece only if it matches the whole; and text holding want
+    // holds it cut unless every place it does is cut (unparted, a few
+    // ranges each). The rest is read cut a character at a time (eager).
+    return t => {
+      if (!t.lazy.length) return holds(t);
+      const now = holds(t);
+      if (how === 'exact') return now && holds(t.eager());
+      if (how === 'runs') return t.runs.some(r => spaces(r).includes(want)) && holds(t.eager());
+      if (how === 'regex') {
+        return (now || /[\\^$]|\\\\[bB]|\\(\\?<?[=!]/.test(want) || /y/.test(flags || ''))
+          && holds(t.eager());
+      }
+      if (!now || !want) return now;
+      const got = unparted(t, want.toLowerCase());
+      return got === null ? holds(t.eager()) : got;
+    };
+  };
+  // spaces(p), and for each character of it where it is in p.
+  const DROPPED = new RegExp('["""
+    + _PW_DROPPED_JS
+    + """]');
+  const spacedAt = p => {
+    const keep = [];
+    for (let i = 0; i < p.length; i++) if (!DROPPED.test(p[i])) keep.push(i);
+    let a = 0, b = keep.length, out = '';
+    const at = [];
+    while (a < b && /\\s/.test(p[keep[a]])) a++;
+    while (b > a && /\\s/.test(p[keep[b - 1]])) b--;
+    for (let j = a; j < b; j++) {
+      const ch = p[keep[j]];
+      if (!/\\s/.test(ch)) {
+        out += ch;
+        at.push(keep[j]);
+      } else if (!/\\s/.test(p[keep[j - 1]])) {
+        out += ' ';
+        at.push(keep[j]);
+      }
+    }
+    return [out, at];
+  };
+  // The highest cut (index in sp.cuts) a character of sp's node from x to
+  // y is set on, -1 for none: lines run down a node, so its last box's.
+  const cutAts = new Map();
+  const cutUpTo = (sp, x, y) => {
+    if (y <= x) return -1;
+    if (!cutAts.has(sp.n)) cutAts.set(sp.n, cutFinder(sp.n, sp.cuts));
+    const cutAt = cutAts.get(sp.n);
+    range.setStart(sp.n, x);
+    range.setEnd(sp.n, y);
+    let k = -1;
+    for (const r of range.getClientRects()) {
+      if (r.width > 0) k = Math.max(k, cutAt((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+    }
+    return k;
+  };
+  // Whether a piece of t holds want (lowercase) in some place no cut of a
+  // lazy span parts: a place from s to e is parted where a character of a
+  // span inside it, past its first, sets on a cut above every character
+  // before it in the span. Null when the piece's spaced text cannot be
+  // mapped back (lowercase of another length).
+  const unparted = (t, want) => {
+    let start = 0, k = 0;
+    for (const p of t.full.split(SEP)) {
+      const end = start + p.length, spans = [];
+      for (; k < t.lazy.length && t.lazy[k].at < end; k++) {
+        if (t.lazy[k].at >= start) spans.push(t.lazy[k]);
+      }
+      const [norm, at] = spacedAt(p), low = norm.toLowerCase();
+      if (low.length !== norm.length || norm !== spaces(p)) return null;
+      for (let i = low.indexOf(want); i >= 0; i = low.indexOf(want, i + 1)) {
+        const s = start + at[i], e = start + at[i + want.length - 1] + 1;
+        if (!spans.some(sp => {
+          const a = Math.max(s, sp.at) - sp.at, b = Math.min(e, sp.at + sp.len) - sp.at;
+          if (b <= a) return false;
+          const inside = s > sp.at;
+          return cutUpTo(sp, inside ? a + 1 : 0, b) > cutUpTo(sp, 0, inside ? a + 1 : 0);
+        })) return true;
+      }
+      start = end + 1;
+    }
+    return false;
   };
   // The elements a text query matches, as Playwright's text engine: each
   // whose text holds and none of whose children's does, or, for a quoted
