@@ -177,7 +177,7 @@ def test_settlement_refuses_until_the_failed_projection_is_corrected(tmp_path):
 
     class Observing(_ResumeProjectionFailingLedger):  # type: ignore[misc]
         def record_outcome(self, key, outcome, *, run_id):  # type: ignore[no-untyped-def]
-            if run_dir.joinpath(receipt_record.SETTLEMENT_BARRIER).exists():
+            if _sealed.is_file(run_dir / receipt_record.SETTLEMENT_BARRIER):
                 report = RunReport.model_validate_json(
                     _sealed.read_text(run_dir / "report.json")
                 )
@@ -218,7 +218,7 @@ def test_settlement_refuses_until_the_failed_projection_is_corrected(tmp_path):
     assert all(outcome != "FAILED" for _, outcome in seen)
     # Once the corrected FAILED report is published and bound, it settles.
     assert resumed.execution_outcome == "FAILED"
-    assert not run_dir.joinpath(receipt_record.SETTLEMENT_BARRIER).exists()
+    assert not _sealed.is_file(run_dir / receipt_record.SETTLEMENT_BARRIER)
     assert receipt_record.settled_pause(run_dir) is None
     assert CheckpointStore(run_dir).read_pending() is None
     persisted = RunReport.model_validate_json(

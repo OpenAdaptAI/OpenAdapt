@@ -61,7 +61,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Callable, Final, Iterator, Literal, Optional
 
 from openadapt_flow import crypto
-from openadapt_flow.private_file import _create_private
+from openadapt_flow.private_file import _create_private, open_binary
 from openadapt_flow.private_file import read_regular_file as _read_entry
 from openadapt_flow.sealed_maintenance import MaintenanceError, mutation_lock
 
@@ -486,7 +486,9 @@ def _atomic_write(path: Path, data: bytes, *, dir_fd: Optional[int] = None) -> N
         staged = f".{path.name}.{secrets.token_hex(6)}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with os.fdopen(os.open(staged, flags, 0o666, dir_fd=dir_fd), "wb") as fh:
+            with os.fdopen(
+                open_binary(staged, flags, 0o666, dir_fd=dir_fd), "wb"
+            ) as fh:
                 fh.write(data)
             os.replace(staged, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         finally:
@@ -565,7 +567,7 @@ def _disk_files_at(root_fd: int) -> list[str]:
                 raise SealedSetError(f"sealed set contains a non-file entry: {rel}")
             if stat.S_ISDIR(found.st_mode):
                 try:
-                    sub = os.open(name, flags, dir_fd=fd)
+                    sub = open_binary(name, flags, dir_fd=fd)
                 except OSError as exc:
                     raise SealedSetError(
                         f"sealed set has an unreadable directory: {exc}"
@@ -636,6 +638,7 @@ def _recover_leftovers(
     indexed: Optional[dict[str, dict[str, str]]],
     present: list[str],
     root_fd: Optional[int] = None,
+    key: Optional[Any] = None,
 ) -> None:
     """Finish what an interrupted write left in ``root``, under its mutation
     lock: a staging file is removed (nothing names it); a spare the
@@ -644,9 +647,14 @@ def _recover_leftovers(
     that file; one the file beside it already supersedes (cut off after) is
     removed. A new-entry marker whose file the index does not name (a first
     insertion cut off before the index) is removed with that file; one the
-    index names is removed alone. A spare neither matches, or with no
-    indexed file beside it (an unfinished set has no index), refuses
-    (:class:`SealedSetError`), as does a directory that can't be changed.
+    index names is removed alone. In an unfinished set (no index, so no
+    commit was ever published) a spare that is a file of the set, one that
+    authenticates under its ``key`` at its own path or a structural file,
+    is the file its commit replaced and is renamed back. A spare none of
+    these, refuses (:class:`SealedSetError`), as does a directory that
+    can't be changed. A prior header kept beside the header
+    (:data:`_HEADER_SPARE`) is never a payload spare: it is left to
+    :func:`_recover_interrupted`.
     With ``root_fd`` (an open handle on ``root``) every name is looked at,
     read, renamed and removed in that directory alone, never by a path: a
     directory put at ``root``'s name meanwhile (another writer's, its live
@@ -666,7 +674,7 @@ def _recover_leftovers(
                 os.unlink(at(rel), dir_fd=root_fd)
                 continue
             spare = _SPARE.fullmatch(name)
-            if spare is None:
+            if spare is None or (not head and _HEADER_SPARE.fullmatch(name)):
                 continue
             target = f"{head}/{spare.group(1)}" if head else spare.group(1)
             entry = by_physical.get(target)
@@ -696,6 +704,11 @@ def _recover_leftovers(
                 with suppress(FileNotFoundError):
                     os.unlink(live, dir_fd=root_fd)
                 os.unlink(at(rel), dir_fd=root_fd)
+                continue
+            if indexed is None and _prior_unindexed(key, target, kept):
+                # Unfinished: the commit that kept it never published an
+                # index, so the file it replaced is put back.
+                os.replace(at(rel), live, src_dir_fd=root_fd, dst_dir_fd=root_fd)
                 continue
             raise SealedSetError(
                 f"{root} holds {rel}, left by an interrupted write, that its "
@@ -749,6 +762,93 @@ def _restore_header_spare(
             f"can't be put back: {exc}"
         ) from exc
     return True
+
+
+def _prior_unindexed(key: Optional[Any], physical: str, kept: bytes) -> bool:
+    """Whether ``kept`` may be the run file ``physical`` of an unfinished
+    set: its own ciphertext at that path, or a structural file."""
+    if _own_sealed(key, physical, kept) is not None:
+        return True
+    try:
+        entry = classify("run", _check_rel(physical))
+    except SealedSetError:
+        return False
+    return entry is not None and entry.classification in ("structural", "export")
+
+
+def _committed_whole(
+    root: Path, root_fd: Optional[int], passphrase: Callable[[str], Optional[str]]
+) -> bool:
+    """Whether the header on disk holds an index that authenticates and
+    whose sealed files are all at their paths, holding the bytes it
+    records: a commit cut off once its index was on disk, which stands."""
+
+    def at(rel: str) -> Path:
+        return Path(rel) if root_fd is not None else root / rel
+
+    try:
+        header = parse_header_bytes(_read_entry(at(HEADER), dir_fd=root_fd))
+        if not isinstance(header.get("index"), str):
+            return False
+        set_key = _derive(header, passphrase(str(header["kind"])))
+        files = _open_index(root, header, set_key)
+        for rel, entry in files.items():
+            if entry["codec"] != "set":
+                continue
+            raw = _read_entry(at(_physical(rel, "set")), dir_fd=root_fd)
+            if _sha256(raw) != entry["sha256"]:
+                return False
+    except (OSError, ValueError, KeyError, SealedSetError, crypto.CryptoError):
+        return False
+    return True
+
+
+def _recover_interrupted(
+    root: Path,
+    present: list[str],
+    root_fd: Optional[int],
+    passphrase: Callable[[str], Optional[str]],
+) -> None:
+    """Finish an interrupted commit in ``root`` as one step, under its
+    mutation lock, for every opener (:meth:`SealedSet.open` and a writer
+    resumed on an unfinished set alike). A prior header kept beside the
+    header is removed when the header on disk already holds a whole index
+    (:func:`_committed_whole`): the commit was published, and stands.
+    Otherwise it is put back (:func:`_restore_header_spare`). Then every
+    payload spare, marker and staging file is recovered against the
+    header now on disk (:func:`_recover_leftovers`): against its index, or,
+    in a set never finalized, against the set's key. ``passphrase`` gives
+    the key for a set's kind. Nothing an interrupted write left survives,
+    or this refuses (:class:`SealedSetError`)."""
+    spares = [rel for rel in present if _HEADER_SPARE.fullmatch(rel)]
+    if len(spares) == 1 and _committed_whole(root, root_fd, passphrase):
+        name = spares[0] if root_fd is not None else os.fspath(root / spares[0])
+        try:
+            os.unlink(name, dir_fd=root_fd)
+        except OSError as exc:
+            raise SealedSetError(
+                f"{root} holds a prior header a finished commit left, and it "
+                f"can't be removed: {exc}"
+            ) from exc
+    else:
+        _restore_header_spare(root, present, root_fd)
+    present = _disk_files(root, root_fd)
+    if not any(_leftover(rel) for rel in present):
+        return
+    try:
+        raw = _read_entry(
+            Path(HEADER) if root_fd is not None else root / HEADER, dir_fd=root_fd
+        )
+    except OSError as exc:
+        raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
+    header = parse_header_bytes(raw)
+    set_key = _derive(header, passphrase(str(header["kind"])))
+    indexed = (
+        _open_index(root, header, set_key)
+        if isinstance(header.get("index"), str)
+        else None
+    )
+    _recover_leftovers(root, indexed, present, root_fd, set_key)
 
 
 def _keep_spare(original: Path, spare: Path, dir_fd: Optional[int] = None) -> None:
@@ -862,7 +962,7 @@ def _pinned_root(
         return
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        handle = os.open(root, flags)
+        handle = open_binary(root, flags)
     except OSError as exc:
         raise SealedSetReplaced(f"{root} is gone: {exc}") from exc
     try:
@@ -942,7 +1042,7 @@ def _pinned_payload(
                     if parent_identity is None:
                         with suppress(FileExistsError):
                             os.mkdir(part, 0o777, dir_fd=current)
-                    current = os.open(part, flags, dir_fd=current)
+                    current = open_binary(part, flags, dir_fd=current)
                 except OSError as exc:
                     raise SealedSetReplaced(
                         f"{directory} is no longer a directory of {root}: {exc}"
@@ -1388,10 +1488,11 @@ class SealedSet:
         locked: bool = False,
         root_fd: Optional[int] = None,
     ) -> "SealedSet":
-        """Open and verify ``root``. A prior header a commit left beside the
-        header is put back first (:func:`_restore_header_spare`), then a
-        spare or staging file an interrupted write left is recovered
-        (:func:`_recover_leftovers`), under the set's mutation lock (taken
+        """Open and verify ``root``. What an interrupted commit left (a
+        prior header kept beside the header, a spare, marker or staging
+        file) is first recovered in one step (:func:`_recover_interrupted`),
+        before the set is checked to be finalized, under the set's mutation
+        lock (taken
         here only then, and never when the caller holds it, ``locked``),
         and the set is opened again. With ``root_fd`` (an open handle on
         ``root`` the caller pinned) the header is read, the files listed
@@ -1405,11 +1506,18 @@ class SealedSet:
         except OSError as exc:
             raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
         present = _disk_files(base, root_fd)
-        leftovers = any(_leftover(rel) for rel in present)
-        if leftovers and not locked:
-            with mutation_lock(base):
-                return cls.open(root, key, expect=expect, locked=True, root_fd=root_fd)
-        if leftovers and _restore_header_spare(base, present, root_fd):
+        if any(_leftover(rel) for rel in present):
+            if not locked:
+                with mutation_lock(base):
+                    return cls.open(
+                        root, key, expect=expect, locked=True, root_fd=root_fd
+                    )
+            _recover_interrupted(
+                base,
+                present,
+                root_fd,
+                lambda kind: _require_passphrase(base, kind, key),
+            )
             return cls.open(root, key, expect=expect, locked=True, root_fd=root_fd)
         header = parse_header_bytes(raw)
         kind: Kind = header["kind"]  # type: ignore[assignment]
@@ -1418,12 +1526,9 @@ class SealedSet:
         passphrase = _require_passphrase(base, kind, key)
         set_key = _derive(header, passphrase)
         indexed = _open_index(base, header, set_key)
-        if leftovers:
-            _recover_leftovers(base, indexed, present, root_fd)
-            present = _disk_files(base, root_fd)
         files = indexed
         if kind == "run":
-            files = _reconcile_run_files(base, indexed, present, root_fd)
+            files = _reconcile_run_files(base, indexed, present, root_fd, set_key)
         expected = sorted(_physical(rel, e["codec"]) for rel, e in files.items())  # type: ignore[arg-type]
         if present != expected:
             added = sorted(set(present) - set(expected))
@@ -1509,18 +1614,35 @@ def _adoptable(kind: str, rel: str, raw: bytes) -> Optional[Codec]:
     return None
 
 
+def _own_sealed(key: Optional[Any], physical: str, raw: bytes) -> Optional[str]:
+    """The run file ``physical`` is, when its bytes authenticate under the
+    run's own ``key`` at that file's path; None otherwise."""
+    if key is None or not physical.endswith(SEALED_SUFFIX) or _leftover(physical):
+        return None
+    rel = physical.removesuffix(SEALED_SUFFIX)
+    try:
+        key.open(raw, aad=_file_aad("run", _check_rel(rel)))
+    except (crypto.CryptoError, SealedSetError, ValueError):
+        return None
+    return rel
+
+
 def _reconcile_run_files(
     root: Path,
     files: dict[str, dict[str, str]],
     present: list[str],
     root_fd: Optional[int] = None,
+    key: Optional[Any] = None,
 ) -> dict[str, dict[str, str]]:
     """A run directory keeps changing after its index was sealed: the durable
     store adds, replaces and removes its own encrypted checkpoints, approvals
     and locks between legs of a run. Accept exactly those changes; any file
     the run's own writer sealed must still be present, and any other new file
-    must be ciphertext or a structural lock, never plaintext. With
-    ``root_fd`` each file is read through that open handle on ``root``."""
+    must be ciphertext or a structural lock, never plaintext. A new file
+    that authenticates under the run's own ``key`` at its own path is one a
+    leg cut off before finalizing sealed: it is that file of the run, never
+    another store's ciphertext under its physical name. With ``root_fd``
+    each file is read through that open handle on ``root``."""
 
     def at(rel: str) -> Path:
         return Path(rel) if root_fd is not None else root / rel
@@ -1538,6 +1660,10 @@ def _reconcile_run_files(
         if rel in sealed_physical:
             continue
         raw = _read_entry(at(rel), dir_fd=root_fd)
+        own = _own_sealed(key, rel, raw)
+        if own is not None and own not in out:
+            out[own] = {"codec": "set", "sha256": _sha256(raw)}
+            continue
         codec = _adoptable("run", rel, raw)
         if codec is None:
             raise SealedSetError(
@@ -1762,7 +1888,7 @@ class SealedSetWriter:
             sealed = _is_at(HEADER, root_fd, stat.S_ISREG, follow=True)
         if not sealed:
             return False
-        if self._resume_unfinished(root_fd):
+        if self._resume_unfinished(root_fd, passphrase):
             return True
         opened = SealedSet.open(
             self.root, passphrase, expect=self.kind, locked=True, root_fd=root_fd
@@ -1777,7 +1903,9 @@ class SealedSetWriter:
             self._hashes[rel] = entry["sha256"]
         return True
 
-    def _resume_unfinished(self, root_fd: Optional[int] = None) -> bool:
+    def _resume_unfinished(
+        self, root_fd: Optional[int] = None, passphrase: Optional[str] = None
+    ) -> bool:
         """Reopen a version 3 run whose writer stopped before finalizing it
         (a leg cut off mid-run: a crash, or a process killed during an
         unknown delivery), so a durable resume can carry it on. The header is
@@ -1785,12 +1913,24 @@ class SealedSetWriter:
         if it authenticates under this set's key at its own path; a
         structural file the inventory names and another store's ciphertext
         are adopted as on open. Anything else refuses. False for a finalized
-        set (the ordinary path) or any other kind. With ``root_fd`` every
-        file is read, and every leftover recovered, through it alone."""
+        set (the ordinary path) or any other kind. What an interrupted
+        commit left is recovered first, as on open
+        (:func:`_recover_interrupted`): a commit whose index is whole stands
+        (and the set is finalized), any other is undone. With ``root_fd``
+        every file is read, and every leftover recovered, through it
+        alone."""
 
         def at(rel: str) -> Path:
             return Path(rel) if root_fd is not None else self.root / rel
 
+        present = _disk_files(self.root, root_fd)
+        if any(_leftover(rel) for rel in present):
+            _recover_interrupted(
+                self.root,
+                present,
+                root_fd,
+                lambda kind: _require_passphrase(self.root, kind, passphrase),
+            )
         try:
             raw_header = _read_entry(at(HEADER), dir_fd=root_fd)
         except OSError as exc:
@@ -1806,9 +1946,6 @@ class SealedSetWriter:
         key = _open_v3(header)
         files: dict[str, Codec] = {}
         hashes: dict[str, str] = {}
-        present = _disk_files(self.root, root_fd)
-        if any(_leftover(rel) for rel in present):
-            _recover_leftovers(self.root, None, present, root_fd)
         for physical in _disk_files(self.root, root_fd):
             raw = _read_entry(at(physical), dir_fd=root_fd)
             if physical.endswith(SEALED_SUFFIX) and raw.startswith(
@@ -3026,7 +3163,7 @@ def _replace_header(root: Path, header: dict[str, object]) -> None:
         if os.path.lexists(tmp):
             os.unlink(tmp)
     if os.name == "posix":
-        fd = os.open(root, os.O_RDONLY)
+        fd = open_binary(root, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:

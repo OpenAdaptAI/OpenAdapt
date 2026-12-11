@@ -74,3 +74,15 @@ regexTarget = "secret"
 regexes = [
   '''^0123456789abcdef0123456789abcdef$''',
 ]
+
+# "key: Ed25519PrivateKey" is a Python type annotation in Flow's signing-key
+# code (the cryptography class name), never a key value; and
+# "synthetic-r62-recording-key" is a made-up test recording key. Only these
+# exact values are allowed.
+[[allowlists]]
+description = "The Ed25519PrivateKey type name and one synthetic test recording key in Flow"
+regexTarget = "secret"
+regexes = [
+  '''^Ed25519PrivateKey$''',
+  '''^synthetic-r62-recording-key$''',
+]

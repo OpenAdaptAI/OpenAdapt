@@ -525,7 +525,9 @@ def test_a_bound_first_approval_writes_approval_and_history(tmp_path):
         store.write_approval(approval)  # an exact retry is accepted
     reopened = CheckpointStore(run)
     assert reopened.read_approval() == approval
-    assert (run / APPROVAL_HISTORY_DIRNAME / f"{'ab' * 32}.json").is_file()
+    # The history record is the store's own: ``.enc`` under the at-rest key.
+    history = run / APPROVAL_HISTORY_DIRNAME / f"{'ab' * 32}.json"
+    assert ApprovalRecord.model_validate(reopened._read_json(history)) == approval
 
 
 def test_a_bound_read_under_an_absent_directory_is_none(tmp_path):

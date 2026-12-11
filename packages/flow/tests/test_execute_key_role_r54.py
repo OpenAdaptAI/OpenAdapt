@@ -582,6 +582,8 @@ def test_the_attached_report_is_staged_owner_only(tmp_path, monkeypatch):
 
     def opened(path, flags, mode=None, *, dir_fd=None):  # type: ignore[no-untyped-def]
         fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if not flags & os.O_CREAT:
+            return fd  # a read of a file made before: not its creation
         found = os.fstat(fd)
         created[os.path.basename(os.fspath(path))] = (
             stat.S_IMODE(found.st_mode),

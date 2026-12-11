@@ -38,6 +38,7 @@ from pydantic import (
     model_validator,
 )
 
+from openadapt_flow.binary_open import open_binary
 from openadapt_flow.reward import REWARD_NOTICE
 from openadapt_flow.runtime.effects.effect import Effect
 
@@ -690,7 +691,7 @@ def _synthetic_marker_present(marker: Path) -> bool:
         raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
     try:
         # Non-blocking, so a FIFO put there is refused, never waited on.
-        fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = open_binary(marker, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as exc:
         raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
     try:

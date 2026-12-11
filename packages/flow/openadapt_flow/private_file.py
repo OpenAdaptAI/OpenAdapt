@@ -10,30 +10,7 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-
-def open_binary(
-    path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-    flags: int,
-    mode: int | None = None,
-    *,
-    dir_fd: int | None = None,
-) -> int:
-    """Open a raw-byte descriptor without CRT newline or Ctrl-Z translation.
-
-    Callers retain their creation, no-follow, inheritance and permission policy.
-    Python's ``os.read`` and ``os.write`` otherwise use text-mode descriptors on
-    Windows, even when their input and output are bytes.
-    """
-    if flags & getattr(os, "O_TEXT", 0):
-        raise ValueError("raw-byte descriptors cannot use text mode")
-    flags |= getattr(os, "O_BINARY", 0)
-    if dir_fd is None:
-        return os.open(path, flags) if mode is None else os.open(path, flags, mode)
-    return (
-        os.open(path, flags, dir_fd=dir_fd)
-        if mode is None
-        else os.open(path, flags, mode, dir_fd=dir_fd)
-    )
+from openadapt_flow.binary_open import open_binary
 
 
 class PrivateFileAclError(ValueError):
@@ -129,9 +106,9 @@ def read_regular_file_with_stat(
     # first, and the file opened must be the one looked at.
     seen = _regular_entry(path) if nofollow is None else None
     if dir_fd is not None and nofollow is not None:
-        fd = os.open(path, flags | nofollow, dir_fd=dir_fd)
+        fd = open_binary(path, flags | nofollow, dir_fd=dir_fd)
     else:
-        fd = os.open(path, flags | (nofollow or 0))
+        fd = open_binary(path, flags | (nofollow or 0))
     try:
         found = os.fstat(fd)
         if not stat.S_ISREG(found.st_mode) or (
@@ -434,17 +411,35 @@ def reopen_sharing_read_windows(descriptor: int, path: str, *, write: bool) -> i
     volume and file index): a file put at ``path`` in between is never
     taken for it. Windows can't narrow an open handle's sharing, and an
     open sharing read alone fails while another handle on the file writes
-    or shares less, so the first handle is closed first."""
+    or shares less, so the first handle is closed first. The file must
+    hold, once reopened, the very bytes read through ``descriptor`` before
+    it was closed: one rewritten in place in between is refused too. The
+    handle given is at offset 0."""
     before = os.fstat(descriptor)
-    os.close(descriptor)
+    try:
+        held = _read_from_start(descriptor)
+    finally:
+        os.close(descriptor)
     again = open_existing_windows(path, write=write)
     try:
         if not os.path.samestat(os.fstat(again), before):
             raise PrivateFileError(errno.EACCES, f"{path}: replaced while reopened")
+        if _read_from_start(again) != held:
+            raise PrivateFileError(errno.EACCES, f"{path}: rewritten while reopened")
+        os.lseek(again, 0, os.SEEK_SET)
     except BaseException:
         os.close(again)
         raise
     return again
+
+
+def _read_from_start(descriptor: int) -> bytes:
+    """Every byte of the file open as ``descriptor``, from its start."""
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks = []
+    while chunk := os.read(descriptor, 1 << 20):
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @contextlib.contextmanager
@@ -801,7 +796,7 @@ def _fsync_directory(directory: Path, dir_fd: int | None) -> None:
             os.fsync(dir_fd)
         return
     try:
-        handle = os.open(directory, os.O_RDONLY)
+        handle = open_binary(directory, os.O_RDONLY)
     except OSError:
         return
     try:

@@ -42,6 +42,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from openadapt_flow.private_file import _read_from_start
+
 DEFAULT_CLOUD_URL = "https://app.openadapt.ai"
 RECEIPT_SCHEMA = "openadapt.execute-evidence-receipt/v1"
 SEAL_SIGNATURE_SCHEMA = "openadapt.seal-signature/v1"
@@ -523,15 +525,6 @@ def _keep_plaintext(path: Path, data: bytes, *, first: bool) -> _Kept:
         return _kept(path, data)
     finally:
         os.close(descriptor)
-
-
-def _read_from_start(descriptor: int) -> bytes:
-    """Every byte of the file open as ``descriptor``, from its start."""
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    chunks = []
-    while chunk := os.read(descriptor, 1 << 20):
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 def _owner_only(path: Path, descriptor: int, found: os.stat_result) -> None:

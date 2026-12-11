@@ -587,7 +587,7 @@ class CheckpointStore:
                         os.mkdir(part, 0o700, dir_fd=handle)
                     except FileExistsError:
                         pass
-                handle = os.open(part, flags, dir_fd=handle)
+                handle = open_binary(part, flags, dir_fd=handle)
                 opened.append(handle)
             yield handle
         finally:

@@ -28,6 +28,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from openadapt_flow.binary_open import open_binary
+
 _KEY_NAME = "ed25519.pem"
 #: Subdirectory of a worker's data dir that holds its demo key: the key that
 #: signs results about the bundled synthetic demo app, never the worker's key.
@@ -164,7 +166,7 @@ def _write_new(path: Path, data: bytes, *, mode: int) -> None:
     """Write ``data`` to a new file created with ``mode`` (never wider under
     the umask), so it is not readable by others even for a moment."""
     path.unlink(missing_ok=True)  # a temp a crashed caller left behind
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    fd = open_binary(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
         handle.flush()
@@ -433,7 +435,7 @@ def _open_pinned_dir(path: Path) -> int:
     a link or junction itself, never its target."""
     if sys.platform != "win32":
         flags = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        return os.open(path, os.O_RDONLY | flags)
+        return open_binary(path, os.O_RDONLY | flags)
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -538,7 +540,7 @@ class _Lock:
             finally:
                 pin.close()
             return
-        fd = os.open(
+        fd = open_binary(
             self.name,
             os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=self.dir_fd,
@@ -617,7 +619,7 @@ class _Lock:
             return op(name, self.held_fd)
         if self.dir_fd is None:
             return op(self.path / name, None)
-        fd = os.open(
+        fd = open_binary(
             self.name,
             os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=self.dir_fd,
@@ -634,7 +636,9 @@ class _Lock:
 
     def touch(self, name: str) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        self._inside(lambda p, fd: os.close(os.open(p, flags, 0o600, dir_fd=fd)), name)
+        self._inside(
+            lambda p, fd: os.close(open_binary(p, flags, 0o600, dir_fd=fd)), name
+        )
 
     def unlink(self, name: str) -> None:
         self._inside(lambda p, fd: os.unlink(p, dir_fd=fd), name)
@@ -1189,7 +1193,7 @@ def _read_regular(
     :class:`NotRegularFile` at once, a symlink there raises ``OSError``, and
     ``check_stat`` sees the ``fstat`` and ``check_mode`` the mode before the
     first byte is read."""
-    fd = os.open(path, _READ_FLAGS, dir_fd=dir_fd)
+    fd = open_binary(path, _READ_FLAGS, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         mode = st.st_mode
@@ -1233,11 +1237,11 @@ def _open_dir(name: str | Path, *, dir_fd: int | None = None) -> int:
     but not listed (mode 0100) is opened search-only where the OS can."""
     flags = os.O_DIRECTORY
     try:
-        return os.open(name, os.O_RDONLY | flags, dir_fd=dir_fd)
+        return open_binary(name, os.O_RDONLY | flags, dir_fd=dir_fd)
     except PermissionError:
         if not _SEARCH_FLAG:
             raise
-        return os.open(name, _SEARCH_FLAG | flags, dir_fd=dir_fd)
+        return open_binary(name, _SEARCH_FLAG | flags, dir_fd=dir_fd)
 
 
 def _close_all(fds: Iterable[int]) -> None:
@@ -1528,14 +1532,14 @@ def _open_lock_file(directory: Path, dir_fd: int | None) -> BinaryIO:
         flags |= getattr(os, "O_NOFOLLOW", 0)
         for _ in range(1000):
             try:
-                return os.open(name, flags, 0o666, dir_fd=dir_fd)
+                return open_binary(name, flags, 0o666, dir_fd=dir_fd)
             except FileNotFoundError:
                 # Darwin's openat may report ENOENT while another process
                 # creates the same name; the held directory is still there
                 # (it has a link), so the lock file is opened again.
                 if os.fstat(dir_fd).st_nlink == 0:
                     raise
-        return os.open(name, flags, 0o666, dir_fd=dir_fd)
+        return open_binary(name, flags, 0o666, dir_fd=dir_fd)
 
     return open(_LOCK_NAME, "a+b", opener=opener)
 
@@ -1951,7 +1955,7 @@ def _write_new_at(name: str, data: bytes, *, mode: int, dir_fd: int) -> None:
     with contextlib.suppress(FileNotFoundError):
         os.unlink(name, dir_fd=dir_fd)  # a temp a crashed caller left behind
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    fd = open_binary(name, flags, 0o600, dir_fd=dir_fd)
     try:
         os.fchmod(fd, mode)
         view = memoryview(data)
