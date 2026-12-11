@@ -415,8 +415,8 @@ def reopen_sharing_read_windows(descriptor: int, path: str, *, write: bool) -> i
     hold, once reopened, the very bytes read through ``descriptor`` before
     it was closed: one rewritten in place in between is refused too. The
     handle given is at offset 0."""
-    before = os.fstat(descriptor)
     try:
+        before = os.fstat(descriptor)
         held = _read_from_start(descriptor)
     finally:
         os.close(descriptor)
