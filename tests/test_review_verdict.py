@@ -1,8 +1,8 @@
 """Tests for the required ``review-verdict`` check (scripts/ci/review_verdict.py).
 
 The comment bodies in ``fixtures/review_verdict/real_comments.json`` are real
-Grok, Codex, Claude and Gemini comments copied from #2756, #2769, #2411 and
-#2440. The merge-from-main and merge-queue tests build real git repositories.
+Grok, Codex, Claude and Gemini comments copied from #2756, #2769, #2411,
+#2440 and #2832. The merge-from-main and merge-queue tests build real git repositories.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ H2756_APPROVED = "009f73ddc4665b2851c534aaa785f9a039c8a891"
 H2756_RC_AFTER = "ab11b31ecbbe3c3a9d87f3b6e031a6d31ae1fd63"
 H2769 = "53549f357c4af8f6d16a1e1b0b06ccd31f65c5a9"
 H2411 = "9eb34524eceeba16e7ccd6c1ac9e7fc27774ac6e"
+H2832 = "93a9fe9a203017eb3b39b8117e5feda94c17437d"
 OTHER = "f" * 40
 
 
@@ -158,13 +159,40 @@ def test_every_area_of_the_old_gate_is_still_present() -> None:
     } <= ids
 
 
+def test_workflows_that_write_or_feed_a_required_check_are_protected() -> None:
+    # ci-workflows lists workflows one by one. A new workflow that writes with
+    # a token, reads a secret, or is called by a protected workflow must be
+    # added there; read-only test and benchmark workflows may stay out.
+    workflows = sorted((rv.ROOT / ".github" / "workflows").glob("*.yml"))
+    protected = {
+        w.name
+        for w in workflows
+        if rv.protected_matches([f".github/workflows/{w.name}"], PATTERNS)
+    }
+    called = {
+        name
+        for w in workflows
+        if w.name in protected
+        for name in re.findall(
+            r"uses:\s*\./\.github/workflows/([\w.-]+\.yml)", w.read_text()
+        )
+    }
+    risky = {
+        w.name
+        for w in workflows
+        if re.search(r":\s*write\b|\bsecrets\.|pull_request_target", w.read_text())
+    }
+    assert {"ci.yml", "packages.yml", "review-verdict.yml"} <= protected
+    assert (risky | called) - protected == set()
+
+
 # --- real comments -----------------------------------------------------------
 
 
 def test_no_review_fails() -> None:
     outcome = verdict(OTHER, [])
     assert not outcome.passed
-    assert "no Grok or Codex review" in outcome.description
+    assert "no recognized review" in outcome.description
 
 
 def test_real_request_changes_at_the_exact_head_fails() -> None:
@@ -211,11 +239,25 @@ def test_real_codex_approve_passes_and_a_gemini_note_is_ignored() -> None:
     assert outcome.description == f"APPROVE from Codex at {H2411[:8]}"
 
 
-def test_real_claude_and_gemini_reviews_neither_count_nor_mask() -> None:
+def test_real_claude_reviews_count() -> None:
     claude = real(2440)
     head = re.search(r"Reviewed-Head: ([0-9a-f]{40})", claude[1]["body"]).group(1)
-    assert not verdict(head, claude).passed
-    # A later From: Claude APPROVE doesn't hide Grok's open REQUEST CHANGES.
+    outcome = verdict(head, claude[:2])
+    assert outcome.passed, outcome
+    assert outcome.description == f"APPROVE from Claude at {head[:8]}"
+
+
+def test_real_gemini_approve_on_a_newer_head_unblocks_2832() -> None:
+    # Grok asked for changes on #2832 and then ran out of credits; Gemini
+    # approved the current head, which Grok's last review predates.
+    comments = real(2832)
+    outcome = verdict(H2832, comments)
+    assert outcome.passed, outcome
+    assert outcome.description == f"APPROVE from Gemini at {H2832[:8]}"
+
+
+def test_claude_and_gemini_approvals_at_the_same_head_do_not_clear_a_blocker() -> None:
+    # Another reviewer's APPROVE of the blocker's own head leaves it standing.
     masked = [
         *real(2769, H2769),
         comment(header("APPROVE", "Claude", H2769), at="2026-11-30T00:00:00Z"),
@@ -232,7 +274,7 @@ def test_a_review_body_from_an_unlisted_account_is_ignored() -> None:
         H2756_APPROVED, [comment(body, at="2026-11-30T00:00:00Z", login="mallory")]
     )
     assert not outcome.passed
-    assert "no Grok or Codex review" in outcome.description
+    assert "no recognized review" in outcome.description
 
 
 # --- strict parsing ----------------------------------------------------------
@@ -276,7 +318,7 @@ def test_a_header_in_fenced_code_is_not_a_review() -> None:
     body = "Notes.\n\n```\n" + header("APPROVE", "Grok", OTHER) + "\n```\n"
     outcome = verdict(OTHER, [comment(body, at="2026-11-30T00:00:00Z")])
     assert not outcome.passed
-    assert "no Grok or Codex review" in outcome.description
+    assert "no recognized review" in outcome.description
 
 
 @pytest.mark.parametrize(
@@ -378,11 +420,45 @@ def test_another_reviewers_approve_does_not_clear_a_blocker_at_this_head() -> No
     ]
     outcome = verdict(OTHER, comments)
     assert not outcome.passed
-    assert "Grok has not approved this head" in outcome.description
+    assert "neither Grok nor another reviewer" in outcome.description
     comments.append(
         comment(header("APPROVE", "Grok", OTHER), at="2026-11-29T12:00:00Z", cid=3)
     )
     assert verdict(OTHER, comments).passed
+
+
+def test_another_reviewers_approve_at_a_newer_head_clears_a_blocker() -> None:
+    # Merges from main only, so Grok's blocker still covers the head; Codex
+    # approving the newer SHA clears it all the same (#2832).
+    older = "e" * 40
+
+    def equivalent(reviewed: str) -> tuple[str, str]:
+        if reviewed == OTHER:
+            return rv.SAME, "same"
+        return rv.EQUIVALENT, "clean merges from main"
+
+    blocker = comment(
+        header("REQUEST CHANGES", "Grok", older), at="2026-11-29T10:00:00Z", cid=1
+    )
+    codex = comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T11:00:00Z", cid=2)
+    assert verdict(OTHER, [blocker, codex], currency=equivalent).passed
+    # An approval posted before the blocker clears nothing.
+    early = comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T09:00:00Z", cid=3)
+    assert not verdict(OTHER, [early, blocker], currency=equivalent).passed
+
+
+def test_a_note_without_a_verdict_heading_is_not_a_blocker() -> None:
+    note = comment(
+        f"From: Gemini\nReviewed-Head: {OTHER}\n\nCI-only fix.",
+        at="2026-11-29T10:00:00Z",
+        cid=1,
+    )
+    codex = comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T11:00:00Z", cid=2)
+    assert verdict(OTHER, [note, codex]).passed
+    # Newest, it still can't approve.
+    assert not verdict(
+        OTHER, [codex, {**note, "created_at": "2026-11-29T12:00:00Z"}]
+    ).passed
 
 
 def test_a_blocker_on_a_replaced_head_does_not_stand() -> None:
@@ -397,7 +473,7 @@ def test_a_blocker_on_a_replaced_head_does_not_stand() -> None:
     assert verdict(OTHER, comments).passed
 
 
-def test_when_git_cannot_decide_an_approve_fails_and_a_blocker_stands() -> None:
+def test_when_git_cannot_decide_an_approve_fails_and_a_newer_head_decides() -> None:
     def unknown(reviewed: str) -> tuple[str, str]:
         if reviewed == OTHER:
             return rv.SAME, "same"
@@ -415,7 +491,62 @@ def test_when_git_cannot_decide_an_approve_fails_and_a_blocker_stands() -> None:
         ),
         comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T11:00:00Z", cid=2),
     ]
-    assert not verdict(OTHER, blocker_old, currency=unknown).passed
+    # Codex approved a newer SHA than Grok's blocker named, which clears it
+    # whether or not that blocker still covers the head.
+    assert verdict(OTHER, blocker_old, currency=unknown).passed
+    # Without a later approval, the newest review is still the blocker.
+    assert not verdict(OTHER, blocker_old[:1], currency=unknown).passed
+
+
+# --- author vendor -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "vendor"),
+    [
+        ("Summary.\n\nAuthor-Vendor: Claude\n", "claude"),
+        ("author-vendor:  **Codex** (session 4)", "codex"),
+        ("No line here.", None),
+        (None, None),
+        ("```\nAuthor-Vendor: Claude\n```", None),
+        ("<!-- Author-Vendor: Claude -->", None),
+        ("Author-Vendor: Claude\nAuthor-Vendor: Grok", None),
+    ],
+)
+def test_author_vendor_is_read_from_visible_body_lines(
+    body: str | None, vendor: str | None
+) -> None:
+    assert rv.author_vendor(body) == vendor
+
+
+def test_the_author_vendor_cannot_review_its_own_pull_request() -> None:
+    own = [comment(header("APPROVE", "Claude", OTHER), at="2026-11-29T10:00:00Z")]
+    assert verdict(OTHER, own).passed  # no Author-Vendor: line, not checked
+    outcome = rv.evaluate(
+        head=OTHER,
+        files=PROTECTED,
+        files_complete=True,
+        comments=own,
+        reviews=[],
+        config=CONFIG,
+        patterns=PATTERNS,
+        currency=only_same(OTHER),
+        vendor="claude",
+    )
+    assert not outcome.passed
+    assert "independent of claude" in outcome.description
+    codex = comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T11:00:00Z", cid=2)
+    assert rv.evaluate(
+        head=OTHER,
+        files=PROTECTED,
+        files_complete=True,
+        comments=[*own, codex],
+        reviews=[],
+        config=CONFIG,
+        patterns=PATTERNS,
+        currency=only_same(OTHER),
+        vendor="claude",
+    ).passed
 
 
 # --- configuration -----------------------------------------------------------
@@ -488,6 +619,10 @@ def test_founder_pull_request_review_bodies_are_parsed_like_comments() -> None:
         {"authors": [{"login": "abrichr", "reviewers": ["Grok"], "admin": True}]},
         {"schema_version": 2},
         {"extra": 1},
+        {"max_review_rounds": 0},
+        {"max_review_rounds": "2"},
+        {"max_review_rounds": True},
+        {"note": 3},
     ],
 )
 def test_bad_config_is_refused(changes: dict[str, Any]) -> None:
@@ -495,9 +630,10 @@ def test_bad_config_is_refused(changes: dict[str, Any]) -> None:
         rv.load_config(_config(**changes))
 
 
-def test_shipped_config_lists_only_the_founder_relay_today() -> None:
+def test_shipped_config_lists_the_founder_relay_for_all_four_vendors() -> None:
     assert set(CONFIG.authors) == {"abrichr"}
-    assert CONFIG.authors["abrichr"].reviewers == ("Grok", "Codex")
+    assert CONFIG.authors["abrichr"].reviewers == ("Claude", "Codex", "Grok", "Gemini")
+    assert CONFIG.max_review_rounds == 2
     assert CONFIG.status_context == "review-verdict"
 
 
@@ -757,6 +893,27 @@ def test_run_on_a_pull_request_event_reads_live_comments() -> None:
     assert sha == H2769  # the live head, not the event payload's
     assert not outcome.passed
     assert report[0].startswith("#2769 at 53549f35: failure")
+
+
+def test_run_reads_the_author_vendor_from_the_pull_request_body() -> None:
+    own = [comment(header("APPROVE", "Claude", OTHER), at="2026-11-29T10:00:00Z")]
+    entry = _pull(7, OTHER, PROTECTED, own)
+    event = {"pull_request": {"number": 7, "head": {"sha": OTHER}}}
+    _, outcome, _ = rv.run(
+        event_name="pull_request",
+        event=event,
+        api=FakeGitHub({7: entry}),
+        git_factory=lambda refs: None,
+    )
+    assert outcome.passed
+    entry["pull"]["body"] = "Fixes things.\n\nAuthor-Vendor: Claude\n"
+    _, outcome, _ = rv.run(
+        event_name="pull_request",
+        event=event,
+        api=FakeGitHub({7: entry}),
+        git_factory=lambda refs: None,
+    )
+    assert not outcome.passed
 
 
 def test_run_on_a_comment_that_is_not_on_a_pull_request_does_nothing() -> None:

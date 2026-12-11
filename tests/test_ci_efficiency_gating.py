@@ -281,7 +281,8 @@ def test_every_at_rest_importer_selects_flow_at_rest(tmp_path: Path) -> None:
             },
             0,
         ),
-        # Code-changing PR: flow_at_rest=true but skipped -> gate FAILS
+        # Code-changing PR: flow_at_rest=true, but the full at-rest matrix is
+        # post-merge only, so its skip passes the gate
         (
             "pull_request",
             {
@@ -294,6 +295,24 @@ def test_every_at_rest_importer_selects_flow_at_rest(tmp_path: Path) -> None:
                 "flow-unit": "success",
                 "flow-critical": "success",
                 "flow-default-at-rest": "skipped",
+                "flow-onprem-offline": "skipped",
+                "flow-agent-frameworks": "skipped",
+            },
+            0,
+        ),
+        # ...but a PR whose at-rest job failed or was cancelled still fails
+        (
+            "pull_request",
+            {
+                "flow": "true",
+                "flow_at_rest": "true",
+                "flow_onprem": "false",
+                "flow_agent_frameworks": "false",
+            },
+            {
+                "flow-unit": "success",
+                "flow-critical": "success",
+                "flow-default-at-rest": "failure",
                 "flow-onprem-offline": "skipped",
                 "flow-agent-frameworks": "skipped",
             },
@@ -335,7 +354,7 @@ def test_every_at_rest_importer_selects_flow_at_rest(tmp_path: Path) -> None:
             },
             1,
         ),
-        # Merge queue skips flow-default-at-rest cleanly (pr_or_push_only) while running flow-unit
+        # Merge queue skips flow-default-at-rest cleanly (post-merge only) while running flow-unit
         (
             "merge_group",
             {
@@ -389,7 +408,7 @@ def test_every_at_rest_importer_selects_flow_at_rest(tmp_path: Path) -> None:
             },
             1,
         ),
-        # Scheduled nightly run skips flow-default-at-rest cleanly (not_in_nightly)
+        # The nightly run now requires flow-default-at-rest: a skip fails
         (
             "schedule",
             {
@@ -402,6 +421,23 @@ def test_every_at_rest_importer_selects_flow_at_rest(tmp_path: Path) -> None:
                 "flow-unit": "success",
                 "flow-critical": "success",
                 "flow-default-at-rest": "skipped",
+                "flow-onprem-offline": "success",
+                "flow-agent-frameworks": "success",
+            },
+            1,
+        ),
+        (
+            "schedule",
+            {
+                "flow": "true",
+                "flow_at_rest": "true",
+                "flow_onprem": "true",
+                "flow_agent_frameworks": "true",
+            },
+            {
+                "flow-unit": "success",
+                "flow-critical": "success",
+                "flow-default-at-rest": "success",
                 "flow-onprem-offline": "success",
                 "flow-agent-frameworks": "success",
             },
@@ -521,10 +557,35 @@ def test_fast_checks_classifier_selection(tmp_path: Path) -> None:
     )
 
 
+def test_full_at_rest_matrix_runs_after_merging_and_never_on_pull_requests() -> None:
+    """The 4-shard encrypted-at-rest matrix runs on push, schedule and
+    dispatch only; pull requests keep the core at-rest tests in flow-unit."""
+    jobs = _load("packages.yml")["jobs"]
+    at_rest = jobs["flow-default-at-rest"]
+    condition = at_rest["if"]
+    for event in ("push", "schedule", "workflow_dispatch"):
+        assert f"github.event_name == '{event}'" in condition, condition
+    for event in ("pull_request", "merge_group"):
+        assert f"'{event}'" not in condition, condition
+    select = next(
+        s for s in at_rest["steps"] if s.get("name") == "Select this shard's test files"
+    )
+    assert "-not -path 'tests/e2e/*'" in select["run"]
+    assert "schedule|workflow_dispatch" not in select["run"]
+    core = next(
+        s
+        for s in jobs["flow-unit"]["steps"]
+        if s.get("name")
+        == "Rollback, checkpoint and key tests under the default (encrypted) mode"
+    )
+    assert core["if"] == "matrix.shard == 1"
+    assert core["env"]["OPENADAPT_TEST_DEFAULT_AT_REST"] == "1"
+
+
 def test_flow_unit_gets_the_long_timeout_wherever_it_runs_the_full_suite() -> None:
-    """Merge-queue and main-push runs execute the 2-shard suite, which takes
-    up to ~42 minutes a shard; a 40-minute cap cancels them and ejects queue
-    groups. Only the 4-shard PR fast lane keeps 40 minutes."""
+    """Merge-queue and main-push runs execute the full `main` lane, and the
+    nightly tier adds coverage; a 40-minute cap could cancel them and eject
+    queue groups. Only the PR fast lane keeps 40 minutes."""
     jobs = _load("packages.yml")["jobs"]
     timeout = str(jobs["flow-unit"]["timeout-minutes"])
     for event in ("push", "merge_group", "schedule", "workflow_dispatch"):

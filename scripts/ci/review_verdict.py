@@ -1,7 +1,7 @@
 """The required ``review-verdict`` check: read the newest independent review.
 
-Grok and Codex review pull requests and post the result as a comment. This
-check reads that comment, so a pull request that changes a protected path
+Claude, Codex, Grok and Gemini review pull requests and post the result as a
+comment. This check reads that comment, so a pull request that changes a protected path
 cannot merge over an open REQUEST CHANGES, a stale approval or no review.
 
 What passes
@@ -20,7 +20,7 @@ head and say APPROVE. A review is recognized when all of these hold:
   ``From:`` line naming one of that author's reviewers, and the comment has a
   ``Reviewed-Head:`` line.
 
-The header Grok and Codex use today looks like this, sometimes with blank
+The header the reviewers use today looks like this, sometimes with blank
 lines between the three lines::
 
     ## Independent adversarial review: APPROVE
@@ -29,9 +29,9 @@ lines between the three lines::
 
 Text inside fenced code blocks is ignored. A header that is inside an HTML
 comment, quoted with ``>`` or below a line of prose can't approve: the
-comment counts as a malformed review, so it still blocks. Comments from
-other reviewers (``From: Claude``, ``From: Gemini``) are not recognized and
-never mask a recognized one.
+comment counts as a malformed review, so it still blocks. A ``From:`` name
+the author entry doesn't list is not recognized and never masks a recognized
+one.
 
 A recognized review fails closed when it is malformed. That covers no
 verdict heading, more than one heading, ``From:`` or ``Reviewed-Head:`` line,
@@ -41,11 +41,33 @@ than exactly ``APPROVE``, ``REQUEST CHANGES`` or ``BLOCK``, so a conditional
 
 "Newest" means the latest creation time; editing an old comment doesn't
 make it newer. One rule goes beyond the newest review: a REQUEST CHANGES,
-BLOCK or malformed review at the current head stands until the reviewer who
-posted it approves the current head. Another reviewer's later APPROVE
-doesn't clear it. #2769 merged over an unresolved REQUEST CHANGES for its
-exact head. To drop this rule, delete the loop marked "blocker stands" in
-``evaluate``.
+BLOCK or malformed review that still covers the current head stands until
+it is cleared. #2769 merged over an unresolved REQUEST CHANGES for its exact
+head. A later APPROVE that covers the current head clears it when either
+
+* the reviewer who posted the blocker gave it, or
+* any recognized reviewer gave it for a newer head SHA than the blocker
+  named. One reviewer running out of credits can't hold a pull request
+  forever (#2832); another reviewer's APPROVE of the same SHA still can't
+  clear it.
+
+A recognized comment with no verdict heading at all (a ``From:`` /
+``Reviewed-Head:`` note) can't approve, but it raises no objection either,
+so it never stands as a blocker. To drop the rule, delete the loop marked
+"blocker stands" in ``evaluate``.
+
+Author vendor
+-------------
+When the pull request body has an ``Author-Vendor: <name>`` line (outside
+fenced code and HTML comments), reviews from that vendor don't count: a
+vendor never reviews its own work. A body without the line is not checked.
+
+Review rounds
+-------------
+``max_review_rounds`` in the config records the review-round cap (two). It is
+a reviewer rule, not something this check counts: after the cap, a blocker
+must cite external evidence (a failing test, a CI run or a reproduction).
+See ``docs/maintainers/review-verdict-rollout.md``.
 
 Merges from main
 ----------------
@@ -89,7 +111,7 @@ workflow can change what runs for itself. ``.github/workflows/**`` is a
 protected path; code-owner review on it closes that gap (see
 ``docs/maintainers/review-verdict-rollout.md``). This check catches accidents
 like #2769. It isn't a defence against a maintainer acting in bad faith.
-Until Grok and Codex post from identities of their own, any session that
+Until the reviewers post from identities of their own, any session that
 posts as an allowed account can also write an approval it labels
 ``From: Grok``. Nothing in a comment proves who wrote it.
 """
@@ -133,6 +155,7 @@ BLOCKING = (REQUEST_CHANGES, BLOCK)
 MAX_MERGE_CHAIN = 50
 MAX_QUEUE_ENTRIES = 100
 DESCRIPTION_LIMIT = 140
+NO_VERDICT_HEADING = "no verdict heading"
 
 SAME = "same"
 EQUIVALENT = "equivalent"
@@ -164,6 +187,7 @@ class Config:
     manifest_path: str
     sources: frozenset[str]
     authors: dict[str, Author]
+    max_review_rounds: int = 2
 
     def author(self, login: Any) -> Author | None:
         if not isinstance(login, str):
@@ -180,8 +204,11 @@ def load_config(data: Any) -> Config:
         "sources",
         "authors",
     }
-    if not isinstance(data, dict) or set(data) != keys:
-        raise ReviewVerdictError(f"config must have exactly {sorted(keys)}")
+    optional = {"max_review_rounds", "note"}
+    if not isinstance(data, dict) or not keys <= set(data) <= keys | optional:
+        raise ReviewVerdictError(
+            f"config must have {sorted(keys)} and optionally {sorted(optional)}"
+        )
     if data["schema_version"] != 1:
         raise ReviewVerdictError("unsupported config schema_version")
     context = data["status_context"]
@@ -198,6 +225,11 @@ def load_config(data: Any) -> Config:
         or len(set(sources)) != len(sources)
     ):
         raise ReviewVerdictError(f"sources must be a non-empty subset of {SOURCES}")
+    rounds = data.get("max_review_rounds", 2)
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
+        raise ReviewVerdictError("max_review_rounds must be a positive integer")
+    if not isinstance(data.get("note", ""), str):
+        raise ReviewVerdictError("note must be a string")
     authors: dict[str, Author] = {}
     entries = data["authors"]
     if not isinstance(entries, list) or not entries:
@@ -231,7 +263,7 @@ def load_config(data: Any) -> Config:
         if login.casefold() in authors:
             raise ReviewVerdictError(f"author {login} is listed twice")
         authors[login.casefold()] = Author(login, tuple(reviewers), native)
-    return Config(context, manifest, frozenset(sources), authors)
+    return Config(context, manifest, frozenset(sources), authors, rounds)
 
 
 def protected_patterns(manifest: Any) -> list[str]:
@@ -278,6 +310,9 @@ _HEADING = re.compile(
 )
 _FROM = re.compile(r"^ {0,3}From[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
 _HEAD = re.compile(r"^ {0,3}Reviewed-Head[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
+_AUTHOR_VENDOR = re.compile(
+    r"^ {0,3}Author-Vendor[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE
+)
 
 
 def visible_lines(body: str, *, keep_html_comments: bool = False) -> list[str]:
@@ -408,7 +443,7 @@ def _text_review(
         problems.append("Reviewed-Head: is not a full 40-character SHA")
     verdict: str | None = None
     if not parsed.headings:
-        problems.append("no verdict heading")
+        problems.append(NO_VERDICT_HEADING)
     elif len(parsed.headings) != 1 or not parsed.heading_in_header:
         problems.append("verdict heading is ambiguous")
     else:
@@ -436,7 +471,7 @@ _QUOTE = re.compile(r"^[ \t>*_]+")
 def _misplaced_review(
     item: dict[str, Any], author: Author, source: str, created_at: str
 ) -> Review | None:
-    """A Grok or Codex review whose header is hidden, quoted or not on top.
+    """A recognized review whose header is hidden, quoted or not on top.
 
     It can't approve, but it counts as the newest review and as a possible
     blocker, so a REQUEST CHANGES with a line of preamble still blocks.
@@ -456,7 +491,7 @@ def _misplaced_review(
             named.append(allowed[words[0].strip("*_").casefold()])
     heads = [m.group(1).strip("`*_") for m in map(_HEAD.match, lines) if m]
     if not named or not heads:
-        return None  # not a Grok or Codex review from this author
+        return None  # not a recognized review from this author
     head = heads[0] if len(set(heads)) == 1 and FULL_SHA.fullmatch(heads[0]) else None
     return Review(
         source=source,
@@ -504,10 +539,27 @@ def _native_review(
     )
 
 
+def author_vendor(body: Any) -> str | None:
+    """The vendor an ``Author-Vendor:`` line in the pull request body names.
+
+    None when there is no such line, or when the lines disagree; then no
+    review is dropped for being the author's own.
+    """
+    names = {
+        words[0].strip("*_`").casefold()
+        for match in map(_AUTHOR_VENDOR.match, visible_lines(body or ""))
+        if match and (words := match.group(1).split())
+    }
+    return names.pop() if len(names) == 1 else None
+
+
 def collect_reviews(
-    comments: list[dict[str, Any]], reviews: list[dict[str, Any]], config: Config
+    comments: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+    config: Config,
+    vendor: str | None = None,
 ) -> list[Review]:
-    """Recognized reviews, oldest first."""
+    """Recognized reviews, oldest first, without the author vendor's own."""
     found: list[Review] = []
     if "issue_comment" in config.sources:
         for item in comments:
@@ -532,6 +584,8 @@ def collect_reviews(
                 review = _text_review(item, author, "pull_request_review", created)
             if review is not None:
                 found.append(review)
+    if vendor is not None:
+        found = [r for r in found if r.reviewer.casefold() != vendor.casefold()]
     return sorted(found, key=lambda r: (r.created_at, r.source, r.id))
 
 
@@ -568,11 +622,13 @@ def evaluate(
     config: Config,
     patterns: list[str],
     currency: Currency,
+    vendor: str | None = None,
 ) -> Outcome:
     """Decide the check for one pull request at ``head``.
 
     ``currency(reviewed_head)`` returns ``(SAME | EQUIVALENT | STALE |
-    UNKNOWN, reason)`` for that reviewed head against ``head``.
+    UNKNOWN, reason)`` for that reviewed head against ``head``. ``vendor``
+    is the pull request's ``Author-Vendor:``; its own reviews don't count.
     """
     protected = protected_matches(changed_paths(files), patterns)
     if files_complete and not protected:
@@ -582,10 +638,12 @@ def evaluate(
         if files_complete
         else ["the file list is truncated, so every pull request counts as protected"]
     )
-    found = collect_reviews(comments, reviews, config)
+    found = collect_reviews(comments, reviews, config, vendor)
     if not found:
+        independent = f" independent of {vendor}" if vendor else ""
         return _fail(
-            "protected paths changed and there is no Grok or Codex review", *touched
+            f"protected paths changed and there is no recognized review{independent}",
+            *touched,
         )
     newest = found[-1]
     seen = [f"newest review: {newest.label} ({newest.url})", *touched]
@@ -608,31 +666,37 @@ def evaluate(
         )
     for review in found:  # blocker stands
         # A malformed review (conditional approval, hidden header) blocks
-        # like REQUEST CHANGES: its reviewer hasn't approved.
+        # like REQUEST CHANGES: its reviewer hasn't approved. A note with no
+        # verdict heading at all objects to nothing.
         if review.verdict not in BLOCKING and not review.problems:
+            continue
+        if review.problems == (NO_VERDICT_HEADING,):
             continue
         if review.head is not None and currency(review.head)[0] == STALE:
             continue
         cleared = any(
-            later.reviewer == review.reviewer
-            and later.verdict == APPROVE
+            later.verdict == APPROVE
             and (later.created_at, later.source, later.id)
             > (review.created_at, review.source, review.id)
             and later.head is not None
             and currency(later.head)[0] in (SAME, EQUIVALENT)
+            and (
+                later.reviewer == review.reviewer
+                or (review.head is not None and later.head != review.head)
+            )
             for later in found
         )
         if not cleared:
             return _fail(
-                f"{review.label} still stands; {review.reviewer} has not "
-                "approved this head",
+                f"{review.label} still stands; neither {review.reviewer} nor "
+                "another reviewer at a newer head has approved",
                 review.url,
                 *seen,
             )
     if state == SAME:
         return Outcome(True, f"APPROVE from {newest.reviewer} at {short(head)}")
     return Outcome(
-        "success",
+        True,
         f"APPROVE from {newest.reviewer} at {short(newest.head)}; "
         f"only clean merges from main since",
         (reason,),
@@ -958,6 +1022,7 @@ def judge(
         config=config,
         patterns=patterns,
         currency=currency,
+        vendor=author_vendor(evidence.pull.get("body")),
     )
 
 
