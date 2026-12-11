@@ -17126,6 +17126,241 @@ def test_generated_text_whose_tokens_draw_ink_parts_the_marker(
         context.close()
 
 
+# --- Codex R63: the control a hit is in by the role Chromium gives it, ---
+# --- wrapped text parted between its lines, and clear decorations ----------
+
+_R63_COVER = '<span role="img button" style="position:absolute;inset:0">+</span>'
+_R63_BOX = 'style="position:relative;padding:0;border:0;width:140px;height:25px"'
+
+
+def _r63_light_site(content: str, change: str) -> str:
+    """``content`` in the light DOM, holding ``#open``; ``window.change``
+    runs ``change``."""
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f"{content}<script>window.opens = 0; window.previews = 0;"
+        "document.getElementById('open').onclick = () => window.opens++;"
+        f"{_R60_COUNTERS} window.change = () => {{ {change} }};</script>"
+        "</body></html>"
+    )
+
+
+#: Each case: whether it is in a closed shadow root (the host ``#open``),
+#: its content, and the change made right before the last look.
+_R63_RELABELLED = {
+    # Finding 1.1: a <span role="img button"> (an img) in a button named
+    # by a span whose ::after counter turns 1 to 2.
+    "img-button-counter": (
+        False,
+        f'<section style="counter-reset: n 1"><button id="open"'
+        f' aria-labelledby="label" {_R63_BOX}>{_R63_COVER}</button>'
+        '<span id="label">Row</span></section>'
+        "<style>#label::after { content: counter(n) }</style>",
+        "document.querySelector('section').style.counterReset = 'n 2';",
+    ),
+    # Finding 1.2: the button's ::after open-quote, in a closed root,
+    # raised a level by a no-open-quote before it.
+    "img-button-quote": (
+        True,
+        '<section style="display:contents"><i style="position:absolute"></i>'
+        f"<button {_R63_BOX}>{_R63_COVER}</button></section>"
+        '<style>section { quotes: "Open" "End" "Shut" "End" }'
+        " button::after { content: open-quote }"
+        " i.on::before { content: no-open-quote }</style>",
+        "root.querySelector('i').className = 'on';",
+    ),
+    # Finding 1.3: its <label for> and its description turn One to Two.
+    "img-button-label-for": (
+        False,
+        f'<button id="open" {_R63_BOX}>{_R63_COVER}</button>'
+        '<label for="open">One</label>',
+        "document.querySelector('label').textContent = 'Two';",
+    ),
+    "img-button-description": (
+        False,
+        f'<button id="open" aria-describedby="d" {_R63_BOX}>{_R63_COVER}</button>'
+        '<span hidden id="d">One</span>',
+        "document.getElementById('d').textContent = 'Two';",
+    ),
+    # Finding 1.4: a <summary> and a treeitem, both interactive.
+    "summary": (
+        False,
+        f'<details open><summary id="open" aria-label="One" {_R63_BOX}>'
+        '<span style="position:absolute;inset:0">+</span></summary></details>',
+        "document.getElementById('open').setAttribute('aria-label', 'Two');",
+    ),
+    "treeitem": (
+        True,
+        '<div role="tree" style="counter-reset: n 1"><div role="treeitem"'
+        f' aria-labelledby="label" {_R63_BOX}>'
+        '<span style="position:absolute;inset:0">+</span></div>'
+        '<span id="label">Row</span></div>'
+        "<style>#label::after { content: counter(n) }</style>",
+        "root.firstChild.style.counterReset = 'n 2';",
+    ),
+}
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "kept"])
+@pytest.mark.parametrize("case", sorted(_R63_RELABELLED))
+def test_the_control_a_hit_is_in_is_the_one_chromium_makes_interactive(
+    env: Env, case: str, changed: bool
+) -> None:
+    # Codex R63: a <span role="img button"> was taken for a control by any
+    # of its role tokens, though Chromium gives it its first valid one, an
+    # img; and a <summary> or treeitem was never one. The hold aimed at the
+    # <span> and missed its button's counter, quote, <label for> and
+    # description, and the summary's and treeitem's names, each turned
+    # between the hit check and the press. The control is found as the hold
+    # finds it: by the first valid role token, every interactive role and
+    # <summary>; kept, it opens once.
+    closed, content, change = _R63_RELABELLED[case]
+    site = (
+        _closed_button_site(
+            _R60_COUNTERS + f"window.change = () => {{ {change} }};", content
+        )
+        if closed
+        else _r63_light_site(content, change)
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if changed:
+            _r55_change_after_aim(kernel, "window.change()")
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.clicks]") == [1, 1]
+    finally:
+        context.close()
+
+
+def _r63_wrapped_site(light: str, width: int, floated: bool) -> str:
+    """``light`` slotted into a ``width``px monospace box, a float "Pending"
+    set right on its first line with ``floated``."""
+    float_ = '<span style="float:right">Pending</span>' if floated else ""
+    return _r54_light_site(
+        light,
+        f'<div style="width:{width}px;font:16px/24px monospace">{float_}<slot></slot></div>',
+    )
+
+
+_R63_WRAPPED = {
+    "contents": '<span style="display:contents">No rows</span>',
+    "bare": "No rows",
+}
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", "text:light=No rows"])
+@pytest.mark.parametrize("light", sorted(_R63_WRAPPED))
+def test_text_wrapped_about_a_float_is_parted_between_its_lines(
+    env: Env, light: str, marker: str
+) -> None:
+    # Codex R63: "No " on the first line beside a float "Pending", "rows"
+    # on the next, read "No Pending rows"; one text node was placed from
+    # its first line box to its last, never checked between them, and the
+    # list ended with []. Each line of wrapped text is placed and what
+    # shows between two of them parts it there.
+    from openadapt import demo_synthesis as ds
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r63_wrapped_site(_R63_WRAPPED[light], 120, True)
+    context, pager = _r51_list_pager(env, site, "#list .item", marker)
+    try:
+        if marker.split("=")[0] not in ds._PW_REFUSED_ENGINES:
+            assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("light", sorted(_R63_WRAPPED))
+def test_text_wrapped_with_nothing_between_its_lines_reads_whole(
+    env: Env, light: str
+) -> None:
+    # "No " and "rows" wrapped in a 40px box, nothing between: one marker.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r63_wrapped_site(_R63_WRAPPED[light], 40, False)
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert (
+            pager.k.page.evaluate(
+                "document.getElementById('host').shadowRoot.firstChild"
+                ".getBoundingClientRect().height"
+            )
+            == 48
+        )
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("rule", "parts"),
+    [
+        ("text-decoration: underline", False),
+        ("outline: 1px solid transparent", False),
+        ("text-decoration: underline red", True),
+        ("outline: 1px solid red", True),
+    ],
+    ids=["clear-underline", "clear-outline", "red-underline", "red-outline"],
+)
+def test_a_decoration_or_outline_parts_the_marker_only_in_ink(
+    env: Env, rule: str, parts: bool
+) -> None:
+    # Codex R63: clear "Pending" underlined in its clear currentColor, or
+    # outlined in transparent, painted no pixel between "No " and "rows",
+    # yet the list halted. A text decoration or outline paints only in a
+    # color that is not clear.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(
+        f'content: "Pending"; color: transparent; {rule}; order: 1'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is not parts
+        collect = lambda: collect_list_and_detail(  # noqa: E731
+            pager,
+            identity={"last": "Rivera", "first": "Ana"},
+            settle_polls=2,
+            settle_s=0.01,
+        )
+        if parts:
+            with pytest.raises(Escalation) as exc:
+                collect()
+            assert exc.value.code == "STALE_PAGE"
+        else:
+            assert collect() == []
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

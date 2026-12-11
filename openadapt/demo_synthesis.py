@@ -4943,8 +4943,7 @@ _HOLDS_FIXED_JS = r"""
 #: The ARIA roles of a control of its own: an element any of whose
 #: whitespace-separated ``role`` tokens is one ("checkbox switch" is a
 #: switch). One set for where a row is clicked, where a list item is
-#: opened, where a control is pressed (``roleControl``) and what DevTools
-#: hits inside a closed shadow root (:func:`_is_control`).
+#: opened and where a control is pressed (``roleControl``).
 _CONTROL_ROLES = frozenset(
     {
         "button",
@@ -4968,6 +4967,56 @@ _ROLE_JS = (
     .split(/\s+/).some(t => CONTROL_ROLES.has(t));
 """
 )
+
+#: Every concrete ARIA role Playwright knows (WAI-ARIA 1.2's), the first
+#: of an element's ``role`` tokens among them its explicit role as
+#: Playwright reads it (``explicitRole``, :data:`_EXPLICIT_ROLE_JS`).
+_ARIA_ROLES = frozenset(
+    """alert alertdialog application article banner blockquote button caption
+    cell checkbox code columnheader combobox complementary contentinfo definition
+    deletion dialog directory document emphasis feed figure form generic grid
+    gridcell group heading img insertion link list listbox listitem log main mark
+    marquee math meter menu menubar menuitem menuitemcheckbox menuitemradio
+    navigation none note option paragraph presentation progressbar radio
+    radiogroup region row rowgroup rowheader scrollbar search searchbox separator
+    slider spinbutton status strong subscript superscript switch tab table tablist
+    tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem""".split()
+)
+
+#: Every concrete role Chromium knows (WAI-ARIA 1.3's, Graphics-ARIA's and
+#: DPUB-ARIA's too): the first of an element's ``role`` tokens among them,
+#: split at any ASCII whitespace and in any case, is the role the browser
+#: gives it (``shownRole``, :func:`_shown_role`): ``role="img button"``
+#: and ``role="graphics-symbol button"`` are images, ``role="none
+#: button"`` none.
+_SHOWN_ROLES = (
+    _ARIA_ROLES
+    | frozenset(
+        """comment graphics-document graphics-object graphics-symbol image
+    sectionfooter sectionheader suggestion""".split()
+    )
+    | frozenset(
+        "doc-" + r
+        for r in """abstract acknowledgments afterword appendix backlink biblioentry
+    bibliography biblioref chapter colophon conclusion cover credit credits
+    dedication endnote endnotes epigraph epilogue errata example footnote
+    foreword glossary glossref index introduction noteref notice pagebreak
+    pagefooter pageheader pagelist part preface prologue pullquote qna subtitle
+    tip toc""".split()
+    )
+)
+
+#: The roles of an interactive element, a press on anything in it its
+#: own: what holds the control a hit is in (``INTERACTIVE``,
+#: :data:`_HOLD_HIT_JS`) and what DevTools hits is in (:func:`_is_control`).
+_INTERACTIVE_ROLES = frozenset(
+    """button link menuitem menuitemcheckbox menuitemradio tab option checkbox
+    radio switch treeitem gridcell combobox listbox slider spinbutton textbox
+    searchbox scrollbar""".split()
+)
+
+#: The elements interactive whatever their role, in the same two places.
+_INTERACTIVE_TAGS = frozenset({"button", "select", "textarea", "summary"})
 
 #: The text nodes the kernel found, through DevTools, slotted into a closed
 #: shadow root's hidden box (a wrapper at opacity 0 the page's scripts
@@ -5297,8 +5346,9 @@ _PAINTS_JS = r"""
       + (parseFloat(s[`padding${b}`]) || 0) + (parseFloat(s[`border${a}Width`]) || 0)
       + (parseFloat(s[`border${b}Width`]) || 0));
   // Whether pseudo-element style s paints anything of its own box: a
-  // background, a border side of some width, style and color, outline,
-  // shadow or text decoration.
+  // background, a border side of some width, style and color, an outline
+  // or text decoration in a color not clear (one in a transparent
+  // currentColor draws nothing), or a shadow.
   // A border image paints whatever the border's color (a transparent
   // border with a fill image paints over the whole box).
   const paintsBox = s => s.backgroundImage !== 'none' || !clear(s.backgroundColor)
@@ -5306,7 +5356,8 @@ _PAINTS_JS = r"""
       && !['none', 'hidden'].includes(s[`border${k}Style`])
       && !clear(s[`border${k}Color`]))
     || (!!s.borderImageSource && s.borderImageSource !== 'none')
-    || paintsOutside(s) || (s.textDecorationLine || 'none') !== 'none';
+    || paintsOutside(s)
+    || ((s.textDecorationLine || 'none') !== 'none' && !clear(s.textDecorationColor));
   // Whether a computed shadow list (box-shadow, text-shadow) paints: one
   // layer of it in a color that is not clear ("0 0 1px transparent" draws
   // nothing). A layer whose color cannot be read is taken to paint.
@@ -5329,7 +5380,8 @@ _PAINTS_JS = r"""
   };
   const paintsOutside = s => shadowInk(s.boxShadow)
     || (!!s.borderImageSource && s.borderImageSource !== 'none' && outsetPast(s))
-    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
+    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0
+      && (s.outlineStyle === 'auto' || !clear(s.outlineColor)));
   // Whether el's ::before or ::after box (which) is laid out in its lines,
   // or paints over them: in flow, any; set absolutely or fixed, one that
   // shows (not hidden, faded, its own opacity or fadedEl()'s) and has text,
@@ -6459,20 +6511,33 @@ _LOOK_JS = (
   // The part of a shown text node left inside its clip: all of it when no
   // clip cuts its box, else each character with some of its box inside
   // (spacing kept, for the words around it).
-  const shownText = n => {
+  // With cuts (line boxes of n's wrapped text that something shown sets
+  // apart from the line before: painted), a \\u0000 before the first
+  // character set on each: "No " and "rows" wrapped about a float
+  // "Pending" read "No \\u0000rows".
+  const shownText = (n, cuts = null) => {
     if (!textShown(n)) return '';
     const clip = clipBox(n), range = document.createRange();
     range.selectNodeContents(n);
     const [l, t, r, b] = clip;
-    if (!clip.ells.length && !clip.quads.length
+    const whole = !clip.ells.length && !clip.quads.length
         && [...range.getClientRects()].every(x => x.left >= l
-        && x.right <= r && x.top >= t && x.bottom <= b)) return n.data;
-    let out = '', at = 0;
+        && x.right <= r && x.top >= t && x.bottom <= b);
+    if (whole && !cuts) return n.data;
+    let out = '', at = 0, cut = -1;
     for (const ch of n.data) {
       range.setStart(n, at);
       range.setEnd(n, at + ch.length);
       at += ch.length;
-      if (/\\s/.test(ch) || [...range.getClientRects()].some(x => charWithin(x, clip, n, ch)
+      const rs = [...range.getClientRects()];
+      const k = cuts ? cuts.findIndex(c => rs.some(x => x.width > 0
+        && (x.left + x.right) / 2 >= c.left && (x.left + x.right) / 2 <= c.right
+        && (x.top + x.bottom) / 2 >= c.top && (x.top + x.bottom) / 2 <= c.bottom)) : -1;
+      if (k > cut) {
+        out += '\\u0000';
+        cut = k;
+      }
+      if (whole || /\\s/.test(ch) || rs.some(x => charWithin(x, clip, n, ch)
           && !ellipsized(x, clip))) out += ch;
     }
     return out;
@@ -8779,6 +8844,44 @@ _EMPTY_ALONE_JS = (
     got.deep = deep;
     return got;
   };
+  // The line boxes of text node c, wrapped onto lines, that something
+  // shown sets apart from the line before (shownText's cuts): what shows
+  // between two of its lines in the block they are laid in (the nearest
+  // box around c neither display: contents nor inline), each line placed
+  // and counted as two pieces are (ranked), c and the boxes around it
+  // taken out. A float "Pending" at the end of "No "'s line, before
+  // "rows" on the next, parts them; nothing between leaves them whole.
+  const wrapCuts = c => {
+    const box = (boxOf(c) || []).filter(b => b.right > b.left && b.bottom > b.top);
+    let scope = flatParent(c);
+    while (scope && scope.nodeType === 1
+        && ['contents', 'inline'].includes(getComputedStyle(scope).display)) {
+      scope = flatParent(scope);
+    }
+    if (box.length < 2 || !scope || scope.nodeType !== 1) return null;
+    const {at, apart} = leaves(scope);
+    if (!at.has(c)) return null;
+    const {place, placedOf, loose, index} = ranked(scope);
+    const mine = [];
+    let looseMine = 0;
+    for (let a = c; a && a !== scope; a = flatParent(a)) {
+      const k = at.has(a) ? apartFrom(apart, at.get(a)) : apart.length;
+      if (k < apart.length && apart[k].i === at.get(a)) {
+        if (apart[k].box) mine.push(...placedOf(apart[k]));
+        else looseMine++;
+      }
+    }
+    const ours = boxIndex(mine);
+    const shows = count => count(index) - count(ours) > 0;
+    const cuts = box.filter((b, j) => {
+      if (!j) return false;
+      if (loose.length > looseMine) return true;
+      const p = place(box[j - 1]), q = place(b);
+      if (p.s1 === q.s0) return shows(ix => ix.on(p.s1, p.hi, q.lo));
+      return p.s1 < q.s0 && shows(ix => ix.across(p.s1, p.hi, q.s0, q.lo));
+    });
+    return cuts.length ? cuts : null;
+  };
   // The nearest element around n, in the tree it renders in, with a box.
   const boxAround = n => {
     let e = flatParent(n);
@@ -8889,13 +8992,14 @@ _EMPTY_ALONE_JS = (
           apart();
           continue;
         }
-        let t = '';
+        let t = '', cut = null;
         if (c.nodeType === 3) {
           if (deep.has(c)) {
             if (run) v.runs.push(run);
             run = '';
           }
-          t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c) : '';
+          cut = seen && seenText(c) ? wrapCuts(c) : null;
+          t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c, cut) : '';
         } else if (c.nodeType !== 8) {
           if (run) v.runs.push(run);
           run = '';
@@ -8906,8 +9010,13 @@ _EMPTY_ALONE_JS = (
           if (box && last && drawnBefore(box[0], last, rtl)) apart();
           if (box) last = box[1];
         }
-        v.full += t;
-        if (c.nodeType === 3 && !deep.has(c)) run += t;
+        // Text read apart where it wraps about something shown (wrapCuts)
+        // parts the runs there too.
+        (cut ? t.split(SEP) : [t]).forEach((p, j) => {
+          if (j) apart();
+          v.full += p;
+          if (c.nodeType === 3 && !deep.has(c)) run += p;
+        });
       }
       if (run) v.runs.push(run);
       if (!seen && root.shadowRoot) v.full += domText(root.shadowRoot).full;
@@ -10628,17 +10737,29 @@ def _labelable(node: Any) -> bool:
     return name != "input" or _attrs(node).get("type", "").strip().lower() != "hidden"
 
 
+def _shown_role(attrs: dict[str, str]) -> str | None:
+    """The role the browser gives an element of attributes ``attrs``: the
+    first of its ``role`` tokens, split at any ASCII whitespace and in any
+    case, that names a concrete role (:data:`_SHOWN_ROLES`), as
+    ``shownRole`` reads it: ``"img button"`` is an ``img``."""
+    tokens = re.split(r"[ \t\n\f\r]+", attrs.get("role", "").lower())
+    return next((t for t in tokens if t in _SHOWN_ROLES), None)
+
+
 def _is_control(node: Any) -> bool:
-    """Whether DevTools ``node`` is a control of its own: a button, select,
-    textarea, an input not hidden, a link with an ``href``, an element
-    with a control's ARIA role (:data:`_CONTROL_ROLES`), or a label for a
-    control (a ``for`` set, or a labelable element in it): a press on it
+    """Whether DevTools ``node`` is a control of its own, as the hold of
+    the hit finds it (``control``, :data:`_HOLD_HIT_JS`): a button,
+    select, textarea or summary, an input not hidden, a link with an
+    ``href``, an element whose role (:func:`_shown_role`, its first valid
+    token: a ``<span role="img button">`` in a button is an image, the
+    button's) is interactive (:data:`_INTERACTIVE_ROLES`), or a label for
+    a control (a ``for`` set, or a labelable element in it): a press on it
     toggles that control."""
     if node.get("nodeType") != 1:
         return False
     attrs = _attrs(node)
     name = str(node.get("localName", "")).lower()
-    if name in ("button", "select", "textarea"):
+    if name in _INTERACTIVE_TAGS:
         return True
     if name == "input" and attrs.get("type", "").strip().lower() != "hidden":
         return True
@@ -10653,7 +10774,7 @@ def _is_control(node: Any) -> bool:
             if _labelable(n):
                 return True
             stack.extend(n.get("children", []))
-    return bool(set(attrs.get("role", "").lower().split()) & _CONTROL_ROLES)
+    return _shown_role(attrs) in _INTERACTIVE_ROLES
 
 
 def _closed_control(node: Any) -> bool:
@@ -11461,34 +11582,18 @@ _PRESSABLE_JS = (
 #: ``role="graphics-symbol button"`` and ``role="image button"`` are
 #: images; ``sectionheader`` and ``sectionfooter`` too, which Chromium 125
 #: still reads past, where the walk takes the control around it).
-_EXPLICIT_ROLE_JS = """
-  const VALID_ROLES = new Set(['alert', 'alertdialog', 'application', 'article', 'banner',
-    'blockquote', 'button', 'caption', 'cell', 'checkbox', 'code', 'columnheader',
-    'combobox', 'complementary', 'contentinfo', 'definition', 'deletion', 'dialog',
-    'directory', 'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'grid',
-    'gridcell', 'group', 'heading', 'img', 'insertion', 'link', 'list', 'listbox',
-    'listitem', 'log', 'main', 'mark', 'marquee', 'math', 'meter', 'menu', 'menubar',
-    'menuitem', 'menuitemcheckbox', 'menuitemradio', 'navigation', 'none', 'note',
-    'option', 'paragraph', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region',
-    'row', 'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator',
-    'slider', 'spinbutton', 'status', 'strong', 'subscript', 'superscript', 'switch',
-    'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox', 'time', 'timer', 'toolbar',
-    'tooltip', 'tree', 'treegrid', 'treeitem']);
+_EXPLICIT_ROLE_JS = (
+    "\n  const VALID_ROLES = new Set("
+    + json.dumps(sorted(_ARIA_ROLES))
+    + ");\n  const SHOWN_ROLES = new Set("
+    + json.dumps(sorted(_SHOWN_ROLES))
+    + """);
   const explicitRole = e => (domAttr(e, 'role') || '').split(' ').map(r => r.trim())
     .find(r => VALID_ROLES.has(r)) || null;
-  const SHOWN_ROLES = new Set([...VALID_ROLES, 'comment', 'graphics-document',
-    'graphics-object', 'graphics-symbol', 'image', 'sectionfooter', 'sectionheader',
-    'suggestion',
-    ...['abstract', 'acknowledgments', 'afterword', 'appendix', 'backlink', 'biblioentry',
-      'bibliography', 'biblioref', 'chapter', 'colophon', 'conclusion', 'cover', 'credit',
-      'credits', 'dedication', 'endnote', 'endnotes', 'epigraph', 'epilogue', 'errata',
-      'example', 'footnote', 'foreword', 'glossary', 'glossref', 'index', 'introduction',
-      'noteref', 'notice', 'pagebreak', 'pagefooter', 'pageheader', 'pagelist', 'part',
-      'preface', 'prologue', 'pullquote', 'qna', 'subtitle', 'tip', 'toc']
-      .map(r => 'doc-' + r)]);
   const shownRole = e => (domAttr(e, 'role') || '').toLowerCase().split(/[ \\t\\n\\f\\r]+/)
     .find(r => SHOWN_ROLES.has(r)) || null;
 """
+)
 
 #: An element's ARIA role as Playwright's ``getAriaRole`` reads it, by
 #: the DOM's own getters (``ariaRole(el)``): the first valid token of its
@@ -11847,11 +11952,13 @@ _HOLD_HIT_JS = (
   // is the button's, and so is a <span role="img button"> or <span
   // role="img&#9;button button">, an img (its "button" is a fallback
   // never taken).
-  const INTERACTIVE = /^(button|link|menuitem|menuitemcheckbox|menuitemradio|tab|option|checkbox|radio|switch|treeitem|gridcell|combobox|listbox|slider|spinbutton|textbox|searchbox|scrollbar)$/;
+  const INTERACTIVE = new Set("""
+    + json.dumps(sorted(_INTERACTIVE_ROLES))
+    + """);
   const control = () => {
     for (let e = hit; e && domNodeType(e) === 1; e = flatUp(e)) {
       if (domMatches(e, 'button, a[href], input, select, textarea, summary')
-          || INTERACTIVE.test(shownRole(e) || '')) {
+          || INTERACTIVE.has(shownRole(e))) {
         return e;
       }
     }
