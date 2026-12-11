@@ -4940,34 +4940,6 @@ _HOLDS_FIXED_JS = r"""
     || /(^|[\s,])position([\s,]|$)/.test(s.willChange || '');
 """
 
-#: The ARIA roles of a control of its own: an element any of whose
-#: whitespace-separated ``role`` tokens is one ("checkbox switch" is a
-#: switch). One set for where a row is clicked, where a list item is
-#: opened and where a control is pressed (``roleControl``).
-_CONTROL_ROLES = frozenset(
-    {
-        "button",
-        "link",
-        "checkbox",
-        "switch",
-        "radio",
-        "menuitem",
-        "menuitemcheckbox",
-        "menuitemradio",
-        "tab",
-        "option",
-    }
-)
-
-_ROLE_JS = (
-    "\n  const CONTROL_ROLES = new Set("
-    + json.dumps(sorted(_CONTROL_ROLES))
-    + r""");
-  const roleControl = e => (e.getAttribute('role') || '').trim().toLowerCase()
-    .split(/\s+/).some(t => CONTROL_ROLES.has(t));
-"""
-)
-
 #: Every concrete ARIA role Playwright knows (WAI-ARIA 1.2's), the first
 #: of an element's ``role`` tokens among them its explicit role as
 #: Playwright reads it (``explicitRole``, :data:`_EXPLICIT_ROLE_JS`).
@@ -4985,10 +4957,10 @@ _ARIA_ROLES = frozenset(
 
 #: Every concrete role Chromium knows (WAI-ARIA 1.3's, Graphics-ARIA's and
 #: DPUB-ARIA's too): the first of an element's ``role`` tokens among them,
-#: split at any ASCII whitespace and in any case, is the role the browser
-#: gives it (``shownRole``, :func:`_shown_role`): ``role="img button"``
-#: and ``role="graphics-symbol button"`` are images, ``role="none
-#: button"`` none.
+#: split at any ASCII whitespace (a vertical tab too) and in any case, is
+#: the role the browser gives it (``shownRole``, :func:`_shown_role`):
+#: ``role="img button"`` and ``role="graphics-symbol button"`` are
+#: images, ``role="none button"`` none.
 _SHOWN_ROLES = (
     _ARIA_ROLES
     | frozenset(
@@ -5015,8 +4987,35 @@ _INTERACTIVE_ROLES = frozenset(
     searchbox scrollbar""".split()
 )
 
-#: The elements interactive whatever their role, in the same two places.
+#: The elements interactive whatever their role, in the same two places
+#: (a ``<summary>`` only as the first summary of its ``<details>``, the
+#: disclosure it opens: :func:`_is_control`).
 _INTERACTIVE_TAGS = frozenset({"button", "select", "textarea", "summary"})
+
+#: A control of its own by its role, where a row is clicked, where a list
+#: item is opened and where a hit is checked (``roleControl``): its role
+#: read as the browser reads it, as the hold of a hit and DevTools' hit
+#: read it (``shownRole``, :func:`_shown_role`): the first of its ``role``
+#: tokens, split at any ASCII whitespace (a vertical tab too) and in any
+#: case, that names a concrete role, an interactive one
+#: (:data:`_INTERACTIVE_ROLES`). A ``<span role="img button">`` filling a
+#: row's cell is an image, the row's; a ``role="combobox"`` in it a control.
+#: A gridcell that is a cell of the row pressed (``row``, its parent) is
+#: the row's own: a grid's row is pressed on its cells; one set deeper, in
+#: a cell, is a control of its own.
+_ROLE_JS = (
+    "\n  const ROLE_SHOWN = new Set("
+    + json.dumps(sorted(_SHOWN_ROLES))
+    + ");\n  const CONTROL_ROLES = new Set("
+    + json.dumps(sorted(_INTERACTIVE_ROLES))
+    + r""");
+  const roleControl = (e, row = null) => {
+    const role = (e.getAttribute('role') || '').toLowerCase().split(/[ \t\n\v\f\r]+/)
+      .find(t => ROLE_SHOWN.has(t));
+    return CONTROL_ROLES.has(role) && !(role === 'gridcell' && !!row && e.parentNode === row);
+  };
+"""
+)
 
 #: The text nodes the kernel found, through DevTools, slotted into a closed
 #: shadow root's hidden box (a wrapper at opacity 0 the page's scripts
@@ -5368,7 +5367,9 @@ _PAINTS_JS = r"""
   // Whether style s paints past its box, so even a box of no size paints:
   // a shadow (spread 200px around a 0x0 box), an outline, or a border image
   // set past the box by an outset above 0 on some side (a bare number is
-  // that many border widths).
+  // that many border widths). An outline paints only in a color not clear;
+  // one of style auto, Chromium's focus ring, at any width (0px auto red
+  // draws a ring), any other style only wider than 0.
   const outsetPast = s => {
     const v = (s.borderImageOutset || '0').trim().split(/\s+/);
     const sides = [v[0], v[1] || v[0], v[2] || v[0], v[3] || v[1] || v[0]];
@@ -5380,8 +5381,9 @@ _PAINTS_JS = r"""
   };
   const paintsOutside = s => shadowInk(s.boxShadow)
     || (!!s.borderImageSource && s.borderImageSource !== 'none' && outsetPast(s))
-    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0
-      && (s.outlineStyle === 'auto' || !clear(s.outlineColor)));
+    || ((s.outlineStyle === 'auto'
+      || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0))
+      && !clear(s.outlineColor));
   // Whether el's ::before or ::after box (which) is laid out in its lines,
   // or paints over them: in flow, any; set absolutely or fixed, one that
   // shows (not hidden, faded, its own opacity or fadedEl()'s) and has text,
@@ -6508,6 +6510,38 @@ _LOOK_JS = (
     range.selectNodeContents(n);
     return showsBox(n, range.getClientRects());
   };
+  // The first of cuts (line boxes, one band each across the lines, as a
+  // text node's wrapped lines lie) holding point x, y, -1 for none: the
+  // bands sorted once along the block axis (down the page, across it in
+  // vertical text), each point a binary search, so a read of text wrapped
+  // onto n lines is O(chars log n), never a look at every line a character.
+  const cutFinder = (n, cuts) => {
+    const el = flatParent(n);
+    const vertical = !!el && el.nodeType === 1
+      && /^(vertical|sideways)-/.test(getComputedStyle(el).writingMode);
+    const lo = c => (vertical ? c.left : c.top), hi = c => (vertical ? c.right : c.bottom);
+    const order = cuts.map((c, k) => k).sort((a, b) => lo(cuts[a]) - lo(cuts[b]) || a - b);
+    const his = [];
+    for (const k of order) {
+      his.push(Math.max(his.length ? his[his.length - 1] : -Infinity, hi(cuts[k])));
+    }
+    return (x, y) => {
+      const v = vertical ? x : y;
+      let a = 0, b = order.length;
+      while (a < b) {
+        const m = (a + b) >> 1;
+        if (his[m] < v) a = m + 1;
+        else b = m;
+      }
+      let best = -1;
+      for (let j = a; j < order.length && lo(cuts[order[j]]) <= v; j++) {
+        const c = cuts[order[j]];
+        if (x >= c.left && x <= c.right && y >= c.top && y <= c.bottom
+            && (best < 0 || order[j] < best)) best = order[j];
+      }
+      return best;
+    };
+  };
   // The part of a shown text node left inside its clip: all of it when no
   // clip cuts its box, else each character with some of its box inside
   // (spacing kept, for the words around it).
@@ -6524,15 +6558,20 @@ _LOOK_JS = (
         && [...range.getClientRects()].every(x => x.left >= l
         && x.right <= r && x.top >= t && x.bottom <= b);
     if (whole && !cuts) return n.data;
+    const cutAt = cuts ? cutFinder(n, cuts) : null;
     let out = '', at = 0, cut = -1;
     for (const ch of n.data) {
       range.setStart(n, at);
       range.setEnd(n, at + ch.length);
       at += ch.length;
       const rs = [...range.getClientRects()];
-      const k = cuts ? cuts.findIndex(c => rs.some(x => x.width > 0
-        && (x.left + x.right) / 2 >= c.left && (x.left + x.right) / 2 <= c.right
-        && (x.top + x.bottom) / 2 >= c.top && (x.top + x.bottom) / 2 <= c.bottom)) : -1;
+      let k = -1;
+      if (cutAt) {
+        for (const x of rs) {
+          const j = x.width > 0 ? cutAt((x.left + x.right) / 2, (x.top + x.bottom) / 2) : -1;
+          if (j >= 0 && (k < 0 || j < k)) k = j;
+        }
+      }
       if (k > cut) {
         out += '\\u0000';
         cut = k;
@@ -6575,7 +6614,7 @@ _LOOK_JS = (
     });
   };
   const INTERACTIVE_TAGS = 'button, a, input, select, textarea, [tabindex]';
-  const interactive = e => e.matches(INTERACTIVE_TAGS) || roleControl(e);
+  const interactive = (e, row) => e.matches(INTERACTIVE_TAGS) || roleControl(e, row);
   // A label of a form control: pressing it presses the control (a
   // checkbox's label toggles it), so it is a control, never the row.
   const formLabel = e => e.localName === 'label' && !!e.control;
@@ -6622,7 +6661,7 @@ _LOOK_JS = (
         for (let a = row; a; a = flatParent(a)) if (formLabel(a)) return false;
         return mine;
       }
-      if (formLabel(e) || (!controls && interactive(e))) return false;
+      if (formLabel(e) || (!controls && interactive(e, row))) return false;
     }
     return false;
   };
@@ -6665,7 +6704,7 @@ _LOOK_JS = (
       if (found) return found;
     }
     for (const c of flatKids(el)) {
-      if (c.nodeType === 1 && !formLabel(c) && (controls || !interactive(c))) {
+      if (c.nodeType === 1 && !formLabel(c) && (controls || !interactive(c, row))) {
         const found = clickIn(row, c, controls);
         if (found) return found;
       } else if (c.nodeType === 3 && !controls && textShown(c)) {
@@ -8255,6 +8294,82 @@ _TEXT_PLACE_JS = r"""
 """
 
 
+#: Whether a box sets up a formatting context of its own (``ownContext(st,
+#: el)``, its computed style ``st``), as CSS generates boxes: one rule
+#: for where a float may push a dialog's generated text aside
+#: (:data:`_MODAL_READ_JS`) and where what shows between two lines of
+#: wrapped text is looked for (``wrapCuts``, :data:`_EMPTY_ALONE_JS`).
+#: Needs ``flatParent``.
+_OWN_CONTEXT_JS = r"""
+  // Whether a box sets up a formatting context of its own, as CSS
+  // generates boxes, its display read keyword by keyword ("flow-root
+  // list-item", "block flow"): display: contents (no box at all) never
+  // does; an absolute or fixed one does (blockified: an inline too), as
+  // does a flow-root, inline-block, flex, grid, a table, its cell or
+  // caption, whatever keyword is beside it; and a block container (block,
+  // flow, list-item and nothing inline) that is a multi-column container
+  // (a column count or width: "columns: 1" too, on a box whose content the
+  // browser lays out in columns: a button, an output, a form control or a
+  // replaced element lays out none), or has overflow other than visible
+  // or clip, or layout or paint containment, which set up nothing on an
+  // inline box; and a column spanner (column-span: all) in a multi-column
+  // container, the nearest one above it, through ordinary block wrappers:
+  // never past one that keeps it from spanning (spanKept), as Chromium
+  // lays it out. No float inside one that does reaches a line outside it.
+  const OWN_CONTEXT = /^(flow-root|inline-block|flex|inline-flex|grid|inline-grid|table|inline-table|table-cell|table-caption)$/;
+  const BLOCK_CONTAINER = /^(block|flow|list-item)$/;
+  const keywords = st => String(st.display).split(/[ \t\r\n\f]+/).filter(Boolean);
+  const blockContainer = st => keywords(st).every(k => BLOCK_CONTAINER.test(k));
+  const NO_COLUMNS = new Set(['button', 'output', 'select', 'textarea', 'input', 'img',
+    'video', 'audio', 'iframe', 'canvas', 'embed', 'marquee', 'meter', 'progress']);
+  const multicol = (st, el) => blockContainer(st) && !NO_COLUMNS.has(el.localName)
+    && (st.columnCount !== 'auto' || st.columnWidth !== 'auto');
+  // A box between a spanner and a multi-column container above it that
+  // keeps it from spanning, as Chromium (125 and 149 alike) lays it out:
+  // one of its own context or no block container, a float, or one
+  // transformed (transform, translate, rotate, scale, perspective,
+  // offset-path, transform-style: preserve-3d), filtered (filter,
+  // backdrop-filter), with layout, paint or size containment (contain:
+  // style or inline-size spans), a will-change naming one of those (never
+  // opacity, contents, position, clip-path, mask, ...), a size container
+  // type (size, inline-size: a scroll-state one spans, as Chromium 149
+  // lays it out), or content-visibility: a spanner in it spans nothing.
+  const MOVED = ['transform', 'translate', 'rotate', 'scale', 'perspective', 'filter',
+    'backdropFilter', 'webkitBackdropFilter', 'offsetPath'];
+  const SPAN_CONTAIN = /^(layout|paint|size|strict|content)$/;
+  const SPAN_WILL = /^(transform|translate|rotate|scale|perspective|filter|backdrop-filter|contain|transform-style|offset-path)$/;
+  const SPAN_CONTAINER = /^(size|inline-size|block-size)$/;
+  const tokens = v => String(v || '').split(/[\s,]+/).filter(Boolean);
+  const spanKept = (us, up) => !blockContainer(us) || ownContext(us, up)
+    || us.float !== 'none' || MOVED.some(k => us[k] && us[k] !== 'none')
+    || us.transformStyle === 'preserve-3d'
+    || tokens(us.willChange).some(t => SPAN_WILL.test(t))
+    || tokens(us.contain).some(t => SPAN_CONTAIN.test(t))
+    || tokens(us.containerType).some(t => SPAN_CONTAINER.test(t))
+    || (us.contentVisibility || 'visible') !== 'visible';
+  const ownContext = (st, el) => {
+    const ks = keywords(st);
+    if (ks.includes('contents')) return false;
+    if (/^(absolute|fixed)$/.test(st.position) || ks.some(k => OWN_CONTEXT.test(k))) {
+      return true;
+    }
+    if (!blockContainer(st)) return false;
+    if (multicol(st, el)
+        || [st.overflowX, st.overflowY].some(o => o !== 'visible' && o !== 'clip')
+        || /\b(layout|paint|strict|content)\b/.test(st.contain || '')) {
+      return true;
+    }
+    if (st.columnSpan !== 'all') return false;
+    for (let up = flatParent(el); up && up.nodeType === 1; up = flatParent(up)) {
+      const us = getComputedStyle(up);
+      if (keywords(us).includes('contents')) continue;
+      if (multicol(us, up)) return true;
+      if (spanKept(us, up)) return false;
+    }
+    return false;
+  };
+"""
+
 #: Whether, in one task, the empty marker shows and no item does, each
 #: given as ``[selector, text, strict, chain]``, both matched here, in
 #: this task, never by elements an earlier query found: a row shown since
@@ -8276,6 +8391,7 @@ _EMPTY_ALONE_JS = (
     "([empty, item, bare]) => {"
     + _LOOK_JS
     + _TEXT_PLACE_JS
+    + _OWN_CONTEXT_JS
     + """
   const NOT_CSS = {};
   const spaces = t => t.replace(/["""
@@ -8844,21 +8960,90 @@ _EMPTY_ALONE_JS = (
     got.deep = deep;
     return got;
   };
+  // Whether element e lays out the lines in it apart from the boxes
+  // around it, so no float outside it reaches them: it sets up a
+  // formatting context of its own (ownContext), is a float (blockified),
+  // is skipped by content-visibility (laid out contained), or is a flex or
+  // grid item (the nearest box around it a flex or grid box). The page's
+  // root is one.
+  const linesApart = e => {
+    const st = getComputedStyle(e);
+    if (ownContext(st, e)) return true;
+    if (keywords(st).some(k => k === 'contents' || k === 'inline')) return false;
+    if (st.float !== 'none' || /^(auto|hidden)$/.test(st.contentVisibility || '')) return true;
+    const box = boxAround(e);
+    return !box || keywords(getComputedStyle(box))
+      .some(k => /^(inline-)?(flex|grid)$|^-webkit-(inline-)?box$/.test(k));
+  };
+  // Every shown box of the page (leaves of its root) with its walk index,
+  // grouped by height (each group boxes up to h tall, sorted by top), so
+  // the boxes crossing a band are found by a binary search a group: no
+  // context looks at every box of the page.
+  const pageBoxes = page => {
+    if (!page.boxes) {
+      const groups = new Map();
+      for (const x of page.apart) {
+        for (const b of x.box || []) {
+          if (!(b.right > b.left && b.bottom > b.top)) continue;
+          const k = Math.max(0, Math.ceil(Math.log2(b.bottom - b.top)));
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k).push({b, i: x.i});
+        }
+      }
+      page.boxes = [...groups].map(([k, list]) => {
+        list.sort((p, q) => p.b.top - q.b.top);
+        return {h: 2 ** k, list, tops: list.map(p => p.b.top)};
+      });
+    }
+    return page.boxes;
+  };
+  // Boxes from outside formatting context scope that paint over its box
+  // (an absolute "Pending" from the page set over a flow-root's lines):
+  // each shown box of the page neither in scope nor around it that crosses
+  // scope's, placed among scope's lines (ranked) and held in one index,
+  // once a scope. None when scope is the page's root.
+  const overScope = scope => {
+    const got = leaves(scope);
+    if (got.over) return got.over;
+    let top = scope;
+    for (let p = flatParent(top); p && p.nodeType === 1; p = flatParent(p)) top = p;
+    const boxes = [];
+    const page = top !== scope ? leaves(top) : null;
+    const si = page ? page.at.get(scope) : undefined;
+    if (si !== undefined) {
+      const end = page.all[si].end, r = scope.getBoundingClientRect();
+      for (const {h, list, tops} of pageBoxes(page)) {
+        for (let j = countBefore(tops, r.top - h, (v, w) => v - w);
+          j < list.length && list[j].b.top < r.bottom; j++) {
+          const {b, i} = list[j];
+          if ((i >= si && i < end) || (i < si && page.all[i].end >= end)) continue;
+          if (b.bottom > r.top && b.right > r.left && b.left < r.right) boxes.push(b);
+        }
+      }
+    }
+    got.over = boxIndex(boxes.map(ranked(scope).place));
+    return got.over;
+  };
   // The line boxes of text node c, wrapped onto lines, that something
   // shown sets apart from the line before (shownText's cuts): what shows
-  // between two of its lines in the block they are laid in (the nearest
-  // box around c neither display: contents nor inline), each line placed
-  // and counted as two pieces are (ranked), c and the boxes around it
-  // taken out. A float "Pending" at the end of "No "'s line, before
-  // "rows" on the next, parts them; nothing between leaves them whole.
+  // between two of its lines in the formatting context they are laid out
+  // in (linesApart: a float of the box around their <div>, or in the
+  // block before it, reaches them; a column of a flex box beside them
+  // does not), and any box from outside it painting over it (overScope),
+  // each line placed and counted as two pieces are (ranked), c and the
+  // boxes around it taken out. A float "Pending" at the end of "No "'s
+  // line, before "rows" on the next, parts them; nothing between leaves
+  // them whole.
   const wrapCuts = c => {
     const box = (boxOf(c) || []).filter(b => b.right > b.left && b.bottom > b.top);
+    if (box.length < 2) return null;
     let scope = flatParent(c);
-    while (scope && scope.nodeType === 1
-        && ['contents', 'inline'].includes(getComputedStyle(scope).display)) {
-      scope = flatParent(scope);
+    while (scope && scope.nodeType === 1 && !linesApart(scope)) {
+      const p = flatParent(scope);
+      if (!p || p.nodeType !== 1) break;
+      scope = p;
     }
-    if (box.length < 2 || !scope || scope.nodeType !== 1) return null;
+    if (!scope || scope.nodeType !== 1) return null;
     const {at, apart} = leaves(scope);
     if (!at.has(c)) return null;
     const {place, placedOf, loose, index} = ranked(scope);
@@ -8871,8 +9056,8 @@ _EMPTY_ALONE_JS = (
         else looseMine++;
       }
     }
-    const ours = boxIndex(mine);
-    const shows = count => count(index) - count(ours) > 0;
+    const ours = boxIndex(mine), over = overScope(scope);
+    const shows = count => count(index) - count(ours) + count(over) > 0;
     const cuts = box.filter((b, j) => {
       if (!j) return false;
       if (loose.length > looseMine) return true;
@@ -9266,6 +9451,7 @@ _MODAL_READ_JS = (
     "([nodes, options, root]) => {"
     + _LOOK_JS
     + _TEXT_PLACE_JS
+    + _OWN_CONTEXT_JS
     + r"""
   // Where the dialog is: each place below is also taken from its top left
   // corner, which a scroll of the page moves with everything in it. A
@@ -9353,73 +9539,6 @@ _MODAL_READ_JS = (
   const px = (st, k) => parseFloat(st[k]) || 0;
   const sides = (st, side) => ['margin', 'border', 'padding'].reduce((n, b) =>
     n + px(st, b === 'border' ? `border${side}Width` : `${b}${side}`), 0);
-  // Whether a box sets up a formatting context of its own, as CSS
-  // generates boxes, its display read keyword by keyword ("flow-root
-  // list-item", "block flow"): display: contents (no box at all) never
-  // does; an absolute or fixed one does (blockified: an inline too), as
-  // does a flow-root, inline-block, flex, grid, a table, its cell or
-  // caption, whatever keyword is beside it; and a block container (block,
-  // flow, list-item and nothing inline) that is a multi-column container
-  // (a column count or width: "columns: 1" too, on a box whose content the
-  // browser lays out in columns: a button, an output, a form control or a
-  // replaced element lays out none), or has overflow other than visible
-  // or clip, or layout or paint containment, which set up nothing on an
-  // inline box; and a column spanner (column-span: all) in a multi-column
-  // container, the nearest one above it, through ordinary block wrappers:
-  // never past one that keeps it from spanning (spanKept), as Chromium
-  // lays it out. No float inside one that does reaches a line outside it.
-  const OWN_CONTEXT = /^(flow-root|inline-block|flex|inline-flex|grid|inline-grid|table|inline-table|table-cell|table-caption)$/;
-  const BLOCK_CONTAINER = /^(block|flow|list-item)$/;
-  const keywords = st => String(st.display).split(/[ \t\r\n\f]+/).filter(Boolean);
-  const blockContainer = st => keywords(st).every(k => BLOCK_CONTAINER.test(k));
-  const NO_COLUMNS = new Set(['button', 'output', 'select', 'textarea', 'input', 'img',
-    'video', 'audio', 'iframe', 'canvas', 'embed', 'marquee', 'meter', 'progress']);
-  const multicol = (st, el) => blockContainer(st) && !NO_COLUMNS.has(el.localName)
-    && (st.columnCount !== 'auto' || st.columnWidth !== 'auto');
-  // A box between a spanner and a multi-column container above it that
-  // keeps it from spanning, as Chromium (125 and 149 alike) lays it out:
-  // one of its own context or no block container, a float, or one
-  // transformed (transform, translate, rotate, scale, perspective,
-  // offset-path, transform-style: preserve-3d), filtered (filter,
-  // backdrop-filter), with layout, paint or size containment (contain:
-  // style or inline-size spans), a will-change naming one of those (never
-  // opacity, contents, position, clip-path, mask, ...), a size container
-  // type (size, inline-size: a scroll-state one spans, as Chromium 149
-  // lays it out), or content-visibility: a spanner in it spans nothing.
-  const MOVED = ['transform', 'translate', 'rotate', 'scale', 'perspective', 'filter',
-    'backdropFilter', 'webkitBackdropFilter', 'offsetPath'];
-  const SPAN_CONTAIN = /^(layout|paint|size|strict|content)$/;
-  const SPAN_WILL = /^(transform|translate|rotate|scale|perspective|filter|backdrop-filter|contain|transform-style|offset-path)$/;
-  const SPAN_CONTAINER = /^(size|inline-size|block-size)$/;
-  const tokens = v => String(v || '').split(/[\s,]+/).filter(Boolean);
-  const spanKept = (us, up) => !blockContainer(us) || ownContext(us, up)
-    || us.float !== 'none' || MOVED.some(k => us[k] && us[k] !== 'none')
-    || us.transformStyle === 'preserve-3d'
-    || tokens(us.willChange).some(t => SPAN_WILL.test(t))
-    || tokens(us.contain).some(t => SPAN_CONTAIN.test(t))
-    || tokens(us.containerType).some(t => SPAN_CONTAINER.test(t))
-    || (us.contentVisibility || 'visible') !== 'visible';
-  const ownContext = (st, el) => {
-    const ks = keywords(st);
-    if (ks.includes('contents')) return false;
-    if (/^(absolute|fixed)$/.test(st.position) || ks.some(k => OWN_CONTEXT.test(k))) {
-      return true;
-    }
-    if (!blockContainer(st)) return false;
-    if (multicol(st, el)
-        || [st.overflowX, st.overflowY].some(o => o !== 'visible' && o !== 'clip')
-        || /\b(layout|paint|strict|content)\b/.test(st.contain || '')) {
-      return true;
-    }
-    if (st.columnSpan !== 'all') return false;
-    for (let up = flatParent(el); up && up.nodeType === 1; up = flatParent(up)) {
-      const us = getComputedStyle(up);
-      if (keywords(us).includes('contents')) continue;
-      if (multicol(us, up)) return true;
-      if (spanKept(us, up)) return false;
-    }
-    return false;
-  };
   // A floated generated box (w) of n with some size.
   const floatedPseudo = (n, w) => {
     const st = getComputedStyle(n, w);
@@ -10281,9 +10400,9 @@ _HIT_JS = (
   // label's.
   const ACTIVE = 'a[href], button, input:not([type="hidden"]), select, textarea,'
     + ' details, iframe, embed, object, audio[controls], video[controls], img[usemap]';
-  // A control of its own, by markup or role (roleControl): pressed inside
-  // el, el is not what is pressed.
-  const isControl = e => e.matches(ACTIVE) || roleControl(e);
+  // A control of its own, by markup or role (roleControl; a gridcell of
+  // row el is el's): pressed inside el, el is not what is pressed.
+  const isControl = (e, el) => e.matches(ACTIVE) || roleControl(e, el);
   const labelledElsewhere = (n, el, controls = true) => {
     let below = true;
     for (let e = n; e; e = flatUp(e)) {
@@ -10291,7 +10410,7 @@ _HIT_JS = (
       if (e.localName === 'label') {
         const c = e.control;
         if (c && c !== el) return true;
-      } else if (controls && below && isControl(e)) {
+      } else if (controls && below && isControl(e, el)) {
         return true;
       } else if (e.matches(ACTIVE)) {
         return false;
@@ -10739,27 +10858,51 @@ def _labelable(node: Any) -> bool:
 
 def _shown_role(attrs: dict[str, str]) -> str | None:
     """The role the browser gives an element of attributes ``attrs``: the
-    first of its ``role`` tokens, split at any ASCII whitespace and in any
-    case, that names a concrete role (:data:`_SHOWN_ROLES`), as
-    ``shownRole`` reads it: ``"img button"`` is an ``img``."""
-    tokens = re.split(r"[ \t\n\f\r]+", attrs.get("role", "").lower())
+    first of its ``role`` tokens, split at any ASCII whitespace (a vertical
+    tab too, as Blink splits them; never a no-break space) and in any case,
+    that names a concrete role (:data:`_SHOWN_ROLES`), as ``shownRole``
+    reads it: ``"img button"`` and ``"img\vbutton button"`` are ``img``."""
+    tokens = re.split(r"[ \t\n\x0b\f\r]+", attrs.get("role", "").lower())
     return next((t for t in tokens if t in _SHOWN_ROLES), None)
 
 
-def _is_control(node: Any) -> bool:
-    """Whether DevTools ``node`` is a control of its own, as the hold of
-    the hit finds it (``control``, :data:`_HOLD_HIT_JS`): a button,
-    select, textarea or summary, an input not hidden, a link with an
-    ``href``, an element whose role (:func:`_shown_role`, its first valid
-    token: a ``<span role="img button">`` in a button is an image, the
-    button's) is interactive (:data:`_INTERACTIVE_ROLES`), or a label for
-    a control (a ``for`` set, or a labelable element in it): a press on it
-    toggles that control."""
+def _main_summary(node: Any, parent: Any) -> bool:
+    """Whether DevTools ``node``, a ``<summary>`` whose DOM parent is
+    ``parent``, is the disclosure of a ``<details>``: its parent's first
+    ``<summary>`` child. Any other summary is a box like a ``<div>``."""
+    if parent is None or str(parent.get("localName", "")).lower() != "details":
+        return False
+    first = next(
+        (
+            k
+            for k in parent.get("children", [])
+            if k.get("nodeType") == 1
+            and str(k.get("localName", "")).lower() == "summary"
+        ),
+        None,
+    )
+    return first is not None and first.get("backendNodeId") == node.get("backendNodeId")
+
+
+def _is_control(node: Any, parent: Any = None) -> bool:
+    """Whether DevTools ``node`` (of DOM parent ``parent``) is a control of
+    its own, as the hold of the hit finds it (``control``,
+    :data:`_HOLD_HIT_JS`): a button, select or textarea, a ``<details>``'
+    first summary (:func:`_main_summary`; a ``<summary>`` anywhere else,
+    a "+" over a button named "One", is the button's), an input not
+    hidden, a link with an ``href``, an element whose role
+    (:func:`_shown_role`, its first valid token: a ``<span role="img
+    button">`` in a button is an image, the button's) is interactive
+    (:data:`_INTERACTIVE_ROLES`), or a label for a control (a ``for`` set,
+    or a labelable element in it): a press on it toggles that control."""
     if node.get("nodeType") != 1:
         return False
     attrs = _attrs(node)
     name = str(node.get("localName", "")).lower()
-    if name in _INTERACTIVE_TAGS:
+    if name == "summary":
+        if _main_summary(node, parent):
+            return True
+    elif name in _INTERACTIVE_TAGS:
         return True
     if name == "input" and attrs.get("type", "").strip().lower() != "hidden":
         return True
@@ -11077,6 +11220,9 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
         return None
     nodes: dict[int, Any] = {}
     up: dict[int, int] = {}
+    # Each node's DOM parent (a <summary> is a control only as its
+    # <details>' first: _is_control).
+    dom_up: dict[int, int] = {}
     closed: set[int] = set()
     stack: list[tuple[Any, int | None, bool]] = [(root, None, False)]
     while stack:
@@ -11095,6 +11241,7 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
                 (shadow, key, hidden or shadow.get("shadowRootType") == "closed")
             )
         for child in node.get("children", []):
+            dom_up[child["backendNodeId"]] = key
             stack.append((child, key, hidden))
         # A press on ::before/::after text hits the pseudo-element: it
         # renders in its element, whose own style the walk takes.
@@ -11105,19 +11252,23 @@ def _flat_hit(devtools: Any, px: float, py: float, group: str) -> FlatHit | None
     if hit not in nodes:
         return None
     key: int | None
+
     # Whether the hit is in a control inside a closed shadow root, up
     # through the slot a light-DOM node renders in too: a "+" slotted into
     # a closed root's switch is on the switch.
+    def is_control(key: int) -> bool:
+        return _is_control(nodes[key], nodes[dom_up[key]] if key in dom_up else None)
+
     control, key = False, hit
     while key is not None and not control:
-        control = key in closed and _is_control(nodes[key])
+        control = key in closed and is_control(key)
         key = up.get(key)
     # The text of the control the hit is in (its "+" icon renders in a
     # button whose "Open" may turn "Preview"), else the hit's own: only
     # what shows of it.
     shown, key = nodes[hit], hit
     while key is not None:
-        if _is_control(nodes[key]):
+        if is_control(key):
             shown = nodes[key]
             break
         key = up.get(key)
@@ -11337,6 +11488,7 @@ def _closed_roots_held(root: Any, hit: int) -> list[int]:
     root."""
     nodes: dict[int, Any] = {}
     up: dict[int, int] = {}
+    dom_up: dict[int, int] = {}
     stack: list[tuple[Any, int | None]] = [(root, None)]
     while stack:
         node, parent = stack.pop()
@@ -11347,6 +11499,8 @@ def _closed_roots_held(root: Any, hit: int) -> list[int]:
             up[key] = slot["backendNodeId"]
         elif parent is not None:
             up[key] = parent
+        for kid in node.get("children", []):
+            dom_up[kid["backendNodeId"]] = key
         for kid in (
             node.get("shadowRoots", [])
             + node.get("children", [])
@@ -11364,7 +11518,9 @@ def _closed_roots_held(root: Any, hit: int) -> list[int]:
     while key is not None and nodes[key].get("nodeType") != 9:
         if closed(nodes[key]):
             found.append(key)
-        if control is None and _is_control(nodes[key]):
+        if control is None and _is_control(
+            nodes[key], nodes[dom_up[key]] if key in dom_up else None
+        ):
             control = key
         key = up.get(key)
     below = [nodes[hit if control is None else control]]
@@ -11576,8 +11732,8 @@ _PRESSABLE_JS = (
 #: only where every token before it names none), else null; as Playwright
 #: reads it (``explicitRole(el)``: tokens split at spaces alone, so
 #: ``"img\tbutton button"`` is a ``button``), and as the browser reads it
-#: (``shownRole(el)``: split at any ASCII whitespace and in any case, as
-#: ARIA has it, so that one is an ``img``; every concrete role Chromium
+#: (``shownRole(el)``: split at any ASCII whitespace, a vertical tab too,
+#: and in any case, as Blink splits it, so that one is an ``img``; every concrete role Chromium
 #: knows, WAI-ARIA 1.3's, Graphics-ARIA's and DPUB-ARIA's too, so
 #: ``role="graphics-symbol button"`` and ``role="image button"`` are
 #: images; ``sectionheader`` and ``sectionfooter`` too, which Chromium 125
@@ -11590,7 +11746,7 @@ _EXPLICIT_ROLE_JS = (
     + """);
   const explicitRole = e => (domAttr(e, 'role') || '').split(' ').map(r => r.trim())
     .find(r => VALID_ROLES.has(r)) || null;
-  const shownRole = e => (domAttr(e, 'role') || '').toLowerCase().split(/[ \\t\\n\\f\\r]+/)
+  const shownRole = e => (domAttr(e, 'role') || '').toLowerCase().split(/[ \\t\\n\\v\\f\\r]+/)
     .find(r => SHOWN_ROLES.has(r)) || null;
 """
 )
@@ -11955,9 +12111,18 @@ _HOLD_HIT_JS = (
   const INTERACTIVE = new Set("""
     + json.dumps(sorted(_INTERACTIVE_ROLES))
     + """);
+  // A <summary> only as the first summary child of its <details>, the
+  // disclosure (a "+" <summary> over <button aria-label="One"> is the
+  // button's).
+  const mainSummary = e => {
+    const p = domParentNode(e);
+    return !!p && domNodeType(p) === 1 && domMatches(p, 'details')
+      && Element.prototype.querySelector.call(p, ':scope > summary') === e;
+  };
   const control = () => {
     for (let e = hit; e && domNodeType(e) === 1; e = flatUp(e)) {
-      if (domMatches(e, 'button, a[href], input, select, textarea, summary')
+      if (domMatches(e, 'button, a[href], input, select, textarea')
+          || (domMatches(e, 'summary') && mainSummary(e))
           || INTERACTIVE.has(shownRole(e))) {
         return e;
       }

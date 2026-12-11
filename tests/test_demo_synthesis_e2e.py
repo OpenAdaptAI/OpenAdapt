@@ -17361,6 +17361,398 @@ def test_a_decoration_or_outline_parts_the_marker_only_in_ink(
         context.close()
 
 
+# --- Codex R64: wrapped text parted in its formatting context, summaries ---
+# --- only in details, rows by the first valid role, outlines auto ----------
+
+
+def _r64_site(body: str, script: str = "") -> str:
+    """``body`` between an empty ``#list`` and a disabled Next."""
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f'<div id="list"></div>{body}<button id="next" disabled>Next</button>'
+        f"<script>{script}</script></body></html>"
+    )
+
+
+_R64_BOX = 'style="width:120px;font:16px/24px monospace"'
+_R64_FLOAT = '<span style="float:right">Pending</span>'
+
+#: "No rows" wrapped in a block that is no formatting context of its own,
+#: something outside that block shown between "No " and "rows".
+_R64_WRAPPED_APART = {
+    "outer-float": f"<div {_R64_BOX}>{_R64_FLOAT}<div>No rows</div></div>",
+    "sibling-float": f"<div {_R64_BOX}><div>{_R64_FLOAT}</div><div>No rows</div></div>",
+    "nested-section": (
+        f"<div {_R64_BOX}>{_R64_FLOAT}<section><div>No rows</div></section></div>"
+    ),
+    "paragraph": f'<div {_R64_BOX}>{_R64_FLOAT}<p style="margin:0">No rows</p></div>',
+    "positioned": (
+        '<div style="position:relative;width:120px;font:16px/24px monospace">'
+        '<span style="position:absolute;top:0;right:0">Pending</span>'
+        '<div style="width:40px">No rows</div></div>'
+    ),
+    # A flow-root lays out its own lines; "Pending" set over it from
+    # outside paints between them all the same.
+    "overlay-past-a-context": (
+        '<div style="position:relative;width:120px;font:16px/24px monospace">'
+        '<span style="position:absolute;top:0;left:30px">Pending</span>'
+        '<div style="width:40px;display:flow-root">No rows</div></div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R64_WRAPPED_APART))
+def test_text_wrapped_in_a_block_is_parted_by_what_its_context_shows(
+    env: Env, case: str
+) -> None:
+    # Codex R64: "No rows" wrapped in a plain <div> (or <p>, or a <div>
+    # in a <section>) beside a float "Pending" of the box around it, or
+    # one in the block before it, or an absolute "Pending" over it, read
+    # "No Pending rows" as "No rows": only the nearest block was looked
+    # in, and the list ended with []. What shows between two lines is
+    # looked for in the formatting context the lines are laid out in, and
+    # any box from outside it painting over it.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r64_site(_R64_WRAPPED_APART[case])
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is False
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<div style="width:40px;font:16px/24px monospace"><section><div>No rows'
+        "</div></section></div>",
+        '<div style="width:40px;font:16px/24px monospace"><p style="margin:0">'
+        "No rows</p></div>",
+        '<div style="display:flex;font:16px/24px monospace"><div style="width:40px">'
+        "No rows</div><div>Pending</div></div>",
+    ],
+    ids=["nested", "paragraph", "flex-column-beside"],
+)
+def test_text_wrapped_in_nested_blocks_with_nothing_between_reads_whole(
+    env: Env, body: str
+) -> None:
+    # Nothing shows between "No " and "rows" in their formatting context
+    # (a column beside it is a context of its own): one marker.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    context, pager = _r51_list_pager(
+        env, _r64_site(body), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is True
+        assert (
+            collect_list_and_detail(
+                pager,
+                identity={"last": "Rivera", "first": "Ana"},
+                settle_polls=2,
+                settle_s=0.01,
+            )
+            == []
+        )
+    finally:
+        context.close()
+
+
+_R64_SUMMARY_COVER = '<summary style="position:absolute;inset:0">+</summary>'
+
+#: Each case: whether it is in a closed shadow root, its content (``#open``
+#: in the light DOM, the root's first child in a closed one) and the
+#: change made right before the last look.
+_R64_SUMMARIES = {
+    "div-button": (
+        False,
+        f'<div role="button" id="open" aria-label="One" {_R63_BOX}>'
+        f"{_R64_SUMMARY_COVER}</div>",
+        "document.getElementById('open').setAttribute('aria-label', 'Two');",
+    ),
+    "button": (
+        False,
+        f'<button id="open" aria-label="One" {_R63_BOX}>{_R64_SUMMARY_COVER}</button>',
+        "document.getElementById('open').setAttribute('aria-label', 'Two');",
+    ),
+    "in-details": (
+        False,
+        "<details open><summary>First</summary>"
+        f'<div role="button" id="open" aria-label="One" {_R63_BOX}>'
+        f"{_R64_SUMMARY_COVER}</div></details>",
+        "document.getElementById('open').setAttribute('aria-label', 'Two');",
+    ),
+    "closed-div-button": (
+        True,
+        f'<div role="button" aria-label="One" {_R63_BOX}>{_R64_SUMMARY_COVER}</div>',
+        "root.firstChild.setAttribute('aria-label', 'Two');",
+    ),
+}
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "kept"])
+@pytest.mark.parametrize("case", sorted(_R64_SUMMARIES))
+def test_a_summary_outside_details_is_no_control_of_its_own(
+    env: Env, case: str, changed: bool
+) -> None:
+    # Codex R64: a <summary> not the first one in a <details> is no
+    # disclosure, only a box: a "+" <summary> over a button named "One"
+    # was held as the control, and the button's name turned "Two" between
+    # the hit check and the press went unseen. Only a details' first
+    # summary is a control; the hold takes the button around any other.
+    closed, content, change = _R64_SUMMARIES[case]
+    site = (
+        _closed_button_site(
+            _R60_COUNTERS + f"window.change = () => {{ {change} }};", content
+        )
+        if closed
+        else _r63_light_site(content, change)
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        if changed:
+            _r55_change_after_aim(kernel, "window.change()")
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.clicks]") == [1, 1]
+    finally:
+        context.close()
+
+
+def _r64_row_site(cell: str, table: str = "") -> str:
+    return _r64_site(
+        f'<table id="results"{table}><tbody><tr onclick="window.opens++">'
+        f'<td style="padding:0">{cell}</td></tr></tbody></table>',
+        "window.opens = 0; window.inner = 0;",
+    )
+
+
+@pytest.mark.parametrize("role", ["img button", "none button", "img\vbutton button"])
+def test_a_row_is_clicked_on_a_span_whose_first_valid_role_is_none_of_a_control(
+    env: Env, role: str
+) -> None:
+    # Codex R64: a <span role="img button"> filling a row's cell was taken
+    # for a control by any role token, and the row "covered"; its role is
+    # its first valid token, an img.
+    site = _r64_row_site(
+        f'<span role="{role}" style="display:block;width:200px;height:30px">'
+        "Rivera, Ana</span>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "combobox",
+        "listbox",
+        "slider",
+        "spinbutton",
+        "textbox",
+        "searchbox",
+        "treeitem",
+        "gridcell",
+        "scrollbar",
+    ],
+)
+def test_a_row_is_clicked_beside_a_control_of_any_interactive_role(
+    env: Env, role: str
+) -> None:
+    # Codex R64: a role="combobox" span in a row was no control to the row
+    # click (only ten roles were), and the press landed on it: the row
+    # never opened. Every interactive role is a control of its own.
+    site = _r64_row_site(
+        f'<span role="{role}" style="display:inline-block;width:120px;height:30px"'
+        ' onclick="window.inner++;event.stopPropagation()">Edit</span>'
+        "<span>Rivera, Ana</span>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("[window.opens, window.inner]") == [1, 0]
+    finally:
+        context.close()
+
+
+def test_a_grid_row_of_gridcells_is_clicked(env: Env) -> None:
+    # A row whose own cells are gridcells is still pressed on a cell.
+    site = _r64_site(
+        '<table id="results" role="grid"><tbody><tr role="row"'
+        ' onclick="window.opens++"><td role="gridcell">Rivera, Ana</td>'
+        '<td role="gridcell">1970-01-01</td></tr></tbody></table>',
+        "window.opens = 0;",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+def _r64_long_wrap_site(lines: int) -> str:
+    """One text node wrapped onto ``lines`` lines beside a display:
+    contents element's ::before."""
+    return _r64_site(
+        '<div style="width:120px;font:16px/24px monospace">'
+        '<b class="g" style="display:contents"></b>'
+        + "abcdefghij " * lines
+        + "</div><style>.g::before { content: 'x' }</style>"
+    )
+
+
+def test_text_wrapped_onto_many_lines_beside_generated_text_is_read_in_linear_time(
+    env: Env,
+) -> None:
+    # Codex R64: every character of a text node wrapped onto n lines, each
+    # set apart (a display: contents ::before beside it), was checked
+    # against every line: 1600 lines took 1.6s. Each character finds its
+    # line by a binary search.
+    took = {}
+    for lines in (200, 400, 800, 1600):
+        context, pager = _r51_list_pager(
+            env, _r64_long_wrap_site(lines), "#list .item", "text=No rows"
+        )
+        try:
+            pager.empty_without_items()
+            runs = []
+            for _ in range(2):
+                started = time.monotonic()
+                assert pager.empty_without_items() is False
+                runs.append(time.monotonic() - started)
+            took[lines] = min(runs)
+        finally:
+            context.close()
+    print("R64 shownText scaling (s):", took)
+    # Four times the lines: ~4x linear, 16x quadratic (18x before on
+    # Chromium 149, 10x on 125, which takes longer a character).
+    assert took[1600] < 2.5, took
+    assert took[1600] < 9 * max(took[400], 0.01), took
+
+
+@pytest.mark.parametrize(
+    ("rule", "parts"),
+    [
+        ("outline: 0px auto red", True),
+        ("outline: 1px auto red", True),
+        ("outline: 1px auto transparent", False),
+        ("outline: 1px auto", False),
+    ],
+    ids=["zero-auto-red", "auto-red", "auto-transparent", "auto-current-clear"],
+)
+def test_an_auto_outline_parts_the_marker_only_in_ink(
+    env: Env, rule: str, parts: bool
+) -> None:
+    # Codex R64: an outline-style auto paints a focus ring at any width
+    # (0px auto red drew 348 red pixels) and none in a clear color (1px
+    # auto transparent, or auto in a clear currentColor, drew none); the
+    # read took width alone for the one and auto alone for the other.
+    from openadapt.demo_synthesis import collect_list_and_detail
+
+    site = _r59_separator_site(
+        f'content: "Pending"; color: transparent; {rule}; order: 1'
+    )
+    context, pager = _r51_list_pager(env, site, "#list .item", "text=No rows")
+    try:
+        assert pager.empty_without_items() is not parts
+        collect = lambda: collect_list_and_detail(  # noqa: E731
+            pager,
+            identity={"last": "Rivera", "first": "Ana"},
+            settle_polls=2,
+            settle_s=0.01,
+        )
+        if parts:
+            with pytest.raises(Escalation) as exc:
+                collect()
+            assert exc.value.code == "STALE_PAGE"
+        else:
+            assert collect() == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "kept"])
+@pytest.mark.parametrize("closed", [False, True], ids=["light", "closed"])
+def test_a_role_split_at_a_vertical_tab_is_read_as_the_browser_reads_it(
+    env: Env, closed: bool, changed: bool
+) -> None:
+    # Codex R64: role="img\vbutton button" is an img to Chromium, which
+    # splits roles at a vertical tab too; read split at the other ASCII
+    # whitespace alone it was a button, held as the control, and the
+    # button's name turned "Two" went unseen.
+    set_role = (
+        "(root || document).querySelector('span')"
+        ".setAttribute('role', 'img\\u000bbutton button');"
+    )
+    button = (
+        f'<button id="open" aria-label="One" {_R63_BOX}>'
+        '<span style="position:absolute;inset:0">+</span></button>'
+    )
+    if closed:
+        site = _closed_button_site(
+            _R60_COUNTERS
+            + set_role
+            + "window.change = () => root.firstChild.setAttribute('aria-label', 'Two');",
+            button.replace(' id="open"', ""),
+        )
+    else:
+        site = _r63_light_site(
+            button + f"<script>const root = null; {set_role}</script>",
+            "document.getElementById('open').setAttribute('aria-label', 'Two');",
+        )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        page = kernel.page
+        assert page.evaluate(
+            "(() => { const h = document.getElementById('open');"
+            " return h.querySelector('span') ? h.querySelector('span')"
+            ".getAttribute('role') : 'closed'; })()"
+        ) in ("img\x0bbutton button", "closed")
+        if changed:
+            _r55_change_after_aim(kernel, "window.change()")
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("[window.downs, window.clicks, window.opens]") == [
+                0,
+                0,
+                0,
+            ]
+        else:
+            kernel.click("open")
+            assert page.evaluate("[window.downs, window.clicks]") == [1, 1]
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
