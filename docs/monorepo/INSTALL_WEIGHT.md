@@ -113,7 +113,8 @@ distribution-count budgets are the measured counts plus about 25 percent.
 The launcher keeps `openadapt-flow[browser,hosted]` and `openadapt-agent` as
 base dependencies, so `uvx openadapt quickstart` works in one step. It also
 keeps `openadapt-verify`, which `openadapt mcpify serve` and the
-quickstart's `checked_write` snippet import. That adds four small
+quickstart's `checked_write` snippet import, on Python 3.11 and 3.12 until
+openadapt-verify 0.2.2 (3.11 to 3.14) is on PyPI. That adds four small
 distributions (openadapt-verify, cbor2, cwt, pyhpke), so the launcher's
 distribution budget is 74.
 

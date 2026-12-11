@@ -34,7 +34,6 @@ constraints = [
     { name = "scikit-image", marker = "python_full_version >= '3.14'", specifier = ">=0.26" },
     { name = "scipy", marker = "python_full_version >= '3.14'", specifier = ">=1.16.2" },
 ]
-overrides = [{ name = "openadapt-verify", marker = "python_full_version < '3.13'", specifier = ">=0.2.1,<0.3" }]
 
 [[package]]
 name = "a2a-sdk"
@@ -3248,7 +3247,7 @@ requires-dist = [
     { name = "openadapt-ml", marker = "extra == 'ml'", specifier = ">=0.2.0" },
     { name = "openadapt-retrieval", marker = "extra == 'retrieval'", specifier = ">=0.1.0" },
     { name = "openadapt-types", marker = "python_full_version < '3.15'", specifier = ">=0.24.2,<0.25.0" },
-    { name = "openadapt-verify", marker = "(python_full_version < '3.15' and platform_machine != 'x86_64') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.15' and sys_platform != 'darwin')", specifier = ">=0.2.2,<0.3" },
+    { name = "openadapt-verify", marker = "python_full_version < '3.13'", specifier = ">=0.2.1,<0.3" },
     { name = "openadapt-viewer", marker = "extra == 'viewer'", specifier = ">=0.1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "rich", marker = "python_full_version < '3.15'", specifier = ">=13.0.0" },

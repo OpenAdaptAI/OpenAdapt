@@ -673,7 +673,7 @@ def more_lines(steps: NextSteps, root: Path, seal_page: Optional[Path]) -> list[
     ]
     if steps.verify_snippet:
         lines.append(
-            f"Verify Playwright/CUA writes (pip install openadapt-verify): "
+            f"Verify Playwright/CUA writes: "
             f"{steps.verify_snippet}"
         )
     if steps.verify:
