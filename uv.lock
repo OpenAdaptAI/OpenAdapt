@@ -34,6 +34,7 @@ constraints = [
     { name = "scikit-image", marker = "python_full_version >= '3.14'", specifier = ">=0.26" },
     { name = "scipy", marker = "python_full_version >= '3.14'", specifier = ">=1.16.2" },
 ]
+overrides = [{ name = "openadapt-verify", marker = "python_full_version < '3.13'", specifier = ">=0.2.1,<0.3" }]
 
 [[package]]
 name = "a2a-sdk"
@@ -3132,6 +3133,7 @@ dependencies = [
     { name = "openadapt-agent", marker = "(python_full_version < '3.15' and platform_machine != 'x86_64') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.15' and sys_platform != 'darwin')" },
     { name = "openadapt-flow", extra = ["browser", "hosted"], marker = "(python_full_version < '3.15' and platform_machine != 'x86_64') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.15' and sys_platform != 'darwin')" },
     { name = "openadapt-types", marker = "python_full_version < '3.15'" },
+    { name = "openadapt-verify", marker = "python_full_version < '3.13'" },
     { name = "rich", marker = "python_full_version < '3.15'" },
 ]
 
@@ -3242,10 +3244,11 @@ requires-dist = [
     { name = "openadapt-flow", extras = ["vision"], marker = "(python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'flow') or (python_full_version < '3.15' and platform_machine != 'x86_64' and extra == 'flow') or (python_full_version < '3.15' and sys_platform != 'darwin' and extra == 'flow')", specifier = ">=4.2.0,<5.0.0" },
     { name = "openadapt-flow", extras = ["windows"], marker = "(python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'windows') or (python_full_version < '3.15' and platform_machine != 'x86_64' and extra == 'windows') or (python_full_version < '3.15' and sys_platform != 'darwin' and extra == 'windows')", specifier = ">=4.2.0,<5.0.0" },
     { name = "openadapt-grounding", marker = "extra == 'grounding'", specifier = ">=0.1.0" },
-    { name = "openadapt-kernel", marker = "extra == 'kernel'", specifier = ">=0.1.0,<0.2" },
+    { name = "openadapt-kernel", marker = "extra == 'kernel'", specifier = ">=0.2.0,<0.3" },
     { name = "openadapt-ml", marker = "extra == 'ml'", specifier = ">=0.2.0" },
     { name = "openadapt-retrieval", marker = "extra == 'retrieval'", specifier = ">=0.1.0" },
     { name = "openadapt-types", marker = "python_full_version < '3.15'", specifier = ">=0.24.2,<0.25.0" },
+    { name = "openadapt-verify", marker = "(python_full_version < '3.15' and platform_machine != 'x86_64') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.15' and sys_platform != 'darwin')", specifier = ">=0.2.2,<0.3" },
     { name = "openadapt-viewer", marker = "extra == 'viewer'", specifier = ">=0.1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "rich", marker = "python_full_version < '3.15'", specifier = ">=13.0.0" },
@@ -3421,6 +3424,10 @@ rdp = [
     { name = "rapidocr", marker = "(python_full_version >= '3.13' and python_full_version < '3.15' and platform_machine != 'x86_64') or (python_full_version >= '3.13' and python_full_version < '3.15' and sys_platform != 'darwin') or (python_full_version == '3.13.*' and platform_machine == 'x86_64' and sys_platform == 'darwin')" },
     { name = "rapidocr-onnxruntime", marker = "python_full_version < '3.13' or python_full_version >= '3.15'" },
 ]
+receipts = [
+    { name = "cbor2" },
+    { name = "cwt" },
+]
 vision = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.14.*' and platform_machine != 'x86_64') or (python_full_version == '3.14.*' and sys_platform != 'darwin')" },
@@ -3462,14 +3469,14 @@ wheels = [
 
 [[package]]
 name = "openadapt-kernel"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/03/c8ffc09f2c491c3c07607dd00d663c4af5c9d3e1f0a9d8a143152190a381/openadapt_kernel-0.1.0.tar.gz", hash = "sha256:f0b485463a71b5bd318ec72e8d88596969bdb7b33a2d53fba4172dc7d41684c2", size = 104042, upload-time = "2026-11-26T02:00:26.671Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/7c/70af88c99d8f63b3a93e10ec0626aa25610dfac37b4ede8a6c4835f4ccdb/openadapt_kernel-0.2.0.tar.gz", hash = "sha256:f364ff7f38aa98a57a213297de5fceca7b6f5415d1cbad9775d7b7cd6d588a73", size = 329869, upload-time = "2026-11-30T05:42:59.861Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/1b/46f7ace29915760d41ff59a22b93071da5b350a7ec809bf456ec101cfdce/openadapt_kernel-0.1.0-py3-none-any.whl", hash = "sha256:f5d745b27105b4ca7efd805d6e3fd1e0c8814e522e48239499ce5d26c06939f3", size = 43439, upload-time = "2026-11-26T02:00:25.346Z" },
+    { url = "https://files.pythonhosted.org/packages/66/a5/dd7920a6164be1d00d0b3622038a119869124bd257c0c348b5e4b83c3cd6/openadapt_kernel-0.2.0-py3-none-any.whl", hash = "sha256:52bdb0a65706b3f87296392e010baf5fc65b31eb436b2fc1ebc9c8099351b179", size = 196097, upload-time = "2026-11-30T05:42:58.36Z" },
 ]
 
 [[package]]
@@ -3547,6 +3554,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/c2/6a/93d3468422a5b3df6e2e58441fe9ce53569c367f72aeb01745fdef720289/openadapt_types-0.24.2.tar.gz", hash = "sha256:0770abefbd0939b9e41d3cb0548eeff95c59fc283c3e289ca0b2f3b6caf07e89", size = 410860, upload-time = "2026-11-24T21:48:01.152Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2f/a2/494c1fbb7484adc7b117a502b4b23417b46d82ac09de38642631e21cfca0/openadapt_types-0.24.2-py3-none-any.whl", hash = "sha256:4a160cc78ce00a3c7d835d682ecc2e20bcce79384d358e01bd0353e75b3df867", size = 265641, upload-time = "2026-11-24T21:47:59.731Z" },
+]
+
+[[package]]
+name = "openadapt-verify"
+version = "0.2.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "openadapt-flow", extra = ["receipts"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/74/0c/4c8ea9aeb9314b1e6d5d64f1bd3751072b2195dd528bd3768e9e1bf9e9d0/openadapt_verify-0.2.1.tar.gz", hash = "sha256:d26845307872e43fd6d241791b97113972ec6080233333d958af4b8f85e7f119", size = 169187, upload-time = "2026-11-24T14:14:25.459Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1a/e1/51bf20fd880567684b99528e22e02864211962d59088f4284ff3ec0f7b32/openadapt_verify-0.2.1-py3-none-any.whl", hash = "sha256:0850d3ff836ecb7e527e1a5e01c07bba5067bfb6cb0ea0b660a57bf5d2256200", size = 70414, upload-time = "2026-11-24T14:14:24.265Z" },
 ]
 
 [[package]]

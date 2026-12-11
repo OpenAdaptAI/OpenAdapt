@@ -48,9 +48,16 @@ safe_save = openadapt.wrap(
 )
 safe_save(patient_id="PT-104", note="Follow-up scheduled")
 print(safe_save.last_receipt["outcome"], safe_save.last_receipt["checked_how"])  # confirmed caller_check
+safe_save.last_receipt.save("receipt.json")
 ```
 
-Check a receipt with `openadapt verify receipt.json`. It accepts only a receipt signed by a key pinned on this computer (or with `--keys FILE`), never the key a receipt carries.
+Then check the saved receipt:
+
+```bash
+openadapt verify receipt.json
+```
+
+It accepts only a receipt signed by a key pinned on this computer (or with `--keys FILE`), never the key a receipt carries. `openadapt verify receipt receipt.json` runs the same check. Without a terminal (a coding agent or CI), `openadapt trust init` keeps the key in a `0600` file and prints its path instead of waiting on a Keychain prompt.
 
 To wrap an agent, pass a write-ahead log:
 
@@ -63,9 +70,9 @@ safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
 
 `safe_agent` keeps your agent's `act(observation, task)` interface. The log is written to disk before and after each save. If the process crashes and restarts with the same `run_id` and `task_id` on the task, it skips the saves the log already records as verified instead of making them again. The log keys its records on those two fields, so give every task its own pair; tasks without them share one key.
 
-### Try It in 30 Seconds
+### Try the Quickstart
 
-Run the quickstart against a bundled demo app (no account or API key required). A script records a task in a demo clinic app, OpenAdapt compiles it into a program, and the program runs three ways. A normal save is VERIFIED after OpenAdapt checks the screen and reopens the record. A save to a demo server whose saved record is missing the typed note is STOPPED for a person to check. In a batch whose runner is killed after note 1 and restarted, note 1 is skipped and each note is saved once.
+Run the quickstart against a bundled demo app (no account or API key required). It takes a few minutes, including the first browser start. A script records a task in a demo clinic app, OpenAdapt compiles it into a program, and the program runs three ways. A normal save is VERIFIED after OpenAdapt checks the screen and reopens the record. A save to a demo server whose saved record is missing the typed note is STOPPED for a person to check. In a batch whose runner is killed after note 1 and restarted, note 1 is skipped and each note is saved once.
 
 ```bash
 uvx --python 3.12 openadapt@latest quickstart
@@ -77,7 +84,9 @@ uvx --python 3.12 openadapt@latest quickstart
 # Wrap any agent with before-click checks and signed receipts
 openadapt wrap --task task.yaml -- claude -p "submit the invoice"
 
-# Expose verified workflows to Claude Code, Codex, or Cursor as a local MCP server
+# Give Claude Code the sandbox workflow as a local MCP server
+claude mcp add openadapt -- uvx --python 3.12 openadapt@latest agent serve
+# Any other MCP client (Codex, Cursor): run this as a stdio server
 openadapt agent serve
 
 # Serve JIT-compiled plans as zero-token stdio MCP tools
@@ -173,7 +182,9 @@ Supporting packages in this monorepo: [`openadapt-desktop`](https://github.com/O
 <details>
 <summary>Release status</summary>
 
-The block below is generated from the signed public lifecycle record.
+For the current release and the version of every package in it, see [`platform-manifest.json`](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/platform-manifest.json) and [PyPI](https://pypi.org/project/openadapt/).
+
+The block below is generated from the signed public lifecycle record. It names the versions admitted in its last snapshot, not the current release.
 
 <!-- BEGIN PRODUCTION LIFECYCLE -->
 The last signed lifecycle snapshot (September 2026) has seven active target admissions.

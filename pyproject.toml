@@ -90,6 +90,11 @@ dependencies = [
     # `openadapt-agent` command without a second package. 2.3.0 is the first
     # release that installs on Python 3.13 and 3.14, matching Flow 4.2.0.
     "openadapt-agent>=2.3.0,<3; python_version < '3.15' and (sys_platform != 'darwin' or platform_machine != 'x86_64' or python_version < '3.14')",
+    # `openadapt mcpify serve` and the quickstart's `checked_write` snippet
+    # import openadapt_verify, so the base install carries it. 0.2.2 is the
+    # first release that installs on Python 3.13 and 3.14; release it before
+    # the launcher that requires it.
+    "openadapt-verify>=0.2.2,<0.3; python_version < '3.15' and (sys_platform != 'darwin' or platform_machine != 'x86_64' or python_version < '3.14')",
 ]
 
 [project.optional-dependencies]
@@ -161,9 +166,10 @@ agent = [
 ]
 # The commit-boundary and shadow-to-autopilot runtime behind `openadapt kernel`.
 # An alpha, so it is opt-in (`pip install 'openadapt[kernel]'`) and capped
-# below its next minor release, which may break its API.
+# below its next minor release, which may break its API. 0.2.0 is the current
+# release on PyPI.
 kernel = [
-    "openadapt-kernel>=0.1.0,<0.2",
+    "openadapt-kernel>=0.2.0,<0.3",
 ]
 # Agent-to-agent handoffs over the A2A (Agent2Agent) protocol:
 # `openadapt agent serve --a2a`. Handoffs over MCP, HTTP and files need no extra.
@@ -266,6 +272,14 @@ constraint-dependencies = [
     # pin the lock for Intel Macs only, and other platforms keep the newest.
     "onnxruntime<=1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "opencv-python<4.13; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+# Lock generation only: the base install requires openadapt-verify 0.2.2, the
+# first release on Python 3.13 and 3.14, and it is not on PyPI until its
+# release. Until then the lock resolves the published 0.2.1 on the Pythons it
+# supports. CI installs the in-tree package over the lock. Delete this when
+# relocking after the 0.2.2 release.
+override-dependencies = [
+    "openadapt-verify>=0.2.1,<0.3; python_version < '3.13'",
 ]
 
 [tool.ruff]

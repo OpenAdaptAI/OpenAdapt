@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openadapt-verify"
-version = "0.2.1"
+version = "0.2.2"
 description = "Verify an agent's writes through an independent system-of-record read path"
 readme = "README.md"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.15"
 license = "MIT"
 # Flow 3's base install is its verifier, ledger, journal and receipts without
 # the vision stack (NumPy, OpenCV, Pillow, RapidOCR), which is Flow's `vision`

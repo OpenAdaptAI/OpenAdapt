@@ -311,3 +311,8 @@ __all__ = [
     # From evals
     "DemoLibrary",
 ]
+
+
+def __dir__() -> list[str]:
+    """List the lazy exports too, so ``dir(openadapt)`` and IDEs show ``wrap``."""
+    return sorted(set(globals()) | set(__all__))

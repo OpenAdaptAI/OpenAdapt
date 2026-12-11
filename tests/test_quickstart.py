@@ -450,7 +450,7 @@ def test_finale_has_one_next_step_and_the_rest_behind_more(root):
     assert len(finale) <= 16, finale
     at = finale.index("Next: Give your agent this task as a tool")
     assert finale[at + 1] == (
-        "  claude mcp add openadapt -- openadapt agent serve --allow-run"
+        "  claude mcp add openadapt -- openadapt agent serve"
     )
     assert sum(1 for line in finale if line.startswith("Next: ")) == 1
     assert (
@@ -470,7 +470,7 @@ def test_more_lists_every_other_next_step(root):
     lines = more_lines(steps, root, root / "run-1" / "seal.html")
     assert lines[0] == (
         "Give your agent this task as a tool (Claude Code): claude mcp add "
-        "openadapt -- openadapt agent serve --allow-run"
+        "openadapt -- openadapt agent serve"
     )
     joined = "\n".join(lines)
     assert "Try it on your own app: openadapt record --backend web" in joined
@@ -955,7 +955,7 @@ def test_terminal_finale_is_short_with_every_optional_line(root, monkeypatch):
     steps = NextSteps(
         verify="openadapt seal verify qs",
         record="openadapt record --backend web --url https://your-app.example --out my-task",
-        agent="openadapt agent serve --allow-run",
+        agent="openadapt agent serve",
         keep="uv tool install --python 3.12 openadapt",
         shadow="Your shell's openadapt is 1.5.1 at /opt/x; the commands above use uvx.",
     )
@@ -987,7 +987,7 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "database" not in text
     assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
-    assert "claude mcp add openadapt -- openadapt agent serve --allow-run" in text
+    assert "claude mcp add openadapt -- openadapt agent serve" in text
     assert text.count("Next  ") == 1
     assert "Your own app: openadapt record --backend web" in text
     assert 'Playwright/CUA drop-in: with checked_write("verify.yaml", values)' in text
@@ -1022,9 +1022,9 @@ def test_narrow_terminal_stacks_and_never_boxes_a_wrapped_command(root):
     seal = (root / "run-1" / "seal.html").resolve().as_uri()
     assert wide == [
         f"Open it  {seal}",
-        "› claude mcp add openadapt -- openadapt agent serve --allow-run",
+        "› claude mcp add openadapt -- openadapt agent serve",
     ]
-    assert "› claude mcp add openadapt -- openadapt agent serve --allow-run" in output
+    assert "› claude mcp add openadapt -- openadapt agent serve" in output
 
 
 def test_a_terminal_animates_and_a_recording_does_not(root):

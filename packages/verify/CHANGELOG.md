@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v0.2.2 (unreleased)
+
+- Install on Python 3.13 and 3.14. `requires-python` is now `>=3.11,<3.15`,
+  the same range as openadapt-flow 4.2.0, so `pip install openadapt` can
+  depend on this package on every Python the launcher supports.
+
 ## v0.2.1 (2026-11-23)
 
 Published after [#2589](https://github.com/OpenAdaptAI/OpenAdapt/pull/2589),
