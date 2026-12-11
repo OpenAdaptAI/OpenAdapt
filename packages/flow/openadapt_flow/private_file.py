@@ -320,13 +320,22 @@ def _windows_error(exc: Any, path: str) -> OSError:
 
 
 def _win32() -> tuple[Any, Any, Any]:
-    """``pywintypes``, ``win32con`` and ``win32file``; refused
-    (:class:`PrivateFileError`) without them: nothing is opened unchecked."""
+    """``pywintypes``, ``win32con`` and ``win32file``; on a Windows without
+    pywin32 the same calls through ``kernel32`` by ``ctypes``
+    (:func:`~.win32_files.kernel32_modules`). Refused
+    (:class:`PrivateFileError`) without either: nothing is opened unchecked."""
     try:
         import pywintypes
         import win32con
         import win32file
     except ImportError as exc:
+        if _windows():
+            from openadapt_flow import win32_files
+
+            try:
+                return win32_files.kernel32_modules()
+            except (OSError, AttributeError):
+                pass
         raise PrivateFileError(
             errno.EACCES, "Windows file checks need the OpenAdapt Windows runtime"
         ) from exc

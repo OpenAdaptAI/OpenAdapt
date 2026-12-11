@@ -202,7 +202,7 @@ def test_a_key_error_is_never_taken_for_an_unpublished_commit(tmp_path, monkeypa
     )
     monkeypatch.setattr(sealed_set, "_derive", refuse)
     with pytest.raises(sealed_set.SealedSetRestoreRequired):
-        sealed_set._committed_whole(tmp_path, None, lambda kind: None, None)
+        sealed_set._committed_whole(tmp_path, None, lambda kind: None)
 
 
 # 3. P1: a header whose plain file was rolled back is no whole commit.

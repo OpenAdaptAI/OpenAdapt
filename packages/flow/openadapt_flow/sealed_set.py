@@ -782,26 +782,49 @@ def _prior_unindexed(key: Optional[Any], physical: str, kept: bytes) -> bool:
     return entry is not None and entry.classification in ("structural", "export")
 
 
+#: A run's plain files the durable store writes in place, beside the set's
+#: index (its claim, attended capability secret and action lease); with the
+#: run's lock files they are the only plain files that change on disk
+#: outside the set's own writes.
+_DURABLE_STORE_FILES: Final = frozenset(
+    {".durable_run.claim", ".attended_capability.key", ".attended_action.lease"}
+)
+
+
 def _changes_outside_the_set(kind: str, rel: str, codec: str) -> bool:
     """Whether ``rel`` may change on disk outside the set's own writes:
-    another store's ciphertext (``external``) or a run's lock file."""
-    return codec == "external" or (kind == "run" and _is_lock_file(rel))
+    another store's ciphertext (``external``), or a run's lock file or a
+    plain file the durable store writes in place. Every other file (a
+    receipt, a manifest) changes only through the set."""
+    return codec == "external" or (
+        kind == "run" and (rel in _DURABLE_STORE_FILES or _is_lock_file(rel))
+    )
+
+
+def _header_key(
+    header: dict[str, object], passphrase: Callable[[str], Optional[str]]
+) -> Any:
+    """``header``'s set key. A version 3 header opens through its own
+    recipients, so no passphrase is asked for (asking reads the header on
+    disk by path, which may be the corrupt one a commit left)."""
+    if header.get("version") == ENVELOPE_VERSION:
+        return _derive(header, None)
+    return _derive(header, passphrase(str(header["kind"])))
 
 
 def _committed_whole(
     root: Path,
     root_fd: Optional[int],
     passphrase: Callable[[str], Optional[str]],
-    prior: Optional[dict[str, dict[str, str]]],
     proven: bool = False,
 ) -> bool:
     """Whether the header on disk holds an index that authenticates and
     whose files (sealed and plain alike) are all at their paths, holding
     the bytes it records: a commit cut off once its index was on disk,
-    which stands. A run's plain file the durable store changes beside its
-    index counts against it only when it holds what the kept header's
-    authenticated index (``prior``) records, or is gone where that index
-    records none: the commit rolled it back. A key that can't open the
+    which stands. Only a file that changes outside the set's own writes
+    (:func:`_changes_outside_the_set`) is not checked; any other file
+    missing or holding other bytes (a commit that rolled it back) means
+    the commit was not published, finished set or not. A key that can't open the
     set (:class:`SealedSetKeyError`) is raised; one that opens no index
     on disk is raised too unless the kept header already ``proven`` it the
     set's key (then the header on disk is no commit of this set)."""
@@ -817,8 +840,7 @@ def _committed_whole(
         return False
     kind = str(header.get("kind"))
     try:
-        set_key = _derive(header, passphrase(kind))
-        files = _open_index(root, header, set_key)
+        files = _open_index(root, header, _header_key(header, passphrase))
     except SealedSetKeyError:
         raise
     except (ValueError, KeyError, SealedSetError, crypto.CryptoError):
@@ -836,29 +858,21 @@ def _committed_whole(
             )
         except OSError:
             raw = None
-        if raw is not None and _sha256(raw) == entry["sha256"]:
-            continue
-        if codec == "set" or kind != "run":
-            return False
-        was = None if prior is None else prior.get(rel)
-        if raw is None and prior is not None and was is None:
-            return False
-        if raw is not None and was is not None and _sha256(raw) == was["sha256"]:
+        if raw is None or _sha256(raw) != entry["sha256"]:
             return False
     return True
 
 
-def _kept_index(
+def _kept_header_proven(
     root: Path,
     root_fd: Optional[int],
     spare: str,
     passphrase: Callable[[str], Optional[str]],
-) -> tuple[Optional[dict[str, dict[str, str]]], bool]:
-    """The authenticated index of the prior header a commit kept
-    (``spare``), None when it holds none, and whether opening it proved
-    the caller's key the set's. Whatever does not open it (a missing,
-    locked or foreign key, a wrong passphrase) is raised before anything
-    on disk is changed."""
+) -> bool:
+    """Open the prior header a commit kept (``spare``) and its index, if
+    any, with the caller's key, and say whether that proved the key the
+    set's. Whatever does not open it (a missing, locked or foreign key, a
+    wrong passphrase) is raised before anything on disk is changed."""
     try:
         raw = _read_entry(
             Path(spare) if root_fd is not None else root / spare, dir_fd=root_fd
@@ -869,11 +883,12 @@ def _kept_index(
             f"can't be read: {exc}"
         ) from exc
     header = parse_header_bytes(raw)
-    set_key = _derive(header, passphrase(str(header["kind"])))
+    set_key = _header_key(header, passphrase)
     if not isinstance(header.get("index"), str):
         # A version 3 header's MAC proves its key; an older one's none.
-        return None, header.get("version") == ENVELOPE_VERSION
-    return _open_index(root, header, set_key), True
+        return header.get("version") == ENVELOPE_VERSION
+    _open_index(root, header, set_key)
+    return True
 
 
 def _recover_interrupted(
@@ -885,7 +900,7 @@ def _recover_interrupted(
     """Finish an interrupted commit in ``root`` as one step, under its
     mutation lock, for every opener (:meth:`SealedSet.open` and a writer
     resumed on an unfinished set alike). A prior header kept beside the
-    header is first opened with the caller's key (:func:`_kept_index`):
+    header is first opened with the caller's key (:func:`_kept_header_proven`):
     one that does not open it changes nothing. It is then removed when the
     header on disk already holds a whole index (:func:`_committed_whole`):
     the commit was published, and stands. Otherwise it is put back
@@ -898,8 +913,8 @@ def _recover_interrupted(
     spares = [rel for rel in present if _HEADER_SPARE.fullmatch(rel)]
     whole = False
     if len(spares) == 1:
-        prior, proven = _kept_index(root, root_fd, spares[0], passphrase)
-        whole = _committed_whole(root, root_fd, passphrase, prior, proven)
+        proven = _kept_header_proven(root, root_fd, spares[0], passphrase)
+        whole = _committed_whole(root, root_fd, passphrase, proven)
     if whole:
         name = spares[0] if root_fd is not None else os.fspath(root / spares[0])
         try:
@@ -921,7 +936,7 @@ def _recover_interrupted(
     except OSError as exc:
         raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
     header = parse_header_bytes(raw)
-    set_key = _derive(header, passphrase(str(header["kind"])))
+    set_key = _header_key(header, passphrase)
     indexed = (
         _open_index(root, header, set_key)
         if isinstance(header.get("index"), str)
