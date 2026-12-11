@@ -18373,6 +18373,116 @@ def test_text_wrapped_under_generated_text_drawn_past_its_box_is_parted(
         context.close()
 
 
+#: The body's ::before, "Pending" in flow above where "No rows" lays out.
+_R69_BODY = (
+    "body { margin: 0; font: 16px/24px monospace } body::before {"
+    ' content: "Pending"; display: block; margin-left: 30px }'
+)
+#: A flow-root around "No rows" whose ::before is "Pending" in flow.
+_R69_HOST = (
+    '<style>.host::before { content: "Pending"; display: block;'
+    " margin-left: 30px }</style>"
+    f'<div class="host" style="display:flow-root;width:160px;{_R65_MONO}">'
+)
+
+#: Wrapped "No rows" moved onto generated text a box around it lays out in
+#: flow (by a box between it and its formatting context, or by a negative
+#: margin), or under generated text laid out past the box it is sized to
+#: (Gemini R69).
+_R69_OVERLAID = {
+    "body-over-relative": (
+        f"<style>{_R69_BODY} {_R68_AWAY}</style>"
+        '<div style="position:relative;top:-24px;width:40px">No rows</div>'
+    ),
+    "body-over-transform": (
+        f"<style>{_R69_BODY} {_R68_AWAY}</style>"
+        '<div style="transform:translateY(-24px);width:40px">No rows</div>'
+    ),
+    "body-over-negative-margin": (
+        f"<style>{_R69_BODY} {_R68_AWAY}</style>"
+        '<div style="display:flow-root;margin-top:-24px;width:40px">No rows</div>'
+    ),
+    "host-over-relative": (
+        f"{_R69_HOST}"
+        '<div style="position:relative;top:-24px;width:40px">No rows</div></div>'
+    ),
+    "two-lines-held-to-one": (
+        '<style>.host::before { content: "Top\\A Pending"; white-space: pre;'
+        " display: block; height: 24px; margin-left: 30px }</style>"
+        f'<div class="host" style="width:160px;{_R65_MONO}">{_R66_FLOW}</div>'
+    ),
+    "held-under-its-font": (
+        '<style>.host::before { content: "Pending"; display: block;'
+        " height: 12px; margin-left: 30px }</style>"
+        f'<div class="host" style="width:160px;{_R65_MONO}">{_R66_FLOW}</div>'
+    ),
+    "narrow-flex-body": (
+        "<style>body { margin: 0; display: flex; font: 16px/24px monospace }"
+        ' body::before { content: "Pending"; display: block; width: 20px;'
+        f" white-space: nowrap }} {_R68_AWAY}</style>"
+        '<div style="width:40px">No rows</div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R69_OVERLAID))
+def test_text_moved_onto_or_under_generated_text_past_its_box_is_parted(
+    env: Env, case: str
+) -> None:
+    # Gemini R69: wrapped "No rows" moved up onto the "Pending" its body or
+    # flow-root lays out in flow (a relative offset or transform on a box
+    # between it and that context, a negative margin on its own flow-root),
+    # or under a ::before laid out past the box it is sized to (two lines
+    # held to one's height, "Pending" held 20px wide): each was read as
+    # laid out apart from "No rows" and the list ended with []. Each parts
+    # it.
+    context, pager = _r51_list_pager(
+        env, _r64_site(_R69_OVERLAID[case]), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+#: A one-character ::before or ::after on a control far from "No rows",
+#: sized by what it holds: blockified in a flex box, or inline-block.
+_R69_CLEAR = {
+    "flex-button": (
+        '<style>button.add::before { content: "+"; margin-right: 4px }</style>'
+        f'<div style="width:40px;{_R65_MONO}">No rows</div>'
+        '<button class="add" style="display:flex;margin-top:200px">Add</button>'
+    ),
+    "inline-block-label": (
+        '<style>.req::after { content: "*"; display: inline-block; color: red }'
+        f'</style><div style="width:40px;{_R65_MONO}">No rows</div>'
+        '<label class="req" style="display:block;margin-top:200px">Name</label>'
+    ),
+    "flex-header": (
+        "<style>h1 { display: flex; position: absolute; top: 300px }"
+        ' h1::after { content: "*" }</style>'
+        f'<div style="width:40px;{_R65_MONO}">No rows</div>'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_R69_CLEAR))
+def test_text_wrapped_far_from_a_marker_sized_by_its_text_reads_whole(
+    env: Env, case: str
+) -> None:
+    # Gemini R69: a "+" or "*" blockified in a flex box or set inline-block
+    # is as wide as its text, under its font size: it was read as spilling
+    # out of its box, painting anywhere, and parted "No rows" 200px away.
+    # It holds its text: one marker.
+    context, pager = _r51_list_pager(
+        env, _r64_site(_R69_CLEAR[case]), "#list .item", "text=No rows"
+    )
+    try:
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
 #: Puts a <slot> in a new open shadow root, the page's first when none was.
 _R68_SLOT = (
     "window.slots = 0; window.slot = () => { const h ="

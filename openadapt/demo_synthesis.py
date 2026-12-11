@@ -8756,29 +8756,94 @@ _EMPTY_ALONE_JS = (
   };
   const SIDES = ['Top', 'Right', 'Bottom', 'Left'];
   // Whether e is set off its own place in flow: out of it (absolute,
-  // fixed), offset or transformed from it. What a box around it lays out
-  // in flow (its ::before) is then laid out apart from e no longer.
+  // fixed), offset, transformed or set on an offset path from it, or
+  // pulled over what comes before or beside it by a negative margin. What
+  // a box around it lays out in flow (its ::before) is then laid out apart
+  // from e no longer.
   const offFlow = e => {
     const s = getComputedStyle(e);
+    if (s.display === 'contents') return false;
     if (s.position === 'absolute' || s.position === 'fixed') return true;
     if (s.position !== 'static'
       && SIDES.some(d => parseFloat(s[d.toLowerCase()]) || 0)) return true;
+    if (SIDES.some(d => parseFloat(s['margin' + d]) < 0)) return true;
+    if (s.offsetPath && s.offsetPath !== 'none') return true;
     return [s.transform, s.translate, s.rotate, s.scale].some(v => v && v !== 'none');
   };
-  // Whether generated content (ps) draws past the room its box takes in
-  // flow, unclipped: a box held lower or narrower than its font (height,
-  // max-height, width, max-width or line-height below it: height: 0
-  // lays out nothing and paints "Pending" on what follows), or set off
-  // by a negative margin.
-  const inkOut = ps => {
+  // Whether e's ``w`` content draws past its own box, unclipped: set off
+  // it by a negative margin, set in lines lower than its font, or its text
+  // laid out (measured: each line its content holds, wrapped where its
+  // white-space wraps it) wider or, line by line, taller than the box it
+  // is sized to (height: 0 lays out nothing and paints "Pending" on what
+  // follows; "Pending" held 20px wide in one line paints 47px past it).
+  // A box sized by what it holds (an inline one, or one whose size is its
+  // text's: a "+" or "*" blockified in a flex or grid box, an inline-block
+  // one) holds it all. Content whose text is not read (a counter, an
+  // image, vertical text) spills only from a box set to no room at all.
+  const inkOut = (e, w) => {
+    const ps = getComputedStyle(e, w);
     if (SIDES.some(d => parseFloat(ps['margin' + d]) < 0)) return true;
-    const font = parseFloat(ps.fontSize), below = v => parseFloat(v) < font;
-    return (ps.overflowY === 'visible'
-      && [ps.height, ps.maxHeight, ps.lineHeight].some(below))
-      || (ps.overflowX === 'visible' && [ps.width, ps.maxWidth].some(below));
+    const openX = ps.overflowX === 'visible', openY = ps.overflowY === 'visible';
+    const font = parseFloat(ps.fontSize), line = parseFloat(ps.lineHeight);
+    if (openY && line < font) return true;
+    const room = (v, a, b) => {
+      const n = parseFloat(v);
+      if (!Number.isFinite(n)) return null;
+      return ps.boxSizing !== 'border-box' ? n : n - [`padding${a}`, `padding${b}`,
+        `border${a}Width`, `border${b}Width`].reduce((t, k) => t + (parseFloat(ps[k]) || 0), 0);
+    };
+    const wide = openX ? room(ps.width, 'Left', 'Right') : null;
+    const high = openY ? room(ps.height, 'Top', 'Bottom') : null;
+    if (wide === null && high === null) return false;
+    const tokens = contentTokens(ps.content);
+    const parts = tokens.some(t => IMAGE_FN.test(t.fn || ''))
+      || !/^horizontal/.test(ps.writingMode || 'horizontal-tb')
+      ? [null] : quoteText(e, w, ps, tokens);
+    if (parts.some(t => t === null)) return (wide !== null && wide <= 0) || (high !== null && high <= 0);
+    let text = parts.join('');
+    if (ps.textTransform === 'uppercase') text = text.toUpperCase();
+    else if (ps.textTransform === 'lowercase') text = text.toLowerCase();
+    const ws = ps.whiteSpace;
+    const breaks = /^(pre|pre-wrap|pre-line|break-spaces)$/.test(ws);
+    const spaces = /^(pre|pre-wrap|break-spaces)$/.test(ws);
+    const wraps = ps.textWrapMode ? ps.textWrapMode !== 'nowrap' : !/^(nowrap|pre)$/.test(ws);
+    const split = /anywhere|break-word/.test(ps.overflowWrap || '')
+      || /break-all|break-word/.test(ps.wordBreak || '');
+    const fits = wide === null ? Infinity : wide + 1;
+    let lines = 0, widest = 0;
+    const set = t => {
+      const n = measured(t, ps);
+      if (split && n > fits && wide > 0) {
+        lines += Math.ceil(n / wide);
+        widest = Math.max(widest, wide);
+      } else {
+        lines++;
+        widest = Math.max(widest, n);
+      }
+    };
+    for (let hard of (breaks ? text.split('\\n') : [text])) {
+      if (!spaces) hard = hard.replace(/[ \\t\\n]+/g, ' ').trim();
+      if (!wraps || wide === null) {
+        set(hard);
+        continue;
+      }
+      let cur = null;
+      for (const word of hard.split(' ')) {
+        const next = cur === null ? word : `${cur} ${word}`;
+        if (cur === null || measured(next, ps) <= fits) cur = next;
+        else {
+          set(cur);
+          cur = word;
+        }
+      }
+      set(cur || '');
+    }
+    // A normal line is never lower than its font.
+    const lh = Number.isFinite(line) ? line : font;
+    return (wide !== null && widest > fits) || (high !== null && lines * lh > high + 1);
   };
   const spills = (e, gen) => {
-    if (gen.some(w => inkOut(getComputedStyle(e, w)))) return true;
+    if (gen.some(w => inkOut(e, w))) return true;
     // The page's root and body overflow into the viewport, which scrolls
     // them: a tall page is no spill.
     const doc = e.ownerDocument;
@@ -9221,25 +9286,30 @@ _EMPTY_ALONE_JS = (
           if (crosses(b)) boxes.push(b);
         }
       }
-      // A box around scope, scope or one between set off its place in flow
-      // (offFlow: an absolute "No rows"): what the box lays out in flow
-      // (its ::before, the body's too) is laid out apart from scope no
-      // longer, and paints anywhere in the box or what overflows it.
-      let off = false;
-      for (let p = scope; p && p.nodeType === 1; p = flatParent(p)) {
-        if (off && ['::before', '::after'].some(w => generated(p, w))) {
-          const pr = p.getBoundingClientRect();
-          const b = {top: pr.top, left: pr.left,
-            bottom: pr.top + Math.max(pr.height, p.scrollHeight),
-            right: pr.left + Math.max(pr.width, p.scrollWidth)};
-          if (crosses(b)) boxes.push(b);
-        }
-        off = off || offFlow(p);
-      }
+      for (const b of flowGen(scope, false)) if (crosses(b)) boxes.push(b);
     }
     got.over[rtl] = boxIndex(boxes.map(ranked(scope, rtl).place));
     got.over[rtl].unbounded = unbounded;
     return got.over[rtl];
+  };
+  // The box of each element from p up that generates content in flow (its
+  // ::before, the body's, the root's), with what overflows it, once a box
+  // around what it holds is set off its place in flow (``off``, or offFlow
+  // from p up: an absolute "No rows", or one moved by a relative offset, a
+  // transform or a negative margin): that content is laid out apart from
+  // it no longer, and paints anywhere in the box or what overflows it.
+  const flowGen = (p, off) => {
+    const out = [];
+    for (; p && p.nodeType === 1; p = flatParent(p)) {
+      if (off && ['::before', '::after'].some(w => generated(p, w))) {
+        const pr = p.getBoundingClientRect();
+        out.push({top: pr.top, left: pr.left,
+          bottom: pr.top + Math.max(pr.height, p.scrollHeight),
+          right: pr.left + Math.max(pr.width, p.scrollWidth)});
+      }
+      off = off || offFlow(p);
+    }
+    return out;
   };
   // The line boxes of text node c, wrapped onto lines, that something
   // shown sets apart from the line before (shownText's cuts): what shows
@@ -9266,8 +9336,9 @@ _EMPTY_ALONE_JS = (
     const rtl = getComputedStyle(flatParent(c)).direction === 'rtl';
     const {place, placedOf, loose, index} = ranked(scope, rtl);
     const mine = [];
-    let looseMine = 0;
+    let looseMine = 0, moved = null;
     for (let a = c; a && a !== scope; a = flatParent(a)) {
+      if (a !== c && !moved && offFlow(a)) moved = a;
       const k = at.has(a) ? apartFrom(apart, at.get(a)) : apart.length;
       if (k < apart.length && apart[k].i === at.get(a)) {
         if (apart[k].box) mine.push(...placedOf(apart[k]));
@@ -9275,7 +9346,13 @@ _EMPTY_ALONE_JS = (
       }
     }
     const ours = boxIndex(mine), over = overScope(scope, rtl);
-    const shows = count => count(index) - count(ours) + count(over) > 0;
+    // A box between c and scope set off its place in flow (moved: "No
+    // rows" in a <div> held 24px up) sets it on what each box around it
+    // lays out in flow, scope's and those between too.
+    const lifted = boxIndex(moved ? flowGen(flatParent(moved), true)
+      .filter(g => box.some(b => b.bottom > g.top && b.top < g.bottom
+        && b.right > g.left && b.left < g.right)).map(place) : []);
+    const shows = count => count(index) - count(ours) + count(over) + count(lifted) > 0;
     const cuts = box.filter((b, j) => {
       if (!j) return false;
       if (loose.length > looseMine || over.unbounded) return true;
@@ -13329,29 +13406,30 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         selector = k.catalog.spec(self.a["item_anchor"]).selector
         k.require_origin()
         left = k._left_origin
-        k._mark_closed_hidden()
-
         got = None
         heard: bool | None = None
-        while True:
-            heard = k._heard_fresh(heard)
-            if keep:
-                got = k.page.evaluate_handle(_ROWS_JS, [selector, True, heard])
-                try:
-                    rows, forms = got.evaluate("g => [g[0], g[2] || []]")
-                except BaseException:
-                    _let_go([got])
-                    raise
-            else:
-                looked = k.page.evaluate(_ROWS_JS, [selector, False, heard])
-                rows = looked[0]
-                forms = looked[2] if len(looked) > 2 else []
-            if rows != _ASK_HEARD or heard is not None:
-                break
-            _let_go([got])
-            got = None
-            heard = k._mark_formdata_heard()
         try:
+            # Every look from the marks on, a retaken one too, rests
+            # DevTools however it ends.
+            k._mark_closed_hidden()
+            while True:
+                heard = k._heard_fresh(heard)
+                if keep:
+                    got = k.page.evaluate_handle(_ROWS_JS, [selector, True, heard])
+                    try:
+                        rows, forms = got.evaluate("g => [g[0], g[2] || []]")
+                    except BaseException:
+                        _let_go([got])
+                        raise
+                else:
+                    looked = k.page.evaluate(_ROWS_JS, [selector, False, heard])
+                    rows = looked[0]
+                    forms = looked[2] if len(looked) > 2 else []
+                if rows != _ASK_HEARD or heard is not None:
+                    break
+                _let_go([got])
+                got = None
+                heard = k._mark_formdata_heard()
             k._heard_held(heard)
             k._still_home(left)
             if rows == _NOT_CSS:
