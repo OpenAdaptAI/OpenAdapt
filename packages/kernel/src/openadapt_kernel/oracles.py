@@ -7,8 +7,8 @@ success banners:
   - extract_pdf_visible_text / verify_pdf_readback: pure-stdlib PDF content-stream
     extractor that filters invisible text render modes (3 Tr, 7 Tr) and checks
     expected fields via token-boundary matching.
-  - verify_cross_tab_dom: inspects all open pages in a Playwright browser context
-    to find persisted confirmation evidence across multi-tab workflows.
+  - verify_cross_tab_dom: reloads the target page and reads it, binding the
+    proof to that one page (other open tabs never supply values).
 """
 
 from __future__ import annotations
@@ -75,6 +75,8 @@ class OracleVerdict:
     def to_proof(self) -> ReadBackProof:
         if not self.verified:
             raise ValueError("Cannot convert unverified OracleVerdict to ReadBackProof")
+        if self.channel in ("active_dom", "caller_supplied"):
+            raise ValueError(f"A {self.channel} read is not a read-back proof")
         return ReadBackProof(
             channel=self.channel,  # type: ignore[arg-type]
             url_or_locator=self.locator,
@@ -345,57 +347,51 @@ def verify_cross_tab_dom(
     target_origin: Optional[str] = None,
     structured_bindings: Optional[Dict[str, str]] = None,
 ) -> OracleVerdict:
-    """Verify expected fields strictly on the mutated target tab/origin using field-bound matching."""
+    """Verify expected fields on the target page, read after a reload.
+
+    The proof is bound to the one page that supplied the values: the active
+    page, reloaded. Other open tabs are never pooled in, since an untouched
+    sibling tab can show the values without the save having kept them. The
+    verdict's channel is ``fresh_reload`` only when the reload ran; without
+    it (``reload_active=False``, the pre-commit check) or with values the
+    caller supplied (``structured_bindings``) the channel is one the receipt
+    bridge doesn't grade, so it can never become a proof.
+    """
     if reload_active:
         page.reload(wait_until="domcontentloaded")
         page.wait_for_timeout(120)
+    if structured_bindings:
+        channel = "caller_supplied"
+    else:
+        channel = "fresh_reload" if reload_active else "active_dom"
 
     active_url = str(getattr(page, "url", "") or "")
     active_origin = _origin_of(active_url)
     if target_origin and active_origin and not _origin_matches(active_url, target_origin):
         return OracleVerdict(
             verified=False,
-            channel="fresh_reload",
+            channel=channel,
             locator=active_url,
             missing_fields=list(expected_fields.keys()),
         )
 
-    ctx = getattr(page, "context", None)
-    if ctx is not None and active_origin:
-        pages = [
-            p for p in ctx.pages
-            if not p.is_closed()
-            and _origin_of(str(getattr(p, "url", "") or "")) == active_origin
-            and (not target_origin or _origin_matches(str(getattr(p, "url", "") or ""), target_origin))
-        ]
-    else:
-        pages = [page]
-
-    texts: List[str] = []
-    urls: List[str] = []
+    text = ""
     bindings: List[Dict[str, str]] = [
         {"key": k, "val": str(v)} for k, v in (structured_bindings or {}).items()
     ]
-    for p in pages:
-        try:
-            if p.is_closed():
-                continue
-            snap = p.evaluate(_DOM_EXTRACT_JS) or {}
-            txt = str(snap.get("text") or "")
-            if txt.strip():
-                texts.append(txt)
-                urls.append(str(p.url))
+    try:
+        if not page.is_closed():
+            snap = page.evaluate(_DOM_EXTRACT_JS) or {}
+            text = str(snap.get("text") or "")
             bindings.extend(snap.get("bindings") or [])
-        except Exception:
-            continue
+    except Exception:
+        text = ""
 
-    combined = "\n".join(texts)
-    cited, missing = token_boundary_check(expected_fields, combined, field_bindings=bindings)
-    channel = "cross_tab" if len(urls) > 1 else "fresh_reload"
+    cited, missing = token_boundary_check(expected_fields, text, field_bindings=bindings)
     return OracleVerdict(
         verified=(len(missing) == 0 and len(cited) > 0),
         channel=channel,
-        locator=urls[0] if urls else active_url,
+        locator=active_url,
         cited_substrings=cited,
         missing_fields=missing,
     )
