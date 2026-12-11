@@ -341,7 +341,7 @@
       "path": ".",
       "module": "openadapt",
       "max_mb": 680,
-      "max_dists": 74,
+      "max_dists": 70,
       "forbid": [
         "openadapt-desktop",
         "openadapt-capture",

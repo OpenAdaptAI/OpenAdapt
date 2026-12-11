@@ -115,8 +115,9 @@ base dependencies, so `uvx openadapt quickstart` works in one step. It also
 keeps `openadapt-verify`, which `openadapt mcpify serve` and the
 quickstart's `checked_write` snippet import, on Python 3.11 and 3.12 until
 openadapt-verify 0.2.2 (3.11 to 3.14) is on PyPI. That adds four small
-distributions (openadapt-verify, cbor2, cwt, pyhpke), so the launcher's
-distribution budget is 74.
+distributions (openadapt-verify, cbor2, cwt, pyhpke). On 2026-12-12 the
+launcher measured 63 distributions and 494.1 MB on macOS arm64, inside its
+budget of 70.
 
 | | Cold (empty uv cache) | Warm |
 |---|--:|--:|
