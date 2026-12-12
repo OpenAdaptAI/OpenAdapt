@@ -27,8 +27,15 @@ export function signerLine({ verdict, result = null, role = null, label = null, 
     if (record) {
         if (record.ok && verdict === 'valid')
             return { state: record.demo ? 'demo' : 'signed', text: record.signerLines.map(named).join(' · ') }
+        if (record.ok) {
+            // The receipt's own check passed but a later one (the report's
+            // digest) did not: its signer lines would read "Signed by".
+            if (verdict !== 'fails') return { state: 'unchecked', text: 'Not verified here' }
+            if (UNKNOWN_SIGNER.has(result?.reason)) return { state: 'unknown', text: 'Not verified: unknown signer' }
+            return { state: 'fails', text: REFUSALS[result?.reason] || 'Not verified' }
+        }
         if (record.reason === 'unknown_signer') return { state: 'unknown', text: 'Not verified: unknown signer' }
-        return { state: 'fails', text: named(record.signerLines?.[0] || 'Not verified') }
+        return { state: 'fails', text: record.signerLines?.[0] || 'Not verified' }
     }
     if (verdict === 'valid') {
         if (role === 'demo' || demo) return { state: 'demo', text: 'Demo key: checks only in this demo' }

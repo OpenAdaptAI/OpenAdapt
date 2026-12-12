@@ -76,6 +76,21 @@ describe('signerLine', () => {
         const changed = { ok: false, reason: 'bad_signature', signerLines: ['Not verified: the receipt was changed after it was signed'] }
         expect(signerLine({ verdict: 'fails', result: { record: changed }, label: SITE }).text).toBe(changed.signerLines[0])
     })
+    it('never says "Signed by" when the receipt checks but the report does not', () => {
+        const record = { ok: true, demo: false, signerLines: ['Signed by this computer'] }
+        expect(signerLine({ verdict: 'fails', result: { ok: false, reason: 'subject_mismatch', record }, label: SITE })).toEqual({
+            state: 'fails',
+            text: "Not verified: the report doesn't match the receipt",
+        })
+        expect(signerLine({ verdict: 'fails', result: { ok: false, reason: 'something_new', record }, label: SITE })).toEqual({
+            state: 'fails',
+            text: 'Not verified',
+        })
+        expect(signerLine({ verdict: 'unsupported', result: { ok: false, reason: 'unsupported', record }, label: SITE })).toEqual({
+            state: 'unchecked',
+            text: 'Not verified here',
+        })
+    })
 })
 
 describe('host telemetry', () => {
