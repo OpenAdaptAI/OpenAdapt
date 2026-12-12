@@ -100,6 +100,7 @@ def _call_log_summary(run_dir: Path) -> Any:
         "errors": sum(1 for r in recs if r.get("is_error")),
         "api_key_source": dict(Counter(str(r.get("api_key_source")) for r in recs)),
         "model": dict(Counter(str(r.get("model")) for r in recs)),
+        "role": dict(Counter(str(r.get("role") or "agent") for r in recs)),
         "latency_s_median": q(0.5),
         "latency_s_p90": q(0.9),
         "notional_usd_total": round(

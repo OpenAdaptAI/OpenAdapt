@@ -69,7 +69,12 @@ serves each model call with one `claude -p` call on the operator's machine, reac
 the test instances over SSH reverse tunnels. It removes API keys from the CLI's
 environment, refuses any call that reports an API-key source or a different model,
 logs every call, and stops the run on a usage limit or once the CLI-reported usage
-passes `STWEB_MAX_NOTIONAL_USD`.
+passes `STWEB_MAX_NOTIONAL_USD`. The benchmark's own LLM judge (`llm_fuzzy_match`,
+`llm_ua_match`, written for OpenAI) goes to the same server unless `OPENAI_API_KEY` is
+exported: it runs on `STWEB_EVAL_MODEL` (default `claude-haiku-5-5`) whatever model the
+judge names, its calls are logged with `"role": "evaluator"`, and `run_manifest.txt`
+records `evaluator_backend` and `evaluator_model`. If the operator's public IP changes
+mid-run, `run_ec2.sh` allows SSH from the new `/32` too and the tunnels reconnect.
 
 If one arm fails on setup, run it again alone with `STWEB_ARMS=<arm>` and a new
 `OUT_DIR`, then pass both run directories to `analyze.py` (`analyze.py RUN1 RUN2 OUT_JSON`).

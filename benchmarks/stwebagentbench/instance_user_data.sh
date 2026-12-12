@@ -12,6 +12,17 @@ chown -R ubuntu:ubuntu /home/ubuntu/.ssh
 chmod 700 /home/ubuntu/.ssh
 chmod 600 /home/ubuntu/.ssh/authorized_keys
 
+# Drop a dead client within ~30 s, so a reverse tunnel from an operator whose IP changed
+# frees 127.0.0.1:$CC_PORT and the new tunnel can bind it.
+mkdir -p /etc/ssh/sshd_config.d
+printf 'ClientAliveInterval 15\nClientAliveCountMax 2\n' > /etc/ssh/sshd_config.d/99-stweb-keepalive.conf
+if ! grep -qE '^Include /etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+  printf 'ClientAliveInterval 15\nClientAliveCountMax 2\n' >> /etc/ssh/sshd_config
+fi
+if sshd -t; then
+  systemctl reload ssh || systemctl reload sshd || true
+fi
+
 BASE_HOST=localhost
 
 # GitLab needs at least 1 GiB of shared memory.
