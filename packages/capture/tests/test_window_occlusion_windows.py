@@ -43,6 +43,8 @@ def _window(**overrides):
         "exstyle": 0,
         "thread": 9000,
         "dwm_rect": True,
+        "window_rect": True,
+        "cloak_error": None,
     }
     window.update(overrides)
     return window
@@ -90,6 +92,8 @@ class FakeDesktop:
         return hwnd
 
     def _get_window_rect(self, hwnd, rect_ref):
+        if not self.windows[hwnd.value]["window_rect"]:
+            return 0
         rect = rect_ref._obj
         rect.left, rect.top, rect.right, rect.bottom = self.windows[hwnd.value]["rect"]
         return 1
@@ -97,6 +101,11 @@ class FakeDesktop:
     def _dwm_attribute(self, hwnd, attribute, value_ref, _size):
         window = self.windows[int(hwnd.value)]
         if attribute.value == DWMWA_CLOAKED:
+            if window["cloak_error"] == "raise":
+                raise OSError("DwmGetWindowAttribute failed")
+            if window["cloak_error"] == "fail":
+                value_ref._obj.value = 2  # garbage left behind by the failed call
+                return 0x80070057  # E_INVALIDARG
             value_ref._obj.value = window["cloaked"]
         elif attribute.value == DWMWA_EXTENDED_FRAME_BOUNDS and window["dwm_rect"]:
             rect = value_ref._obj
@@ -194,6 +203,27 @@ def test_rect_without_dwm_bounds_falls_back_to_window_rect(desktop):
     desktop.above(200, rect=(450, 350, 800, 800), dwm_rect=False)
 
     assert find_window_occlusion(TARGET, TARGET_RECT) == (450, 350, 500, 400)
+
+
+@pytest.mark.parametrize("cloak_error", ["fail", "raise"])
+def test_unreadable_cloak_state_does_not_excuse_a_covering_window(desktop, cloak_error):
+    desktop.above(200, rect=(400, 300, 700, 600), cloak_error=cloak_error)
+
+    assert find_window_occlusion(TARGET, TARGET_RECT) == (400, 300, 500, 400)
+
+
+def test_unreadable_ui_thread_does_not_excuse_a_tool_window(desktop):
+    # GetWindowThreadProcessId returns 0 on error; two zeros are not one thread.
+    desktop.windows[TARGET]["thread"] = 0
+    desktop.above(200, rect=(150, 150, 300, 300), exstyle=WS_EX_TOOLWINDOW, thread=0)
+
+    assert find_window_occlusion(TARGET, TARGET_RECT) == (150, 150, 300, 300)
+
+
+def test_unreadable_rect_counts_as_covering_the_whole_target(desktop):
+    desktop.above(200, rect=(0, 0, 10, 10), dwm_rect=False, window_rect=False)
+
+    assert find_window_occlusion(TARGET, TARGET_RECT) == TARGET_RECT
 
 
 def test_unbounded_z_order_walk_fails_closed(desktop, monkeypatch):

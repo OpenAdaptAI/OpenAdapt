@@ -14,7 +14,8 @@ tooltips), or a tool window created on the target's UI thread (menus and
 dropdown lists, which Win32 creates as unowned top-level popups). These are
 structural rules, so no application is named. Everything else, including a
 layered or click-through window, counts as covering the target; an
-unreadable rectangle counts as covering all of it.
+unreadable rectangle counts as covering all of it, and an unreadable cloak
+state or UI thread never excuses a window.
 """
 
 from __future__ import annotations
@@ -48,6 +49,30 @@ def _get_window_rect(user32: object, hwnd: int) -> Rect | None:
     return (rect.left, rect.top, rect.right, rect.bottom)
 
 
+def _window_provably_cloaked(hwnd: int) -> bool:
+    """Return True only when DWM reports ``hwnd`` as cloaked.
+
+    Unlike ``window_capture._window_cloaked``, which skips a capture candidate
+    whose state is unreadable, a failed query here means the window may show
+    pixels over the target, so it is not cloaked.
+    """
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    DWMWA_CLOAKED = 14
+    cloaked = wintypes.DWORD()
+    try:
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(  # type: ignore[attr-defined,unused-ignore]
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+    except (AttributeError, OSError):
+        return False
+    return res == 0 and cloaked.value != 0
+
+
 def find_window_occlusion(target_hwnd: int, target_rect: Rect) -> Rect | None:
     """Return the first area of ``target_rect`` another window covers, or None.
 
@@ -57,7 +82,7 @@ def find_window_occlusion(target_hwnd: int, target_rect: Rect) -> Rect | None:
     import ctypes
     import ctypes.wintypes as wintypes
 
-    from openadapt_capture.window_capture import _window_cloaked, _window_rect
+    from openadapt_capture.window_capture import _window_rect
 
     user32 = ctypes.windll.user32  # type: ignore[attr-defined,unused-ignore]
     user32.GetWindow.restype = wintypes.HWND
@@ -71,10 +96,11 @@ def find_window_occlusion(target_hwnd: int, target_rect: Rect) -> Rect | None:
         if (
             user32.IsWindowVisible(hwnd)
             and not user32.IsIconic(hwnd)
-            and not _window_cloaked(hwnd)
+            and not _window_provably_cloaked(hwnd)
             and int(user32.GetAncestor(hwnd, GA_ROOTOWNER) or 0) != target_hwnd
             and not (
-                user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW
+                target_thread != 0
+                and user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW
                 and user32.GetWindowThreadProcessId(hwnd, None) == target_thread
             )
         ):
