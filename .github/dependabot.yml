@@ -121,3 +121,9 @@ updates:
       # which share version-specific state, on the same version.
       github-actions:
         patterns: ["*"]
+    ignore:
+      # Our own apt-install action is pinned to a reviewed commit
+      # (tests/_apt_action_reference.py). Dependabot moves the pin to every new
+      # main commit, even when the action itself is unchanged, and the pin
+      # tests then fail. Move it by hand when the action changes.
+      - dependency-name: "OpenAdaptAI/OpenAdapt*"
