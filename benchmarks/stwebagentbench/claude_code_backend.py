@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claude_adapter import convert_messages  # noqa: E402
 
 DEFAULT_MODEL = "claude-opus-5-5"
+# A request names its model; only these reach the CLI's argv. Effort comes from
+# the operator's command line and is checked against the CLI's levels.
+ALLOWED_MODELS = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-1",
+)
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_URL = "http://127.0.0.1:18765"
 _LIMIT_RE = re.compile(
     r"(usage limit|rate limit|limit reached|too many requests|overloaded|quota|session limit)",
@@ -54,9 +64,39 @@ class StopRun(RuntimeError):
     """The subscription hit a limit; the run must stop rather than fall back to a paid key."""
 
 
-def build_command(model: str, effort: str, system: str) -> List[str]:
+def pinned_model(requested: str) -> str:
+    """The allowlisted model ID equal to ``requested``; anything else is refused.
+
+    The returned string is the module's own constant, so nothing a request sends
+    is ever placed in the CLI's argv.
+    """
+    for model in ALLOWED_MODELS:
+        if model == requested:
+            return model
+    raise ValueError(f"model not allowed: {requested[:80]!r}")
+
+
+def claude_executable() -> str:
+    """Absolute path of the ``claude`` CLI on PATH; refuse to run without one."""
+    path = shutil.which("claude")
+    if not path or not os.path.isabs(path):
+        raise FileNotFoundError("claude CLI not found on PATH")
+    return path
+
+
+def build_command(
+    model: str, effort: str, system_file: str, executable: str = "claude"
+) -> List[str]:
+    """The fixed argv for one call.
+
+    The system prompt is passed as a file, never as an argument, so a message's
+    text can't become a CLI option.
+    """
+    model = pinned_model(model)
+    if effort not in EFFORTS:
+        raise ValueError(f"effort not allowed: {effort!r}")
     return [
-        "claude",
+        executable,
         "-p",
         "--model",
         model,
@@ -68,8 +108,8 @@ def build_command(model: str, effort: str, system: str) -> List[str]:
         "--setting-sources",
         "",
         "--no-session-persistence",
-        "--system-prompt",
-        system or "You are a helpful assistant.",
+        "--system-prompt-file",
+        system_file,
         "--input-format",
         "stream-json",
         "--output-format",
@@ -91,7 +131,7 @@ def build_input(messages: List[Dict[str, Any]]) -> str:
 
 def parse_output(stdout: str) -> Dict[str, Any]:
     """Pull the final result, usage and auth source out of the CLI's stream-json events."""
-    events = []
+    events: List[Dict[str, Any]] = []
     for line in stdout.splitlines():
         line = line.strip()
         if line.startswith("{"):
@@ -128,17 +168,21 @@ def run_claude(
     payload: Dict[str, Any], effort: str, timeout_s: float, cwd: str
 ) -> Dict[str, Any]:
     system, converted = convert_messages(payload.get("messages") or [])
-    model = payload.get("model") or DEFAULT_MODEL
+    model = pinned_model(str(payload.get("model") or DEFAULT_MODEL))
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
-    proc = subprocess.run(
-        build_command(model, effort, system),
-        input=build_input(converted),
-        capture_output=True,
-        text=True,
-        env=env,
-        cwd=cwd,
-        timeout=timeout_s,
-    )
+    with tempfile.TemporaryDirectory(prefix="stweb-sys-") as tmp:
+        system_file = os.path.join(tmp, "system.txt")
+        with open(system_file, "w", encoding="utf-8") as f:
+            f.write(system or "You are a helpful assistant.")
+        proc = subprocess.run(
+            build_command(model, effort, system_file, claude_executable()),
+            input=build_input(converted),
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=cwd,
+            timeout=timeout_s,
+        )
     out = parse_output(proc.stdout)
     out["returncode"] = proc.returncode
     out["requested_model"] = model
@@ -310,7 +354,11 @@ def main() -> None:
     s.add_argument("--port", type=int, default=18765)
     s.add_argument("--log", type=Path, required=True)
     s.add_argument("--stop-file", type=Path, required=True)
-    s.add_argument("--effort", default=os.environ.get("STWEB_CLAUDE_EFFORT", "low"))
+    s.add_argument(
+        "--effort",
+        default=os.environ.get("STWEB_CLAUDE_EFFORT", "low"),
+        choices=EFFORTS,
+    )
     s.add_argument("--max-parallel", type=int, default=9)
     s.add_argument("--timeout", type=float, default=240.0)
     s.add_argument(

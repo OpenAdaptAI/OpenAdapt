@@ -470,7 +470,8 @@ def test_lease_client_never_follows_a_redirect():
         class Redirect(_JsonHandler):
             def do_POST(self) -> None:
                 self.send_response(307)
-                self.send_header("Location", other + self.path)
+                # A fixed target: no request text goes into a response header.
+                self.send_header("Location", other + "/elsewhere")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 

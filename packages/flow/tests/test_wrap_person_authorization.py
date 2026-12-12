@@ -416,6 +416,29 @@ def test_wrap_person_refusal_stops_before_the_agent(
     assert "teach_authorization" not in setup.cache.common
 
 
+def test_wrap_person_consent_never_prints_a_secret_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The real consent prompt, printed by the CLI to stderr: input names
+    # only, never the sign-in value from the environment.
+    setup = _missing(_setup())
+    setup.parameters = ("note", "password")
+
+    def signer(task: Any, values: dict[str, str], **kwargs: Any) -> Any:
+        kwargs.update(key_dir=tmp_path / "keys", env=ENV, input_fn=_answers("y"))
+        return person_teach_authority(task, values, **kwargs)
+
+    monkeypatch.setenv("OPENADAPT_FLOW_SECRET_PASSWORD", "hunter2-from-env")
+    cli, parser, args = _cli(monkeypatch, setup, signer, "--max-cost-usd", "2")
+    cli._task(args, parser)
+    err = capsys.readouterr().err
+    assert "type  the values you passed for note, password" in err
+    assert "hunter2-from-env" not in err and "hello" not in err
+    assert setup.cache.common["teach_authorization"] is not None
+
+
 def test_wrap_person_with_a_given_authorization_signs_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -18,6 +18,7 @@
 #                     or claude_code (Claude through the operator's signed-in `claude -p`; no API key)
 #   STWEB_MAX_NOTIONAL_USD  claude_code only: stop the run once the CLI-reported usage passes this
 #   STWEB_MODEL       model ID (default: gpt-5.4, or claude-opus-5-5 for anthropic)
+#                     (claude_code: one of ALLOWED_MODELS in claude_code_backend.py)
 set -euo pipefail
 
 : "${AWS_PROFILE:?set AWS_PROFILE}"
