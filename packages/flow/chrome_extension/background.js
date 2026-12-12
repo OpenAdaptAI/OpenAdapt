@@ -2276,12 +2276,11 @@ function collectCopilotHighlights(state) {
   return list;
 }
 
+// Only a tab Chrome confirms is on an http(s) page: a tab with no URL may be
+// any page, and content.js runs on http(s) pages only.
 function isHighlightableTab(tab) {
   if (!tab || !Number.isInteger(tab.id)) return false;
-  if (typeof tab.url === 'string' && tab.url) {
-    return tab.url.startsWith('http://') || tab.url.startsWith('https://');
-  }
-  return true;
+  return Boolean(extractHostname(tab.url));
 }
 
 function extractHostname(rawUrl) {
@@ -2295,56 +2294,36 @@ function extractHostname(rawUrl) {
   return null;
 }
 
-function queryActiveWebTab() {
+// The active http(s) tab of `windowId` (the side panel's own window). Without
+// a window, or when that window's active tab is not a confirmed web page, there
+// is no tab: another window's tab is never used.
+function queryActiveWebTab(windowId) {
+  const none = { tabId: null, hostname: null, isWebPage: false };
+  if (!Number.isInteger(windowId)) return Promise.resolve(none);
   return new Promise((resolve) => {
-    const pickTab = (tabs) => {
-      const list = Array.isArray(tabs) ? tabs : [];
-      const webTab = list.find((t) => t && Number.isInteger(t.id) && extractHostname(t.url));
-      if (webTab) {
-        return {
-          tabId: webTab.id,
-          hostname: extractHostname(webTab.url),
-          isWebPage: true,
-        };
-      }
-      const anyHighlightable = list.find(isHighlightableTab);
-      if (anyHighlightable && Number.isInteger(anyHighlightable.id)) {
-        const hostname = extractHostname(anyHighlightable.url);
-        return {
-          tabId: anyHighlightable.id,
-          hostname,
-          isWebPage: Boolean(hostname),
-        };
-      }
-      return null;
-    };
     try {
-      chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
-        const match = pickTab(tabs);
-        if (match && match.isWebPage) {
-          resolve(match);
-          return;
-        }
-        chrome.tabs.query({ active: true }, (fallbackTabs) => {
-          const fallback = pickTab(fallbackTabs);
-          if (fallback && fallback.isWebPage) {
-            resolve(fallback);
-            return;
-          }
-          resolve(match || fallback || { tabId: null, hostname: null, isWebPage: false });
-        });
+      chrome.tabs.query({ active: true, windowId }, (tabs) => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        const webTab = (Array.isArray(tabs) ? tabs : []).find(
+          (t) => t && t.windowId === windowId && isHighlightableTab(t)
+        );
+        resolve(
+          webTab
+            ? { tabId: webTab.id, hostname: extractHostname(webTab.url), isWebPage: true }
+            : none
+        );
       });
     } catch (e) {
-      resolve({ tabId: null, hostname: null, isWebPage: false });
+      resolve(none);
     }
   });
 }
 
-async function inspectActiveWebTab(explicitTabId) {
+async function inspectActiveWebTab(explicitTabId, windowId) {
   let targetTabId = Number.isInteger(explicitTabId) ? explicitTabId : null;
   let hostname = null;
   if (!Number.isInteger(targetTabId)) {
-    const active = await queryActiveWebTab();
+    const active = await queryActiveWebTab(windowId);
     if (!active || !active.isWebPage || !Number.isInteger(active.tabId)) {
       return { ok: false, error: 'no_web_page' };
     }
@@ -2750,7 +2729,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'COPILOT_GET_ACTIVE_TAB') {
     (async () => {
-      const info = await queryActiveWebTab();
+      const info = await queryActiveWebTab(
+        Number.isInteger(msg.windowId) ? msg.windowId : undefined
+      );
       sendResponse({ ok: true, ...info });
     })();
     return true;
@@ -2758,7 +2739,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'COPILOT_INSPECT_PAGE') {
     (async () => {
       const res = await inspectActiveWebTab(
-        Number.isInteger(msg.tabId) ? msg.tabId : undefined
+        Number.isInteger(msg.tabId) ? msg.tabId : undefined,
+        Number.isInteger(msg.windowId) ? msg.windowId : undefined
       );
       sendResponse(res);
     })();
@@ -2916,6 +2898,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ok: true,
         type: 'COPILOT_STATE',
         state,
+        // A live run with no web tab in the side panel's window stays unbound.
+        // A revoked run (its tab closed) never rebinds, so it is not reported.
+        runTabUnbound:
+          hydrated &&
+          copilotRunActive &&
+          !Number.isInteger(activeRunTabId) &&
+          !(copilotRunId && copilotRunId === revokedRunId),
         popupState: getActivePopupSummary(),
         authPause: getActiveAuthPause(),
       });

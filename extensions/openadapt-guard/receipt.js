@@ -1,10 +1,15 @@
 /**
  * Local WebCrypto Ed25519 receipt signing & offline verification.
- * Keys are generated locally and stored only in chrome.storage.local (zero egress).
+ * The private key is generated locally as non-extractable and kept as a
+ * CryptoKey in the extension origin's IndexedDB, which content scripts cannot
+ * read. chrome.storage.local holds only the public JWK (zero egress).
  */
 
 export const RECEIPT_SCHEMA = "openadapt.guard.receipt.v1";
 const STORAGE_KEYPAIR_KEY = "openadaptGuardEd25519Keypair";
+const KEY_DB_NAME = "openadaptGuardKeys";
+const KEY_STORE_NAME = "keys";
+const KEY_RECORD_ID = "receiptSigningKey";
 
 function getSubtle() {
   const subtle = globalThis.crypto?.subtle;
@@ -51,51 +56,116 @@ export function canonicalizePayload(value) {
 }
 
 /**
- * Generate a fresh local Ed25519 keypair.
+ * Generate a fresh local Ed25519 keypair. The private key is non-extractable;
+ * the public key, as WebCrypto always allows, can be exported.
  */
 export async function generateSigningKeyPair() {
   const subtle = getSubtle();
-  return subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  return subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+}
+
+function requestResult(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function openKeyDb(idb) {
+  const request = idb.open(KEY_DB_NAME, 1);
+  request.onupgradeneeded = () => {
+    request.result.createObjectStore(KEY_STORE_NAME);
+  };
+  return requestResult(request);
+}
+
+async function withKeyStore(idb, mode, operation) {
+  const db = await openKeyDb(idb);
+  try {
+    const tx = db.transaction(KEY_STORE_NAME, mode);
+    const done = new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("Key store transaction aborted."));
+    });
+    const [result] = await Promise.all([
+      requestResult(operation(tx.objectStore(KEY_STORE_NAME))),
+      done,
+    ]);
+    return result;
+  } finally {
+    db.close();
+  }
 }
 
 /**
- * Load an existing Ed25519 keypair from storage, or generate and persist one locally.
+ * Load the Ed25519 signing key from the extension's IndexedDB, or create one.
+ * A private JWK an earlier version left in storage is imported as
+ * non-extractable, stored in IndexedDB, then removed from storage; the public
+ * JWK stays, so receipts it signed still verify. With no IndexedDB this throws
+ * rather than keep a readable private key.
  * @param {{ get: (key: string) => Promise<Record<string, unknown>>, set: (items: Record<string, unknown>) => Promise<void> }} storage
+ * @param {{ indexedDB?: IDBFactory }} [options]
  */
-export async function getOrCreateKeyPair(storage) {
+export async function getOrCreateKeyPair(storage, options = {}) {
   const subtle = getSubtle();
+  const idb = options.indexedDB ?? globalThis.indexedDB;
+  if (!idb) {
+    throw new Error("IndexedDB is unavailable; the receipt signing key cannot be stored safely.");
+  }
   const stored = await storage.get(STORAGE_KEYPAIR_KEY);
   const record = stored?.[STORAGE_KEYPAIR_KEY];
+  const createdAt = record?.createdAt || new Date().toISOString();
 
-  if (record?.privateJwk && record?.publicJwk) {
-    const privateKey = await subtle.importKey(
-      "jwk",
-      record.privateJwk,
-      { name: "Ed25519" },
-      true,
-      ["sign"]
-    );
-    const publicKey = await subtle.importKey(
-      "jwk",
-      record.publicJwk,
-      { name: "Ed25519" },
-      true,
-      ["verify"]
-    );
-    return { privateKey, publicKey, publicKeyJwk: record.publicJwk };
+  let keyRecord = await withKeyStore(idb, "readonly", (store) => store.get(KEY_RECORD_ID));
+  if (!keyRecord) {
+    let privateKey;
+    let publicJwk;
+    if (record?.privateJwk && record?.publicJwk) {
+      privateKey = await subtle.importKey(
+        "jwk",
+        record.privateJwk,
+        { name: "Ed25519" },
+        false,
+        ["sign"]
+      );
+      publicJwk = record.publicJwk;
+    } else {
+      const keyPair = await generateSigningKeyPair();
+      privateKey = keyPair.privateKey;
+      publicJwk = await subtle.exportKey("jwk", keyPair.publicKey);
+    }
+    const created = { privateKey, publicJwk, createdAt };
+    try {
+      await withKeyStore(idb, "readwrite", (store) => store.add(created, KEY_RECORD_ID));
+      keyRecord = created;
+    } catch (err) {
+      // Another popup stored its key first: that key is the one in use.
+      keyRecord = await withKeyStore(idb, "readonly", (store) => store.get(KEY_RECORD_ID));
+      if (!keyRecord) throw err;
+    }
   }
 
-  const keyPair = await generateSigningKeyPair();
-  const privateJwk = await subtle.exportKey("jwk", keyPair.privateKey);
-  const publicJwk = await subtle.exportKey("jwk", keyPair.publicKey);
-  await storage.set({
-    [STORAGE_KEYPAIR_KEY]: {
-      privateJwk,
-      publicJwk,
-      createdAt: new Date().toISOString(),
-    },
-  });
-  return { privateKey: keyPair.privateKey, publicKey: keyPair.publicKey, publicKeyJwk: publicJwk };
+  // Storage keeps only the public half. This also finishes a migration that
+  // stored the key but stopped before the private JWK was removed.
+  if (
+    !record ||
+    "privateJwk" in record ||
+    JSON.stringify(record.publicJwk) !== JSON.stringify(keyRecord.publicJwk)
+  ) {
+    await storage.set({
+      [STORAGE_KEYPAIR_KEY]: { publicJwk: keyRecord.publicJwk, createdAt: keyRecord.createdAt },
+    });
+  }
+
+  const publicKey = await subtle.importKey(
+    "jwk",
+    keyRecord.publicJwk,
+    { name: "Ed25519" },
+    true,
+    ["verify"]
+  );
+  return { privateKey: keyRecord.privateKey, publicKey, publicKeyJwk: keyRecord.publicJwk };
 }
 
 /**

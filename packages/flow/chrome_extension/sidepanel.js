@@ -786,10 +786,12 @@
   function renderState(state, extras) {
     const authPause = extras && extras.authPause ? extras.authPause : null;
     const popupState = extras && extras.popupState ? extras.popupState : null;
+    const runTabUnbound = Boolean(extras && extras.runTabUnbound);
     const serialized = JSON.stringify({
       state: state || null,
       authPause,
       popupState,
+      runTabUnbound,
       isRecording,
       hostConnected,
       sawDisconnectedSession,
@@ -819,7 +821,9 @@
     statusLineEl.textContent =
       currentAuthPause && currentAuthPause.paused
         ? 'Capture paused on sign-in screen. Sign in in Chrome, then click Resume.'
-        : currentState
+        : currentState && runTabUnbound
+          ? 'No web page in this window is bound to the run. Open the form in this window.'
+          : currentState
           ? String(currentState.status_line || '')
           : 'Ready. Open a form to begin.';
 
@@ -889,11 +893,13 @@
 
   async function syncActiveTab() {
     if (!activeTabHostEl) return;
-    const resp = await sendRuntimeMessage({ type: 'COPILOT_GET_ACTIVE_TAB' });
+    // Only this side panel's own window counts.
+    const windowId = await currentWindowId();
+    const resp = await sendRuntimeMessage({ type: 'COPILOT_GET_ACTIVE_TAB', windowId });
     if (resp && resp.ok && resp.hostname) {
       activeTabHostEl.textContent = resp.hostname;
     } else {
-      activeTabHostEl.textContent = 'No web page open';
+      activeTabHostEl.textContent = 'No web page open in this window';
     }
   }
 
@@ -962,7 +968,8 @@
     const originalText = inspectPageBtnEl.textContent;
     inspectPageBtnEl.textContent = 'Inspecting...';
     try {
-      const resp = await sendRuntimeMessage({ type: 'COPILOT_INSPECT_PAGE' });
+      const windowId = await currentWindowId();
+      const resp = await sendRuntimeMessage({ type: 'COPILOT_INSPECT_PAGE', windowId });
       if (resp && resp.ok && resp.inspection) {
         if (resp.inspection.hostname && activeTabHostEl) {
           activeTabHostEl.textContent = resp.inspection.hostname;
@@ -972,7 +979,7 @@
         updateOnboardingSteps();
       } else if (resp && resp.error === 'no_web_page') {
         renderInspectionError(
-          'Open any http/https web form tab, then click Inspect this page.'
+          'Open any http/https web form in this window, then click Inspect this page.'
         );
       } else {
         renderInspectionError(
@@ -1002,6 +1009,7 @@
       const extras = {
         authPause: resp && resp.authPause ? resp.authPause : null,
         popupState: resp && resp.popupState ? resp.popupState : null,
+        runTabUnbound: Boolean(resp && resp.ok && resp.runTabUnbound),
       };
       if (!resp || !resp.ok) {
         if (resp && resp.error === 'no_recording_dir') {

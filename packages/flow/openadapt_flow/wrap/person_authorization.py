@@ -39,7 +39,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 __all__ = ["PersonAuthorizationError", "approver_id_for", "person_teach_authority"]
 
@@ -183,8 +183,12 @@ def _spec(setup: Any, values: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
     return task_id, spec
 
 
-def _consent_text(spec: Mapping[str, Any], values: Mapping[str, str]) -> list[str]:
-    """What the person agrees to, in plain words."""
+def _consent_text(spec: Mapping[str, Any], names: Sequence[str]) -> list[str]:
+    """What the person agrees to, in plain words.
+
+    ``names`` are the task's declared input names, never the run's values:
+    a sign-in value must not reach the terminal or a log.
+    """
 
     identity = ", ".join(
         f"{name} = {bound['value']}"
@@ -197,8 +201,8 @@ def _consent_text(spec: Mapping[str, Any], values: Mapping[str, str]) -> list[st
         "It may only:",
         f"  open  {', '.join(spec['origins'])}",
     ]
-    if values:
-        lines.append(f"  type  the values you passed for {', '.join(values)}")
+    if names:
+        lines.append(f"  type  the values you passed for {', '.join(names)}")
     constants = [c["value"] for c in spec["constants"]]
     if constants:
         lines.append(f"  type  {', '.join(repr(c) for c in constants)}")
@@ -348,7 +352,9 @@ def person_teach_authority(
                 "to. Nothing was created",
             )
 
-    for line in _consent_text(spec, values):
+    # Names come from the task, not from ``values``, which holds secrets.
+    names = [str(name) for name in setup.parameters if name in values]
+    for line in _consent_text(spec, names):
         out(line)
     reply = input_fn("Allow it? [y/N] ").strip().lower()
     if reply not in ("y", "yes"):

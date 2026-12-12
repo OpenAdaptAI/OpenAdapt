@@ -13,6 +13,7 @@ import {
   signReceipt,
   verifyReceipt,
 } from "../receipt.js";
+import { createFakeIndexedDB } from "./fake-indexeddb.mjs";
 
 const EXT_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -125,8 +126,9 @@ test("Ed25519 receipt signing persists keypair, verifies valid receipts, and rej
     },
   };
 
-  const kp1 = await getOrCreateKeyPair(mockStorage);
-  const kp2 = await getOrCreateKeyPair(mockStorage);
+  const indexedDB = createFakeIndexedDB();
+  const kp1 = await getOrCreateKeyPair(mockStorage, { indexedDB });
+  const kp2 = await getOrCreateKeyPair(mockStorage, { indexedDB });
   assert.deepEqual(kp1.publicKeyJwk, kp2.publicKeyJwk);
 
   const payload = {

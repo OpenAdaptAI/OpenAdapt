@@ -34,7 +34,9 @@ if mode == "limit":
     sys.exit(1)
 msg = json.loads(line)["message"]
 kinds = ",".join(b["type"] for b in msg["content"])
-sysprompt = args[args.index("--system-prompt") + 1]
+sysprompt = open(args[args.index("--system-prompt-file") + 1]).read()
+if os.environ.get("FAKE_ARGV_LOG"):
+    open(os.environ["FAKE_ARGV_LOG"], "a").write(json.dumps(sys.argv) + "\n")
 leaked = "ANTHROPIC_API_KEY" in os.environ
 text = "```python\nclick(\"30\")\n```" + f" kinds={kinds} sys={sysprompt} tools={args[args.index('--tools') + 1]!r} leaked={leaked}"
 print(json.dumps({"type": "result", "is_error": False, "result": text,
@@ -137,12 +139,12 @@ def test_api_key_source_or_wrong_model_is_refused(server, monkeypatch, mode):
 
 
 def test_command_pins_model_effort_and_disables_tools():
-    cmd = ccb.build_command("claude-opus-5-5", "low", "SYS")
+    cmd = ccb.build_command("claude-opus-5-5", "low", "/tmp/sys.txt")
     for flag, value in (
         ("--model", "claude-opus-5-5"),
         ("--effort", "low"),
         ("--tools", ""),
-        ("--system-prompt", "SYS"),
+        ("--system-prompt-file", "/tmp/sys.txt"),
     ):
         assert cmd[cmd.index(flag) + 1] == value
     assert (
@@ -176,3 +178,34 @@ def test_notional_usage_cap_stops_the_run(tmp_path, monkeypatch, server):
     with pytest.raises(ccb.StopRun):
         client.chat.completions.create(model="claude-opus-5-5", messages=MESSAGES)
     assert "cap reached" in stop.read_text()
+
+
+@pytest.mark.parametrize(
+    "model", ["--dangerously-skip-permissions", "claude-opus-5-5 --bare", "gpt-5.4", ""]
+)
+def test_a_model_outside_the_allowlist_never_reaches_argv(model):
+    with pytest.raises(ValueError, match="model not allowed"):
+        ccb.build_command(model, "low", "/tmp/sys.txt")
+
+
+def test_an_unknown_effort_is_refused():
+    with pytest.raises(ValueError, match="effort not allowed"):
+        ccb.build_command("claude-opus-5-5", "--verbose", "/tmp/sys.txt")
+
+
+def test_message_text_and_model_never_become_cli_options(server, monkeypatch, tmp_path):
+    url, _, _ = server
+    argv_log = tmp_path / "argv.jsonl"
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    monkeypatch.setenv("FAKE_ARGV_LOG", str(argv_log))
+    client = ccb.ClaudeCodeChatClient(url=url, retries=0)
+    hostile = "--dangerously-skip-permissions --tools Bash"
+    messages = [{"role": "system", "content": hostile}, *MESSAGES[1:]]
+    resp = client.chat.completions.create(model="claude-opus-5-5", messages=messages)
+    assert f"sys={hostile}" in resp.choices[0].message.content  # delivered as text
+    with pytest.raises(RuntimeError, match="model not allowed"):
+        client.chat.completions.create(model="--bare", messages=MESSAGES)
+    (argv,) = [json.loads(x) for x in argv_log.read_text().splitlines()]
+    assert os.path.isabs(argv[0])
+    assert hostile not in argv and "--dangerously-skip-permissions" not in argv
+    assert argv[argv.index("--tools") + 1] == ""
