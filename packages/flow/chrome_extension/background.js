@@ -2899,7 +2899,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         type: 'COPILOT_STATE',
         state,
         // A live run with no web tab in the side panel's window stays unbound.
-        runTabUnbound: copilotRunActive && !Number.isInteger(activeRunTabId),
+        // A revoked run (its tab closed) never rebinds, so it is not reported.
+        runTabUnbound:
+          hydrated &&
+          copilotRunActive &&
+          !Number.isInteger(activeRunTabId) &&
+          !(copilotRunId && copilotRunId === revokedRunId),
         popupState: getActivePopupSummary(),
         authPause: getActiveAuthPause(),
       });

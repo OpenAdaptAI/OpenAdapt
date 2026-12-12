@@ -126,3 +126,31 @@ def test_active_tab_and_inspect_never_reach_another_window() -> None:
     # Every lookup named a window; none asked for all windows.
     lookups = [q for q in out["queries"] if q.get("active")]
     assert lookups and all("windowId" in q for q in lookups)
+
+
+def test_a_run_whose_tab_closed_is_not_reported_unbound() -> None:
+    # The run never rebinds after its tab closes, so the side panel is not
+    # told to open the form again.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [
+                {
+                    "id": 10,
+                    "windowId": 1,
+                    "active": True,
+                    "url": "https://emr.example.com/chart",
+                },
+            ],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "close", "tabId": 10},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    bound, _close, after = out["results"]
+    assert bound["activeRunTabId"] == 10
+    assert after["activeRunTabId"] is None
+    assert after["reply"]["runTabUnbound"] is False

@@ -10,7 +10,8 @@ name: CI
 # - The launcher's own lint and tests (main.yml).
 # - A smoke test of every package, whatever changed: each installs from its
 #   lock, imports and starts (scripts/ci/smoke.py). The same job runs the
-#   file-size ratchet against the change's base and the verdict-fold ratchet.
+#   file-size ratchet against the change's base, the verdict-fold ratchet and
+#   the OpenAdapt Guard extension's Node tests.
 #
 # `ci` passes when every job above passed or was not selected; it is skipped
 # (which counts as passing) when they all passed. Until branch
