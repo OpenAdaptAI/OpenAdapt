@@ -90,7 +90,7 @@ def test_the_viewer_size_matches_its_snapshot_and_budget():
     measured = {
         "bytes": len(raw),
         "gzip_bytes": len(gzip.compress(raw, compresslevel=9, mtime=0)),
-        "budget_bytes": 262_144,
+        "budget_bytes": 270_336,
     }
     if os.environ.get("UPDATE_SNAPSHOTS") == "1":
         SIZE_SNAPSHOT.write_text(
@@ -325,6 +325,9 @@ def test_try_changing_it_flips_a_copy_and_restore_verifies_again(browser, runs):
         reader.page.get_by_role("button", name="Try changing it").click()
         assert "subject_mismatch" in reader.verdict("Fails")
         changed = reader.page.locator("[data-changed]")
+        # A host's own tests can find the change demo and the signer line.
+        assert changed.get_attribute("data-testid") == "receipt-demo"
+        assert reader.page.locator("[data-testid='receipt-signer']").count() == 1
         text = changed.inner_text()
         assert "execution_outcome" in text and "VERIFIED" in text and "HALTED" in text
         assert "→" in text
@@ -406,8 +409,8 @@ def test_the_map_card_names_the_step_and_has_no_back_button(browser, runs, width
         page.locator(".opg-node", has_text="Click Save Encounter").first.click()
         card = page.locator("[data-seal-card]")
         card.wait_for()
-        assert "This is the step the receipt covers" in card.text_content()
-        assert "2 of 2 read back · signature valid" in card.inner_text()
+        assert "This is the step the receipt certifies" in card.text_content()
+        assert "2 of 2 record checks confirmed · signature valid" in card.inner_text()
         assert card.get_by_role("button").count() == 0
         assert page.get_by_role("button", name="Back to the Seal").count() == 0
         assert page.get_by_text("Back to the", exact=False).count() == 0

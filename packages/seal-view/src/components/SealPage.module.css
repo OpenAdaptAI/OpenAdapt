@@ -414,7 +414,7 @@
         0 0 22px -4px color-mix(in srgb, var(--oa-stopped) 60%, transparent);
 }
 .map :global(.opg-node[data-seal-anchor])::after {
-    content: 'Signed here';
+    content: 'RECEIPT STEP';
     position: absolute;
     top: -9px;
     right: 10px;
@@ -422,9 +422,8 @@
     border-radius: var(--oa-radius-action);
     background: var(--oa-verified);
     color: var(--oa-canvas);
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1.4;
+    font: 700 9px/1.4 var(--mono);
+    letter-spacing: 0.1em;
 }
 .map :global(.opg-node[data-seal-anchor='stop'])::after {
     background: var(--oa-stopped);
@@ -1491,4 +1490,15 @@
     .tilt {
         transform: none;
     }
+}
+
+/* Under the map, when the receipt covers a run the loop only groups
+   (SealMap.jsx). */
+.mapProvenance {
+    margin: 0;
+    padding: 12px 16px;
+    background: var(--oa-surface-sunken);
+    color: var(--oa-text-muted);
+    font-size: 13px;
+    line-height: 1.5;
 }

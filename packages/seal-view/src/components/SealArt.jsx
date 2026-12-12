@@ -42,6 +42,9 @@ export default function SealArt({
     lit = null,
     spot = null,
     label,
+    // 'dark' or 'light', when the host knows it (an embedded page sets its own
+    // theme): the iris redraws on a change. Without it, <html data-theme> is watched.
+    theme = null,
 }) {
     const art = useMemo(() => sealArt(rings), [rings])
     const full = variant === 'full'
@@ -69,6 +72,7 @@ export default function SealArt({
     return (
         <div
             className={s.wrap}
+            data-seal-art=""
             data-phase={phase}
             data-tone={tone}
             data-variant={variant}
@@ -80,12 +84,13 @@ export default function SealArt({
             style={{ '--build': `${buildMs}ms` }}
         >
             <div className={s.halo} aria-hidden="true" />
-            {irisLayers ? <Iris key={digest} layers={irisLayers} phase={phase} broken={broken} tone={tone} /> : null}
+            {irisLayers ? <Iris key={digest} layers={irisLayers} phase={phase} broken={broken} tone={tone} theme={theme} /> : null}
             <svg
                 className={s.svg}
                 viewBox="0 0 600 600"
-                role={full ? 'group' : 'img'}
-                aria-label={label}
+                role={label ? (full ? 'group' : 'img') : undefined}
+                aria-label={label || undefined}
+                aria-hidden={label ? undefined : 'true'}
             >
                 <defs>
                     <linearGradient id={`${uid}g`} x1="80" y1="40" x2="520" y2="560" gradientUnits="userSpaceOnUse">
@@ -301,7 +306,7 @@ function AnchorMark({ deg, kind }) {
     return (
         <g className={s.layer} style={{ '--z': 1 }}>
             <g className={s.anchorMark} data-kind={kind}>
-                <title>{kind === 'stop' ? 'Signed here: the run stopped at this step' : 'Signed here: the save OpenAdapt confirmed by reading the record back'}</title>
+                <title>{kind === 'stop' ? "The receipt's step: the run stopped here" : "The receipt's step: the save OpenAdapt confirmed by reading the record back"}</title>
                 <line x1={x1} y1={y1} x2={x} y2={y} />
                 <circle cx={x} cy={y} r="8" />
                 <circle cx={x} cy={y} r="3" className={s.anchorDot} />
@@ -315,7 +320,7 @@ function AnchorMark({ deg, kind }) {
 // texture with no repainting. While the Seal is checked, the petals brighten
 // one by one: that redraw runs only for the check's sweep.
 const SWEEP_MS = 1700
-function Iris({ layers, phase, broken, tone }) {
+function Iris({ layers, phase, broken, tone, theme = null }) {
     const box = useRef(null)
     const canvases = useRef([])
     useEffect(() => {
@@ -363,7 +368,7 @@ function Iris({ layers, phase, broken, tone }) {
                 draw(null)
             })
         )
-        themed.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+        themed.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
         if (phase !== 'verify' || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return () => themed.disconnect()
         const start = performance.now()
         let frame = requestAnimationFrame(function tick(now) {
@@ -375,7 +380,7 @@ function Iris({ layers, phase, broken, tone }) {
             cancelAnimationFrame(frame)
             themed.disconnect()
         }
-    }, [layers, phase, broken, tone])
+    }, [layers, phase, broken, tone, theme])
     return (
         <div className={s.iris} ref={box} aria-hidden="true">
             {layers.map((layer, l) => (
@@ -397,7 +402,7 @@ function Iris({ layers, phase, broken, tone }) {
 export function MiniIris({ seed, tone, size = 64 }) {
     const layers = useMemo(() => iris(seed, { radius: 100 }), [seed])
     return (
-        <span className={s.mini} data-tone={tone} style={{ width: size, height: size }} aria-hidden="true">
+        <span className={s.mini} data-seal-art="" data-tone={tone} style={{ width: size, height: size }} aria-hidden="true">
             <Iris layers={layers} phase="rest" broken={false} tone={tone} />
         </span>
     )

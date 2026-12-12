@@ -101,9 +101,9 @@ const OPERATIONS = ['write', 'irreversible_write']
 const CHECK_RESULTS = ['confirmed', 'refuted', 'not_checked']
 const STRENGTHS = ['read_back', 'same_screen', 'none']
 const NOT_CHECKED = ['effect_not_declared', 'approved_unverified', 'field_values', 'postconditions', 'uncertain']
-const EVIDENCE_SCOPE_SCHEMA = 'openadapt.evidence-scope/v1'
-const CHECK_LEVELS = ['unchecked', 'same_screen', 'reopened', 'separate_session', 'system_of_record', 'counterparty_confirmed']
-const OUTCOME_WORDS = ['VERIFIED', 'SHOWN', 'CONFIRMED', 'ATTESTED', 'RECORDED']
+export const EVIDENCE_SCOPE_SCHEMA = 'openadapt.evidence-scope/v1'
+export const CHECK_LEVELS = Object.freeze(['unchecked', 'same_screen', 'reopened', 'separate_session', 'system_of_record', 'counterparty_confirmed'])
+export const OUTCOME_WORDS = Object.freeze(['VERIFIED', 'SHOWN', 'CONFIRMED', 'ATTESTED', 'RECORDED'])
 const BASIS_LEVEL = {
     post_save_screen: 'same_screen',
     reopened_record: 'reopened',
@@ -114,7 +114,42 @@ const BASIS_LEVEL = {
     db_frame: 'system_of_record',
     owned_connection: 'system_of_record',
 }
-const SCREEN_BASES = ['post_save_screen', 'reopened_record']
+/** Who produced the evidence for a read-back, as packages/types check_level.BASES. */
+export const EVIDENCE_SCOPE_BASES = Object.freeze(Object.keys(BASIS_LEVEL))
+/** The bases a screen check earns (levels 1 and 2). */
+export const SCREEN_BASES = Object.freeze(['post_save_screen', 'reopened_record'])
+const VERIFIED_LEVELS = ['same_screen', 'reopened', 'separate_session', 'system_of_record']
+const rank = (level) => {
+    const i = CHECK_LEVELS.indexOf(level)
+    if (i < 0) throw new Error(`unknown check level ${JSON.stringify(level)}`)
+    return i
+}
+
+/** The check level `basis` reaches; throws for any other value. */
+export function levelForBasis(basis) {
+    if (typeof basis !== 'string' || !Object.hasOwn(BASIS_LEVEL, basis)) throw new Error(`unknown basis ${JSON.stringify(basis)}`)
+    return BASIS_LEVEL[basis]
+}
+
+/**
+ * The receipt word for one check, the same on every path (a port of
+ * outcome_word in packages/types/openadapt_types/check_level.py). `level` is
+ * the level the check reached, `basis` who produced the evidence, `confirmed`
+ * whether the read-back matched, `attested` whether an operator confirmed it,
+ * and `minimum` the weakest level the run or its policy accepts for VERIFIED
+ * (same_screen by default). A level 1 to 4 check is VERIFIED only with a basis
+ * that reaches that exact level, at or above `minimum`; a basis naming another
+ * level throws; a missing basis fails closed to RECORDED. Never SHOWN.
+ */
+export function evidenceScopeOutcomeWord(level, basis = null, { confirmed = true, attested = false, minimum = 'same_screen' } = {}) {
+    const at = rank(level)
+    if (basis !== null && levelForBasis(basis) !== level) throw new Error(`basis ${JSON.stringify(basis)} does not reach level ${level}`)
+    const floor = Math.max(rank(minimum), rank('same_screen'))
+    if (!confirmed) return attested ? 'ATTESTED' : 'RECORDED'
+    if (level === 'counterparty_confirmed') return 'CONFIRMED'
+    if (VERIFIED_LEVELS.includes(level) && basis !== null && at >= floor) return 'VERIFIED'
+    return attested ? 'ATTESTED' : 'RECORDED'
+}
 const WIRE_CHANNELS = ['none', 'browser_network', 'http_proxy', 'api_client', 'db_connection']
 const WIRE_PROTOCOLS = ['http', 'graphql', 'fhir', 'sql', 'websocket', 'grpc', 'smtp']
 const NOT_COVERED = ['server_side_async_effects', 'outbound_effects', 'changes_after_read_back', 'fields_not_read', 'other_records', 'other_actors', 'read_back_time']

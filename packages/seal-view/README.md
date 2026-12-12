@@ -23,8 +23,10 @@ reader sees says "receipt".
   either file changes the iris.
 - **The signer line.** Always shown under the verdict: "Signed by this
   computer", "Demo key: checks only in this demo" (a host passes
-  `signer: 'demo'`), or "Not verified: unknown signer" when the key isn't one
-  the page pins. A `local-seal/v1` file is marked "older format".
+  `signer: 'demo'`), the host's own words once the signature verifies
+  (`signerLabel`, e.g. "Signed by the computer that ran it · key 1a2b3c4d"),
+  or "Not verified: …" with the reason (an unknown signer, a revoked key, a
+  changed receipt or report). A `local-seal/v1` file is marked "older format".
 - **The check.** The report's SHA-256 computed in the browser against the one
   the signature covers, then the signature against the pinned key. A failure names
   its reason and code (`subject_mismatch`, `bad_signature`, `unknown_key` and
@@ -96,11 +98,21 @@ const { page } = await sealPageProps({ files, keys, program: { spec } })
 
 `spec` is the program graph of the run's bundle (`openadapt-flow visualize
 --format json`). `host` holds the parts that differ between hosts: `Link`,
-`links`, `map` (`kicker`, `title`, `resolveMedia` for the workbench),
-`copyHref`, `kicker`, `footer`, `trustWords`, `live` (Rekor's live entry
-and GitHub's key list, default on) and `loadFiles` (default: fetch the paths in
-`seal.files`). `sealPageMeta(page)` gives the title and description for the
-host's `<head>`.
+`links`, `map` (`kicker`, `title`, `resolveMedia` for the workbench, and
+`loadContext(program)`: a promise of the receipt's archived `{ spec, folds,
+titles?, run? }`, shown only when `folds.source.body_content_digest` is
+`program.digest`), `copyHref`, `kicker`, `footer`, `trustWords`, `signer`,
+`signerLabel`, `mediaNote`, `live` (Rekor's live entry and GitHub's key list,
+default on), `loadFiles` (default: fetch the paths in `seal.files`) and
+`onEvent(name, props)`, the host's telemetry: `'verify_click'` with `{ mode:
+'verify' | 'restore' | 'tamper', tamper_id? }` and `'share_copied'` with `{
+kind: 'link' }` (a callback that throws never stops the page).
+`sealPageMeta(page)` gives the title and description for the host's `<head>`.
+
+The page marks its signer line `data-testid="receipt-signer"` and the change
+demo `data-testid="receipt-demo"`, beside `data-signer` and `data-changed`.
+The receipt art is `data-seal-art`; with an empty label it is hidden from
+assistive tech. The map's inspector is a region, so it can sit inside a page's `<main>`.
 
 ## The offline viewer
 
@@ -112,8 +124,8 @@ slot that `openadapt seal view RUN_DIR` fills with the run's files. Its
 Content-Security-Policy allows no requests, so it works from `file://` with
 the network off and uploads nothing.
 
-Size, measured on 2026-11-20: 231,185 bytes (73,653 gzipped). The budget is
-262,144 bytes (`VIEWER_BUDGET` in `scripts/build.mjs`, and
+Size, measured on 2026-12-12: 267,182 bytes (84,932 gzipped). The budget is
+270,336 bytes (`VIEWER_BUDGET` in `scripts/build.mjs`, and
 `tests/snapshots/seal_viewer_size.json` at the repository root);
 `node scripts/build.mjs --check` fails over it or when the launcher's copy is
 not this build.

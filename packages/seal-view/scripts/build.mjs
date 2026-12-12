@@ -21,8 +21,10 @@ const repo = path.resolve(root, '..', '..')
 const dist = path.join(root, 'dist')
 const LAUNCHER_COPY = path.join(repo, 'openadapt', 'seal_view', 'viewer.html')
 // The viewer's size budget in bytes, before compression. A change that needs
-// more says so here, in the same pull request.
-export const VIEWER_BUDGET = 262_144
+// more says so here, in the same pull request. 264 KiB: the site's receipt
+// page parity (the receipt path in checkReceipt, the signer line, the map's
+// light theme and region role) added about 5 KB.
+export const VIEWER_BUDGET = 270_336
 const check = process.argv.includes('--check')
 
 const common = {

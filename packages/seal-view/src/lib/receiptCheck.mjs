@@ -13,8 +13,11 @@ import {
     base64Bytes,
     duplicateKey,
     registryKeys,
+    sha256Hex,
     verifySealFile,
 } from './localSeal.mjs'
+import { isReceiptCard, isReceiptEnvelope, verifyReceipt } from './receiptRecord.mjs'
+import { checkReceiptAnchor } from './sealWitnesses.mjs'
 import {
     authorizationTiming,
     authorizationVsSeal,
@@ -52,6 +55,12 @@ export async function checkReceipt(
     keys,
     { requireAnchor = false, requireAuthorization = false, logKeys = null } = {}
 ) {
+    // A record/run/v1 receipt (receipt.json, a DSSE envelope, or its public
+    // card) is checked by receiptRecord.mjs against a pinned
+    // openadapt.receipt-keys/v1 registry, and its report.json subject against
+    // the report shown. Files in the older local-seal/v1 format take the path below.
+    const record = await checkRecord(files, keys, { requireAnchor, requireAuthorization, logKeys })
+    if (record) return record
     const sealResult = await verifySealFile(
         files.sealText,
         files.report,
@@ -184,4 +193,32 @@ export async function checkReceipt(
               }
             : null,
     })
+}
+
+// The record/run/v1 path, or null when the file is in the older format. A
+// required check it can't make fails closed: the receipt path checks no run
+// authorization, and a required anchor must be the envelope's own log entry.
+async function checkRecord(files, keys, { requireAnchor, requireAuthorization, logKeys }) {
+    let doc = null
+    try {
+        doc = JSON.parse(files.sealText)
+    } catch {
+        return null
+    }
+    if (!isReceiptEnvelope(doc) && !isReceiptCard(doc)) return null
+    const fail = (reason, extra = {}) => ({ ok: false, reason, steps: [], format: 'record/run/v1', ...extra })
+    const r = await verifyReceipt(doc, keys)
+    if (!r.ok) return fail(r.reason, { signerLines: r.signerLines })
+    const want = r.statement.subject.find((x) => x.name === 'report.json')?.digest.sha256
+    const got = files.report ? await sha256Hex(files.report) : null
+    const seen = { signerLines: r.signerLines, outcome: r.outcome, demo: r.demo, subject: { sha256: got } }
+    if (!want || want !== got) return fail('subject_mismatch', { signerLines: r.signerLines, subject: { sha256: got } })
+    if (requireAuthorization) return fail('auth_missing', seen)
+    let anchor = null
+    if (requireAnchor) {
+        if (!isReceiptEnvelope(doc) || files.anchorText == null) return fail('anchor_missing', seen)
+        anchor = await checkReceiptAnchor(doc, files.anchorText, keys, r.signers, { logKeys })
+        if (!anchor.ok) return fail(anchor.reason || 'anchor_mismatch', { ...seen, anchor })
+    }
+    return { ok: true, reason: null, steps: [], format: 'record/run/v1', ...seen, ...(anchor ? { anchor } : {}) }
 }
