@@ -46,7 +46,7 @@ Your receipt: Signed
   key seal-ed25519-0123456789abcdef · 5 reports signed
   Open it: openadapt-quickstart/run-1/seal.html
     checks the signature in your browser, offline; nothing is uploaded
-  Example receipts from OpenEMR runs: https://openadapt.ai/seals
+  Example receipts from OpenEMR runs: https://openadapt.ai/receipts
 
 Next: Give your agent this task as a tool
   claude mcp add openadapt -- openadapt agent serve

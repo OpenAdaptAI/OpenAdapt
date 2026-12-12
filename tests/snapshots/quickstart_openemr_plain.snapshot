@@ -32,7 +32,7 @@ The demonstration clicked Confirm Create New Patient here. Replaying those click
 Your receipt: Signed
   Signed on this computer
   key seal-ed25519-0123456789abcdef · 5 reports signed
-  Example receipts from OpenEMR runs: https://openadapt.ai/seals
+  Example receipts from OpenEMR runs: https://openadapt.ai/receipts
 
 Next: Give your agent this task as a tool
   claude mcp add openadapt -- openadapt agent serve --bundles openadapt-quickstart/bundle

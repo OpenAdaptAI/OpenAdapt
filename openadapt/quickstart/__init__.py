@@ -2,9 +2,12 @@
 
 The first command anyone runs. It demonstrates one task in a synthetic clinic
 app (MockMed), compiles it into a program, runs the program on a new note and
-checks the save in the app's database. Then it starts a batch of two notes,
-stops the runner process hard after note 1 saves, and restarts it: the
-restart reads the write ledger on disk, skips note 1, and saves only note 2.
+checks the save the way a careful person does: the form closed with no error,
+then the record reopened in the app shows the typed note. One more run, on a
+server that drops the note while the app still says saved, stops at the
+reopened record. Then it starts a batch of two notes, stops the runner
+process hard after note 1 saves, and restarts it: the restart reads the write
+ledger on disk, skips note 1, and saves only note 2.
 """
 
 from __future__ import annotations

@@ -9,8 +9,9 @@
   the end, at 100 and 60 columns (`quickstart-*col.svg`, with PNG copies),
   and the plain output that logs and CI get (`quickstart-plain.svg`).
   Re-record with `python scripts/record_quickstart.py --out
-  docs/quickstart/story`. `quickstart.gif` predates the five-step story and
-  needs a fresh `vhs` take.
+  docs/quickstart/story`. The `story/` captures predate the current
+  six-step run and need a fresh take; `quickstart.gif` was re-recorded on
+  2026-12-13.
 - `inline-screenshot.png`: an earlier third act, which MockMed no longer
   runs, on a terminal that draws images (WezTerm).
 - `timing-2026-10-20.json`: the engine tutorial with `--break-it` (what
@@ -60,7 +61,7 @@ openadapt quickstart --app openemr
 
 The same three acts on OpenEMR 8.0.0.3, a real open-source EHR, instead of the
 bundled MockMed. The default stays MockMed: it needs no Docker and finishes in
-about 30 seconds.
+about a minute.
 
 - **Needs** Docker (Docker Desktop, or Podman with `DOCKER_HOST` pointed at
   its socket) and a clone of this repository, because the OpenEMR fixture is
@@ -84,7 +85,7 @@ about 30 seconds.
   baseline.
 - **Act 1, show it.** The referral as it was demonstrated in
   OpenEMR: the recorded actions of the certified referral program, the same
-  program behind the site's OpenEMR Seals
+  program behind the site's OpenEMR receipts
   (`benchmark/openemr_local/referral_program/`). It was compiled with the
   shared duplicate rule (`apply_referral_rules`) and qualified under
   `clinical-write`.
@@ -96,8 +97,8 @@ about 30 seconds.
   born 1958-03-27), then runs a referral for a Rosa Delgado born 1958-03-22.
   OpenEMR's duplicate check lists the match, and the program stops before
   saving ("Stopped before saving: possible duplicate"). SQL finds 0 new charts.
-- **Finale.** The same Seal card. Every quickstart, in either app, links
-  "Real Seals from OpenEMR runs: https://openadapt.ai/seals".
+- **Finale.** The same receipt card. Every quickstart, in either app, links
+  "Example receipts from OpenEMR runs: https://openadapt.ai/receipts".
 
 To stop the fixture, run
 `docker compose -p openadapt-quickstart-openemr stop`. The next quickstart
