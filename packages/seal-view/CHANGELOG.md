@@ -23,6 +23,8 @@
   - `InspectorSealCard` renders from the inspector's observer with
     `flushSync`, says "Receipt step", "Also on this step" and "This is the
     step the receipt certifies", and has a light theme.
+  - `SealEmblem` has a light theme on the shared `--oa-*` roles, as the
+    site's host stylesheet drew it, so the site can drop that stylesheet.
   - `checkReceipt` takes a record/run/v1 receipt in `sealText` (the site's
     `checkRecord`), and fails closed on a required anchor or authorization
     it can't check. The receipt verifier exports `EVIDENCE_SCOPE_BASES`,

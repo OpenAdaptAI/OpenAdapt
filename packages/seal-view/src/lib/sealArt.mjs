@@ -1,5 +1,5 @@
 // The Seal's drawing, as plain geometry on a 600 x 600 canvas, from the rings
-// of one run (lib/sealRings.mjs). The page (components/seal/SealArt.js), the
+// of one run (lib/sealRings.mjs). The page (components/SealArt.jsx), the
 // program map's emblem and the social images (scripts/render-seal-cards.mjs)
 // all draw from this, so they show the same marks.
 //
