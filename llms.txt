@@ -135,8 +135,8 @@ Only `done` is a success. Results come from openadapt-flow's `transaction_outcom
 
 `openadapt-agent serve` with no flags is a sandbox: one workflow, `add_triage_note`, on MockMed, a synthetic clinic app. The `sandbox_case` input picks the outcome: `normal` (done), `duplicate_record` (needs_review), `false_saved_banner` and `timeout_after_save` (not_sure_if_saved), `app_offline` (did_not_run). Install the `tutorial` extra to drive the synthetic app with the real engine; otherwise results are simulated and say so.
 
-- From PyPI: `claude mcp add openadapt -- uvx --python 3.12 openadapt@latest agent serve`. This only registers the server; Claude Code starts it at the next `claude` session. Then ask it to run `add_triage_note` with a made-up note and a request id.
-- `pip install openadapt` installs openadapt-agent and the openadapt-flow release it needs.
+- From PyPI: `claude mcp add openadapt -- uvx --python 3.12 openadapt@latest agent serve` (or standalone via `uvx --python 3.12 openadapt-agent serve`). This only registers the server; Claude Code starts it at the next `claude` session. Then ask it to run `add_triage_note` with a made-up note and a request id.
+- `pip install openadapt` installs openadapt-agent and openadapt-flow 2.1.0 or later (the release it needs).
 
 ## Modes and older surfaces
 
