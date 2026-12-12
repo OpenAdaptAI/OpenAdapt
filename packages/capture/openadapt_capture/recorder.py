@@ -2946,6 +2946,7 @@ def read_input_events(
             observe_keyboard=True,
             observe_mouse=True,
             capture_mouse_moves=True,
+            clock=lambda: utils.get_timestamp(),
         )
         observer.start()
         started = True
@@ -3381,10 +3382,9 @@ def record(
         authentication.configure_entry_frame(True)
         authentication.bind(capture_dir, utils.get_timestamp)
 
-        # create_recording() established the one shared clock epoch for this
-        # capture. Every thread producer inherits that epoch. A thread must not
-        # call set_start_time() again because doing so can place a later frame
-        # before the retained initial frame in capture time.
+        # create_recording() set the one clock epoch; frames and input (#2811)
+        # both read it. A thread must not call set_start_time() again: that can
+        # place a later frame before the retained initial frame in capture time.
 
         event_q = OrderedEventJournal()
         producers_finished = threading.Event()

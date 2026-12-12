@@ -188,7 +188,7 @@ def make_observer(
         translation_queue_size=translation_queue_size,
         _user32=user32 or FakeUser32(),
         _kernel32=FakeKernel32(),
-        _clock=clock,
+        clock=clock,
     )
 
 

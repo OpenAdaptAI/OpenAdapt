@@ -864,6 +864,7 @@ def test_recorder_uses_one_observer_and_preserves_cross_device_receipt_order(
     )
 
     persisted = [event_q.get_nowait() for _ in range(event_q.qsize())]
+    clock = factory_calls[0].pop("clock")
     assert factory_calls == [
         {
             "observe_keyboard": True,
@@ -871,6 +872,9 @@ def test_recorder_uses_one_observer_and_preserves_cross_device_receipt_order(
             "capture_mouse_moves": True,
         }
     ]
+    # Input is stamped on the recording clock the frames use (#2811).
+    monkeypatch.setattr(recorder_module.utils, "get_timestamp", lambda: 123.5)
+    assert clock() == 123.5
     assert started.is_set()
     assert structural_lifecycle == ["start", "stop"]
     assert [event.timestamp for event in persisted] == [100.1, 100.2, 100.3]

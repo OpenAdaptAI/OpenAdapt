@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import threading
-import time
-from typing import Any
+from typing import Any, Callable
 
 from openadapt_capture.macos_permissions import control_permission_guidance
 
@@ -18,6 +17,7 @@ from .base import (
     ObservedMouseMove,
     ObservedMouseScroll,
     ThreadedInputObserver,
+    wall_clock,
 )
 
 _KEY_NAMES = {
@@ -115,6 +115,7 @@ class DarwinInputObserver(ThreadedInputObserver):
         capture_mouse_moves: bool,
         startup_timeout: float = 5.0,
         shutdown_timeout: float = 5.0,
+        clock: Callable[[], float] = wall_clock,
         _quartz: Any | None = None,
         _application_services: Any | None = None,
     ) -> None:
@@ -125,6 +126,7 @@ class DarwinInputObserver(ThreadedInputObserver):
             capture_mouse_moves=capture_mouse_moves,
             startup_timeout=startup_timeout,
             shutdown_timeout=shutdown_timeout,
+            clock=clock,
         )
         self._quartz = _quartz
         self._application_services = _application_services
@@ -363,7 +365,7 @@ class DarwinInputObserver(ThreadedInputObserver):
             if event_type in self._observed_event_types():
                 self._begin_native_callback()
                 callback_entered = True
-            self._handle_event(event_type, event, timestamp=time.time())
+            self._handle_event(event_type, event, timestamp=self._clock())
         except BaseException as exc:
             failure = (
                 exc

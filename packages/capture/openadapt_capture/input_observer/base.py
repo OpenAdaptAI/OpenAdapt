@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, TypeAlias
@@ -78,6 +79,11 @@ ObservedInput: TypeAlias = (
     ObservedMouseMove | ObservedMouseButton | ObservedMouseScroll | ObservedKey
 )
 InputCallback: TypeAlias = Callable[[ObservedInput], None]
+
+
+def wall_clock() -> float:
+    """Wall-clock receipt time, for observers outside a recording."""
+    return time.time()
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +170,7 @@ class ThreadedInputObserver(InputObserver):
         delivery_startup_timeout: float | None = None,
         shutdown_timeout: float = 5.0,
         delivery_queue_size: int = 4096,
+        clock: Callable[[], float] = wall_clock,
     ) -> None:
         if not observe_keyboard and not observe_mouse:
             raise ValueError("at least one of observe_keyboard or observe_mouse is required")
@@ -171,6 +178,9 @@ class ThreadedInputObserver(InputObserver):
         self.observe_keyboard = observe_keyboard
         self.observe_mouse = observe_mouse
         self.capture_mouse_moves = capture_mouse_moves
+        # Native receipt time. A recording passes its own clock, the one its
+        # frames use, so a wall-clock step cannot move input off its frames.
+        self._clock = clock
         self.startup_timeout = startup_timeout
         self.delivery_startup_timeout = (
             startup_timeout

@@ -966,7 +966,7 @@ class LinuxXInputObserver(ThreadedInputObserver):
         with self._frame_cut_state_lock:
             self._device_event_count += 1
         self._finalize_pending()
-        observed_at = time.time()
+        observed_at = self._clock()
         if event.event_type == _MOTION_NOTIFY:
             if not self.observe_mouse:
                 return
