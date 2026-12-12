@@ -121,6 +121,51 @@
     font-size: 12.5px;
     color: var(--seal-ink, #c8d2dd);
 }
+/* The light theme (data-theme on <html>, or on an embedded page's own root):
+   the same emblem on paper. The frame, words and receipt take the shared
+   --oa-* roles, and the marks the deeper verified and stopped tones, which
+   hold contrast on white. The fallbacks are the light values of the shared
+   theme (src/vendor/semantic-theme), for a host that sets data-theme
+   without it. */
+:global([data-theme='light']) .emblem {
+    --tone: var(--oa-verified, #0b7a5a);
+    --tone-soft: var(--oa-verified-strong, #07553e);
+    border-color: var(--oa-border, #dde3e9);
+    background:
+        radial-gradient(120px 120px at 52px 50%, color-mix(in srgb, var(--tone) 10%, transparent), transparent 70%),
+        var(--oa-surface-raised, #ffffff);
+    box-shadow:
+        0 24px 60px -32px rgba(15, 23, 34, 0.28),
+        inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    color: var(--oa-text, #0f1722) !important;
+}
+:global([data-theme='light']) .emblem[data-tone='halt'] {
+    --tone: var(--oa-stopped, #9a5b0a);
+    --tone-soft: var(--oa-stopped-strong, #7a4706);
+}
+:global([data-theme='light']) .emblem:hover {
+    box-shadow:
+        0 30px 70px -32px rgba(15, 23, 34, 0.34),
+        0 0 0 6px color-mix(in srgb, var(--tone) 8%, transparent);
+}
+:global([data-theme='light']) .emblem[data-size='lg'] {
+    background:
+        radial-gradient(260px 260px at 110px 50%, color-mix(in srgb, var(--tone) 10%, transparent), transparent 70%),
+        radial-gradient(color-mix(in srgb, var(--oa-text, #0f1722) 7%, transparent) 1px, transparent 1.2px) 0 0 / 22px 22px,
+        var(--oa-surface-raised, #ffffff);
+}
+:global([data-theme='light']) .emblem[data-size='lg'] .words b {
+    background: linear-gradient(175deg, var(--oa-text, #0f1722) 30%, var(--tone-soft) 90%);
+    -webkit-background-clip: text;
+    background-clip: text;
+}
+:global([data-theme='light']) .kicker,
+:global([data-theme='light']) .words em {
+    color: var(--oa-text-muted, #4f5a67);
+}
+:global([data-theme='light']) .words small {
+    color: var(--oa-text, #0f1722);
+}
 @media (prefers-reduced-motion: reduce) {
     .emblem,
     .emblem * {

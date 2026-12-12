@@ -1,11 +1,12 @@
 // The pieces openadapt.ai's receipt page needs from the package: the signer
 // line, the host's telemetry, the record-checks wording, the evidence-scope
 // words (the same table as packages/types check_level.py) and the receipt path
-// in checkReceipt.
+// in checkReceipt, and the emblem's light theme in styles.css.
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import * as esbuild from 'esbuild'
 import { describe, expect, it } from 'vitest'
 import { hostEmitter, verifyClickProps } from '../src/lib/hostEvents.mjs'
 import { canonicalJson } from '../src/lib/localSeal.mjs'
@@ -232,5 +233,37 @@ describe('checkReceipt on a record/run/v1 receipt', () => {
         const r = await checkReceipt({ report, sealText: '{"schema": "openadapt.local-seal/v1"}' }, ownKeys)
         expect(r.format).toBeUndefined()
         expect(r).toMatchObject({ ok: false, reason: 'malformed' })
+    })
+})
+
+describe("the emblem's light theme", () => {
+    it('ships in styles.css, so the site needs no host stylesheet for it', async () => {
+        // dist/styles.css as scripts/build.mjs builds it.
+        const result = await esbuild.build({
+            entryPoints: [join(here, '..', 'src', 'index.js')],
+            bundle: true,
+            write: false,
+            outdir: join(here, 'out'),
+            format: 'esm',
+            platform: 'neutral',
+            jsx: 'automatic',
+            loader: { '.module.css': 'local-css', '.js': 'jsx' },
+            external: ['react', 'react/jsx-runtime', 'react-dom', '@openadapt/program-graph'],
+            logLevel: 'silent',
+        })
+        const css = result.outputFiles.find((f) => f.path.endsWith('.css')).text
+        for (const selector of [
+            "[data-theme=light] .SealEmblem_emblem {",
+            "[data-theme=light] .SealEmblem_emblem[data-tone=halt] {",
+            "[data-theme=light] .SealEmblem_emblem:hover {",
+            "[data-theme=light] .SealEmblem_emblem[data-size=lg] {",
+            "[data-theme=light] .SealEmblem_emblem[data-size=lg] .SealEmblem_words b {",
+            "[data-theme=light] .SealEmblem_kicker,",
+            "[data-theme=light] .SealEmblem_words em {",
+            "[data-theme=light] .SealEmblem_words small {",
+        ])
+            expect(css).toContain(selector)
+        expect(css).toMatch(/\[data-theme=light\] \.SealEmblem_emblem \{[^}]*--tone: var\(--oa-verified, #0b7a5a\)/)
+        expect(css).toMatch(/\[data-theme=light\] \.SealEmblem_emblem\[data-tone=halt\] \{[^}]*--tone: var\(--oa-stopped, #9a5b0a\)/)
     })
 })
