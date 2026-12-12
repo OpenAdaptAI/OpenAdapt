@@ -1684,7 +1684,7 @@ const chromeMock = {{
     onCreated: {{ addListener: () => {{}} }},
     onUpdated: {{ addListener: () => {{}} }},
     onRemoved: {{ addListener: () => {{}} }},
-    query: (_q, cb) => cb([{{ id: 12, active: true, url: 'https://app.openadapt.ai/demo?secret=123#frag' }}]),
+    query: (_q, cb) => cb([{{ id: 12, windowId: 1, active: true, url: 'https://app.openadapt.ai/demo?secret=123#frag' }}]),
     sendMessage: (tabId, msg, optsOrCb, maybeCb) => {{
       const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
       if (msg && msg.type === 'COPILOT_INSPECT_PAGE' && cb) {{
@@ -1735,8 +1735,8 @@ function send(msg, sender) {{
   const evil = {{ url: 'https://evil.example.com/' }};
   const rejectedTab = await send({{ type: 'COPILOT_GET_ACTIVE_TAB' }}, evil);
   const rejectedInspect = await send({{ type: 'COPILOT_INSPECT_PAGE' }}, evil);
-  const activeTab = await send({{ type: 'COPILOT_GET_ACTIVE_TAB' }}, sp);
-  const inspectResp = await send({{ type: 'COPILOT_INSPECT_PAGE' }}, sp);
+  const activeTab = await send({{ type: 'COPILOT_GET_ACTIVE_TAB', windowId: 1 }}, sp);
+  const inspectResp = await send({{ type: 'COPILOT_INSPECT_PAGE', windowId: 1 }}, sp);
   console.log(JSON.stringify({{ rejectedTab, rejectedInspect, activeTab, inspectResp }}));
 }})();
 """
