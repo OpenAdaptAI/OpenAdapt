@@ -43,6 +43,11 @@ let storageGetFailures = scenario.storageGetFailures || 0;
 let storageSetRejects = scenario.storageSetRejects || [];
 // Writes resolve (and land) this many ms late, so steps can run mid-write.
 let storageSetDelayMs = scenario.storageSetDelayMs || 0;
+// Writes started, rejected or not. 'waitStorageSet' resolves once `count`
+// (default 1) have started since the last 'begin', even if they already have.
+let setsStarted = 0;
+let setsAtBegin = 0;
+let onSetStarted = () => {};
 // With `storageRemove`, removals settle this many ms late, and reject (storing
 // nothing) while `storageRemoveFails` is set.
 let storageRemoveDelayMs = 0;
@@ -107,6 +112,8 @@ const chromeMock = {
         return new Promise((r) => setTimeout(() => r(out), scenario.storageGetDelayMs));
       },
       set: (obj) => {
+        setsStarted += 1;
+        onSetStarted();
         const rejected = storageSetRejects.some((r) =>
           'tabId' in r ? obj[r.key] && obj[r.key].tabId === r.tabId : r.key in obj
         );
@@ -217,7 +224,18 @@ async function evidence(tabId, frameId) {
     }
     else if (step.op === 'begin') {
       // Sent now; its reply is collected by a later 'await' step.
+      setsAtBegin = setsStarted;
       inFlight[step.id] = send(step.msg, step.sender);
+    }
+    else if (step.op === 'waitStorageSet') {
+      const want = step.count || 1;
+      await new Promise((resolve, reject) => {
+        const fail = () => reject(new Error(`waitStorageSet: ${setsStarted - setsAtBegin} of ${want} writes started`));
+        const timer = setTimeout(fail, 2000);
+        onSetStarted = () => setsStarted - setsAtBegin >= want && (clearTimeout(timer), resolve());
+        onSetStarted();
+      });
+      onSetStarted = () => {};
     }
     else if (step.op === 'await') r.reply = await inFlight[step.id];
     else if (step.op === 'storageSetDelay') storageSetDelayMs = step.ms;
@@ -2162,7 +2180,7 @@ def test_a_tab_closed_during_its_binding_write_never_becomes_the_run_tab() -> No
                     "msg": {"type": "COPILOT_SYNC_STATE", "windowId": 1, "tabId": 10},
                     "sender": SIDE_PANEL,
                 },
-                {"op": "sleep", "ms": 15},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 10},
                 {"op": "await", "id": "bind"},
                 {"op": "sleep", "ms": 150},
@@ -2413,7 +2431,7 @@ def test_a_new_run_never_inherits_a_bind_the_previous_run_finished_late() -> Non
                 {"op": "storageSetDelay", "ms": 60},
                 # Run 1 starts binding tab 10 in window 1.
                 _begin_sync("bind-a", windowId=1),
-                {"op": "sleep", "ms": 15},
+                {"op": "waitStorageSet"},
                 # Run B polls from window 2 while that write is in flight; run
                 # 1's bind lands during run B's cleanup write.
                 {"op": "host", "state": _RUN_B},
@@ -2458,7 +2476,7 @@ def test_closing_a_pending_bind_never_leaves_its_revoked_run_capturing() -> None
                 _sync(),
                 {"op": "storageSetDelay", "ms": 60},
                 _begin_sync("bind-10", windowId=1, tabId=10),
-                {"op": "sleep", "ms": 15},
+                {"op": "waitStorageSet"},
                 _begin_sync("bind-20", windowId=2, tabId=20),
                 {"op": "await", "id": "bind-10"},
                 {"op": "close", "tabId": 20},
@@ -2498,7 +2516,7 @@ def test_closing_a_pending_bind_never_leaves_its_revoked_run_capturing() -> None
                 {"op": "open", "tab": _POPUP_TAB},
                 {"op": "storageSetDelay", "ms": 60},
                 _begin_sync("bind-20", windowId=2, tabId=20),
-                {"op": "sleep", "ms": 15},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 20},
                 {"op": "await", "id": "bind-20"},
                 {"op": "sleep", "ms": 150},
@@ -2576,7 +2594,7 @@ def test_a_revocation_whose_write_failed_is_stored_once_storage_recovers() -> No
                 # written when tab 10 closes during that bind.
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 _begin_sync("bind-10", windowId=1, tabId=10),
-                {"op": "sleep", "ms": 15},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 10},
                 {"op": "await", "id": "bind-10"},
                 {"op": "sleep", "ms": 150},
@@ -3041,7 +3059,7 @@ def test_a_restarted_worker_never_binds_a_run_stored_with_no_tab() -> None:
                 {"op": "storageSetDelay", "ms": 60},
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 _begin_sync("bind-10", windowId=1, tabId=10),
-                {"op": "sleep", "ms": 15},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 10},
                 {"op": "await", "id": "bind-10"},
                 {"op": "sleep", "ms": 150},
@@ -3314,7 +3332,7 @@ def test_a_superseded_poll_never_sends_its_captions_to_the_next_runs_tab() -> No
                     "msg": {"type": "COPILOT_SYNC_STATE", "windowId": 1},
                     "sender": SIDE_PANEL,
                 },
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "host", "state": _captions("run-b", None, 1)},
                 _sync(tabId=30),
@@ -3522,7 +3540,7 @@ def test_an_older_live_poll_never_overwrites_the_same_runs_final_captions() -> N
                     "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 30},
                     "sender": SIDE_PANEL,
                 },
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 _sync(tabId=30),
                 {"op": "host", "state": _captions("run-a", "verified_done", 1)},
@@ -3678,7 +3696,7 @@ def test_a_revoked_run_never_gets_final_captions() -> None:
                     "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 31},
                     "sender": SIDE_PANEL,
                 },
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 31},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "await", "id": "rebind"},
@@ -3759,7 +3777,7 @@ def test_a_failed_corrective_write_is_retried_with_the_whole_run_state() -> None
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("rebind", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "hostFails", "fails": True},
                 _sync(windowId=1),
@@ -3794,7 +3812,7 @@ def test_a_superseded_runs_late_write_never_replaces_the_next_runs_binding() -> 
             "steps": [
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("a", windowId=1),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "host", "state": _captions("run-b", None, 1)},
                 _sync(tabId=31),
@@ -3829,7 +3847,7 @@ def test_an_older_polls_rebind_never_lands_over_a_newer_polls_tab() -> None:
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("older", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 _sync(tabId=30),
                 {"op": "await", "id": "older"},
@@ -3911,7 +3929,7 @@ def test_a_revoked_runs_surviving_tab_clears_its_captions() -> None:
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("rebind", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 31},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "await", "id": "rebind"},
@@ -3972,7 +3990,7 @@ def test_an_unrelated_tab_closed_during_a_run_change_never_restores_the_old_bind
                 {"op": "storageSetDelay", "ms": 80},
                 {"op": "host", "state": _captions("run-b", None, 1)},
                 _begin_poll("b", windowId=2),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 31},
                 {"op": "await", "id": "b"},
                 {"op": "sleep", "ms": 200},
@@ -4014,7 +4032,7 @@ def test_a_rebind_never_lands_once_a_newer_poll_has_started() -> None:
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "hostDelay", "ms": 160},
                 _begin_poll("p2", tabId=30),
@@ -4055,7 +4073,7 @@ def test_a_superseded_rebind_never_takes_over_from_a_newer_polls_rebind() -> Non
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 _begin_poll("p2", tabId=32),
                 {"op": "await", "id": "p2"},
@@ -4099,7 +4117,7 @@ def test_a_late_run_change_never_erases_a_binding_a_newer_poll_confirmed() -> No
                 {"op": "storageSetDelay", "ms": 100},
                 {"op": "host", "state": _captions("run-b", None, 1)},
                 _begin_poll("old", windowId=2),
-                {"op": "sleep", "ms": 20},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "host", "state": _captions("run-a", None, 1)},
                 _sync(windowId=3),
@@ -4145,7 +4163,7 @@ def test_a_restart_after_a_superseded_run_change_keeps_the_committed_binding() -
                 _begin_poll("old", windowId=2),
                 # Writes are stored in order: B's write starts once the poll's
                 # earlier write has landed.
-                {"op": "sleep", "ms": 240},
+                {"op": "waitStorageSet", "count": 2},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 {"op": "host", "state": _captions("run-a", None, 1)},
@@ -4246,7 +4264,7 @@ def test_a_restart_after_a_superseded_rebind_keeps_the_committed_tab() -> None:
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 {"op": "hostDelay", "ms": 160},
@@ -4297,7 +4315,7 @@ def test_a_rebind_activates_its_tab_only_once_a_restart_would_keep_it() -> None:
         _sync(tabId=30),
         {"op": "storageSetDelay", "ms": 80},
         _begin_poll("p1", tabId=31),
-        {"op": "tick"},
+        {"op": "waitStorageSet"},
         {"op": "storageSetDelay", "ms": 0},
         {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
         {"op": "await", "id": "p1"},
@@ -4373,7 +4391,7 @@ def test_a_late_run_change_proposal_never_erases_a_newer_committed_binding() -> 
                 {"op": "storageSetDelay", "ms": 100},
                 {"op": "host", "state": _captions("run-b", None, 1)},
                 _begin_poll("p1", windowId=2),
-                {"op": "sleep", "ms": 20},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 _begin_poll("p2", windowId=2),
                 {"op": "await", "id": "p2"},
@@ -4488,7 +4506,7 @@ def test_closing_a_superseded_rebinds_tab_never_revokes_the_newer_binding() -> N
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetDelay", "ms": 0},
                 _begin_poll("p2", tabId=32),
                 {"op": "await", "id": "p2"},
@@ -4567,7 +4585,7 @@ def _rebind_closing_the_old_tab(commit_fails: bool, closed_tab: int = 30) -> dic
         _sync(tabId=30),
         {"op": "storageSetDelay", "ms": 80},
         _begin_poll("p1", tabId=31),
-        {"op": "tick"},
+        {"op": "waitStorageSet"},
     ]
     if commit_fails:
         steps.append({"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]})
@@ -4695,7 +4713,7 @@ def test_closing_the_old_tab_while_the_commit_waits_behind_another_write() -> No
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "open", "tab": popup, "wait": False},
                 # The proposal lands; the popup's write is in flight, and the
                 # commit waits behind it.
@@ -4747,7 +4765,7 @@ def test_a_superseded_first_bind_never_sends_final_captions_after_a_restart() ->
                 _sync(),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=30),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 {"op": "host", "state": _captions("run-a", "verified_done", 1)},
                 _sync(windowId=1),
@@ -5306,7 +5324,7 @@ def _rebind_closing_the_proposed_tab(proposal_fails: bool) -> dict:
         steps.append(rejects)
     steps += [
         _begin_poll("p1", tabId=31),
-        {"op": "tick"},
+        {"op": "waitStorageSet"},
         {"op": "close", "tabId": 31},
         rejects,
         {"op": "await", "id": "p1"},
@@ -5377,7 +5395,7 @@ def test_a_superseded_proposal_stored_after_its_tab_closed_revokes_the_run() -> 
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 _begin_poll("p2", tabId=30),
                 {"op": "await", "id": "p2"},
                 {"op": "close", "tabId": 31},
@@ -5416,12 +5434,12 @@ def test_closing_a_tab_whose_stale_proposal_is_still_stored_revokes_the_run() ->
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 40},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 {"op": "await", "id": "p1"},
                 {"op": "sleep", "ms": 200},
                 _begin_poll("p2", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "close", "tabId": 31},
                 {"op": "await", "id": "p2"},
                 {"op": "sleep", "ms": 200},
@@ -5458,7 +5476,7 @@ def _close_proposed_tab_during_correction(*, correction_fails: bool) -> dict:
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 _begin_poll("p2", tabId=30),
                 {"op": "await", "id": "p2"},
                 {"op": "storageSetRejects", "rejects": rejects},
@@ -5522,7 +5540,7 @@ def test_closing_the_proposed_tab_during_a_stored_run_change_keeps_the_run() -> 
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 _begin_poll("p2", tabId=30),
                 {"op": "await", "id": "p2"},
                 {
@@ -5537,7 +5555,7 @@ def test_closing_the_proposed_tab_during_a_stored_run_change_keeps_the_run() -> 
                 # flight.
                 {"op": "storageSetDelay", "ms": 150},
                 _begin_poll("p3", tabId=30),
-                {"op": "sleep", "ms": 375},
+                {"op": "waitStorageSet", "count": 3},
                 {"op": "close", "tabId": 31},
                 {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
                 {"op": "await", "id": "p3"},
@@ -5587,7 +5605,7 @@ def test_a_popup_write_during_a_rebind_keeps_the_proposal_for_a_restart() -> Non
                 _sync(tabId=30),
                 {"op": "storageSetDelay", "ms": 80},
                 _begin_poll("p1", tabId=31),
-                {"op": "tick"},
+                {"op": "waitStorageSet"},
                 {"op": "open", "tab": popup, "wait": False},
                 # The proposal lands; the popup's write is in flight, and the
                 # commit waits behind it.
