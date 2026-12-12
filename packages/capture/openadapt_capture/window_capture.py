@@ -146,6 +146,15 @@ class WindowCaptureUnavailableError(WindowCaptureError):
     """The exact-window capture provider is not available."""
 
 
+class WindowCaptureOccludedError(WindowCaptureError):
+    """Another window covers part of the target, so its pixels can't be grabbed.
+
+    The message names the covered area only, never the covering window's
+    title or process, so another application's identity cannot reach a
+    recording.
+    """
+
+
 INPUT_KEYBOARD_FOCUS_ELSEWHERE = "keyboard_focus_elsewhere"
 INPUT_KEYBOARD_FOCUS_IN_DIALOG = "keyboard_focus_in_dialog"
 INPUT_KEYBOARD_FOCUS_UNKNOWN = "keyboard_focus_unknown"
@@ -2350,23 +2359,38 @@ def _capture_window_windows(window: TargetWindow) -> "Image.Image":
     """Windows: grab the window's screen region via mss (already a dependency).
 
     A region grab of the resolved bounds: unlike the macOS per-window buffer
-    this captures whatever overlaps the rectangle, so the target window should
-    stay unoccluded during recording (same operational guidance as flow's
-    RECORDING.md). Bounds are re-resolved every frame, so a moved window stays
-    correctly scoped.
+    it would capture whatever overlaps the rectangle, so the frame is refused
+    (:class:`WindowCaptureOccludedError`) when another window covers part of
+    the target, checked before and after the grab (#2812). Bounds are
+    re-resolved every frame, so a moved window stays correctly scoped.
     """
     from PIL import Image
 
     from openadapt_capture.utils import get_process_local_sct
+    from openadapt_capture.window_occlusion_windows import find_window_occlusion
 
     x, y, w, h = window.bounds
     if w <= 0 or h <= 0:
         raise WindowCaptureError(f"window {window.window_id} has empty bounds")
     monitor = {"left": int(x), "top": int(y), "width": int(w), "height": int(h)}
+    target_rect = (int(x), int(y), int(x) + int(w), int(y) + int(h))
+
+    def _assert_unoccluded(when: str) -> None:
+        covered = find_window_occlusion(window.window_id, target_rect)
+        if covered is not None:
+            left, top, right, bottom = covered
+            raise WindowCaptureOccludedError(
+                f"another window covered {right - left}x{bottom - top} pixels of "
+                f"window {window.window_id} {when} the frame was grabbed; "
+                "keep the target window uncovered while recording"
+            )
+
+    _assert_unoccluded("before")
     try:
         sct_img = get_process_local_sct().grab(monitor)
     except Exception as exc:  # mss.ScreenShotError subclasses vary
         raise WindowCaptureError(f"window region grab failed: {exc}") from exc
+    _assert_unoccluded("after")
     return Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
 
 
