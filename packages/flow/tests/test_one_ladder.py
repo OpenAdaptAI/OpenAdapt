@@ -436,6 +436,38 @@ def test_run_receipt_without_a_readback_block_keeps_its_old_shape() -> None:
     assert b"evidence_scope" not in r.statement_payload(statement)
 
 
+def test_run_receipt_with_writes_but_no_readback_block_is_not_verified() -> None:
+    # #2855: the old-shape exception is for a run that wrote nothing. A
+    # confirmed write with no readback block states no check level.
+    report = _run_report(None)
+    report["change_ledger"] = []
+    report["results"] = [
+        {
+            "step_id": "save",
+            "intent": "save",
+            "ok": True,
+            "risk": "irreversible",
+            "effect_contract_hashes": ["sha256:" + "0" * 64],
+            "effect_verified": True,
+            "effect_evidence": [
+                {
+                    "effect_contract_hash": "sha256:" + "0" * 64,
+                    "substrate": "sql",
+                    "verification_tier": 1,
+                    "initial_verdict": "confirmed",
+                    "final_verdict": "confirmed",
+                    "observed_effect": "present",
+                }
+            ],
+        }
+    ]
+    predicate = _statement(report)
+    assert len(predicate["lines"]) == 1
+    assert predicate["outcome"] == "UNKNOWN"
+    assert predicate["reason_code"] == "incomplete_write_coverage"
+    assert predicate["evidence_scope"]["word"] == "RECORDED"
+
+
 def test_stopped_run_receipt_is_recorded() -> None:
     predicate = _statement(_run_report("separate_session", outcome="HALTED"))
     assert predicate["outcome"] == "STOPPED"

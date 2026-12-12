@@ -104,6 +104,7 @@ from openadapt_flow._receipt_statement import (
     _write_lines,
     build_statement,
     evidence_lines,
+    readback_block,
 )
 
 RECEIPT_FILE = "receipt.json"
@@ -1126,6 +1127,7 @@ __all__ = [
     "read_in_run",
     "read_in_run_with_stat",
     "read_manifest",
+    "readback_block",
     "rebind_settlement",
     "receipt_after_run",
     "RECEIPT_FILE",

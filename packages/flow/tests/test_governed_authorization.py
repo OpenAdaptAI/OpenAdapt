@@ -726,8 +726,20 @@ def test_parameter_and_worklist_changes_are_refused(tmp_path):
 
 def _governed_loop_workflow() -> Workflow:
     body = ProgramGraph(
-        entry="type-row",
+        entry="next-row",
         states={
+            "next-row": State(
+                id="next-row",
+                kind=StateKind.ACTION,
+                step=Step(
+                    id="next-row",
+                    intent="tab to the row's field",
+                    action=ActionKind.KEY,
+                    key="Tab",
+                    risk="reversible",
+                ),
+                transitions=[Transition(target="type-row")],
+            ),
             "type-row": State(
                 id="type-row",
                 kind=StateKind.ACTION,
@@ -784,7 +796,12 @@ def test_governed_program_loop_authorizes_each_active_row_once(tmp_path):
     )
 
     assert report.success is True
-    assert backend.actions == [("type", "A"), ("type", "B")]
+    assert backend.actions == [
+        ("press", "Tab"),
+        ("type", "A"),
+        ("press", "Tab"),
+        ("type", "B"),
+    ]
 
 
 def test_governed_program_loop_refuses_late_iteration_param_mutation(tmp_path):

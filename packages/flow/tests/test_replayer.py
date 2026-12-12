@@ -202,6 +202,8 @@ class FakeBackend:
         self._viewport = viewport
         self.actions: list = []
         self._text_value_supported = text_value_supported
+        # The focused text field's value. Tab moves focus to the next field,
+        # which starts empty; a click keeps the focused field.
         self._text_value = ""
         self._select_all = False
         self._type_accept_results = list(type_accept_results or [])
@@ -300,6 +302,8 @@ class FakeBackend:
         self.actions.append(("press", key))
         if key == "ControlOrMeta+a":
             self._select_all = True
+        elif key == "Tab":
+            self._text_value = ""
 
     def right_click(self, x, y):
         self.actions.append(("right_click", x, y))

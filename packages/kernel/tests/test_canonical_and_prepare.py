@@ -279,6 +279,7 @@ def test_prepare_anti_rubber_stamping_and_post_human_verification() -> None:
             "Care Setting": "Outpatient",
         },
         ledger=ledger_bad,
+        readback_channel="fresh_reload",
     )
     assert bad_putget_res.outcome == "ESCALATED"
     assert "Billed Amount" in bad_putget_res.mismatched_readback_keys
@@ -319,6 +320,7 @@ def test_async_clearinghouse_pending_reconciliation_and_duplicate_guard() -> Non
         receipt_text="Batch accepted. Tracking #: TRK-884920. Table indexing in progress.",
         ledger=ledger,
         submitted_registry=submitted_registry,
+        readback_channel="api_read",
     )
     assert pending_res.outcome == "SUBMITTED_PENDING_RECONCILIATION"
     assert pending_res.receipt_ref == "TRK-884920"
@@ -343,9 +345,13 @@ def test_async_clearinghouse_pending_reconciliation_and_duplicate_guard() -> Non
         pending_res.pending_reconciliation,
         {"Member SSN": "XXX-XX-6789", "Primary ICD": "M54.50 - Low back pain"},
         ledger=ledger,
+        readback_channel="api_read",
     )
     assert reconciled.outcome == "VERIFIED"
     assert ledger.status == "VERIFIED"
+    # The proof claims the channel the caller stated, never fresh_reload.
+    proof = ledger.obligations["reconcile:card-async-1"].readback_proof
+    assert proof is not None and proof.channel == "api_read"
 
     # Generic toast with NO tracking ID on empty table MUST escalate, never pending-reconcile
     toast_only = execute_prepare_resolution(

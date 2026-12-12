@@ -2,6 +2,11 @@
 
 ## v0.1.0 (unreleased)
 
+- The card words a `VERIFIED` receipt by its evidence scope's basis. A
+  `post_save_screen` or `reopened_record` receipt reads "Saved and checked
+  on screen", not "reading the record back found it there"; an older
+  `SHOWN` receipt is labelled "older format". The viewer is 262,071 of its
+  262,144 bytes (#2856).
 - The receipt verifier accepts the bases `post_save_screen` (level 1),
   `reopened_record` (level 2) and `fresh_reload` (level 3), and `VERIFIED` at
   levels 1 to 4 with a basis, as the Python verifier does. An older `SHOWN`

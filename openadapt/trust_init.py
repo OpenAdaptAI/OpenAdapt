@@ -345,6 +345,33 @@ def _select_os_keystore(
     return None
 
 
+#: Environment variables that mark a session with nobody at the keyboard.
+_HEADLESS_ENV = ("CI", "OPENADAPT_NONINTERACTIVE")
+
+
+def interactive_session(
+    env: Optional[Mapping[str, str]] = None,
+    stdin: Any = None,
+) -> bool:
+    """Return whether a person can answer an OS keystore prompt.
+
+    The macOS Keychain and some ``keyring`` backends can open a dialog and
+    wait for it. A coding agent, a CI job or a pipe never answers, so
+    ``openadapt trust init`` hung there for minutes. Without a terminal on
+    stdin, or with ``CI`` or ``OPENADAPT_NONINTERACTIVE`` set, ``--storage
+    auto`` uses the ``0600`` key file instead.
+    """
+    values = os.environ if env is None else env
+    for name in _HEADLESS_ENV:
+        if values.get(name, "").strip().lower() not in ("", "0", "false", "no"):
+            return False
+    stream = sys.stdin if stdin is None else stdin
+    try:
+        return bool(stream is not None and stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def compute_public_key_fingerprint(public_key: Ed25519PublicKey) -> tuple[str, str]:
     """Return ``(fingerprint_sha256, key_id)`` for an Ed25519 public key."""
     raw_pub = public_key.public_bytes(
@@ -362,6 +389,7 @@ def init_trust_key(
     force: bool = False,
     owner: str = "customer",
     keystore: Optional[KeyStoreBackend] = None,
+    interactive: Optional[bool] = None,
 ) -> TrustKeyResult:
     """Initialize a customer-owned Ed25519 trust keypair.
 
@@ -379,6 +407,10 @@ def init_trust_key(
         Label identifying the key owner (default ``"customer"``).
     keystore:
         Optional injectable keystore backend for testing.
+    interactive:
+        Whether a person can answer a keystore prompt. ``None`` asks
+        :func:`interactive_session`. With ``storage="auto"`` and no person,
+        the key goes to the ``0600`` file without touching the OS keystore.
     """
     if storage not in ("auto", "keychain", "file"):
         raise TrustInitError(
@@ -424,7 +456,9 @@ def init_trust_key(
     pub_b64 = base64.b64encode(raw_pub).decode("ascii")
 
     selected_backend: Optional[KeyStoreBackend] = None
-    if storage in ("auto", "keychain"):
+    if interactive is None:
+        interactive = interactive_session()
+    if storage == "keychain" or (storage == "auto" and interactive):
         selected_backend = _select_os_keystore(target_dir, keystore=keystore)
         if storage == "keychain" and selected_backend is None:
             raise TrustInitError(

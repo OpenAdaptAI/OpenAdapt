@@ -171,11 +171,10 @@ def _record_flag_is_set(args: argparse.Namespace, attr: str) -> bool:
 def _reject_unbound_record_target_flags(args: argparse.Namespace, backend: str) -> None:
     """Refuse target flags that cannot affect this capture session.
 
-    The backend flags are shared with replay/run.  A record command must not
-    accept one unless it either scopes the live Capture session or is retained
-    by the existing recording schema as a replay binding.  Otherwise the CLI
-    would appear to record the named app/host while actually recording an
-    unrelated local desktop.
+    The backend flags are shared with replay/run.  A record command must not accept one
+    unless it either scopes the live Capture session or is retained by the existing
+    recording schema as a replay binding.  Otherwise the CLI would appear to record the
+    named app/host while actually recording an unrelated local desktop.
     """
     allowed: dict[str, set[str]] = {
         "web": set(),
@@ -738,17 +737,17 @@ def _build_and_run_replayer(
     fresh_session=None,
     gui_undo_counts: Optional[bool] = None,
     synthetic_app: bool = False,
+    idempotency=None,
 ):
     """Build the shared Replayer configuration and execute one workflow.
 
     ``api_steps_off_reason`` turns API steps off for this run and says why.
-    ``rollback_plan`` (``openadapt_flow.rollback``) reads the system of
-    record before the run and, after a stop, runs the approved
-    compensations and proves the store is back; ``fresh_session`` returns
-    the backend to a start for a GUI compensation. ``gui_undo_counts``
-    False: a GUI compensation runs after a stop, but doesn't count as an
-    undo for the undo-or-person rule (a desktop screen with no qualified
-    cleanup), so each save goes to a person first.
+    ``rollback_plan`` (``openadapt_flow.rollback``) reads the system of record before
+    the run and, after a stop, runs the approved compensations and proves the store is
+    back; ``fresh_session`` returns the backend to a start for a GUI compensation.
+    ``gui_undo_counts`` False: a GUI compensation runs after a stop, but doesn't count
+    as an undo for the undo-or-person rule (a desktop screen with no qualified cleanup),
+    so each save goes to a person first.
     """
     replayer = _configured_replayer(
         backend,
@@ -814,6 +813,7 @@ def _build_and_run_replayer(
     report = replayer.run(
         workflow,
         **invocation_kwargs(invocation_context),
+        **(idempotency.arm(replayer) if idempotency is not None else {}),
         params=params,
         worklists=worklists,
         bundle_dir=bundle,
@@ -1007,9 +1007,8 @@ def _replay_outcome_epilogue(
 ) -> Optional[str]:
     """Three-line epilogue after a non-VERIFIED replay (presentation only).
 
-    What happened / why this is the safe behavior / the exact next command.
-    Fail-closed semantics are untouched: this only explains an ending that
-    already happened.
+    What happened / why this is the safe behavior / the exact next command. Fail-closed
+    semantics are untouched: this only explains an ending that already happened.
     """
     from openadapt_flow.cli_hints import command
     from openadapt_flow.tutorial import outcome_epilogue_lines
@@ -1138,12 +1137,11 @@ def _finish_replay(
 ) -> int:
     """Render the run report, print the outcome, and map it to an exit code.
 
-    Exit codes are unchanged and documented in the README: under the Demo
-    profile a completed run exits 0 even when it ends ``COMPLETED_UNVERIFIED``
-    (finished, not checked). The printed result line says so, so a person
-    never reads exit 0 as a confirmed save; scripts that need a checked result
-    read ``transaction_outcome`` from ``report.json`` or use ``run`` under the
-    Standard profile.
+    Exit codes are unchanged and documented in the README: under the Demo profile a
+    completed run exits 0 even when it ends ``COMPLETED_UNVERIFIED`` (finished, not
+    checked). The printed result line says so, so a person never reads exit 0 as a
+    confirmed save; scripts that need a checked result read ``transaction_outcome`` from
+    ``report.json`` or use ``run`` under the Standard profile.
     """
     from openadapt_flow.plain_outcome import plain_result
     from openadapt_flow.report import render_run_report
@@ -1220,13 +1218,12 @@ def _replay_desktop(
 ) -> int:
     """Replay against a non-browser native/remote backend built by the factory.
 
-    No Playwright browser, no bundled demo app, no session video — those are
-    web-only. ``--drift`` (a demo teaching aid) is refused. The backend is
-    built from the resolved ``BackendConfig`` and the shared replayer wiring runs
-    exactly as it does for the web path. With ``rollback_plan``, a GUI
-    compensation starts from the run's start screen (the halt cleanup and its
-    start check, ``rollback.screen_fresh_session``); the whole-store reads
-    prove it either way.
+    No Playwright browser, no bundled demo app, no session video — those are web-only.
+    ``--drift`` (a demo teaching aid) is refused. The backend is built from the resolved
+    ``BackendConfig`` and the shared replayer wiring runs exactly as it does for the web
+    path. With ``rollback_plan``, a GUI compensation starts from the run's start screen
+    (the halt cleanup and its start check, ``rollback.screen_fresh_session``); the
+    whole-store reads prove it either way.
     """
     from openadapt_flow.backends.factory import build_backend
     from openadapt_flow.rollback import screen_fresh_session, screen_undo_counts
@@ -1286,6 +1283,7 @@ def _replay_desktop(
             gui_undo_counts=(
                 screen_undo_counts(workflow) if rollback_plan is not None else None
             ),
+            idempotency=getattr(args, "_local_idempotency", None),
         )
     finally:
         for owned in (backend, *surface_backends.values()):
@@ -2754,13 +2752,12 @@ def _attached_web_page(backend_cfg, *, url: Optional[str], workflow=None):
 def _attached_entry_url(page, url: Optional[str]) -> Optional[str]:
     """The entry URL an attached run may report: ``url`` only if the tab is on it.
 
-    A launched browser loads ``url`` before replay, so its report names that
-    entry. An attached run loads nothing: it starts from whatever the
-    signed-in tab shows. Reporting the configured URL for a tab on another
-    page would let hosted validation, which binds the report's entry URL to
-    the attested one, accept a run that never started there. Any difference
-    other than the fragment reports no entry URL, which that validation
-    refuses.
+    A launched browser loads ``url`` before replay, so its report names that entry. An
+    attached run loads nothing: it starts from whatever the signed-in tab shows.
+    Reporting the configured URL for a tab on another page would let hosted validation,
+    which binds the report's entry URL to the attested one, accept a run that never
+    started there. Any difference other than the fragment reports no entry URL, which
+    that validation refuses.
     """
 
     if not url:
@@ -2998,7 +2995,9 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     )
     fault_driver = getattr(args, "_qualification_fault_driver", None)
     from openadapt_flow.cli_worklist_pool import requested_pool
+    from openadapt_flow.local_idempotency import bind_local_idempotency
 
+    bind_local_idempotency(args, cfg, qualification_case)
     pool_policy = requested_pool(args, cfg)
     if pool_policy is not None:
         _refuse_rollback_unwired(cfg, "a worklist pool")
@@ -3127,6 +3126,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             qualification_fault_driver=fault_driver,
             surface_backends=surface_backends,
             deployment_surface=backend_cfg.deployment_surface,
+            idempotency=getattr(args, "_local_idempotency", None),
             rollback_plan=rollback_plan,
             synthetic_app=demo_app,  # --demo-app: the bundled synthetic app
             # Never reset the operator's own attached browser: that would

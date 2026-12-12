@@ -54,7 +54,9 @@ def next_steps(
         if outcome.seal is not None:
             verify = hint(f"verify {quote(display_path(outcome.root))}{pin}")
         if agent_serves_tutorial:
-            agent = hint("agent serve --allow-run")
+            # Without --bundles, `agent serve` is the sandbox: the same
+            # command the README and llms.txt give for Claude Code.
+            agent = hint("agent serve")
         else:
             agent = hint(
                 f"agent serve --bundles {quote(display_path(outcome.root / 'bundle'))}"

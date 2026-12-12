@@ -76,6 +76,7 @@ def mockmed_param_traces() -> list[Workflow]:
             name="record-dose",
             steps=[
                 _type("s_patient", "patient", patient),
+                _key("s_next", "Tab"),
                 _type("s_dose", "dose", "10mg"),
                 _key("s_save", "Enter", intent="press Enter to save"),
             ],
@@ -86,12 +87,13 @@ def mockmed_param_traces() -> list[Workflow]:
 
 def mockmed_loop_traces() -> list[Workflow]:
     """(b) 'Clear the worklist': one trace processes 2 patients, another 3. The
-    repeated body (type each patient) with a DIFFERING count => a LOOP over a
+    repeated body (tab to and type each patient) with a DIFFERING count => a LOOP over a
     Relation."""
 
     def trace(patients: list[str]) -> Workflow:
         steps: list[Step] = [_type("s_login", "clinic", "MockMed General")]
         for i, p in enumerate(patients):
+            steps.append(_key(f"s_tab{i}", "Tab"))
             steps.append(_type(f"s_row{i}", "patient", p))
         steps.append(_key("s_done", "Enter", intent="press Enter to finish"))
         return Workflow(name="clear-worklist", steps=steps)
@@ -232,6 +234,7 @@ def test_a_param_program_round_trips_with_a_new_value(bundle, tmp_path):
     assert report.success is True
     assert backend.actions == [
         ("type", "Zoe Zhang"),
+        ("press", "Tab"),
         ("type", "10mg"),
         ("press", "Enter"),
     ]
@@ -283,9 +286,13 @@ def test_b_loop_program_replays_body_once_per_row(bundle, tmp_path):
     assert report.success is True
     assert backend.actions == [
         ("type", "MockMed General"),
+        ("press", "Tab"),
         ("type", "Q1"),
+        ("press", "Tab"),
         ("type", "Q2"),
+        ("press", "Tab"),
         ("type", "Q3"),
+        ("press", "Tab"),
         ("type", "Q4"),
         ("press", "Enter"),
     ]
@@ -299,8 +306,11 @@ def test_b_loop_inline_rows_replay_without_a_supplied_worklist(bundle, tmp_path)
     assert report.success is True
     assert backend.actions == [
         ("type", "MockMed General"),
+        ("press", "Tab"),
         ("type", "Cara"),
+        ("press", "Tab"),
         ("type", "Dan"),
+        ("press", "Tab"),
         ("type", "Eve"),
         ("press", "Enter"),
     ]

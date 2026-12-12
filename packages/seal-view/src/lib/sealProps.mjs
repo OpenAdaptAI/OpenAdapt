@@ -32,6 +32,10 @@ function parseReceiptRecord(receiptText) {
             signature: sigs[0]?.sig ?? '',
             started_hour: pred.started_hour ?? null,
             program_id: pred.program?.id ?? null,
+            // What the run's check was, for the card's wording (#2856).
+            evidence_scope: pred.evidence_scope
+                ? { basis: pred.evidence_scope.basis ?? null, word: pred.evidence_scope.word ?? null }
+                : null,
             schema: 'record/run/v1',
         },
     }

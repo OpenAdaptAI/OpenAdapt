@@ -217,6 +217,14 @@ effects:
   timeout_s: 5.0
   poll_interval_s: 0.2
 
+# -- idempotency: one run per operation key ----------------------------------
+# With key_env set, run/replay reserve the key that variable holds before any
+# input; a later run with the same key (a fresh run after a crash, instead of
+# `resume`) is refused before it acts. Set a new key for each operation.
+# idempotency:
+#   key_env: OPENADAPT_IDEMPOTENCY_KEY
+#   ledger_path: ~/.openadapt/flow/idempotency.sqlite   # the default
+
 # -- runtime: named posture + durability + model-egress ----------------------
 runtime:
   # run selects this named contract unless --profile overrides it.

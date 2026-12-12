@@ -404,6 +404,12 @@ def _guarded_key_chord(gui: Any, keys: list[str], guard: Any) -> None:
                 pass
 
 
+#: The foreground window (hwnd, pid) right after the last physical click:
+#: unguarded typing must start in that window, never in whatever came to the
+#: front after it. None until a click is delivered.
+_INPUT_TARGET: dict[str, Optional[tuple[int, int]]] = {"window": None}
+
+
 def _perform_input(
     payload: dict[str, Any],
     *,
@@ -460,6 +466,8 @@ def _perform_input(
             pyautogui.doubleClick(x, y, button=button)
         else:
             pyautogui.click(x, y, button=button)
+        # The window this click focused is where the next typing belongs.
+        _INPUT_TARGET["window"] = _foreground_window_identity()
         return _delivery_receipt(
             "physical_double_click"
             if double
@@ -516,6 +524,17 @@ def _perform_input(
                     503,
                     "input_focus_unavailable",
                     "cannot bind keyboard input to a foreground window",
+                )
+            target = _INPUT_TARGET["window"]
+            if not callable(keyboard_guard) and target not in (None, foreground):
+                # Something else (a notification, another app) took the
+                # foreground after the click that focused the field. Typing
+                # now would send the value to that window (#2809).
+                raise AgentRequestError(
+                    409,
+                    "input_focus_not_target",
+                    "the foreground window is not the one the last click "
+                    "focused; no key was sent",
                 )
 
             def require_foreground() -> None:

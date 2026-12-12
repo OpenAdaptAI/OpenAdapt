@@ -19,7 +19,11 @@ from openadapt_types import receipt as r  # noqa: E402
 
 from openadapt_flow import handoff as h  # noqa: E402
 from openadapt_flow.__main__ import main as flow_main  # noqa: E402
-from openadapt_flow.receipt_record import PRIVATE_FILE, write_receipt_record  # noqa: E402
+from openadapt_flow.receipt_record import (  # noqa: E402
+    PRIVATE_FILE,
+    readback_block,
+    write_receipt_record,
+)
 from openadapt_flow.seal_keys import SoftwareSigner  # noqa: E402
 
 VECTORS = (
@@ -58,6 +62,9 @@ REPORT = {
         },
     ],
 }
+# A run with a write carries its readback block, as the replayer writes it;
+# without one its receipt is not VERIFIED (#2855).
+REPORT["readback"] = readback_block(REPORT)
 
 
 def _signer() -> SoftwareSigner:

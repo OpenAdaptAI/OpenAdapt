@@ -1,6 +1,6 @@
 """``openadapt quickstart --app openemr``: the three acts on a real OpenEMR.
 
-The default quickstart uses the bundled MockMed: no Docker, about 30 seconds.
+The default quickstart uses the bundled MockMed: no Docker, a few minutes.
 This mode runs the same story on OpenEMR 8.0.0.3 in Docker, with the certified
 referral program behind the site's OpenEMR Seals:
 

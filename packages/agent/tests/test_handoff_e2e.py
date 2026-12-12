@@ -46,7 +46,7 @@ from openadapt_flow.agent.bridge import AgentBridge  # noqa: E402
 from openadapt_flow.agent.handoff_tools import HandoffTools  # noqa: E402
 from openadapt_flow.agent.mcp import build_server  # noqa: E402
 from openadapt_flow.agent.runner import RunnerConfig  # noqa: E402
-from openadapt_flow.receipt_record import write_receipt_record  # noqa: E402
+from openadapt_flow.receipt_record import readback_block, write_receipt_record  # noqa: E402
 from openadapt_flow.seal_keys import SoftwareSigner  # noqa: E402
 
 WRITE_REPORT_RESULTS = [
@@ -73,6 +73,9 @@ WRITE_REPORT_RESULTS = [
         ],
     },
 ]
+# The replayer writes a run's readback block into its report; a stubbed
+# report with a write carries it too, or its receipt can't say VERIFIED (#2855).
+WRITE_REPORT_READBACK = readback_block({"results": WRITE_REPORT_RESULTS})
 
 
 class ReceiptWritingStub(FlowCliStub):
@@ -109,6 +112,7 @@ def bridge(monkeypatch, bundles_root, runner_config, success_report, signer):
     report = dict(
         success_report,
         results=WRITE_REPORT_RESULTS,
+        readback=WRITE_REPORT_READBACK,
         started_at="2026-11-21T01:02:03Z",
         # No change ledger means unknown write coverage: the receipt says UNKNOWN.
         change_ledger=[],
@@ -286,7 +290,13 @@ def test_a2a_unknown_signer_through_the_server(a2a_url, bridge, tmp_path):
     run = tmp_path / "elsewhere"
     run.mkdir()
     (run / "report.json").write_text(
-        json.dumps({"execution_outcome": "VERIFIED", "results": WRITE_REPORT_RESULTS})
+        json.dumps(
+            {
+                "execution_outcome": "VERIFIED",
+                "results": WRITE_REPORT_RESULTS,
+                "readback": WRITE_REPORT_READBACK,
+            }
+        )
     )
     write_receipt_record(run, signer=other, flow_version="3.4.0")
     doc = h.make_handoff({"outcome": "done"}, h.receipt_for_run(run), signer=other)

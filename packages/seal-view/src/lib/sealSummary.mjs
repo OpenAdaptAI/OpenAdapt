@@ -4,8 +4,28 @@
 // never a recorded value. openadapt.ai's card wording (data/site/sealChecks.mjs
 // cardFor) and stop reasons (lib/receiptSummary.mjs stopReason), unchanged.
 
-/** The card for a run, from its Seal's outcome and the report's transaction outcome. */
-export function cardFor(outcome, transaction, { readBack = false } = {}) {
+// What a VERIFIED receipt checked, by its evidence scope's basis (#2856). A
+// screen check or a reopen is not a read of the record store.
+const BASIS_CARDS = {
+    post_save_screen: ['Saved and checked on screen', 'After the save, the form closed with no error and every value was on the screen.'],
+    reopened_record: ['Saved and checked on screen', 'Reopened after the save, the record showed every value.'],
+    separate_session: ['Saved and checked', 'A separate session read every value back.'],
+    fresh_reload: ['Saved and checked', 'A fresh reload read every value back.'],
+}
+
+/** The card for a run, from its Seal's outcome, the report's transaction
+ * outcome and, for a receipt, its evidence scope ({ basis, word }). */
+export function cardFor(outcome, transaction, { readBack = false, scope = null } = {}) {
+    if (outcome === 'UNKNOWN' && scope?.word === 'SHOWN') {
+        // The older word: never VERIFIED, and the record was not read back.
+        return {
+            tone: 'halt',
+            label: 'Shown on screen (older format)',
+            line: 'An older receipt: the screen was read again after the save, not the record.',
+        }
+    }
+    const byBasis = outcome === 'VERIFIED' && BASIS_CARDS[scope?.basis]
+    if (byBasis) return { tone: 'ok', label: byBasis[0], line: byBasis[1] }
     if (outcome === 'VERIFIED' && readBack) {
         return {
             tone: 'ok',
@@ -77,6 +97,7 @@ export function stopReason(report) {
 export function sealSummary(report, seal, rings) {
     const card = cardFor(seal?.outcome, report?.transaction_outcome, {
         readBack: Boolean(rings?.counts?.readbacksPassed),
+        scope: seal?.evidence_scope,
     })
     const reason = seal?.outcome === 'VERIFIED' ? null : stopReason(report)
     return {

@@ -357,6 +357,24 @@ def _write_private(path: Path, data: bytes) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _zero_phi_sidecar_key() -> Optional[str]:
+    """In zero-PHI mode, the key the evidence file is encrypted under; else None.
+
+    Checked before anything is signed or logged, so a missing key issues
+    nothing rather than leaving plaintext evidence on disk."""
+    from openadapt_flow import crypto, encrypted_sidecar
+
+    if not encrypted_sidecar.zero_phi_mode():
+        return None
+    try:
+        return crypto.require_configured_key()
+    except crypto.MissingKeyError as exc:
+        raise ReceiptError(
+            "evidence_key_unavailable",
+            f"{encrypted_sidecar.ZERO_PHI_ENV} is on and {crypto.ENV_KEY} is not set",
+        ) from exc
+
+
 def default_signer(env: Optional[Mapping[str, str]] = None) -> Any:
     """The offline Seal key (``OPENADAPT_SEAL_KEY``, else the generated one)."""
     from openadapt_flow import offline_seal
@@ -386,6 +404,7 @@ def issue(
     evidence_path = out.with_name(out.name + ".evidence.json")
     if out.exists() or evidence_path.exists():
         raise ReceiptError("exists", f"{out.name} is already issued")
+    sidecar_key = _zero_phi_sidecar_key()
     salt = secrets.token_bytes(32)
     try:
         evidence_json = json.loads(canonical_json(evidence))
@@ -417,19 +436,23 @@ def issue(
         cbor2.CBORTag(18, [prot, {RECEIPTS: [inclusion]}, body, signature]),
         canonical=True,
     )
-    _write_private(
-        evidence_path,
-        (
-            canonical_json(
-                {
-                    "schema": EVIDENCE_SCHEMA,
-                    "salt": salt.hex(),
-                    "evidence": evidence_json,
-                }
-            )
-            + "\n"
-        ).encode("utf-8"),
-    )
+    evidence_bytes = (
+        canonical_json(
+            {
+                "schema": EVIDENCE_SCHEMA,
+                "salt": salt.hex(),
+                "evidence": evidence_json,
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    if sidecar_key is not None:
+        from openadapt_flow.encrypted_sidecar import seal_sidecar
+
+        evidence_bytes = seal_sidecar(
+            evidence_bytes, receipt_id=receipt_id(final), key=sidecar_key
+        )
+    _write_private(evidence_path, evidence_bytes)
     _write_private(out, final)
     return Issued(out, evidence_path, receipt_id(final), payload)
 
@@ -546,6 +569,7 @@ def verify(
         except Exception as exc:  # noqa: BLE001
             raise ReceiptError("bad_inclusion", str(exc)) from exc
     if evidence is not None:
+        evidence = _open_evidence(evidence, out.sha256)
         try:
             doc = _loads_strict(evidence)
             if (
@@ -566,6 +590,20 @@ def verify(
                 "evidence_mismatch", "the evidence file isn't this receipt's"
             )
     return out
+
+
+def _open_evidence(evidence: bytes, rid: str) -> bytes:
+    """``evidence`` as plaintext, decrypting a zero-PHI sidecar bound to ``rid``."""
+    from openadapt_flow import crypto
+
+    if not crypto.is_encrypted(evidence):
+        return evidence
+    from openadapt_flow.encrypted_sidecar import open_sidecar
+
+    try:
+        return open_sidecar(evidence, receipt_id=rid)
+    except crypto.CryptoError as exc:
+        raise ReceiptError("evidence_invalid", str(exc).splitlines()[0]) from exc
 
 
 # --- Rekor anchoring (opt-in) ------------------------------------------------------

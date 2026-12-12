@@ -167,7 +167,7 @@ def test_kernel_is_an_opt_in_capped_extra():
     extras = project["optional-dependencies"]
     (kernel,) = [Requirement(spec) for spec in extras["kernel"]]
     assert canonicalize_name(kernel.name) == "openadapt-kernel"
-    assert str(kernel.specifier) == "<0.2,>=0.1.0"
+    assert str(kernel.specifier) == "<0.3,>=0.2.0"
     # Bundles stay opt-out of the alpha too.
     for name in ("all", "core"):
         assert not any("kernel" in spec for spec in extras[name]), name

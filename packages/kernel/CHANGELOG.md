@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `verify_cross_tab_dom` binds its proof to the reloaded target page. Other
+  open tabs no longer supply values, a check with `reload_active=False` (the
+  runner's pre-commit check) gets channel `active_dom`, and values passed in
+  `structured_bindings` get `caller_supplied`. Neither channel converts to a
+  read-back proof, so neither can sign a `fresh_reload` level 3 line (#2857).
+- `execute_prepare_resolution` and `reconcile_pending_submission` take
+  `readback_channel`, how the caller read the observed values. It is
+  required with a `ledger`, and the proof claims only that channel; neither
+  path writes `fresh_reload` on its own any more (#2857).
 - Receipt bridge: a `post_save_screen` proof channel. Its line is confirmed,
   and the evidence scope says `VERIFIED` with basis `post_save_screen`
   (level 1, or `reopened_record` at level 2 after a reopen), only when the

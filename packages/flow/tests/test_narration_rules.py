@@ -41,14 +41,17 @@ def _key(sid: str, key: str, intent: str, *, risk: str = "reversible") -> Step:
 
 
 def visit(payer: str, copay: bool) -> Workflow:
-    """Check in a visit. The copay is a consequential write, done for some payers."""
+    """Check in a visit. The copay is a consequential write, done for some payers.
+    Tab moves to the next field, as a recording shows it."""
     steps = [
         _type("step_000", "patient", "Test Patient"),
-        _type("step_001", "insurance", payer),
+        _key("step_001", "Tab", "press Tab"),
+        _type("step_002", "insurance", payer),
+        _key("step_003", "Tab", "press Tab"),
     ]
     if copay:
-        steps.append(_type("step_002", "copay", "20", risk="irreversible"))
-    steps.append(_key("step_003", "Enter", "press Enter to finish"))
+        steps.append(_type("step_004", "copay", "20", risk="irreversible"))
+    steps.append(_key("step_005", "Enter", "press Enter to finish"))
     return Workflow(name="check-in", steps=steps)
 
 
@@ -164,7 +167,7 @@ def test_a_narrated_branch_becomes_a_proposed_guard():
 
 def test_the_guard_certifies_when_every_recording_agrees(tmp_path):
     traces = [visit("Medicare", False), visit("Aetna", True), visit("Cigna", True)]
-    result = induce_program(traces, narration=[said(RULE, "step_003"), None, None])
+    result = induce_program(traces, narration=[said(RULE, "step_005"), None, None])
     (ng,) = result.narrated_guards
     assert ng.status == "certified" and ng.certified_by == "recordings_agree"
     assert ng.agree == [0, 1, 2]
@@ -193,11 +196,11 @@ def test_a_contradicting_recording_keeps_it_refused():
         visit("Aetna", True),
         visit("Medicare", True),  # did the copay for Medicare after all
     ]
-    first = induce_program(traces, narration=[said(RULE, "step_003"), None, None])
+    first = induce_program(traces, narration=[said(RULE, "step_005"), None, None])
     result = induce_program(
         traces,
-        narration=[said(RULE, "step_003"), None, None],
-        accepted_narration={f"opt_2@{first.narrated_guards[0].guard_id}": "reviewer"},
+        narration=[said(RULE, "step_005"), None, None],
+        accepted_narration={f"opt_4@{first.narrated_guards[0].guard_id}": "reviewer"},
     )
     (ng,) = result.narrated_guards
     assert ng.status == "contradicted" and ng.contradict == [2]
@@ -220,7 +223,7 @@ def test_healthy_runs_make_no_model_calls(tmp_path):
     traces = [visit("Medicare", False), visit("Aetna", True)]
     result = induce_program(
         traces,
-        narration=[said(RULE, "step_003"), None],
+        narration=[said(RULE, "step_005"), None],
         interpreter=CountingInterpreter(),
     )
     assert result.certified
@@ -403,7 +406,7 @@ def test_a_sentence_about_another_step_is_not_used():
     result = induce_program(
         traces,
         narration=[
-            said("If the insurance is Medicare, skip the referral.", "step_003"),
+            said("If the insurance is Medicare, skip the referral.", "step_005"),
             None,
         ],
     )
@@ -441,17 +444,17 @@ def test_narration_is_the_same_for_every_backend(tmp_path, backend):
 
     traces = [visit("Medicare", False), visit("Aetna", True)]
     recs = [
-        recording("medicare", traces[0], [(3.2, 4.0, RULE)]),
+        recording("medicare", traces[0], [(7.2, 8.0, RULE)]),
         recording("aetna", traces[1], []),
     ]
     narration = [load_narration(r) for r in recs]
-    assert narration[0].lines[0].step_id == "step_003"
+    assert narration[0].lines[0].step_id == "step_005"
     result = induce_program(traces, narration=narration)
     (ng,) = result.narrated_guards
     assert (ng.status, ng.certified_by, ng.location) == (
         "certified",
         "recordings_agree",
-        "opt_2",
+        "opt_4",
     )
 
 
@@ -605,7 +608,10 @@ def test_probing_confirms_a_narrated_guard_the_recordings_cannot_check(
     monkeypatch.setattr(RewardBundle, "load", classmethod(lambda cls, x: x))
 
     def recording(patient, copay):
-        steps = [_type("step_000", "patient", patient)]
+        steps = [
+            _type("step_000", "patient", patient),
+            _key("step_001", "Tab", "press Tab"),
+        ]
         if copay:
             steps.append(_type("step_002", "copay", "20", risk="irreversible"))
         steps.append(_key("step_003", "Enter", "finish"))

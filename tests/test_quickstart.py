@@ -449,9 +449,7 @@ def test_finale_has_one_next_step_and_the_rest_behind_more(root):
     finale = output[output.index("\nYour receipt: ") + 1 :].rstrip("\n").splitlines()
     assert len(finale) <= 16, finale
     at = finale.index("Next: Give your agent this task as a tool")
-    assert finale[at + 1] == (
-        "  claude mcp add openadapt -- openadapt agent serve --allow-run"
-    )
+    assert finale[at + 1] == ("  claude mcp add openadapt -- openadapt agent serve")
     assert sum(1 for line in finale if line.startswith("Next: ")) == 1
     assert (
         "  Your own app: openadapt record --backend web --url "
@@ -470,7 +468,7 @@ def test_more_lists_every_other_next_step(root):
     lines = more_lines(steps, root, root / "run-1" / "seal.html")
     assert lines[0] == (
         "Give your agent this task as a tool (Claude Code): claude mcp add "
-        "openadapt -- openadapt agent serve --allow-run"
+        "openadapt -- openadapt agent serve"
     )
     joined = "\n".join(lines)
     assert "Try it on your own app: openadapt record --backend web" in joined
@@ -955,7 +953,7 @@ def test_terminal_finale_is_short_with_every_optional_line(root, monkeypatch):
     steps = NextSteps(
         verify="openadapt seal verify qs",
         record="openadapt record --backend web --url https://your-app.example --out my-task",
-        agent="openadapt agent serve --allow-run",
+        agent="openadapt agent serve",
         keep="uv tool install --python 3.12 openadapt",
         shadow="Your shell's openadapt is 1.5.1 at /opt/x; the commands above use uvx.",
     )
@@ -987,7 +985,7 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "database" not in text
     assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
-    assert "claude mcp add openadapt -- openadapt agent serve --allow-run" in text
+    assert "claude mcp add openadapt -- openadapt agent serve" in text
     assert text.count("Next  ") == 1
     assert "Your own app: openadapt record --backend web" in text
     assert 'Playwright/CUA drop-in: with checked_write("verify.yaml", values)' in text
@@ -1014,17 +1012,18 @@ def test_terminal_without_hyperlinks_prints_the_whole_file_address(root, width):
 
 
 def test_narrow_terminal_stacks_and_never_boxes_a_wrapped_command(root):
-    output = _visible(_rich(root, {}, width=60))
-    lines = output.splitlines()
-    # Only the command is left for the terminal to wrap, so a copy of it
-    # carries no border characters.
-    wide = [line for line in lines if len(line) > 60]
+    # At width=60 the shortened command fits on one line inside the box, so
+    # only the long file:// link overflows unboxed.
+    output_60 = _visible(_rich(root, {}, width=60))
+    wide_60 = [line for line in output_60.splitlines() if len(line) > 60]
     seal = (root / "run-1" / "seal.html").resolve().as_uri()
-    assert wide == [
-        f"Open it  {seal}",
-        "› claude mcp add openadapt -- openadapt agent serve --allow-run",
-    ]
-    assert "› claude mcp add openadapt -- openadapt agent serve --allow-run" in output
+    assert wide_60 == [f"Open it  {seal}"]
+    assert "│  claude mcp add openadapt -- openadapt agent serve  │" in output_60
+
+    # When the terminal is narrower than the boxed command, it drops the box
+    # and leaves the command on one unboxed line so copy-paste carries no borders.
+    output_50 = _visible(_rich(root, {}, width=50))
+    assert "› claude mcp add openadapt -- openadapt agent serve" in output_50
 
 
 def test_a_terminal_animates_and_a_recording_does_not(root):

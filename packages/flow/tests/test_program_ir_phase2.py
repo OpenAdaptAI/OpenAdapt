@@ -105,11 +105,12 @@ def graph(entry, *states: State) -> ProgramGraph:
 
 
 def _loop_over_queue_workflow() -> Workflow:
-    """A loop over the ``queue`` relation whose body types the row's ``patient``
-    field once per row (so the recorded actions reveal the per-row binding and
-    the iteration count)."""
+    """A loop over the ``queue`` relation whose body tabs to the row's field
+    and types its ``patient`` value once per row (so the recorded actions
+    reveal the per-row binding and the iteration count)."""
     body = graph(
-        "b_type",
+        "b_tab",
+        action(key_step("b_tab", "Tab"), to="b_type"),
         action(type_step("b_type", "patient"), to="b_end"),
         terminal("b_end"),
     )
@@ -147,8 +148,11 @@ def test_loop_runs_body_once_per_row_binding_each_row(bundle, run_dir):
     assert report.success is True
     assert report.terminal_outcome == "success"
     assert backend.actions == [
+        ("press", "Tab"),
         ("type", "Alice"),
+        ("press", "Tab"),
         ("type", "Bob"),
+        ("press", "Tab"),
         ("type", "Cara"),
     ]
     assert report.model_calls == 0  # $0 runtime preserved
@@ -181,7 +185,12 @@ def test_loop_worklist_supplied_at_run_time(bundle, run_dir):
         run_dir=run_dir,
     )
     assert report.success is True
-    assert backend.actions == [("type", "X"), ("type", "Y")]
+    assert backend.actions == [
+        ("press", "Tab"),
+        ("type", "X"),
+        ("press", "Tab"),
+        ("type", "Y"),
+    ]
 
 
 def test_loop_bound_is_enforced(bundle, run_dir):
@@ -679,7 +688,12 @@ def test_loop_report_shows_per_row_bound_values_not_recorded_default(
     report = Replayer(backend, vision=FakeVision(), poll_interval_s=0.01).run(
         wf, bundle_dir=bundle, run_dir=run_dir
     )
-    assert backend.actions == [("type", "first note"), ("type", "second note")]
+    assert backend.actions == [
+        ("press", "Tab"),
+        ("type", "first note"),
+        ("press", "Tab"),
+        ("type", "second note"),
+    ]
 
     # What a reader sees first: the rendered report, not the new field.
     md = _loop_report_md(run_dir)

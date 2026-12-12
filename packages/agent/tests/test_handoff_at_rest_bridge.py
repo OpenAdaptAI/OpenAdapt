@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("cryptography")
 
 from conftest import FlowCliStub  # noqa: E402
-from test_handoff_e2e import WRITE_REPORT_RESULTS, _registry  # noqa: E402
+from test_handoff_e2e import WRITE_REPORT_READBACK, WRITE_REPORT_RESULTS, _registry  # noqa: E402
 
 import openadapt_agent.runner as runner_mod  # noqa: E402
 from openadapt_flow import at_rest, crypto, sealed_set  # noqa: E402
@@ -77,6 +77,7 @@ def test_a_strict_run_hands_off_its_receipt_through_the_bridge(
     report = dict(
         success_report,
         results=WRITE_REPORT_RESULTS,
+        readback=WRITE_REPORT_READBACK,
         started_at="2026-11-21T01:02:03Z",
         change_ledger=[],
     )

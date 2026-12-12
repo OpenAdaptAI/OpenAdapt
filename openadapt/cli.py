@@ -149,6 +149,18 @@ class _FlowFirstGroup(click.Group):
             # `openadapt verify <file|folder|link>` checks a receipt; the
             # verify subcommands (serve, ledger, effect, ...) are never paths.
             raw = ["receipt", "verify", *raw[1:]]
+        elif (
+            not ctx.resilient_parsing
+            and root_name == "verify"
+            and len(raw) > 2
+            and raw[1] == "receipt"
+            and raw[2] not in {"verify", "keys", "anchor"}
+            and not raw[2].startswith("-")
+        ):
+            # `openadapt verify receipt <file>` reads as English; it is the
+            # same check as `openadapt verify <file>`. Flow's own `receipt
+            # verify|keys|anchor` operations keep their spelling.
+            raw = ["receipt", "verify", *raw[2:]]
         args = translate(raw, set(self.commands), normalize)
         name = normalize(args[0]) if args and normalize else (args[0] if args else "")
         command = self.commands.get(name)
@@ -883,7 +895,7 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     default="mockmed",
     show_default=True,
     help=(
-        "The app to run it in. mockmed is bundled (about 30 seconds, no Docker). "
+        "The app to run it in. mockmed is bundled (a few minutes, no Docker). "
         "openemr runs OpenEMR 8.0.0.3 in Docker from a clone of the repository; "
         "the first run downloads and installs it, later runs reuse it."
     ),
@@ -1050,7 +1062,8 @@ def quickstart(
 ) -> None:
     """Show OpenAdapt a task, then run it, stop it mid-batch and restart it.
 
-    About 30 seconds, in a synthetic clinic app on this computer. OpenAdapt
+    A few minutes, including the first browser start, in a synthetic
+    clinic app on this computer. OpenAdapt
     turns one demonstration into a program, runs it on a new note and checks
     the save in the app's database. Then it starts a batch of two notes,
     stops the runner process hard after note 1 saves, and starts it again:
@@ -1072,6 +1085,7 @@ def quickstart(
         _quickstart_more(out, app)
         return
     _require_supported_python()
+    _bypass_proxy_for_loopback()
     if url is not None and not own:
         raise click.UsageError("--url works with --own.")
     calendar_opts_used = any(
@@ -1399,6 +1413,27 @@ def _engine_tutorial(
     if break_it:
         click.echo(f"Caught-fault evidence: {root / 'run-broken' / 'REPORT.md'}")
         click.echo(_halted_rerun_result(root / "run-broken"))
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _bypass_proxy_for_loopback(env: Optional[dict] = None) -> None:
+    """Keep requests to the quickstart's local apps off any HTTP proxy.
+
+    The demo app and its read-backs listen on 127.0.0.1. Python's urllib
+    sends those requests to ``HTTP_PROXY`` unless ``NO_PROXY`` names the
+    host, so behind a corporate or local proxy the quickstart died with a
+    raw ``HTTPError 400`` or a refused connection. Adding the loopback hosts
+    to ``NO_PROXY`` and ``no_proxy`` covers this process and every worker it
+    starts, and changes nothing for other hosts.
+    """
+    values = os.environ if env is None else env
+    for name in ("NO_PROXY", "no_proxy"):
+        current = [h.strip() for h in values.get(name, "").split(",") if h.strip()]
+        missing = [h for h in _LOOPBACK_HOSTS if h not in current]
+        if missing:
+            values[name] = ",".join([*current, *missing])
 
 
 def _hint(rest: str) -> str:
@@ -2514,7 +2549,7 @@ def mcpify(command_ctx: click.Context) -> None:
     if mcpify_main is None:
         click.echo(
             "Error: openadapt-verify is not installed. "
-            "Install from packages/verify (e.g. `pip install -e packages/verify`).",
+            "Install it with: pip install openadapt-verify",
             err=True,
         )
         sys.exit(2)
@@ -2985,14 +3020,20 @@ def trust_init_cmd(
     as_json: bool,
 ) -> None:
     """Generate a customer-owned Ed25519 keypair outside mutable bundle directories."""
-    from openadapt.trust_init import TrustInitError, init_trust_key
+    from openadapt.trust_init import (
+        TrustInitError,
+        init_trust_key,
+        interactive_session,
+    )
 
+    interactive = interactive_session()
     try:
         result = init_trust_key(
             key_dir=key_dir,
             storage=storage.lower(),
             force=force,
             owner=owner,
+            interactive=interactive,
         )
     except TrustInitError as exc:
         raise click.ClickException(str(exc)) from None
@@ -3003,8 +3044,68 @@ def trust_init_cmd(
         click.echo(f"Initialized trust key {result.key_id}")
         click.echo(f"  Fingerprint: {result.fingerprint_sha256}")
         click.echo(f"  Storage:     {result.storage_backend}")
+        if result.private_key_path:
+            click.echo(f"  Private key: {result.private_key_path} (mode 0600)")
         click.echo(f"  Public key:  {result.public_key_path}")
         click.echo(f"  Metadata:    {result.metadata_path}")
+        if storage.lower() == "auto" and not interactive:
+            click.echo(
+                "No terminal to answer a keystore prompt, so the key is in a "
+                "0600 file. To keep a new key in the OS keystore instead, run "
+                "`openadapt trust init --storage keychain --force` in a terminal."
+            )
+
+
+@main.group("prepare")
+def prepare() -> None:
+    """Review prepare cards on this computer; only the decision is shared."""
+
+
+@prepare.command("serve")
+@click.option(
+    "--dir",
+    "root",
+    default=None,
+    type=click.Path(path_type=Path),
+    help="Card directory (default: ~/.openadapt/prepare).",
+)
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help="Loopback address to listen on; other addresses are refused.",
+)
+@click.option("--port", default=8765, show_default=True, type=int, help="Port.")
+@click.option(
+    "--actor-role",
+    default="clinic_staff",
+    show_default=True,
+    help="Reviewer role recorded with each decision.",
+)
+def prepare_serve_cmd(
+    root: Optional[Path], host: str, port: int, actor_role: str
+) -> None:
+    """Serve the sign-off page on this computer only (loopback)."""
+    from openadapt.local_prepare import (
+        LocalPrepareServer,
+        PrepareError,
+        default_root,
+    )
+
+    try:
+        server = LocalPrepareServer(
+            root or default_root(), host=host, port=port, actor_role=actor_role
+        )
+    except (ValueError, PrepareError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(f"Open {server.session_url}")
+    click.echo("Card details stay on this computer. Press Ctrl-C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
 
 
 @main.command("cohort-receipt")

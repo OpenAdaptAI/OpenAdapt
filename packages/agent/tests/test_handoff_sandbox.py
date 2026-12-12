@@ -22,6 +22,7 @@ pytest.importorskip("cryptography")
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 from openadapt_types import receipt as r  # noqa: E402
 from test_handoff_e2e import (  # noqa: E402
+    WRITE_REPORT_READBACK,
     WRITE_REPORT_RESULTS,
     _registry,
     _result_from,
@@ -78,6 +79,7 @@ def _plant_receipt(run_dir: Path, signer) -> None:
         "started_at": "2026-11-21T01:02:03Z",
         "change_ledger": [],
         "results": WRITE_REPORT_RESULTS,
+        "readback": WRITE_REPORT_READBACK,
     }
     (run_dir / "report.json").write_text(json.dumps(report))
     write_receipt_record(run_dir, signer=signer, flow_version="3.4.0")

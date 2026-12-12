@@ -288,8 +288,11 @@ def _write_run(
         },
         "tx": dict(tx),
     }
-    from openadapt_flow.receipt_record import publish_file, receipt_lock
+    from openadapt_flow.receipt_record import publish_file, readback_block, receipt_lock
 
+    readback = readback_block(report)
+    if readback is not None:
+        report["readback"] = readback
     data = (json.dumps(report, indent=2, sort_keys=True, default=str) + "\n").encode()
     with receipt_lock(run_dir) as pinned:  # as every report.json write is
         publish_file(pinned / "report.json", data, mode=0o644)

@@ -594,8 +594,15 @@ class Engine:
             report["verifier_outcome"] = result.outcome.value
             report["effect_receipt_sha256"] = result.receipt_sha256
             _write_json(run_dir / "effect-receipt.json", result.receipt)
-        from openadapt_flow.receipt_record import publish_file, receipt_lock
+        from openadapt_flow.receipt_record import (
+            publish_file,
+            readback_block,
+            receipt_lock,
+        )
 
+        readback = readback_block(report)
+        if readback is not None:
+            report["readback"] = readback
         data = (
             json.dumps(report, indent=2, sort_keys=True, default=str) + "\n"
         ).encode()

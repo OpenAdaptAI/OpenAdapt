@@ -10172,22 +10172,19 @@ class Replayer(
         """
 
         dialog = step.dialog
-        workflow = kwargs.get("workflow")
-        guarded = bool(getattr(workflow, "dialogs_recorded", False))
-        if guarded:
-            watch = getattr(self.backend, "watch_dialogs", None)
-            if callable(watch):
-                # The recording saw every dialog the demonstration met, so
-                # from the first action on the backend answers every dialog
-                # and none is dismissed unseen by a default handler.
-                watch()
-            # A dialog the page raised after the previous step finished.
-            late = self._unexpected_dialog_error(step, kwargs.get("result"))
-            if late is not None:
-                return late
+        watch = getattr(self.backend, "watch_dialogs", None)
+        if callable(watch):
+            # Every browser run answers every dialog from the first action on,
+            # so none is dismissed unseen by a default handler, whether or not
+            # the recording captured dialogs (#2808).
+            watch()
+        # A dialog the page raised after the previous step finished.
+        late = self._unexpected_dialog_error(step, kwargs.get("result"))
+        if late is not None:
+            return late
         if dialog is None:
             error = self._act_without_dialog(step, resolution, params, **kwargs)
-            if error is not None or not guarded:
+            if error is not None:
                 return error
             return self._unexpected_dialog_error(step, kwargs.get("result"))
         arm = getattr(self.backend, "arm_dialog", None)
@@ -11111,13 +11108,13 @@ class Replayer(
             baseline_field_value = self._text_value_at(field_point)
             if baseline_field_value is None:
                 baseline_field_value = self._text_value_at(None)
-            # Focus (this step's click or the previous click-to-focus) may have
-            # changed the active keyboard layout. Recheck before any keystroke.
-            locale_refusal = self._require_locale_invariants_before_keyboard(workflow)
-            if locale_refusal is not None:
-                result.safety_halt = True
-                result.failure_category = "safety_halt"
-                return locale_refusal
+            # Focus may have changed the keyboard layout or landed in a field
+            # that already holds text. Recheck before any keystroke.
+            refusal = self._typing_entry_refusal(
+                workflow, step, baseline_field_value, result
+            )
+            if refusal is not None:
+                return refusal
             if step.selection_commit_key is not None:
                 selection_commit_key = step.selection_commit_key
                 assert step.selection_region is not None

@@ -67,6 +67,30 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+#: How a caller read the observed values back. A proof claims only the
+#: channel the caller states; there is no default (#2857).
+ReadbackChannel = Literal[
+    "fresh_reload", "cross_tab", "api_read", "sql_read", "pdf_stream", "artifact_file"
+]
+_READBACK_CHANNELS = frozenset(
+    ("fresh_reload", "cross_tab", "api_read", "sql_read", "pdf_stream", "artifact_file")
+)
+
+
+def _stated_channel(
+    ledger: Optional[ObligationLedger], readback_channel: Optional[str]
+) -> Optional[str]:
+    """The channel a ledger proof may claim; refuses a ledger with none stated."""
+    if readback_channel is not None and readback_channel not in _READBACK_CHANNELS:
+        raise ValueError(f"unknown readback_channel: {readback_channel!r}")
+    if ledger is not None and readback_channel is None:
+        raise ValueError(
+            "readback_channel is required with a ledger: state how the observed "
+            "values were read (a reload you performed, another session, an API read)"
+        )
+    return readback_channel
+
+
 def _norm_readback_key(key: str) -> str:
     return normalize_casefold_ws(key).rstrip(":").strip()
 
@@ -419,8 +443,14 @@ def execute_prepare_resolution(
     receipt_text: str = "",
     ledger: Optional[ObligationLedger] = None,
     submitted_registry: Optional[Dict[str, str]] = None,
+    readback_channel: Optional[ReadbackChannel] = None,
 ) -> PrepareExecutionResult:
-    """Validate PrepareResolution, re-verify slots, and run typed canonical PutGet read-back."""
+    """Validate PrepareResolution, re-verify slots, and run typed canonical PutGet read-back.
+
+    ``readback_channel`` states how ``observed_readback`` was read; it is
+    required with a ``ledger`` and is the only channel the proof claims.
+    """
+    channel = _stated_channel(ledger, readback_channel)
     if submitted_registry is not None and card.card_id in submitted_registry:
         prior = submitted_registry[card.card_id]
         return PrepareExecutionResult(
@@ -538,10 +568,11 @@ def execute_prepare_resolution(
                 for k in matched_keys
                 if _norm_readback_key(k) in norm_observed
             ]
+            assert channel is not None  # _stated_channel requires it with a ledger
             ledger.mark_committed(
                 ob_id,
                 ReadBackProof(
-                    channel="fresh_reload",
+                    channel=channel,  # type: ignore[arg-type]
                     url_or_locator=active_lens.readback_url_pattern or card.portal_origin,
                     cited_substrings=cited,
                     external_ref=extracted_ref,
@@ -606,8 +637,14 @@ def reconcile_pending_submission(
     *,
     ledger: Optional[ObligationLedger] = None,
     locator: Optional[str] = None,
+    readback_channel: Optional[ReadbackChannel] = None,
 ) -> PrepareExecutionResult:
-    """Reconcile an async clearinghouse submission once table indexing completes."""
+    """Reconcile an async clearinghouse submission once table indexing completes.
+
+    ``readback_channel`` states how ``indexed_readback`` was read; it is
+    required with a ``ledger`` and is the only channel the proof claims.
+    """
+    channel = _stated_channel(ledger, readback_channel)
     norm_obs = {_norm_readback_key(k): str(v) for k, v in indexed_readback.items()}
     matched: List[str] = []
     mismatched: Dict[str, str] = {}
@@ -655,10 +692,11 @@ def reconcile_pending_submission(
                 target_system=pending.portal_origin,
             )
         cited = [norm_obs[_norm_readback_key(k)] for k in matched]
+        assert channel is not None  # _stated_channel requires it with a ledger
         ledger.mark_committed(
             pending.obligation_id,
             ReadBackProof(
-                channel="fresh_reload",
+                channel=channel,  # type: ignore[arg-type]
                 url_or_locator=locator or pending.portal_origin,
                 cited_substrings=cited,
                 external_ref=pending.receipt_ref,

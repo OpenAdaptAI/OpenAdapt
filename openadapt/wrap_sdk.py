@@ -364,6 +364,19 @@ class WrapReceipt(Mapping[str, Any]):
         body["key_fingerprint"] = self.key_fingerprint
         return body
 
+    def to_json(self, *, indent: int | None = 2) -> str:
+        """Return :meth:`to_dict` as JSON, the form ``openadapt verify`` reads."""
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+    def save(self, path: str | os.PathLike[str]) -> Path:
+        """Write the receipt as JSON to ``path`` and return the path.
+
+        Check it later with ``openadapt verify <path>``.
+        """
+        target = Path(path)
+        target.write_text(self.to_json() + "\n", encoding="utf-8")
+        return target
+
     def verify(
         self,
         public_key: Any = None,

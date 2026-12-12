@@ -84,13 +84,20 @@ def _workflow() -> Workflow:
             ),
             Step(
                 id="step_001",
+                intent="press Tab",
+                action=ActionKind.KEY,
+                key="Tab",
+                risk="reversible",
+            ),
+            Step(
+                id="step_002",
                 intent="type visit",
                 action=ActionKind.TYPE,
                 param="visit",
                 text=VISIT,
             ),
             Step(
-                id="step_002",
+                id="step_003",
                 intent="click 'Save'",
                 action=ActionKind.KEY,
                 key="Enter",
@@ -117,20 +124,20 @@ def _workflow() -> Workflow:
                 ],
             ),
             Step(
-                id="step_003",
+                id="step_004",
                 intent="click 'Patients'",
                 action=ActionKind.CLICK,
                 anchor=_anchor(10, 10),
             ),
             Step(
-                id="step_004",
+                id="step_005",
                 intent="type patient",
                 action=ActionKind.TYPE,
                 param="patient",
                 text="Ada Park",
             ),
             Step(
-                id="step_005",
+                id="step_006",
                 intent="click 'Open encounter'",
                 action=ActionKind.CLICK,
                 anchor=_anchor(50, 60),
@@ -140,7 +147,7 @@ def _workflow() -> Workflow:
 
 
 def _recording(
-    tmp_path: Path, *, fields=None, start_event: int = 3, n_events: int = 6
+    tmp_path: Path, *, fields=None, start_event: int = 4, n_events: int = 7
 ) -> Path:
     rec = tmp_path / "rec"
     (rec / "frames").mkdir(parents=True)
@@ -180,11 +187,16 @@ def test_check_becomes_the_saves_readback_and_leaves_the_task(tmp_path):
     rec = _recording(tmp_path)
     updated, outcome = apply_check(_workflow(), rec, vision=_marked_screen(SHOWS))
 
-    assert [s.id for s in updated.steps] == ["step_000", "step_001", "step_002"]
-    assert outcome.removed_steps == ["step_003", "step_004", "step_005"]
+    assert [s.id for s in updated.steps] == [
+        "step_000",
+        "step_001",
+        "step_002",
+        "step_003",
+    ]
+    assert outcome.removed_steps == ["step_004", "step_005", "step_006"]
     assert outcome.fields == ["note", "visit"]
     assert outcome.different_path and outcome.tier == "persisted_state_reacquisition"
-    (effect,) = updated.steps[2].effects
+    (effect,) = updated.steps[3].effects
     spec = effect.readback
     assert spec is not None and spec.different_path
     assert [n.action for n in spec.renavigation] == ["click", "type", "click"]
@@ -200,8 +212,8 @@ def test_check_becomes_the_saves_readback_and_leaves_the_task(tmp_path):
 def test_marking_on_the_saves_own_screen_is_refused(tmp_path):
     # No step between the save and the marks: the check would read the form
     # the save left behind. Before the reset rule this compiled to tier 4.
-    wf = _workflow().model_copy(update={"steps": _workflow().steps[:3]})
-    rec = _recording(tmp_path, start_event=3, n_events=3)
+    wf = _workflow().model_copy(update={"steps": _workflow().steps[:4]})
+    rec = _recording(tmp_path, start_event=4, n_events=4)
     with pytest.raises(CheckError, match="without first throwing away"):
         apply_check(wf, rec, vision=_marked_screen(SHOWS))
 
@@ -388,7 +400,7 @@ def test_problems_only_still_sends_it_to_a_person(tmp_path):
     updated, _ = apply_check(
         _workflow(), _recording(tmp_path), vision=_marked_screen(SHOWS)
     )
-    coverage = save_coverage(updated, updated.steps[2])
+    coverage = save_coverage(updated, updated.steps[3])
     assert "onscreen_readback" in coverage.problems
     # The marked fields count as reading the typed inputs back.
     assert "note" not in coverage.uncovered_inputs
@@ -569,7 +581,7 @@ def _run_structure(tmp_path, monkeypatch, backend):
 
 def test_fields_checked_on_the_page_are_read_from_the_structure(tmp_path):
     updated = _structure_workflow(tmp_path)
-    fields = updated.steps[2].effects[0].readback.fields
+    fields = updated.steps[3].effects[0].readback.fields
     assert [f.source for f in fields] == ["structure", "structure"]
 
 
