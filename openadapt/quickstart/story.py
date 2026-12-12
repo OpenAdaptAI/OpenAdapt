@@ -40,8 +40,8 @@ YOUR_APP_URL = "https://your-app.example"
 VERIFY_SNIPPET = (
     'with checked_write("verify.yaml", values): ...  # from openadapt_verify'
 )
-#: Where the finale points for Seals of real runs, after the person's own.
-REAL_SEALS_URL = "https://openadapt.ai/seals"
+#: Where the finale points for receipts of real runs, after the person's own.
+REAL_SEALS_URL = "https://openadapt.ai/receipts"
 
 
 def display_path(path: Path, cwd: Optional[Path] = None) -> Path:

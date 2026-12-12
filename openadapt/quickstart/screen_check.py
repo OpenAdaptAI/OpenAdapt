@@ -7,8 +7,8 @@ saving: the save's screen (the form closed, no error, the typed value shown
 under its label), and then the record reopened. A run is checked only when
 the reopened record shows every typed value.
 
-Every run goes through the engine's fail-closed run gate under the shipped
-``screen-write`` policy and the Standard profile, with
+Every run goes through the engine's run gate (it refuses a program it can't
+check) under the shipped ``screen-write`` policy and the Standard profile, with
 :class:`~openadapt_flow.runtime.effects.onscreen.OnScreenReadbackVerifier`
 as its only verifier. Nothing here reads the app's database.
 """

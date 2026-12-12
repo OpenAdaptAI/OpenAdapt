@@ -475,7 +475,7 @@ def test_more_lists_every_other_next_step(root):
     assert 'checked_write("verify.yaml", values)' in joined
     assert "Check every receipt again: openadapt verify openadapt-quickstart" in joined
     assert "Open your receipt (offline): openadapt-quickstart/run-1/seal.html" in joined
-    assert "https://openadapt.ai/seals" in joined
+    assert "https://openadapt.ai/receipts" in joined
 
 
 def test_quickstart_more_prints_and_runs_nothing(tmp_path, monkeypatch):
@@ -706,7 +706,7 @@ def test_the_finale_names_the_persons_own_seal_then_the_real_ones(root):
     )
     assert (
         finale[at + 2]
-        == "  Example receipts from OpenEMR runs: https://openadapt.ai/seals"
+        == "  Example receipts from OpenEMR runs: https://openadapt.ai/receipts"
     )
     # The person's own Seal opens; the side-by-side page does not.
     assert opened == [root / "run-1" / "seal.html"]
@@ -997,7 +997,7 @@ def test_terminal_view_links_the_seal_page(root):
     output = _rich(root, {"TERM_PROGRAM": "WezTerm"})
     uri = (root / "run-1" / "seal.html").resolve().as_uri()
     assert "\x1b]8;id=" in output and uri in output
-    assert "https://openadapt.ai/seals" in output
+    assert "https://openadapt.ai/receipts" in output
 
 
 @pytest.mark.parametrize("width", [60, 110])

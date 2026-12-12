@@ -9,10 +9,11 @@ The demonstration is the tutorial's own (:mod:`openadapt_flow.tutorial`). It
 is compiled the way a customer without database access gets it
 (:mod:`openadapt.quickstart.screen_check`): each save is checked the way a
 careful person checks it, on the screen after the save and then in the
-record reopened. Runs go through the unchanged fail-closed run gate under the
-``screen-write`` policy and the Standard profile. The program runs on a new
-note (the demonstration typed another), and the check reads that run's note
-(``bind_effect_params``). Act 3 (stop the runner mid-batch, restart it) is
+record reopened. Runs go through the unchanged run gate, which refuses to
+start a program it can't check, under the ``screen-write`` policy and the
+Standard profile. The program runs on a new note (the demonstration typed
+another), and the check reads that run's note (``bind_effect_params``).
+Act 3 (stop the runner mid-batch, restart it) is
 :mod:`openadapt.quickstart.restart`.
 """
 
