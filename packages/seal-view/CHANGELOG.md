@@ -2,6 +2,36 @@
 
 ## v0.1.0 (unreleased)
 
+- What openadapt.ai's receipt page needs to render from the package
+  unchanged (openadapt-web#591):
+  - `host.onEvent(name, props)` tells the host of `verify_click` (`mode`
+    `verify`, `restore` or `tamper`, with `tamper_id`) and `share_copied`.
+    No analytics vendor or site event names are in the package.
+  - `host.signerLabel` is the exact signer line once the signature verifies.
+    The line names the reason a check failed (revoked key, changed receipt,
+    changed report); a changed report never reads "Signed by", because the
+    older seal's check stops at the report's digest before the key.
+  - `data-testid="receipt-signer"` and `data-testid="receipt-demo"` sit
+    beside `data-signer` and `data-changed`.
+  - `SealMap` loads a receipt's archived program with `map.loadContext`,
+    shown only when its folds name the program's digest; the inspector is a
+    region inside `<main>`; the tour focusing the current step doesn't
+    restart it; a display-only loop says so under the map.
+  - `SealArt` redraws on a `theme` prop or a `class` change too, carries
+    `data-seal-art`, and with an empty label is `aria-hidden`. Its CSS reads
+    `--seal-label`, `--seal-hole` and `--seal-disc` when a host sets them.
+  - `InspectorSealCard` renders from the inspector's observer with
+    `flushSync`, says "Receipt step", "Also on this step" and "This is the
+    step the receipt certifies", and has a light theme.
+  - `checkReceipt` takes a record/run/v1 receipt in `sealText` (the site's
+    `checkRecord`), and fails closed on a required anchor or authorization
+    it can't check. The receipt verifier exports `EVIDENCE_SCOPE_BASES`,
+    `SCREEN_BASES`, `CHECK_LEVELS`, `OUTCOME_WORDS`, `levelForBasis` and
+    `evidenceScopeOutcomeWord` (a port of `outcome_word` in
+    `check_level.py`), and `recordChecksLine` words read-backs as "N of M
+    record checks confirmed".
+  - The viewer is 267,000 bytes; its budget is 270,336.
+
 - The card words a `VERIFIED` receipt by its evidence scope's basis. A
   `post_save_screen` or `reopened_record` receipt reads "Saved and checked
   on screen", not "reading the record back found it there"; an older

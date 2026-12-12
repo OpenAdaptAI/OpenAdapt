@@ -1,5 +1,5 @@
 // The receipt card at the top of the program map's step inspector, shown exactly
-// while the inspector shows a step a receipt covers (the save its read-backs
+// while the inspector shows a step a receipt certifies (the save its read-backs
 // prove, or the stop), or a folded card holding that step. Nothing else gates
 // it: not playback, not the end of the runs. The package
 // (@openadapt/program-graph) owns the inspector's markup and has no slot for
@@ -9,10 +9,11 @@
 //
 // On openadapt.ai's landing page the card opens the receipt of the run that
 // ended there (a chooser when several did); on a receipt page it says this is
-// the step the receipt covers, with no button: the split view keeps the
+// the step the receipt certifies, with no button: the split view keeps the
 // receipt in view, and below 900 px the sticky tabs and verdict chip do. `Link` is the host's link
 // component (default: a plain <a>).
 import { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { MiniIris } from './SealArt.jsx'
 import s from './InspectorSeal.module.css'
 
@@ -51,6 +52,10 @@ export function useInspectorHost(root, anchors, groups) {
         const list = key.split(' ')
         let box = null
         let last = ''
+        // From the observer, render the card in the same microtask as the
+        // inspector's change, so no frame or task sees the step without its card.
+        let observing = false
+        const set = (next) => (observing ? flushSync(() => setState(next)) : setState(next))
         const sync = () => {
             const inspector = el.querySelector('.opg-inspector')
             const ids = inspector ? anchorsShown(inspectorShows(inspector), list, groups) : []
@@ -59,7 +64,7 @@ export function useInspectorHost(root, anchors, groups) {
                     box.remove()
                     box = null
                     last = ''
-                    setState({ host: null, ids: [] })
+                    set({ host: null, ids: [] })
                 }
                 return
             }
@@ -72,12 +77,13 @@ export function useInspectorHost(root, anchors, groups) {
             const now = ids.join(' ')
             if (now !== last) {
                 last = now
-                setState({ host: box, ids })
+                set({ host: box, ids })
             }
         }
+        sync()
+        observing = true
         const mo = new MutationObserver(sync)
         mo.observe(el, { childList: true, subtree: true, characterData: true })
-        sync()
         return () => {
             mo.disconnect()
             box?.remove()
@@ -101,20 +107,20 @@ export function InspectorSealCard({ seals, here = false, Link = 'a' }) {
             <MiniIris seed={primary.irisSeed} tone={primary.tone} size={58} />
             <div className={s.body}>
                 <p className={s.kicker}>
-                    {landing ? `Signed here${primary.n ? ` · referral ${primary.n}` : ''}` : 'This is the step the receipt covers'}
+                    {landing ? `Receipt step${primary.n ? ` · referral ${primary.n}` : ''}` : 'This is the step the receipt certifies'}
                 </p>
                 <p className={s.line}>{primary.line}</p>
                 <p className={s.sub}>
                     {stop
                         ? 'The run stopped here, before saving, and was signed.'
-                        : 'The save its read-backs prove, signed on the machine that ran it.'}
+                        : 'OpenAdapt confirmed this save by reading the record back, and the machine that ran it signed the receipt.'}
                 </p>
                 {landing ? (
                     <Link
                         className={s.action}
                         data-seal-open=""
                         href={
-                            primary.href /* nosemgrep: react-href-var -- sealPagePath() builds /seals/ plus 16 hex digits of the Seal's SHA-256. */
+                            primary.href /* nosemgrep: react-href-var -- sealPagePath() builds the receipt's path plus 16 hex digits of its SHA-256. */
                         }
                     >
                         Open the receipt →
@@ -122,12 +128,12 @@ export function InspectorSealCard({ seals, here = false, Link = 'a' }) {
                 ) : null}
                 {others.length ? (
                     <p className={s.others}>
-                        <span>Also signed here:</span>
+                        <span>Also on this step:</span>
                         {others.map((o) => (
                             <Link
                                 key={o.n}
                                 href={
-                                    o.href /* nosemgrep: react-href-var -- sealPagePath() builds /seals/ plus 16 hex digits of the Seal's SHA-256. */
+                                    o.href /* nosemgrep: react-href-var -- sealPagePath() builds the receipt's path plus 16 hex digits of its SHA-256. */
                                 }
                             >
                                 Referral {o.n}

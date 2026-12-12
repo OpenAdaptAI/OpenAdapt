@@ -125,7 +125,7 @@
     font-size: 9.5px;
     font-weight: 500;
     letter-spacing: 0.26em;
-    fill: color-mix(in srgb, var(--seal-ink-muted, #dce8f4) 50%, transparent);
+    fill: color-mix(in srgb, var(--seal-label, var(--seal-ink-muted, #dce8f4)) 50%, transparent);
 }
 
 /* Steps. */
@@ -300,7 +300,7 @@
     stroke-width: 1;
 }
 .witnessDot {
-    fill: var(--seal-core, #070b10);
+    fill: var(--seal-hole, var(--seal-core, #070b10));
     stroke: color-mix(in srgb, var(--seal-ink, #fff) 28%, transparent);
     stroke-width: 1.4;
     transition:
@@ -326,7 +326,7 @@
     font-family: var(--mono);
     font-size: 9px;
     letter-spacing: 0.2em;
-    fill: color-mix(in srgb, var(--seal-ink-muted, #dce8f4) 45%, transparent);
+    fill: color-mix(in srgb, var(--seal-label, var(--seal-ink-muted, #dce8f4)) 45%, transparent);
     transition: fill 600ms ease;
 }
 .witness[data-state='pass'] .witnessText {
@@ -347,7 +347,7 @@
     }
 }
 .witness[data-state='pass'] .witnessDot {
-    fill: color-mix(in srgb, var(--t0) 22%, var(--seal-core, #070b10));
+    fill: color-mix(in srgb, var(--t0) 22%, var(--seal-hole, var(--seal-core, #070b10)));
     stroke: var(--t0);
 }
 .witness[data-state='pass'] .witnessGlyph {
@@ -370,7 +370,7 @@
     }
 }
 .witness[data-state='fail'] .witnessDot {
-    fill: color-mix(in srgb, var(--fail) 18%, var(--seal-core, #070b10));
+    fill: color-mix(in srgb, var(--fail) 18%, var(--seal-hole, var(--seal-core, #070b10)));
     stroke: var(--fail);
 }
 .witness[data-state='fail'] .witnessGlyph {
@@ -723,7 +723,7 @@
     stroke-width: 1.4;
 }
 .anchorMark circle {
-    fill: var(--seal-core, #070b10);
+    fill: var(--seal-hole, var(--seal-core, #070b10));
     stroke: var(--t0);
     stroke-width: 2;
 }
@@ -834,13 +834,13 @@
     display: inline-block;
     flex: none;
     border-radius: 50%;
-    background: radial-gradient(circle, color-mix(in srgb, var(--seal-ok, var(--seal-ok, #4cf0b8)) 14%, transparent), color-mix(in srgb, var(--seal-core, #040c0a) 90%, transparent) 70%);
+    background: radial-gradient(circle, color-mix(in srgb, var(--seal-ok, var(--seal-ok, #4cf0b8)) 14%, transparent), var(--seal-disc, color-mix(in srgb, var(--seal-core, #040c0a) 90%, transparent)) 70%);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--seal-ok, var(--seal-ok, #4cf0b8)) 35%, transparent), 0 0 24px -6px color-mix(in srgb, var(--seal-ok, var(--seal-ok, #4cf0b8)) 55%, transparent);
 }
 .mini[data-tone='halt'] {
     --t0: var(--seal-halt, #ffbf55);
     --soft: var(--seal-halt-soft, #ffe2ad);
-    background: radial-gradient(circle, color-mix(in srgb, var(--seal-halt, var(--seal-halt, #ffbf55)) 14%, transparent), color-mix(in srgb, var(--seal-core, #100a02) 90%, transparent) 70%);
+    background: radial-gradient(circle, color-mix(in srgb, var(--seal-halt, var(--seal-halt, #ffbf55)) 14%, transparent), var(--seal-disc, color-mix(in srgb, var(--seal-core, #100a02) 90%, transparent)) 70%);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--seal-halt, var(--seal-halt, #ffbf55)) 40%, transparent), 0 0 24px -6px color-mix(in srgb, var(--seal-halt, var(--seal-halt, #ffbf55)) 50%, transparent);
 }
 .mini .iris {

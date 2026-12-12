@@ -27,7 +27,8 @@
   },
   "peerDependencies": {
     "@openadapt/program-graph": ">=0.1.0",
-    "react": ">=18"
+    "react": ">=18",
+    "react-dom": ">=18"
   },
   "peerDependenciesMeta": {
     "@openadapt/program-graph": {

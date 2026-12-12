@@ -1,5 +1,5 @@
-/* The receipt card at the top of the program map's inspector (InspectorSeal.js).
-   The map is dark in both site themes, so the card uses its dark palette. */
+/* The receipt card at the top of the program map's inspector (InspectorSeal.jsx).
+   The map follows the page's theme; the light set is at the end of this file. */
 .host {
     display: block;
     margin: 0 0 14px;
@@ -30,8 +30,10 @@
 .kicker {
     margin: 0 0 2px;
     color: var(--t0);
-    font-size: 12px;
-    font-weight: 600;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
 }
 .line {
     margin: 0;
@@ -63,9 +65,11 @@
     white-space: normal;
     overflow-wrap: anywhere;
     max-width: 100%;
+    min-width: 0;
     box-sizing: border-box;
     padding-block: 6px;
     text-align: left;
+    line-height: 1.25;
     cursor: pointer;
 }
 .card[data-tone='halt'] .action {
@@ -105,4 +109,36 @@
 .others a:focus-visible {
     outline: 2px solid var(--seal-focus, #a2c6ff);
     outline-offset: 2px;
+}
+
+/* The light theme (data-theme on <html>, or on an embedded page's own root):
+   the shared --oa-* roles, with the deeper verified and stopped tones so the
+   kicker and the action hold contrast. */
+:global([data-theme='light']) .card {
+    --t0: var(--oa-verified);
+    --edge: color-mix(in srgb, var(--oa-verified) 40%, transparent);
+    --wash: var(--oa-verified-tint);
+    background: linear-gradient(160deg, var(--wash), var(--oa-surface-raised) 70%);
+    box-shadow: 0 10px 28px -18px color-mix(in srgb, var(--oa-verified) 60%, transparent);
+}
+:global([data-theme='light']) .card[data-tone='halt'] {
+    --t0: var(--oa-stopped);
+    --edge: color-mix(in srgb, var(--oa-stopped) 45%, transparent);
+    --wash: var(--oa-stopped-tint);
+    box-shadow: 0 10px 28px -18px color-mix(in srgb, var(--oa-stopped) 60%, transparent);
+}
+:global([data-theme='light']) .line {
+    color: var(--oa-text);
+}
+:global([data-theme='light']) .sub,
+:global([data-theme='light']) .others {
+    color: var(--oa-text-muted);
+}
+:global([data-theme='light']) .action,
+:global([data-theme='light']) .card[data-tone='halt'] .action {
+    color: #ffffff;
+}
+:global([data-theme='light']) .action:focus-visible,
+:global([data-theme='light']) .others a:focus-visible {
+    outline-color: var(--oa-focus);
 }
