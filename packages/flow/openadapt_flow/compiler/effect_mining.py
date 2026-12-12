@@ -776,6 +776,16 @@ def _commit_labels(steps: list[Step]) -> list[str]:
     return labels
 
 
+def _is_commit_control(step: Step, commit_labels: list[str]) -> bool:
+    """A consequential step, or a click on a control labelled like one."""
+    if step.risk == "irreversible":
+        return True
+    if step.action not in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK):
+        return False
+    text = ((step.anchor.ocr_text if step.anchor else None) or "").strip()
+    return bool(text) and text in commit_labels
+
+
 def _line_region(lines: Optional[list[Any]], norm_value: str) -> Optional[Region]:
     """The region of the OCR line that shows ``norm_value``, if exactly one."""
     hits = [
@@ -852,11 +862,14 @@ def derive_different_path_readback(
         prior = effect.readback
         reference = prior.reference if prior is not None else None
         demo_reference = refs.get(step.id) if reference is not None else None
-        guard = ReadbackGuard(commit_labels=_commit_labels(steps[: i + 1]))
+        commit_labels = _commit_labels(steps)
+        guard = ReadbackGuard(commit_labels=commit_labels)
         nav: list[ReadbackNav] = []
         nav_steps: list[Step] = []
         learned = False
         for later in steps[i + 1 :]:
+            if _is_commit_control(later, commit_labels):
+                break  # a read-back never re-clicks a save
             navstep = _as_learned_nav(later, demo_reference, secret_params)
             if navstep is not None:
                 learned = True
@@ -1011,7 +1024,8 @@ def mine_step_effects(
     2. Otherwise a structured DOM field map (``dom_fields_*``) whose field took
        the typed value → a form-level ``field_equals``, flagged
        ``needs_operator_confirmation`` (not a record write).
-    3. Otherwise, if the demonstration VIEWED the saved value (a stable region
+    3. Otherwise, for a consequential step whose demonstration VIEWED the
+       saved value (a stable region
        rendered the typed payload) → an auto-derived on-screen READ-BACK effect
        (:func:`_mine_onscreen_readback`) — the no-API default oracle, instead
        of an unconditional HALT. This is what replaces today's dead-end
@@ -1120,12 +1134,12 @@ def mine_step_effects(
     # No independent system-of-record and no structured DOM map (the pilot-
     # shaped GUI-only case: Citrix / legacy EMR). If the demonstration VIEWED
     # the saved value, derive an on-screen read-back oracle instead of an
-    # unconditional HALT — the out-of-the-box, no-connector default.
-    readback = _mine_onscreen_readback(step, exclude_texts)
-    if readback is not None:
-        return readback
-
+    # unconditional HALT — the out-of-the-box, no-connector default. Only a
+    # save gets one: a navigation click that shows a typed value saved nothing.
     if step.risk == "irreversible":
+        readback = _mine_onscreen_readback(step, exclude_texts)
+        if readback is not None:
+            return readback
         return _placeholder(step)
 
     return StepEffectMining(

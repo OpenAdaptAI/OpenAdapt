@@ -480,6 +480,7 @@ def test_different_path_upgrade_from_reopen_sequence():
         region=(50, 60, 200, 30),
         action=ActionKind.CLICK,
         click_point=(70, 65),
+        risk="reversible",
     )
     steps = [write, close, search, reopen]
 
@@ -509,7 +510,9 @@ def test_parameterized_search_upgrades_to_a_learned_check_needing_admission():
         action=ActionKind.TYPE,
         param="patient_id",
     )
-    reopen = _view_step("step_003", action=ActionKind.CLICK, click_point=(70, 65))
+    reopen = _view_step(
+        "step_003", action=ActionKind.CLICK, click_point=(70, 65), risk="reversible"
+    )
     upgraded = derive_different_path_readback([write, close, param_search, reopen])
     assert upgraded == 1
     rb = write.effects[0].readback
@@ -549,7 +552,9 @@ def test_a_search_by_the_saved_reference_number_replays_the_runs_number():
     by_number = Step(
         id="step_002", intent="type number", action=ActionKind.TYPE, text="E1042"
     )
-    reopen = _view_step("step_003", action=ActionKind.CLICK, click_point=(70, 65))
+    reopen = _view_step(
+        "step_003", action=ActionKind.CLICK, click_point=(70, 65), risk="reversible"
+    )
     upgraded = derive_different_path_readback(
         [write, close, by_number, reopen], references={"step_000": "E1042"}
     )
@@ -574,7 +579,11 @@ def test_a_fixed_reopen_drops_a_reference_it_never_types():
     steps = [write]
     for k in range(1, 4):
         steps.append(_plain_click(f"step_00{k}", (10 * k, 10)))
-    steps.append(_view_step("step_004", action=ActionKind.CLICK, click_point=(70, 65)))
+    steps.append(
+        _view_step(
+            "step_004", action=ActionKind.CLICK, click_point=(70, 65), risk="reversible"
+        )
+    )
     assert derive_different_path_readback(steps) == 1
     rb = write.effects[0].readback
     assert rb.different_path is True and rb.reference is None
@@ -606,7 +615,12 @@ def test_readback_effect_rendered_in_workflow_py_for_review():
             step,
             _plain_click("step_001", (10, 10)),
             _plain_click("step_002", (20, 20)),
-            _view_step("step_003", action=ActionKind.CLICK, click_point=(70, 65)),
+            _view_step(
+                "step_003",
+                action=ActionKind.CLICK,
+                click_point=(70, 65),
+                risk="reversible",
+            ),
         ]
     )
     rendered2 = "\n".join(_effect_comment(step.effects))

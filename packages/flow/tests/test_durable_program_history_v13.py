@@ -66,16 +66,18 @@ def test_normal_checkpoint_and_pause_form_one_append_only_history(tmp_path):
     pending = store.read_pending()
 
     assert report.success is False
-    assert len(checkpoints) == 1
+    assert [c.verified_state_id for c in checkpoints] == ["b_type", "b_tab"]
     assert pending is not None
-    checkpoint = checkpoints[0]
-    _assert_boundary(
-        parent=[],
-        history=checkpoint.transition_history,
-        delta=checkpoint.transition_delta,
-        parent_digest=checkpoint.transition_parent_hash,
-        digest=checkpoint.transition_history_hash,
-    )
+    parent: list = []
+    for checkpoint in checkpoints:
+        _assert_boundary(
+            parent=parent,
+            history=checkpoint.transition_history,
+            delta=checkpoint.transition_delta,
+            parent_digest=checkpoint.transition_parent_hash,
+            digest=checkpoint.transition_history_hash,
+        )
+        parent = checkpoint.transition_history
     _assert_boundary(
         parent=checkpoint.transition_history,
         history=pending.program_history,
@@ -109,11 +111,16 @@ def test_direct_resume_extends_the_pause_history_without_repeating_it(tmp_path):
     )
 
     assert resumed.success is True
-    assert backend.actions == [("type", "Bob"), ("type", "Cara")]
+    assert backend.actions == [
+        ("type", "Bob"),
+        ("press", "Tab"),
+        ("type", "Cara"),
+        ("press", "Tab"),
+    ]
     checkpoints = store.program_checkpoints()
-    assert len(checkpoints) == 3
+    assert len(checkpoints) == 6
     assert (
-        checkpoints[0].transition_history
+        checkpoints[pending.program_checkpoint_seq - 1].transition_history
         == pending.program_history[: -len(pending.program_history_delta)]
     )
     parent = pending.program_history
@@ -141,12 +148,13 @@ def test_restart_after_post_pause_checkpoint_uses_latest_history_boundary(
     verifier.refute.clear()
     approval = _approval(bundle, run_dir)
 
-    class CrashBeforeSecondResumedAction(Replayer):
+    class CrashBeforeSecondResumedWrite(Replayer):
         resumed_actions = 0
 
         def _exec_action_state(self, *args, **kwargs):
             self.resumed_actions += 1
-            if self.resumed_actions == 2:
+            # Bob's write and Tab ran; crash before Cara's write.
+            if self.resumed_actions == 3:
                 raise KeyboardInterrupt("simulated process crash before delivery")
             return super()._exec_action_state(*args, **kwargs)
 
@@ -154,7 +162,7 @@ def test_restart_after_post_pause_checkpoint_uses_latest_history_boundary(
     with pytest.raises(KeyboardInterrupt, match="simulated process crash"):
         resume(
             run_dir,
-            CrashBeforeSecondResumedAction(
+            CrashBeforeSecondResumedWrite(
                 first_backend,
                 vision=FakeVision(),
                 effect_verifier=verifier,
@@ -167,15 +175,18 @@ def test_restart_after_post_pause_checkpoint_uses_latest_history_boundary(
     pending = store.read_pending()
     checkpoints_after_crash = store.program_checkpoints()
     assert pending is not None and pending.status == "continuing"
-    assert len(checkpoints_after_crash) == 2
-    assert first_backend.actions == [("type", "Bob")]
-    _assert_boundary(
-        parent=pending.program_history,
-        history=checkpoints_after_crash[-1].transition_history,
-        delta=checkpoints_after_crash[-1].transition_delta,
-        parent_digest=checkpoints_after_crash[-1].transition_parent_hash,
-        digest=checkpoints_after_crash[-1].transition_history_hash,
-    )
+    assert len(checkpoints_after_crash) == 4
+    assert first_backend.actions == [("type", "Bob"), ("press", "Tab")]
+    parent = pending.program_history
+    for checkpoint in checkpoints_after_crash[-2:]:
+        _assert_boundary(
+            parent=parent,
+            history=checkpoint.transition_history,
+            delta=checkpoint.transition_delta,
+            parent_digest=checkpoint.transition_parent_hash,
+            digest=checkpoint.transition_history_hash,
+        )
+        parent = checkpoint.transition_history
 
     second_backend = FakeBackend()
     resumed = resume(
@@ -189,7 +200,7 @@ def test_restart_after_post_pause_checkpoint_uses_latest_history_boundary(
         approval=approval,
     )
     assert resumed.success is True
-    assert second_backend.actions == [("type", "Cara")]
+    assert second_backend.actions == [("type", "Cara"), ("press", "Tab")]
     final_checkpoints = store.program_checkpoints()
     verified_path = _verified_checkpoint_path(final_checkpoints)
     assert resumed.visited_states[: len(verified_path)] == verified_path

@@ -290,6 +290,42 @@ def test_an_unrecorded_confirm_dialog_never_ends_in_success(
         page.close()
 
 
+def test_an_unrecorded_dialog_halts_a_save_with_no_postcondition(
+    note_bundle, app_url, browser, tmp_path
+) -> None:
+    """#2808: the plain Recorder never sets ``dialogs_recorded``.
+
+    With no postcondition on the save, nothing on screen can catch the
+    dismissed ``confirm()``. The run must still halt, on the dialog itself.
+    """
+
+    import shutil
+
+    bundle = tmp_path / "bundle"
+    shutil.copytree(note_bundle, bundle)
+    workflow = Workflow.load(bundle)
+    assert workflow.dialogs_recorded is False
+    for step in workflow.steps:
+        step.expect = []
+    workflow.save(bundle)
+
+    report, page = _replay(
+        browser,
+        app_url + "/form.html?confirm=1",
+        bundle,
+        tmp_path / "run",
+        params={"patient": "Ada"},
+    )
+    try:
+        assert not report.success, _summary(report)
+        assert any("dialog_unexpected" in (r.error or "") for r in report.results), (
+            _summary(report)
+        )
+        assert page.locator("#status").inner_text() == "Not saved"
+    finally:
+        page.close()
+
+
 def _record_worklist(app_url, browser, root: Path, query: str, chart: str) -> Path:
     url = app_url + "/worklist.html" + query
     page = _page(browser, url)

@@ -63009,7 +63009,7 @@
      },
      "dialogs_recorded": {
       "default": false,
-      "description": "The recording captured every browser dialog the demonstration met (docs/CHOICES.md). A run of such a program stops on a dialog no step expects (dialog_unexpected); older programs keep the browser's default dismissal.",
+      "description": "The recording captured every browser dialog the demonstration met (docs/CHOICES.md). Every browser run stops on a dialog no step expects (dialog_unexpected), whether or not this is set.",
       "title": "Dialogs Recorded",
       "type": "boolean"
      },

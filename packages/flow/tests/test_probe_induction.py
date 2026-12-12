@@ -217,6 +217,7 @@ def _click(step_id: str, label: str, *, intent: str | None = None) -> Step:
 def _recording(tmp: Path, label: str, patient: str, extra: list[Step], at: int):
     steps = [
         _type("s_patient", "patient", patient),
+        Step(id="s_tab", intent="press Tab", action=ActionKind.KEY, key="Tab"),
         _type("s_note", "note", NOTE),
         _click("s_save", "Save Encounter"),
     ]
@@ -233,8 +234,8 @@ def _recording(tmp: Path, label: str, patient: str, extra: list[Step], at: int):
 def incidental_traces(tmp: Path) -> list[ProbeTrace]:
     """A clicked Sign chart on p2, where it was already signed (a no-op)."""
     return [
-        _recording(tmp, "rec-a", "p2", [_click("s_sign", "Sign chart")], at=2),
-        _recording(tmp, "rec-b", "p3", [], at=2),
+        _recording(tmp, "rec-a", "p2", [_click("s_sign", "Sign chart")], at=3),
+        _recording(tmp, "rec-b", "p3", [], at=3),
     ]
 
 
@@ -250,8 +251,8 @@ def branch_traces(tmp: Path) -> list[ProbeTrace]:
 def undecidable_traces(tmp: Path) -> list[ProbeTrace]:
     """A printed a summary. Printing writes nothing, so both readings hold."""
     return [
-        _recording(tmp, "rec-a", "p2", [_click("s_print", "Print summary")], at=2),
-        _recording(tmp, "rec-b", "p3", [], at=2),
+        _recording(tmp, "rec-a", "p2", [_click("s_print", "Print summary")], at=3),
+        _recording(tmp, "rec-b", "p3", [], at=3),
     ]
 
 

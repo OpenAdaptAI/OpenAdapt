@@ -145,12 +145,17 @@ class SettlingAndInterstitials(_Base):
         epoch = getattr(self, "_actuation_epoch", 0)
         seeded = getattr(self.vision, "wait_settled_seeded", None)
         seed_type = getattr(self.vision, "SettleSeed", None)
+        # Whether this frame settled; None when the facade can't say. The
+        # step-entry gate reads it (#2813).
+        self._last_settle_settled: Optional[bool] = None
         if seeded is None or seed_type is None:
             return self.vision.wait_settled(self.backend)
         seed = None
         if seed_entry is not None and seed_entry[1] == epoch:
             seed = seed_entry[0]
         result = seeded(self.backend, seed)
+        settled = getattr(result, "settled", None)
+        self._last_settle_settled = settled if isinstance(settled, bool) else None
         if result.settled and result.phash:
             seed_kwargs: dict[str, Any] = {}
             if getattr(result, "mode", "pixel") == "page":

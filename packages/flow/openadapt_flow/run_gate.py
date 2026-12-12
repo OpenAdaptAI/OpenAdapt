@@ -116,6 +116,59 @@ from openadapt_flow.verification import VerificationTier, verifier_effect_tier
 #: Default certifying policy for a regulated run when none is configured.
 DEFAULT_POLICY: str = "clinical-write"
 
+#: Default certifying policy when the deployment reads no database or API: the
+#: careful person's check (the screen after the save, then the reopened
+#: record). The strict record policies also need an idempotency key that only a
+#: record connector can carry, so a screen-only customer could never meet them.
+SCREEN_ONLY_POLICY: str = "screen-write"
+
+#: ``effects.kind`` values that read the app's screens or sessions, never a
+#: database or API.
+_SCREEN_ONLY_EFFECT_KINDS = frozenset(
+    {
+        "",
+        "none",
+        "onscreen",
+        "ui_readback",
+        "desktop_readback",
+        "desktop-readback",
+        "fresh_session",
+    }
+)
+
+
+def has_record_connector(
+    deployment: DeploymentConfig, api_actuator: object | None = None
+) -> bool:
+    """Whether this deployment reads (or writes) a system of record directly:
+    a database or API effect verifier, any candidate or surface verifier, or
+    an API actuator."""
+
+    effects = deployment.effects
+    return (
+        api_actuator is not None
+        or effects.kind.strip().lower() not in _SCREEN_ONLY_EFFECT_KINDS
+        or bool(effects.candidates)
+        or bool(effects.surfaces)
+    )
+
+
+def default_certifying_policy(
+    deployment: DeploymentConfig,
+    profile_contract: Optional[ExecutionProfileContract] = None,
+    api_actuator: object | None = None,
+) -> str:
+    """The certifying policy when neither the caller nor the deployment names
+    one: :data:`SCREEN_ONLY_POLICY` without a record connector, else the
+    profile's default, else :data:`DEFAULT_POLICY`."""
+
+    if not has_record_connector(deployment, api_actuator):
+        return SCREEN_ONLY_POLICY
+    if profile_contract is not None and profile_contract.default_policy:
+        return profile_contract.default_policy
+    return DEFAULT_POLICY
+
+
 # Gate identifiers (stable strings a caller / test can assert on).
 GATE_CERTIFICATION = "certification"
 GATE_PROFILE = "execution_profile"
@@ -373,7 +426,8 @@ def evaluate_run_gate(
             evaluates and records their exact digest before authorization; a
             caller cannot add a pre-step key/click action after admission.
         policy_source: Certifying policy name / path. Defaults to the
-            deployment's ``policy.policy``, then to :data:`DEFAULT_POLICY`.
+            deployment's ``policy.policy``, then to
+            :func:`default_certifying_policy`.
         approval_available: The operator has EXPLICITLY approved executing writes
             whose effects cannot be independently verified in this deployment
             (gate 4 fallback). Default False (fail closed).
@@ -401,8 +455,7 @@ def evaluate_run_gate(
     policy_name = (
         policy_source
         or deployment.policy.policy
-        or (profile_contract.default_policy if profile_contract is not None else None)
-        or DEFAULT_POLICY
+        or default_certifying_policy(deployment, profile_contract, api_actuator)
     )
     steps = list(iter_workflow_steps(workflow))
     minimum_effect_tier = (

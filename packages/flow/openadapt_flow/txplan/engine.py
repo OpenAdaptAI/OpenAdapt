@@ -287,6 +287,11 @@ def _write_run(
         },
         "tx": dict(tx),
     }
+    from openadapt_flow.receipt_record import readback_block
+
+    readback = readback_block(report)
+    if readback is not None:
+        report["readback"] = readback
     write_private(run_dir / "report.json", report)
     os.chmod(run_dir / "report.json", 0o644)
     if sign:

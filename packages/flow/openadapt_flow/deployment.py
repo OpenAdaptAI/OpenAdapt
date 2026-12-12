@@ -1039,10 +1039,16 @@ class IdentitySection(BaseModel):
 
 
 class IdempotencySection(BaseModel):
-    """Idempotency key for a governed run. The value is an env reference."""
+    """Idempotency key for a governed run. The value is an env reference.
+
+    When set, a local run reserves the key in a ledger before any input and a
+    later run with the same key is refused (:mod:`openadapt_flow.local_idempotency`).
+    """
 
     #: NAME of the env var holding the idempotency key (never the key itself).
     key_env: Optional[str] = None
+    #: Ledger file; default ``$OPENADAPT_HOME/flow/idempotency.sqlite``.
+    ledger_path: Optional[str] = None
 
 
 class WorklistAccount(BaseModel):

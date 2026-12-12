@@ -483,7 +483,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_000",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -530,7 +530,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_001",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -586,7 +586,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_002",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -633,7 +633,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_003",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -689,7 +689,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_004",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -763,7 +763,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_005",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -837,7 +837,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_006",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -911,7 +911,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_007",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -985,7 +985,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_008",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -1032,7 +1032,7 @@
     "safety_halt": false,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_009",
     "submit_binding_verified": null,
     "timings": "<timings>"
@@ -1114,7 +1114,7 @@
     "safety_halt": true,
     "safety_refusal_evidence": null,
     "skipped": false,
-    "starting_state_settled": null,
+    "starting_state_settled": true,
     "step_id": "step_010",
     "submit_binding_verified": null,
     "timings": "<timings>"

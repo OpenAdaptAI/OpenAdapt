@@ -66,8 +66,8 @@ LOOP_OUT = OUT_DIR / "bundle"
 
 
 def _encounter_body() -> Workflow:
-    """A single-demonstration 'save encounter' body: type the patient id, type
-    the note, then save. The save is a consequential, irreversible write whose
+    """A single-demonstration 'save encounter' body: type the patient id, tab
+    to the note field and type the note, then save. The save is a consequential, irreversible write whose
     typed, PARAM-BOUND system-of-record effects verify each record against the
     value it actually wrote (RFC docs/design/EFFECT_VERIFIER.md; P0-3)."""
     return Workflow(
@@ -81,6 +81,13 @@ def _encounter_body() -> Workflow:
                 intent="type <patient_id>",
                 action=ActionKind.TYPE,
                 param="patient_id",
+            ),
+            Step(
+                id="next_field",
+                intent="move to the note field",
+                action=ActionKind.KEY,
+                key="Tab",
+                risk="reversible",
             ),
             Step(
                 id="type_note",

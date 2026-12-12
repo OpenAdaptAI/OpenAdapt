@@ -3737,9 +3737,8 @@ class Workflow(BaseModel):
         default=False,
         description=(
             "The recording captured every browser dialog the demonstration "
-            "met (docs/CHOICES.md). A run of such a program stops on a dialog "
-            "no step expects (dialog_unexpected); older programs keep the "
-            "browser's default dismissal."
+            "met (docs/CHOICES.md). Every browser run stops on a dialog no "
+            "step expects (dialog_unexpected), whether or not this is set."
         ),
     )
     #: Locale, date order and keyboard layout recorded with the demonstration

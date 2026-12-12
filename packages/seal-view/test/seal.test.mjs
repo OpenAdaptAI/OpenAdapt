@@ -144,4 +144,42 @@ describe('receipt-only runs (#2479)', () => {
         const tampered = applyTamper(f, { target: 'seal', field: 'outcome', from: 'VERIFIED', to: 'HALTED' })
         expect(tampered.receiptText).not.toBe(f.receiptText)
     })
+
+    // #2856: a VERIFIED receipt says what its check was, from its evidence scope.
+    const withScope = (outcome, scope) => {
+        const envelope = JSON.parse(receiptEnvelope())
+        const statement = JSON.parse(new TextDecoder().decode(base64Bytes(envelope.payload)))
+        statement.predicate.outcome = outcome
+        statement.predicate.evidence_scope = scope
+        const payload = Buffer.from(JSON.stringify(statement)).toString('base64')
+        return JSON.stringify({ ...envelope, payload })
+    }
+    const pageFor = async (outcome, scope) =>
+        (
+            await sealPageProps({
+                files: { report: new Uint8Array(read('run-1', 'report.json')), receiptText: withScope(outcome, scope) },
+                keys,
+                program: { spec },
+            })
+        ).page
+
+    it('words a screen-check receipt as a screen check, not a record read', async () => {
+        const page = await pageFor('VERIFIED', { word: 'VERIFIED', basis: 'post_save_screen', check_level: 'same_screen' })
+        expect(page.receiptRecord.evidence_scope).toEqual({ basis: 'post_save_screen', word: 'VERIFIED' })
+        expect(page.label).toBe('Saved and checked on screen')
+        expect(page.line).toBe('After the save, the form closed with no error and every value was on the screen.')
+        expect(page.line).not.toMatch(/reading the record back/i)
+    })
+
+    it('keeps the record-read wording for a system-of-record basis', async () => {
+        const page = await pageFor('VERIFIED', { word: 'VERIFIED', basis: 'owned_connection', check_level: 'system_of_record' })
+        expect(page.label).toBe('Saved and checked')
+        expect(page.line).toMatch(/reading the record back found it there/)
+    })
+
+    it('labels an older SHOWN receipt as the older format', async () => {
+        const page = await pageFor('UNKNOWN', { word: 'SHOWN', check_level: 'same_screen' })
+        expect(page.label).toBe('Shown on screen (older format)')
+        expect(page.tone).toBe('halt')
+    })
 })

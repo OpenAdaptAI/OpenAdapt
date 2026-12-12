@@ -296,6 +296,35 @@ def test_unfamiliar_label_with_a_post_is_a_write(tmp_path, app):
     assert candidate.payload == {"account": "acct-1001", "memo": NOTE}
 
 
+def test_a_minimized_capture_says_what_the_draft_could_not_see(tmp_path, app):
+    """#2821: the default capture keeps only demonstrated fields; the draft
+    candidate names the fields it withheld instead of passing for the whole
+    request."""
+
+    from openadapt_flow.capture_privacy import BodyMinimizer, minimize_line
+    from openadapt_flow.scaffold_verifier import render_draft_yaml
+
+    rec = _recording(tmp_path / "rec", app)
+    lines = (rec / "network.jsonl").read_text().splitlines()
+    [at] = [i for i, line in enumerate(lines) if '"POST"' in line]
+    lines[at] = json.dumps(
+        minimize_line(json.loads(lines[at]), BodyMinimizer(keep_fields=["account"]))
+    )
+    (rec / "network.jsonl").write_text("\n".join(lines) + "\n")
+
+    [candidate] = candidates_from_recording(rec)
+    assert candidate.payload == {"account": "acct-1001"}  # the memo was withheld
+    assert candidate.unseen is not None and "memo" in candidate.unseen
+    draft = render_draft_yaml(
+        source=rec, source_kind="recording", workflow_name="w", candidates=[candidate]
+    )
+    assert "# Not the whole request: " in draft and "memo" in draft
+    assert NOTE not in draft
+    # A raw capture shows the whole request and says nothing.
+    raw = candidates_from_recording(_recording(tmp_path / "raw", app))
+    assert raw[0].unseen is None
+
+
 def test_unfamiliar_label_without_traffic_is_still_refused(tmp_path, app):
     rec = _recording(tmp_path / "rec", app)
     (rec / "network.jsonl").unlink()

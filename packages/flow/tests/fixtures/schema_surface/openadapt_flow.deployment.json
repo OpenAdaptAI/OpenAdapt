@@ -3262,7 +3262,7 @@
       "type": "object"
      },
      "IdempotencySection": {
-      "description": "Idempotency key for a governed run. The value is an env reference.",
+      "description": "Idempotency key for a governed run. The value is an env reference.\n\nWhen set, a local run reserves the key in a ledger before any input and a\nlater run with the same key is refused (:mod:`openadapt_flow.local_idempotency`).",
       "properties": {
        "key_env": {
         "anyOf": [
@@ -3275,6 +3275,18 @@
         ],
         "default": null,
         "title": "Key Env"
+       },
+       "ledger_path": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Ledger Path"
        }
       },
       "title": "IdempotencySection",
@@ -8070,7 +8082,7 @@
   },
   "IdempotencySection": {
    "validation": {
-    "description": "Idempotency key for a governed run. The value is an env reference.",
+    "description": "Idempotency key for a governed run. The value is an env reference.\n\nWhen set, a local run reserves the key in a ledger before any input and a\nlater run with the same key is refused (:mod:`openadapt_flow.local_idempotency`).",
     "properties": {
      "key_env": {
       "anyOf": [
@@ -8083,13 +8095,25 @@
       ],
       "default": null,
       "title": "Key Env"
+     },
+     "ledger_path": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Ledger Path"
      }
     },
     "title": "IdempotencySection",
     "type": "object"
    },
    "serialization": {
-    "description": "Idempotency key for a governed run. The value is an env reference.",
+    "description": "Idempotency key for a governed run. The value is an env reference.\n\nWhen set, a local run reserves the key in a ledger before any input and a\nlater run with the same key is refused (:mod:`openadapt_flow.local_idempotency`).",
     "properties": {
      "key_env": {
       "anyOf": [
@@ -8102,6 +8126,18 @@
       ],
       "default": null,
       "title": "Key Env"
+     },
+     "ledger_path": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Ledger Path"
      }
     },
     "title": "IdempotencySection",
