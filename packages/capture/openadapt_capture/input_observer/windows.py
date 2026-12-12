@@ -26,6 +26,7 @@ from .base import (
     ObservedMouseMove,
     ObservedMouseScroll,
     ThreadedInputObserver,
+    wall_clock,
 )
 
 # Hook and message constants from winuser.h.
@@ -388,7 +389,7 @@ class WindowsInputObserver(ThreadedInputObserver):
         translation_queue_size: int | None = None,
         _user32: Any | None = None,
         _kernel32: Any | None = None,
-        _clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = wall_clock,
     ) -> None:
         super().__init__(
             callback,
@@ -399,10 +400,10 @@ class WindowsInputObserver(ThreadedInputObserver):
             delivery_startup_timeout=delivery_startup_timeout,
             shutdown_timeout=shutdown_timeout,
             delivery_queue_size=delivery_queue_size,
+            clock=clock,
         )
         self._user32 = _user32
         self._kernel32 = _kernel32
-        self._clock = _clock
         self._keyboard_hook: object | None = None
         self._mouse_hook: object | None = None
         self._keyboard_proc: Any | None = None

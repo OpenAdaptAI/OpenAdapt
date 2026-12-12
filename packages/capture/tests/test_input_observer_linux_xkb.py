@@ -1874,6 +1874,10 @@ def test_recorder_journals_x_record_click_and_text_through_the_privacy_gate(
             failures.append(exc)
 
     monkeypatch.setattr(recorder_module, "create_input_observer", create)
+    # record() sets the epoch the observer stamps input on (#2811); so do we.
+    monkeypatch.setattr(recorder_module.utils, "_start_time", None)
+    monkeypatch.setattr(recorder_module.utils, "_start_perf_counter", None)
+    recorder_module.utils.set_start_time()
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     assert started.wait(timeout=2)

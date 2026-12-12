@@ -18,11 +18,16 @@ from typing import Any
 import pytest
 
 from openadapt_flow import authoring
+from openadapt_flow.backends._browser_process import shared_browser
 from openadapt_flow.compile_agent.pipeline import FirstRunCompiler, compile_first_run
 from openadapt_flow.integrations.agents.recording import TaskSetupError, load_task
 from openadapt_flow.integrations.agents.skills import SkillCache
 from openadapt_flow.jit import SurfaceApp, TaskSignature, WebApp, compile_agent
 from openadapt_flow.jit.compile_agent import CompiledAgent
+
+# A stall in a browser case fails by name. The thread method is the one that
+# interrupts a Playwright wait; the signal method never fires inside one.
+pytestmark = pytest.mark.timeout(180, method="thread")
 
 
 class Cancelled(BaseException):
@@ -70,9 +75,24 @@ class _CredentialInputSession:
         assert self.withheld_inputs == {"x": "synthetic"}
 
 
+@pytest.fixture(scope="module", autouse=True)
+def one_browser_per_module():
+    """Every case gets a fresh context in one browser process.
+
+    An installed Chrome takes about 7 s to shut down gracefully, and Playwright
+    waits up to 30 s for it. Paying that per case let a loaded xdist run stall
+    for minutes (#2841); the hook and actor checks need a fresh context only.
+    """
+    with shared_browser(headless=True):
+        yield
+
+
 @pytest.fixture
 def local_task(tmp_path: Path):
     class Handler(BaseHTTPRequestHandler):
+        # An idle keep-alive socket must not hold a handler thread forever.
+        timeout = 10
+
         def do_GET(self):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
