@@ -137,6 +137,8 @@ def serialize_report_compatible(report: Any, handler: Any) -> dict[str, Any]:
         data.pop("observed_surface_environments", None)
     if report.invocation_context is None:
         data.pop("invocation_context", None)
+    if not report.synthetic_app:
+        data.pop("synthetic_app", None)
     return data
 
 
@@ -160,6 +162,9 @@ def initial_run_report(
 
     Existing runtime identities and profile are observed, never replaced by the
     caller's challenge. Authentication and qualification are separate contracts.
+    A replayer whose ``synthetic_app`` attribute is true (set by whoever pointed
+    it at a bundled synthetic app) writes that into the report, so the report
+    itself says only the demo key signs it, encrypted at rest or not.
     """
     from datetime import datetime, timezone
 
@@ -188,6 +193,7 @@ def initial_run_report(
         else None,
         parameter_schema_sha256=compute_parameter_schema_digest(workflow),
         run_id_sha256=hashlib.sha256(replayer._run_id.encode("utf-8")).hexdigest(),
+        synthetic_app=getattr(replayer, "synthetic_app", False) is True,
         **fields,
     )
 

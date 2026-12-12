@@ -28,7 +28,10 @@ from pathlib import Path
 from typing import Any, Literal, Optional, cast
 from uuid import uuid4
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from openadapt_types.oracle import OracleAdapter, OracleObservation
 from openadapt_types.process_capability import canonical_json_bytes
 from openadapt_types.reward import (
@@ -45,10 +48,16 @@ from openadapt_types.reward import (
 from pydantic import ValidationError
 
 from openadapt_flow.execute.keys import (
+    DEMO_KEY_DIR,
+    archived_issuer,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
+    remember_issuer,
+    sign_role_binding,
+    verify_role_binding,
 )
+from openadapt_flow.execute.keys import key_dir as key_dir_of
 from openadapt_flow.reward.models import (
     EpisodeDescriptorV1,
     IdentityError,
@@ -318,6 +327,7 @@ class RewardWorker:
         *,
         oracle: OracleAdapter | None = None,
         token: str | None = None,
+        key_dir: Path | str | None = None,
     ) -> None:
         self.bundle = (
             bundle if isinstance(bundle, RewardBundle) else RewardBundle.load(bundle)
@@ -325,9 +335,44 @@ class RewardWorker:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._key: Ed25519PrivateKey = load_or_create_private_key(self.data_dir)
+        # ``key_dir`` holds the signing key when it isn't the data dir. A
+        # contract about a bundled synthetic app uses the demo key, so a client
+        # that pins this worker's key never accepts a reward about that app.
+        self.synthetic_app = self.bundle.synthetic_app
+        if self.synthetic_app:
+            demo_dir = self.data_dir / DEMO_KEY_DIR
+            if key_dir is not None and Path(key_dir).expanduser() != demo_dir:
+                raise ValueError(
+                    "a contract about a bundled synthetic app is signed only "
+                    "with the demo key; drop key_dir"
+                )
+            key_dir = demo_dir
+        self.key_dir = Path(key_dir).expanduser() if key_dir else self.data_dir
+        if not self.synthetic_app and (
+            self.key_dir.resolve() == (self.data_dir / DEMO_KEY_DIR).resolve()
+        ):
+            raise ValueError(
+                "the demo key signs only contracts about a bundled synthetic "
+                "app; give this contract another key_dir"
+            )
+        # The role is bound in the key directory itself, as the key is read
+        # from it, so a worker with another data dir sharing it can never
+        # give the key the other role; and in the same issuer archive Execute
+        # keeps, so an envelope signed by a key since replaced still verifies
+        # under its recorded role. This worker's own slots, and through them
+        # its issuer archive, are checked before anything is written, even
+        # when the key lives elsewhere.
+        self._key: Ed25519PrivateKey = load_or_create_private_key(
+            self.key_dir,
+            demo=self.synthetic_app,
+            extra_key_dirs=(
+                key_dir_of(self.data_dir),
+                key_dir_of(self.data_dir / DEMO_KEY_DIR),
+            ),
+        )
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
+        remember_issuer(self.data_dir, self._key, demo=self.synthetic_app)
         self.oracle: OracleAdapter = oracle or build_oracle(
             self.bundle.oracle, self.bundle.directory
         )
@@ -497,29 +542,75 @@ class RewardWorker:
             )
 
     def get_receipt(self, receipt_id: str) -> dict[str, Any]:
+        return self.get_receipt_with_role(receipt_id)[0]
+
+    def get_receipt_with_role(self, receipt_id: str) -> tuple[dict[str, Any], bool]:
+        """The stored envelope and whether its issuer signed it as a demo key.
+
+        Every envelope served is verified, whichever key signed it: its
+        issuer must be this worker's key or one archived with its role, the
+        receipt's signature must verify under it, and so must the envelope's
+        role signature binding that role to this receipt. An envelope from
+        before role binding is refused, since nothing signed says which role
+        its key had; so is a non-demo envelope from a worker whose contract
+        is about a synthetic app."""
         path = self.data_dir / "rewards" / receipt_id / "envelope.json"
         if not path.is_file():
             raise RewardWorkerError(404, "not_found", "no such reward receipt")
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        assert_no_forbidden_keys(payload.get("receipt") or {})
-        return cast(
-            dict[str, Any],
-            SelfSignedRewardEnvelopeV1.model_validate(payload).model_dump(mode="json"),
-        )
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("receipt"), dict
+            ):
+                raise ValueError("envelope.json or its receipt is not an object")
+            assert_no_forbidden_keys(payload["receipt"])
+            envelope = SelfSignedRewardEnvelopeV1.model_validate(payload)
+            receipt = RewardEvidenceReceiptV1.model_validate(envelope.receipt)
+        except (OSError, ValueError, RecursionError, AttributeError, TypeError) as exc:
+            raise RewardWorkerError(
+                409, "receipt_unavailable", "the stored reward envelope is malformed"
+            ) from exc
+        issuer = self._issuer_key_and_role(envelope.issuer_key_fingerprint)
+        # The directory names the receipt asked for; an intact envelope moved
+        # under another id still answers only for its own.
+        if (
+            envelope.receipt.get("receipt_id") != receipt_id
+            or issuer is None
+            or envelope.receipt.get("issuer_key_id")
+            != "self_signed:" + envelope.issuer_key_fingerprint
+            or not _verify_with(issuer[0], receipt)
+            # Outside both signatures: it must say what the receipt says.
+            or envelope.unscored is not (receipt.scalar_reward is None)
+            # The receipt served is exactly the one whose signature verified.
+            or canonical_json_bytes(envelope.receipt)
+            != canonical_json_bytes(receipt.model_dump(mode="json"))
+            or not verify_role_binding(
+                issuer[0],
+                envelope.role_signature,
+                demo=issuer[1],
+                receipt_id=receipt_id,
+            )
+            or (self.synthetic_app and not issuer[1])
+        ):
+            raise RewardWorkerError(
+                409,
+                "receipt_unavailable",
+                "the stored reward envelope is not this receipt's, or its "
+                "issuer and signed role do not verify",
+            )
+        return cast(dict[str, Any], envelope.model_dump(mode="json")), issuer[1]
+
+    def _issuer_key_and_role(
+        self, fingerprint: str
+    ) -> Optional[tuple[Ed25519PublicKey, bool]]:
+        if fingerprint == self.fingerprint:
+            return self._key.public_key(), self.synthetic_app
+        return archived_issuer(self.data_dir, fingerprint)
 
     def verify_receipt(self, receipt: RewardEvidenceReceiptV1) -> bool:
         """Check a receipt's signature against this worker's key."""
 
-        from cryptography.exceptions import InvalidSignature
-
-        try:
-            self._key.public_key().verify(
-                base64.b64decode(receipt.signature),
-                canonical_json_bytes(receipt.unsigned_payload()),
-            )
-        except (InvalidSignature, ValueError):
-            return False
-        return True
+        return _verify_with(self._key.public_key(), receipt)
 
     # -- issue --------------------------------------------------------------
 
@@ -616,6 +707,9 @@ class RewardWorker:
         assert_no_forbidden_keys(payload)
         envelope = SelfSignedRewardEnvelopeV1(
             issuer_key_fingerprint=self.fingerprint,
+            role_signature=sign_role_binding(
+                self._key, demo=self.synthetic_app, receipt_id=receipt_id
+            ),
             unscored=REWARD_SCORING_CLASS[judged.outcome]
             is RewardScoringClassV1.UNSCORED,
             receipt=payload,
@@ -725,6 +819,21 @@ class RewardWorker:
             encoding="utf-8",
         )
         tmp.replace(path)
+
+
+def _verify_with(
+    public_key: Ed25519PublicKey, receipt: RewardEvidenceReceiptV1
+) -> bool:
+    from cryptography.exceptions import InvalidSignature
+
+    try:
+        public_key.verify(
+            base64.b64decode(receipt.signature),
+            canonical_json_bytes(receipt.unsigned_payload()),
+        )
+    except (InvalidSignature, ValueError):
+        return False
+    return True
 
 
 def _identity_text(identity: dict[str, str]) -> str:

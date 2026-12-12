@@ -14,10 +14,16 @@ import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from openadapt_flow import crypto, sealed_set
-from openadapt_flow.retention import RetentionTarget, _root, _snapshot, _tree
+from openadapt_flow.retention import (
+    RetentionTarget,
+    _has_header,
+    _root,
+    _snapshot,
+    _tree,
+)
 from openadapt_flow.sealed_maintenance import durable_replace, mutation_lock
 
 
@@ -58,11 +64,14 @@ def _explicit(key: str) -> None:
 def _verified(
     root: Path, key: str
 ) -> tuple[sealed_set.SealedSet, tuple[RetentionTarget, ...], RetentionTarget]:
-    disk = _tree(root)
-    if sealed_set.HEADER not in disk:
+    if not _has_header(root):
         raise RotationError("sealed_set_required")
-    header = _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER])
+    # Opened first: a write cut off in the set is recovered (under its
+    # mutation lock, reentrant for a commit that holds it) before the
+    # inventory is taken, so dry run and commit see the same directory.
     opened = sealed_set.SealedSet.open(root, key)
+    disk = _tree(root)
+    header = _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER])
     index = sealed_set._open_index(root, opened._header, opened._key)
     if sealed_set._canonical(index) != sealed_set._canonical(opened._files):
         raise RotationError("inventory_not_finalized")
@@ -79,6 +88,16 @@ def _verified(
     if _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER]) != header:
         raise RotationError("source_changed")
     return opened, files, header
+
+
+def _readable(replacement: dict[str, Any]) -> None:
+    """Refuse a replacement header its readers would refuse (a v1 set missing
+    its informational set digest, say) before anything is written, so dry
+    run and commit agree and disk never holds an unreadable header."""
+    try:
+        sealed_set.validate_header(replacement)
+    except sealed_set.SealedSetError as exc:
+        raise RotationError("replacement_header_invalid") from exc
 
 
 def plan_rewrap(
@@ -126,6 +145,7 @@ def plan_rewrap(
     )
     if sealed_set._canonical(verified) != sealed_set._canonical(opened._files):
         raise RotationError("replacement_index_mismatch")
+    _readable(replacement)
     raw = json.dumps(replacement, indent=2, sort_keys=True).encode("utf-8")
     return RewrapPlan(
         base,
@@ -175,7 +195,12 @@ def rewrap(
             != plan.replacement_header_sha256
         ):
             raise RotationError("replacement_changed")
-        replacement = json.loads(plan.replacement)
+        # Decoded exactly as read_header reads it back from disk (and
+        # validated as it does by _readable, below, before any write).
+        try:
+            replacement = sealed_set.decode_header_bytes(plan.replacement)
+        except sealed_set.SealedSetError as exc:
+            raise RotationError("replacement_header_invalid") from exc
         if replacement.get("version") != 2 or replacement.get("key_id") != plan.key_id:
             raise RotationError("replacement_changed")
         new_data_key = sealed_set._data_key(replacement, new_key)
@@ -198,6 +223,7 @@ def rewrap(
         )
         if sealed_set._canonical(new_index) != sealed_set._canonical(opened._files):
             raise RotationError("replacement_index_mismatch")
+        _readable(replacement)
 
     if not commit:
         validate()
@@ -237,17 +263,26 @@ def key_coverage(roots: list[Path | str], *, keys: dict[str, str]) -> dict[str, 
         if base in seen:
             raise RotationError("duplicate_coverage_root")
         seen.add(base)
-        header_bytes = (base / sealed_set.HEADER).read_bytes()
-        header = sealed_set.read_header(base)
-        key_id = header.get("key_id") if header.get("version") == 2 else None
+        header_bytes: Optional[bytes] = None
+        header: Optional[dict[str, object]] = None
+        try:
+            header_bytes = (base / sealed_set.HEADER).read_bytes()
+            header = sealed_set.read_header(base)
+        except (OSError, ValueError, crypto.CryptoError):
+            pass  # missing or damaged: this root uncovered, the others still read
+        key_id = header.get("key_id") if header and header.get("version") == 2 else None
         entry: dict[str, Any] = {
             "root": str(base),
-            "header_sha256": hashlib.sha256(header_bytes).hexdigest(),
+            "header_sha256": (
+                hashlib.sha256(header_bytes).hexdigest() if header_bytes else None
+            ),
             "key_id": key_id,
             "covered": False,
             "reason": "legacy_unlabelled" if key_id is None else "key_unavailable",
         }
-        if isinstance(key_id, str) and keys.get(key_id):
+        if header is None:
+            entry["reason"] = "authentication_failed"
+        elif isinstance(key_id, str) and keys.get(key_id):
             try:
                 opened, _, snapshot = _verified(base, keys[key_id])
                 if snapshot.sha256 != entry["header_sha256"]:

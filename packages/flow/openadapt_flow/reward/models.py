@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Final, Literal, Optional
 
 from openadapt_types.oracle import OracleChannel, OracleTier, tier_of
 from openadapt_types.process_capability import _digest_payload
@@ -31,11 +32,13 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StrictStr,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
 )
 
+from openadapt_flow.binary_open import open_binary
 from openadapt_flow.reward import REWARD_NOTICE
 from openadapt_flow.runtime.effects.effect import Effect
 
@@ -44,6 +47,30 @@ REQUIRED_EFFECTS_FILE = "required_effects.json"
 FORBIDDEN_EFFECTS_FILE = "forbidden_effects.json"
 ORACLE_FILE = "oracle.json"
 CERTIFICATE_FILE = "certificate.json"
+#: Present in a bundle whose contract is about a bundled synthetic app. A
+#: worker serving it signs with its demo key, never its own key. Absent means
+#: real; a marker on a real contract only moves it to the key nobody pins.
+SYNTHETIC_APP_FILE = "synthetic_app.json"
+#: The validation-context key :meth:`RewardBundle.load` passes its one read
+#: of :data:`SYNTHETIC_APP_FILE` under, with the directory it read it in: an
+#: object no caller's context can name, so ``model_validate`` with a context
+#: of its own never stands in for the marker.
+_LOAD_MARKER_TOKEN: Final = object()
+#: ``environment_id`` of a synthetic reward bundle (``write_bundle``'s
+#: default). A contract naming it is about a synthetic app, marker or not.
+SYNTHETIC_ENVIRONMENT_ID = "environment_synthetic"
+#: Any ``environment_id`` ending in this names a synthetic environment, so a
+#: bundle seeded before :data:`SYNTHETIC_APP_FILE` existed (no marker) still
+#: says it is about a synthetic app.
+SYNTHETIC_ENVIRONMENT_SUFFIX = "_synthetic"
+
+
+def is_synthetic_environment_id(environment_id: str) -> bool:
+    """Whether ``environment_id`` names a synthetic environment."""
+    return environment_id == SYNTHETIC_ENVIRONMENT_ID or environment_id.endswith(
+        SYNTHETIC_ENVIRONMENT_SUFFIX
+    )
+
 
 _OPAQUE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
 
@@ -410,6 +437,9 @@ class RewardBundle(_Strict):
     forbidden_effects: tuple[Effect, ...]
     oracle: OracleRecipeV1
     certificate: Optional[RewardCertificateV1] = None
+    #: The contract is about a bundled synthetic app (:data:`SYNTHETIC_APP_FILE`
+    #: or :func:`is_synthetic_environment_id`).
+    synthetic_app: bool = False
 
     @classmethod
     def load(cls, directory: Path | str) -> "RewardBundle":
@@ -491,14 +521,48 @@ class RewardBundle(_Strict):
                     "certificate.json binds a different reward contract digest"
                 )
             _check_corpus_digest(contract, certificate, required, forbidden)
-        return cls(
-            directory=base,
-            contract=contract,
-            required_effects=required,
-            forbidden_effects=forbidden,
-            oracle=oracle,
-            certificate=certificate,
+        # Read once, here, so an invalid marker is a BundleError, never the
+        # ValidationError pydantic wraps the validator's refusal in, and the
+        # bundle is classified by that one read, never a second one that
+        # could see another marker.
+        marker = _synthetic_marker_present(base / SYNTHETIC_APP_FILE)
+        return cls.model_validate(
+            {
+                "directory": base,
+                "contract": contract,
+                "required_effects": required,
+                "forbidden_effects": forbidden,
+                "oracle": oracle,
+                "certificate": certificate,
+            },
+            context={_LOAD_MARKER_TOKEN: (base, marker)},
         )
+
+    @model_validator(mode="after")
+    def _about_a_synthetic_app(self, info: ValidationInfo) -> "RewardBundle":
+        # Here, not in load(): a bundle built directly or with model_validate
+        # is classified the same way, so its worker can't sign with the
+        # ordinary key. The marker is checked whatever else says synthetic:
+        # one that is there but no regular file, or cannot be read, is
+        # refused. load() passes the one read it made, for the directory it
+        # made it in; anything else reads the marker here.
+        context = info.context if isinstance(info.context, dict) else {}
+        observed = context.get(_LOAD_MARKER_TOKEN)
+        directory = Path(self.directory).expanduser().resolve()
+        if (
+            isinstance(observed, tuple)
+            and len(observed) == 2
+            and observed[0] == directory
+            and isinstance(observed[1], bool)
+        ):
+            marker = observed[1]
+        else:
+            marker = _synthetic_marker_present(directory / SYNTHETIC_APP_FILE)
+        if not self.synthetic_app and (
+            marker or is_synthetic_environment_id(self.contract.environment_id)
+        ):
+            object.__setattr__(self, "synthetic_app", True)  # frozen model
+        return self
 
     @property
     def identity_keys(self) -> tuple[str, ...]:
@@ -586,6 +650,12 @@ class SelfSignedRewardEnvelopeV1(_Strict):
     )
     issuer: Literal["self_signed"] = "self_signed"
     issuer_key_fingerprint: StrictStr = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    #: The issuer key's signature over its role (demo or not) for this
+    #: receipt; the receipt's own signature is unchanged. An envelope
+    #: without one predates role binding and is never served.
+    role_signature: Optional[StrictStr] = Field(
+        default=None, pattern=r"^ed25519:[0-9a-f]{128}$"
+    )
     execute_seal: Literal[False] = False
     production_seal: Literal[False] = False
     verify_host: Literal["local"] = "local"
@@ -604,6 +674,36 @@ def assert_no_forbidden_keys(payload: dict[str, Any]) -> None:
     if extra:
         names = ", ".join(sorted(extra))
         raise ValueError(f"reward receipt forbids extra/PHI keys: {names}")
+
+
+def _synthetic_marker_present(marker: Path) -> bool:
+    """Whether the bundle's :data:`SYNTHETIC_APP_FILE` is there: a regular
+    file, or a link to one, that is opened and read. Only "no such file"
+    means absent; a marker that is there but is no regular file (a dangling
+    link, a directory), or that cannot be looked at or read (``ENOTDIR``,
+    ``EIO``, ``EACCES``, a mode-000 file), raises :class:`BundleError`, so
+    unknown provenance never selects the worker's ordinary key."""
+    try:
+        os.lstat(marker)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
+    try:
+        # Non-blocking, so a FIFO put there is refused, never waited on.
+        fd = open_binary(marker, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BundleError(f"synthetic marker is not a regular file: {marker}")
+        while os.read(fd, 65536):
+            pass
+    except OSError as exc:
+        raise BundleError(f"synthetic marker cannot be read: {marker}") from exc
+    finally:
+        os.close(fd)
+    return True
 
 
 def _read_json(path: Path) -> Any:

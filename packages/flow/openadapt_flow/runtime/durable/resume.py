@@ -30,12 +30,17 @@ workflow to the SAME deterministic replayer, never to a free-form agent.
 
 from __future__ import annotations
 
+import types as _types
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+# This module itself, by its literal name. Imported before ``resume`` is
+# defined, so the package can't name the function yet and the import finds
+# this loading module; it is made callable at the end.
+import openadapt_flow.runtime.durable.resume as _this
 from openadapt_flow.action_evidence import AUTOMATED_GUI_ACTUATIONS
 from openadapt_flow.ir import ExecutionTargetKind, RunReport, Step, Workflow
 from openadapt_flow.policy import effects_for_actuation
@@ -1139,41 +1144,67 @@ def resume(
         from openadapt_flow.runtime.durable.approval import RunRejected
 
         raise RunRejected("the durable run was rejected and cannot be resumed")
-    manifest = coordinator.store.read_manifest()
+    from openadapt_flow.offline_seal import (
+        ManifestUnreadable,
+        parse_report,
+        run_is_synthetic,
+    )
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    try:
+        manifest = coordinator.store.read_manifest()
+    except ValueError as exc:  # a repeated key or an invalid field: unknown
+        raise ManifestUnreadable(str(coordinator.store.checkpoints_dir)) from exc
     if manifest is None:
         raise ApprovalRequired("the durable manifest is missing")
-    if manifest.delivery_authority_kind == "cloud_runner":
-        binding = getattr(replayer, "managed_dispatch_binding", None)
-        if (
-            binding is None
-            or binding.run_id != manifest.remote_delivery_run_id
-            or binding.authorization != manifest.governed_authorization
-            or binding.binding_sha256 != manifest.managed_dispatch_binding_sha256
-        ):
-            raise ApprovalRequired(
-                "managed resume requires the exact validated dispatch binding"
-            )
-    with coordinator.lease(operation="resume", now=now) as token:
-        prior_guard = getattr(replayer, "_durable_continuation_guard", None)
-        replayer._durable_continuation_guard = ContinuationGuard(coordinator, token)
-        try:
-            return _resume_under_lease(
-                run_dir,
-                replayer,
-                approval=approval,
-                bundle_dir=bundle_dir,
-                params=params,
-                worklists=worklists,
-                save_healed_to=save_healed_to,
-                execution_target_kind=execution_target_kind,
-                execution_origin=execution_origin,
-                execution_target_origin=execution_target_origin,
-                surface_override=surface_override,
-                now=now,
-                key=resolved_key,
-            )
-        finally:
-            replayer._durable_continuation_guard = prior_guard
+    prior_synthetic = getattr(replayer, "synthetic_app", False)
+    raw = report_bytes_or_refuse(run_dir, resolved_key)
+    report = None
+    if raw is not None:
+        try:  # damaged or not one object: whether it says synthetic is unknown
+            report = parse_report(raw)
+        except ValueError as exc:
+            raise ManifestUnreadable(str(Path(run_dir) / "report.json")) from exc
+    if run_is_synthetic(run_dir, raw, manifest=manifest, report=report):
+        # A run that started on a bundled synthetic app stays one, even if it
+        # stopped before its report was saved: the manifest says so from the
+        # start. The resumed report says so too: only the demo key signs it.
+        replayer.synthetic_app = True
+    try:  # only for this resume: the replayer's later runs are its own
+        if manifest.delivery_authority_kind == "cloud_runner":
+            binding = getattr(replayer, "managed_dispatch_binding", None)
+            if (
+                binding is None
+                or binding.run_id != manifest.remote_delivery_run_id
+                or binding.authorization != manifest.governed_authorization
+                or binding.binding_sha256 != manifest.managed_dispatch_binding_sha256
+            ):
+                raise ApprovalRequired(
+                    "managed resume requires the exact validated dispatch binding"
+                )
+        with coordinator.lease(operation="resume", now=now) as token:
+            prior_guard = getattr(replayer, "_durable_continuation_guard", None)
+            replayer._durable_continuation_guard = ContinuationGuard(coordinator, token)
+            try:
+                return _resume_under_lease(
+                    run_dir,
+                    replayer,
+                    approval=approval,
+                    bundle_dir=bundle_dir,
+                    params=params,
+                    worklists=worklists,
+                    save_healed_to=save_healed_to,
+                    execution_target_kind=execution_target_kind,
+                    execution_origin=execution_origin,
+                    execution_target_origin=execution_target_origin,
+                    surface_override=surface_override,
+                    now=now,
+                    key=resolved_key,
+                )
+            finally:
+                replayer._durable_continuation_guard = prior_guard
+    finally:
+        replayer.synthetic_app = prior_synthetic
 
 
 def _resume_under_lease(
@@ -1780,3 +1811,21 @@ def _resume_program(
             manifest.external_network_calls if manifest is not None else "unknown"
         ),
     )
+
+
+class _CallableModule(_types.ModuleType):
+    """This module, callable as :func:`resume`. The package exports its
+    submodule and its ``resume`` function under one name, so whichever one
+    an import order binds there, ``from openadapt_flow.runtime.durable import
+    resume`` calls ``resume()`` and ``import ...durable.resume as m`` keeps
+    ``m.resume_point`` and ``m.was_compensated``."""
+
+    @property
+    def __wrapped__(self) -> Any:  # inspect.signature reads resume()'s
+        return self.__dict__["resume"]
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.__dict__["resume"](*args, **kwargs)
+
+
+_this.__class__ = _CallableModule

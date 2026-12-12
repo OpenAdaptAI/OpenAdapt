@@ -404,6 +404,13 @@ passed. `--seed-mockmed` registers two simulated MockMed workflows, an honest
 app and one that drops the save, which return results without opening a
 browser.
 
+Results about MockMed, a synthetic app, are signed with the worker's demo key,
+not its own key. That covers the seeded workflows and any bundle the worker
+replays in process on its bundled demo app. `GET /health` names the worker's
+key as `issuer_key_fingerprint` and the demo key as `demo_key_fingerprint`. A
+client that pins `issuer_key_fingerprint` refuses a demo seal, and the seal
+page and the `X-OpenAdapt-Demo` header say it was a synthetic demo app.
+
 `openadapt-flow emit-mcp bundle --out server.py` writes a standalone MCP
 server for one bundle. Web and desktop tools use the same governed `run` CLI.
 Start the server with `--config deploy.yaml --profile standard

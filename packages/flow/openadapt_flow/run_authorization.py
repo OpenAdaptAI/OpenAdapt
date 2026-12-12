@@ -534,46 +534,84 @@ def seal_authorized(
     run_dir: Path,
     target: Path,
     item: str,
-    signer: Any,
+    signer: Any = None,
     *,
     home: Optional[Path] = None,
     replace_unanchored: bool = False,
     allow_unredacted: bool = False,
     now: Optional[datetime] = None,
+    signer_factory: Optional[Callable[[], Any]] = None,
 ) -> Any:
     """Seal ``run_dir`` under the authorization at ``target`` as scope ``item``.
 
     Refuses, and writes nothing, unless the authorization verifies and the
     run's report fits it: the item, profile and Seal key are in scope and
-    the bundle digest matches.
+    the bundle digest matches. The key is opened last, by :func:`seal_run`
+    once its own checks pass too (``signer`` given wins, then
+    ``signer_factory``, then this machine's Seal key), so a refused run never
+    opens or makes one; the report sealed is exactly the one checked here.
     """
-    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.offline_seal import (
+        LocalSealError,
+        ManifestUnreadable,
+        parse_report,
+        refuse_two_reports,
+        run_is_synthetic,
+        seal_run,
+        signer_for,
+    )
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
 
     auth = verify(target)
-    if not auth.ok:
-        raise LocalSealError(str(auth.reason), auth.detail)
-    from openadapt_flow.offline_seal import loads_strict
-
+    if not auth.ok or auth.statement is None:
+        raise LocalSealError(str(auth.reason or "auth_malformed"), auth.detail)
     try:
-        report = loads_strict((Path(run_dir) / "report.json").read_bytes())
-    except (OSError, ValueError) as exc:
+        refuse_two_reports(Path(run_dir) / "report.json")
+    except ManifestUnreadable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
+    try:
+        # The plaintext report, in an encrypted run folder too; in plaintext
+        # from a regular file only, without blocking (a FIFO never stalls
+        # this), and never an envelope.
+        raw = report_bytes_or_refuse(run_dir)
+        if raw is None:
+            raise LocalSealError("report_missing", str(run_dir))
+        report = parse_report(raw)
+    except (ManifestUnreadable, OSError, ValueError, CryptoError) as exc:
         raise LocalSealError("report_unreadable", str(run_dir)) from exc
-    if not isinstance(report, dict):
-        raise LocalSealError("report_unreadable", str(run_dir))
+    try:
+        if run_is_synthetic(Path(run_dir), raw, report=report):
+            raise LocalSealError("synthetic_run", "a run on a synthetic app")
+    except ManifestUnreadable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
+    scope = auth.statement.scope
+    # Every check but the key's, before any key is opened.
     claim = {
         "authorization_sha256": auth.sha256,
         "scope_item": item,
-        "key_id": signer.key_id,
+        "key_id": next(iter(scope.seal_key_ids), None),
     }
     problem = check_run(claim, report, auth)
+    mismatch = f"run {Path(run_dir).name} does not fit {target}"
     if problem:
-        raise LocalSealError(problem, f"run {Path(run_dir).name} does not fit {target}")
+        raise LocalSealError(problem, mismatch)
+
+    def open_in_scope() -> Any:
+        chosen = signer
+        if chosen is None:
+            chosen = signer_factory() if signer_factory else signer_for(home)
+        if chosen.key_id not in scope.seal_key_ids:
+            raise LocalSealError("auth_scope_mismatch", mismatch)
+        return chosen
+
     return seal_run(
         Path(run_dir),
         home=home,
-        signer=signer,
         now=now,
         authorization=(str(auth.sha256), item),
         replace_unanchored=replace_unanchored,
         allow_unredacted=allow_unredacted,
+        expected_report_sha256=hashlib.sha256(raw).hexdigest(),
+        signer_factory=open_in_scope,
     )

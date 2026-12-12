@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -596,38 +596,50 @@ class ContinuationCoordinator:
             record = self._validate_owned(token)
             self._write(record.model_copy(update={"phase": "reconciliation_required"}))
 
-    def prepare_terminal(self, token: ContinuationToken, report_path: Path) -> str:
-        """Fence one exact persisted report before consuming its pause."""
+    def prepare_terminal(
+        self,
+        token: ContinuationToken,
+        report_path: Path,
+        *,
+        expected_report_sha256: str,
+    ) -> str:
+        """Fence one exact persisted report before consuming its pause:
+        ``expected_report_sha256``, the digest of the bytes the replayer
+        saved. A candidate that is no longer those bytes (another writer's,
+        saved over it meanwhile) refuses (``settlement_mismatch``) before
+        anything is fenced or the pause consumed. The candidate is checked
+        and ``terminal_prepared`` recorded in one run receipt-lock hold, so
+        no writer saves over it between the two."""
 
         manifest = self.store.read_manifest()
         if manifest is None:
             raise ContinuationBusy(
                 "the durable manifest disappeared at terminal commit"
             )
-        from openadapt_flow import sealed_set
+        from openadapt_flow.receipt_record import receipt_lock, require_candidate
 
-        report_sha256 = (
-            "sha256:" + hashlib.sha256(sealed_set.read_bytes(report_path)).hexdigest()
-        )
-        try:
-            self.authority.prepare_terminal(
-                manifest,
-                attempt_id=token.attempt_id,
-                owner_nonce_sha256=self._nonce_digest(token.owner_nonce),
-                report_sha256=report_sha256,
-            )
-        except (OSError, StateDiverged) as exc:
-            raise ContinuationBusy(str(exc)) from exc
-        with self.store.state_lock():
-            record = self._validate_owned(token)
-            if (
-                record.phase in {"delivery_started", "reconciliation_required"}
-                or record.reject_requested
-            ):
-                raise ContinuationBusy(
-                    "the continuation cannot prepare terminal commit"
+        with receipt_lock(report_path.parent):
+            require_candidate(report_path, expected_report_sha256)
+            report_sha256 = expected_report_sha256
+            try:
+                self.authority.prepare_terminal(
+                    manifest,
+                    attempt_id=token.attempt_id,
+                    owner_nonce_sha256=self._nonce_digest(token.owner_nonce),
+                    report_sha256=report_sha256,
                 )
-            self._write(record.model_copy(update={"phase": "terminal_prepared"}))
+            except (OSError, StateDiverged) as exc:
+                raise ContinuationBusy(str(exc)) from exc
+            with self.store.state_lock():
+                record = self._validate_owned(token)
+                if (
+                    record.phase in {"delivery_started", "reconciliation_required"}
+                    or record.reject_requested
+                ):
+                    raise ContinuationBusy(
+                        "the continuation cannot prepare terminal commit"
+                    )
+                self._write(record.model_copy(update={"phase": "terminal_prepared"}))
         return report_sha256
 
     def completed(
@@ -667,6 +679,12 @@ class ContinuationCoordinator:
                     }
                 )
             )
+        from openadapt_flow.receipt_record import rebind_settlement
+
+        # The barrier now names this attempt: only it lowers the barrier.
+        rebind_settlement(
+            self.run_dir, attempt=token.attempt_id, report_sha256=report_sha256
+        )
 
     def settle_terminal_projection(
         self, token: ContinuationToken, *, report_sha256: str
@@ -691,15 +709,28 @@ class ContinuationCoordinator:
             )
         except StateDiverged as exc:
             raise ContinuationBusy(str(exc)) from exc
+        from openadapt_flow.receipt_record import settle_resumed_report
+
+        # Completed and projected: only now is report.json signable, and only
+        # while it is still the report this attempt projected.
+        settle_resumed_report(
+            self.run_dir, report_sha256=report_sha256, attempt=token.attempt_id
+        )
 
     def correct_terminal_projection_failure(
         self,
         token: ContinuationToken,
         *,
         original_report_sha256: str,
-        corrected_report_path: Path,
+        corrected_report_json: bytes,
     ) -> str:
-        """Bind the one allowed fail-closed terminal report correction."""
+        """Save and bind the one allowed fail-closed terminal report
+        correction, ``corrected_report_json``: these exact bytes are written
+        as ``report.json`` and their digest is what is bound and settled,
+        never a re-read of the file. A ``report.json`` that is no longer the
+        original refuses before a byte is written, and one saved over the
+        correction meanwhile after (``settlement_mismatch``, even one newline
+        apart; the barrier kept)."""
 
         # Validate the owner before the external mutation. The local lease is
         # the continuation capability and must still name this exact attempt.
@@ -707,21 +738,24 @@ class ContinuationCoordinator:
             record = self._validate_owned(token)
             if record.phase != "completed":
                 raise ContinuationBusy("the local continuation is not completed")
-        try:
-            from openadapt_flow import sealed_set
-
-            corrected_report_json = sealed_set.read_bytes(corrected_report_path)
-        except OSError as exc:
-            raise ContinuationBusy(
-                "the corrected terminal report is unavailable"
-            ) from exc
         manifest = self.store.read_manifest()
         if manifest is None:
             raise ContinuationBusy(
                 "the durable manifest disappeared after terminal completion"
             )
-        corrected_report_sha256 = (
-            "sha256:" + hashlib.sha256(corrected_report_json).hexdigest()
+        from openadapt_flow.receipt_record import (
+            correct_resumed_report,
+            settle_resumed_report,
+        )
+
+        # Checked (report.json still the original), written and the barrier
+        # moved to the correction in one receipt-lock hold, before the
+        # correction is bound; it is lowered only for these bytes.
+        corrected_report_sha256 = correct_resumed_report(
+            self.run_dir,
+            attempt=token.attempt_id,
+            original_sha256=original_report_sha256,
+            corrected=corrected_report_json,
         )
         try:
             self.authority.correct_terminal_projection_failure(
@@ -732,6 +766,12 @@ class ContinuationCoordinator:
             )
         except (OSError, StateDiverged) as exc:
             raise ContinuationBusy(str(exc)) from exc
+        # Completed and its fail-closed correction bound: only now signable.
+        settle_resumed_report(
+            self.run_dir,
+            report_sha256=corrected_report_sha256,
+            attempt=token.attempt_id,
+        )
         return corrected_report_sha256
 
     def release(self, token: ContinuationToken) -> None:
@@ -821,8 +861,40 @@ class ContinuationGuard:
             external_delivery=external_delivery,
         )
 
-    def prepare_terminal(self, report_path: Path) -> str:
-        return self.coordinator.prepare_terminal(self.token, report_path)
+    def prepare_terminal(self, run_dir: Path, report_json: bytes) -> tuple[Path, str]:
+        """Save ``report_json`` as the terminal candidate and fence the
+        digest of those exact bytes (never a re-read of the candidate)."""
+        from openadapt_flow.receipt_record import TERMINAL_CANDIDATE, save_report_bytes
+
+        candidate = Path(run_dir) / TERMINAL_CANDIDATE
+        save_report_bytes(Path(run_dir), candidate, report_json)
+        digest = "sha256:" + hashlib.sha256(report_json).hexdigest()
+        return candidate, self.coordinator.prepare_terminal(
+            self.token, candidate, expected_report_sha256=digest
+        )
+
+    def publish_terminal(
+        self,
+        run_dir: Path,
+        candidate: Path,
+        complete: Callable[[Path], None],
+        *,
+        report_sha256: str,
+    ) -> None:
+        """Install the prepared ``candidate`` and consume the pause in one
+        receipt-lock hold (``publish_resumed_report``), its barrier naming
+        this attempt and the digest ``prepare_terminal`` fenced from its
+        first byte; then fsync the run directory."""
+        from openadapt_flow.receipt_record import publish_resumed_report
+
+        publish_resumed_report(
+            run_dir,
+            candidate,
+            complete,
+            attempt=self.token.attempt_id,
+            report_sha256=report_sha256,
+        )
+        CheckpointStore._fsync_directory(run_dir)  # noqa: SLF001
 
     def completed(self, *, report_sha256: str) -> None:
         self.coordinator.completed(
@@ -840,10 +912,10 @@ class ContinuationGuard:
         self,
         *,
         original_report_sha256: str,
-        corrected_report_path: Path,
+        corrected_report_json: bytes,
     ) -> str:
         return self.coordinator.correct_terminal_projection_failure(
             self.token,
             original_report_sha256=original_report_sha256,
-            corrected_report_path=corrected_report_path,
+            corrected_report_json=corrected_report_json,
         )

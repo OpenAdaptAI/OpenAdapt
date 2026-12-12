@@ -594,12 +594,20 @@ class Engine:
             report["verifier_outcome"] = result.outcome.value
             report["effect_receipt_sha256"] = result.receipt_sha256
             _write_json(run_dir / "effect-receipt.json", result.receipt)
-        from openadapt_flow.receipt_record import readback_block
+        from openadapt_flow.receipt_record import (
+            publish_file,
+            readback_block,
+            receipt_lock,
+        )
 
         readback = readback_block(report)
         if readback is not None:
             report["readback"] = readback
-        _write_json(run_dir / "report.json", report, private=False)
+        data = (
+            json.dumps(report, indent=2, sort_keys=True, default=str) + "\n"
+        ).encode()
+        with receipt_lock(run_dir) as pinned:  # as every report.json write is
+            publish_file(pinned / "report.json", data, mode=0o644)
         receipt = "receipt.json"
         try:
             from openadapt_flow.offline_seal import seal_home, signer_for

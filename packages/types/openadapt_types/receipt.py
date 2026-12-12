@@ -46,6 +46,11 @@ from openadapt_types.evidence_scope import (
     EvidenceScopeV1,
     predicate_evidence_scope_problem,
 )
+from openadapt_types.report_digest import (
+    jcs,
+    report_canonical_sha256,
+    report_subject_match,
+)
 
 STATEMENT_TYPE: Final = "https://in-toto.io/Statement/v1"
 PREDICATE_TYPE: Final = "https://openadapt.ai/record/run/v1"
@@ -658,101 +663,6 @@ def _statement_embedded(statement: Mapping[str, Any]) -> Optional[str]:
     return find_embedded_content(rest)
 
 
-# -- RFC 8785 (JCS) canonical JSON -----------------------------------------------
-
-
-def _jcs_number(value: Any) -> str:
-    if isinstance(value, bool):
-        raise ValueError("not a number")
-    if isinstance(value, int):
-        if abs(value) > 2**53 - 1:
-            raise ValueError("an integer outside the IEEE 754 safe range")
-        return str(value)
-    if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError("NaN and infinity have no JSON form")
-    if value == 0:
-        return "0"
-    sign = "-" if value < 0 else ""
-    digits, _, exp = repr(abs(value)).replace("e+", "e").partition("e")
-    whole, _, frac = digits.partition(".")
-    mantissa = (whole + frac).lstrip("0")
-    shift = int(exp) if exp else 0
-    if whole == "0":
-        point = shift - (len(frac) - len(frac.lstrip("0")))
-    else:
-        point = len(whole) + shift
-    mantissa = mantissa.rstrip("0") or "0"
-    k, n = len(mantissa), point
-    if k <= n <= 21:
-        out = mantissa + "0" * (n - k)
-    elif 0 < n <= 21:
-        out = mantissa[:n] + "." + mantissa[n:]
-    elif -6 < n <= 0:
-        out = "0." + "0" * (-n) + mantissa
-    else:
-        e = n - 1
-        head = mantissa[0] + ("." + mantissa[1:] if k > 1 else "")
-        out = f"{head}e{'+' if e >= 0 else '-'}{abs(e)}"
-    return sign + out
-
-
-def jcs(value: Any) -> str:
-    """RFC 8785 canonical JSON: sorted keys (UTF-16 order), ES number form."""
-    if value is None or isinstance(value, bool):
-        return json.dumps(value)
-    if isinstance(value, (int, float)):
-        return _jcs_number(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(jcs(item) for item in value) + "]"
-    if isinstance(value, Mapping):
-        keys = sorted(value, key=lambda k: str(k).encode("utf-16-be"))
-        return (
-            "{"
-            + ",".join(
-                f"{json.dumps(str(k), ensure_ascii=False)}:{jcs(value[k])}"
-                for k in keys
-            )
-            + "}"
-        )
-    raise ValueError(f"{type(value).__name__} has no JSON form")
-
-
-def report_canonical_sha256(report: Any) -> str:
-    """The ``report.canonical`` digest of a parsed report."""
-    return hashlib.sha256(jcs(report).encode("utf-8")).hexdigest()
-
-
-def report_subject_match(
-    statement: Mapping[str, Any],
-    *,
-    file_bytes: Optional[bytes] = None,
-    canonical_sha256: Optional[str] = None,
-) -> Optional[str]:
-    """Which report subject matches: ``report.json`` (file bytes) or ``report.canonical``.
-
-    Each digest is compared only with its own subject; ``None`` when neither
-    matches.
-    """
-    subjects = {
-        s.get("name"): s.get("digest", {}).get("sha256")
-        for s in statement.get("subject", [])
-        if isinstance(s, Mapping)
-    }
-    if (
-        file_bytes is not None
-        and subjects.get("report.json") == hashlib.sha256(file_bytes).hexdigest()
-    ):
-        return "report.json"
-    if (
-        canonical_sha256 is not None
-        and subjects.get("report.canonical") == canonical_sha256
-    ):
-        return "report.canonical"
-    return None
-
-
 # -- envelope ------------------------------------------------------------------
 
 
@@ -1021,6 +931,95 @@ def is_receipt_card(value: Any) -> bool:
     return isinstance(value, Mapping) and value.get("schema") == CARD_SCHEMA
 
 
+def _envelope_shape(envelope: Any) -> "ReceiptVerification | bytes":
+    """The envelope's payload, or a refusal: exactly ``payloadType``, ``payload``
+    and ``signatures``; base64 within the size limit; each signature one
+    ``{keyid, sig}`` object with a distinct string keyid and text ``sig``."""
+    if not isinstance(envelope, Mapping) or set(envelope) != {
+        "payloadType",
+        "payload",
+        "signatures",
+    }:
+        return _refuse(
+            "malformed", "a DSSE envelope has payloadType, payload, signatures"
+        )
+    if envelope.get("payloadType") != PAYLOAD_TYPE:
+        return _refuse("unknown_schema", "the payload is not an in-toto statement")
+    try:
+        payload = base64.b64decode(str(envelope.get("payload")), validate=True)
+    except ValueError:
+        return _refuse("malformed", "the payload is not base64")
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        return _refuse("malformed", "the payload is too large")
+    signatures = envelope.get("signatures")
+    if not isinstance(signatures, list) or not signatures:
+        return _refuse("unsigned")
+    seen: set[str] = set()
+    for sig in signatures:
+        if not isinstance(sig, Mapping) or set(sig) != {"keyid", "sig"}:
+            return _refuse("malformed", "a signature has keyid and sig")
+        kid = sig.get("keyid")
+        if not isinstance(kid, str) or kid in seen:
+            return _refuse("malformed", "a signature's keyid is missing or repeated")
+        if not isinstance(sig.get("sig"), str):
+            return _refuse("malformed", "a signature's sig is not text")
+        seen.add(kid)
+    return payload
+
+
+def _statement_shape(payload: bytes) -> "ReceiptVerification | RunStatementV1":
+    """The payload as one canonical, consistent ``record/run/v1`` statement with
+    no embedded content (so each subject has a digest), or a refusal."""
+    try:
+        raw = loads_strict(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # Nested deeper than the parser goes: still within the size limit.
+        return _refuse("malformed", "the payload is not JSON")
+    if not isinstance(raw, Mapping):
+        return _refuse("malformed", "the payload is not an object")
+    if raw.get("_type") != STATEMENT_TYPE or raw.get("predicateType") != PREDICATE_TYPE:
+        return _refuse("unknown_schema", "not a record/run/v1 statement")
+    try:
+        found = _statement_embedded(raw)
+    except RecursionError:
+        return _refuse("malformed", "the payload is nested too deeply")
+    if found:
+        return _refuse("embedded_content", found)
+    try:
+        statement = RunStatementV1.model_validate(raw)
+    except ValidationError as exc:
+        return _refuse("malformed", str(exc).splitlines()[0])
+    if canonical_json(statement.wire()).encode("utf-8") != payload:
+        return _refuse("malformed", "the payload is not canonical JSON")
+    problem = _check_consistent(statement)
+    if problem:
+        return _refuse("inconsistent", problem)
+    return statement
+
+
+def receipt_structure(envelope: Any) -> "ReceiptVerification | RunStatementV1":
+    """Every receipt check no key is needed for: the statement, or a refusal.
+
+    Exactly the checks :func:`verify_receipt` makes around the signatures
+    (envelope fields, payload size, signature entries, statement schema and
+    subject digests), refusing as it does; only the signatures are left. Each
+    ``sig`` must also be strict base64 of 64 bytes, an Ed25519 signature's
+    length: one that isn't could never verify (``malformed`` here, where
+    :func:`verify_receipt` says ``bad_signature`` once it reaches it).
+    """
+    payload = _envelope_shape(envelope)
+    if isinstance(payload, ReceiptVerification):
+        return payload
+    for sig in envelope["signatures"]:
+        try:
+            raw_sig = base64.b64decode(sig["sig"], validate=True)
+        except ValueError:
+            return _refuse("malformed", "a signature's sig is not base64")
+        if len(raw_sig) != 64:
+            return _refuse("malformed", "a signature's sig is not 64 bytes")
+    return _statement_shape(payload)
+
+
 def verify_receipt(
     document: Mapping[str, Any],
     registry: Sequence[RoleKey],
@@ -1057,25 +1056,9 @@ def verify_receipt(
             return _refuse("malformed", "a card carries its own openings")
     else:
         envelope = document
-    if not isinstance(envelope, Mapping) or set(envelope) != {
-        "payloadType",
-        "payload",
-        "signatures",
-    }:
-        return _refuse(
-            "malformed", "a DSSE envelope has payloadType, payload, signatures"
-        )
-    if envelope.get("payloadType") != PAYLOAD_TYPE:
-        return _refuse("unknown_schema", "the payload is not an in-toto statement")
-    try:
-        payload = base64.b64decode(str(envelope.get("payload")), validate=True)
-    except ValueError:
-        return _refuse("malformed", "the payload is not base64")
-    if len(payload) > MAX_PAYLOAD_BYTES:
-        return _refuse("malformed", "the payload is too large")
-    signatures = envelope.get("signatures")
-    if not isinstance(signatures, list) or not signatures:
-        return _refuse("unsigned")
+    payload = _envelope_shape(envelope)
+    if isinstance(payload, ReceiptVerification):
+        return payload
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -1084,14 +1067,8 @@ def verify_receipt(
     by_id = {k.key_id: k for k in registry}
     signed = pae(PAYLOAD_TYPE, payload)
     checks: list[SignerCheck] = []
-    seen: set[str] = set()
-    for sig in signatures:
-        if not isinstance(sig, Mapping) or set(sig) != {"keyid", "sig"}:
-            return _refuse("malformed", "a signature has keyid and sig")
-        kid = sig.get("keyid")
-        if not isinstance(kid, str) or kid in seen:
-            return _refuse("malformed", "a signature's keyid is missing or repeated")
-        seen.add(kid)
+    for sig in envelope["signatures"]:
+        kid = sig["keyid"]
         key = by_id.get(kid)
         if key is None:
             return _refuse("unknown_signer", f"{kid} is not in the pinned registry")
@@ -1099,7 +1076,7 @@ def verify_receipt(
             return _refuse("unknown_role", f"{kid} has role {key.role!r}")
         try:
             Ed25519PublicKey.from_public_bytes(base64.b64decode(key.public_key)).verify(
-                base64.b64decode(str(sig.get("sig")), validate=True), signed
+                base64.b64decode(sig["sig"], validate=True), signed
             )
         except (InvalidSignature, ValueError):
             return _refuse("bad_signature", f"{kid}'s signature")
@@ -1111,27 +1088,9 @@ def verify_receipt(
     demo = "demo" in roles
     if demo and roles != {"demo"}:
         return _refuse("mixed_demo")
-    try:
-        text = payload.decode("utf-8")
-        raw = loads_strict(text)
-    except (UnicodeDecodeError, ValueError):
-        return _refuse("malformed", "the payload is not JSON")
-    if not isinstance(raw, Mapping):
-        return _refuse("malformed", "the payload is not an object")
-    if raw.get("_type") != STATEMENT_TYPE or raw.get("predicateType") != PREDICATE_TYPE:
-        return _refuse("unknown_schema", "not a record/run/v1 statement")
-    found = _statement_embedded(raw)
-    if found:
-        return _refuse("embedded_content", found)
-    try:
-        statement = RunStatementV1.model_validate(raw)
-    except ValidationError as exc:
-        return _refuse("malformed", str(exc).splitlines()[0])
-    if canonical_json(statement.wire()).encode("utf-8") != payload:
-        return _refuse("malformed", "the payload is not canonical JSON")
-    problem = _check_consistent(statement)
-    if problem:
-        return _refuse("inconsistent", problem)
+    statement = _statement_shape(payload)
+    if isinstance(statement, ReceiptVerification):
+        return statement
     commitments = dict(statement.predicate.disclosure.commitments)
     for index, c in enumerate(statement.predicate.confirmations):
         for key, value in c.commitments.items():

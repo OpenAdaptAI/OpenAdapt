@@ -25,13 +25,17 @@ When a key is configured and cannot be used, signing stops with
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import sys
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional
 from urllib.parse import unquote, unquote_to_bytes
 
 from openadapt_types.seal import seal_key_id
+
+if TYPE_CHECKING:
+    from openadapt_flow.execute.keys import PinnedKeyDir
 
 ENV_KEY = "OPENADAPT_SEAL_KEY"
 ENV_KEY_FILE = "OPENADAPT_SEAL_KEY_FILE"
@@ -146,56 +150,219 @@ def resolve_signer(
     home: Path,
     env: Optional[Mapping[str, str]] = None,
 ) -> SealSigner:
-    """Open the key ``spec`` names. ``None`` or ``generated`` is the runner's key."""
-    env = os.environ if env is None else env
-    if spec is None or spec == "generated":
-        from openadapt_flow.execute.keys import load_or_create_private_key
+    """Open the key ``spec`` names. ``None`` or ``generated`` is the runner's key.
 
-        return SoftwareSigner(load_or_create_private_key(home), "generated")
+    Every key is checked for its role the same way, wherever it comes
+    from: a key bound or archived as the demo key, beside it or in the Seal
+    home's own or demo key directory, or whose role record cannot be read,
+    stops with ``key_role_conflict``. A configured key is then bound to the
+    machine role (:func:`openadapt_flow.execute.keys.bind_machine_role`)
+    before it is returned, so the demo slot never takes it afterwards. A key
+    file's directory, parent and grandparent stay open throughout, so its
+    other slot is the one beside the file the key was read from.
+    """
+    env = os.environ if env is None else env
+    with contextlib.ExitStack() as stack:
+        signer, key_dirs, pinned = _open_signer(spec, home=home, env=env, stack=stack)
+        _check_role(signer, home=home, key_dirs=key_dirs, pinned=pinned)
+        if signer.source != "generated":  # a generated key is bound already
+            _bind_machine_role(signer, home=home, key_dirs=key_dirs, pinned=pinned)
+    return signer
+
+
+def _open_signer(
+    spec: Optional[str],
+    *,
+    home: Path,
+    env: Mapping[str, str],
+    stack: contextlib.ExitStack,
+) -> tuple[SealSigner, tuple[tuple[Path, str], ...], Optional["PinnedKeyDir"]]:
+    """The key ``spec`` names, each key directory it was read from with the
+    key file's name there, whose own role record is read too, and, for a
+    key file, its directory held open until ``stack`` closes."""
+    if spec is None or spec == "generated":
+        from openadapt_flow.execute.keys import (
+            _KEY_NAME,
+            key_dir,
+            load_or_create_private_key,
+        )
+
+        try:  # every directory _check_role reads, checked before binding
+            key = load_or_create_private_key(
+                home, demo=False, extra_key_dirs=_home_key_dirs(home)
+            )
+        except (OSError, ValueError) as exc:
+            raise KeyUnavailable("key_role_conflict", str(exc)) from exc
+        return SoftwareSigner(key, "generated"), ((key_dir(home), _KEY_NAME),), None
     kind, sep, rest = spec.partition(":")
     if not sep or not rest:
         raise KeyUnavailable(
             "key_config_invalid", "use file:PATH, keychain:NAME or pkcs11:URI"
         )
     if kind == "file":
-        return _file_signer(Path(rest).expanduser(), env)
+        # Resolved once, as the OS opens it (a ``..`` after a symlink is the
+        # target's parent): the key is read from the file whose directory,
+        # as written and resolved, is checked, never from a later resolution.
+        from openadapt_flow.execute.keys import _logical_path
+
+        named = Path(rest).expanduser()
+        try:
+            logical = _logical_path(named)
+            real = logical.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise KeyUnavailable("key_unavailable", f"no key file at {named}") from exc
+        except (OSError, RuntimeError) as exc:  # a symlink loop, a denied lookup
+            raise KeyUnavailable(
+                "key_unavailable", f"{named} is not a readable PEM private key ({exc})"
+            ) from exc
+        signer, pinned = _file_signer(real, env, label=str(named), stack=stack)
+        key_dirs = ((real.parent, real.name), (logical.parent, logical.name))
+        return signer, key_dirs, pinned
     if kind == "keychain":
-        return _keychain_signer(rest)
+        return _keychain_signer(rest), (), None
     if kind == "pkcs11":
-        return Pkcs11Signer.from_uri(spec, env)
+        return Pkcs11Signer.from_uri(spec, env), (), None
     raise KeyUnavailable(
         "key_config_invalid",
         f"unknown key source {kind!r}; use file, keychain or pkcs11",
     )
 
 
-def _check_file_mode(path: Path) -> None:
+def _home_key_dirs(home: Path) -> tuple[Path, Path]:
+    """The Seal home's own and demo key directories: with their parents and
+    grandparents, ``home/keys``, ``home/demo/keys``, ``home/demo/issuers``
+    and ``home/issuers`` are read for every key, whatever its source."""
+    from openadapt_flow.execute.keys import DEMO_KEY_DIR, key_dir
+
+    return key_dir(home), key_dir(home / DEMO_KEY_DIR)
+
+
+def _check_role(
+    signer: SealSigner,
+    *,
+    home: Path,
+    key_dirs: tuple[tuple[Path, str], ...] = (),
+    pinned: Optional["PinnedKeyDir"] = None,
+) -> None:
+    """Refuse ``signer``'s key as the Seal key when it is a demo key, by
+    the check :func:`openadapt_flow.execute.keys.bind_key_role` makes, but
+    writing nothing. Each of ``key_dirs`` (a directory and the key file's
+    name in it, whose own role record is read beside the directory's) is
+    checked as a generated key's directory would be, and so is the other
+    role's slot beside each that is a ``keys`` (``worker/keys`` for a key
+    file in ``worker/demo/keys``), as a generated key's bind checks it:
+    for the directory the key file was read from (``pinned``), through its
+    parent and grandparent held open since. So are the Seal home's own and
+    demo key directories, whatever the source: the demo key provisioned
+    again as a file or keychain item, or a key the home binds as demo, is
+    refused."""
+    from openadapt_flow.execute.keys import _KEY_NAME, check_key_role
+
+    home_dirs = tuple((one, _KEY_NAME) for one in _home_key_dirs(home))
+    try:
+        public = _public_of(signer)
+        for directory, pem_name in dict.fromkeys(
+            (*key_dirs, *((one, _KEY_NAME) for one in _siblings(key_dirs)), *home_dirs)
+        ):
+            check_key_role(public, demo=False, key_dir=directory, pem_name=pem_name)
+        if pinned is not None:
+            pinned.check_role(public, demo=False)
+            pinned.check_siblings(public, demo=False)
+    except (OSError, ValueError) as exc:
+        raise KeyUnavailable("key_role_conflict", str(exc)) from exc
+
+
+def _bind_machine_role(
+    signer: SealSigner,
+    *,
+    home: Path,
+    key_dirs: tuple[tuple[Path, str], ...],
+    pinned: Optional["PinnedKeyDir"],
+) -> None:
+    """Record ``signer``'s key as the machine key in the Seal home's key
+    slot, and beside its key file (``pinned``) where that can take it, with
+    every directory :func:`_check_role` reads checked again under the role
+    locks a demo bind takes."""
+    from openadapt_flow.execute.keys import bind_machine_role
+
+    checked = (
+        *_home_key_dirs(home),
+        *(one for one, _ in key_dirs),
+        *_siblings(key_dirs),
+    )
+    try:
+        bind_machine_role(_public_of(signer), home=home, pinned=pinned, checked=checked)
+    except (OSError, ValueError) as exc:
+        raise KeyUnavailable("key_role_conflict", str(exc)) from exc
+
+
+def _public_of(signer: SealSigner) -> Any:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    return Ed25519PublicKey.from_public_bytes(signer.public_raw())
+
+
+def _siblings(key_dirs: tuple[tuple[Path, str], ...]) -> list[Path]:
+    """The other role's slot beside each of ``key_dirs`` that is a ``keys``."""
+    from openadapt_flow.execute.keys import _physical_siblings
+
+    return _physical_siblings((), (one for one, _ in key_dirs))
+
+
+def _check_file_mode(label: str, mode: int) -> None:
     if sys.platform == "win32":
         return
-    if path.stat().st_mode & 0o077:
+    if mode & 0o077:
         raise KeyUnavailable(
             "key_file_permissions",
-            f"{path} is open to its group or other users; chmod 600 (or 400) it",
+            f"{label} is open to its group or other users; chmod 600 (or 400) it",
         )
 
 
-def _file_signer(path: Path, env: Mapping[str, str]) -> SealSigner:
+def _file_signer(
+    path: Path, env: Mapping[str, str], *, label: str, stack: contextlib.ExitStack
+) -> tuple[SealSigner, "PinnedKeyDir"]:
+    """Read the key at ``path`` (resolved), opened once without following a
+    symlink there, so the file checked and the file read are the same file.
+    Its directory, parent and grandparent stay open until ``stack`` closes,
+    so the role record beside it, the issuer archives at all three levels
+    and the other role's slot beside it are checked, and its role bound, in
+    the directories the key came from, however they are renamed meanwhile;
+    with that directory held open."""
     from cryptography.hazmat.primitives import serialization
 
-    if not path.is_file():
-        raise KeyUnavailable("key_unavailable", f"no key file at {path}")
-    _check_file_mode(path)
+    from openadapt_flow.execute.keys import (
+        HardLinkedKey,
+        NotRegularFile,
+        PinnedKeyDir,
+    )
+
+    unreadable = f"{label} is not a readable PEM private key"
+    try:
+        pinned = stack.enter_context(PinnedKeyDir(path.parent))
+        try:  # its mode is checked before any of it is read
+            data, _ = pinned.read_key(
+                path.name, check_mode=lambda mode: _check_file_mode(label, mode)
+            )
+        except HardLinkedKey as exc:  # a link elsewhere may hold another role
+            raise KeyUnavailable("key_role_conflict", f"{label}: {exc}") from exc
+        except (FileNotFoundError, NotADirectoryError, NotRegularFile) as exc:
+            raise KeyUnavailable("key_unavailable", f"no key file at {label}") from exc
+        except OSError as exc:  # ELOOP: swapped for a symlink since resolved
+            raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise KeyUnavailable("key_unavailable", f"no key file at {label}") from exc
+    except OSError as exc:
+        raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
     passphrase = env.get(ENV_KEY_PASSPHRASE)
     try:
         key = serialization.load_pem_private_key(
-            path.read_bytes(),
+            data,
             password=passphrase.encode("utf-8") if passphrase else None,
         )
     except (OSError, TypeError, ValueError) as exc:
-        raise KeyUnavailable(
-            "key_unavailable", f"{path} is not a readable PEM private key ({exc})"
-        ) from exc
-    return SoftwareSigner(key, "file", str(path))
+        raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
+    return SoftwareSigner(key, "file", label), pinned
 
 
 def _keyring() -> Any:

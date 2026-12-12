@@ -615,7 +615,7 @@ def _issue_signed_run_receipt(
     from openadapt_types.receipt import OUTCOME_FROM_RUN
 
     from openadapt_flow.offline_seal import seal_home, signer_for
-    from openadapt_flow.receipt_record import write_receipt_record
+    from openadapt_flow.receipt_record import save_report_bytes, write_receipt_record
 
     run_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc).isoformat()
@@ -666,8 +666,10 @@ def _issue_signed_run_receipt(
         (run_dir / "effect-receipt.json").write_text(
             json.dumps(write_result.receipt, indent=2, default=str), encoding="utf-8"
         )
-    (run_dir / "report.json").write_text(
-        json.dumps(report, indent=2, default=str), encoding="utf-8"
+    save_report_bytes(  # under the run's receipt lock, as every report save
+        run_dir,
+        run_dir / "report.json",
+        json.dumps(report, indent=2, default=str).encode("utf-8"),
     )
     write_receipt_record(run_dir, signer=signer_for(seal_home()))
     receipt_path = run_dir / "receipt.json"

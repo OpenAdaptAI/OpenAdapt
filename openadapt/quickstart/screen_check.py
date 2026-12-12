@@ -35,6 +35,29 @@ class ScreenCheckError(RuntimeError):
     """The program can't be checked on screen; the quickstart stops."""
 
 
+def flow_marks_synthetic_runs() -> bool:
+    """Whether the installed Flow writes ``synthetic_app`` into a run's report
+    and signs that run only with its demo key.
+
+    A Flow without it (4.2.0 and earlier) saves an unmarked report, and a
+    later sweep would sign that run on the synthetic app with this computer's
+    Seal key.
+    """
+    import inspect
+
+    try:
+        from openadapt_flow.ir import RunReport
+        from openadapt_flow.offline_seal import demo_signer_for  # noqa: F401
+        from openadapt_flow.receipt_record import receipt_after_run
+    except ImportError:
+        return False
+    try:
+        accepts = "synthetic" in inspect.signature(receipt_after_run).parameters
+    except (TypeError, ValueError):
+        return False
+    return accepts and "synthetic_app" in RunReport.model_fields
+
+
 @dataclass
 class ScreenCheck:
     """What one save's check read, from the run's own report."""
@@ -162,8 +185,18 @@ def run_checked(
     idempotency_key: Optional[str] = None,
     approval_source: str = "openadapt-flow-tutorial",
 ) -> Any:
-    """Run the program once through the run gate; return the engine's report."""
+    """Run the program once through the run gate; return the engine's report.
 
+    Refused, before anything runs, on a Flow that can't mark the run synthetic
+    (:func:`flow_marks_synthetic_runs`): no unmarked report is ever saved.
+    """
+
+    if not flow_marks_synthetic_runs():
+        raise ScreenCheckError(
+            "this quickstart needs a newer openadapt-flow, one that marks a run "
+            "on its synthetic app. Upgrade it (pip install -U openadapt-flow) "
+            "and run this again. Nothing ran."
+        )
     from openadapt_flow.backends.playwright_backend import PlaywrightBackend
     from openadapt_flow.deployment import DeploymentConfig, PolicySection
     from openadapt_flow.execution_profiles import (
@@ -208,14 +241,19 @@ def run_checked(
     backend, close = PlaywrightBackend.launch(entry_url, headless=not visible)
     verifier.bind_backend(backend)
     try:
-        return Replayer(
+        replayer = Replayer(
             backend,
             effect_verifier=verifier,
             governed_authorization=authorization,
             durable=True,
             require_settled=True,
             **({"idempotency_ledger": ledger} if ledger is not None else {}),
-        ).run(
+        )
+        # The clinic app is synthetic: the report says so (``synthetic_app``),
+        # so only the demo key ever signs it. A plain attribute, so a Flow
+        # without the field ignores it rather than failing to import.
+        replayer.synthetic_app = True
+        return replayer.run(
             workflow.model_copy(deep=True),
             params=replay_params,
             bundle_dir=bundle_dir,
@@ -315,6 +353,7 @@ __all__ = [
     "SCREEN_POLICY",
     "ScreenCheck",
     "ScreenCheckError",
+    "flow_marks_synthetic_runs",
     "all_saves_reopened",
     "chart_copies",
     "compile_checked",

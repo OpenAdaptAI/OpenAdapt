@@ -42,12 +42,19 @@ import json
 import os
 import re
 import secrets
+import stat
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterator, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional
 
-from pydantic import BaseModel, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    model_serializer,
+    model_validator,
+)
 
 from openadapt_flow.ir import (
     ActionDeliveryReceipt,
@@ -188,6 +195,11 @@ class RunManifest(BaseModel):
     #: local-only replayer, but that must not erase that an earlier leg was
     #: configured with an egress-capable screenshot consumer.
     screenshots_may_leave_box: bool = False
+    #: A run on a bundled synthetic app, written when the run starts so a
+    #: resume keeps it even when the report was never saved: only the demo key
+    #: signs it. Present only when true, so every other manifest is unchanged.
+    #: Strict: ``"false"`` or ``0`` is a corrupt manifest, not a real run.
+    synthetic_app: StrictBool = False
     #: Cumulative calls made across every executed leg of this logical run.
     #: Checkpoint reconstruction must not erase calls made by a step that
     #: halted before it could produce a verified checkpoint.
@@ -198,6 +210,15 @@ class RunManifest(BaseModel):
     #: Optional healed-bundle output path, mirrored from the original run.
     save_healed_to: Optional[str] = None
     created_at: str = Field(default_factory=_now)
+
+    @model_serializer(mode="wrap")
+    def _serialize_compatible(self, handler):  # type: ignore[no-untyped-def]
+        # Pydantic before 2.12 can't drop a field by value: omit the default here
+        # so a manifest written before ``synthetic_app`` keeps its digest.
+        data = handler(self)
+        if isinstance(data, dict) and not self.synthetic_app:
+            data.pop("synthetic_app", None)
+        return data
 
     @model_validator(mode="after")
     def _delivery_authority_binding_is_exact(self) -> "RunManifest":
@@ -466,6 +487,20 @@ class PendingEscalation(BaseModel):
 ENC_SUFFIX = ".enc"
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict(text: str | bytes) -> Any:
+    """``json.loads`` that refuses an object with a repeated key."""
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+
+
 class CheckpointStore:
     """Read/write the durable artifacts under a run directory.
 
@@ -508,6 +543,132 @@ class CheckpointStore:
         # scrypt again. Used only with an explicit key; another store, or a
         # changed key, derives again. Every read still authenticates.
         self._container_keys: Optional["ContainerKeys"] = None
+        # Bound to a receipt lock's hold (:meth:`bound_to`): every pause,
+        # approval and lock file is read, compare-and-set and removed through
+        # the handle the hold keeps on the run, after checking the run's name
+        # still is that directory.
+        self._held = False
+
+    def bound_to(self, run_dir: Path | str) -> "CheckpointStore":
+        """This store for ``run_dir`` (the physical run a receipt lock
+        pinned), with the same given key: a store made from a link reads and
+        commits in the run the lock holds, never in one the link was
+        retargeted at meanwhile. While this thread holds that lock (on
+        POSIX) the store does its file I/O through the hold's open handle on
+        the run, refusing (``run_replaced``) once the run's name is another
+        directory: a run renamed away and replaced is never changed."""
+        from openadapt_flow.receipt_record import held_directory
+
+        handle = held_directory(Path(run_dir))
+        if handle is None and Path(run_dir) == self.run_dir:
+            return self
+        store = CheckpointStore(run_dir, key=self._given_key)
+        store._held = handle is not None
+        return store
+
+    @contextmanager
+    def _at(self, path: Path, *, create: bool = False) -> Iterator[Optional[int]]:
+        """The directory handle to reach ``path`` (a file under the run)
+        through, when this store is bound to a held run, else None. The run
+        is checked to still be the one held first (``run_replaced``);
+        directories below it are opened without following a link."""
+        from openadapt_flow.receipt_record import held_directory
+
+        handle = held_directory(self.run_dir) if self._held else None
+        if handle is None:
+            yield None
+            return
+        opened: list[int] = []
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+        try:
+            for part in path.parent.relative_to(self.run_dir).parts:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=handle)
+                    except FileExistsError:
+                        pass
+                handle = open_binary(part, flags, dir_fd=handle)
+                opened.append(handle)
+            yield handle
+        finally:
+            for descriptor in opened:
+                os.close(descriptor)
+
+    def _read_file(self, path: Path) -> Optional[bytes]:
+        """``path``'s bytes, None when nothing is there. Anything else there
+        (a link, to a valid record included, a directory, a FIFO) raises
+        ``OSError``: it is read as a regular file only, never through a link
+        and without blocking."""
+        from openadapt_flow.private_file import read_regular_file
+
+        try:
+            # An absent directory on the way (a fresh run's approval history)
+            # holds no record: None, as for an absent file.
+            with self._at(path) as handle:
+                if handle is None:
+                    os.lstat(path)
+                    return read_regular_file(path)
+                return read_regular_file(Path(path.name), dir_fd=handle)
+        except FileNotFoundError:
+            return None
+
+    def _remove(self, path: Path, *, files_only: bool = True) -> None:
+        """Remove ``path`` if it is there (a regular file only, by default)."""
+        try:
+            self._remove_present(path, files_only=files_only)
+        except FileNotFoundError:
+            return  # nothing there, nor a directory on the way to it
+
+    def _remove_present(self, path: Path, *, files_only: bool) -> None:
+        with self._at(path) as handle:
+            if handle is None:
+                if path.is_file() if files_only else path.exists():
+                    path.unlink()
+                return
+            try:
+                found = os.stat(path.name, dir_fd=handle, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not files_only or stat.S_ISREG(found.st_mode):
+                os.unlink(path.name, dir_fd=handle)
+
+    def _write_bytes(self, path: Path, data: bytes) -> None:
+        """:meth:`_atomic_write_bytes`, through the held run's handle when
+        this store is bound to one."""
+        with self._at(path, create=True) as handle:
+            if handle is None:
+                self._atomic_write_bytes(path, data)
+                return
+            temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            descriptor = open_binary(
+                temporary,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=handle,
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path.name, src_dir_fd=handle, dst_dir_fd=handle)
+                os.fsync(handle)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=handle)
+                except FileNotFoundError:
+                    pass
+
+    def _sync_run(self) -> None:
+        """Persist the run directory's entries (through the held handle)."""
+        with self._at(self.run_dir / STATE_LOCK_FILENAME) as handle:
+            if handle is None:
+                self._fsync_directory(self.run_dir)
+                return
+            try:
+                os.fsync(handle)
+            except OSError:
+                pass
 
     @property
     def key(self) -> Optional[str]:
@@ -559,7 +720,7 @@ class CheckpointStore:
             from openadapt_flow import crypto as _crypto
 
             target = path.with_name(path.name + ENC_SUFFIX)
-            self._atomic_write_bytes(
+            self._write_bytes(
                 target,
                 _crypto.encrypt_bytes(
                     data,
@@ -569,13 +730,10 @@ class CheckpointStore:
                     keys=self._keys(),
                 ),
             )
-            if path.exists():
-                path.unlink()
+            self._remove(path, files_only=False)
             return target
-        self._atomic_write_bytes(path, data)
-        enc = path.with_name(path.name + ENC_SUFFIX)
-        if enc.exists():
-            enc.unlink()
+        self._write_bytes(path, data)
+        self._remove(path.with_name(path.name + ENC_SUFFIX), files_only=False)
         return path
 
     @staticmethod
@@ -618,20 +776,22 @@ class CheckpointStore:
 
     def _read_json(self, path: Path) -> Optional[dict]:
         """Read a plaintext ``path`` or its ``.enc`` sibling (decrypting the
-        latter), returning the parsed dict or None when neither exists."""
-        enc = path.with_name(path.name + ENC_SUFFIX)
-        if enc.is_file():
+        latter), returning the parsed dict or None when neither exists. A
+        repeated object key raises ``ValueError``: readers disagree on it."""
+        sealed = self._read_file(path.with_name(path.name + ENC_SUFFIX))
+        if sealed is not None:
             from openadapt_flow import crypto as _crypto
 
             decrypted = _crypto.decrypt_bytes(
-                enc.read_bytes(),
+                sealed,
                 self.key,
                 aad=_crypto.CHECKPOINT_AAD,
                 keys=self._keys(),
             )
-            return json.loads(decrypted)  # type: ignore[no-any-return]
-        if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+            return _loads_strict(decrypted)  # type: ignore[no-any-return]
+        plain = self._read_file(path)
+        if plain is not None:
+            return _loads_strict(plain.decode("utf-8"))  # type: ignore[no-any-return]
         return None
 
     def _attended_key(self) -> Optional[str]:
@@ -730,9 +890,14 @@ class CheckpointStore:
     def state_lock(self) -> Iterator[None]:
         """Serialize short durable compare-and-set operations across processes."""
 
-        self.run_dir.mkdir(parents=True, exist_ok=True)
         path = self.run_dir / STATE_LOCK_FILENAME
-        descriptor = open_binary(path, os.O_CREAT | os.O_RDWR, 0o600)
+        with self._at(path) as handle:
+            if handle is None:
+                self.run_dir.mkdir(parents=True, exist_ok=True)
+                descriptor = open_binary(path, os.O_CREAT | os.O_RDWR, 0o600)
+            else:
+                flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+                descriptor = open_binary(path.name, flags, 0o600, dir_fd=handle)
         try:
             if os.name == "nt":
                 import msvcrt
@@ -1040,7 +1205,8 @@ class CheckpointStore:
         return self.run_dir / PENDING_FILENAME
 
     def write_pending(self, pending: PendingEscalation) -> Path:
-        self.run_dir.mkdir(parents=True, exist_ok=True)
+        if not self._held:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
         return self._write_model(self._pending_path(), pending)
 
     def cas_pending(
@@ -1075,9 +1241,8 @@ class CheckpointStore:
             self._pending_path(),
             self._pending_path().with_name(PENDING_FILENAME + ENC_SUFFIX),
         ):
-            if path.is_file():
-                path.unlink()
-        self._fsync_directory(self.run_dir)
+            self._remove(path)
+        self._sync_run()
 
     # -- program (Phase-2 state-machine) checkpoints -------------------------
 
@@ -1306,5 +1471,4 @@ class CheckpointStore:
             self._approval_path(),
             self._approval_path().with_name(APPROVAL_FILENAME + ENC_SUFFIX),
         ):
-            if path.is_file():
-                path.unlink()
+            self._remove(path)

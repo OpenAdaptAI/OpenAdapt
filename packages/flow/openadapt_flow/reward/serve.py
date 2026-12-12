@@ -80,9 +80,9 @@ def create_app(worker: RewardWorker) -> FastAPI:
     async def _worker_error(_request: Request, exc: RewardWorkerError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.body())
 
-    @app.get("/health")
-    def health() -> dict[str, Any]:
-        return {
+    @app.get("/health", response_model=None)
+    def health() -> JSONResponse:
+        body = {
             "status": "ok",
             "service": "openadapt-reward-ref",
             "issuer": "self_signed",
@@ -93,8 +93,10 @@ def create_app(worker: RewardWorker) -> FastAPI:
             "certificate_present": worker.certificate is not None,
             "execute_seal": False,
             "production_seal": False,
+            "demo": bool(worker.synthetic_app),
             "notice": REWARD_NOTICE,
         }
+        return JSONResponse(content=body, headers=_issuer_headers(worker))
 
     @app.post("/v1/episodes", status_code=200, response_model=None)
     async def begin_episode(
@@ -145,9 +147,12 @@ def create_app(worker: RewardWorker) -> FastAPI:
         authorization: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         _require_bearer(worker, authorization)
-        return JSONResponse(
-            content=worker.get_receipt(receipt_id), headers=_issuer_headers(worker)
-        )
+        envelope, demo = worker.get_receipt_with_role(receipt_id)
+        # The stored envelope's own issuer and verified role, never the key
+        # this worker holds now.
+        headers = _issuer_headers(worker, demo=demo)
+        headers["X-OpenAdapt-Issuer-Fingerprint"] = envelope["issuer_key_fingerprint"]
+        return JSONResponse(content=envelope, headers=headers)
 
     @app.post(OPENAI_GRADER_ROUTE, response_model=None)
     async def openai_grader(
@@ -241,13 +246,20 @@ def _require_bearer(worker: RewardWorker, authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
-def _issuer_headers(worker: RewardWorker) -> dict[str, str]:
-    return {
+def _issuer_headers(
+    worker: RewardWorker, *, demo: Optional[bool] = None
+) -> dict[str, str]:
+    """``demo``: the served envelope's verified role; this worker's own
+    contract decides otherwise. Same label as Execute's demo seals."""
+    headers = {
         "X-OpenAdapt-Issuer": "self_signed",
         "X-OpenAdapt-Issuer-Fingerprint": worker.fingerprint,
         "X-OpenAdapt-Execute-Seal": "false",
         "X-OpenAdapt-Production-Seal": "false",
     }
+    if worker.synthetic_app if demo is None else demo:
+        headers["X-OpenAdapt-Demo"] = "synthetic-demo-app"
+    return headers
 
 
 async def _json_object(request: Request) -> dict[str, Any]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -57,20 +58,46 @@ def _starts(raw: bytes) -> str:
     return head[:40]
 
 
-def _input_bytes(path: Path) -> bytes:
-    """The bytes of an input file; refuses a missing, unreadable or empty one."""
+def _input_bytes(path: Path, *, follow: bool = True) -> bytes:
+    """The bytes of an input file; refuses a missing, unreadable or empty
+    one. It is opened without blocking and checked through the open
+    descriptor to be a regular file before a byte is read, so a FIFO (or a
+    device) refuses at once instead of hanging; with ``follow=False`` (a
+    run's own files) a symbolic link refuses too."""
     path = Path(path)
-    if not path.exists():
+    if not path.exists() and not (not follow and path.is_symlink()):
         raise InputError(f"{path}: no such file")
     if path.is_dir():
         raise InputError(f"{path} is a folder, not a file")
     try:
-        raw = path.read_bytes()
+        raw = _read_regular(path, follow=follow)
     except OSError as exc:
         raise InputError(f"{path} can't be read ({exc.strerror or exc})") from exc
     if not raw.strip():
         raise InputError(f"{path} is empty")
     return raw
+
+
+def _read_regular(path: Path, *, follow: bool) -> bytes:
+    """``path``'s bytes, from a regular file only, opened without blocking
+    (and, unless ``follow``, without following a link)."""
+    import errno
+    import stat
+
+    from openadapt_flow.private_file import open_binary, read_regular_file
+
+    if not follow:
+        return read_regular_file(path)
+    fd = open_binary(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        chunks = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _looks_like_web_page(raw: bytes) -> bool:
@@ -104,11 +131,11 @@ def _input_report(path: Path) -> Any:
         raise InputError(f"{path} is not valid JSON: {exc}") from exc
 
 
-def _input_json(path: Path) -> Any:
+def _input_json(path: Path, *, follow: bool = True) -> Any:
     """Parse an input file as JSON (repeated keys refused), or explain in one line."""
     from openadapt_flow.offline_seal import loads_strict
 
-    raw = _input_bytes(path)
+    raw = _input_bytes(path, follow=follow)
     try:
         return loads_strict(raw)
     except UnicodeDecodeError as exc:
@@ -161,20 +188,44 @@ def _refused(exc: Any) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.offline_seal import (
+        LocalSealError,
+        ManifestUnreadable,
+        parse_report,
+        run_is_synthetic,
+        seal_run,
+    )
+    from openadapt_flow.receipt_record import _report_bytes
     from openadapt_flow.run_authorization import seal_authorized
 
     if bool(args.authorization) != bool(args.item):
         print("--authorization and --item go together", file=sys.stderr)
         return 2
+    # Before any key is opened or made: a report that can't be read, a run on
+    # a synthetic app (only the demo key signs it) and a manifest that can't
+    # be read all refuse here. No report bytes to check: the seal call below
+    # names why (``report_missing``, ``report_unreadable``) before any key.
+    raw = _report_bytes(args.run_dir)
+    if raw is not None:
+        try:
+            report = parse_report(raw)
+        except ValueError:
+            return _refused(LocalSealError("report_unreadable", str(args.run_dir)))
+        try:
+            if run_is_synthetic(Path(args.run_dir), raw, report=report):
+                return _refused(
+                    LocalSealError("synthetic_run", "a run on a synthetic app")
+                )
+        except ManifestUnreadable as exc:
+            return _refused(LocalSealError(exc.code, str(exc)))
     try:
         if args.authorization:
             seal = seal_authorized(
                 Path(args.run_dir),
                 Path(args.authorization),
                 args.item,
-                _signer(args),
                 home=_home(args),
+                signer_factory=lambda: _signer(args),
                 replace_unanchored=args.replace_unanchored,
                 allow_unredacted=args.allow_unredacted,
             )
@@ -182,7 +233,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             seal = seal_run(
                 Path(args.run_dir),
                 home=_home(args),
-                signer=_signer(args),
+                signer_factory=lambda: _signer(args),
                 allow_unredacted=args.allow_unredacted,
             )
     except LocalSealError as exc:
@@ -386,12 +437,17 @@ def _check_verify_inputs(args: argparse.Namespace, target: Path) -> None:
             _input_json(target)
         seal = Path(args.seal) if args.seal else None
     if seal is not None:
-        _input_json(seal)
+        # A run's own Seal is read as verify reads it: never through a link.
+        _input_json(seal, follow=not target.is_dir())
         # Optional companions: a missing one is a verdict (exit 1), a broken one an input error.
-        if args.require_anchor and anchor_path(seal).exists():
-            _input_json(anchor_path(seal))
-        if getattr(args, "require_timestamp", False) and timestamp_path(seal).exists():
-            _input_json(timestamp_path(seal))
+        # A run's own companions: never followed through a link, and a FIFO
+        # or other entry there refuses at once (never a blocking read).
+        if args.require_anchor and os.path.lexists(anchor_path(seal)):
+            _input_json(anchor_path(seal), follow=False)
+        if getattr(args, "require_timestamp", False) and os.path.lexists(
+            timestamp_path(seal)
+        ):
+            _input_json(timestamp_path(seal), follow=False)
     if args.authorization:
         statement, sig, _, anchor_file = _paths(Path(args.authorization))
         _input_json(statement)

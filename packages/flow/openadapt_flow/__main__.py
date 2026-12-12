@@ -736,6 +736,7 @@ def _build_and_run_replayer(
     rollback_plan=None,
     fresh_session=None,
     gui_undo_counts: Optional[bool] = None,
+    synthetic_app: bool = False,
     idempotency=None,
 ):
     """Build the shared Replayer configuration and execute one workflow.
@@ -773,6 +774,7 @@ def _build_and_run_replayer(
     # and per-account secret sources. Both default to the serial behavior.
     replayer.readback_pipeline = readback_pipeline
     replayer.secret_env_overrides = dict(secret_env_overrides or {})
+    replayer.synthetic_app = synthetic_app  # the report says the app is synthetic
     if api_steps_off_reason is not None:
         replayer.api_steps = False
         replayer.api_steps_off_reason = api_steps_off_reason
@@ -2883,6 +2885,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     refuse_unadmitted_draft(bundle)
     run_dir = Path(args.run_dir) if args.run_dir else _default_run_dir()
+    args.run_dir = str(run_dir)  # the Seal after the command reads it, as in run
     workflow = Workflow.load(bundle)
     # Replay reloads the bundle: it must still be the intake-admitted bytes,
     # and the authorization `run` built must name them (#1890).
@@ -2938,6 +2941,14 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     if refused is not None:
         return refused
     backend_cfg = _resolve_backend_config(args, cfg, workflow)
+    if getattr(args, "demo_app", False):
+        from openadapt_flow.cli_replay_setup import demo_app_refusal
+
+        refused = demo_app_refusal(
+            args, cfg, backend_cfg, _normalize_kind, api_actuator
+        )
+        if refused is not None:
+            return refused
     refused = _enforce_surface_binding(args, workflow, backend_cfg, operation=operation)
     if refused is not None:
         return refused
@@ -3044,13 +3055,6 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     headed = args.headed or cfg.backend.headed
     url = args.url or cfg.backend.url
     demo_app = bool(getattr(args, "demo_app", False))
-    if demo_app and (
-        url or backend_cfg.browser_cdp_endpoint or backend_cfg.browser_page_url
-    ):
-        raise SystemExit(
-            "--demo-app serves its own app; drop --url, backend.url or the "
-            "attached browser."
-        )
     if args.drift and not demo_app:
         raise SystemExit(
             "--drift only applies to the bundled demo app (--demo-app); "
@@ -3124,6 +3128,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             deployment_surface=backend_cfg.deployment_surface,
             idempotency=getattr(args, "_local_idempotency", None),
             rollback_plan=rollback_plan,
+            synthetic_app=demo_app,  # --demo-app: the bundled synthetic app
             # Never reset the operator's own attached browser: that would
             # sign them out. Only API-only compensations run there.
             fresh_session=(
@@ -4673,8 +4678,8 @@ def _was_rolled_back(run_dir: Path) -> bool:
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     from openadapt_flow import crypto
-    from openadapt_flow.runtime.durable import resume, resume_point
     from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+    from openadapt_flow.runtime.durable.resume import resume, resume_point
 
     run_dir = Path(args.run_dir)
     # Encrypted runs (OPENADAPT_BUNDLE_KEY set) need the key to read the pause;
@@ -4706,14 +4711,13 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             "Start a new run. Nothing was executed."
         )
         return 3
-    # A governed run's resume takes its approver pin only from the deployment
-    # config, everywhere it checks an answer (the run directory and the
-    # environment are never the anchor).
-    _early_manifest = store.read_manifest()
-    args._resume_governed = bool(
-        _early_manifest is not None
-        and _early_manifest.governed_authorization is not None
-    )
+    # A governed run's resume takes its approver pin only from its deployment config.
+    try:  # a repeated key or an invalid field: refused, as resume() refuses it
+        _early = store.read_manifest()
+    except ValueError:
+        print("Resume REFUSED: the durable run manifest can't be read. Nothing ran.")
+        return 3
+    args._resume_governed = bool(getattr(_early, "governed_authorization", None))
     resume_pin = _approver_pin(args, config_only=_run_is_config_pinned(args))
     if pending.category == "item_approval" and pending.status == "pending":
         # The person may have approved while the run was giving up waiting,
@@ -4944,6 +4948,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     # a fresh Replayer here (deployment wiring from --config) and hand it to the
     # durable resume entrypoint, which re-binds params from the run manifest.
     from openadapt_flow.backends.factory import _normalize_kind, build_backend
+    from openadapt_flow.offline_seal import ManifestUnreadable
     from openadapt_flow.report import render_run_report
     from openadapt_flow.runtime.durable.approval import ResumeRefused
 
@@ -5092,10 +5097,10 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                 close = getattr(backend, "close", None)
                 if callable(close):
                     close()
-    except ResumeRefused as refused:
+    except (ResumeRefused, ManifestUnreadable) as refused:
         # P0-5: the library REFUSED the resume (no valid approval, an expired
-        # pause, a changed bundle, or a diverged app state) — never a silent
-        # proceed. Approve first:  openadapt-flow approve <run_dir>
+        # pause, a changed bundle, a diverged app state, or a report or
+        # manifest that can't be read) — never a silent proceed. Approve first:  openadapt-flow approve <run_dir>
         print(f"Resume REFUSED: {refused}")
         return 3
 
@@ -9541,22 +9546,14 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
     seeded_paths: dict[str, Path] = {}
     seeded_store: Optional[tuple[Path, Path]] = None
     if args.seed_mockmed:
-        from openadapt_flow.execute.keys import (
-            fingerprint_of,
-            load_or_create_private_key,
-        )
-        from openadapt_flow.tutorial import seed_demo_reward
+        from openadapt_flow.tutorial import seed_demo_reward_signed
 
-        key = load_or_create_private_key(data_dir)
-        issuer_key_id = "self_signed:" + fingerprint_of(key.public_key())
-        seeded_paths, store_db, store_screen = seed_demo_reward(
-            data_dir, key, issuer_key_id
+        seeded_paths, seeded_store, contract = seed_demo_reward_signed(
+            data_dir, contract
         )
-        seeded_store = (store_db, store_screen)
-        if contract is None:
-            contract = str(seeded_paths["tier2"])
     if contract is None:
         raise SystemExit("serve-reward needs --contract <bundle dir> or --seed-mockmed")
+    # A contract marked as about the bundled synthetic app picks the demo key.
     worker = RewardWorker(contract, data_dir, token=args.token)
     print("openadapt-flow reference reward worker")
     print(f"  http://{args.host}:{args.port}")
@@ -9569,7 +9566,8 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
     )
     print(f"  certificate  {'present' if worker.certificate else 'absent'}")
     print(f"  token        {worker.token}")
-    print("  issuer       self_signed")
+    demo_note = " (demo key: synthetic app contract)" if worker.synthetic_app else ""
+    print(f"  issuer       self_signed{demo_note}")
     print(f"  fingerprint  {worker.fingerprint}")
     print(f"  {REWARD_NOTICE}")
     for label, path in seeded_paths.items():
@@ -10291,9 +10289,9 @@ def main(
     if refusal is not None:
         print(f"REFUSED: {safe_errors.message(refusal)}", file=sys.stderr)
         return 2
-    from openadapt_flow import at_rest
+    from openadapt_flow import at_rest, report_writes
 
-    with _at_rest_cli.no_encrypt_scope(args, _cmd_record):  # this command only
+    with _at_rest_cli.no_encrypt_scope(args, _cmd_record), report_writes.invocation():
         try:
             _unsealed_output_check(args)
         except (at_rest.AtRestRefused, ValueError) as exc:
@@ -10304,15 +10302,12 @@ def main(
             # object is not a CLI flag, path exemption or serialized capability.
             if record_check_proof_source is not None:
                 args._record_check_proof_source = record_check_proof_source
-            code = args.func(args)
-            if getattr(args, "command", None) in ("run", "replay"):
-                # Terminal handlers sign receipts. Keep the old Seal here for one release.
-                from openadapt_flow.receipt_record import after_run_notes
+            from openadapt_flow.receipt_record import post_command_notes
 
-                run_dir = getattr(args, "run_dir", None)
-                folder = Path(run_dir) if run_dir else None
-                for note in after_run_notes(folder, include_receipt=False):
-                    print(note, file=sys.stderr)
+            code = args.func(args)
+            # Terminal handlers sign receipts. Keep the old Seal here for one release.
+            for note in post_command_notes(args):
+                print(note, file=sys.stderr)
             return code
         except (sealed_set.SealedSetError, at_rest.AtRestRefused) as exc:
             # A sealed bundle or encrypted recording that is missing its key,

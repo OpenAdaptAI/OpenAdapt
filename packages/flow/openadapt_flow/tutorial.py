@@ -545,13 +545,17 @@ def run_tutorial_workflow(
     backend, close = PlaywrightBackend.launch(entry_url, headless=not headed)
     try:
         replayer_type = _presentation_replayer_type(Replayer, delay)
-        return replayer_type(
+        replayer = replayer_type(
             backend,
             effect_verifier=verifier,
             governed_authorization=authorization,
             durable=True,
             require_settled=True,
-        ).run(
+        )
+        # MockMed is synthetic: the report says so (``synthetic_app``) from its
+        # first write, so only the demo key ever signs it, receipts on or off.
+        replayer.synthetic_app = True
+        return replayer.run(
             workflow.model_copy(deep=True),
             params=replay_params,
             bundle_dir=bundle_dir,
@@ -735,7 +739,9 @@ def _run_tutorial_stages(
     from openadapt_flow.receipt_record import receipt_after_run
 
     # The signed receipt, for any outcome; the run summary below is separate.
-    receipt_after_run(run_dir)
+    # The report says MockMed is synthetic, so the demo key signs it; only the
+    # report this tutorial ran, never one put in its place meanwhile.
+    receipt_after_run(run_dir, expected_report=report)
 
     if emit_receipt:
         # One rail, one rule: the shareable artifact is the SUCCESS rail, and
@@ -987,3 +993,32 @@ def seed_demo_reward(
     paths = seed_mockmed(data_dir, key, issuer_key_id)
     store = Path(data_dir) / "mockmed"
     return paths, store / "records.db", store / "screen.json"
+
+
+def seed_demo_reward_signed(
+    data_dir: Path, contract: Optional[str]
+) -> tuple[dict[str, Path], tuple[Path, Path], str]:
+    """Seed the demo reward bundles, signed with the demo key.
+
+    The seeded contracts are about the bundled synthetic app, so the demo key
+    signs them, never the worker's own key, and each carries the synthetic-app
+    marker so a worker that loads it later signs with the demo key too.
+    Returns (bundles, (db, screen), contract); ``contract`` defaults to the
+    tier-2 bundle.
+    """
+
+    from openadapt_flow.execute.keys import (
+        DEMO_KEY_DIR,
+        fingerprint_of,
+        key_dir,
+        load_or_create_private_key,
+    )
+
+    demo_signer = load_or_create_private_key(
+        Path(data_dir) / DEMO_KEY_DIR,
+        demo=True,
+        extra_key_dirs=(key_dir(Path(data_dir)),),
+    )
+    issuer = "self_signed:" + fingerprint_of(demo_signer.public_key())
+    paths, store_db, store_screen = seed_demo_reward(data_dir, demo_signer, issuer)
+    return paths, (store_db, store_screen), contract or str(paths["tier2"])

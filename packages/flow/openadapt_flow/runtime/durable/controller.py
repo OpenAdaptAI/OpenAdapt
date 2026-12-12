@@ -499,6 +499,7 @@ class DurableRun:
         remote_delivery_run_id: Optional[str] = None,
         managed_dispatch_binding_sha256: Optional[str] = None,
         screenshots_may_leave_box: bool = False,
+        synthetic_app: bool = False,
         model_calls: int = 0,
         external_network_calls: Literal["none", "observed", "unknown"] = "unknown",
         resume_existing: bool = False,
@@ -548,6 +549,7 @@ class DurableRun:
             remote_delivery_run_id=remote_delivery_run_id,
             managed_dispatch_binding_sha256=managed_dispatch_binding_sha256,
             screenshots_may_leave_box=screenshots_may_leave_box,
+            synthetic_app=synthetic_app,
             model_calls=model_calls,
             external_network_calls=external_network_calls,
             save_healed_to=(str(save_healed_to) if save_healed_to else None),
@@ -1387,18 +1389,22 @@ class DurableRun:
         self._active_pause_digest = self.store.model_digest(None)
         self._sync_authority()
 
-    def complete(self) -> None:
-        """Consume only the exact pause that this successful leg admitted."""
+    def complete(self, run_dir: Optional[Path] = None) -> None:
+        """Consume only the exact pause that this successful leg admitted:
+        in ``run_dir`` when given (the physical run a receipt lock pinned,
+        :meth:`CheckpointStore.bound_to`), never in a directory put at the
+        run's name meanwhile."""
 
-        current = self.store.read_pending()
+        store = self.store if run_dir is None else self.store.bound_to(run_dir)
+        current = store.read_pending()
         if current is None:
-            if self._active_pause_digest != self.store.model_digest(None):
+            if self._active_pause_digest != store.model_digest(None):
                 raise StateDiverged(
                     "the durable pause disappeared before terminal commit"
                 )
             return
-        self.store.cas_pending(self._active_pause_digest, None)
-        self._active_pause_digest = self.store.model_digest(None)
+        store.cas_pending(self._active_pause_digest, None)
+        self._active_pause_digest = store.model_digest(None)
 
 
 def resumed_step_results(

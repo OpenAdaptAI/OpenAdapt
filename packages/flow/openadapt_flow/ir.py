@@ -23,9 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import secrets
 import sys
 from datetime import datetime, timezone
 from enum import Enum
@@ -6619,6 +6617,10 @@ class RunReport(BaseModel):
         exclude_if=lambda value: value is None,
         description="The admitted variant the router chose for this run.",
     )
+    # A run on a bundled synthetic app (tutorial, ``replay --demo-app``): only the
+    # demo key signs it. Strict, as is_synthetic_run_report reads it ("true" refuses).
+    # Present only when true, so every other report serializes as before.
+    synthetic_app: bool = Field(default=False, strict=True)
     # Session tokens and credentials removed when the report was written
     # (openadapt_flow.report_redaction). Present only when something was
     # redacted, so every other report serializes exactly as before.
@@ -6758,42 +6760,12 @@ class RunReport(BaseModel):
         filename: str = "report.json",
     ) -> Path:
         run = Path(run_dir)
-        run.mkdir(parents=True, exist_ok=True)
         if Path(filename).name != filename:
             raise ValueError("report filename must be one local file name")
         path = run / filename
-        payload = self.report_bytes()
-        from openadapt_flow import sealed_set as _sealed
+        from openadapt_flow.receipt_record import save_report_bytes
 
-        if _sealed.is_sealed_path(path):
-            # The run of a sealed bundle: the report is encrypted in memory.
-            _sealed.write_bytes(path, payload)
-            return path
-        temporary = run / (f".{filename}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
-        descriptor = os.open(
-            temporary,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            0o600,
-        )
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-            try:
-                directory = os.open(run, os.O_RDONLY)
-            except OSError:
-                directory = None
-            if directory is not None:
-                try:
-                    os.fsync(directory)
-                except OSError:
-                    pass
-                finally:
-                    os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+        save_report_bytes(run, path, self.report_bytes())  # under the run's lock
         return path
 
 

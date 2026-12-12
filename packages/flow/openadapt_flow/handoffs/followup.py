@@ -66,9 +66,10 @@ def _is_file(path: Path) -> bool:
 
 
 def _read(path: Path) -> str:
-    from openadapt_flow import sealed_set
+    # Never blocking on a FIFO, nor read through a link, in plaintext.
+    from openadapt_flow.offline_seal import read_run_file
 
-    return sealed_set.read_text(path)
+    return read_run_file(path).decode("utf-8")
 
 
 def _unlink(path: Path) -> None:
@@ -283,9 +284,11 @@ def _sign_updates_locked(
             f" ({existing.detail})" if existing is not None and existing.detail else ""
         )
         raise ValueError(f"the run's receipt does not verify: {reason}{detail}")
-    from openadapt_flow import sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
 
-    raw_report = sealed_set.read_bytes(run_dir / "report.json")
+    raw_report = report_bytes_or_refuse(run_dir)  # never blocking on a FIFO
+    if raw_report is None:
+        raise ValueError("the run has no report.json")
     statement = r.loads_strict(base64.b64decode(original["payload"]))
     subjects = {
         x["name"]: x["digest"]["sha256"] for x in statement.get("subject") or []

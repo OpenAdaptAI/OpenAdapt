@@ -8,7 +8,7 @@ here; see :mod:`openadapt_flow.receipt` for the same allow-list discipline.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictStr
 
@@ -94,6 +94,12 @@ class SelfSignedSealV1(_Strict):
     issuer: Literal["self_signed"] = "self_signed"
     issuer_key_fingerprint: StrictStr = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     signature: StrictStr = Field(pattern=r"^ed25519:[0-9a-f]{128}$")
+    #: The same key's signature over its role (demo or not) for this
+    #: execution and receipt; ``signature`` stays over the receipt alone.
+    #: A seal without one predates role binding and is never served.
+    role_signature: Optional[StrictStr] = Field(
+        default=None, pattern=r"^ed25519:[0-9a-f]{128}$"
+    )
     production_seal: Literal[False] = False
     verify_host: Literal["local"] = "local"
     meter_usd: StrictFloat = Field(ge=0.0, le=0.0)

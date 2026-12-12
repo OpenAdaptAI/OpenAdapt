@@ -1407,6 +1407,9 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(tmp_path / "seal"))
     # The device key goes to a file here, never to the OS keychain.
     monkeypatch.setenv("OPENADAPT_FLOW_KEY_STORE", "file")
+    # As a user runs it: no trust root, so the run gate asks for no local
+    # qualification certificate (conftest's empty trust dir would).
+    monkeypatch.delenv("OPENADAPT_TRUST_DIR", raising=False)
     root = tmp_path / "openadapt-quickstart"
     stream = io.StringIO()
     outcome = run_quickstart(
@@ -1430,7 +1433,13 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     assert restart.after[0].ledger_outcome == "VERIFIED"
     assert f"{runs} of {runs} {checked_word()}" in output
     from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home
+    from openadapt_flow.receipt_record import verify_run_receipt
+    from openadapt_types.receipt import RoleKey
 
+    demo_key = demo_signer_for(seal_home()).registry_entry()
+    demo = demo_key["key_id"]
+    pinned = [RoleKey(demo, demo_key["public_key"], "demo")]
     notes = []
     for index in range(1, runs + 1):
         run_dir = root / f"run-{index}"
@@ -1440,7 +1449,13 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
         assert report["params"]["note"] in output
         notes.append(report["params"]["note"].encode("utf-8"))
         assert sealed_set.is_sealed(run_dir)
-        assert (run_dir / "seal.json").is_file()
+        # MockMed is synthetic: the demo key signs the receipt, no machine Seal.
+        envelope = json.loads(sealed_set.read_bytes(run_dir / "receipt.json"))
+        assert [s["keyid"] for s in envelope["signatures"]] == [demo]
+        # The signature verifies under the pinned demo key, over this report.
+        verdict = verify_run_receipt(run_dir, pinned)
+        assert verdict.ok and verdict.demo, (run_dir, verdict)
+        assert not (run_dir / "seal.json").exists()
     checkpoints = root / "run-1" / "checkpoints"
     assert list(checkpoints.glob("*.enc"))
     assert not list(checkpoints.glob("*.json"))
@@ -1479,7 +1494,8 @@ def test_the_seal_page_is_run_ones(tmp_path, monkeypatch):
     """Runs finish in any order; the page the finale opens is the first run's."""
 
     from openadapt import seal_view
-    from openadapt.quickstart.engine import FlowEngine
+    from openadapt.quickstart import engine
+    from openadapt.quickstart.engine import FlowEngine, SealFacts
 
     written = []
     monkeypatch.setattr(seal_view, "bundle_graph", lambda bundle: {"nodes": []})
@@ -1494,8 +1510,18 @@ def test_the_seal_page_is_run_ones(tmp_path, monkeypatch):
     runs = [_run(tmp_path, index) for index in (3, 2, 1, 5, 4)]
     for run in runs:
         run.run_dir.mkdir(parents=True)
-        (run.run_dir / "seal.json").write_text("{}")
-    pages = FlowEngine(tmp_path, visible=False).seal_pages(runs)
+    # The page is one of the runs seal() counted, here all five.
+    monkeypatch.setattr(
+        engine,
+        "seal_runs",
+        lambda runs, **_kw: SealFacts(
+            "k", len(runs), verified_runs=tuple(run.run_dir for run in runs)
+        ),
+    )
+    monkeypatch.setattr(engine, "demo_key_registry", lambda: {})
+    quickstart = FlowEngine(tmp_path, visible=False)
+    assert quickstart.seal(runs) is not None
+    pages = quickstart.seal_pages(runs)
     assert pages.verified == tmp_path / "run-1" / "seal.html"
     assert written == [("run-1", "Run 1 of 5")]
 

@@ -230,14 +230,17 @@ def local_keys(home: Optional[Path] = None) -> list[dict[str, str]]:
     return [public_key_entry(home or seal_home())]
 
 
-def receipt_registry(keys: Any, *, own: bool = False) -> Optional[dict[str, Any]]:
+def receipt_registry(
+    keys: Any, *, own: bool = False, demo: Optional[Mapping[str, Any]] = None
+) -> Optional[dict[str, Any]]:
     """The keys as an ``openadapt.receipt-keys/v1`` registry for the receipt check.
 
     A registry that already names roles is used as it is. An older Seal key
     registry names no role. Only this computer's own key (``own``) becomes
     ``this_computer``; for any other older registry there is no role to give,
     so the receipt isn't checked against it (None), never labelled as this
-    computer's (trust-label class).
+    computer's (trust-label class). ``demo`` (with ``own``) is this computer's
+    demo key, added with the role ``demo`` for a run on a synthetic app.
     """
 
     if isinstance(keys, Mapping) and keys.get("schema") == "openadapt.receipt-keys/v1":
@@ -258,6 +261,8 @@ def receipt_registry(keys: Any, *, own: bool = False) -> Optional[dict[str, Any]
         if item["status"] == "revoked":
             item["revoked_at"] = entry.get("revoked_at")
         out.append(item)
+    if demo is not None:
+        out.append({**dict(demo), "role": "demo", "status": "active"})
     return {"schema": "openadapt.receipt-keys/v1", "keys": out}
 
 
@@ -270,6 +275,7 @@ def page_data(
     host: Optional[Mapping[str, Any]] = None,
     commands: Optional[str] = None,
     own_keys: bool = False,
+    demo_key: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """What the viewer reads: the run's files exactly as they are on disk."""
 
@@ -292,7 +298,7 @@ def page_data(
         # The receipt (record/run/v1), checked first; seal.json is the older format.
         "receipt_text": receipt,
         "receipt_anchor_text": _text(run_dir / "receipt.anchor.json"),
-        "receipt_keys": receipt_registry(keys, own=own_keys),
+        "receipt_keys": receipt_registry(keys, own=own_keys, demo=demo_key),
         "program": {"spec": dict(program)},
         "about": dict(about or {}),
         "host": {"files": present, **dict(host or {})},
@@ -323,6 +329,7 @@ def write_seal_page(
     host: Optional[Mapping[str, Any]] = None,
     commands: Optional[str] = None,
     out: Optional[Path] = None,
+    synthetic: bool = False,
 ) -> Path:
     """Write ``run_dir/seal.html`` (or ``out``) and return its path.
 
@@ -330,6 +337,8 @@ def write_seal_page(
     key, which is the key the quickstart and local runs sign with. ``program``
     is the run's program graph when the caller has it (:func:`bundle_graph`);
     otherwise it is found from ``bundle_dir`` or next to the run.
+    ``synthetic``: the run was on a synthetic app, so its receipt carries this
+    computer's demo key; with the default keys the page pins it as ``demo``.
     """
 
     run_dir = Path(run_dir)
@@ -345,8 +354,19 @@ def write_seal_page(
     except (OSError, ValueError) as exc:
         raise SealViewError(f"{report_path} can't be read") from exc
     own_keys = keys is None
+    demo_key = None
     if keys is None:
-        keys = local_keys()
+        if synthetic:
+            try:
+                from openadapt_flow.offline_seal import demo_signer_for, seal_home
+            except ImportError:  # an older openadapt-flow: no demo key to pin
+                pass
+            else:
+                demo_key = demo_signer_for(seal_home()).registry_entry()
+        # A demo receipt is checked against the demo key alone: this
+        # computer's Seal key never signs it, so it is not opened for it,
+        # even when an older openadapt-flow has no demo key to pin.
+        keys = [] if synthetic else local_keys()
         # A page forwarded to someone else stays a local check, not third-party proof.
         host = {
             "trustWords": "checked against this computer's signing key",
@@ -363,6 +383,7 @@ def write_seal_page(
         host=dict(host or {}),
         commands=commands,
         own_keys=own_keys,
+        demo_key=demo_key,
     )
     target = Path(out) if out else run_dir / PAGE_NAME
     _note_plaintext_page(run_dir, target)

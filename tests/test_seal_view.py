@@ -136,6 +136,27 @@ def test_a_page_checked_against_this_computers_key_says_so(runs, monkeypatch):
     assert data["host"]["trustWords"] == "checked against this computer's signing key"
 
 
+def test_a_synthetic_page_on_an_older_flow_never_opens_this_computers_key(
+    runs, monkeypatch
+):
+    # Flow 4.2.0 has no demo_signer_for: the page pins nothing rather than
+    # trusting this computer's Seal key for a demo receipt.
+    from openadapt_flow import offline_seal
+
+    monkeypatch.delattr(offline_seal, "demo_signer_for", raising=False)
+
+    def local_keys(home=None):
+        raise AssertionError("opened this computer's Seal key")
+
+    monkeypatch.setattr(seal_view, "local_keys", local_keys)
+    data = _data(
+        write_seal_page(
+            runs / "run-1", program=PROGRAM, about={"app": "MockMed"}, synthetic=True
+        )
+    )
+    assert data["keys"] == []
+
+
 def test_witness_files_are_embedded_only_when_the_run_has_them(runs):
     (runs / "run-1" / "seal.anchor.json").write_text("{}", encoding="utf-8")
     data = _data(_page(runs / "run-1"))
@@ -588,7 +609,17 @@ def _with_receipt(run_dir: Path, home: Path) -> dict:
     from openadapt_flow.offline_seal import public_key_entry, signer_for
     from openadapt_flow.receipt_record import write_receipt_record
 
-    write_receipt_record(run_dir, signer=signer_for(home), home=home)
+    # The fixture's legacy Seal is another key's, which a receipt writer now
+    # refuses to sign beside; set it aside, as a run an older version wrote
+    # its receipt into, so the page still shows the two apart.
+    seal = run_dir / "seal.json"
+    legacy = seal.read_bytes() if seal.exists() else None
+    seal.unlink(missing_ok=True)
+    try:
+        write_receipt_record(run_dir, signer=signer_for(home), home=home)
+    finally:
+        if legacy is not None:
+            seal.write_bytes(legacy)
     entry = public_key_entry(home)
     return {
         "schema": "openadapt.receipt-keys/v1",

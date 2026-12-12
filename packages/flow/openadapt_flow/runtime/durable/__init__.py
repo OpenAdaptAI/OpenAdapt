@@ -445,8 +445,14 @@ def __getattr__(name: str) -> Any:
         ).control_frames_hash
         return control_frames_hash
     if name == "resume":
-        resume = import_module("openadapt_flow.runtime.durable.resume").resume
-        return resume
+        function = import_module("openadapt_flow.runtime.durable.resume").resume
+        try:
+            # Loading the submodule bound it here: callable as resume(), and
+            # still the module with its own names.
+            return resume
+        except NameError:  # nothing bound it here (it was already loaded)
+            resume = function
+            return resume
     if name == "resume_point":
         resume_point = import_module(
             "openadapt_flow.runtime.durable.resume"

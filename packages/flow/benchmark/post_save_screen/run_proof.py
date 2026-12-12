@@ -148,13 +148,17 @@ def main() -> int:
         backend, close = PlaywrightBackend.launch(entry, headless=True)
         verifier.bind_backend(backend)
         try:
-            report = Replayer(
+            replayer = Replayer(
                 backend,
                 effect_verifier=verifier,
                 governed_authorization=authorization,
                 durable=True,
                 require_settled=True,
-            ).run(
+            )
+            # The benchmark app is synthetic: its report says so from the first
+            # write, so only the demo key signs it, never the Seal key.
+            replayer.synthetic_app = True
+            report = replayer.run(
                 workflow.model_copy(deep=True),
                 params=None,
                 bundle_dir=bundle,
@@ -170,7 +174,8 @@ def main() -> int:
             getattr(report, "success", None),
             getattr(report, "halt_reason", None),
         )
-        write_receipt_record(run_dir)
+        # The benchmark app is synthetic: the demo key signs, not the Seal key.
+        write_receipt_record(run_dir, synthetic=True)
         summary = _receipt_summary(run_dir)
         print(json.dumps(summary, indent=2))
         (out / f"summary-{args.fault}-{args.profile}.json").write_text(

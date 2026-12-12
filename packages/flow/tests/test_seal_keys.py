@@ -302,6 +302,18 @@ def fake_keyring(monkeypatch):
     return store
 
 
+def _assert_machine_bound_only(home, signer) -> None:
+    """No key of the runner's own, only the configured key's machine role."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from openadapt_flow.execute.keys import _key_record_name
+
+    public = Ed25519PublicKey.from_public_bytes(signer.public_raw())
+    record = home / "keys" / _key_record_name(public)
+    assert sorted(os.listdir(home / "keys")) == [record.name]
+    assert json.loads(record.read_text())["demo"] is False
+
+
 def test_keychain_key_signs_and_verifies(tmp_path, monkeypatch, fake_keyring):
     signer = create_key("keychain:site-a")
     assert (seal_keys.KEYCHAIN_SERVICE, "site-a") in fake_keyring
@@ -315,7 +327,7 @@ def test_keychain_key_signs_and_verifies(tmp_path, monkeypatch, fake_keyring):
     registry = tmp_path / "keys.json"
     registry.write_text(json.dumps([signer.registry_entry()]))
     assert verify_run(run, load_registry(registry)).ok
-    assert not (home / "keys").exists()
+    _assert_machine_bound_only(home, signer)
 
 
 def test_missing_keychain_item_fails_closed(tmp_path, monkeypatch, fake_keyring):
@@ -445,7 +457,7 @@ def test_pkcs11_key_signs_on_the_token(tmp_path, monkeypatch):
     registry = tmp_path / "keys.json"
     registry.write_text(json.dumps([signer.registry_entry()]))
     assert verify_run(run, load_registry(registry)).key_id == seal.key_id
-    assert not (tmp_path / "home" / "keys").exists()
+    _assert_machine_bound_only(tmp_path / "home", signer)
 
 
 def test_pkcs11_pin_source_env(tmp_path, monkeypatch):

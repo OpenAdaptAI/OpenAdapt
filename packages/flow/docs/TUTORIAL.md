@@ -120,6 +120,11 @@ free-form halt reason. It carries the bundle digest, so anyone can run the same
 public tutorial and compare. The complete field set is in
 [`RECEIPTS.md`](RECEIPTS.md).
 
+The tutorial's signed `receipt.json` is signed with the demo key, not this
+computer's Seal key, because MockMed is a synthetic app. A receiver that pins
+this computer's key refuses it, so it can't pass for proof about a real
+system. See [`RECEIPTS.md`](RECEIPTS.md#runs-on-a-synthetic-app-use-the-demo-key).
+
 `openadapt quickstart` compiles its bundled MockMed recording with a fixed
 `reproducible_seed` (see [`phi_at_rest.md`](phi_at_rest.md)) when the installed
 openadapt-flow supports it, so repeated runs of one release produce the same

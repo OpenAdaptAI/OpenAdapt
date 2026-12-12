@@ -808,6 +808,22 @@ def _synthetic_scrub_off():
             os.environ["OPENADAPT_FLOW_SCRUB"] = scrub
 
 
+def _flow_signs_synthetic_with_demo_key() -> bool:
+    """Whether the installed Flow signs a synthetic run's receipt with its
+    demo key (``demo_signer_for`` and ``receipt_after_run(synthetic=...)``)."""
+    import inspect
+
+    try:
+        from openadapt_flow.offline_seal import demo_signer_for  # noqa: F401
+        from openadapt_flow.receipt_record import receipt_after_run
+    except ImportError:
+        return False
+    try:
+        return "synthetic" in inspect.signature(receipt_after_run).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _quickstart_root(out: Optional[Path]) -> Path:
     if out is None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
@@ -1176,6 +1192,7 @@ def quickstart(
             "TutorialError",
             "DurableAuthorityBusy",
             "FixtureError",
+            "ScreenCheckError",  # e.g. a Flow that can't mark its run synthetic
         ):
             raise click.ClickException(
                 f"The quickstart stopped: {error}\nAnything it wrote is in {root}"
@@ -1280,16 +1297,24 @@ def _last_quickstart_root(cwd: Optional[Path] = None) -> Optional[Path]:
 def _quickstart_more(out: Optional[Path], app: str) -> None:
     """``openadapt quickstart --more``: every next step, then exit."""
     from openadapt.quickstart import next_steps
-    from openadapt.quickstart.engine import SealFacts
+    from openadapt.quickstart.engine import DEMO_KEYS_FILE, SealFacts, is_signed_run
     from openadapt.quickstart.story import Outcome
     from openadapt.quickstart.view import more_lines
 
     root = out.expanduser().resolve() if out is not None else _last_quickstart_root()
     if root is None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
-    seal_page = root / "run-1" / "seal.html"
-    sealed = (root / "run-1" / "seal.json").is_file()
-    outcome = Outcome(root=root, seal=SealFacts("", 1) if sealed else None)
+    # Any run folder: run 1 may have retried (run-1-retry) or not been checked.
+    runs = sorted(p for p in root.glob("run-*") if p.is_dir())
+    sealed = any(is_signed_run(p) for p in runs)
+    seal_page = next(
+        (p / "seal.html" for p in runs if (p / "seal.html").is_file()), None
+    )
+    # MockMed runs are demo-signed: the printed verify command names the
+    # demo key registry the quickstart wrote beside them.
+    keys = root / DEMO_KEYS_FILE
+    facts = SealFacts("", 1, keys=keys if keys.is_file() else None)
+    outcome = Outcome(root=root, seal=facts if sealed else None)
     steps = next_steps(
         _hint,
         _shell_quote,
@@ -1299,7 +1324,7 @@ def _quickstart_more(out: Optional[Path], app: str) -> None:
     )(outcome)
     if not root.is_dir():
         click.echo(f"No quickstart folder here yet. Run: {_hint('quickstart')}")
-    for line in more_lines(steps, root, seal_page if seal_page.is_file() else None):
+    for line in more_lines(steps, root, seal_page):
         click.echo(line)
 
 
@@ -1348,7 +1373,20 @@ def _flow_runs_quickstart() -> bool:
 def _engine_tutorial(
     root: Path, announce: bool, headed: bool, break_it: bool, extra: list[str]
 ) -> None:
-    """Run the engine's own tutorial with engine-only flags, as before."""
+    """Run the engine's own tutorial with engine-only flags, as before.
+
+    Refused, before anything runs, on a Flow with no demo key (4.2.0 and
+    earlier): it can't mark the tutorial's run as synthetic, so a later sweep
+    could sign that run with this computer's Seal key.
+    """
+    if not _flow_signs_synthetic_with_demo_key():
+        click.echo(
+            "This tutorial needs a newer openadapt-flow, one that marks a run "
+            "on its synthetic app. Upgrade it (pip install -U openadapt-flow) "
+            "and run this again. Nothing ran.",
+            err=True,
+        )
+        raise click.exceptions.Exit(2)
     if announce:
         click.echo(f"Using output directory: {root}")
     argv = ["tutorial", "--out", str(root), "--name", "local-quickstart"]

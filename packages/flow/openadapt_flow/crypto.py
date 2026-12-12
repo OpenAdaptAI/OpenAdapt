@@ -177,8 +177,8 @@ def is_encrypted(data: bytes) -> bool:
         return True
     try:
         obj = json.loads(data)
-    except (ValueError, TypeError):
-        return False
+    except (ValueError, TypeError, RecursionError):
+        return False  # deeply nested JSON is not a container either
     return isinstance(obj, dict) and obj.get("format") == _MAGIC
 
 

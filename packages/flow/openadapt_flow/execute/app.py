@@ -61,6 +61,9 @@ def create_app(
             "service": "openadapt-execute-ref",
             "issuer": "self_signed",
             "issuer_key_fingerprint": store.fingerprint,
+            # Results about the bundled synthetic demo app are signed with
+            # this key instead. Pin issuer_key_fingerprint, not this one.
+            "demo_key_fingerprint": store.demo_fingerprint,
             "production_seal": False,
         }
 
@@ -91,11 +94,10 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         _require_bearer(store, authorization)
-        receipt = store.get_receipt(execution_id)
-        body = receipt.model_dump(mode="json")
+        body, fingerprint, demo = store.sealed_receipt(execution_id)
         return JSONResponse(
             content=body,
-            headers=_issuer_headers(store),
+            headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),
         )
 
     @app.get("/seals/{seal_id}", response_model=None)
@@ -106,7 +108,9 @@ def create_app(
     ) -> Response:
         # Local analog of a public verify page: the seal has no PHI.
         del authorization
-        seal = store.get_seal(seal_id)
+        # The stored seal's own issuer, never the key this worker holds now.
+        seal, demo = store.get_seal_with_demo(seal_id)
+        fingerprint = seal.issuer_key_fingerprint
         accept = request.headers.get("accept", "")
         want_json = request.query_params.get("format") == "json" or (
             _JSON in accept and "text/html" not in accept
@@ -114,9 +118,12 @@ def create_app(
         if want_json:
             return JSONResponse(
                 content=seal.model_dump(mode="json"),
-                headers=_issuer_headers(store),
+                headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),
             )
-        return HTMLResponse(_render_seal_html(seal), headers=_issuer_headers(store))
+        return HTMLResponse(
+            _render_seal_html(seal, demo=demo),
+            headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),
+        )
 
     @app.post("/mcp", response_model=None)
     async def mcp_endpoint(
@@ -200,12 +207,20 @@ def _require_bearer(store: ExecuteService, authorization: Optional[str]) -> None
         raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
-def _issuer_headers(store: ExecuteService) -> dict[str, str]:
-    return {
+def _issuer_headers(
+    store: ExecuteService, *, demo: bool = False, fingerprint: Optional[str] = None
+) -> dict[str, str]:
+    """``fingerprint``: the stored seal's own issuer, when there is one."""
+    if fingerprint is None:
+        fingerprint = store.demo_fingerprint if demo else store.fingerprint
+    headers = {
         "X-OpenAdapt-Issuer": "self_signed",
-        "X-OpenAdapt-Issuer-Fingerprint": store.fingerprint,
+        "X-OpenAdapt-Issuer-Fingerprint": fingerprint,
         "X-OpenAdapt-Production-Seal": "false",
     }
+    if demo:
+        headers["X-OpenAdapt-Demo"] = "synthetic-demo-app"
+    return headers
 
 
 async def _json_object(request: Request) -> dict[str, Any]:
@@ -257,7 +272,7 @@ def _handle_mcp(
         name = params.get("name")
         arguments = params.get("arguments") or {}
         try:
-            text = _call_mcp_tool(store, str(name), arguments)
+            text, meta = _call_mcp_tool(store, str(name), arguments)
         except ExecuteServiceError as exc:
             return {
                 "jsonrpc": "2.0",
@@ -267,11 +282,10 @@ def _handle_mcp(
                     "isError": True,
                 },
             }
-        return {
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "result": {"content": [{"type": "text", "text": text}]},
-        }
+        result: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+        if meta is not None:
+            result["_meta"] = meta
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     return {
         "jsonrpc": "2.0",
         "id": rpc_id,
@@ -312,20 +326,26 @@ def _mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
-def _call_mcp_tool(store: ExecuteService, name: str, arguments: dict[str, Any]) -> str:
+def _call_mcp_tool(
+    store: ExecuteService, name: str, arguments: dict[str, Any]
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """The tool's text result and its ``_meta``, where it has one."""
     if name == "create_execution":
         accepted = store.create_execution(arguments)
-        return json.dumps(accepted.model_dump(mode="json"))
+        return json.dumps(accepted.model_dump(mode="json")), None
     if name == "get_execution":
         status = store.get_status(str(arguments.get("execution_id") or ""))
-        return json.dumps(status.model_dump(mode="json"))
+        return json.dumps(status.model_dump(mode="json")), None
     if name == "get_execution_receipt":
-        receipt = store.get_receipt(str(arguments.get("execution_id") or ""))
-        return json.dumps(receipt.model_dump(mode="json"))
+        # As stored and bound to its seal, exactly like the HTTP endpoint,
+        # with the seal's verified issuer and role the HTTP headers carry.
+        execution_id = str(arguments.get("execution_id") or "")
+        body, fingerprint, demo = store.sealed_receipt(execution_id)
+        return json.dumps(body), {"issuer_key_fingerprint": fingerprint, "demo": demo}
     raise ExecuteServiceError(404, "unknown_tool", f"no MCP tool named {name!r}")
 
 
-def _render_seal_html(seal: SelfSignedSealV1) -> str:
+def _render_seal_html(seal: SelfSignedSealV1, *, demo: bool = False) -> str:
     receipt = seal.receipt
     outcome = html.escape(str(receipt.get("outcome", "")))
     receipt_id = html.escape(str(receipt.get("receipt_id", "")))
@@ -333,6 +353,12 @@ def _render_seal_html(seal: SelfSignedSealV1) -> str:
     digest = html.escape(str(receipt.get("workflow_digest", "")))
     fingerprint = html.escape(seal.issuer_key_fingerprint)
     notice = html.escape(seal.notice)
+    demo_banner = (
+        '\n  <div class="banner"><strong>Demo key.</strong> This run was on the '
+        "bundled synthetic demo app. It proves nothing about a real system.</div>"
+        if demo
+        else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -349,7 +375,7 @@ def _render_seal_html(seal: SelfSignedSealV1) -> str:
 <body>
   <div class="banner">
     <strong>Self-signed.</strong> This is not an OpenAdapt production Seal.
-  </div>
+  </div>{demo_banner}
   <h1>Local Execute receipt</h1>
   <p>{notice}</p>
   <dl>

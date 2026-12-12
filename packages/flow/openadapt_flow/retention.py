@@ -154,6 +154,19 @@ def _tree(root: Path) -> dict[str, os.stat_result]:
     return files
 
 
+def _has_header(root: Path) -> bool:
+    """Whether ``root`` holds a sealed-set header (a regular file, never
+    followed), looked at alone: the whole tree is inventoried only once the
+    set is opened, which recovers a write cut off in it (a hard-linked spare
+    :func:`_tree` would refuse)."""
+    try:
+        return stat.S_ISREG((root / sealed_set.HEADER).lstat().st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RetentionError("source_unreadable") from exc
+
+
 def _snapshot(root: Path, relative: str, prior: os.stat_result) -> RetentionTarget:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -206,17 +219,20 @@ def plan_retention(
     current = now.astimezone(timezone.utc)
     root = _root(run_dir)
     source_info = root.stat()
-    disk = _tree(root)
-    if sealed_set.HEADER not in disk:
+    if not _has_header(root):
         raise RetentionError("encrypted_run_required")
-    header = _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER])
     try:
         if sealed_set.read_header(root).get("version") == sealed_set.ENVELOPE_VERSION:
             # A version 3 set opens with a recipient key this computer holds;
             # the passphrase given here plays no part, so a successful open
             # would prove nothing about it. Refuse rather than accept any key.
             raise RetentionError("explicit_key_does_not_open_version_3_run")
+        # Opened first: a write cut off in the run is recovered (under its
+        # mutation lock, reentrant for a preparation that holds it) before
+        # the inventory is taken, so the dry run and preparation agree.
         opened = sealed_set.SealedSet.open(root, key, expect="run")
+        disk = _tree(root)
+        header = _snapshot(root, sealed_set.HEADER, disk[sealed_set.HEADER])
         authenticated = sealed_set._open_index(root, opened._header, opened._key)
         # A live run may reconcile external checkpoints and locks. Retention
         # requires the finalized authenticated inventory, not that mutable view.

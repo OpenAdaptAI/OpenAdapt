@@ -113,6 +113,12 @@ def test_tutorial_then_demo_app_replay_verifies_effects_in_empty_home(
     empty_home = tmp_path / "empty-home"
     empty_home.mkdir()
     monkeypatch.setenv("HOME", str(empty_home))
+    for name in (
+        "OPENADAPT_SEAL_HOME",
+        "OPENADAPT_SEAL_KEY",
+        "OPENADAPT_SEAL_KEY_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
     tut_dir = tmp_path / "tut"
     assert cli_main(["tutorial", "--out", str(tut_dir)]) == 0
@@ -142,3 +148,24 @@ def test_tutorial_then_demo_app_replay_verifies_effects_in_empty_home(
     assert step_005.effect_verified is True
     assert len(step_005.effect_evidence) == 2
     assert all(ev.final_verdict == "confirmed" for ev in step_005.effect_evidence)
+
+    # Both runs were on MockMed, a synthetic app: the demo key signed their
+    # receipts, never this computer's Seal key, so a receiver that pins this
+    # computer refuses them.
+    import json
+
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home, signer_for
+    from openadapt_flow.receipt_record import local_registry, verify_run_receipt
+
+    home = seal_home()
+    demo, seal = demo_signer_for(home), signer_for(home)
+    assert demo.key_id != seal.key_id
+    for run in (tut_dir / "run", run_dir):
+        # The report itself says so, encrypted at rest or not: no file beside it.
+        report_json = json.loads(sealed_set.read_bytes(run / "report.json"))
+        assert report_json["synthetic_app"] is True, run
+        assert not (run / ".synthetic_app").exists(), run
+        envelope = json.loads(sealed_set.read_text(run / "receipt.json"))
+        assert [s["keyid"] for s in envelope["signatures"]] == [demo.key_id], run
+        checked = verify_run_receipt(run, local_registry(home))
+        assert not checked.ok and checked.reason == "unknown_signer", run

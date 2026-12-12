@@ -14,6 +14,10 @@ check, the check's strength and what it didn't check. Signing isn't grading:
 a stopped run gets a receipt, and its outcome is copied, never upgraded.
 
 The schema, verifier and vectors live in :mod:`openadapt_types.receipt`.
+
+The run folder's lock and in-run writes live in ``_receipt_run_dir``, the
+statement's lines in ``_receipt_statement``, and a resumed run's settlement in
+``_receipt_settlement``; every name is re-exported here.
 """
 
 from __future__ import annotations
@@ -22,40 +26,91 @@ import base64
 import hashlib
 import json
 import os
-import re
-import tempfile
-from collections import Counter
+import stat
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
-
-from openadapt_flow.verdict import (
-    Obligations,
-    Result,
-    Settlement,
-    Status,
-    Subject,
-    settle,
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Mapping,
+    Optional,
+    Sequence,
 )
-from openadapt_flow.verdict_sites import verdict_site
 
 if TYPE_CHECKING:
     from openadapt_types.receipt import ReceiptVerification, RoleKey
 
     from openadapt_flow.ir import RunReport
+    from openadapt_flow.runtime.durable.checkpoint import RunManifest
     from openadapt_flow.seal_keys import SealSigner
+
+from openadapt_flow import _receipt_run_dir, _receipt_statement
+from openadapt_flow._receipt_run_dir import (
+    _HELD,
+    LOCK_FILE,
+    ReceiptRecordError,
+    _check_pinned,
+    _classify_pinned,
+    _forget_inherited_holds,
+    _held,
+    _held_at,
+    _pin_directory,
+    _pin_once,
+    _reentered,
+    _run_identity,
+    _sealed_pins,
+    _spelling,
+    _take_receipt_lock,
+    held_directory,
+    held_sealed,
+    publish_file,
+    read_in_run,
+    read_in_run_with_stat,
+    receipt_lock,
+    rename_in_run,
+    save_report_bytes,
+    unlink_in_run,
+)
+from openadapt_flow._receipt_settlement import (
+    SETTLEMENT_BARRIER,
+    TERMINAL_CANDIDATE,
+    _barrier,
+    _check_settlement,
+    _on_disk,
+    _regular_on_disk,
+    _require_attempt,
+    _run_entry,
+    _sha256_tag,
+    correct_resumed_report,
+    promote_report,
+    publish_resumed_report,
+    rebind_settlement,
+    require_candidate,
+    settle_resumed_report,
+    settled_pause,
+)
+from openadapt_flow._receipt_statement import (
+    _EVIDENCE_CHECK,
+    _EVIDENCE_GLOBS,
+    _SHA256,
+    _approval,
+    _evidence_scope,
+    _line,
+    _occurrences,
+    _saves_from_results,
+    _screen_read_every_field,
+    _tally_lines,
+    _verified_verdict,
+    _write_lines,
+    build_statement,
+    evidence_lines,
+    readback_block,
+)
 
 RECEIPT_FILE = "receipt.json"
 PRIVATE_FILE = "receipt.private.json"
 CARD_FILE = "receipt.card.json"
 ENV_MODE = "OPENADAPT_RECEIPT"
-_SHA256 = re.compile(r"[a-f0-9]{64}")
-
-
-class ReceiptRecordError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
-        super().__init__(f"{code}: {detail}" if detail else code)
-        self.code = code
 
 
 def mode_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -64,591 +119,12 @@ def mode_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return env.get(ENV_MODE, "on").strip().lower() not in ("0", "off", "false", "no")
 
 
-def _occurrences(hashes: Sequence[Any]) -> list[Subject]:
-    """One subject per contract hash, numbered per hash, so two effects with
-    the same contract are two obligations."""
-
-    seen: Counter[Any] = Counter()
-    out = []
-    for h in hashes:
-        seen[h] += 1
-        out.append(Subject(surface="effect", key=f"{h}#{seen[h]}"))
-    return out
-
-
-@verdict_site("receipt_record.line", classes="C1 C3")
-def _line(
-    index: int, result: Mapping[str, Any], ledger: Mapping[str, Any] | None
-) -> dict[str, Any]:
-    from openadapt_flow.check_level import CheckLevel, from_verification_tier
-
-    evidence = result.get("effect_evidence") or []
-    planned = list(result.get("effect_contract_hashes") or [])
-    declared = Counter(planned)
-    ledger_effects = ledger["effects"] if ledger is not None else []
-    # A declared effect can lack a bound hash when the run stopped before the
-    # reader ran. Keep the attempted write and withhold its verification.
-    ledger_matches = (
-        ledger is None
-        or Counter(effect.get("contract_hash") for effect in ledger_effects) == declared
-    )
-    observed = Counter(item["effect_contract_hash"] for item in evidence)
-    check = "not_checked"
-    strength = "same_screen" if result.get("postconditions_ok") is True else "none"
-    # A negative aggregate flag covers both a contradiction and an unavailable
-    # reader. Only complete, contract-bound read evidence distinguishes them.
-    if declared and ledger_matches and declared == observed:
-        levels = [
-            from_verification_tier(item["verification_tier"])
-            if type(item.get("verification_tier")) is int
-            else CheckLevel.UNCHECKED
-            for item in evidence
-        ]
-        # The declared effects are the obligations; each read settles the
-        # one its contract hash names. A read below UNCHECKED, or a verdict
-        # nobody listed, is not checked.
-        subjects = _occurrences([item["effect_contract_hash"] for item in evidence])
-        results = [
-            Result.from_code(
-                subject,
-                item["final_verdict"],
-                held=frozenset({"confirmed"}),
-                refuted=frozenset({"refuted"}),
-            )
-            if level > CheckLevel.UNCHECKED
-            else Result.not_checked(subject, "unchecked read")
-            for subject, item, level in zip(subjects, evidence, levels)
-        ]
-        settled = settle(
-            Obligations.fix(_occurrences(planned), source="effect_contract_hashes"),
-            results,
-        )
-        # Anything unread outranks a refutation: a line is refuted only when
-        # every declared effect was read.
-        label = settled.label(precedence=(Status.NOT_CHECKED, Status.REFUTED))
-        if label is Status.REFUTED:
-            check = "refuted"
-        elif (
-            label is Status.HELD
-            and result.get("effect_verified") is True
-            and all(item.get("observed_effect") == "present" for item in evidence)
-            and (ledger is None or ledger.get("status") == "confirmed")
-        ):
-            check = "confirmed"
-        if check != "not_checked":
-            strength = (
-                "read_back"
-                if min(levels) >= CheckLevel.SYSTEM_OF_RECORD
-                else "same_screen"
-            )
-    not_checked: list[str] = []
-    if result.get("effect_approved_unverified") is True:
-        not_checked.append("approved_unverified")
-    if not declared and not ledger_effects:
-        not_checked.append("effect_not_declared")
-    if not result.get("effect_field_checks") and not _screen_read_every_field(result):
-        not_checked.append("field_values")
-    if result.get("postconditions_ok") is None:
-        not_checked.append("postconditions")
-    return {
-        "step": index,
-        "target_kind": "api" if result.get("actuation") == "api" else "gui",
-        "operation": "irreversible_write"
-        if result.get("risk") == "irreversible"
-        else "write",
-        "check": check,
-        "strength": strength,
-        "not_checked": not_checked,
-    }
-
-
-def _approval(
-    report: Mapping[str, Any],
-) -> tuple[Optional[dict[str, Any]], dict[str, Optional[str]]]:
-    """``predicate.approval`` from the report's item-approval block, and its values.
-
-    The source is Flow's approval binding (``report.approval``,
-    ``openadapt.approval-mode-item/v1``): its mode, and each approved
-    ``ItemApprovalRef``. The approver's id is committed, never shown.
-    """
-    block = report.get("approval")
-    if not isinstance(block, Mapping):
-        return None, {}
-    mode = block.get("mode")
-    if mode not in ("each_item", "problems_only", "not_gated"):
-        return None, {}
-    approved = [
-        a
-        for a in block.get("approvals") or []
-        if isinstance(a, Mapping) and a.get("decision") == "approved"
-    ]
-    # The item's final decision decides: earlier "approved" answers never
-    # make a declined, waiting or unanswered item read as approved.
-    if mode == "not_gated" or block.get("decision") != "approved" or not approved:
-        return {"mode": mode, "approver_kind": "none", "commitments": {}}, {}
-    # The weakest approver counts: one delegate's answer among people's makes
-    # the whole run "approved by an agent delegate", never "by a person".
-    kind = (
-        "person" if all(a.get("decided_by") == "human" for a in approved) else "agent"
-    )
-    ids = sorted(
-        str(
-            a.get("approver_id")
-            or (a.get("approver") or {}).get("id")
-            or a.get("approver_kind")
-            or "unknown"
-        )
-        for a in approved
-    )
-    scope = sorted(str(a.get("request_sha256", "")) for a in approved)
-    values: dict[str, Optional[str]] = {
-        "approval.principal": f"{kind}:pr-"
-        + hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()[:16],
-        "approval.scope": hashlib.sha256("\n".join(scope).encode("utf-8")).hexdigest(),
-    }
-    return {"mode": mode, "approver_kind": kind, "commitments": {}}, values
-
-
-def _write_lines(report: Mapping[str, Any], results: list[Any]) -> list[dict[str, Any]]:
-    from openadapt_types.receipt import MAX_LINES
-
-    from openadapt_flow.ir import StepResult
-    from openadapt_flow.transaction import _attempt_state, _is_consequential_result
-
-    # ChangeLedgerEntry.position counts executed (non-skipped) results. A
-    # position, unlike the step ID alone, also identifies repeated loop steps.
-    ledger = report.get("change_ledger", [])
-    if not isinstance(ledger, list) or not all(
-        isinstance(row, Mapping)
-        and type(row.get("position")) is int
-        and row["position"] > 0
-        for row in ledger
-    ):
-        raise ReceiptRecordError("invalid_change_ledger", "invalid position")
-    rows = {row["position"]: row for row in ledger}
-    if len(rows) != len(ledger):
-        raise ReceiptRecordError("invalid_change_ledger", "duplicate position")
-    position = 0
-    lines = []
-    for index, result in enumerate(results):
-        if result.get("skipped") is True:
-            continue
-        position += 1
-        row = rows.pop(position, None)
-        if row is not None and row["step_id"] != result.get("step_id"):
-            raise ReceiptRecordError("invalid_change_ledger", "step mismatch")
-        step = StepResult.model_validate(result)
-        if _attempt_state(step) == "not_actuated":
-            if row is not None:
-                raise ReceiptRecordError("invalid_change_ledger", "undelivered step")
-            continue
-        if row is not None or _is_consequential_result(step):
-            lines.append(_line(index, result, row))
-    if rows:
-        raise ReceiptRecordError("invalid_change_ledger", "missing result")
-    if len(lines) > MAX_LINES:
-        raise ReceiptRecordError(
-            "too_many_writes", "the complete write list exceeds the receipt limit"
-        )
-    return lines
-
-
-@verdict_site("receipt_record.lines", classes="C2 C3")
-def _tally_lines(
-    lines: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, int], Settlement]:
-    """The receipt's line counts and their settlement: every line is one
-    obligation. A check nobody listed counts as not checked, so the three
-    counts always add up to the number of lines."""
-
-    subjects = [Subject(surface="line", key=str(n)) for n in range(len(lines))]
-    settled = settle(
-        Obligations.fix(subjects, source="lines"),
-        [
-            Result.from_code(
-                subject,
-                line.get("check"),
-                held=frozenset({"confirmed"}),
-                refuted=frozenset({"refuted"}),
-            )
-            for subject, line in zip(subjects, lines)
-        ],
-    )
-    confirmed, refuted = len(settled.held), len(settled.refuted)
-    tally = {
-        "confirmed": confirmed,
-        "refuted": refuted,
-        "not_checked": settled.total - confirmed - refuted,
-    }
-    return tally, settled
-
-
-#: Signed per-write receipts a run folder may hold, each one line.
-_EVIDENCE_GLOBS = (
-    ("tx_receipt", "tx-receipt.cose"),
-    ("write_receipt", "*.receipt.cbor"),
-)
-_EVIDENCE_CHECK: dict[str, tuple[str, str, list[str]]] = {
-    "CONFIRMED": ("confirmed", "read_back", []),
-    "REFUTED": ("refuted", "read_back", []),
-}
-
-
-def _verified_verdict(
-    kind: str,
-    path: Path,
-    data: bytes,
-    run_dir: Path,
-    public_raw: Optional[bytes],
-) -> Optional[str]:
-    """The verdict of an evidence receipt that verifies, else None.
-
-    A write receipt must verify against this computer's key; a transaction
-    receipt against the signing key of its own workdir inside this run."""
-    if kind == "write_receipt":
-        if public_raw is None:
-            return None
-        from openadapt_flow.write_receipt import verify
-
-        return str(
-            verify(data, issuer_public=public_raw, log_public=None).payload.verdict
-        )
-    from cryptography.hazmat.primitives import serialization
-
-    from openadapt_flow.tx.receipt import _SIGNER_KEY_FILENAME, verify_tx_receipt
-
-    root = Path(run_dir).resolve()
-    for parent in Path(path).resolve().parents:
-        if root not in (parent, *parent.parents):
-            break
-        key_file = parent / _SIGNER_KEY_FILENAME
-        if key_file.is_file():
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-                Ed25519PrivateKey,
-            )
-
-            key = serialization.load_pem_private_key(key_file.read_bytes(), None)
-            if not isinstance(key, Ed25519PrivateKey):
-                return None
-            return str(verify_tx_receipt(path, key.public_key()).get("outcome"))
-    return None
-
-
-def evidence_lines(
-    run_dir: Optional[Path],
-    first_step: int,
-    *,
-    public_raw: Optional[bytes] = None,
-) -> list[dict[str, Any]]:
-    """One line per transaction or write receipt in ``run_dir``, by digest.
-
-    The line copies the receipt's own verdict (``CONFIRMED``, ``REFUTED``;
-    anything else is ``not_checked``/``uncertain``). Its ``evidence.sha256``
-    names the receipt file, which verifies on its own (``openadapt verify``).
-    """
-    if run_dir is None or not Path(run_dir).is_dir():
-        return []
-    found: list[tuple[str, Path]] = []
-    for kind, pattern in _EVIDENCE_GLOBS:
-        found += [
-            (kind, p) for p in sorted(Path(run_dir).rglob(pattern)) if p.is_file()
-        ]
-    lines: list[dict[str, Any]] = []
-    # Every file counts (truncation class): the caller's line limit decides
-    # what a receipt can show, never a silent cut here.
-    for offset, (kind, path) in enumerate(found):
-        data = path.read_bytes()
-        verdict = None
-        try:
-            # Unverified-evidence class: a verdict is promoted only from a
-            # receipt whose signature verifies; anything else is not checked.
-            verdict = _verified_verdict(kind, path, data, Path(run_dir), public_raw)
-        except Exception:  # noqa: BLE001 - unverifiable: the line says not checked
-            verdict = None
-        check, strength, not_checked = _EVIDENCE_CHECK.get(
-            str(verdict), ("not_checked", "none", ["uncertain"])
-        )
-        lines.append(
-            {
-                "step": first_step + offset,
-                "target_kind": "api",
-                "operation": "write",
-                "check": check,
-                "strength": strength,
-                "not_checked": list(not_checked),
-                "evidence": {"kind": kind, "sha256": hashlib.sha256(data).hexdigest()},
-            }
-        )
-    return lines
-
-
-def build_statement(
-    report: Mapping[str, Any],
-    report_sha256: str,
-    *,
-    flow_version: Optional[str] = None,
-    salt: Any = None,
-    run_dir: Optional[Path] = None,
-    evidence_key: Optional[bytes] = None,
-) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
-    """The ``record/run/v1`` statement for a run report, and its private openings."""
-    from openadapt_types import receipt as r
-
-    from openadapt_flow.public_seal import _checks, _hour, _int
-
-    results = report.get("results")
-    if not isinstance(results, list) or not all(
-        isinstance(x, Mapping) for x in results
-    ):
-        raise ReceiptRecordError("invalid_results", "expected the ordered run results")
-    try:
-        lines = _write_lines(report, results)
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        raise ReceiptRecordError("invalid_write_evidence") from exc
-    # Signed per-write evidence receipts in the run folder join the lines;
-    # every one counts against the limit and decides the outcome.
-    lines += evidence_lines(run_dir, len(results), public_raw=evidence_key)
-    if len(lines) > r.MAX_LINES:
-        raise ReceiptRecordError(
-            "too_many_writes", "the complete write list exceeds the receipt limit"
-        )
-    tally, settled = _tally_lines(lines)
-    outcome, reason = r.receipt_outcome(report.get("execution_outcome"))
-    if outcome == "VERIFIED" and results and "change_ledger" not in report:
-        outcome, reason = "UNKNOWN", "incomplete_write_coverage"
-    # A run that wrote nothing has no line to check; any line that isn't
-    # confirmed keeps the run from VERIFIED.
-    if outcome == "VERIFIED" and settled.total and not settled.passes:
-        outcome, reason = "UNKNOWN", "unverified_write"
-    from openadapt_flow.check_level import VERIFIED_WORD
-
-    scope = _evidence_scope(report, outcome, lines)
-    has_readback = isinstance(report.get("readback"), Mapping)
-    if scope is None and outcome == VERIFIED_WORD and (has_readback or lines):
-        # Receipts say VERIFIED only on a level 3 or 4 read (check_level). A
-        # report with writes but no readback block states no level at all:
-        # only a run that wrote nothing keeps the older shape.
-        outcome, reason = (
-            ("UNKNOWN", "below_verified_level")
-            if has_readback
-            else ("UNKNOWN", "incomplete_write_coverage")
-        )
-        scope = _evidence_scope(report, outcome, lines)
-    bundle = report.get("bundle_content_digest")
-    bundle = bundle if isinstance(bundle, str) and _SHA256.fullmatch(bundle) else None
-    version = bundle or report_sha256
-    subject = [{"name": "report.json", "digest": {"sha256": report_sha256}}]
-    try:
-        subject.append(
-            {
-                "name": "report.canonical",
-                "digest": {"sha256": r.report_canonical_sha256(report)},
-            }
-        )
-    except ValueError:  # a report JSON can't express canonically: file digest only
-        pass
-    if bundle:
-        subject.append({"name": "bundle", "digest": {"sha256": bundle}})
-    name = report.get("workflow_name")
-    values: dict[str, Optional[str]] = {
-        "program_name": name
-        if isinstance(name, str) and r.DISCLOSURE_FIELDS["program_name"].fullmatch(name)
-        else None,
-        "flow_version": flow_version
-        if flow_version and r.DISCLOSURE_FIELDS["flow_version"].fullmatch(flow_version)
-        else None,
-        "run_id": None,
-    }
-    run_id = report.get("run_id")
-    if isinstance(run_id, str) and r.DISCLOSURE_FIELDS["run_id"].fullmatch(run_id):
-        values["run_id"] = run_id
-    approval, approval_values = _approval(report)
-    commitments, openings = r.make_openings({**values, **approval_values}, salt=salt)
-    if approval is not None:
-        approval["commitments"] = {
-            path.split(".", 1)[1]: commitments.pop(path) for path in approval_values
-        }
-    checks = _checks(report)
-    statement: dict[str, Any] = {
-        "_type": r.STATEMENT_TYPE,
-        "subject": subject,
-        "predicateType": r.PREDICATE_TYPE,
-        "predicate": {
-            "program": {"id": r.program_id(name, version), "version_sha256": version},
-            "started_hour": _hour(report.get("started_at")) or "1970-01-01T00:00:00Z",
-            "outcome": outcome,
-            "reason_code": reason,
-            "steps": {
-                "total": len(results),
-                "ok": sum(1 for x in results if x.get("ok") is True),
-            },
-            "lines": lines,
-            "checks": {
-                **{
-                    k: {
-                        "required": v["required"],
-                        "confirmed": min(v["confirmed"], v["required"]),
-                    }
-                    for k, v in checks.items()
-                },
-                "lines_confirmed": tally["confirmed"],
-                "lines_refuted": tally["refuted"],
-                "lines_not_checked": tally["not_checked"],
-            },
-            "model_calls": _int(report.get("model_calls")),
-            "disclosure": {
-                "version": r.PUBLIC_DISCLOSURE_VERSION,
-                "commitments": commitments,
-            },
-            **({"evidence_scope": scope} if scope is not None else {}),
-        },
-    }
-    if approval is not None:
-        statement["predicate"]["approval"] = approval
-    return statement, openings
-
-
-def readback_block(report: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    """The ``readback`` block for a report written as a mapping (not through
-    the replayer), by the replayer's rule
-    (:func:`openadapt_flow.readback_ladder.summarize_report`); None for a run
-    that made no save. A producer that writes its own ``report.json`` with
-    writes adds it, or its receipt can't say VERIFIED (#2855)."""
-
-    from types import SimpleNamespace
-
-    from openadapt_flow.readback_ladder import summarize_report
-    from openadapt_flow.verification import VerificationTier
-
-    results = []
-    for result in report.get("results") or ():
-        if not isinstance(result, Mapping):
-            continue
-        evidence = [
-            SimpleNamespace(
-                verification_tier=e.get("verification_tier"),
-                final_verdict=e.get("final_verdict"),
-                observed_effect=e.get("observed_effect"),
-            )
-            for e in result.get("effect_evidence") or ()
-            if isinstance(e, Mapping)
-        ]
-        results.append(
-            SimpleNamespace(
-                step_id=result.get("step_id"),
-                effect_evidence=evidence,
-                effect_contract_hashes=list(result.get("effect_contract_hashes") or ()),
-                post_save_screen=result.get("post_save_screen"),
-            )
-        )
-    return summarize_report(
-        SimpleNamespace(results=results), VerificationTier.IMMEDIATE_SCREEN
-    )
-
-
-def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """One ``{step_id, checked_how}`` per write result, from its own effect
-    evidence and post-save screen check (:func:`readback_block`)."""
-
-    return [
-        {"step_id": save["step_id"], "checked_how": save["checked_how"]}
-        for save in (readback_block(report) or {}).get("saves") or ()
-    ]
-
-
-def _screen_read_every_field(result: Mapping[str, Any]) -> bool:
-    """Whether the save's post-save screen check read every intended value
-    field by field and found it, with the form closed and no error."""
-
-    try:
-        from openadapt_types.check_level import ScreenCheck
-    except ImportError:  # pragma: no cover - openadapt-types before 0.25
-        return False
-    check = ScreenCheck.from_mapping(result.get("post_save_screen"))
-    return check is not None and check.complete
-
-
-def _evidence_scope(
-    report: Mapping[str, Any], outcome: str, lines: Sequence[Mapping[str, Any]] = ()
-) -> Optional[dict[str, Any]]:
-    """The run's evidence-scope block, or None when it can't be stated.
-
-    None for a ``VERIFIED`` receipt whose evidence doesn't reach the word
-    ``VERIFIED`` (the caller then lowers the outcome), and for a ``VERIFIED``
-    report with no ``readback`` block. The caller keeps the earlier receipt
-    shape for that only when the run has no write lines.
-    """
-    try:
-        from openadapt_types.evidence_scope import predicate_evidence_scope_problem
-    except ImportError:  # pragma: no cover - pre-0.24.3 published openadapt-types shim
-        return None
-
-    from openadapt_flow.check_level import VERIFIED_WORD
-    from openadapt_flow.evidence_basis import evidence_scope_for_run
-
-    readback = report.get("readback")
-    readback = readback if isinstance(readback, Mapping) else None
-    if readback is None and outcome == VERIFIED_WORD:
-        return None
-    # Each save's post-save screen check, from the write's own result (never
-    # the summary), keyed by its step. A step that ran more than once (a
-    # loop) earns nothing: its key is left out, so its save has no check.
-    screen_checks: dict[str, Any] = {}
-    repeated: set[str] = set()
-    for result in report.get("results") or ():
-        if not isinstance(result, Mapping) or not result.get("effect_contract_hashes"):
-            continue
-        step = str(result.get("step_id"))
-        if step in screen_checks or step in repeated:
-            repeated.add(step)
-            screen_checks.pop(step, None)
-            continue
-        if isinstance(result.get("post_save_screen"), Mapping):
-            screen_checks[step] = result["post_save_screen"]
-    if readback is not None:
-        # Which saves need a screen check comes from the writes themselves,
-        # never from the summary: a summary that leaves a write out, or
-        # states a stronger level for it, can't excuse its missing check.
-        saves = _saves_from_results(report)
-        readback = dict(readback, saves=saves)
-        if saves:
-            # The run's level is its weakest write's, from the writes too.
-            from openadapt_flow.check_level import CheckLevel
-
-            readback["checked_how"] = min(
-                CheckLevel.from_label(s["checked_how"]) for s in saves
-            ).label
-    try:
-        scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
-    except ValueError:
-        return None
-    if predicate_evidence_scope_problem(
-        {"outcome": outcome, "lines": list(lines), "evidence_scope": scope}
-    ):
-        return None
-    return scope
-
-
 def _write(path: Path, payload: Mapping[str, Any], *, private: bool = False) -> None:
+    """Publish a receipt file: in an encrypted run (the default) the receipt
+    is a structural file of its set, the private openings and the card are
+    sealed with it; in plaintext it is owner-only until it is complete."""
     data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    from openadapt_flow import sealed_set
-
-    if sealed_set.is_sealed_path(path):
-        # An encrypted run (the default): the receipt is a structural file of
-        # its set, the private openings and the card are sealed with it.
-        sealed_set.write_bytes(path, data)
-        return
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if not private:
-            os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    _receipt_run_dir.publish_file(path, data, mode=0o600 if private else 0o644)
 
 
 def write_receipt_record(
@@ -660,34 +136,134 @@ def write_receipt_record(
     env: Optional[Mapping[str, str]] = None,
     expected_report: Optional["RunReport"] = None,
     handoff_ledgers: Sequence[Any] = (),
+    synthetic: bool = False,
 ) -> dict[str, Any]:
     """Write ``receipt.json`` and ``receipt.private.json`` for a finished run.
 
     ``handoff_ledgers`` (``openadapt_flow.handoffs.HandoffLedger``): the run's
     handoffs in them go on the receipt as counterparty confirmation lines.
 
+    A run on a synthetic app (the tutorial, ``replay --demo-app``) says so in
+    its own report (``synthetic_app``); ``synthetic`` says it too. Either way
+    the receipt is signed with the demo key
+    (:func:`openadapt_flow.offline_seal.demo_signer_for`), never this
+    computer's Seal key, so it can't pass for proof about a real system. A
+    ``signer`` can't be combined with it.
+
     Idempotent: an existing receipt over the same report bytes is kept. A
     receipt over different bytes is never silently replaced.
     """
-    from openadapt_flow import sealed_set
-    from openadapt_flow.sealed_maintenance import mutation_lock
+    return _signed_receipt(
+        Path(run_dir),
+        signer,
+        home,
+        flow_version,
+        env,
+        expected_report,
+        handoff_ledgers,
+        synthetic,
+    )[0]
 
-    # An encrypted run's writes go through its sealed writer, which takes the
-    # set's own lock per write; serialize receipts on a lock of their own.
-    lock = (
-        sealed_set.side_lock(run_dir, "receipt")
-        if sealed_set.is_sealed(run_dir)
-        else mutation_lock(run_dir)
+
+def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
+    """:func:`write_receipt_record`, and whether the demo key signed it: what
+    the run's receipt line says, never re-read from its provenance."""
+    with _receipt_run_dir.receipt_lock(run_dir) as pinned:
+        return _write_locked(pinned, *args)
+
+
+def _refuse_other_seal(run_dir: Path, digest: str, chosen: "SealSigner") -> None:
+    """Refuse a receipt by ``chosen`` on a run whose ``seal.json`` another key
+    signed, over other report bytes, or that doesn't verify under it (held
+    under :func:`receipt_lock`, which :func:`~.offline_seal.seal_run` holds
+    too): a run's receipt and Seal are one key's."""
+    from openadapt_flow.offline_seal import (
+        SEAL_FILE,
+        LocalSealError,
+        LocalSealV1,
+        ManifestUnreadable,
+        _check_stored_seal,
+        loads_strict,
+        read_regular_file,
+        recorded_in_index,
     )
-    with lock:
-        return _write_locked(
-            Path(run_dir),
-            signer,
-            home,
-            flow_version,
-            env,
-            expected_report,
-            handoff_ledgers,
+
+    path = run_dir / SEAL_FILE
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        # Gone is "no Seal" only where the sealed index never recorded one
+        # (a partial restore can drop another key's Seal).
+        try:
+            recorded = recorded_in_index(path)
+        except ManifestUnreadable as exc:
+            raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
+        if recorded:
+            raise ReceiptRecordError("existing_seal_unreadable", f"{path} is gone")
+        return
+    except OSError as exc:
+        raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
+    try:
+        # Only a regular file is read, without blocking: a FIFO there would
+        # stall this writer under the run's lock.
+        seal = LocalSealV1.model_validate(
+            loads_strict(read_regular_file(path).decode("utf-8"))
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ReceiptRecordError("existing_seal_unreadable", str(path)) from exc
+    if seal.subject_sha256 != digest:
+        raise ReceiptRecordError(
+            "sealed_elsewhere", "seal.json covers other report bytes"
+        )
+    try:
+        _check_stored_seal(seal, digest, chosen)
+    except LocalSealError as exc:
+        raise ReceiptRecordError("sealed_elsewhere", str(exc)) from exc
+
+
+def _receipt_present(path: Path) -> bool:
+    """Whether a receipt file is in the run. In plaintext, only "no such
+    file" is absent: a FIFO, a link (one to nowhere included) or a
+    directory there is never overwritten as if there were none, and
+    refuses (``existing_unreadable``)."""
+    from openadapt_flow import sealed_set
+
+    if held_sealed(path.parent):
+        return sealed_set.is_file(path)
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ReceiptRecordError("existing_unreadable", str(path)) from exc
+    if not stat.S_ISREG(found.st_mode):
+        raise ReceiptRecordError("existing_unreadable", f"{path} is no regular file")
+    return True
+
+
+def _read_existing(path: Path) -> bytes:
+    """A receipt file already in the run, read for comparison: through its
+    sealed set, or, in plaintext, from a regular file only and without
+    blocking (a FIFO there would stall the writer under the run's lock)."""
+    from openadapt_flow.offline_seal import read_run_file
+
+    return read_run_file(path)
+
+
+def refuse_unpublished_rejection(pending: Any, report: Mapping[str, Any]) -> None:
+    """Refuse (``rejection_unpublished``) the report of a run an operator
+    rejected unless it records that rejection (``canceled``). The rejection
+    commits the pause's ``status="rejected"`` before it saves the terminal
+    report, so a crash or failed save between the two leaves the old report
+    on disk under a terminal pause: that report is never signed as the
+    run's outcome, by a receipt or a Seal."""
+    if (
+        getattr(pending, "status", None) == "rejected"
+        and report.get("canceled") is not True
+    ):
+        raise ReceiptRecordError(
+            "rejection_unpublished",
+            "report.json predates the operator's rejection of this run",
         )
 
 
@@ -699,49 +275,71 @@ def _write_locked(
     env: Optional[Mapping[str, str]],
     expected_report: Optional["RunReport"],
     handoff_ledgers: Sequence[Any] = (),
-) -> dict[str, Any]:
+    synthetic: bool = False,
+) -> tuple[dict[str, Any], bool]:
     from openadapt_types import receipt as r
 
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import signer_for
-    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
     from openadapt_flow.seal_keys import KeyUnavailable
 
     # In an encrypted run the private openings are sealed in its set.
-    try:
-        pending = CheckpointStore(run_dir).read_pending()
-    except Exception as exc:
-        raise ReceiptRecordError(
-            "settlement_unknown", "cannot read durable run state"
-        ) from exc
-    if pending is not None and pending.status in {"pending", "approved", "continuing"}:
-        raise ReceiptRecordError(
-            "restartable_run", "the durable run can still continue"
-        )
+    pending = settled_pause(run_dir)
+    from openadapt_flow.offline_seal import (
+        ManifestUnreadable,
+        parse_report,
+        refuse_two_reports,
+        run_is_synthetic,
+    )
+
     path = run_dir / "report.json"
     try:
-        raw = sealed_set.read_bytes(path)
-        report = r.loads_strict(raw)
-    except (OSError, ValueError) as exc:
+        refuse_two_reports(path)  # before a signer is chosen by either one
+    except ManifestUnreadable as exc:
+        raise ReceiptRecordError(exc.code, str(exc)) from exc
+    try:
+        # Read only through a writer whose header is still the one on disk,
+        # before any key is opened.
+        raw = report_bytes_or_refuse(run_dir)
+        if raw is None:
+            raise ValueError("no report.json")
+        report = parse_report(raw)  # the one parse the signer choice reads
+    except (OSError, ValueError, ManifestUnreadable) as exc:
         raise ReceiptRecordError("report_unreadable", str(path)) from exc
+    refuse_unpublished_rejection(pending, report)
     if expected_report is not None and expected_report.report_bytes() != raw:
         raise ReceiptRecordError(
             "report_changed", "the saved report differs from this run"
         )
-    if not isinstance(report, dict):
-        raise ReceiptRecordError("report_unreadable", "report.json is not an object")
+    # The report's own word, in an encrypted run too, and on a settled resume;
+    # or the durable manifest's, or the legacy marker's.
+    try:
+        synthetic = synthetic or run_is_synthetic(run_dir, raw, report=report)
+    except ManifestUnreadable as exc:
+        # It may be the only record that the run was synthetic.
+        raise ReceiptRecordError(exc.code, str(exc)) from exc
+    if synthetic and signer is not None:
+        raise ReceiptRecordError(
+            "synthetic_signer", "a synthetic run is signed only with the demo key"
+        )
     awaiting = report.get("transaction_outcome") == "SAVED_AWAITING_CHECK"
     if awaiting and not handoff_ledgers:
         raise ReceiptRecordError("readback_pending")
     digest = hashlib.sha256(raw).hexdigest()
     if flow_version is None:
         from openadapt_flow import __version__ as flow_version
-    chosen = signer or signer_for(home, env=env)
+    if synthetic:
+        from openadapt_flow.offline_seal import demo_signer_for, seal_home
+
+        chosen = demo_signer_for(home or seal_home(env))
+    else:
+        chosen = signer or signer_for(home, env=env)
     try:
         evidence_key = chosen.public_raw()
     except KeyUnavailable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
-    statement, openings = build_statement(
+    _refuse_other_seal(run_dir, digest, chosen)
+    statement, openings = _receipt_statement.build_statement(
         report,
         digest,
         flow_version=flow_version,
@@ -769,18 +367,32 @@ def _write_locked(
         statement = _awaiting_counterparty(statement, placed)
     kid = r.key_id(chosen.public_raw())
     entry = chosen.registry_entry()
-    registry = [r.RoleKey(kid, entry["public_key"], "this_computer")]
+    role = "demo" if synthetic else "this_computer"
+    registry = [r.RoleKey(kid, entry["public_key"], role)]
     out = run_dir / RECEIPT_FILE
     private = run_dir / PRIVATE_FILE
     legacy = None
-    if sealed_set.is_file(out):
+    _receipt_present(private)  # refuses one that isn't a file, never replaced
+    present = _receipt_present(out)
+    if not present:
+        from openadapt_flow.offline_seal import recorded_in_index
+
         try:
-            existing = r.loads_strict(sealed_set.read_bytes(out))
+            # A receipt the sealed index records that is gone (a partial
+            # restore) is never re-signed as if the run had none.
+            recorded = recorded_in_index(out)
+        except ManifestUnreadable as exc:
+            raise ReceiptRecordError("receipt_unreadable", str(out)) from exc
+        if recorded:
+            raise ReceiptRecordError("receipt_unreadable", f"{out} is gone")
+    if present:
+        try:
+            existing = r.loads_strict(_read_existing(out))
             if r.is_receipt_envelope(existing):
                 checked = r.verify_receipt(
                     existing,
                     registry,
-                    openings=r.loads_strict(sealed_set.read_bytes(private)),
+                    openings=r.loads_strict(_read_existing(private)),
                 )
                 if (
                     not checked.ok
@@ -813,9 +425,9 @@ def _write_locked(
                 write_public_card(
                     run_dir,
                     existing,
-                    r.loads_strict(sealed_set.read_bytes(private))["openings"],
+                    r.loads_strict(_read_existing(private))["openings"],
                 )
-                return existing
+                return existing, synthetic
         except (OSError, ValueError) as exc:
             raise ReceiptRecordError("existing_unreadable", str(out)) from exc
         if (
@@ -824,9 +436,7 @@ def _write_locked(
         ):
             raise ReceiptRecordError("existing_unreadable", "unrecognized receipt file")
         legacy = run_dir / "run-summary.json"
-        if sealed_set.is_file(legacy) and sealed_set.read_bytes(
-            legacy
-        ) != sealed_set.read_bytes(out):
+        if sealed_set.is_file(legacy) and _read_existing(legacy) != _read_existing(out):
             raise ReceiptRecordError(
                 "legacy_summary_conflict", "both summary files exist and differ"
             )
@@ -834,12 +444,19 @@ def _write_locked(
         envelope = r.sign_statement(statement, [(kid, chosen.sign)])
     except KeyUnavailable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
-    if sealed_set.read_bytes(path) != raw:
+    try:
+        # Read as before signing: from a regular file only, without blocking.
+        after = report_bytes_or_refuse(run_dir)
+    except ManifestUnreadable as exc:
+        raise ReceiptRecordError(
+            "report_changed", "report unreadable after signing"
+        ) from exc
+    if after != raw:
         raise ReceiptRecordError("report_changed", "report changed while signing")
     if legacy is not None and not sealed_set.is_file(legacy):
         # Preserve the original bytes; an error before envelope installation
         # leaves the legacy file and any earlier summary readable.
-        if sealed_set.is_sealed_path(out):
+        if held_sealed(out.parent):
             sealed_set.write_bytes(legacy, sealed_set.read_bytes(out))
         else:
             os.link(out, legacy)
@@ -850,7 +467,7 @@ def _write_locked(
         from openadapt_flow.handoffs.followup import record_signed
 
         record_signed(run_dir, RECEIPT_FILE, placed)
-    return envelope
+    return envelope, synthetic
 
 
 def public_reveal(run_dir: Path) -> list[str]:
@@ -867,10 +484,10 @@ def public_reveal(run_dir: Path) -> list[str]:
     try:
         # Through the sealed set, so an encrypted run's card opens the same
         # fields as a plaintext run's.
-        from openadapt_flow import sealed_set
+        from openadapt_flow.offline_seal import ManifestUnreadable
 
-        report = loads_strict(sealed_set.read_text(Path(run_dir) / "report.json"))
-    except (OSError, ValueError):
+        report = loads_strict((report_bytes_or_refuse(run_dir) or b"{}").decode())
+    except (OSError, ValueError, ManifestUnreadable):
         report = {}
     if (
         summary.get("provenance") == "synthetic-tutorial"
@@ -958,32 +575,51 @@ def receipt_after_run(
     *,
     require_opt_in: bool = False,
     expected_report: Optional["RunReport"] = None,
+    synthetic: bool = False,
 ) -> Optional[str]:
-    """CLI hook: write the run's receipt. Never raises, never changes the exit code."""
+    """CLI hook: write the run's receipt. Never raises, never changes the exit code.
+
+    ``synthetic`` signs with the demo key (see :func:`write_receipt_record`),
+    as a report that says ``synthetic_app`` does on its own.
+    """
     env = os.environ if env is None else env
-    if require_opt_in and env.get(ENV_MODE, "").strip().lower() not in {
-        "1",
-        "on",
-        "true",
-        "yes",
-    }:
-        return None
-    if run_dir is None or not mode_enabled(env):
+    off = not mode_enabled(env) or (
+        require_opt_in
+        and env.get(ENV_MODE, "").strip().lower() not in {"1", "on", "true", "yes"}
+    )
+    if run_dir is None or off:
         return None
     from openadapt_flow import sealed_set
 
-    if not sealed_set.is_file(Path(run_dir) / "report.json"):
-        return None
     try:
-        from openadapt_flow.handoffs.registry import ledgers_for
-        from openadapt_flow.offline_seal import seal_home
+        from openadapt_flow.offline_seal import (
+            ManifestUnreadable,
+            refuse_two_reports,
+            seal_home,
+        )
 
-        write_receipt_record(
+        try:  # both report names on disk refuse, whatever either one is
+            refuse_two_reports(Path(run_dir) / "report.json")
+            # Inside the boundary: an unfinished encrypted set refuses here
+            # too, and a report a finished set recorded is never "none".
+            if (
+                not sealed_set.is_file(Path(run_dir) / "report.json")
+                and report_bytes_or_refuse(Path(run_dir)) is None
+            ):
+                return None
+        except ManifestUnreadable as exc:
+            raise ReceiptRecordError(exc.code, str(exc)) from exc
+        from openadapt_flow.handoffs.registry import ledgers_for
+
+        _, demo_signed = _signed_receipt(
             Path(run_dir),
-            home=seal_home(env),
-            env=env,
-            expected_report=expected_report,
-            handoff_ledgers=ledgers_for(env),
+            None,
+            seal_home(env),
+            None,
+            env,
+            expected_report,
+            ledgers_for(env),
+            synthetic,
         )
     except ImportError:
         return "receipt not written: openadapt-types is older than 0.25"
@@ -991,19 +627,275 @@ def receipt_after_run(
         return f"receipt not written: {exc.code}"
     except Exception as exc:  # a receipt failure must never change the run's result
         return f"receipt not written: {type(exc).__name__}"
+    if demo_signed:  # the key that signed, not the provenance read again
+        return (
+            f"receipt (demo key, synthetic app; it proves nothing about a real "
+            f"system): {Path(run_dir) / RECEIPT_FILE}"
+        )
     return f"receipt: {Path(run_dir) / RECEIPT_FILE}"
 
 
-def after_run_notes(
-    run_dir: Optional[Path], *, include_receipt: bool = True
-) -> list[str]:
-    """Return the legacy Seal note and, when requested, the signed receipt note."""
-    from openadapt_flow.offline_seal import seal_after_run
+def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
+    """``run_dir/report.json``'s bytes, or None when there is none (or no one
+    readable report: :func:`report_bytes_or_refuse` refuses it)."""
+    from openadapt_flow import at_rest
+    from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.offline_seal import ManifestUnreadable, refuse_two_reports
 
-    notes = [seal_after_run(run_dir)]
+    if not isinstance(run_dir, (str, Path)) or not run_dir:
+        return None
+    try:
+        refuse_two_reports(Path(run_dir) / "report.json")
+        raw = report_bytes_or_refuse(run_dir)
+    except (OSError, ValueError, CryptoError, at_rest.AtRestRefused):
+        return None  # unreadable: nothing to sign
+    except ManifestUnreadable:
+        return None  # two reports, or one that can't be read: none to sign
+    return raw
+
+
+def _plaintext_report(raw: bytes, path: Path) -> bytes:
+    """``raw``, unless it is still ciphertext (an ``external`` entry is
+    returned as stored): its JSON envelope is never the report."""
+    from openadapt_flow import crypto
+    from openadapt_flow.offline_seal import ManifestUnreadable
+
+    if crypto.is_encrypted(raw):
+        raise ManifestUnreadable(str(path))
+    return raw
+
+
+def report_bytes_or_refuse(
+    run_dir: Path | str, key: Optional[str] = None
+) -> Optional[bytes]:
+    """``run_dir/report.json``'s bytes; None only when there is none.
+
+    A report whose bytes are on disk but can't be read or decrypted, with the
+    configured key or then with ``key``, raises
+    :class:`~.offline_seal.ManifestUnreadable`: it may be the only record that
+    the run was synthetic, so it never stands for "no report".
+    """
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.offline_seal import (
+        ManifestUnreadable,
+        read_regular_file,
+        refuse_two_reports,
+    )
+
+    path = Path(run_dir) / "report.json"
+    sealed = Path(f"{path}{sealed_set.SEALED_SUFFIX}")
+    refuse_two_reports(path)  # plaintext beside ciphertext: no one report
+    unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
+    # One registry lookup: the writer checked is the one read through.
+    root, rel, writer = sealed_set.resolve(path)
+    if writer is not None:
+        _writer_header_intact(writer, path, unreadable)
+    try:
+        if writer is not None:
+            raw = writer.read_bytes(rel)
+        elif root is not None:
+            raw = sealed_set.open_set(root).read_bytes(rel)
+        else:
+            # Without blocking, and from a regular file only: a FIFO there
+            # would stall the caller (the receipt hook, under the run's lock).
+            raw = read_regular_file(path)
+        return _plaintext_report(raw, path)
+    except unreadable as exc:
+        error = exc
+    # A finished set's authenticated index (or the writer reopened on it)
+    # says whether it recorded a report; one it recorded that can't be read,
+    # for any reason, gone included, is never "none".
+    opened = (
+        writer if writer is not None else _finished_set(root, path, key, unreadable)
+    )
+    if opened is not None and opened.recorded(rel):
+        try:
+            raw = opened.read_bytes(rel)
+        except unreadable as exc:
+            raise ManifestUnreadable(str(path)) from exc
+        return _plaintext_report(raw, path)
+    # Only both names confirmed absent mean no report (e.g. a paused run's
+    # set, not finished, or a finished one whose index has none). A dangling
+    # link, a directory, a name that can't be looked at, or ciphertext no set
+    # header names is a report that can't be read.
+    if _both_absent(path, sealed):
+        return None
+    raise ManifestUnreadable(str(path)) from error
+
+
+def _writer_header_intact(writer: Any, path: Path, unreadable: tuple) -> None:
+    """Refuse, as :class:`~.offline_seal.ManifestUnreadable`, a read through
+    ``writer``, open in this process on ``path``'s set, once the header on
+    disk is no longer the one that writer holds (corrupted, or stripped of
+    its index after a reopen): a fresh open would refuse it too."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import ManifestUnreadable
+    from openadapt_flow.private_file import read_regular_file
+
+    try:
+        raw = read_regular_file(writer.root / sealed_set.HEADER)
+        sealed_set.parse_header_bytes(raw)
+    except unreadable as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    if hashlib.sha256(raw).hexdigest() != writer._header_revision:
+        raise ManifestUnreadable(str(path))
+
+
+def _finished_set(
+    root: Optional[Path], path: Path, key: Optional[str], unreadable: tuple
+) -> Any:
+    """The finished sealed set at ``root`` (which holds ``path`` and has no
+    writer open in this process), opened and authenticated with the
+    configured key or then with ``key``; None when ``path`` is in no set,
+    or one never finished. Raises :class:`~.offline_seal.ManifestUnreadable`
+    when no key opens it, or its header says finished but holds no index:
+    whether it recorded a report is unknown."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import ManifestUnreadable
+
+    if root is None:
+        return None
+    try:  # one authenticated header snapshot, classified as read
+        header = sealed_set.authenticate_header(root)
+    except unreadable as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    # A version 2 header without its index never gets here: read_header
+    # refuses it (only rotating a finished set writes version 2).
+    if not isinstance(header.get("index"), str):
+        if "index" in header or "set_digest" in header:
+            raise ManifestUnreadable(str(path))  # finished, but no index
+        return None
+    for candidate in (None, key) if key else (None,):
+        try:
+            return sealed_set.open_set(root, candidate)
+        except unreadable as exc:
+            error = exc
+    raise ManifestUnreadable(str(path)) from error
+
+
+def _both_absent(*paths: Path) -> bool:
+    """Whether ``os.lstat`` says no such file for every one of ``paths``."""
+    for path in paths:
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass  # can't be looked at: not known to be absent
+        return False
+    return True
+
+
+def manifest_paths(run_dir: Path) -> tuple[Path, Path]:
+    """The durable manifest's plaintext and encrypted names in ``run_dir``,
+    for :func:`~.offline_seal.run_is_synthetic`."""
+    from openadapt_flow.runtime.durable.checkpoint import (
+        ENC_SUFFIX,
+        MANIFEST_FILENAME,
+        CheckpointStore,
+    )
+
+    path = CheckpointStore(run_dir).checkpoints_dir / MANIFEST_FILENAME
+    return path, Path(f"{path}{ENC_SUFFIX}")
+
+
+def read_manifest(run_dir: Path) -> Optional["RunManifest"]:
+    """``run_dir``'s durable manifest, read as the run's store reads it."""
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+
+    return CheckpointStore(run_dir).read_manifest()
+
+
+def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:
+    """Whether ``run_dir`` was a run on a synthetic app: its report, durable
+    manifest or legacy marker says so (:func:`~.offline_seal.run_is_synthetic`).
+    Raises :class:`~.offline_seal.ManifestUnreadable` like it does."""
+    from openadapt_flow.offline_seal import run_is_synthetic
+
+    if not isinstance(run_dir, (str, Path)) or not run_dir:
+        return False
+    return run_is_synthetic(run_dir, _report_bytes(run_dir))
+
+
+def after_run_notes(
+    run_dir: Optional[str | Path],
+    *,
+    include_receipt: bool = True,
+    demo: bool = False,
+    expected_report_sha256: Optional[str] = None,
+    written_here: bool = False,
+) -> list[str]:
+    """Return the legacy Seal note and, when requested, the signed receipt note.
+
+    ``demo``, or a report that says ``synthetic_app``: the run was on a
+    synthetic app. The legacy Seal has only this computer's Seal key, so it is
+    not written (nor opened); the receipt carries the demo key. Nor does
+    :func:`openadapt_flow.offline_seal.seal_run` write it over such a report
+    or one whose receipt another key signed. ``expected_report_sha256``: the
+    Seal covers only those exact report bytes, with ``written_here`` only as
+    written by this invocation in the folder the Seal's hold pins (see
+    ``seal_run``).
+    """
+    from openadapt_flow.offline_seal import ManifestUnreadable, seal_after_run
+
+    folder = Path(run_dir) if isinstance(run_dir, (str, Path)) and run_dir else None
+    try:
+        demo = demo or report_is_synthetic(folder)
+    except ManifestUnreadable as exc:
+        from openadapt_flow import offline_seal
+
+        # Only for what is on: a mode that's off says nothing, as before.
+        refused = []
+        if offline_seal.mode_enabled():
+            refused.append(f"offline seal not written: {exc.code}")
+        if include_receipt and mode_enabled():
+            refused.append(f"receipt not written: {exc.code}")
+        return refused
+    notes = []
+    if not demo:
+        notes.append(
+            seal_after_run(
+                folder,
+                expected_report_sha256=expected_report_sha256,
+                written_here=written_here,
+            )
+        )
     if include_receipt:
-        notes.append(receipt_after_run(run_dir))
+        notes.append(receipt_after_run(folder, synthetic=demo))
     return [note for note in notes if note]
+
+
+def post_command_notes(args: Any) -> list[str]:
+    """The legacy Seal note after ``run`` or ``replay``; nothing for other commands.
+
+    Only over report bytes this process wrote (:mod:`openadapt_flow.report_writes`):
+    a command refused before it dispatched anything wrote none, so it never
+    signs a report another process wrote into the same folder meanwhile. The
+    Seal is bound to the digest checked here, and checked again under its
+    hold to be this invocation's in the directory held, so a report or
+    folder replaced after this check (byte-identical bytes in another
+    directory included) is never sealed. ``--demo-app`` never gets the Seal key, refused or not.
+    """
+    from openadapt_flow import report_writes
+
+    if getattr(args, "command", None) not in ("run", "replay"):
+        return []
+    run_dir = getattr(args, "run_dir", None)
+    raw = _report_bytes(run_dir)
+    if raw is None or not isinstance(run_dir, (str, Path)):
+        return []  # triage plan's --run-dir is a list: not a run folder
+    if not report_writes.written_here(run_dir, raw):
+        return []
+    # after_run_notes reads the manifest too, and refuses one it can't read.
+    demo = bool(getattr(args, "demo_app", False))
+    return after_run_notes(
+        run_dir,
+        include_receipt=False,
+        demo=demo,
+        expected_report_sha256=hashlib.sha256(raw).hexdigest(),
+        written_here=True,
+    )
 
 
 # -- verifying -------------------------------------------------------------------
@@ -1093,7 +985,7 @@ def verify_run_receipt(
     try:
         if not sealed_set.is_file(run_dir / RECEIPT_FILE):
             raise FileNotFoundError(RECEIPT_FILE)
-        envelope = loads_strict(sealed_set.read_text(run_dir / RECEIPT_FILE))
+        envelope = loads_strict(_read_existing(run_dir / RECEIPT_FILE))
     except FileNotFoundError:
         return r._refuse("unsigned", "no receipt.json")
     except (OSError, ValueError):
@@ -1102,7 +994,7 @@ def verify_run_receipt(
     private = run_dir / PRIVATE_FILE
     if sealed_set.is_file(private):
         try:
-            openings = loads_strict(sealed_set.read_text(private))
+            openings = loads_strict(_read_existing(private))
         except (OSError, ValueError):
             return r._refuse("malformed", "receipt.private.json is not JSON")
     result = r.verify_receipt(envelope, registry, openings=openings)
@@ -1116,7 +1008,7 @@ def verify_run_receipt(
         if not sealed_set.is_file(path):
             continue
         try:
-            data = sealed_set.read_bytes(path)
+            data = _read_existing(path)
         except (OSError, sealed_set.SealedSetError):
             return r._refuse("malformed", "the covered report is unreadable")
         try:
@@ -1157,6 +1049,7 @@ def _with_anchor(
 
     from openadapt_types import receipt as r
 
+    from openadapt_flow.offline_seal import anchor_present
     from openadapt_flow.seal_anchor import (
         anchor_path,
         load_anchor,
@@ -1164,9 +1057,12 @@ def _with_anchor(
     )
 
     path = anchor_path(run_dir / RECEIPT_FILE)
-    if not path.is_file():
+    # Absent only when nothing is at the name and no sealed index records
+    # it: a FIFO, link or directory there, or an anchor a partial restore
+    # dropped, is an anchor that doesn't verify.
+    if not anchor_present(path):
         return result
-    anchor = load_anchor(run_dir / RECEIPT_FILE)
+    anchor = load_anchor(run_dir / RECEIPT_FILE) or {"schema": "unreadable"}
     for check in result.signers:
         key = next((k for k in registry if k.key_id == check.key_id), None)
         if key is None:
@@ -1181,3 +1077,98 @@ def _with_anchor(
                 result, signer_lines=(*result.signer_lines, line)
             )
     return r._refuse("inconsistent", f"{path.name} doesn't verify for this receipt")
+
+
+# Every name here and in the parts, so existing imports of any keep working.
+__all__ = [
+    "after_run_notes",
+    "_approval",
+    "_awaiting_counterparty",
+    "AWAITING_REASON",
+    "_barrier",
+    "_both_absent",
+    "build_statement",
+    "CARD_FILE",
+    "_check_pinned",
+    "_check_settlement",
+    "_classify_pinned",
+    "correct_resumed_report",
+    "ENV_MODE",
+    "_EVIDENCE_CHECK",
+    "_EVIDENCE_GLOBS",
+    "evidence_lines",
+    "_evidence_scope",
+    "_finished_set",
+    "_forget_inherited_holds",
+    "_HELD",
+    "_held",
+    "_held_at",
+    "held_directory",
+    "held_sealed",
+    "_line",
+    "load_role_registry",
+    "local_registry",
+    "LOCK_FILE",
+    "manifest_paths",
+    "mode_enabled",
+    "_occurrences",
+    "_on_disk",
+    "_pin_directory",
+    "_pin_once",
+    "_pinned_cloud_keys",
+    "_plaintext_report",
+    "post_command_notes",
+    "PRIVATE_FILE",
+    "promote_report",
+    "public_reveal",
+    "publish_file",
+    "publish_resumed_report",
+    "_read_existing",
+    "read_in_run",
+    "read_in_run_with_stat",
+    "read_manifest",
+    "readback_block",
+    "rebind_settlement",
+    "receipt_after_run",
+    "RECEIPT_FILE",
+    "receipt_lock",
+    "_receipt_present",
+    "ReceiptRecordError",
+    "_reentered",
+    "_refuse_other_seal",
+    "refuse_unpublished_rejection",
+    "_regular_on_disk",
+    "rename_in_run",
+    "_report_bytes",
+    "report_bytes_or_refuse",
+    "report_is_synthetic",
+    "_require_attempt",
+    "require_candidate",
+    "_run_entry",
+    "_run_identity",
+    "save_report_bytes",
+    "save_settled_report",
+    "_saves_from_results",
+    "_screen_read_every_field",
+    "_sealed_pins",
+    "settle_resumed_report",
+    "settled_pause",
+    "SETTLEMENT_BARRIER",
+    "_SHA256",
+    "_sha256_tag",
+    "_signed_receipt",
+    "_spelling",
+    "_take_receipt_lock",
+    "_tally_lines",
+    "TERMINAL_CANDIDATE",
+    "unlink_in_run",
+    "_verified_verdict",
+    "verify_run_receipt",
+    "_with_anchor",
+    "_write",
+    "_write_lines",
+    "_write_locked",
+    "write_public_card",
+    "write_receipt_record",
+    "_writer_header_intact",
+]

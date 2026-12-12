@@ -26,6 +26,7 @@ import pytest
 
 from openadapt_flow.backends.playwright_backend import PlaywrightBackend
 from openadapt_flow.ir import Workflow
+from openadapt_flow.receipt_record import LOCK_FILE
 from openadapt_flow.runtime import Replayer
 from tests.golden_runs.harness import (
     BASELINES,
@@ -147,7 +148,8 @@ def _replay(
     return GoldenResult(
         report=normalizer(report),
         # The report embeds times and paths; it is compared normalized above.
-        artifacts=artifact_hashes(run_dir, skip={"report.json"}),
+        # The receipt lock is the run's empty lock file, not an artifact.
+        artifacts=artifact_hashes(run_dir, skip={"report.json", LOCK_FILE}),
         trace=normalizer(trace),
         environment=environment(),
         app_state=normalizer(app_state),

@@ -1569,10 +1569,9 @@ class Replayer(
             workflow = self._execution_workflow_snapshot
 
         # Claim or validate the durable namespace before report output,
-        # screenshots, overlay callbacks, idempotency state, or any other
-        # execution side effect can touch the run directory. A fresh invocation
-        # must never overwrite an existing run's report before discovering that
-        # the directory is already owned.
+        # screenshots, overlay callbacks, idempotency state, or any other side
+        # effect touches the run directory: a fresh invocation never overwrites
+        # an owned run's report.
         durable_run = None
         if self.durable:
             from openadapt_flow.runtime.durable import DurableRun
@@ -1598,6 +1597,7 @@ class Replayer(
                 screenshots_may_leave_box=(
                     self._screenshots_may_leave_box or prior_screenshots_may_leave_box
                 ),
+                synthetic_app=getattr(self, "synthetic_app", False) is True,
                 model_calls=prior_model_calls,
                 external_network_calls=prior_external_network_calls,
                 resume_existing=durable_resume,
@@ -2214,24 +2214,18 @@ class Replayer(
             # stale pre-resume report.
             if self._durable_continuation_guard is not None:
                 assert durable_run is not None
-                candidate = finalized.save(
-                    run_dir, filename=".report.terminal-candidate.json"
+                guard = self._durable_continuation_guard  # fences the bytes saved
+                candidate, report_sha256 = guard.prepare_terminal(
+                    run_dir, finalized.report_bytes()
                 )
-                report_sha256 = self._durable_continuation_guard.prepare_terminal(
-                    candidate
+                # Installed, then the pause consumed, in one receipt-lock hold
+                # bound to this attempt and the exact candidate prepared.
+                self._durable_continuation_guard.publish_terminal(
+                    run_dir,
+                    candidate,
+                    durable_run.complete,
+                    report_sha256=report_sha256,
                 )
-                durable_run.complete()
-                if _sealed.is_sealed_path(candidate):
-                    # Encrypted run directory: the rename is a sealed rewrite.
-                    _sealed.write_bytes(
-                        run_dir / "report.json", _sealed.read_bytes(candidate)
-                    )
-                    _sealed.unlink(candidate)
-                else:
-                    os.replace(candidate, run_dir / "report.json")
-                from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
-
-                CheckpointStore._fsync_directory(run_dir)
                 self._durable_continuation_guard.completed(report_sha256=report_sha256)
                 # Do not project before ``completed``. A crash or authority
                 # failure between projection and durable completion would make
@@ -2248,10 +2242,9 @@ class Replayer(
                         run_dir,
                         exc,
                     )
-                    corrected = finalized.save(run_dir)
                     self._durable_continuation_guard.correct_terminal_projection_failure(
                         original_report_sha256=report_sha256,
-                        corrected_report_path=corrected,
+                        corrected_report_json=finalized.report_bytes(),
                     )
                 else:
                     self._durable_continuation_guard.settle_terminal_projection(

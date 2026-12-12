@@ -156,19 +156,38 @@ def audit_allow(root: Path, env: Mapping[str, str]) -> tuple[Any, ...]:
 
 
 def seal_unsealed_runs(runs_dir: Path, seal_home: Path) -> "tuple[int, list[str]]":
-    """Seal every finished run that has a report and no Seal yet."""
+    """Seal every finished run that has a report and no Seal yet.
+
+    Each run is read inside its own error boundary: an unfinished or damaged
+    encrypted run is one error line, never the end of the sweep.
+    """
+    from openadapt_flow import at_rest, crypto, sealed_set
     from openadapt_flow.offline_seal import SEAL_FILE, LocalSealError, seal_run
 
     sealed, errors = 0, []
     if not runs_dir.is_dir():
         return 0, []
     for run in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
-        if (run / "report.json").is_file() and not (run / SEAL_FILE).exists():
-            try:
-                seal_run(run, home=seal_home)
-                sealed += 1
-            except LocalSealError as exc:
+        try:
+            # Through the sealed set: an encrypted run's report is report.json.enc.
+            report = sealed_set.is_file(run / "report.json")
+            if not report or (run / SEAL_FILE).exists():
+                continue
+            seal_run(run, home=seal_home)
+            sealed += 1
+        except LocalSealError as exc:
+            # A run on a synthetic app (its report says so, or the demo key
+            # signed its receipt): never this key's run, and not an error to
+            # repeat every cycle.
+            if exc.code not in ("receipt_signed_elsewhere", "synthetic_run"):
                 errors.append(f"{run.name}: {exc.code}")
+        except (
+            OSError,
+            sealed_set.SealedSetError,
+            crypto.CryptoError,  # a configured key that doesn't open this set
+            at_rest.AtRestRefused,
+        ) as exc:
+            errors.append(f"{run.name}: {type(exc).__name__}")
     return sealed, errors
 
 

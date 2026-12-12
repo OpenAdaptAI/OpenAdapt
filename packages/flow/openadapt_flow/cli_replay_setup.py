@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 if TYPE_CHECKING:
     from openadapt_flow.deployment import (
@@ -120,6 +120,58 @@ def dry_run_replay_refusal(
             "Check-it REFUSED: dry-run requires a linear, single-surface replay "
             "without navigation, pooling, rollback or durable continuation. "
             "Web runs must attach to the already-open screen. Nothing was executed."
+        )
+        return 2
+    return None
+
+
+def demo_app_refusal(
+    args: argparse.Namespace,
+    cfg: DeploymentConfig,
+    backend_cfg: BackendConfig,
+    normalize_kind: Callable[[str], str],
+    api_actuator: Any = None,
+) -> int | None:
+    """Refuse ``--demo-app`` with anything but one local web session, or None.
+
+    Checked before any worker, browser or demo app starts: the demo app is
+    one synthetic web session, never a worker pool's configured targets, and
+    never an API actuator's endpoint (``actuation.api``, ``--api-base-url``,
+    ``--api-actuator``), which would be written to under a synthetic receipt.
+    """
+    from openadapt_flow.cli_worklist_pool import requested_pool
+
+    if normalize_kind(backend_cfg.kind) != "web":
+        raise SystemExit("--demo-app is a web app; it can't run on a non-web backend.")
+    if (
+        args.url
+        or cfg.backend.url
+        or backend_cfg.browser_cdp_endpoint
+        or backend_cfg.browser_page_url
+    ):
+        raise SystemExit(
+            "--demo-app serves its own app; drop --url, backend.url or the "
+            "attached browser."
+        )
+    if requested_pool(args, cfg) is not None:
+        print(
+            "REFUSED: --demo-app is one synthetic session; it can't run with "
+            "--workers or a read-back window. Nothing was executed."
+        )
+        return 2
+    if getattr(args, "surface", None) or getattr(cfg, "surfaces", None):
+        # A second app's target would open beside the demo app, under a
+        # receipt that says the whole run was synthetic.
+        print(
+            "REFUSED: --demo-app is one synthetic app; it can't bind a second "
+            "app with --surface or the config's surfaces:. Nothing was executed."
+        )
+        return 2
+    if api_actuator is not None or cfg.actuation.api:
+        print(
+            "REFUSED: --demo-app is one synthetic app; it can't write through an "
+            "API actuator (actuation.api, --api-base-url or --api-actuator). "
+            "Nothing was executed."
         )
         return 2
     return None

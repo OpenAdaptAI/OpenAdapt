@@ -17,6 +17,10 @@ from openadapt import cli
 from openadapt.cli import main as cli_main
 from openadapt.quickstart.story import Outcome
 
+# The engine tutorial is stubbed here: any installed Flow stands in for one
+# that marks its runs synthetic (see conftest.flow_marks_synthetic_runs).
+pytestmark = pytest.mark.usefixtures("flow_marks_synthetic_runs")
+
 
 @pytest.fixture()
 def engine_calls(monkeypatch):
@@ -192,6 +196,22 @@ def test_a_stopped_stage_names_where_its_files_are(monkeypatch, story_calls):
     assert result.exit_code == 1
     assert "The quickstart stopped: the compiler emitted a placeholder" in result.output
     assert "Anything it wrote is in" in result.output
+
+
+def test_a_flow_that_cannot_mark_its_run_synthetic_stops_cleanly(
+    monkeypatch, story_calls
+):
+    from openadapt.quickstart.screen_check import ScreenCheckError
+
+    def stop(root, **kwargs):
+        raise ScreenCheckError("this quickstart needs a newer openadapt-flow")
+
+    monkeypatch.setattr("openadapt.quickstart.run_quickstart", stop)
+    with CliRunner().isolated_filesystem():
+        result = CliRunner().invoke(cli_main, ["quickstart", "--out", "qs"])
+    assert result.exit_code == 1
+    assert "The quickstart stopped: this quickstart needs a newer" in result.output
+    assert "Traceback" not in result.output
 
 
 @pytest.mark.parametrize("version_info", [(3, 15), (3, 16)])

@@ -2307,30 +2307,33 @@ def _terminate_rejected_run(
     stop a run because its report is unreadable would be the wrong failure.
     """
     from openadapt_flow.ir import RunReport
+    from openadapt_flow.receipt_record import receipt_lock
     from openadapt_flow.transaction import classify_transaction_outcome
 
-    checkpoints.cas_pending(
-        checkpoints.model_digest(pending),
-        pending.model_copy(update={"status": "rejected"}),
-    )
-
-    # Read the report directly rather than through the console's loader: the
-    # console is an optional extra and a presentation layer, and the runtime
-    # must not acquire a dependency on it to end a run.
-    try:
-        report = RunReport.model_validate_json(
-            _sealed.read_text(run_dir / "report.json")
+    with receipt_lock(run_dir) as run_dir:  # reentrant: report.save takes it
+        checkpoints = checkpoints.bound_to(run_dir)  # the run pinned, not the alias
+        checkpoints.cas_pending(
+            checkpoints.model_digest(pending),
+            pending.model_copy(update={"status": "rejected"}),
         )
-    except (OSError, ValueError):
-        return None
-    report.canceled = True
-    outcome = classify_transaction_outcome(report)
-    report.transaction_outcome = outcome.value
-    report.transaction_billable = outcome.is_billable
-    report.transaction_platform_fault = outcome.is_platform_fault
-    # Atomic: a torn report.json would lose the only record this run is over.
-    _sealed.replace_bytes(run_dir / "report.json", report.report_bytes())
-    return outcome.value
+
+        # Read the report directly, not through the console's loader (an optional
+        # presentation extra the runtime must not depend on to end a run).
+        try:
+            report = RunReport.model_validate_json(
+                _sealed.read_text(run_dir / "report.json")
+            )
+        except (OSError, ValueError):
+            return None
+        report.canceled = True
+        outcome = classify_transaction_outcome(report)
+        report.transaction_outcome = outcome.value
+        report.transaction_billable = outcome.is_billable
+        report.transaction_platform_fault = outcome.is_platform_fault
+        # Atomic (a torn report.json would lose the record this run is over),
+        # in the rejection's lock hold: no Seal signs a rejected run's old one.
+        report.save(run_dir)
+        return outcome.value
 
 
 def _approval(

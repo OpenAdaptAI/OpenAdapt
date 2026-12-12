@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -34,11 +34,17 @@ class DispatchError(RuntimeError):
     replay started, when no business effect is possible. Every other dispatch
     error may follow a write, so the service maps it to
     ``reconciliation_required`` instead of ``failed_platform``.
+
+    ``demo_app`` is True when the replay had already been sent to the bundled
+    demo app: the fault's seal is signed with the demo key, like a result.
     """
 
-    def __init__(self, message: str, *, pre_effect: bool = False) -> None:
+    def __init__(
+        self, message: str, *, pre_effect: bool = False, demo_app: bool = False
+    ) -> None:
         super().__init__(message)
         self.pre_effect = pre_effect
+        self.demo_app = demo_app
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,9 @@ class DispatchResult:
     compensation_effect_verified: bool
     workflow_digest: str
     evidence_digest: str
+    #: The run was on the worker's bundled demo app (a synthetic projection or
+    #: an in-process replay on the bundled demo app). Its seal is signed with the demo key.
+    demo_app: bool = False
 
 
 def default_runner(
@@ -103,7 +112,7 @@ def synthetic_runner(
 
     strength = EffectStrengthV1(request.minimum_effect_strength)
     if admission.break_it or _request_break_it(request):
-        return _result(
+        result = _result(
             outcome=ExecuteTerminalOutcomeV1.RECONCILIATION_REQUIRED,
             authorization_passed=True,
             identity_passed=True,
@@ -115,7 +124,8 @@ def synthetic_runner(
             workflow_digest=request.workflow_digest,
             evidence_tag="synthetic-banner-lie",
         )
-    return _result(
+        return replace(result, demo_app=True)
+    result = _result(
         outcome=ExecuteTerminalOutcomeV1.VERIFIED,
         authorization_passed=True,
         identity_passed=True,
@@ -127,6 +137,7 @@ def synthetic_runner(
         workflow_digest=request.workflow_digest,
         evidence_tag="synthetic-verified",
     )
+    return replace(result, demo_app=True)
 
 
 def live_replay(
@@ -207,6 +218,8 @@ def live_replay(
             run_dir,
             authority=admission.qualification_authority_file,
         )
+    # From here the run is on the demo app the worker serves itself, so any
+    # fault below is about that app too and carries ``demo_app``.
     try:
         report = run_demo_workflow_replay(
             workflow=workflow,
@@ -214,10 +227,16 @@ def live_replay(
             run_dir=run_dir,
             break_it=admission.break_it,
         )
+        result = project_run_report(report, workflow_digest=request.workflow_digest)
+    except DispatchError as exc:
+        exc.demo_app = True
+        raise
     except Exception as exc:
         # The replay may have dispatched a write before it failed.
-        raise DispatchError(f"local replay failed: {exc}", pre_effect=False) from exc
-    return project_run_report(report, workflow_digest=request.workflow_digest)
+        raise DispatchError(
+            f"local replay failed: {exc}", pre_effect=False, demo_app=True
+        ) from exc
+    return replace(result, demo_app=True)
 
 
 def _surface_replay(
@@ -307,9 +326,14 @@ def _surface_replay(
     argv += ["--qualification-authority-file", str(authority)]
     report_path = run_dir / "report.json"
     try:
-        # Only this run's report may be read back.
-        report_path.unlink(missing_ok=True)
-    except OSError as exc:
+        from openadapt_flow.receipt_record import receipt_lock, unlink_in_run
+
+        # Only this run's report may be read back; cleared under the lock a
+        # Seal or receipt holds while it signs and publishes the report.
+        if run_dir.is_dir():
+            with receipt_lock(run_dir) as pinned:
+                unlink_in_run(pinned / report_path.name)
+    except (OSError, ValueError) as exc:
         raise DispatchError(
             "an earlier run report could not be cleared", pre_effect=True
         ) from exc
@@ -388,7 +412,7 @@ def project_run_report(report: Any, *, workflow_digest: str) -> DispatchResult:
         effect_ok = False
         observed = None
         delivery_uncertain = True
-    return _result(
+    result = _result(
         outcome=outcome,
         authorization_passed=auth_ok,
         identity_passed=ident_ok,
@@ -403,6 +427,11 @@ def project_run_report(report: Any, *, workflow_digest: str) -> DispatchResult:
         workflow_digest=workflow_digest,
         evidence_tag=str(getattr(report, "bundle_content_digest", "") or "run"),
     )
+    # A report that says it ran on a synthetic app is signed with the demo
+    # key, whichever admission the runner was handling.
+    if getattr(report, "synthetic_app", False) is True:
+        result = replace(result, demo_app=True)
+    return result
 
 
 def _request_break_it(request: ExecuteRequestV1) -> bool:

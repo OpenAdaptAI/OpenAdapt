@@ -127,9 +127,12 @@ def test_post_mockmed_verified_receipt(tmp_path: Path) -> None:
     assert receipt.outcome is ExecuteTerminalOutcomeV1.VERIFIED
     assert receipt_response.headers["X-OpenAdapt-Issuer"] == "self_signed"
     assert receipt_response.headers["X-OpenAdapt-Production-Seal"] == "false"
+    # MockMed is synthetic: the demo key signs it, never the worker's key.
     assert (
-        receipt_response.headers["X-OpenAdapt-Issuer-Fingerprint"] == store.fingerprint
+        receipt_response.headers["X-OpenAdapt-Issuer-Fingerprint"]
+        == store.demo_fingerprint
     )
+    assert receipt_response.headers["X-OpenAdapt-Demo"] == "synthetic-demo-app"
     seal = SelfSignedSealV1.model_validate(
         client.get(f"/seals/{receipt.receipt_id}?format=json").json()
     )
@@ -137,8 +140,9 @@ def test_post_mockmed_verified_receipt(tmp_path: Path) -> None:
     assert seal.production_seal is False
     assert seal.meter_usd == 0.0
     assert seal.verify_host == "local"
-    key = load_or_create_private_key(tmp_path)
+    key = load_or_create_private_key(tmp_path / "demo")
     assert fingerprint_of(key.public_key()) == seal.issuer_key_fingerprint
+    assert seal.issuer_key_fingerprint != store.fingerprint
     canonical = json.dumps(
         seal.receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
@@ -501,3 +505,5 @@ def test_worker_wide_desktop_deployment_does_not_reject_web_admission(
     )
     assert called == ["demo"]
     assert result.outcome is ExecuteTerminalOutcomeV1.VERIFIED
+    # In process, the worker replays only on its bundled demo app.
+    assert result.demo_app is True

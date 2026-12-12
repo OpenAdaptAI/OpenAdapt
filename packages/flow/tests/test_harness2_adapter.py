@@ -198,9 +198,11 @@ def test_rollout_is_scored_by_readback(tmp_path, variant, harness, outcome, flag
     assert score.passed is (outcome in task.expected)
     run = load_run(run_dir)
     assert run["steps"] > 0 and run["agent_cost_usd"] == 0.0
-    # The worker's private key and token do not outlive the rollout.
+    # The worker's private key and token do not outlive the rollout. MockMed
+    # is a bundled synthetic app, so the worker signs with its demo key.
     worker = run_dir / "reward" / "worker"
-    assert (worker / "keys" / "ed25519.pub").is_file()
+    assert (worker / "demo" / "keys" / "ed25519.pub").is_file()
+    assert not (worker / "demo" / "keys" / "ed25519.pem").exists()
     assert not (worker / "keys" / "ed25519.pem").exists()
     assert not (worker / "token").exists()
     # The same task under the same harness reuses the finished run.

@@ -10,6 +10,7 @@ objects; the objects' own behavior is covered by their unit suites.
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 from pathlib import Path
 
@@ -594,7 +595,7 @@ def test_resume_web_default_builds_playwright_backend(
     captured: dict = {}
     _install_fake_browser(monkeypatch, captured)
 
-    import openadapt_flow.runtime.durable as durable_mod
+    durable_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
 
     seen: dict = {}
 
@@ -621,6 +622,20 @@ def test_resume_web_default_builds_playwright_backend(
     assert captured["ctor"]  # Replayer was constructed for the web path
 
 
+def test_resume_refuses_a_report_it_cant_read(
+    tmp_path: Path, monkeypatch, capsys, approver
+) -> None:
+    # A report name on disk that can't be read leaves whether the run was
+    # synthetic unknown: resume() refuses, and the command says so (exit 3).
+    run = _paused_run(tmp_path)
+    assert _approve(run, approver) == 0
+    (run / "report.json").symlink_to(run / "gone.json")
+    _install_fake_browser(monkeypatch, {})
+    rc = main(["resume", str(run), "--require-approval", "--url", "http://app"])
+    assert rc == 3
+    assert "Resume REFUSED" in capsys.readouterr().out
+
+
 def test_resume_wires_all_configured_appliance_tiers(
     tmp_path: Path, monkeypatch, approver
 ) -> None:
@@ -641,7 +656,7 @@ def test_resume_wires_all_configured_appliance_tiers(
 
     appliance = _Appliance()
 
-    import openadapt_flow.runtime.durable as durable_mod
+    durable_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
     import openadapt_flow.runtime.grounder as grounder_mod
     import openadapt_flow.runtime.remote_vlm as remote_mod
 
@@ -743,7 +758,8 @@ def test_resume_windows_config_builds_windows_backend(
 
     import openadapt_flow.report as report_mod
     import openadapt_flow.runtime as runtime_mod
-    import openadapt_flow.runtime.durable as durable_mod
+
+    durable_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
 
     monkeypatch.setattr(runtime_mod, "Replayer", _CapturingReplayer)
     monkeypatch.setattr(
@@ -801,7 +817,8 @@ def test_resume_uses_recorded_citrix_target_and_readiness(
     import openadapt_flow.backends.factory as factory
     import openadapt_flow.report as report_mod
     import openadapt_flow.runtime as runtime_mod
-    import openadapt_flow.runtime.durable as durable_mod
+
+    durable_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
 
     def fake_build(cfg, **kwargs):
         captured["config"] = cfg
@@ -933,7 +950,8 @@ def test_resume_with_a_surface_override_records_it(
     import openadapt_flow.backends.factory as factory
     import openadapt_flow.report as report_mod
     import openadapt_flow.runtime as runtime_mod
-    import openadapt_flow.runtime.durable as durable_mod
+
+    durable_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
 
     seen: dict = {}
 

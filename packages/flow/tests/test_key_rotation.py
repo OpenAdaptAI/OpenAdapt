@@ -608,3 +608,56 @@ def test_actual_external_checkpoint_store_cannot_claim_new_key_coverage(tmp_path
     assert coverage["sets"][0]["covered"] is False
     assert coverage["sets"][0]["reason"] == "external_key_store_unverified"
     assert coverage["key_retirement_authorized"] is False
+
+
+def _without_set_digest(root):
+    header = json.loads((root / sealed_set.HEADER).read_text())
+    del header["set_digest"]  # informational only: v1 still opens without it
+    (root / sealed_set.HEADER).write_text(json.dumps(header, indent=2, sort_keys=True))
+    assert sealed_set.read_header(root)["version"] == 1
+    sealed_set.SealedSet.open(root, OLD).verify_all()
+
+
+def test_v1_set_missing_its_set_digest_refuses_rotation_in_dry_run(tmp_path):
+    """The v2 replacement would carry no set digest, which every reader of a
+    v2 header refuses: the plan refuses before anything is written."""
+    root = fixture(tmp_path)
+    _without_set_digest(root)
+    before = (root / sealed_set.HEADER).read_bytes()
+    with pytest.raises(RotationError, match="replacement_header_invalid"):
+        plan_rewrap(root, old_key=OLD, new_key=NEW, key_id="k2")
+    assert (root / sealed_set.HEADER).read_bytes() == before
+
+
+def test_commit_never_publishes_a_replacement_header_readers_refuse(
+    tmp_path, monkeypatch
+):
+    """A plan that got past planning still refuses at commit, before the
+    header is replaced: disk keeps the readable v1 header."""
+    root = fixture(tmp_path)
+    _without_set_digest(root)
+    monkeypatch.setattr(key_rotation, "_readable", lambda _r: None, raising=False)
+    plan = plan_rewrap(root, old_key=OLD, new_key=NEW, key_id="k2")
+    monkeypatch.undo()
+    before = (root / sealed_set.HEADER).read_bytes()
+    with pytest.raises(RotationError, match="replacement_header_invalid"):
+        rewrap(plan, old_key=OLD, new_key=NEW)
+    with pytest.raises(RotationError, match="replacement_header_invalid"):
+        rewrap(plan, old_key=OLD, new_key=NEW, commit=True)
+    assert (root / sealed_set.HEADER).read_bytes() == before
+    sealed_set.SealedSet.open(root, OLD).verify_all()
+
+
+def test_coverage_records_a_deeply_nested_header_and_checks_later_roots(tmp_path):
+    deep = tmp_path / "deep"
+    deep.mkdir()
+    (deep / sealed_set.HEADER).write_text("[" * 200_000 + "]" * 200_000)
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_set.read_header(deep)
+    later = fixture(tmp_path, name="later")
+    plan = plan_rewrap(later, old_key=OLD, new_key=NEW, key_id="k2")
+    rewrap(plan, old_key=OLD, new_key=NEW, commit=True)
+    coverage = key_coverage([deep, later], keys={"k2": NEW})
+    reasons = [entry["reason"] for entry in coverage["sets"]]
+    assert reasons == ["authentication_failed", "authenticated"]
+    assert coverage["complete"] is False

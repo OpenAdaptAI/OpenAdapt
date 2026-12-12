@@ -52,11 +52,11 @@ import hashlib
 import json
 import os
 import re
-import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Final, Mapping, Optional
+from typing import Any, Final, Iterator, Mapping, Optional
 from urllib.parse import urlsplit
 
 REDACTED: Final = "<redacted>"
@@ -537,8 +537,18 @@ def dumps_report(report: Mapping[str, Any]) -> bytes:
 
 UNREDACTED_DIR: Final = ("private", "unredacted")
 _REPORT_FILES: Final = ("report.json", "report.pre-seal.json")
-_SEAL_FILES: Final = ("seal.json",)
-_ANCHOR_FILE: Final = "seal.anchor.json"
+#: Signed over the original report bytes, so moved aside with it: the run is
+#: sealed and its receipt (and public card) written again over the redacted
+#: report.
+_SEAL_FILES: Final = (
+    "seal.json",
+    "receipt.json",
+    "receipt.private.json",
+    "receipt.card.json",
+)
+#: Public-log anchors of the Seal and of the receipt: either names the
+#: original report, so either refuses redaction.
+_ANCHOR_FILES: Final = ("seal.anchor.json", "receipt.anchor.json")
 
 
 class RedactRunError(RuntimeError):
@@ -560,14 +570,20 @@ class RunRedaction:
         return any(self.redactions.values())
 
 
-def _write_private(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.redact-tmp")
-    descriptor = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+def _present(run: Path, name: str) -> bool:
+    """Whether anything (a dangling link included) is at ``name`` in ``run``,
+    looked up through the handle the receipt lock holds on it."""
+    from openadapt_flow.receipt_record import held_directory
+
+    handle = held_directory(run)
+    try:
+        if handle is None:
+            os.lstat(run / name)
+        else:
+            os.stat(name, dir_fd=handle, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def redact_run(
@@ -582,26 +598,50 @@ def redact_run(
     secret values replaced, each entry marked ``"by": "redact-report"``. The
     original files go to ``private/unredacted/<UTC time>/`` with mode 0600,
     with a ``redaction.json`` that names both digests and no value. A
-    ``seal.json`` over the original bytes moves there too: it can no longer
-    verify, and the run is sealed again over the redacted report. A run whose
-    Seal is anchored in a public log is refused, because its public entry
-    names the original report. Nothing leaves the machine.
+    ``seal.json`` and a receipt (``receipt.json``, ``receipt.private.json``,
+    its public ``receipt.card.json``) over the original bytes move there
+    too: they can no longer verify, and the run is sealed (its receipt
+    written) again over the redacted report. A run whose Seal or receipt is
+    anchored in a public log is refused, because its public entry names the
+    original report. Nothing leaves the machine.
     """
-    from openadapt_flow import sealed_set
+    from openadapt_flow.receipt_record import receipt_lock
+    from openadapt_flow.sealed_maintenance import MaintenanceError
 
     run = Path(run_dir)
+    try:
+        # The whole transaction, checks to replacement, holds the receipt
+        # lock a Seal or receipt holds while it reads, signs and publishes.
+        with receipt_lock(run) as pinned:
+            return _redact_locked(pinned, policy, now)
+    except MaintenanceError as exc:
+        raise RedactRunError(f"{run} is busy (a Seal or receipt): {exc}") from exc
+
+
+def _redact_locked(
+    run: Path, policy: Optional[RedactionPolicy], now: Optional[datetime]
+) -> RunRedaction:
+    from openadapt_flow import sealed_set
+    from openadapt_flow.private_file import read_regular_file, write_private_atomically
+    from openadapt_flow.receipt_record import publish_file
+
     if not (run / "report.json").is_file():
         raise RedactRunError(f"{run} holds no report.json")
     if sealed_set.is_sealed(run):
         raise RedactRunError(
             "the run directory is encrypted at rest; redact it where it is decrypted"
         )
-    if (run / _ANCHOR_FILE).exists():
-        raise RedactRunError(
-            f"{_ANCHOR_FILE} anchors the Seal over the original report in a public "
-            "log; redacting now would leave that entry naming a report you no "
-            "longer publish. Decide with whoever relies on the anchor first"
-        )
+    from openadapt_flow.offline_seal import anchor_present
+
+    for anchor in _ANCHOR_FILES:
+        # On disk, or recorded by a sealed index though a restore dropped it.
+        if _present(run, anchor) or anchor_present(run / anchor):
+            raise RedactRunError(
+                f"{anchor} anchors a signature over the original report in a "
+                "public log; redacting now would leave that entry naming a "
+                "report you no longer publish. Decide with whoever relies on "
+                "the anchor first"
+            )
     policy = policy or load_policy()
     originals: dict[str, bytes] = {}
     rewritten: dict[str, bytes] = {}
@@ -610,7 +650,10 @@ def redact_run(
         path = run / name
         if not path.is_file():
             continue
-        raw = path.read_bytes()
+        try:
+            raw = read_regular_file(path)  # never blocks on a FIFO under the lock
+        except OSError as exc:
+            raise RedactRunError(f"{name} is not a regular file") from exc
         try:
             report = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -630,35 +673,79 @@ def redact_run(
     for parent in (run / UNREDACTED_DIR[0], run.joinpath(*UNREDACTED_DIR)):
         if parent.is_symlink():
             raise RedactRunError(f"{parent} is a symlink")
-    keep.mkdir(parents=True, mode=0o700, exist_ok=False)
-    os.chmod(keep, 0o700)
-    for name, raw in originals.items():
-        _write_private(keep / name, raw)
-    moved: list[str] = []
-    for name in _SEAL_FILES:
-        if (run / name).is_file():
-            shutil.move(str(run / name), str(keep / name))
-            moved.append(name)
-    record = {
-        "schema": "openadapt.report-redaction/v1",
-        "redacted_at": (now or datetime.now(timezone.utc)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        ),
-        "policy": policy.source,
-        "files": {
-            name: {
-                "sha256_before": hashlib.sha256(originals[name]).hexdigest(),
-                "sha256_after": hashlib.sha256(rewritten[name]).hexdigest(),
-                "redactions": [r.wire() for r in found[name]],
-            }
-            for name in originals
-        },
-        "moved_seals": moved,
-    }
-    _write_private(
-        keep / "redaction.json",
-        (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
+    with _kept_directory(run, (*UNREDACTED_DIR, stamp)) as kept:
+        for name, raw in originals.items():
+            write_private_atomically(keep, name, raw, dir_fd=kept)
+        moved: list[str] = []
+        for name in _SEAL_FILES:
+            if (run / name).is_file():
+                _move_aside(run, name, keep, kept)
+                moved.append(name)
+        record = {
+            "schema": "openadapt.report-redaction/v1",
+            "redacted_at": (now or datetime.now(timezone.utc)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "policy": policy.source,
+            "files": {
+                name: {
+                    "sha256_before": hashlib.sha256(originals[name]).hexdigest(),
+                    "sha256_after": hashlib.sha256(rewritten[name]).hexdigest(),
+                    "redactions": [r.wire() for r in found[name]],
+                }
+                for name in originals
+            },
+            "moved_seals": moved,
+        }
+        write_private_atomically(
+            keep,
+            "redaction.json",
+            (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            dir_fd=kept,
+        )
     for name, data in rewritten.items():
-        _write_private(run / name, data)
+        publish_file(run / name, data)
     return RunRedaction(run, found, keep, tuple(moved))
+
+
+@contextmanager
+def _kept_directory(run: Path, names: tuple[str, ...]) -> Iterator[Optional[int]]:
+    """Make ``run/<names...>`` (owner-only, the last one new) and give an open
+    handle on it, every step through the handle the receipt lock holds on
+    ``run`` and never through a link (None where there is no such handle)."""
+    from openadapt_flow.receipt_record import held_directory
+
+    handle = held_directory(run)
+    if handle is None:
+        keep = run.joinpath(*names)
+        keep.mkdir(parents=True, mode=0o700, exist_ok=False)
+        os.chmod(keep, 0o700)
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    current = os.dup(handle)
+    try:
+        for index, name in enumerate(names):
+            try:
+                os.mkdir(name, 0o700, dir_fd=current)
+            except FileExistsError:
+                if index == len(names) - 1:
+                    raise
+            following = os.open(name, flags, dir_fd=current)
+            os.close(current)
+            current = following
+        os.fchmod(current, 0o700)
+        yield current
+    finally:
+        os.close(current)
+
+
+def _move_aside(run: Path, name: str, keep: Path, kept: Optional[int]) -> None:
+    """Move ``run/name`` into the kept directory (``kept``, its handle)."""
+    from openadapt_flow.receipt_record import held_directory
+
+    handle = held_directory(run)
+    if handle is None or kept is None:
+        os.replace(run / name, keep / name)
+        return
+    os.replace(name, name, src_dir_fd=handle, dst_dir_fd=kept)
