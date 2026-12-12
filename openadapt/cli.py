@@ -3018,6 +3018,58 @@ def trust_init_cmd(
             )
 
 
+@main.group("prepare")
+def prepare() -> None:
+    """Review prepare cards on this computer; only the decision is shared."""
+
+
+@prepare.command("serve")
+@click.option(
+    "--dir",
+    "root",
+    default=None,
+    type=click.Path(path_type=Path),
+    help="Card directory (default: ~/.openadapt/prepare).",
+)
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help="Loopback address to listen on; other addresses are refused.",
+)
+@click.option("--port", default=8765, show_default=True, type=int, help="Port.")
+@click.option(
+    "--actor-role",
+    default="clinic_staff",
+    show_default=True,
+    help="Reviewer role recorded with each decision.",
+)
+def prepare_serve_cmd(
+    root: Optional[Path], host: str, port: int, actor_role: str
+) -> None:
+    """Serve the sign-off page on this computer only (loopback)."""
+    from openadapt.local_prepare import (
+        LocalPrepareServer,
+        PrepareError,
+        default_root,
+    )
+
+    try:
+        server = LocalPrepareServer(
+            root or default_root(), host=host, port=port, actor_role=actor_role
+        )
+    except (ValueError, PrepareError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(f"Open {server.session_url}")
+    click.echo("Card details stay on this computer. Press Ctrl-C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
+
+
 @main.command("cohort-receipt")
 @click.option(
     "--worklist",
