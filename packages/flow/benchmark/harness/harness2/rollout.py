@@ -144,11 +144,13 @@ def drop_worker_secrets(worker_dir: Path) -> None:
     """Delete the worker's per-rollout signing key and bearer token.
 
     Each rollout's worker is used once. The receipts it signed stay
-    verifiable with ``keys/ed25519.pub``; the private key and token have no
-    further use, and leaving them in a run directory invites committing them.
+    verifiable with the public key beside it (``demo/keys/ed25519.pub`` for a
+    bundled synthetic app, ``keys/ed25519.pub`` otherwise); the private key and
+    token have no further use, and leaving them in a run directory invites
+    committing them.
     """
 
-    for rel in ("keys/ed25519.pem", "token"):
+    for rel in ("keys/ed25519.pem", "demo/keys/ed25519.pem", "token"):
         (worker_dir / rel).unlink(missing_ok=True)
 
 
