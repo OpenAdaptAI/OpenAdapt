@@ -18,7 +18,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_lock, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     fingerprint_of,
     load_or_create_private_key,
@@ -125,7 +125,7 @@ def test_a_publisher_stopped_after_losing_leaves_no_public_half(
         assert real_publish(path, pem, mode=mode)  # the winner, mid-race
         raise KeyboardInterrupt  # this caller stops right after losing
 
-    monkeypatch.setattr(keys, "_publish_exclusive", lose_then_stop)
+    monkeypatch.setattr(_key_lock, "_publish_exclusive", lose_then_stop)
     with pytest.raises(KeyboardInterrupt):
         load_or_create_private_key(tmp_path)
     pub = tmp_path / "keys" / "ed25519.pub"
@@ -293,7 +293,7 @@ def test_a_live_publish_lock_is_never_stolen_by_age(tmp_path: Path, monkeypatch)
     final = tmp_path / "ed25519.pem"
     real_time = time.time
     with keys._publish_dir_lock(final):
-        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 31)
+        monkeypatch.setattr(time, "time", lambda: real_time() + 31)
         acquired, release = threading.Event(), threading.Event()
         waiter = threading.Thread(target=_try_lock, args=(final, acquired, release))
         waiter.start()
@@ -436,7 +436,7 @@ def test_a_publish_lock_without_its_owner_yet_is_kept_in_the_window(
     try:
         assert appeared.wait(5)
         real_time = time.time
-        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
         assert not lock_dir.exists()  # never empty at its name
         keys._break_stale_lock(lock_dir)
         assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".staging")]
@@ -476,7 +476,7 @@ def test_a_late_waiter_never_clears_a_fresh_holders_lock(tmp_path: Path, monkeyp
             resume.wait(10)
         return alive
 
-    monkeypatch.setattr(keys, "_pid_alive", pid_alive)
+    monkeypatch.setattr(_key_lock, "_pid_alive", pid_alive)
     late = threading.Thread(target=keys._break_stale_lock, args=(lock_dir,))
     late.start()
     assert judged.wait(5)

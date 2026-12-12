@@ -24,6 +24,8 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
+    _receipt_settlement,
     cloud_seal,
     private_file,
     receipt_record,
@@ -261,6 +263,7 @@ def test_a_candidate_replaced_inside_the_hold_refuses_unprepared(tmp_path, monke
         return real(path, digest)
 
     monkeypatch.setattr(receipt_record, "require_candidate", replaced_first)
+    monkeypatch.setattr(_receipt_settlement, "require_candidate", replaced_first)
     prepare, token, fenced, written = _coordinator(run, lambda: None)
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         prepare(token, candidate, expected_report_sha256=_tag(saved_a))
@@ -424,8 +427,8 @@ def test_a_windows_run_made_after_the_pin_attempt_is_pinned_first(
         at_lock.append((len(open_handles), (path / receipt_record.LOCK_FILE).exists()))
         return real_take(path, *rest)
 
-    monkeypatch.setattr(receipt_record, "_run_identity", made_then_identified)
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", take)
+    monkeypatch.setattr(_receipt_run_dir, "_run_identity", made_then_identified)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", take)
     with receipt_record.receipt_lock(run):
         assert [h.closed for h in seen["handles"]] == [False]  # held throughout
     assert at_lock == [(1, False)]  # pinned before the lock file was made

@@ -23,7 +23,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import seal_keys  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, _key_lock, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     load_or_create_private_key,
@@ -151,7 +151,7 @@ def test_a_vault_renamed_during_first_use_is_locked_where_the_key_was_read(
         return token
 
     monkeypatch.setattr(keys.PinnedKeyDir, "check_role", check_then_rename)
-    monkeypatch.setattr(keys, "_acquire_owned_dir", acquire)
+    monkeypatch.setattr(_key_lock, "_acquire_owned_dir", acquire)
     load_or_create_private_key(home, demo=False)
     assert os.stat(moved).st_ino in locked
     assert os.stat(vault).st_ino not in locked
@@ -209,7 +209,7 @@ def test_a_slot_replaced_before_the_key_is_read_yields_the_held_slots_key(
             _write_pem(_pem(home), keys.Ed25519PrivateKey.generate())
         return fd
 
-    monkeypatch.setattr(keys, "_hold_dir", hold_then_replace)
+    monkeypatch.setattr(_key_files, "_hold_dir", hold_then_replace)
     loaded = load_or_create_private_key(home, demo=False)
     assert _hex(loaded) == _hex(held)
 
@@ -253,9 +253,9 @@ def test_a_record_renamed_into_place_is_registered_before_the_lock_is_released(
         if lock_dir.name.endswith(".publish.lock"):
             raise OSError(errno.EIO, "lock release failed", str(lock_dir))
 
-    monkeypatch.setattr(keys, "_LINK_AT", False)
+    monkeypatch.setattr(_key_files, "_LINK_AT", False)
     monkeypatch.setattr(keys.os, "link", no_link)
-    monkeypatch.setattr(keys, "_release_owned_dir", release)
+    monkeypatch.setattr(_key_lock, "_release_owned_dir", release)
     created: list[tuple[Path, int | None]] = []
     path = tmp_path / "ed25519.role.json"
     with pytest.raises(OSError):

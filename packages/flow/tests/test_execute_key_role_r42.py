@@ -21,7 +21,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_roles, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     load_or_create_private_key,
@@ -134,7 +134,7 @@ def test_a_vault_record_another_home_relied_on_is_never_rolled_back(
             raise OSError(errno.EIO, "slot write failed")
         return real_publish(path, *args, **kwargs)
 
-    monkeypatch.setattr(keys, "_publish_role_record", publish)
+    monkeypatch.setattr(_key_roles, "_publish_role_record", publish)
     outcomes: dict[str, BaseException | None] = {}
 
     def bind(name: str, home: Path) -> None:

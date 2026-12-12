@@ -25,6 +25,8 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
+    _receipt_settlement,
     offline_seal,
     receipt_record,
     sealed_set,
@@ -127,6 +129,7 @@ def test_a_report_saved_over_the_correction_keeps_the_barrier(tmp_path, monkeypa
         (run / "report.json").write_bytes(payload + b"\n")
 
     monkeypatch.setattr(receipt_record, "save_report_bytes", save_then_concurrent)
+    monkeypatch.setattr(_receipt_run_dir, "save_report_bytes", save_then_concurrent)
     bound: list[bytes] = []
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         _coordinator(run, bound)(
@@ -203,6 +206,11 @@ def test_the_guard_publishes_with_its_attempt_and_prepared_digest(
     seen: list[dict] = []  # type: ignore[type-arg]
     monkeypatch.setattr(
         receipt_record,
+        "publish_resumed_report",
+        lambda *args, **kwargs: seen.append(kwargs),
+    )
+    monkeypatch.setattr(
+        _receipt_settlement,
         "publish_resumed_report",
         lambda *args, **kwargs: seen.append(kwargs),
     )
@@ -287,7 +295,7 @@ def test_reentry_without_a_handle_refuses_a_replaced_run(
     def no_handle(_run: Path, *_late):  # type: ignore[no-untyped-def]
         yield None  # the Windows branch: no dir_fd
 
-    monkeypatch.setattr(receipt_record, "_pin_directory", no_handle)
+    monkeypatch.setattr(_receipt_run_dir, "_pin_directory", no_handle)
     run = _encrypted_run(tmp_path, "run")
     entered: list[Path] = []
     with receipt_record.receipt_lock(run):
@@ -363,12 +371,12 @@ def test_a_sealed_set_swapped_in_before_locking_gets_no_lock_file(
         os.rename(source, run)  # a finished sealed set at the run's name
         return original(path, sealed, *rest)
 
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", swap_then_take)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", swap_then_take)
     before = sorted(os.listdir(source))
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         with receipt_record.receipt_lock(run):
             pass
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", original)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", original)
     assert refused.value.code == "run_replaced"
     assert sorted(os.listdir(run)) == before  # zero files in the sealed set
     assert receipt_record.LOCK_FILE not in os.listdir(run)

@@ -27,6 +27,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     offline_seal,
     private_file,
     receipt_record,
@@ -327,6 +328,7 @@ def test_a_name_switched_to_plaintext_never_gets_plaintext(
 
     with receipt_record.receipt_lock(run) as pinned:
         monkeypatch.setattr(receipt_record, "held_directory", held_then_switch)
+        monkeypatch.setattr(_receipt_run_dir, "held_directory", held_then_switch)
         with pytest.raises((receipt_record.ReceiptRecordError, PermissionError)):
             receipt_record.publish_file(pinned / "receipt.private.json", b"secret")
         monkeypatch.undo()
@@ -399,6 +401,7 @@ def test_a_resume_never_completes_in_a_replacement(tmp_path, monkeypatch):
         moved.append(_replace_with_copy(run))
 
     monkeypatch.setattr(receipt_record, "save_report_bytes", promote_then_replaced)
+    monkeypatch.setattr(_receipt_run_dir, "save_report_bytes", promote_then_replaced)
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         receipt_record.publish_resumed_report(
             run,

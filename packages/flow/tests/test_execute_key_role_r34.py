@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import json
+import sys
 import threading
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     archived_issuer,
@@ -119,7 +120,7 @@ def test_a_racing_first_registration_never_accepts_the_other_role(
             thread.join()
         real_write_new(path, data, mode=mode)
 
-    monkeypatch.setattr(keys, "_write_new", write_new)
+    monkeypatch.setattr(_key_files, "_write_new", write_new)
     with pytest.raises(ValueError):
         remember_issuer(tmp_path, key, demo=True)
     archived = archived_issuer(tmp_path, fingerprint_of(key.public_key()))
@@ -162,7 +163,7 @@ class _NoExclusiveRename:
 def test_an_unsupported_exclusive_rename_raises_rather_than_replaces(
     tmp_path: Path, monkeypatch
 ):
-    monkeypatch.setattr(keys.sys, "platform", "linux")  # the libc path, anywhere
+    monkeypatch.setattr(sys, "platform", "linux")  # the libc path, anywhere
     monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: _NoExclusiveRename())
     monkeypatch.setattr(ctypes, "get_errno", lambda: errno.ENOTSUP)
     src, dst = tmp_path / "src", tmp_path / "dst"
@@ -181,7 +182,7 @@ def test_publication_stops_without_links_or_an_exclusive_rename(
         raise OSError(errno.ENOTSUP, "hard links unsupported")
 
     monkeypatch.setattr(keys.os, "link", no_link)
-    monkeypatch.setattr(keys.sys, "platform", "linux")  # the libc path, anywhere
+    monkeypatch.setattr(sys, "platform", "linux")  # the libc path, anywhere
     monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: _NoExclusiveRename())
     monkeypatch.setattr(ctypes, "get_errno", lambda: errno.EOPNOTSUPP)
     final = tmp_path / "ed25519.pem"

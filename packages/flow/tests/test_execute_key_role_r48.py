@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
 )
 
 from openadapt_flow import offline_seal, sealed_set  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, _key_lock, keys  # noqa: E402
 from openadapt_flow.offline_seal import (  # noqa: E402
     SEAL_FILE,
     LocalSealError,
@@ -176,14 +176,14 @@ def _race(first, second, pause_target, pause_name, monkeypatch):
 def test_a_receipt_writer_first_makes_a_concurrent_seal_refuse(
     home, tmp_path, monkeypatch
 ):
-    from openadapt_flow import receipt_record
+    from openadapt_flow import _receipt_statement
 
     run = _plain_run(tmp_path)
     other = SoftwareSigner(Ed25519PrivateKey.generate(), "generated")
     receipt, seal = _race(
         lambda: write_receipt_record(run, signer=other, home=home),
         lambda: seal_run(run, home=home),
-        receipt_record,
+        _receipt_statement,
         "build_statement",
         monkeypatch,
     )
@@ -345,7 +345,7 @@ def test_a_fresh_legacy_holder_keeps_its_pid(tmp_path, monkeypatch, by_fd):
             swapped.append(True)
         return False
 
-    monkeypatch.setattr(keys, "_pid_alive", pid_alive)
+    monkeypatch.setattr(_key_lock, "_pid_alive", pid_alive)
     parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY) if by_fd else None
     try:
         keys._break_stale_lock(lock_dir, dir_fd=parent_fd)
@@ -445,7 +445,7 @@ def test_a_failed_close_after_a_failed_enter_closes_the_rest(
     def search_only(fd: int) -> bool:
         raise OSError(errno.EIO, "flag lookup failed")
 
-    monkeypatch.setattr(keys, "_search_only", search_only)
+    monkeypatch.setattr(_key_files, "_search_only", search_only)
     real, close = _closing_with_first_failure(attempted)
     keys.os.close = close
     try:

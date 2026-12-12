@@ -26,6 +26,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     cloud_seal,
     crypto,
     receipt_record,
@@ -374,7 +375,7 @@ def test_a_late_encrypted_run_is_held_through_its_handle(
             staging.rename(late)  # right after it was found missing
         return found
 
-    monkeypatch.setattr(receipt_record, "_run_identity", arrives)
+    monkeypatch.setattr(_receipt_run_dir, "_run_identity", arrives)
     with receipt_record.receipt_lock(late) as pinned:
         handle = receipt_record.held_directory(pinned)
         assert handle is not None
@@ -396,7 +397,7 @@ def test_a_run_replaced_during_attach_is_a_failed_result(
             run.mkdir()
         return real_identity(path, handle)
 
-    monkeypatch.setattr(receipt_record, "_run_identity", rotate)
+    monkeypatch.setattr(_receipt_run_dir, "_run_identity", rotate)
     assert _attach(run) == cloud_seal.AttachResult(False, "run_replaced", "e1")
     assert rotated
 
@@ -410,4 +411,5 @@ def test_a_run_replaced_while_the_report_is_read_is_a_failed_result(
         raise receipt_record.ReceiptRecordError("run_replaced", "moved")
 
     monkeypatch.setattr(receipt_record, "read_in_run", replaced)
+    monkeypatch.setattr(_receipt_run_dir, "read_in_run", replaced)
     assert _attach(run) == cloud_seal.AttachResult(False, "run_replaced", "e1")

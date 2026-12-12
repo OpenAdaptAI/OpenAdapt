@@ -25,7 +25,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import offline_seal, seal_keys  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, _key_lock, _key_roles, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     load_or_create_private_key,
@@ -150,7 +150,7 @@ def test_a_hard_linked_key_is_refused_on_windows(tmp_path: Path, monkeypatch):
             return st
         return os.stat_result((*st[:3], 2, *st[4:10]))
 
-    monkeypatch.setattr(keys.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(keys.os, "fstat", fstat)
     with keys.PinnedKeyDir(pem.parent) as pinned:
         with pytest.raises(keys.HardLinkedKey):
@@ -174,7 +174,7 @@ def test_a_role_lock_that_fails_with_eio_fails_the_bind(tmp_path: Path, monkeypa
             raise OSError(errno.EIO, "I/O error", str(lock_dir))
         return real_acquire(lock_dir, *a, **k)
 
-    monkeypatch.setattr(keys, "_acquire_owned_dir", acquire)
+    monkeypatch.setattr(_key_lock, "_acquire_owned_dir", acquire)
     with pytest.raises(OSError) as raised:
         load_or_create_private_key(home, demo=False)
     assert raised.value.errno == errno.EIO
@@ -200,7 +200,7 @@ def test_a_slot_moved_into_another_home_still_contends_on_its_lock(
             assert go.wait(30)
         return real_publish(*a, **k)
 
-    monkeypatch.setattr(keys, "_publish_role_record", publish)
+    monkeypatch.setattr(_key_roles, "_publish_role_record", publish)
     first: list[BaseException] = []
     second: list[BaseException] = []
 
@@ -335,7 +335,7 @@ def test_a_held_slot_is_kept_when_its_parent_cannot_be_opened(
             raise PermissionError(errno.EACCES, "denied", "..")
         return real_open_dir(name, dir_fd=dir_fd)
 
-    monkeypatch.setattr(keys, "_open_dir", open_dir)
+    monkeypatch.setattr(_key_files, "_open_dir", open_dir)
     fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with keys.PinnedKeyDir(slot, dir_fd=fd) as pinned:

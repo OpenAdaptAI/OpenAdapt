@@ -25,7 +25,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import offline_seal  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, keys  # noqa: E402
 from openadapt_flow.execute.keys import load_or_create_private_key  # noqa: E402
 
 from .test_execute_key_role_r38 import _write_pem  # noqa: E402
@@ -224,7 +224,7 @@ def test_a_garbled_pid_with_an_unreadable_pid_tmp_is_held(
             raise OSError(code, os.strerror(code), str(path))
         return real_read(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(keys, "_read_regular_bytes", read)
+    monkeypatch.setattr(_key_files, "_read_regular_bytes", read)
     assert keys._break_stale_lock(lock_dir) is True  # held, as far as known
     assert (lock_dir / "pid").exists()
     assert (lock_dir / "pid.tmp").exists()
@@ -340,8 +340,8 @@ def test_staging_recovery_stops_when_its_dir_cannot_be_held(
         with real_lock(directory, dir_fd=dir_fd):
             yield
 
-    monkeypatch.setattr(keys, "_open_dir", open_dir)
-    monkeypatch.setattr(keys, "_first_use_lock", first_use_lock)
+    monkeypatch.setattr(_key_files, "_open_dir", open_dir)
+    monkeypatch.setattr(_key_files, "_first_use_lock", first_use_lock)
     keys._clear_dead_staging_beside(link, keys.key_dir(home))
     assert None not in locked
     assert staging.exists()  # left for a recovery that can hold the dir
@@ -366,8 +366,8 @@ def test_a_failed_flag_lookup_closes_every_held_fd(tmp_path: Path, monkeypatch):
     def search_only(fd):
         raise _eio()
 
-    monkeypatch.setattr(keys, "_open_dir", open_dir)
-    monkeypatch.setattr(keys, "_search_only", search_only)
+    monkeypatch.setattr(_key_files, "_open_dir", open_dir)
+    monkeypatch.setattr(_key_files, "_search_only", search_only)
     pinned = keys.PinnedKeyDir(directory)
     with pytest.raises(OSError):
         pinned.__enter__()

@@ -23,7 +23,7 @@ pytest.importorskip("openadapt_types.execute")
 
 from cryptography.hazmat.primitives import serialization  # noqa: E402
 
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_roles, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     fingerprint_of,
@@ -135,7 +135,7 @@ def test_concurrent_first_use_of_both_slots_gives_a_copied_key_one_role(
             pass
         return real_publish(*args, **kwargs)
 
-    monkeypatch.setattr(keys, "_publish_role_record", publish_together)
+    monkeypatch.setattr(_key_roles, "_publish_role_record", publish_together)
     outcomes: dict[bool, BaseException | None] = {}
 
     def bind(demo: bool) -> None:

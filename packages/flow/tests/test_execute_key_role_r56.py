@@ -24,6 +24,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     offline_seal,
     private_file,
     receipt_record,
@@ -116,9 +117,9 @@ def test_a_sealed_dir_swapped_in_before_the_open_is_written_sealed(
         os.rename(source, run)
         return original(path, *late)
 
-    monkeypatch.setattr(receipt_record, "_pin_directory", swap_then_pin)
+    monkeypatch.setattr(_receipt_run_dir, "_pin_directory", swap_then_pin)
     with receipt_record.receipt_lock(run) as pinned:
-        monkeypatch.setattr(receipt_record, "_pin_directory", original)
+        monkeypatch.setattr(_receipt_run_dir, "_pin_directory", original)
         assert receipt_record.held_sealed(pinned) is True  # the directory held
         receipt_record.publish_file(pinned / "receipt.private.json", b"secret")
     assert not (run / "receipt.private.json").exists()  # never plaintext
@@ -143,7 +144,7 @@ def test_a_sealed_dir_swapped_in_while_locking_refuses(
             os.rename(source, run)
             yield
 
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", take)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", take)
     before = sorted(os.listdir(source))
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         with receipt_record.receipt_lock(run):

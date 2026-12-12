@@ -265,7 +265,7 @@ def test_a_holder_evicted_before_writing_its_owner_never_holds(
     try:
         assert appeared.wait(5)
         real_time = time.time
-        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
         keys._break_stale_lock(lock)  # nothing at the name to evict
         assert not lock.exists()
         token = keys._acquire_owned_dir(lock)

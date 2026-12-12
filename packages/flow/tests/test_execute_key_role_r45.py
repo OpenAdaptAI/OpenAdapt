@@ -23,7 +23,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import offline_seal, seal_keys  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, _key_roles, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     load_or_create_private_key,
@@ -187,7 +187,7 @@ def test_a_checked_slot_moved_during_publication_keeps_no_lock(
             demo_slot.mkdir()
         return real_publish(*a, **k)
 
-    monkeypatch.setattr(keys, "_publish_role_record", publish)
+    monkeypatch.setattr(_key_roles, "_publish_role_record", publish)
     load_or_create_private_key(home, demo=False)
     assert moved.exists()
     assert not (moved / keys._ROLE_LOCK_NAME).exists()
@@ -215,7 +215,7 @@ def test_a_held_parent_finds_the_demo_slot_without_its_grandparent(
             raise PermissionError(errno.EACCES, "denied", "..")
         return real_open_dir(name, dir_fd=dir_fd)
 
-    monkeypatch.setattr(keys, "_open_dir", open_dir)
+    monkeypatch.setattr(_key_files, "_open_dir", open_dir)
     with keys.PinnedKeyDir(slot) as pinned:
         assert pinned.fds is not None and len(pinned.fds) == 2
         worker.rename(moved)

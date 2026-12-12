@@ -25,7 +25,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import offline_seal  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_files, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     load_or_create_private_key,
@@ -155,7 +155,7 @@ def test_an_unreadable_legacy_pid_is_never_aged_out(
             raise PermissionError(errno.EACCES, "denied", str(path))
         return real_read(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(keys, "_read_regular_bytes", read)
+    monkeypatch.setattr(_key_files, "_read_regular_bytes", read)
     assert keys._break_stale_lock(lock_dir) is True  # held, as far as known
     assert (lock_dir / name).exists()
 
@@ -374,7 +374,7 @@ def test_staging_recovery_scans_the_directory_it_locked(tmp_path: Path, monkeypa
                 keys.key_dir(source).mkdir()
             yield
 
-    monkeypatch.setattr(keys, "_first_use_lock", first_use_lock)
+    monkeypatch.setattr(_key_files, "_first_use_lock", first_use_lock)
     keys._clear_dead_staging_beside(link, keys.key_dir(home))
     assert moved.exists()
     assert not (moved / staging_name).exists()

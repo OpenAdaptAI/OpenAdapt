@@ -25,6 +25,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     offline_seal,
     receipt_record,
     report_writes,
@@ -335,7 +336,7 @@ def test_a_run_replaced_before_the_hold_refuses(tmp_path, monkeypatch):
             moved.append(_swap(path))
             yield
 
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", take)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", take)
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         with receipt_record.receipt_lock(run):
             pass

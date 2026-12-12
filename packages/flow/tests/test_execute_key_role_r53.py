@@ -28,6 +28,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     offline_seal,
     receipt_record,
     sealed_maintenance,
@@ -262,7 +263,7 @@ def _retarget_on_lock(monkeypatch, alias: Path, second: Path) -> None:
             alias.symlink_to(second, target_is_directory=True)
             yield
 
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", take)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", take)
 
 
 def _two_runs(tmp_path: Path, report: dict) -> tuple[Path, Path, Path]:

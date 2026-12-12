@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import serialization
 pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
 
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow.execute import _key_roles, keys  # noqa: E402
 from openadapt_flow.execute.keys import (  # noqa: E402
     DEMO_KEY_DIR,
     fingerprint_of,
@@ -98,7 +98,7 @@ def test_a_home_named_demo_and_its_demo_slot_bind_a_copied_key_once(
             pass
         return real_publish(*args, **kwargs)
 
-    monkeypatch.setattr(keys, "_publish_role_record", publish_together)
+    monkeypatch.setattr(_key_roles, "_publish_role_record", publish_together)
     outcomes: dict[bool, BaseException | None] = {}
 
     def bind(demo: bool) -> None:

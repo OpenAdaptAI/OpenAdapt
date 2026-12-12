@@ -27,6 +27,8 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
+    _receipt_settlement,
     cloud_seal,
     offline_seal,
     private_file,
@@ -179,6 +181,7 @@ def test_the_guard_saves_and_fences_the_same_bytes(tmp_path, monkeypatch):
         real_save(run_dir, path, _report("B"))  # B replaces A between the two
 
     monkeypatch.setattr(receipt_record, "save_report_bytes", save_then_replaced)
+    monkeypatch.setattr(_receipt_run_dir, "save_report_bytes", save_then_replaced)
     with pytest.raises(receipt_record.ReceiptRecordError, match="settlement_mismatch"):
         guard.prepare_terminal(run, saved_a)
     assert fenced == [_tag(saved_a)]  # B never fenced
@@ -220,6 +223,7 @@ def test_a_candidate_swapped_during_the_barrier_write_is_never_installed(
         return published
 
     monkeypatch.setattr(receipt_record, "publish_file", barrier_then_restore)
+    monkeypatch.setattr(_receipt_run_dir, "publish_file", barrier_then_restore)
     receipt_record.publish_resumed_report(
         run,
         candidate,
@@ -286,6 +290,14 @@ def test_a_report_saved_before_the_correction_is_never_overwritten(
             real_save(run_dir, path, payload),
         ),
     )
+    monkeypatch.setattr(
+        _receipt_run_dir,
+        "save_report_bytes",
+        lambda run_dir, path, payload: (
+            written.append(payload),
+            real_save(run_dir, path, payload),
+        ),
+    )
     failed = RunReport.model_validate({**REPORT, "execution_outcome": "FAILED"})
     bound: list[bytes] = []
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
@@ -310,7 +322,7 @@ def test_the_correction_checks_writes_and_rebinds_in_one_hold(tmp_path, monkeypa
         holds.append(len(receipt_record._held()))
         real_check(pinned, *args)
 
-    monkeypatch.setattr(receipt_record, "_check_settlement", check)
+    monkeypatch.setattr(_receipt_settlement, "_check_settlement", check)
     digest = receipt_record.correct_resumed_report(
         run, attempt="a1", original_sha256=settled, corrected=corrected
     )
@@ -578,13 +590,13 @@ def test_an_unpinned_lock_never_lands_in_a_swapped_sealed_bundle(
         os.rename(source, run)  # a sealed bundle at the run's name
         return original(path, sealed, *rest)
 
-    monkeypatch.setattr(receipt_record, "_pin_directory", no_handle)
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", swap_then_take)
+    monkeypatch.setattr(_receipt_run_dir, "_pin_directory", no_handle)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", swap_then_take)
     before = sorted(os.listdir(source))
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         with receipt_record.receipt_lock(run):
             pass
-    monkeypatch.setattr(receipt_record, "_take_receipt_lock", original)
+    monkeypatch.setattr(_receipt_run_dir, "_take_receipt_lock", original)
     assert refused.value.code == "run_replaced"
     assert sorted(os.listdir(run)) == before
     assert receipt_record.LOCK_FILE not in os.listdir(run)
@@ -667,7 +679,7 @@ def test_reentry_without_a_handle_by_a_moved_name_refuses(tmp_path, monkeypatch)
     def no_handle(_run: Path, *_late):  # type: ignore[no-untyped-def]
         yield None
 
-    monkeypatch.setattr(receipt_record, "_pin_directory", no_handle)
+    monkeypatch.setattr(_receipt_run_dir, "_pin_directory", no_handle)
     run = _plain_run(tmp_path)
     with receipt_record.receipt_lock(run):
         os.rename(run, tmp_path / "moved")

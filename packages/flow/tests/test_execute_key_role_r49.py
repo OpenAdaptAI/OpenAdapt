@@ -29,8 +29,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
     Ed25519PrivateKey,
 )
 
-from openadapt_flow import offline_seal, receipt_record, sealed_set  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
+    _receipt_statement,
+    offline_seal,
+    receipt_record,
+    sealed_set,
+)
+from openadapt_flow.execute import _key_lock, keys  # noqa: E402
 from openadapt_flow.offline_seal import (  # noqa: E402
     SEAL_FILE,
     LocalSealError,
@@ -169,8 +175,9 @@ def test_a_report_changed_while_waiting_for_the_lock_refuses(
             second_at.set()  # the report is read; the lock is next
         return real_lock(run_dir)
 
-    monkeypatch.setattr(receipt_record, "build_statement", build_statement)
+    monkeypatch.setattr(_receipt_statement, "build_statement", build_statement)
     monkeypatch.setattr(receipt_record, "receipt_lock", receipt_lock)
+    monkeypatch.setattr(_receipt_run_dir, "receipt_lock", receipt_lock)
     outcomes: dict[str, object] = {}
 
     def run_as(name, call):
@@ -356,7 +363,7 @@ def test_a_swap_after_the_identity_check_keeps_the_new_lock(
 
 @_POSIX
 def test_without_a_descriptor_a_swapped_lock_is_never_touched(tmp_path, monkeypatch):
-    monkeypatch.setattr(keys, "_LOCK_AT", False)
+    monkeypatch.setattr(_key_lock, "_LOCK_AT", False)
     lock_dir = tmp_path / ".key-role.lock"
     lock_dir.mkdir()
     (lock_dir / "pid").write_text(str(_dead_pid()), "ascii")
@@ -369,7 +376,7 @@ def test_without_a_descriptor_a_swapped_lock_is_never_touched(tmp_path, monkeypa
             swapped.append(True)
         return False
 
-    monkeypatch.setattr(keys, "_pid_alive", pid_alive)
+    monkeypatch.setattr(_key_lock, "_pid_alive", pid_alive)
     keys._break_stale_lock(lock_dir)
     assert swapped
     assert (lock_dir / "pid").read_text("ascii") == fresh

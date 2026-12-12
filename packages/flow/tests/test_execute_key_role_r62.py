@@ -27,6 +27,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     cloud_seal,
     private_file,
     receipt_record,
@@ -342,7 +343,7 @@ def test_a_run_arriving_after_the_second_lookup_is_pinned_or_refused(
             staging.rename(late)  # right after the second lookup found nothing
         return found
 
-    monkeypatch.setattr(receipt_record, "_run_identity", arrives)
+    monkeypatch.setattr(_receipt_run_dir, "_run_identity", arrives)
     try:
         with receipt_record.receipt_lock(late) as pinned:
             if receipt_record.held_sealed(pinned):

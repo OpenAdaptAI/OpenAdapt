@@ -28,6 +28,7 @@ import pytest
 pytest.importorskip("openadapt_types.execute")
 
 from openadapt_flow import (  # noqa: E402
+    _receipt_run_dir,
     cloud_seal,
     crypto,
     private_file,
@@ -391,7 +392,7 @@ def test_a_late_posix_run_is_held_through_its_handle(tmp_path, monkeypatch):
         path.mkdir(exist_ok=True)  # made after the first pin found nothing
         return real_identity(path, handle)
 
-    monkeypatch.setattr(receipt_record, "_run_identity", made_then_identified)
+    monkeypatch.setattr(_receipt_run_dir, "_run_identity", made_then_identified)
     with receipt_record.receipt_lock(run) as pinned:
         handle = receipt_record.held_directory(pinned)
         assert handle is not None
@@ -441,7 +442,7 @@ def test_a_late_windows_run_that_cant_be_pinned_is_run_replaced(tmp_path, monkey
         path.mkdir(exist_ok=True)
         return real_identity(path, handle)
 
-    monkeypatch.setattr(receipt_record, "_run_identity", made_then_identified)
+    monkeypatch.setattr(_receipt_run_dir, "_run_identity", made_then_identified)
     with pytest.raises(receipt_record.ReceiptRecordError) as refused:
         with receipt_record.receipt_lock(run):
             pass

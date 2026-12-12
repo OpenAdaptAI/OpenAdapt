@@ -31,8 +31,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
     Ed25519PrivateKey,
 )
 
-from openadapt_flow import offline_seal, receipt_record, sealed_set  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
+from openadapt_flow import (  # noqa: E402
+    _receipt_statement,
+    offline_seal,
+    receipt_record,
+    sealed_set,
+)
+from openadapt_flow.execute import _key_files, _key_lock, keys  # noqa: E402
 from openadapt_flow.offline_seal import (  # noqa: E402
     SEAL_FILE,
     LocalSealError,
@@ -324,7 +329,7 @@ def test_a_report_saved_while_a_receipt_is_signed_waits(home, tmp_path, monkeypa
         saver.append(thread)
         return real_build(*args, **kwargs)
 
-    monkeypatch.setattr(receipt_record, "build_statement", build_statement)
+    monkeypatch.setattr(_receipt_statement, "build_statement", build_statement)
     envelope = write_receipt_record(run, signer=_signer(), home=home)
     from openadapt_types.receipt import report_subject_match
 
@@ -410,8 +415,8 @@ def test_a_lock_is_never_empty_at_its_name(tmp_path, monkeypatch):
         real_noreplace(src, dst)
 
     monkeypatch.setattr(keys.os, "mkdir", mkdir)
-    monkeypatch.setattr(keys, "_LOCK_AT", False)  # by path: renamed by path
-    monkeypatch.setattr(keys, "_rename_noreplace", noreplace)
+    monkeypatch.setattr(_key_lock, "_LOCK_AT", False)  # by path: renamed by path
+    monkeypatch.setattr(_key_files, "_rename_noreplace", noreplace)
     token = keys._acquire_owned_dir(lock_dir)
     assert token is not None
     assert seen == [sorted([token, *keys._PLACEHOLDERS])]
@@ -481,11 +486,11 @@ class _WindowsShares:
             shares.unlinked_while_pinned.append(parent in shares.pinned.values())
             return real_unlink(path, *a, **k)
 
-        monkeypatch.setattr(keys, "_LOCK_AT", False)
-        monkeypatch.setattr(keys, "_PIN_DENIES_DELETE", True)
-        monkeypatch.setattr(keys, "_open_pinned_dir", open_pinned)
+        monkeypatch.setattr(_key_lock, "_LOCK_AT", False)
+        monkeypatch.setattr(_key_lock, "_PIN_DENIES_DELETE", True)
+        monkeypatch.setattr(_key_lock, "_open_pinned_dir", open_pinned)
         monkeypatch.setattr(keys._DirPin, "close", close)
-        monkeypatch.setattr(keys, "_delete_by_handle", delete)
+        monkeypatch.setattr(_key_lock, "_delete_by_handle", delete)
         monkeypatch.setattr(os, "rename", rename)
         monkeypatch.setattr(os, "rmdir", rmdir)
         monkeypatch.setattr(os, "unlink", unlink)
@@ -558,7 +563,7 @@ def test_without_a_descriptor_a_lock_replaced_before_the_pin_is_kept(
         assert _try_swap(lock_dir, live) is True  # before the name is pinned
         return real_open(path)
 
-    monkeypatch.setattr(keys, "_open_pinned_dir", open_pinned)
+    monkeypatch.setattr(_key_lock, "_open_pinned_dir", open_pinned)
     keys._break_stale_lock(lock_dir)
     assert (lock_dir / "pid").read_text("ascii") == live
 

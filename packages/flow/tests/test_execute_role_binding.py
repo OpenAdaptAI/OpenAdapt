@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -343,10 +344,10 @@ def test_an_evicted_legacy_publisher_never_joins_a_newer_lock(
 ):
     lock = tmp_path / "ed25519.pem.publish.lock"
     os.mkdir(lock)  # the older publisher's mkdir; it pauses here
-    real_time = keys.time.time
-    monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
     keys._break_stale_lock(lock)  # empty past the window: evicted
-    monkeypatch.setattr(keys.time, "time", real_time)
+    monkeypatch.setattr(time, "time", real_time)
     assert not lock.exists()
     token = keys._acquire_owned_dir(lock)
     assert token is not None

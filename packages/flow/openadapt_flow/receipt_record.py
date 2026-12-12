@@ -14,41 +14,28 @@ check, the check's strength and what it didn't check. Signing isn't grading:
 a stopped run gets a receipt, and its outcome is copied, never upgraded.
 
 The schema, verifier and vectors live in :mod:`openadapt_types.receipt`.
+
+The run folder's lock and in-run writes live in ``_receipt_run_dir``, the
+statement's lines in ``_receipt_statement``, and a resumed run's settlement in
+``_receipt_settlement``; every name is re-exported here.
 """
 
 from __future__ import annotations
 
 import base64
-import errno
 import hashlib
 import json
 import os
-import re
 import stat
-import threading
-from collections import Counter
-from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
-    Iterator,
     Mapping,
     Optional,
     Sequence,
 )
-
-from openadapt_flow.verdict import (
-    Obligations,
-    Result,
-    Settlement,
-    Status,
-    Subject,
-    settle,
-)
-from openadapt_flow.verdict_sites import verdict_site
 
 if TYPE_CHECKING:
     from openadapt_types.receipt import ReceiptVerification, RoleKey
@@ -57,17 +44,72 @@ if TYPE_CHECKING:
     from openadapt_flow.runtime.durable.checkpoint import RunManifest
     from openadapt_flow.seal_keys import SealSigner
 
+from openadapt_flow import _receipt_run_dir, _receipt_statement
+from openadapt_flow._receipt_run_dir import (
+    _HELD,
+    LOCK_FILE,
+    ReceiptRecordError,
+    _check_pinned,
+    _classify_pinned,
+    _forget_inherited_holds,
+    _held,
+    _held_at,
+    _pin_directory,
+    _pin_once,
+    _reentered,
+    _run_identity,
+    _sealed_pins,
+    _spelling,
+    _take_receipt_lock,
+    held_directory,
+    held_sealed,
+    publish_file,
+    read_in_run,
+    read_in_run_with_stat,
+    receipt_lock,
+    rename_in_run,
+    save_report_bytes,
+    unlink_in_run,
+)
+from openadapt_flow._receipt_settlement import (
+    SETTLEMENT_BARRIER,
+    TERMINAL_CANDIDATE,
+    _barrier,
+    _check_settlement,
+    _on_disk,
+    _regular_on_disk,
+    _require_attempt,
+    _run_entry,
+    _sha256_tag,
+    correct_resumed_report,
+    promote_report,
+    publish_resumed_report,
+    rebind_settlement,
+    require_candidate,
+    settle_resumed_report,
+    settled_pause,
+)
+from openadapt_flow._receipt_statement import (
+    _EVIDENCE_CHECK,
+    _EVIDENCE_GLOBS,
+    _SHA256,
+    _approval,
+    _evidence_scope,
+    _line,
+    _occurrences,
+    _saves_from_results,
+    _screen_read_every_field,
+    _tally_lines,
+    _verified_verdict,
+    _write_lines,
+    build_statement,
+    evidence_lines,
+)
+
 RECEIPT_FILE = "receipt.json"
 PRIVATE_FILE = "receipt.private.json"
 CARD_FILE = "receipt.card.json"
 ENV_MODE = "OPENADAPT_RECEIPT"
-_SHA256 = re.compile(r"[a-f0-9]{64}")
-
-
-class ReceiptRecordError(RuntimeError):
-    def __init__(self, code: str, detail: str = "") -> None:
-        super().__init__(f"{code}: {detail}" if detail else code)
-        self.code = code
 
 
 def mode_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -76,566 +118,12 @@ def mode_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return env.get(ENV_MODE, "on").strip().lower() not in ("0", "off", "false", "no")
 
 
-def _occurrences(hashes: Sequence[Any]) -> list[Subject]:
-    """One subject per contract hash, numbered per hash, so two effects with
-    the same contract are two obligations."""
-
-    seen: Counter[Any] = Counter()
-    out = []
-    for h in hashes:
-        seen[h] += 1
-        out.append(Subject(surface="effect", key=f"{h}#{seen[h]}"))
-    return out
-
-
-@verdict_site("receipt_record.line", classes="C1 C3")
-def _line(
-    index: int, result: Mapping[str, Any], ledger: Mapping[str, Any] | None
-) -> dict[str, Any]:
-    from openadapt_flow.check_level import CheckLevel, from_verification_tier
-
-    evidence = result.get("effect_evidence") or []
-    planned = list(result.get("effect_contract_hashes") or [])
-    declared = Counter(planned)
-    ledger_effects = ledger["effects"] if ledger is not None else []
-    # A declared effect can lack a bound hash when the run stopped before the
-    # reader ran. Keep the attempted write and withhold its verification.
-    ledger_matches = (
-        ledger is None
-        or Counter(effect.get("contract_hash") for effect in ledger_effects) == declared
-    )
-    observed = Counter(item["effect_contract_hash"] for item in evidence)
-    check = "not_checked"
-    strength = "same_screen" if result.get("postconditions_ok") is True else "none"
-    # A negative aggregate flag covers both a contradiction and an unavailable
-    # reader. Only complete, contract-bound read evidence distinguishes them.
-    if declared and ledger_matches and declared == observed:
-        levels = [
-            from_verification_tier(item["verification_tier"])
-            if type(item.get("verification_tier")) is int
-            else CheckLevel.UNCHECKED
-            for item in evidence
-        ]
-        # The declared effects are the obligations; each read settles the
-        # one its contract hash names. A read below UNCHECKED, or a verdict
-        # nobody listed, is not checked.
-        subjects = _occurrences([item["effect_contract_hash"] for item in evidence])
-        results = [
-            Result.from_code(
-                subject,
-                item["final_verdict"],
-                held=frozenset({"confirmed"}),
-                refuted=frozenset({"refuted"}),
-            )
-            if level > CheckLevel.UNCHECKED
-            else Result.not_checked(subject, "unchecked read")
-            for subject, item, level in zip(subjects, evidence, levels)
-        ]
-        settled = settle(
-            Obligations.fix(_occurrences(planned), source="effect_contract_hashes"),
-            results,
-        )
-        # Anything unread outranks a refutation: a line is refuted only when
-        # every declared effect was read.
-        label = settled.label(precedence=(Status.NOT_CHECKED, Status.REFUTED))
-        if label is Status.REFUTED:
-            check = "refuted"
-        elif (
-            label is Status.HELD
-            and result.get("effect_verified") is True
-            and all(item.get("observed_effect") == "present" for item in evidence)
-            and (ledger is None or ledger.get("status") == "confirmed")
-        ):
-            check = "confirmed"
-        if check != "not_checked":
-            strength = (
-                "read_back"
-                if min(levels) >= CheckLevel.SYSTEM_OF_RECORD
-                else "same_screen"
-            )
-    not_checked: list[str] = []
-    if result.get("effect_approved_unverified") is True:
-        not_checked.append("approved_unverified")
-    if not declared and not ledger_effects:
-        not_checked.append("effect_not_declared")
-    if not result.get("effect_field_checks") and not _screen_read_every_field(result):
-        not_checked.append("field_values")
-    if result.get("postconditions_ok") is None:
-        not_checked.append("postconditions")
-    return {
-        "step": index,
-        "target_kind": "api" if result.get("actuation") == "api" else "gui",
-        "operation": "irreversible_write"
-        if result.get("risk") == "irreversible"
-        else "write",
-        "check": check,
-        "strength": strength,
-        "not_checked": not_checked,
-    }
-
-
-def _approval(
-    report: Mapping[str, Any],
-) -> tuple[Optional[dict[str, Any]], dict[str, Optional[str]]]:
-    """``predicate.approval`` from the report's item-approval block, and its values.
-
-    The source is Flow's approval binding (``report.approval``,
-    ``openadapt.approval-mode-item/v1``): its mode, and each approved
-    ``ItemApprovalRef``. The approver's id is committed, never shown.
-    """
-    block = report.get("approval")
-    if not isinstance(block, Mapping):
-        return None, {}
-    mode = block.get("mode")
-    if mode not in ("each_item", "problems_only", "not_gated"):
-        return None, {}
-    approved = [
-        a
-        for a in block.get("approvals") or []
-        if isinstance(a, Mapping) and a.get("decision") == "approved"
-    ]
-    # The item's final decision decides: earlier "approved" answers never
-    # make a declined, waiting or unanswered item read as approved.
-    if mode == "not_gated" or block.get("decision") != "approved" or not approved:
-        return {"mode": mode, "approver_kind": "none", "commitments": {}}, {}
-    # The weakest approver counts: one delegate's answer among people's makes
-    # the whole run "approved by an agent delegate", never "by a person".
-    kind = (
-        "person" if all(a.get("decided_by") == "human" for a in approved) else "agent"
-    )
-    ids = sorted(
-        str(
-            a.get("approver_id")
-            or (a.get("approver") or {}).get("id")
-            or a.get("approver_kind")
-            or "unknown"
-        )
-        for a in approved
-    )
-    scope = sorted(str(a.get("request_sha256", "")) for a in approved)
-    values: dict[str, Optional[str]] = {
-        "approval.principal": f"{kind}:pr-"
-        + hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()[:16],
-        "approval.scope": hashlib.sha256("\n".join(scope).encode("utf-8")).hexdigest(),
-    }
-    return {"mode": mode, "approver_kind": kind, "commitments": {}}, values
-
-
-def _write_lines(report: Mapping[str, Any], results: list[Any]) -> list[dict[str, Any]]:
-    from openadapt_types.receipt import MAX_LINES
-
-    from openadapt_flow.ir import StepResult
-    from openadapt_flow.transaction import _attempt_state, _is_consequential_result
-
-    # ChangeLedgerEntry.position counts executed (non-skipped) results. A
-    # position, unlike the step ID alone, also identifies repeated loop steps.
-    ledger = report.get("change_ledger", [])
-    if not isinstance(ledger, list) or not all(
-        isinstance(row, Mapping)
-        and type(row.get("position")) is int
-        and row["position"] > 0
-        for row in ledger
-    ):
-        raise ReceiptRecordError("invalid_change_ledger", "invalid position")
-    rows = {row["position"]: row for row in ledger}
-    if len(rows) != len(ledger):
-        raise ReceiptRecordError("invalid_change_ledger", "duplicate position")
-    position = 0
-    lines = []
-    for index, result in enumerate(results):
-        if result.get("skipped") is True:
-            continue
-        position += 1
-        row = rows.pop(position, None)
-        if row is not None and row["step_id"] != result.get("step_id"):
-            raise ReceiptRecordError("invalid_change_ledger", "step mismatch")
-        step = StepResult.model_validate(result)
-        if _attempt_state(step) == "not_actuated":
-            if row is not None:
-                raise ReceiptRecordError("invalid_change_ledger", "undelivered step")
-            continue
-        if row is not None or _is_consequential_result(step):
-            lines.append(_line(index, result, row))
-    if rows:
-        raise ReceiptRecordError("invalid_change_ledger", "missing result")
-    if len(lines) > MAX_LINES:
-        raise ReceiptRecordError(
-            "too_many_writes", "the complete write list exceeds the receipt limit"
-        )
-    return lines
-
-
-@verdict_site("receipt_record.lines", classes="C2 C3")
-def _tally_lines(
-    lines: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, int], Settlement]:
-    """The receipt's line counts and their settlement: every line is one
-    obligation. A check nobody listed counts as not checked, so the three
-    counts always add up to the number of lines."""
-
-    subjects = [Subject(surface="line", key=str(n)) for n in range(len(lines))]
-    settled = settle(
-        Obligations.fix(subjects, source="lines"),
-        [
-            Result.from_code(
-                subject,
-                line.get("check"),
-                held=frozenset({"confirmed"}),
-                refuted=frozenset({"refuted"}),
-            )
-            for subject, line in zip(subjects, lines)
-        ],
-    )
-    confirmed, refuted = len(settled.held), len(settled.refuted)
-    tally = {
-        "confirmed": confirmed,
-        "refuted": refuted,
-        "not_checked": settled.total - confirmed - refuted,
-    }
-    return tally, settled
-
-
-#: Signed per-write receipts a run folder may hold, each one line.
-_EVIDENCE_GLOBS = (
-    ("tx_receipt", "tx-receipt.cose"),
-    ("write_receipt", "*.receipt.cbor"),
-)
-_EVIDENCE_CHECK: dict[str, tuple[str, str, list[str]]] = {
-    "CONFIRMED": ("confirmed", "read_back", []),
-    "REFUTED": ("refuted", "read_back", []),
-}
-
-
-def _verified_verdict(
-    kind: str,
-    path: Path,
-    data: bytes,
-    run_dir: Path,
-    public_raw: Optional[bytes],
-) -> Optional[str]:
-    """The verdict of an evidence receipt that verifies, else None.
-
-    A write receipt must verify against this computer's key; a transaction
-    receipt against the signing key of its own workdir inside this run."""
-    if kind == "write_receipt":
-        if public_raw is None:
-            return None
-        from openadapt_flow.write_receipt import verify
-
-        return str(
-            verify(data, issuer_public=public_raw, log_public=None).payload.verdict
-        )
-    from cryptography.hazmat.primitives import serialization
-
-    from openadapt_flow.tx.receipt import _SIGNER_KEY_FILENAME, verify_tx_receipt
-
-    root = Path(run_dir).resolve()
-    for parent in Path(path).resolve().parents:
-        if root not in (parent, *parent.parents):
-            break
-        key_file = parent / _SIGNER_KEY_FILENAME
-        if key_file.is_file():
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-                Ed25519PrivateKey,
-            )
-
-            key = serialization.load_pem_private_key(key_file.read_bytes(), None)
-            if not isinstance(key, Ed25519PrivateKey):
-                return None
-            return str(verify_tx_receipt(path, key.public_key()).get("outcome"))
-    return None
-
-
-def evidence_lines(
-    run_dir: Optional[Path],
-    first_step: int,
-    *,
-    public_raw: Optional[bytes] = None,
-) -> list[dict[str, Any]]:
-    """One line per transaction or write receipt in ``run_dir``, by digest.
-
-    The line copies the receipt's own verdict (``CONFIRMED``, ``REFUTED``;
-    anything else is ``not_checked``/``uncertain``). Its ``evidence.sha256``
-    names the receipt file, which verifies on its own (``openadapt verify``).
-    """
-    if run_dir is None or not Path(run_dir).is_dir():
-        return []
-    found: list[tuple[str, Path]] = []
-    for kind, pattern in _EVIDENCE_GLOBS:
-        found += [
-            (kind, p) for p in sorted(Path(run_dir).rglob(pattern)) if p.is_file()
-        ]
-    lines: list[dict[str, Any]] = []
-    # Every file counts (truncation class): the caller's line limit decides
-    # what a receipt can show, never a silent cut here.
-    for offset, (kind, path) in enumerate(found):
-        data = path.read_bytes()
-        verdict = None
-        try:
-            # Unverified-evidence class: a verdict is promoted only from a
-            # receipt whose signature verifies; anything else is not checked.
-            verdict = _verified_verdict(kind, path, data, Path(run_dir), public_raw)
-        except Exception:  # noqa: BLE001 - unverifiable: the line says not checked
-            verdict = None
-        check, strength, not_checked = _EVIDENCE_CHECK.get(
-            str(verdict), ("not_checked", "none", ["uncertain"])
-        )
-        lines.append(
-            {
-                "step": first_step + offset,
-                "target_kind": "api",
-                "operation": "write",
-                "check": check,
-                "strength": strength,
-                "not_checked": list(not_checked),
-                "evidence": {"kind": kind, "sha256": hashlib.sha256(data).hexdigest()},
-            }
-        )
-    return lines
-
-
-def build_statement(
-    report: Mapping[str, Any],
-    report_sha256: str,
-    *,
-    flow_version: Optional[str] = None,
-    salt: Any = None,
-    run_dir: Optional[Path] = None,
-    evidence_key: Optional[bytes] = None,
-) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
-    """The ``record/run/v1`` statement for a run report, and its private openings."""
-    from openadapt_types import receipt as r
-
-    from openadapt_flow.public_seal import _checks, _hour, _int
-
-    results = report.get("results")
-    if not isinstance(results, list) or not all(
-        isinstance(x, Mapping) for x in results
-    ):
-        raise ReceiptRecordError("invalid_results", "expected the ordered run results")
-    try:
-        lines = _write_lines(report, results)
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        raise ReceiptRecordError("invalid_write_evidence") from exc
-    # Signed per-write evidence receipts in the run folder join the lines;
-    # every one counts against the limit and decides the outcome.
-    lines += evidence_lines(run_dir, len(results), public_raw=evidence_key)
-    if len(lines) > r.MAX_LINES:
-        raise ReceiptRecordError(
-            "too_many_writes", "the complete write list exceeds the receipt limit"
-        )
-    tally, settled = _tally_lines(lines)
-    outcome, reason = r.receipt_outcome(report.get("execution_outcome"))
-    if outcome == "VERIFIED" and results and "change_ledger" not in report:
-        outcome, reason = "UNKNOWN", "incomplete_write_coverage"
-    # A run that wrote nothing has no line to check; any line that isn't
-    # confirmed keeps the run from VERIFIED.
-    if outcome == "VERIFIED" and settled.total and not settled.passes:
-        outcome, reason = "UNKNOWN", "unverified_write"
-    from openadapt_flow.check_level import VERIFIED_WORD
-
-    scope = _evidence_scope(report, outcome, lines)
-    if (
-        scope is None
-        and outcome == VERIFIED_WORD
-        and isinstance(report.get("readback"), Mapping)
-    ):
-        # Receipts say VERIFIED only on a level 3 or 4 read (check_level).
-        outcome, reason = "UNKNOWN", "below_verified_level"
-        scope = _evidence_scope(report, outcome, lines)
-    bundle = report.get("bundle_content_digest")
-    bundle = bundle if isinstance(bundle, str) and _SHA256.fullmatch(bundle) else None
-    version = bundle or report_sha256
-    subject = [{"name": "report.json", "digest": {"sha256": report_sha256}}]
-    try:
-        subject.append(
-            {
-                "name": "report.canonical",
-                "digest": {"sha256": r.report_canonical_sha256(report)},
-            }
-        )
-    except ValueError:  # a report JSON can't express canonically: file digest only
-        pass
-    if bundle:
-        subject.append({"name": "bundle", "digest": {"sha256": bundle}})
-    name = report.get("workflow_name")
-    values: dict[str, Optional[str]] = {
-        "program_name": name
-        if isinstance(name, str) and r.DISCLOSURE_FIELDS["program_name"].fullmatch(name)
-        else None,
-        "flow_version": flow_version
-        if flow_version and r.DISCLOSURE_FIELDS["flow_version"].fullmatch(flow_version)
-        else None,
-        "run_id": None,
-    }
-    run_id = report.get("run_id")
-    if isinstance(run_id, str) and r.DISCLOSURE_FIELDS["run_id"].fullmatch(run_id):
-        values["run_id"] = run_id
-    approval, approval_values = _approval(report)
-    commitments, openings = r.make_openings({**values, **approval_values}, salt=salt)
-    if approval is not None:
-        approval["commitments"] = {
-            path.split(".", 1)[1]: commitments.pop(path) for path in approval_values
-        }
-    checks = _checks(report)
-    statement: dict[str, Any] = {
-        "_type": r.STATEMENT_TYPE,
-        "subject": subject,
-        "predicateType": r.PREDICATE_TYPE,
-        "predicate": {
-            "program": {"id": r.program_id(name, version), "version_sha256": version},
-            "started_hour": _hour(report.get("started_at")) or "1970-01-01T00:00:00Z",
-            "outcome": outcome,
-            "reason_code": reason,
-            "steps": {
-                "total": len(results),
-                "ok": sum(1 for x in results if x.get("ok") is True),
-            },
-            "lines": lines,
-            "checks": {
-                **{
-                    k: {
-                        "required": v["required"],
-                        "confirmed": min(v["confirmed"], v["required"]),
-                    }
-                    for k, v in checks.items()
-                },
-                "lines_confirmed": tally["confirmed"],
-                "lines_refuted": tally["refuted"],
-                "lines_not_checked": tally["not_checked"],
-            },
-            "model_calls": _int(report.get("model_calls")),
-            "disclosure": {
-                "version": r.PUBLIC_DISCLOSURE_VERSION,
-                "commitments": commitments,
-            },
-            **({"evidence_scope": scope} if scope is not None else {}),
-        },
-    }
-    if approval is not None:
-        statement["predicate"]["approval"] = approval
-    return statement, openings
-
-
-def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """One ``{step_id, checked_how}`` per write result, from its own effect
-    evidence and post-save screen check, by the same rule the run report's
-    ``readback`` block uses (:func:`openadapt_flow.readback_ladder.summarize_report`)."""
-
-    from types import SimpleNamespace
-
-    from openadapt_flow.readback_ladder import summarize_report
-    from openadapt_flow.verification import VerificationTier
-
-    results = []
-    for result in report.get("results") or ():
-        if not isinstance(result, Mapping):
-            continue
-        evidence = [
-            SimpleNamespace(
-                verification_tier=e.get("verification_tier"),
-                final_verdict=e.get("final_verdict"),
-                observed_effect=e.get("observed_effect"),
-            )
-            for e in result.get("effect_evidence") or ()
-            if isinstance(e, Mapping)
-        ]
-        results.append(
-            SimpleNamespace(
-                step_id=result.get("step_id"),
-                effect_evidence=evidence,
-                effect_contract_hashes=list(result.get("effect_contract_hashes") or ()),
-                post_save_screen=result.get("post_save_screen"),
-            )
-        )
-    summary = summarize_report(
-        SimpleNamespace(results=results), VerificationTier.IMMEDIATE_SCREEN
-    )
-    return [
-        {"step_id": save["step_id"], "checked_how": save["checked_how"]}
-        for save in (summary or {}).get("saves") or ()
-    ]
-
-
-def _screen_read_every_field(result: Mapping[str, Any]) -> bool:
-    """Whether the save's post-save screen check read every intended value
-    field by field and found it, with the form closed and no error."""
-
-    try:
-        from openadapt_types.check_level import ScreenCheck
-    except ImportError:  # pragma: no cover - openadapt-types before 0.25
-        return False
-    check = ScreenCheck.from_mapping(result.get("post_save_screen"))
-    return check is not None and check.complete
-
-
-def _evidence_scope(
-    report: Mapping[str, Any], outcome: str, lines: Sequence[Mapping[str, Any]] = ()
-) -> Optional[dict[str, Any]]:
-    """The run's evidence-scope block, or None when it can't be stated.
-
-    None for a ``VERIFIED`` receipt whose evidence doesn't reach the word
-    ``VERIFIED`` (the caller then lowers the outcome), and for a ``VERIFIED``
-    report with no ``readback`` block (made no save, or written before the
-    block existed), which keeps its earlier receipt shape.
-    """
-    try:
-        from openadapt_types.evidence_scope import predicate_evidence_scope_problem
-    except ImportError:  # pragma: no cover - pre-0.24.3 published openadapt-types shim
-        return None
-
-    from openadapt_flow.check_level import VERIFIED_WORD
-    from openadapt_flow.evidence_basis import evidence_scope_for_run
-
-    readback = report.get("readback")
-    readback = readback if isinstance(readback, Mapping) else None
-    if readback is None and outcome == VERIFIED_WORD:
-        return None
-    # Each save's post-save screen check, from the write's own result (never
-    # the summary), keyed by its step. A step that ran more than once (a
-    # loop) earns nothing: its key is left out, so its save has no check.
-    screen_checks: dict[str, Any] = {}
-    repeated: set[str] = set()
-    for result in report.get("results") or ():
-        if not isinstance(result, Mapping) or not result.get("effect_contract_hashes"):
-            continue
-        step = str(result.get("step_id"))
-        if step in screen_checks or step in repeated:
-            repeated.add(step)
-            screen_checks.pop(step, None)
-            continue
-        if isinstance(result.get("post_save_screen"), Mapping):
-            screen_checks[step] = result["post_save_screen"]
-    if readback is not None:
-        # Which saves need a screen check comes from the writes themselves,
-        # never from the summary: a summary that leaves a write out, or
-        # states a stronger level for it, can't excuse its missing check.
-        saves = _saves_from_results(report)
-        readback = dict(readback, saves=saves)
-        if saves:
-            # The run's level is its weakest write's, from the writes too.
-            from openadapt_flow.check_level import CheckLevel
-
-            readback["checked_how"] = min(
-                CheckLevel.from_label(s["checked_how"]) for s in saves
-            ).label
-    try:
-        scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
-    except ValueError:
-        return None
-    if predicate_evidence_scope_problem(
-        {"outcome": outcome, "lines": list(lines), "evidence_scope": scope}
-    ):
-        return None
-    return scope
-
-
 def _write(path: Path, payload: Mapping[str, Any], *, private: bool = False) -> None:
     """Publish a receipt file: in an encrypted run (the default) the receipt
     is a structural file of its set, the private openings and the card are
     sealed with it; in plaintext it is owner-only until it is complete."""
     data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    publish_file(path, data, mode=0o600 if private else 0o644)
+    _receipt_run_dir.publish_file(path, data, mode=0o600 if private else 0o644)
 
 
 def write_receipt_record(
@@ -676,738 +164,10 @@ def write_receipt_record(
     )[0]
 
 
-#: The receipt locks this thread holds (run identity to depth and the
-#: physical run the outermost hold pinned).
-_HELD = threading.local()
-
-
-def _forget_inherited_holds() -> None:
-    """In a child just forked: forget the parent's receipt-lock holds (the
-    lock descriptors themselves are closed by
-    :func:`~.sealed_maintenance._drop_inherited_locks`)."""
-    _HELD.__dict__.clear()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_inherited_holds)
-
-
-def _held() -> dict[Any, list[Any]]:
-    """This thread's receipt-lock holds in this process alone: a child
-    forked inside a hold inherits the thread's table, never its holds (it
-    waits for the lock like any other process)."""
-    tables: dict[int, dict[Any, list[Any]]] = _HELD.__dict__.setdefault("depth", {})
-    return tables.setdefault(os.getpid(), {})
-
-
-#: A plaintext run's receipt lock, inside the run directory itself.
-LOCK_FILE = ".receipt.lock"
-
-
-@contextmanager
-def receipt_lock(run_dir: Path) -> Iterator[Path]:
-    """The one per-run lock the receipt writer and
-    :func:`~openadapt_flow.offline_seal.seal_run` both hold, so a receipt and
-    a Seal are never published on one run by two signers at once.
-
-    Gives the physical run directory it pinned: every read and write under
-    the hold goes through it, never through the caller's name for the run,
-    which may be a link retargeted at another run meanwhile. The caller's
-    name is checked first as it was given (a symbolic link, junction or
-    ``..`` inside a sealed set refuses, :class:`~.sealed_set.SealedSetError`),
-    never after resolving it, which would erase the step that leaves the set.
-    On POSIX the run directory is held open for the whole hold, and
-    :func:`publish_file` writes through that handle: a run renamed away and
-    replaced at its name meanwhile is never written into.
-
-    A plaintext run's lock is :data:`LOCK_FILE` inside the run, so only the
-    run directory need be writable (a read-only parent, a mount point); an
-    encrypted run's is the file beside it
-    (:func:`~.sealed_maintenance.run_lock_path`), never a file of its sealed
-    set. Either is derived from the run alone, so two processes with
-    different ``OPENADAPT_SEALED_LOCK_DIR``, at-rest homes, ``TMPDIR`` or
-    ``HOME`` take the same one, on Windows too. Reentrant in one thread, by
-    the run's device and inode (any spelling of it, another case on a
-    case-insensitive disk included) or the physical path it pinned: a caller
-    that holds it across a state change and the report it publishes (an
-    attended rejection) saves that report under the same hold."""
-    from openadapt_flow import sealed_set
-
-    # The name is checked against sealed sets as given, before any
-    # resolution and before reentry: a held run is never reached by a name
-    # that leaves a set.
-    sealed_set.sealed_root(Path(run_dir) / LOCK_FILE)
-    # A run this thread holds is found by what the name given reaches on
-    # disk (its device and inode, the kernel resolving every link and
-    # ``..`` in turn), never by a lexical spelling; a name a hold was taken
-    # or reentered by that now reaches another directory refuses
-    # (``run_replaced``) while that context is active.
-    entry = _reentered(Path(run_dir))
-    if entry is not None:
-        # The path given back is the hold's: it must still name the run held
-        # (renamed away and another put at its name refuses, ``run_replaced``).
-        _check_pinned(entry[1], entry[2], entry[5])
-        spelling = _spelling(Path(run_dir))
-        bound = spelling not in entry[4]
-        entry[4].add(spelling)
-        entry[0] += 1
-        try:
-            yield entry[1]
-        finally:
-            entry[0] -= 1
-            if bound:
-                entry[4].discard(spelling)
-        return
-    pinned = Path(os.path.realpath(os.fspath(run_dir)))
-    held = _held()
-    # Sealed or plaintext is decided once, on the directory the handle
-    # holds, and the lock is chosen by it: a name switched between a sealed
-    # run and a plaintext directory meanwhile refuses, and every locked
-    # write reads the mode from the hold, never re-classified.
-    late: list[Callable[[], Optional[int]]] = []
-    with _pin_directory(pinned, late) as handle:
-        # The identity taken now is the hold's: every later check (before
-        # the lock file is made, after locking, on reentry) compares the
-        # name against it, never against a fresh look at the pinned path
-        # (which, without a handle, is whatever is at that name now).
-        key = _run_identity(pinned, handle)
-        if late and not isinstance(key, tuple):
-            # Still missing when identified; one there now (a sealed run
-            # renamed into place included) is pinned and identified through
-            # its handle below, never held by its name alone.
-            key = _run_identity(pinned)
-        if late and isinstance(key, tuple):
-            # Made after the first pin found nothing: pinned now (on POSIX
-            # its handle is the hold's), and checked to be the run
-            # identified, before anything else (``run_replaced``).
-            handle = late[0]()
-            if _run_identity(pinned, handle) != key:
-                raise ReceiptRecordError(
-                    "run_replaced", f"{pinned} changed before it was pinned"
-                )
-            _check_pinned(pinned, handle, key)
-        sealed = _classify_pinned(pinned, handle, key)
-        if late and sealed and not isinstance(key, tuple):
-            # A sealed run that arrived after both looks found nothing is
-            # never held by its name alone: pinned through its handle now
-            # and checked to be the run identified, or refused.
-            key = _run_identity(pinned)
-            if not isinstance(key, tuple):
-                raise ReceiptRecordError(
-                    "run_replaced", f"{pinned} came and went before it was pinned"
-                )
-            handle = late[0]()
-            if _run_identity(pinned, handle) != key:
-                raise ReceiptRecordError(
-                    "run_replaced", f"{pinned} changed before it was pinned"
-                )
-            sealed = _classify_pinned(pinned, handle, key)
-        with _take_receipt_lock(pinned, sealed, handle, key):
-            if _classify_pinned(pinned, handle, key) != sealed:
-                raise ReceiptRecordError(
-                    "run_replaced", f"{pinned} changed sealed or plaintext"
-                )
-            if not isinstance(key, tuple) and os.path.lexists(pinned):
-                # Held as missing: a run there now arrived unpinned.
-                raise ReceiptRecordError(
-                    "run_replaced", f"{pinned} arrived after it was locked"
-                )
-            held[key] = [1, pinned, handle, sealed, {_spelling(Path(run_dir))}, key]
-            try:
-                yield pinned
-            finally:
-                del held[key]
-
-
-def _spelling(given: Path) -> str:
-    """``given`` as the caller spelled it, made absolute but never collapsed
-    (``link/..`` is not ``.`` when ``link`` is a link)."""
-    raw = os.fspath(given)
-    return os.path.normcase(
-        raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
-    )
-
-
-def _classify_pinned(pinned: Path, handle: Optional[int], identity: Any = None) -> bool:
-    """Whether the run the handle holds (without one, the run whose device
-    and inode are ``identity``) is written through a sealed set, classified
-    by its name and checked, before and after, to be about that very
-    directory (``run_replaced`` once the name is another)."""
-    from openadapt_flow import sealed_set
-
-    _check_pinned(pinned, handle, identity)
-    sealed = sealed_set.is_sealed_path(pinned) or bool(sealed_set.active_writer(pinned))
-    _check_pinned(pinned, handle, identity)
-    return sealed
-
-
-def _reentered(given: Path) -> Optional[list[Any]]:
-    """This thread's hold on the directory ``given`` reaches on disk (its
-    device and inode, matched against each hold's open handle), else None.
-    A name a hold was taken by, or the run it pinned, that now reaches
-    another directory (a parent or the run retargeted, the run renamed
-    away) refuses (``run_replaced``), never locked as that other run."""
-    held = _held()
-    if not held:
-        return None
-    try:
-        found: Optional[os.stat_result] = os.stat(given)
-    except OSError:
-        found = None
-    reached = None if found is None else (found.st_dev, found.st_ino)
-    spelling = _spelling(given)
-    # A name a hold was taken by stays bound to that hold: reaching another
-    # run (another held one included) refuses, never re-enters it.
-    for entry in held.values():
-        if spelling in entry[4] or spelling == _spelling(entry[1]):
-            if reached is None or entry[5] != reached:
-                raise ReceiptRecordError(
-                    "run_replaced", f"{given} is no longer the run directory locked"
-                )
-            return entry
-    for entry in held.values():
-        if reached is not None and entry[5] == reached:
-            return entry
-    return None
-
-
-def _held_at(pinned: Path) -> Optional[list[Any]]:
-    """This thread's hold whose pinned run is ``pinned`` (by path: the run
-    may have been renamed away, and its name now another directory)."""
-    held = _held()
-    return next((e for e in held.values() if e[1] == pinned), None)
-
-
-@contextmanager
-def _pin_directory(
-    run: Path, late: Optional[list[Callable[[], Optional[int]]]] = None
-) -> Iterator[Optional[int]]:
-    """An open handle on the run directory ``run`` (POSIX; None elsewhere,
-    or when it isn't there yet), never through a link. On Windows the run
-    is held open instead without delete sharing
-    (:func:`~.private_file.pin_windows_directory`), so it can't be renamed
-    away or replaced for the whole hold; that handle is no ``dir_fd``, so
-    None is given. A run not there yet puts in ``late`` the call that pins
-    it for the rest of the context once it is, and gives its handle (one
-    that is gone again, or can't be pinned, refuses ``run_replaced`` on
-    either platform)."""
-    from openadapt_flow.private_file import _windows
-
-    with ExitStack() as stack:
-        found, handle = _pin_once(run, stack)
-        if not found and late is not None:
-
-            def pin_now() -> Optional[int]:
-                try:
-                    again, pinned = _pin_once(run, stack)
-                except OSError as exc:  # PrivateFileError, a link, no directory
-                    raise ReceiptRecordError(
-                        "run_replaced", f"{run} can't be pinned: {exc}"
-                    ) from exc
-                if not again:
-                    raise ReceiptRecordError(
-                        "run_replaced", f"{run} is gone before it was pinned"
-                    )
-                return pinned
-
-            late.append(pin_now)
-        yield None if _windows() else handle
-
-
-def _pin_once(run: Path, stack: ExitStack) -> tuple[bool, Optional[int]]:
-    """Pin ``run`` for the rest of ``stack`` (:func:`_pin_directory`):
-    whether it was there, and its POSIX handle."""
-    from openadapt_flow.private_file import _windows, pin_windows_directory
-
-    if _windows():
-        return bool(stack.enter_context(pin_windows_directory(run))), None
-    directory = getattr(os, "O_DIRECTORY", 0)
-    if os.name != "posix" or not directory:
-        return True, None
-    try:
-        handle = os.open(run, os.O_RDONLY | directory | getattr(os, "O_NOFOLLOW", 0))
-    except FileNotFoundError:
-        return False, None
-    stack.callback(os.close, handle)
-    return True, handle
-
-
-def _check_pinned(run: Path, handle: Optional[int], identity: Any = None) -> None:
-    """Refuse (``run_replaced``) when ``run`` no longer names the directory
-    the hold pinned: it was renamed away and another put at its name.
-    Without a handle (Windows) ``run`` is checked against the device and
-    inode the hold took, ``identity``, when it has one."""
-    if handle is None and not isinstance(identity, tuple):
-        return
-    try:
-        found = os.stat(run)
-        if handle is None:
-            same = (found.st_dev, found.st_ino) == identity
-        else:
-            same = os.path.samestat(found, os.fstat(handle))
-    except OSError:
-        same = False
-    if not same:
-        raise ReceiptRecordError(
-            "run_replaced", f"{run} is no longer the run directory locked"
-        )
-
-
-def held_directory(run: Path) -> Optional[int]:
-    """The open handle this thread's :func:`receipt_lock` holds on ``run``
-    (the physical run it gave), else None; refused (``run_replaced``) once
-    ``run`` names another directory, so nothing is classified, read or
-    written by a name that has left the run. A write through the handle
-    still lands in the run held, never in a replacement, if the run is
-    replaced after this check."""
-    entry = _held_at(Path(run))
-    if entry is None:
-        return None
-    _check_pinned(Path(run), entry[2], entry[5])
-    return entry[2]
-
-
-def held_sealed(run: Path) -> bool:
-    """Whether the run ``run`` is written through its sealed set: as bound
-    when this thread's :func:`receipt_lock` took it (checked first to still
-    be the run held), else classified now."""
-    from openadapt_flow import sealed_set
-
-    entry = _held_at(Path(run))
-    if entry is None:
-        return sealed_set.is_sealed_path(Path(run))
-    _check_pinned(Path(run), entry[2], entry[5])
-    return bool(entry[3])
-
-
-def publish_file(
-    path: Path,
-    data: bytes,
-    *,
-    mode: int = 0o600,
-    overwrite: bool = True,
-    before_replace: Optional[Callable[[], None]] = None,
-    expected: Optional[bytes] = None,
-    exchange: Optional[Callable[[str, Optional[int]], None]] = None,
-    after_replace: Optional[Callable[[], None]] = None,
-) -> bool:
-    """Publish ``data`` as ``path``, a file of a run, whole or not at all
-    (:func:`~.private_file.write_private_atomically`): through the run's
-    sealed set when it is encrypted, once the run is checked to be the one
-    locked; in plaintext through the handle :func:`receipt_lock` holds on
-    it, so a run renamed away and replaced meanwhile is never written into.
-    With ``overwrite=False`` an existing file is kept (False), checked as
-    the bytes take the name (in a sealed run inside the writer's own
-    mutation-lock hold), never by a look before it.
-    ``before_replace`` runs right before the bytes take the name (staged and
-    fsynced first in plaintext; inside the sealed writer's mutation lock,
-    right before the file and index are committed, when encrypted); when it
-    raises, nothing is published.
-
-    Encrypted, the set's directory must still be the run this thread's
-    :func:`receipt_lock` holds, checked inside the writer's hold before
-    anything is staged and again right before the index is written
-    (``run_replaced``: nothing is written into a run put at its name), and
-    ``expected`` replaces only a file still holding exactly those bytes
-    (False otherwise). In plaintext ``exchange`` swaps the bytes in and
-    checks the file displaced, swapping it back when the check raises
-    (nothing is replaced where there is no swap); ``after_replace`` checks
-    something else once the bytes take the name by a swap, swapped back
-    when it raises (nothing is replaced where there is no swap either)
-    (:func:`~.private_file.write_private_atomically`)."""
-    from openadapt_flow import sealed_set
-    from openadapt_flow.private_file import write_private_atomically
-
-    handle = held_directory(path.parent)
-    if held_sealed(path.parent):
-        entry = _held_at(path.parent)
-        identity = entry[5] if entry is not None else None
-        root_identity, check, parent_identity = _sealed_pins(
-            path,
-            identity if isinstance(identity, tuple) else None,
-            handle,
-            before_replace,
-        )
-        # Never plaintext; the checks run inside the set's mutation lock.
-        try:
-            return sealed_set.write_bytes(
-                path,
-                data,
-                sealed_only=True,
-                before_replace=check,
-                overwrite=overwrite,
-                expected=expected,
-                root_identity=root_identity,
-                parent_identity=parent_identity,
-            )
-        except sealed_set.SealedSetReplaced as exc:
-            raise ReceiptRecordError("run_replaced", str(exc)) from exc
-    if expected is not None:
-        raise ValueError("expected bytes are checked in an encrypted run only")
-    return write_private_atomically(
-        path.parent,
-        path.name,
-        data,
-        dir_fd=handle,
-        mode=mode,
-        overwrite=overwrite,
-        before_replace=before_replace,
-        exchange=exchange,
-        after_replace=after_replace,
-    )
-
-
-def _sealed_pins(
-    path: Path,
-    identity: Optional[tuple[int, int]],
-    handle: Optional[int],
-    before: Optional[Callable[[], None]],
-) -> tuple[
-    Optional[tuple[int, int]],
-    Optional[Callable[[], None]],
-    Optional[tuple[int, int]],
-]:
-    """The identity the sealed set holding ``path`` is checked against, the
-    check to run in its writer's hold, and the identity ``path``'s own
-    directory is checked against, for a run (``path.parent``) pinned with
-    ``identity``: the run's when the run is the set's own directory; when
-    the run lies inside the set (a bundle's qualification report), the
-    set's directory's own identity, the run checked against its pin now
-    and again in the hold (``run_replaced``), and the run's pin for the
-    directory the writer writes into through its handle."""
-    from openadapt_flow import sealed_set
-
-    if identity is None:
-        return None, before, None
-    root, rel = sealed_set._locate(path)
-    if root is None or "/" not in rel:
-        return identity, before, None
-    run = path.parent
-    _check_pinned(run, handle, identity)
-    try:
-        found = os.lstat(root)
-    except OSError as exc:
-        raise ReceiptRecordError("run_replaced", f"{root} is gone: {exc}") from exc
-
-    def check() -> None:
-        _check_pinned(run, handle, identity)
-        if before is not None:
-            before()
-
-    return (found.st_dev, found.st_ino), check, identity
-
-
-def rename_in_run(run: Path, source: str, target: str) -> None:
-    """Rename ``source`` to ``target`` in the plaintext run ``run`` (no
-    subdirectory) through the handle :func:`receipt_lock` holds on it."""
-    handle = held_directory(run)
-    if handle is None:
-        os.replace(run / source, run / target)
-        return
-    os.replace(source, target, src_dir_fd=handle, dst_dir_fd=handle)
-
-
-def unlink_in_run(path: Path) -> None:
-    """Remove ``path``, a file of a plaintext run, if it is there, through
-    the handle :func:`receipt_lock` holds on the run."""
-    handle = held_directory(path.parent)
-    try:
-        if handle is None:
-            os.unlink(path)
-        else:
-            os.unlink(path.name, dir_fd=handle)
-    except FileNotFoundError:
-        pass
-
-
-def _run_identity(run: Path, handle: Optional[int] = None) -> Any:
-    """``run``'s device and inode (through ``handle`` when given) while it
-    exists, else its case-folded path."""
-    try:
-        found = os.stat(run) if handle is None else os.fstat(handle)
-    except OSError:
-        return os.path.normcase(os.fspath(run))
-    return (found.st_dev, found.st_ino)
-
-
-@contextmanager
-def _take_receipt_lock(
-    run: Path, sealed: bool, handle: Optional[int] = None, identity: Any = None
-) -> Iterator[None]:
-    from openadapt_flow import sealed_set
-    from openadapt_flow.sealed_maintenance import file_lock, mutation_lock
-
-    # An encrypted run's writes go through its sealed writer, which takes the
-    # set's own lock per write: receipts serialize on the side lock alone. A
-    # plaintext run's is taken with it (whose directory lock is POSIX only).
-    # ``sealed`` is the hold's own classification, never taken again here.
-    # The plaintext lock file is made through the held handle, never by the
-    # run's name: a sealed set put at that name meanwhile gets no file.
-    if sealed:
-        with sealed_set.side_lock(run, "receipt"):
-            yield
-        return
-    if handle is None and not isinstance(identity, tuple):
-        # The run was not there when the hold looked: no lock file is made in
-        # a directory that arrived unidentified (and, on Windows, unpinned).
-        raise FileNotFoundError(errno.ENOENT, "the run directory is not there", run)
-    if handle is None and _classify_pinned(run, None, identity):
-        # No handle to make it through (Windows, where the run is pinned
-        # against renames instead): the name is checked to still be the
-        # plaintext run classified right before the lock file is made by it.
-        raise ReceiptRecordError("run_replaced", f"{run} changed sealed or plaintext")
-    with file_lock(run / LOCK_FILE, dir_fd=handle), mutation_lock(run):
-        yield
-
-
-def save_report_bytes(run: Path, path: Path, payload: bytes) -> None:
-    """Write ``payload`` as ``path``, a report in ``run`` (``RunReport.save``),
-    under :func:`receipt_lock`: a Seal or receipt reads, signs and publishes
-    under it too, so a report saved meanwhile (a replay into the same folder)
-    waits, and what they signed is still ``report.json`` when they publish.
-    The run's name is checked against sealed sets before the run directory
-    is made, so a link or ``..`` out of one never makes a plaintext one."""
-    from openadapt_flow import report_writes, sealed_set
-
-    sealed_set.sealed_root(Path(run) / LOCK_FILE)
-    Path(run).mkdir(parents=True, exist_ok=True)
-    with receipt_lock(run) as pinned:
-        path = pinned / path.name
-        if held_sealed(pinned):  # as bound by the hold, never re-classified
-            publish_file(path, payload)  # the run of a sealed bundle
-        else:
-            report_writes.write_atomically(pinned, path, payload)
-        # Once on disk, keyed by the directory held: signed later only if ours.
-        report_writes.note(pinned, payload)
-
-
-#: A durable resume's terminal report, saved before it is installed as
-#: ``report.json``: while it is in the run, ``report.json`` is not the
-#: run's outcome.
-TERMINAL_CANDIDATE = ".report.terminal-candidate.json"
-
-
-def promote_report(run: Path, candidate: Path) -> None:
-    """Install ``candidate``, a report already saved in ``run``, as its
-    ``report.json`` (a durable resume's terminal report), under
-    :func:`receipt_lock` like every other replacement of ``report.json``, so
-    a Seal or receipt never publishes over a report replaced after it read
-    it. In an encrypted run the rename is a sealed rewrite."""
-    from openadapt_flow import sealed_set
-
-    with receipt_lock(run) as pinned:
-        candidate = pinned / candidate.name
-        if held_sealed(pinned):
-            publish_file(pinned / "report.json", sealed_set.read_bytes(candidate))
-            sealed_set.unlink(candidate)
-        else:
-            rename_in_run(pinned, candidate.name, "report.json")
-
-
-#: A durable resume's settlement barrier: written before its terminal report
-#: is installed and removed only once the pause is consumed and the ledger
-#: projection (or its fail-closed correction) is bound. While it is in the
-#: run, ``report.json`` may still change (a ``FAILED`` correction) or no
-#: longer match the durable state (a failed commit): nothing signs it.
-SETTLEMENT_BARRIER = ".settlement.pending"
-
-
-def publish_resumed_report(
-    run: Path,
-    candidate: Path,
-    complete: Callable[[Path], None],
-    *,
-    attempt: str,
-    report_sha256: str,
-) -> None:
-    """Settle a durable resume: raise its :data:`SETTLEMENT_BARRIER`, install
-    its terminal ``candidate`` as ``report.json`` (the verified bytes read
-    once, never the candidate re-read or renamed), then ``complete`` (consume the pause, in the run pinned), in one
-    :func:`receipt_lock` hold. The pause is never cleared while the
-    pre-resume report is still ``report.json``, and no Seal or receipt reads
-    between the two; a crash between them leaves the pause, which refuses
-    signing (``restartable_run``). The barrier stays (refusing signing,
-    ``settlement_pending``) after a failed commit or a crash, until
-    :func:`settle_resumed_report` lowers it. It names the run held (device
-    and inode), the continuation ``attempt`` and ``report_sha256``, the
-    digest the terminal commit prepared, so it is lowered only for that
-    report. A candidate that is no longer those bytes refuses
-    (``settlement_mismatch``) before anything is installed or consumed: the
-    pause stays and ``report.json`` is untouched."""
-    from openadapt_flow import sealed_set
-
-    _require_attempt(attempt)
-    with receipt_lock(run) as pinned:
-        # Read once: these verified bytes are what is installed, never the
-        # candidate's name again (a file restored there meanwhile).
-        data = require_candidate(pinned / candidate.name, report_sha256)
-        publish_file(
-            pinned / SETTLEMENT_BARRIER, _barrier(pinned, attempt, report_sha256)
-        )
-        save_report_bytes(pinned, pinned / "report.json", data)
-        if held_sealed(pinned):
-            sealed_set.unlink(pinned / candidate.name, missing_ok=True)
-        else:
-            unlink_in_run(pinned / candidate.name)
-        complete(pinned)
-
-
-def require_candidate(candidate: Path, report_sha256: str) -> bytes:
-    """``candidate``'s bytes, read once under :func:`receipt_lock`, refused
-    (``settlement_mismatch``) unless their digest is ``report_sha256``: a
-    terminal candidate another writer saved over the one prepared is never
-    fenced or installed."""
-    with receipt_lock(candidate.parent) as pinned:
-        try:
-            data = read_in_run(pinned / candidate.name)
-        except OSError as exc:
-            raise ReceiptRecordError("settlement_mismatch", str(exc)) from exc
-        # Compared under the hold: a caller that keeps holding it (terminal
-        # preparation) fences these bytes before another writer can save.
-        if _sha256_tag(data) != report_sha256:
-            raise ReceiptRecordError(
-                "settlement_mismatch",
-                f"{candidate.name} is not the terminal report prepared",
-            )
-    return data
-
-
-def _require_attempt(attempt: Optional[str]) -> None:
-    """Refuse (``settlement_mismatch``) a settlement with no attempt: every
-    barrier names the continuation attempt that raised it."""
-    if not isinstance(attempt, str) or not attempt:
-        raise ReceiptRecordError(
-            "settlement_mismatch", "a settlement names its continuation attempt"
-        )
-
-
-def _sha256_tag(raw: bytes) -> str:
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
-
-
-def _barrier(pinned: Path, attempt: str, report_sha256: str) -> bytes:
-    """A settlement barrier's bytes: the run held, its attempt, its report."""
-    run = list(_run_identity(pinned, held_directory(pinned)))
-    record = {"run": run, "attempt": attempt, "report_sha256": report_sha256}
-    return (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
-
-
-def _check_settlement(pinned: Path, attempt: str, report_sha256: str, now: str) -> None:
-    """Refuse (``settlement_mismatch``) unless the held run's barrier names
-    this run (device and inode), ``attempt`` (never none) and ``report_sha256``,
-    and ``report.json`` is now the report whose digest is ``now``: a report
-    saved meanwhile by another writer is never settled as this one."""
-    try:
-        record = json.loads(read_in_run(pinned / SETTLEMENT_BARRIER))
-        report = _sha256_tag(read_in_run(pinned / "report.json"))
-    except (OSError, ValueError) as exc:
-        raise ReceiptRecordError("settlement_mismatch", str(exc)) from exc
-    held = list(_run_identity(pinned, held_directory(pinned)))
-    if (
-        not isinstance(record, dict)
-        or record.get("run") != held
-        or not attempt
-        or record.get("attempt") != attempt
-        or record.get("report_sha256") != report_sha256
-        or report != now
-    ):
-        raise ReceiptRecordError(
-            "settlement_mismatch",
-            "the settlement barrier or report.json is not the report settled",
-        )
-
-
-def rebind_settlement(
-    run: Path,
-    *,
-    attempt: str,
-    report_sha256: str,
-    previous_sha256: Optional[str] = None,
-) -> None:
-    """Check a raised :data:`SETTLEMENT_BARRIER` names its continuation
-    ``attempt`` (the terminal commit's), or, with ``previous_sha256``, move
-    it from that report to its fail-closed ``FAILED`` correction
-    ``report_sha256``, which must be ``report.json`` now
-    (``settlement_mismatch`` otherwise; the barrier is kept)."""
-    _require_attempt(attempt)
-    with receipt_lock(run) as pinned:
-        _check_settlement(
-            pinned, attempt, previous_sha256 or report_sha256, report_sha256
-        )
-        publish_file(
-            pinned / SETTLEMENT_BARRIER, _barrier(pinned, attempt, report_sha256)
-        )
-
-
-def correct_resumed_report(
-    run: Path, *, attempt: str, original_sha256: str, corrected: bytes
-) -> str:
-    """Install ``corrected``, a durable resume's fail-closed ``FAILED``
-    correction, as ``report.json`` and move its :data:`SETTLEMENT_BARRIER`
-    to it, in one :func:`receipt_lock` hold, and give its digest. Before a
-    byte is written the barrier must name ``attempt`` and
-    ``original_sha256`` and ``report.json`` still be that report: one saved
-    over it meanwhile (even one newline apart) refuses
-    (``settlement_mismatch``), left as it is with the barrier kept."""
-    _require_attempt(attempt)
-    corrected_sha256 = _sha256_tag(corrected)
-    with receipt_lock(run) as pinned:
-        _check_settlement(pinned, attempt, original_sha256, original_sha256)
-        save_report_bytes(pinned, pinned / "report.json", corrected)
-        rebind_settlement(
-            pinned,
-            attempt=attempt,
-            report_sha256=corrected_sha256,
-            previous_sha256=original_sha256,
-        )
-    return corrected_sha256
-
-
-def settle_resumed_report(run: Path, *, report_sha256: str, attempt: str) -> None:
-    """Lower a durable resume's :data:`SETTLEMENT_BARRIER` (under
-    :func:`receipt_lock`) once its pause is consumed and its final report's
-    ledger projection or fail-closed correction is bound: only when the
-    barrier names the run held, ``attempt`` and ``report_sha256``, and
-    ``report.json`` is still that report (``settlement_mismatch`` otherwise,
-    the barrier kept and signing still refused). ``attempt`` is required."""
-    from openadapt_flow import sealed_set
-
-    _require_attempt(attempt)
-    with receipt_lock(run) as pinned:
-        _check_settlement(pinned, attempt, report_sha256, report_sha256)
-        if held_sealed(pinned):
-            sealed_set.unlink(pinned / SETTLEMENT_BARRIER, missing_ok=True)
-        else:
-            unlink_in_run(pinned / SETTLEMENT_BARRIER)
-
-
-def read_in_run(path: Path) -> bytes:
-    """``path``, a file of a run, read through its sealed set when the run
-    is encrypted (as the hold bound it), else from a regular file only,
-    without following a link or blocking, through the handle
-    :func:`receipt_lock` holds on the run when this thread holds it."""
-    return read_in_run_with_stat(path)[0]
-
-
-def read_in_run_with_stat(path: Path) -> tuple[bytes, Optional[os.stat_result]]:
-    """:func:`read_in_run`, and in plaintext the file as the descriptor
-    that read it saw it (None encrypted): the identity of the very bytes
-    read, never of a file renamed over ``path`` since."""
-    from openadapt_flow import sealed_set
-    from openadapt_flow.private_file import read_regular_file_with_stat
-
-    if held_sealed(path.parent):
-        return sealed_set.read_bytes(path), None
-    handle = held_directory(path.parent)
-    if handle is None:
-        return read_regular_file_with_stat(path)
-    return read_regular_file_with_stat(Path(path.name), dir_fd=handle)
-
-
 def _signed_receipt(run_dir: Path, *args: Any) -> tuple[dict[str, Any], bool]:
     """:func:`write_receipt_record`, and whether the demo key signed it: what
     the run's receipt line says, never re-read from its provenance."""
-    with receipt_lock(run_dir) as pinned:
+    with _receipt_run_dir.receipt_lock(run_dir) as pinned:
         return _write_locked(pinned, *args)
 
 
@@ -1487,102 +247,6 @@ def _read_existing(path: Path) -> bytes:
     from openadapt_flow.offline_seal import read_run_file
 
     return read_run_file(path)
-
-
-def settled_pause(run_dir: Path) -> Any:
-    """The run's durable pause (None when it has none), refused while the
-    run can still continue (``restartable_run``), while its state can't be
-    read (``settlement_unknown``), while a durable resume's terminal report
-    is saved but not yet ``report.json`` (``resume_unpublished``), or while
-    its settlement is not yet bound (``settlement_pending``): only a settled
-    run's report is signed.
-
-    No pause is "none" only when nothing is at either name of the pause
-    record (``ENOENT``) and no sealed index records one. Either name is read
-    as a regular file only, never through a link and without blocking,
-    before its record is believed: a link (to a valid record included), a
-    directory, a FIFO, a record that reads as JSON ``null`` or anything
-    unreadable there is unknown state, never "settled"."""
-    from openadapt_flow.runtime.durable.checkpoint import (
-        ENC_SUFFIX,
-        PENDING_FILENAME,
-        CheckpointStore,
-    )
-
-    try:
-        # Written and removed on disk, never through a sealed writer (a set
-        # only adopts it), so judged by what is on disk alone.
-        names = (PENDING_FILENAME, PENDING_FILENAME + ENC_SUFFIX)
-        present = [name for name in names if _on_disk(run_dir / name)]
-        for name in present:
-            _regular_on_disk(run_dir / name)
-        pending = CheckpointStore(run_dir).bound_to(run_dir).read_pending()
-        if pending is None and present:
-            raise ValueError("the durable pause record is unreadable")
-    except Exception as exc:
-        raise ReceiptRecordError(
-            "settlement_unknown", "cannot read durable run state"
-        ) from exc
-    if pending is not None and pending.status in {"pending", "approved", "continuing"}:
-        raise ReceiptRecordError(
-            "restartable_run", "the durable run can still continue"
-        )
-    try:
-        unpublished = _run_entry(run_dir / TERMINAL_CANDIDATE)
-        unsettled = _run_entry(run_dir / SETTLEMENT_BARRIER)
-    except Exception as exc:
-        raise ReceiptRecordError(
-            "settlement_unknown", "cannot read durable run state"
-        ) from exc
-    if unpublished:
-        raise ReceiptRecordError(
-            "resume_unpublished",
-            "a durable resume's terminal report is not yet report.json",
-        )
-    if unsettled:
-        raise ReceiptRecordError(
-            "settlement_pending",
-            "a durable resume's terminal commit or ledger projection is unbound",
-        )
-    return pending
-
-
-def _regular_on_disk(path: Path) -> None:
-    """Refuse (``OSError``) unless ``path`` is a regular file, opened without
-    following a link or blocking (through the held run's handle when this
-    thread holds its lock)."""
-    from openadapt_flow.private_file import read_regular_file
-
-    handle = held_directory(path.parent)
-    if handle is None:
-        read_regular_file(path)
-    else:
-        read_regular_file(Path(path.name), dir_fd=handle)
-
-
-def _on_disk(path: Path) -> bool:
-    """Whether any entry (a dangling link or a directory included) is at
-    ``path``; only "no such file" is absent, anything else raises."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _run_entry(path: Path) -> bool:
-    """Whether anything is at ``path`` in a run: any entry (a dangling link
-    or a directory included), or a file its sealed set holds or its index
-    records. Only "no such file" is absent; anything that can't be looked
-    at raises."""
-    from openadapt_flow import sealed_set
-    from openadapt_flow.offline_seal import recorded_in_index
-
-    if _on_disk(path):
-        return True
-    if not held_sealed(path.parent):
-        return False
-    return sealed_set.is_file(path) or recorded_in_index(path)
 
 
 def refuse_unpublished_rejection(pending: Any, report: Mapping[str, Any]) -> None:
@@ -1674,7 +338,7 @@ def _write_locked(
     except KeyUnavailable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
     _refuse_other_seal(run_dir, digest, chosen)
-    statement, openings = build_statement(
+    statement, openings = _receipt_statement.build_statement(
         report,
         digest,
         flow_version=flow_version,
@@ -2412,3 +1076,97 @@ def _with_anchor(
                 result, signer_lines=(*result.signer_lines, line)
             )
     return r._refuse("inconsistent", f"{path.name} doesn't verify for this receipt")
+
+
+# Every name here and in the parts, so existing imports of any keep working.
+__all__ = [
+    "after_run_notes",
+    "_approval",
+    "_awaiting_counterparty",
+    "AWAITING_REASON",
+    "_barrier",
+    "_both_absent",
+    "build_statement",
+    "CARD_FILE",
+    "_check_pinned",
+    "_check_settlement",
+    "_classify_pinned",
+    "correct_resumed_report",
+    "ENV_MODE",
+    "_EVIDENCE_CHECK",
+    "_EVIDENCE_GLOBS",
+    "evidence_lines",
+    "_evidence_scope",
+    "_finished_set",
+    "_forget_inherited_holds",
+    "_HELD",
+    "_held",
+    "_held_at",
+    "held_directory",
+    "held_sealed",
+    "_line",
+    "load_role_registry",
+    "local_registry",
+    "LOCK_FILE",
+    "manifest_paths",
+    "mode_enabled",
+    "_occurrences",
+    "_on_disk",
+    "_pin_directory",
+    "_pin_once",
+    "_pinned_cloud_keys",
+    "_plaintext_report",
+    "post_command_notes",
+    "PRIVATE_FILE",
+    "promote_report",
+    "public_reveal",
+    "publish_file",
+    "publish_resumed_report",
+    "_read_existing",
+    "read_in_run",
+    "read_in_run_with_stat",
+    "read_manifest",
+    "rebind_settlement",
+    "receipt_after_run",
+    "RECEIPT_FILE",
+    "receipt_lock",
+    "_receipt_present",
+    "ReceiptRecordError",
+    "_reentered",
+    "_refuse_other_seal",
+    "refuse_unpublished_rejection",
+    "_regular_on_disk",
+    "rename_in_run",
+    "_report_bytes",
+    "report_bytes_or_refuse",
+    "report_is_synthetic",
+    "_require_attempt",
+    "require_candidate",
+    "_run_entry",
+    "_run_identity",
+    "save_report_bytes",
+    "save_settled_report",
+    "_saves_from_results",
+    "_screen_read_every_field",
+    "_sealed_pins",
+    "settle_resumed_report",
+    "settled_pause",
+    "SETTLEMENT_BARRIER",
+    "_SHA256",
+    "_sha256_tag",
+    "_signed_receipt",
+    "_spelling",
+    "_take_receipt_lock",
+    "_tally_lines",
+    "TERMINAL_CANDIDATE",
+    "unlink_in_run",
+    "_verified_verdict",
+    "verify_run_receipt",
+    "_with_anchor",
+    "_write",
+    "_write_lines",
+    "_write_locked",
+    "write_public_card",
+    "write_receipt_record",
+    "_writer_header_intact",
+]

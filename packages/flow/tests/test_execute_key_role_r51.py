@@ -30,8 +30,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
 )
 
 from openadapt_flow import offline_seal, receipt_record, sealed_set  # noqa: E402
-from openadapt_flow.execute import keys  # noqa: E402
-from openadapt_flow.offline_seal import SEAL_FILE, LocalSealError, seal_run  # noqa: E402
+from openadapt_flow.execute import _key_lock, keys  # noqa: E402
+from openadapt_flow.offline_seal import (  # noqa: E402
+    SEAL_FILE,
+    LocalSealError,
+    seal_run,
+)
 from openadapt_flow.receipt_record import (  # noqa: E402
     ReceiptRecordError,
     write_receipt_record,
@@ -430,7 +434,7 @@ def test_a_read_only_parent_with_an_unreadable_lock_is_never_read_only(
     (lock / f"{keys._OWNER_PREFIX}{os.getpid()}.feed").write_text("")
     lock.chmod(0o000)
     slot.chmod(0o555)
-    monkeypatch.setattr(keys, "_UNREADABLE_LOCK_WAIT_S", 0.3)
+    monkeypatch.setattr(_key_lock, "_UNREADABLE_LOCK_WAIT_S", 0.3)
     try:
         with pytest.raises(OSError) as busy:
             with keys._role_locks([(slot, None)]):
