@@ -126,6 +126,17 @@ export DIR` writes the two **public** keys for a verifier to pin.
 `receipt verify` needs both public keys and refuses without them: a receipt
 checked only against a key it carries proves nothing about who issued it.
 
+## Encrypted evidence in zero-PHI mode
+
+With `OPENADAPT_ZERO_PHI_MODE=true`, the private evidence file is encrypted
+with AES-256-GCM under `OPENADAPT_BUNDLE_KEY`
+(`openadapt_flow.encrypted_sidecar`). The receipt id is in the associated
+data, so the file opens only beside its own receipt. If the key is not set,
+`issue` refuses with `evidence_key_unavailable` and writes nothing; this
+machine's generated at-rest key does not stand in for it. `receipt verify
+--evidence` decrypts the file when the key is set. Without zero-PHI mode the
+evidence file is plaintext JSON, as before.
+
 ## Transparency log
 
 The default log is local: an append-only file of leaf hashes under
