@@ -63,7 +63,7 @@ register(
     SiteSpec(
         id="receipt_record.line",
         classes="C1 C3",
-        target="openadapt_flow.receipt_record:_line",
+        target="openadapt_flow._receipt_statement:_line",
         run=lambda ev: receipt_record._line(0, ev["result"], ev["ledger"]),
         is_pass=lambda out: out["check"] == "confirmed",
         level=lambda out: _CHECK_LEVEL.get(out["check"], Status.NOT_CHECKED),
@@ -123,7 +123,7 @@ register(
     SiteSpec(
         id="receipt_record.lines",
         classes="C2 C3",
-        target="openadapt_flow.receipt_record:_tally_lines",
+        target="openadapt_flow._receipt_statement:_tally_lines",
         run=receipt_record._tally_lines,
         is_pass=_keeps_verified,
         seeds=lambda: [
