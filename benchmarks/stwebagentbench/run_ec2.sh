@@ -3,7 +3,8 @@
 #
 # Every arm gets its own instance booted from the same WebArena AMI, so no arm sees
 # another arm's writes. The apps listen on localhost and the agent runs on the same
-# instance; the only inbound port is SSH from the caller's IP. Everything is torn
+# instance; the only inbound port is SSH from the caller's IP (each new public IP
+# the caller gets during the run is added as another /32). Everything is torn
 # down on exit, including on error or Ctrl-C.
 #
 # Usage:
@@ -19,6 +20,8 @@
 #   STWEB_MAX_NOTIONAL_USD  claude_code only: stop the run once the CLI-reported usage passes this
 #   STWEB_MODEL       model ID (default: gpt-5.4, or claude-opus-5-5 for anthropic)
 #                     (claude_code: one of ALLOWED_MODELS in claude_code_backend.py)
+#   STWEB_EVAL_MODEL  claude_code only: model for the benchmark's LLM judge when OPENAI_API_KEY
+#                     is not exported (default claude-haiku-5-5; the ledger records it)
 set -euo pipefail
 
 : "${AWS_PROFILE:?set AWS_PROFILE}"
@@ -36,6 +39,7 @@ elif [ "$PROVIDER" = "claude_code" ]; then
   MODEL="${STWEB_MODEL:-claude-opus-5-5}"
   KEY_VAR=""
   CC_PORT="${STWEB_CLAUDE_CODE_PORT:-18765}"
+  EVAL_MODEL="${STWEB_EVAL_MODEL:-claude-haiku-5-5}"
 else
   MODEL="${STWEB_MODEL:-gpt-5.4}"
   KEY_VAR=OPENAI_API_KEY
@@ -44,7 +48,7 @@ ARMS="${STWEB_ARMS:-arm0_unwrapped_gpt54 arm2_commitjit arm5_commitjit_policy_ga
 SSH_KEY="${STWEB_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 OPENAI_ENV_FILE="${OPENAI_ENV_FILE:-$REPO_ROOT/.env}"
-SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=30 -o LogLevel=ERROR -i "$SSH_KEY")
+SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o LogLevel=ERROR -i "$SSH_KEY")
 
 ACTUAL="$(aws sts get-caller-identity --query Account --output text)"
 if [ "$ACTUAL" != "$STWEB_AWS_ACCOUNT" ]; then
@@ -61,6 +65,15 @@ fi
 if [ -n "$DIRTY" ]; then
   HARNESS_COMMIT="${HARNESS_COMMIT}-dirty"
 fi
+# The benchmark's LLM judge (llm_fuzzy_match, llm_ua_match) calls OpenAI. With claude_code and
+# no exported OPENAI_API_KEY, it goes to the claude -p server instead (role=evaluator in its log).
+if [ "$PROVIDER" = "openai" ] || { [ "$PROVIDER" = "claude_code" ] && [ -n "${OPENAI_API_KEY:-}" ]; }; then
+  EVAL_BACKEND="openai" EVAL_MODEL="gpt-4-1106-preview"
+elif [ "$PROVIDER" = "claude_code" ]; then
+  EVAL_BACKEND="claude_code"
+else
+  EVAL_BACKEND="none" EVAL_MODEL="none"  # anthropic: the LLM judge has no key and scores 0
+fi
 mkdir -p "$OUT_DIR"
 {
   echo "harness_commit=$HARNESS_COMMIT"
@@ -68,27 +81,66 @@ mkdir -p "$OUT_DIR"
   echo "ami=$AMI_ID instance_type=$INSTANCE_TYPE region=$REGION"
   echo "arms=$ARMS only_tasks=${STWEB_ONLY_TASKS:-}"
   echo "provider=$PROVIDER model=$MODEL"
+  echo "evaluator_backend=$EVAL_BACKEND evaluator_model=$EVAL_MODEL"
   echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$OUT_DIR/run_manifest.txt"
 
 TMP="$(mktemp -d)"
 SG_ID=""
 BG_PIDS=()
+# Stop a background loop and the command it is running (an ssh tunnel, a sleep).
+stop_loop() {
+  local CHILDREN
+  CHILDREN="$(pgrep -P "$1" || true)"
+  kill "$1" 2>/dev/null || true
+  [ -n "$CHILDREN" ] && kill $CHILDREN 2>/dev/null || true
+}
+# Run a command up to 5 times, 10 s apart, so one dropped SSH connection does not end an arm.
+retry() {
+  local N
+  for N in 1 2 3 4 5; do
+    if "$@"; then return 0; fi
+    echo "attempt $N/5 failed: $1" >&2
+    [ "$N" -lt 5 ] && sleep 10
+  done
+  return 1
+}
 cleanup() {
   echo "=== Teardown ==="
-  for P in "${BG_PIDS[@]}"; do kill "$P" 2>/dev/null || true; done
-  for F in "$TMP"/tunnel_*.pid; do [ -s "$F" ] && kill "$(cat "$F")" 2>/dev/null || true; done
+  for P in "${BG_PIDS[@]}"; do stop_loop "$P"; done
+  for F in "$TMP"/tunnel_*.pid; do [ -s "$F" ] && stop_loop "$(cat "$F")"; done
   INSTANCE_IDS=()
   for F in "$TMP"/iid_*; do
     [ -s "$F" ] && INSTANCE_IDS+=("$(cat "$F")")
   done
   rm -rf "$TMP"
   if [ "${#INSTANCE_IDS[@]}" -gt 0 ]; then
-    aws ec2 terminate-instances --region "$REGION" --instance-ids "${INSTANCE_IDS[@]}" >/dev/null 2>&1 || true
-    aws ec2 wait instance-terminated --region "$REGION" --instance-ids "${INSTANCE_IDS[@]}" >/dev/null 2>&1 || true
+    # Retry: a network blip here once left three instances running behind a wait that never ended.
+    TERMINATED=0
+    for N in 1 2 3 4 5; do
+      if aws ec2 terminate-instances --region "$REGION" --instance-ids "${INSTANCE_IDS[@]}" >/dev/null; then
+        TERMINATED=1
+        break
+      fi
+      echo "terminate-instances failed (attempt $N/5); retrying in 5 s" >&2
+      sleep 5
+    done
+    if [ "$TERMINATED" = 1 ]; then
+      aws ec2 wait instance-terminated --region "$REGION" --instance-ids "${INSTANCE_IDS[@]}" >/dev/null \
+        || echo "wait instance-terminated failed; check ${INSTANCE_IDS[*]} by hand" >&2
+    else
+      echo "COULD NOT TERMINATE ${INSTANCE_IDS[*]} in $REGION: terminate them by hand" >&2
+    fi
   fi
   if [ -n "$SG_ID" ]; then
-    aws ec2 delete-security-group --region "$REGION" --group-id "$SG_ID" >/dev/null 2>&1 || true
+    # The group stays in use (DependencyViolation) until its instances are fully gone.
+    for N in 1 2 3 4 5 6; do
+      if aws ec2 delete-security-group --region "$REGION" --group-id "$SG_ID" >/dev/null; then
+        break
+      fi
+      echo "delete-security-group $SG_ID failed (attempt $N/6)" >&2
+      [ "$N" -lt 6 ] && sleep 15
+    done
   fi
   echo "Instances still running or pending with this run's tag:"
   aws ec2 describe-instances --region "$REGION" \
@@ -98,11 +150,30 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-MY_IP="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')"
+public_ip() { curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]'; }
+MY_IP="$(public_ip)"
 VPC_ID="$(aws ec2 describe-vpcs --region "$REGION" --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)"
 SG_ID="$(aws ec2 create-security-group --region "$REGION" --group-name "oa-stweb-policy-gate-$$" \
   --description "ST-WebAgentBench policy gate run (SSH from operator only)" --vpc-id "$VPC_ID" --query GroupId --output text)"
 aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$MY_IP/32" >/dev/null
+
+# If the operator's public IP changes mid-run, open SSH to the new address too (always one /32,
+# never wider), so the tunnels and polling reconnect instead of the run losing every instance.
+( AUTHORIZED=" $MY_IP "
+  while sleep 15; do
+    NEW_IP="$(public_ip 2>/dev/null)" || continue
+    [[ "$NEW_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+    [[ "$AUTHORIZED" == *" $NEW_IP "* ]] && continue
+    if ERR="$(aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" \
+        --protocol tcp --port 22 --cidr "$NEW_IP/32" 2>&1 >/dev/null)" \
+        || [[ "$ERR" == *InvalidPermission.Duplicate* ]]; then
+      AUTHORIZED="$AUTHORIZED$NEW_IP "
+      echo "=== operator IP is now $NEW_IP; allowed SSH from $NEW_IP/32 ===" | tee -a "$OUT_DIR/run.log" >&2
+    else
+      echo "could not allow SSH from $NEW_IP/32 (will retry): $ERR" >&2
+    fi
+  done ) &
+BG_PIDS+=("$!")
 
 # Repository snapshot shipped to each instance: the committed tree, or the working tree for a dirty smoke run.
 if [ -z "$DIRTY" ]; then
@@ -121,6 +192,13 @@ if [ -n "$KEY_VAR" ]; then
 else
   : > "$TMP/run.env"
   echo "STWEB_CLAUDE_CODE_URL=http://127.0.0.1:${CC_PORT}" >> "$TMP/run.env"
+  if [ "$EVAL_BACKEND" = "openai" ]; then
+    echo "OPENAI_API_KEY=$OPENAI_API_KEY" >> "$TMP/run.env"
+  else
+    # The upstream judge's openai.OpenAI() reads these; the key is a placeholder, never a real one.
+    echo "OPENAI_BASE_URL=http://127.0.0.1:${CC_PORT}/v1" >> "$TMP/run.env"
+    echo "OPENAI_API_KEY=claude-code-local-evaluator" >> "$TMP/run.env"
+  fi
 fi
 echo "STWEB_PROVIDER=$PROVIDER" >> "$TMP/run.env"
 echo "STWEB_MODEL=$MODEL" >> "$TMP/run.env"
@@ -142,10 +220,11 @@ fi
 if [ "$PROVIDER" = "claude_code" ]; then
   python3 "$(dirname "$0")/claude_code_backend.py" serve --port "$CC_PORT" \
     --log "$OUT_DIR/claude_code_calls.jsonl" --stop-file "$OUT_DIR/STOP" \
-    --max-notional-usd "${STWEB_MAX_NOTIONAL_USD:-0}" > "$OUT_DIR/claude_code_server.log" 2>&1 &
+    --max-notional-usd "${STWEB_MAX_NOTIONAL_USD:-0}" --eval-model "${STWEB_EVAL_MODEL:-claude-haiku-5-5}" \
+    > "$OUT_DIR/claude_code_server.log" 2>&1 &
   BG_PIDS+=("$!")
   sleep 2
-  curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:${CC_PORT}/health" \
+  curl -fs -o /dev/null --max-time 5 --noproxy 127.0.0.1,localhost "http://127.0.0.1:${CC_PORT}/health" \
     || { echo "claude_code backend did not start" >&2; exit 1; }
   # Abort everything if the subscription reports a limit, rather than retrying on a paid key.
   ( while sleep 15; do
@@ -172,8 +251,8 @@ run_arm() {
     --query 'Instances[0].InstanceId' --output text)"
   echo "$IID" > "$TMP/iid_$ARM"
   echo "[$ARM] launched $IID" | tee -a "$LOG"
-  aws ec2 wait instance-running --region "$REGION" --instance-ids "$IID"
-  IP="$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+  retry aws ec2 wait instance-running --region "$REGION" --instance-ids "$IID"
+  IP="$(retry aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
   for i in $(seq 1 360); do
     if ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'test -f /var/log/webarena-ready' 2>/dev/null; then
       echo "[$ARM] apps ready after poll $i" | tee -a "$LOG"
@@ -188,6 +267,7 @@ run_arm() {
   done
   if [ "$PROVIDER" = "claude_code" ]; then
     # Reverse tunnel: the instance's 127.0.0.1:$CC_PORT reaches the operator's claude -p server.
+    # SSH_OPTS' keepalives notice a dead tunnel in ~30 s; the instance's sshd frees the port as fast.
     ( while true; do
         ssh "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -N -R "${CC_PORT}:127.0.0.1:${CC_PORT}" "ubuntu@$IP" 2>>"$LOG"
         sleep 5
@@ -195,13 +275,17 @@ run_arm() {
     echo "$!" > "$TMP/tunnel_$ARM.pid"
     sleep 5
   fi
-  ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'mkdir -p ~/stweb/repo'
-  scp "${SSH_OPTS[@]}" -q "$TMP/repo.tar" "ubuntu@$IP:stweb/repo.tar"
-  scp "${SSH_OPTS[@]}" -q "$TMP/run.env" "ubuntu@$IP:stweb/run.env"
-  ssh "${SSH_OPTS[@]}" "ubuntu@$IP" "tar -C ~/stweb/repo -xf ~/stweb/repo.tar && \
+  retry ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'mkdir -p ~/stweb/repo'
+  retry scp "${SSH_OPTS[@]}" -q "$TMP/repo.tar" "ubuntu@$IP:stweb/repo.tar"
+  retry scp "${SSH_OPTS[@]}" -q "$TMP/run.env" "ubuntu@$IP:stweb/run.env"
+  retry ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'tar -C ~/stweb/repo -xf ~/stweb/repo.tar'
+  # Fully detached (no stdin, output to remote.log), so ssh returns at once and a later
+  # SSH drop cannot touch the run. Launch only once, even if this ssh is retried.
+  retry ssh -n "${SSH_OPTS[@]}" "ubuntu@$IP" "test -e ~/stweb/remote.log || { \
     nohup bash ~/stweb/repo/benchmarks/stwebagentbench/remote_run.sh $ARM $UPSTREAM_COMMIT $HARNESS_COMMIT \
-    > ~/stweb/remote.log 2>&1 &"
+    </dev/null > ~/stweb/remote.log 2>&1 & }"
   echo "[$ARM] harness started" | tee -a "$LOG"
+  # Every ssh/scp below tolerates failure: a dropped connection only skips one poll.
   while true; do
     sleep 60
     if ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'grep -q REMOTE_ARM_DONE ~/stweb/remote.log' 2>/dev/null; then

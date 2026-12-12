@@ -2,7 +2,8 @@
 # Runs one arm of the ST-WebAgentBench harness on a WebArena test instance.
 # Called by run_ec2.sh over SSH from the directory holding the repository snapshot.
 #   remote_run.sh <arm> <upstream_commit> <harness_commit>
-# Reads OPENAI_API_KEY from ./run.env (deleted when the run ends). Optional STWEB_ONLY_TASKS.
+# Reads the model settings and any API key from ./run.env (deleted when the run ends).
+# Optional STWEB_ONLY_TASKS.
 set -euo pipefail
 ARM="$1"
 UPSTREAM_COMMIT="$2"
@@ -70,7 +71,7 @@ source "$WORK/run.env"
 set +a
 if [ "${STWEB_PROVIDER:-openai}" = "claude_code" ]; then
   # Model calls go back to the operator's machine through the SSH reverse tunnel.
-  curl -fs -o /dev/null --max-time 5 "${STWEB_CLAUDE_CODE_URL:-http://127.0.0.1:18765}/health" \
+  curl -fs -o /dev/null --max-time 5 --noproxy 127.0.0.1,localhost "${STWEB_CLAUDE_CODE_URL:-http://127.0.0.1:18765}/health" \
     || { echo "claude_code backend not reachable through the tunnel" >&2; exit 1; }
 fi
 export STWEB_DIR="$WORK/ST-WebAgentBench"

@@ -14,9 +14,17 @@ Two halves:
   tokens, error) to a JSONL file. A usage-limit or rate-limit error writes a stop
   file, and ``run_ec2.sh`` aborts the run when it appears, instead of retrying on
   a paid key.
+- The same server answers ``POST /v1/chat/completions`` in the OpenAI shape, so
+  the benchmark's own LLM judge (``llm_fuzzy_match`` and ``llm_ua_match``, which
+  build ``openai.OpenAI()`` and so honour ``OPENAI_BASE_URL``) runs on the
+  subscription too. Whatever model the judge asks for (upstream hardcodes
+  ``gpt-4-1106-preview``) is ignored: every judge call runs on the operator's
+  ``--eval-model`` and is logged with ``"role": "evaluator"``.
 - ``ClaudeCodeChatClient`` (used by the harness on each test instance) posts the
   harness's chat-style call to that server, which an SSH reverse tunnel exposes
-  on the instance's 127.0.0.1, and returns the shape the harness reads.
+  on the instance's 127.0.0.1, and returns the shape the harness reads. While
+  the tunnel is down (the operator's IP changed, say) it keeps reconnecting for
+  up to 90 s; a limit reply stops the run at once.
 
     python benchmarks/stwebagentbench/claude_code_backend.py serve --port 18765 --log calls.jsonl --stop-file STOP
 """
@@ -24,6 +32,7 @@ Two halves:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -33,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claude_adapter import convert_messages  # noqa: E402
 
 DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_EVAL_MODEL = "claude-haiku-5-5"
 # A request names its model; only these reach the CLI's argv. Effort comes from
 # the operator's command line and is checked against the CLI's levels.
 ALLOWED_MODELS = (
@@ -165,10 +176,15 @@ def parse_output(stdout: str) -> Dict[str, Any]:
 
 
 def run_claude(
-    payload: Dict[str, Any], effort: str, timeout_s: float, cwd: str
+    payload: Dict[str, Any],
+    effort: str,
+    timeout_s: float,
+    cwd: str,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """One ``claude -p`` call; ``model`` overrides the request's model (the judge route)."""
     system, converted = convert_messages(payload.get("messages") or [])
-    model = pinned_model(str(payload.get("model") or DEFAULT_MODEL))
+    model = pinned_model(model or str(payload.get("model") or DEFAULT_MODEL))
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
     with tempfile.TemporaryDirectory(prefix="stweb-sys-") as tmp:
         system_file = os.path.join(tmp, "system.txt")
@@ -206,7 +222,9 @@ def serve(
     max_parallel: int,
     timeout_s: float,
     max_notional_usd: float = 0.0,
+    eval_model: str = DEFAULT_EVAL_MODEL,
 ) -> None:
+    eval_model = pinned_model(eval_model)
     sem = threading.Semaphore(max_parallel)
     log_lock = threading.Lock()
     spent = {"notional_usd": 0.0}
@@ -226,14 +244,27 @@ def serve(
 
         def do_POST(self) -> None:  # noqa: N802
             body = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            path = self.path.rstrip("/")
+            if path not in ("/v1/chat", "/v1/chat/completions"):
+                self._reply(404, {"error": "not found"})
+                return
+            evaluator = path == "/v1/chat/completions"
             if stop_file.exists():
                 self._reply(503, {"error": "run stopped: subscription limit"})
                 return
             t0 = time.time()
+            client_model = ""
             try:
                 payload = json.loads(body)
+                client_model = str(payload.get("model") or "")[:80]
                 with sem:
-                    out = run_claude(payload, effort, timeout_s, cwd)
+                    out = run_claude(
+                        payload,
+                        effort,
+                        timeout_s,
+                        cwd,
+                        model=eval_model if evaluator else None,
+                    )
             except Exception as exc:  # report, never crash the server
                 out = {
                     "is_error": True,
@@ -241,6 +272,10 @@ def serve(
                     "content": "",
                 }
             out["latency_s"] = round(time.time() - t0, 2)
+            out["role"] = "evaluator" if evaluator else "agent"
+            if evaluator:
+                # Logged only; the judge's requested model never reaches the CLI.
+                out["client_model"] = client_model
             limit = bool(
                 out.get("is_error") and _LIMIT_RE.search(str(out.get("error", "")))
             )
@@ -266,7 +301,11 @@ def serve(
                 rec = {k: v for k, v in out.items() if k != "content"}
                 rec["utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 f.write(json.dumps(rec) + "\n")
-            self._reply(503 if limit else (502 if out.get("is_error") else 200), out)
+            code = 503 if limit else (502 if out.get("is_error") else 200)
+            if evaluator:
+                self._reply(code, openai_completion(out, eval_model))
+            else:
+                self._reply(code, out)
 
         def _reply(self, code: int, obj: Dict[str, Any]) -> None:
             data = json.dumps(obj).encode()
@@ -277,6 +316,37 @@ def serve(
             self.wfile.write(data)
 
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
+def openai_completion(out: Dict[str, Any], model: str) -> Dict[str, Any]:
+    """One call's result as an OpenAI ``chat.completion`` (or ``error``) body."""
+    if out.get("is_error"):
+        return {
+            "error": {
+                "message": str(out.get("error") or "claude -p call failed"),
+                "type": "server_error",
+            }
+        }
+    prompt = int(out.get("prompt_tokens") or 0)
+    completion = int(out.get("completion_tokens") or 0)
+    return {
+        "id": f"chatcmpl-claude-code-{time.time_ns()}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": out.get("content", "")},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        },
+    }
 
 
 class _Completions:
@@ -297,11 +367,21 @@ class _Completions:
 class ClaudeCodeChatClient:
     """The subset of ``openai.OpenAI`` the harness uses, served by the controller's ``claude -p``."""
 
-    def __init__(self, url: Optional[str] = None, retries: int = 2) -> None:
+    def __init__(
+        self,
+        url: Optional[str] = None,
+        retries: int = 2,
+        reconnect_s: float = 90.0,
+        backoff_s: float = 1.0,
+    ) -> None:
         self.url = (
             url or os.environ.get("STWEB_CLAUDE_CODE_URL") or DEFAULT_URL
         ).rstrip("/") + "/v1/chat"
         self.retries = retries
+        self.reconnect_s = reconnect_s
+        self.backoff_s = backoff_s
+        # The server is always on loopback (directly or through the tunnel): never use a proxy.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.stats: Dict[str, int] = {"calls": 0, "errors": 0}
         self.chat = SimpleNamespace(completions=_Completions(self))
 
@@ -316,12 +396,15 @@ class ClaudeCodeChatClient:
             }
         ).encode()
         last = ""
-        for attempt in range(self.retries + 1):
+        failures = 0
+        drops = 0
+        deadline = time.monotonic() + self.reconnect_s
+        while True:
             req = urllib.request.Request(
                 self.url, data=body, headers={"Content-Type": "application/json"}
             )
             try:
-                with urllib.request.urlopen(req, timeout=300) as resp:
+                with self._opener.open(req, timeout=300) as resp:
                     out = json.loads(resp.read())
                 self.stats["calls"] += 1
                 return SimpleNamespace(
@@ -337,12 +420,27 @@ class ClaudeCodeChatClient:
                 )
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode(errors="replace")[:300]
-                if exc.code == 503:
+                if exc.code in (429, 503):  # a limit: stop now, never retry
                     raise StopRun(detail) from exc
                 last = f"HTTP {exc.code}: {detail}"
-            except Exception as exc:  # tunnel hiccup: retry, then give up
+            except (
+                urllib.error.URLError,  # refused, or timed out connecting
+                ConnectionError,  # reset or refused mid-request
+                http.client.RemoteDisconnected,
+            ) as exc:
+                # The tunnel is down: keep reconnecting until the deadline.
                 last = f"{type(exc).__name__}: {exc}"
-            time.sleep(2 * (attempt + 1))
+                pause = min(self.backoff_s * 2**drops, 10.0)
+                drops += 1
+                if time.monotonic() + pause < deadline:
+                    time.sleep(pause)
+                    continue
+            except Exception as exc:  # e.g. a read timeout on a call the server ran
+                last = f"{type(exc).__name__}: {exc}"
+            failures += 1
+            if failures > self.retries:
+                break
+            time.sleep(2 * failures)
         self.stats["errors"] += 1
         raise RuntimeError(f"claude -p call failed: {last}")
 
@@ -367,6 +465,12 @@ def main() -> None:
         default=0.0,
         help="stop the run past this total; 0 = no cap",
     )
+    s.add_argument(
+        "--eval-model",
+        default=os.environ.get("STWEB_EVAL_MODEL", DEFAULT_EVAL_MODEL),
+        choices=ALLOWED_MODELS,
+        help="model for the benchmark's LLM judge on /v1/chat/completions",
+    )
     a = ap.parse_args()
     serve(
         a.port,
@@ -376,6 +480,7 @@ def main() -> None:
         a.max_parallel,
         a.timeout,
         a.max_notional_usd,
+        a.eval_model,
     )
 
 
