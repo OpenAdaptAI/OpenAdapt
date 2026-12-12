@@ -174,6 +174,9 @@ exportBtn.addEventListener("click", async () => {
 
 (async () => {
   try {
+    // Loading the key on every open moves a private key an earlier version
+    // left in chrome.storage.local into IndexedDB, even with no capture yet.
+    await getOrCreateKeyPair(chrome.storage.local);
     await ensureSignedReceipt();
   } catch (err) {
     armStatusEl.textContent = `Error loading receipt: ${err instanceof Error ? err.message : String(err)}`;

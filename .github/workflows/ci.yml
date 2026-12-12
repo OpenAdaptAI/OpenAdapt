@@ -84,6 +84,14 @@ jobs:
         # longer matches its sources, an edit the next refresh would drop. A
         # page that merely trails its sources passes.
         run: python3 scripts/build_capabilities.py --check-pr HEAD^1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: OpenAdapt Guard extension tests
+        # Headless Node tests of the guard's form checks and receipt signing
+        # key (WebCrypto and an in-memory IndexedDB). No dependencies; about
+        # a second.
+        run: node --test 'extensions/openadapt-guard/tests/*.test.mjs'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
