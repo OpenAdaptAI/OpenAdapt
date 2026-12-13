@@ -44,11 +44,24 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, TypeVar
 
+from openadapt.wrap_contract import (
+    GUARD_OPTIONS,
+    TRANSDUCER_OPTIONS,
+    WrapCapabilities,
+    WrapOptionError,
+    guard_capabilities,
+    is_set,
+    proxy_capabilities,
+    reject_unenforced,
+)
+
 __all__ = [
     "VALID_CHECKED_HOW",
     "WrapBlockedError",
+    "WrapCapabilities",
     "WrapError",
     "WrapLedger",
+    "WrapOptionError",
     "WrapOutcome",
     "WrapReceipt",
     "WrapResult",
@@ -2324,6 +2337,7 @@ def _build_wrapped_callable(
         wrapper.release = lambda key=None: ledger.release(
             key, action=None if key is not None else action_name
         )
+        wrapper.capabilities = lambda: guard_capabilities(guard, "callable")
         return wrapper
 
     if is_async_fn:
@@ -2474,12 +2488,25 @@ class WrappedAgentProxy:
             actions=None if key is not None else action_names,
         )
 
+    def capabilities(self) -> WrapCapabilities:
+        """What this wrapped agent enforces (see ``WrapCapabilities``)."""
+        first = object.__getattribute__(self, "_wrapped_methods")[0]
+        return proxy_capabilities(object.__getattribute__(self, first))
+
     def __getattr__(self, item: str) -> Any:
         return getattr(object.__getattribute__(self, "__wrapped__"), item)
 
     def __repr__(self) -> str:
         inner = object.__getattribute__(self, "__wrapped__")
         return f"WrappedAgentProxy({inner!r})"
+
+
+def _is_act_agent(obj: Any) -> bool:
+    return (
+        not inspect.isclass(obj)
+        and not inspect.isroutine(obj)
+        and callable(getattr(obj, "act", None))
+    )
 
 
 def _auto_compile_bridge(
@@ -2562,6 +2589,7 @@ def wrap(
     work_lease: Any = None,
     auto_compile: Mapping[str, Any] | str | None = None,
     fetch_observer: Any = None,
+    require_work_identity: bool = False,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2585,24 +2613,34 @@ def wrap(
     of items. It applies to ``.act`` agents only: an episode claims the task's
     ``work_item_key`` before its first commit, waits while another worker holds
     it, and stops instead of saving an item another worker already committed.
+    Before each commit is released the item is reserved as uncertain, so if the
+    worker dies before the save is verified nobody takes the item over and
+    saves it again. With ``require_work_identity=True`` a commit whose task
+    names no work item is refused instead of running unclaimed.
+
+    An option the chosen path can't enforce (``check=`` on an ``.act`` agent,
+    ``rung3_verifier=`` on a function) raises ``WrapOptionError`` naming the
+    option and what to use instead. Every wrapped object has
+    ``.capabilities()``, a ``WrapCapabilities`` saying what it enforces.
 
     ``auto_compile`` turns a browser agent's first good run into a program that is then
     replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
     (the workflow id) or ``auto_compile={"workflow_id": ..., **options}``
     returns an ``openadapt.auto_compile.AutoCompiler``; call
     ``.run(driver, params)`` on it. ``signing_key`` and ``work_lease`` carry
-    over; the other ``wrap`` options don't apply there and raise ``TypeError``.
+    over; the other ``wrap`` options don't apply there and raise ``WrapOptionError``.
     """
+    bound = dict(locals())
+    defaults = {n: p.default for n, p in inspect.signature(wrap).parameters.items()}
     if auto_compile is not None:
-        bound = dict(locals())
         unused = sorted(
             name
-            for name, param in inspect.signature(wrap).parameters.items()
+            for name in defaults
             if name not in ("target", "auto_compile", "signing_key", "work_lease")
-            and bound[name] is not param.default
+            and is_set(bound[name], defaults[name])
         )
         if unused:
-            raise TypeError(
+            raise WrapOptionError(
                 "these wrap() options don't apply with auto_compile: "
                 + ", ".join(unused)
             )
@@ -2665,6 +2703,18 @@ def wrap(
             resolved_key.append(_default_signing_key())
         return resolved_key[0]
 
+    def _check_path(obj: Any) -> bool:
+        """Refuse options *obj*'s path would ignore; True for an ``.act`` agent."""
+        acts = _is_act_agent(obj)
+        if acts:
+            reject_unenforced("transducer", GUARD_OPTIONS, bound, defaults)
+        else:
+            path = "callable" if callable(obj) and not inspect.isclass(obj) else "proxy"
+            reject_unenforced(path, TRANSDUCER_OPTIONS, bound, defaults)
+        return acts
+
+    if target is not None:
+        _check_path(target)
     resolved_ledger = _resolve_ledger(ledger)
     contract_bridge = (
         _ContractBridge(contract, agent_id=agent_id, workdir=workdir)
@@ -2673,11 +2723,7 @@ def wrap(
     )
 
     def _apply(obj: Any) -> Any:
-        if (
-            not inspect.isclass(obj)
-            and not inspect.isroutine(obj)
-            and callable(getattr(obj, "act", None))
-        ):
+        if _check_path(obj):
             from openadapt.simplex_transducer import SimplexTransducer
 
             return SimplexTransducer(
@@ -2707,11 +2753,7 @@ def wrap(
                 dual_egress=dual_egress,
                 compounding_handoff=compounding_handoff,
                 work_lease=work_lease,
-            )
-        if work_lease is not None:
-            raise TypeError(
-                "work_lease applies to agents exposing .act; use "
-                "BoundedSettleAndReconcile(...).run(submit, lease=...) for a function"
+                require_work_identity=require_work_identity,
             )
         if callable(obj) and not inspect.isclass(obj):
             action_name = (

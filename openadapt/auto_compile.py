@@ -1987,6 +1987,12 @@ class AutoCompiler:
             self._key.append(_default_signing_key())
         return self._key[0]
 
+    def capabilities(self) -> Any:
+        """What this compiler enforces, as an ``openadapt.WrapCapabilities``."""
+        from openadapt.wrap_contract import auto_compile_capabilities
+
+        return auto_compile_capabilities(self)
+
     # -- storage ------------------------------------------------------------
     @property
     def program_path(self) -> Path:
