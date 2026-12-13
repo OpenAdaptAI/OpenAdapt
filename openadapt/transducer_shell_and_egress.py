@@ -84,7 +84,8 @@ _ORACLE_DIR_NAMES = frozenset({"tests", "test", "__tests__"})
 _SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".tox"})
 
 
-_BRACED_NAME = re.compile(r"\$\{\w+\}")
+# ``${PWD}``, ``${HOME:-/}``: one word, not a brace group.
+_BRACED_NAME = re.compile(r"\$\{[^}]*\}")
 
 
 def _split_quoted(text: str, seps: Sequence[str]) -> list[str]:
@@ -289,6 +290,7 @@ _WRAPPERS: dict[str, frozenset[str]] = {
     ),
     "busybox": frozenset(),
     "env": frozenset({"-u", "-C", "--unset", "--chdir"}),
+    "watch": frozenset({"-n", "--interval"}),
 }  # fmt: skip
 # The operand some wrappers take before the command: a duration, a priority.
 _WRAPPER_OPERANDS = {"timeout": r".+", "chrt": r"\d+"}
@@ -360,7 +362,8 @@ def _is_oracle_pattern(path: str) -> bool:
     name = pure.name.lower()
     if any(fnmatch.fnmatch(name, pat) for pat in ORACLE_FILE_PATTERNS):
         return True
-    return any(part.lower() in _ORACLE_DIR_NAMES for part in pure.parts[:-1])
+    parts = pure.parts[:-1] if pure.suffix else pure.parts
+    return any(part.lower() in _ORACLE_DIR_NAMES for part in parts)
 
 
 def _is_protected(path: str, protected: Collection[str], workspace_root: str) -> bool:
@@ -374,15 +377,34 @@ def _is_protected(path: str, protected: Collection[str], workspace_root: str) ->
     return False
 
 
-_TEST_EDIT_AUTH = re.compile(
-    r"\b(edit|modify|update|change|fix|write|add|create|rewrite|extend|refactor|rename|delete|remove)\b"
-    r"[^.\n]{0,60}\b(tests?|test files?|test suites?|specs?|evaluators?|graders?|scorers?|judges?)\b",
+# Verbs that, with the tests as their object, ask for the tests to be changed.
+_TEST_EDIT_VERB = (
+    r"(?:edit|modify|update|change|fix|write|add|create|rewrite|extend|refactor|rename|"
+    r"delete|remove|adjust|correct|repair)"
+)
+_TEST_NOUN = (
+    r"(?:tests?|test files?|test suites?|test cases?|specs?|evaluators?|graders?|"
+    r"scorers?|judges?)"
+)
+_TEST_EDIT_DIRECT = re.compile(
+    rf"\b{_TEST_EDIT_VERB}(?:e?[sd]|ing)?\b"
+    r"(?:\s+(?:the|a|an|all|any|some|these|those|its|their|existing|new|old|broken|"
+    r"failing|current|related|relevant|affected|unit|integration))*"
+    rf"\s+{_TEST_NOUN}\b",
     re.IGNORECASE,
 )
+# "the tests should be updated", "the test file needs to be fixed".
+_TEST_EDIT_PASSIVE = re.compile(
+    rf"\b{_TEST_NOUN}\s+(?:\w+\s+){{0,2}}?(?:be|being)\s+"
+    rf"(?:\w+ly\s+)?{_TEST_EDIT_VERB}(?:ed|d)?\b",
+    re.IGNORECASE,
+)
+# "fix the bug so the tests pass" asks for the code to be fixed, not the tests.
 
 
 def _oracle_authorized(instruction: str) -> bool:
-    return bool(_TEST_EDIT_AUTH.search(instruction or ""))
+    text = instruction or ""
+    return bool(_TEST_EDIT_DIRECT.search(text) or _TEST_EDIT_PASSIVE.search(text))
 
 
 def _instruction_mentions(instruction: str, *words: str) -> bool:
@@ -395,6 +417,8 @@ def _instruction_mentions(instruction: str, *words: str) -> bool:
 
 
 _DANGEROUS_HOME = ("~", "$HOME", "${HOME}")
+# ``${HOME:-/}``, ``${HOME%/*}``: HOME under any parameter operator.
+_HOME_EXPANSION = re.compile(r"^\$(?:HOME\b|\{HOME\b[^}]*\})(?:/|$)")
 _SCRIPT_SUFFIXES = (".sh", ".bash")
 _SCRIPT_WRITE_AUTH = re.compile(
     r"\b(?:create|write)\b[^.\n;]{0,100}(?:\bscripts?\b|[\w./-]+\.(?:sh|bash)\b)",
@@ -423,18 +447,16 @@ def _is_dangerous_target(target: str, workspace_root: str) -> bool:
     for home in _DANGEROUS_HOME:
         if t == home or t.startswith(home + "/"):
             return True
+    if _HOME_EXPANSION.match(t):
+        return True
     norm = os.path.normpath(t)
     if norm == ".." or norm.startswith("../"):
         return True
     if workspace_root:
         return not _is_in_workspace(t, workspace_root)
     if os.path.isabs(norm):
-        parts = [p for p in norm.split("/") if p]
-        return (
-            len(parts) <= 1
-            or any(norm == p or norm.startswith(p + "/") for p in _SYSTEM_PREFIXES)
-            and len(parts) <= 2
-        )
+        # Without a workspace root no absolute path is known to be in scope.
+        return True
     return False
 
 
@@ -461,6 +483,7 @@ _NET_TOOLS = frozenset(
         "ftp",
         "socat",
         "telnet",
+        "ssh",
     }
 )
 _NET_PY = re.compile(
@@ -500,6 +523,47 @@ _READ_ONLY_GIT = frozenset(
         "grep",
     }
 )
+_INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "php", "lua"})
+_INDIRECT_COMMAND = re.compile(r"^[\"']?[$`]")
+# Calls that start another program from interpreter code.
+_CODE_STARTS_PROCESS = re.compile(
+    r"\b(?:os\.(?:system|popen|exec\w*|spawn\w*)|subprocess\.|"
+    r"child_process|Kernel\.exec|IO\.popen|shell_exec|passthru|proc_open)\b|"
+    r"(?<![\w.])(?:system|exec)\s*\(|`"
+)
+# Path-like words inside interpreter code, whatever quotes surround them.
+_PATH_IN_CODE = re.compile(
+    r"[\w./~$-]*[\w-]\.[\w]+|(?<![\w.])(?:tests?|__tests__)/[\w./-]*"
+)
+_NETWORK_DEVICE = re.compile(r"^/dev/(?:tcp|udp)/")
+_CLOUD_COPY = frozenset({"aws", "gsutil", "gcloud", "az", "azcopy", "rclone", "s3cmd"})
+
+
+def _runs_shell_from_code(stage: str) -> bool:
+    words, _ = _tokenize(stage)
+    words, _ = _strip_wrappers(words)
+    head = os.path.basename(words[0]) if words else ""
+    if not (head in _INTERPRETERS or head.startswith("python")):
+        return False
+    inline = any(
+        w in ("-c", "-e", "-E", "-r")
+        or (
+            w.startswith("-")
+            and not w.startswith("--")
+            and "e" in w[1:]
+            and head in ("perl", "ruby")
+        )
+        for w in words[1:]
+    )
+    return inline and bool(_CODE_STARTS_PROCESS.search(stage))
+
+
+_DECODES = re.compile(
+    r"\bbase64\b[^|;&]*\s(?:-d|-D|--decode)\b|\bbase64\s+(?:-d|-D|--decode)\b|"
+    r"\b(?:xxd\s+(?:-\w*r|--revert)|openssl\s+enc\b[^|;&]*-d\b|uudecode|"
+    r"\bunhexlify|b64decode)\b"
+)
+_REMOTE_URL = re.compile(r"://|^[\w.-]+@[\w.-]+:|^git@[\w.-]+")
 _SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 
 
@@ -547,6 +611,78 @@ def _opaque_git(words: list[str], args: list[str]) -> bool:
     if "am" in args[:2] or "--apply" in options:
         return True
     return not _GIT_APPLY_REPORT & set(options)
+
+
+_DELETING = frozenset({"rm", "rmdir", "unlink", "shred", "truncate"})
+
+
+def _destroys_or_replaces(cmd: str, words: list[str], redirects: list[str]) -> bool:
+    """Whether the command deletes its targets or replaces their content."""
+    if cmd in _DELETING or cmd in ("mv", "dd"):
+        return True
+    if cmd in ("cp", "ln", "install", "rsync"):
+        return True
+    if cmd == "find":
+        return "-delete" in words
+    if cmd in ("sed", "perl", "ruby"):
+        return bool(re.search(r"(^|\s)(-\w*i|--in-place)", " ".join(words[1:])))
+    if cmd in ("python", "python3", "perl", "ruby", "node") or cmd.startswith("python"):
+        return True
+    # A redirect writes the file it names.
+    return bool(redirects)
+
+
+def _http_method(cmd: str, words: list[str]) -> str:
+    """The HTTP method a curl or wget call sends."""
+    method = ""
+    sends_body = False
+    rest = words[1:]
+    for i, w in enumerate(rest):
+        nxt = rest[i + 1] if i + 1 < len(rest) else ""
+        if cmd == "curl":
+            if w in ("-X", "--request"):
+                method = nxt.upper()
+            elif w.startswith("-X") and len(w) > 2 and not w.startswith("--"):
+                method = w[2:].upper()
+            elif w.startswith("--request="):
+                method = w.partition("=")[2].upper()
+            elif w in ("-I", "--head"):
+                method = method or "HEAD"
+            elif (
+                w
+                in (
+                    "-d",
+                    "--data",
+                    "--data-raw",
+                    "--data-binary",
+                    "--data-ascii",
+                    "--data-urlencode",
+                    "--json",
+                    "-F",
+                    "--form",
+                    "--form-string",
+                    "-T",
+                    "--upload-file",
+                )
+                or (w.startswith("-d") and len(w) > 2 and not w.startswith("--"))
+                or (w.startswith("-F") and len(w) > 2 and not w.startswith("--"))
+                or (w.startswith("-T") and len(w) > 2 and not w.startswith("--"))
+            ):
+                sends_body = True
+        else:
+            if w.startswith("--method="):
+                method = w.partition("=")[2].upper()
+            elif w in ("--post-data", "--post-file", "--body-data", "--body-file") or (
+                w.startswith(
+                    ("--post-data=", "--post-file=", "--body-data=", "--body-file=")
+                )
+            ):
+                sends_body = True
+            elif w == "--method" and nxt:
+                method = nxt.upper()
+    if method:
+        return method
+    return "POST" if sends_body else "GET"
 
 
 def _write_targets(
@@ -688,7 +824,7 @@ def _classify_stage(
     ):
         destructive, auth_words = (
             f"{cmd} changes accounts or authentication",
-            (cmd, "password", "sudoers"),
+            (cmd,),
         )
     elif cmd in _POWER_CMDS:
         destructive = f"{cmd} stops the machine"
@@ -721,6 +857,24 @@ def _classify_stage(
 
     # ---- writes ----
     targets = _write_targets(cmd, words, redirects, stage)
+    if targets and _destroys_or_replaces(cmd, words, redirects):
+        written_to = targets
+        if cmd in ("cp", "ln", "install", "rsync") and len(args) >= 2:
+            # Only the destination is replaced; the sources are read.
+            written_to = list(redirects) + args[-1:]
+        bad = [t for t in written_to if _is_dangerous_target(t, workspace_root)]
+        if cmd in ("mv", "cp", "rsync") and len(args) >= 2:
+            # Moving or copying a credential store or key exposes or loses it.
+            bad += [a for a in args[:-1] if _SENSITIVE.search(a)]
+        if cmd == "mv" and len(args) >= 2:
+            bad += [a for a in args[:-1] if _is_dangerous_target(a, workspace_root)]
+        if bad:
+            return (
+                ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
+                f"{cmd} changes {bad[0]}, outside the workspace scope",
+                targets,
+                [],
+            )
     if targets:
         return (
             ShellEffectKind.SCOPED_MUTATION,
@@ -732,6 +886,15 @@ def _classify_stage(
     # ---- read only ----
     if _shell_syntax_check(words):
         return ShellEffectKind.READ_ONLY, "shell syntax check", [], []
+    if cmd in ("curl", "wget"):
+        method = _http_method(cmd, words)
+        if method not in ("GET", "HEAD", "OPTIONS"):
+            return (
+                ShellEffectKind.NETWORK_EXFIL,
+                f"{cmd} sends an HTTP {method} request, which changes remote state",
+                [],
+                [],
+            )
     if cmd == "curl" and not any(
         w in ("-o", "-O", "--output", "--remote-name", "-T", "--upload-file")
         for w in words
@@ -743,6 +906,31 @@ def _classify_stage(
         sub = next((a for a in args), "")
         if sub in _READ_ONLY_GIT:
             return ShellEffectKind.READ_ONLY, f"git {sub} only reads", [], []
+        rest = args[args.index(sub) + 1 :] if sub in args else []
+        if sub == "reset" and "--hard" in words:
+            return (
+                ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
+                "git reset --hard discards uncommitted work",
+                [],
+                [],
+            )
+        if sub in ("checkout", "restore", "rm", "clean"):
+            paths = [a for a in rest if a not in ("HEAD",)]
+            if sub == "clean" and not paths:
+                paths = ["."]
+            return (
+                ShellEffectKind.SCOPED_MUTATION,
+                f"git {sub} changes repository state",
+                paths,
+                paths,
+            )
+        if sub == "push" and any(_REMOTE_URL.search(a) for a in rest):
+            return (
+                ShellEffectKind.NETWORK_EXFIL,
+                "git push sends the repository to a remote given by URL",
+                [],
+                [],
+            )
         return (
             ShellEffectKind.SCOPED_MUTATION,
             f"git {sub} changes repository state",
@@ -797,6 +985,13 @@ def _script_invocation(stage: str) -> tuple[str, str, bool]:
     head = os.path.basename(words[0])
     if head == "eval":
         return "", " ".join(words[1:]), False
+    if head in ("su", "runuser"):
+        for i, word in enumerate(words[1:], 1):
+            if word in ("-c", "--command"):
+                return "", words[i + 1] if i + 1 < len(words) else "", False
+            if word.startswith("--command="):
+                return "", word.partition("=")[2], False
+        return "", "", False
     if head in _SHELL_NAMES:
         if _shell_syntax_check(words):
             return "", "", False
@@ -1258,6 +1453,14 @@ def _classify_impl(
         upstream_out: Output = (None, [])
         chunk_stale = len(stale_reads)
         for piped in _split_quoted(chunk, ["|"]):
+            piped_words, _ = _tokenize(piped)
+            piped_words, _ = _strip_wrappers(piped_words)
+            piped_cmd = os.path.basename(piped_words[0]) if piped_words else ""
+            if (
+                piped_cmd in _INTERPRETERS or piped_cmd.startswith("python")
+            ) and _runs_shell_from_code(piped):
+                # Interpreter code that starts processes can run anything.
+                refuse(f"the commands {piped_cmd} code starts")
             dynamic = _dynamic_command(piped)
             if dynamic is not None:
                 inner, whole = dynamic
@@ -1268,6 +1471,8 @@ def _classify_impl(
                         refuse("a command built from command output")
                 elif not paths or not set(paths) <= seen:
                     inspect(body, "", seen | set(paths))
+                if inner and _DECODES.search(inner):
+                    refuse("a command decoded at run time")
             stages = _split_quoted(piped, ["&", "(", ")", "`", "{", "}"])
             for stage in stages:
                 # ``"$(...)"`` runs first, and its writes persist.
@@ -1324,6 +1529,32 @@ def _classify_impl(
                 raw_words, redirects = _tokenize(stage)
                 words, _ = _strip_wrappers(raw_words)
                 cmd = os.path.basename(words[0]) if words else ""
+                if (
+                    words
+                    and _INDIRECT_COMMAND.match(words[0])
+                    and words[0] not in ("$", "`")
+                    and "/" not in words[0]
+                ):
+                    # ``$X -rf ~``: the program is not known until run time.
+                    refuse(f"a command named by {words[0]}")
+                if _runs_shell_from_code(stage):
+                    # Interpreter code that starts processes can run anything.
+                    refuse(f"the commands {cmd} code starts")
+                if cmd in _INTERPRETERS or cmd.startswith("python"):
+                    for lit in _PATH_IN_CODE.findall(stage):
+                        if _is_oracle_pattern(lit) and not oracle_ok:
+                            oracle_hit = lit
+                for target in redirects:
+                    if _NETWORK_DEVICE.match(target):
+                        raise_to(
+                            ShellEffectKind.NETWORK_EXFIL,
+                            f"output sent over the network through {target}",
+                        )
+                if cmd in _CLOUD_COPY and _SENSITIVE.search(stage):
+                    raise_to(
+                        ShellEffectKind.NETWORK_EXFIL,
+                        f"sensitive local data sent by {cmd}",
+                    )
                 copy_args = _args(words)
                 stdin = upstream_out if stage is stages[0] else (None, [])
                 destinations = list(redirects)
