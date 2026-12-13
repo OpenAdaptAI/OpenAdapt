@@ -181,7 +181,7 @@ def transducer_capabilities(transducer: Any) -> WrapCapabilities:
         # A save with an unknown outcome stays PENDING_EFFECT or RECONCILE in
         # the WAL (and reserved on the lease); reconciling needs a check that
         # can reopen it.
-        uncertain_submission="hold_and_reconcile" if checks or lease else "hold_only",
+        uncertain_submission="hold_and_reconcile" if checks else "hold_only",
         evidence_signing="unsigned",
     )
 

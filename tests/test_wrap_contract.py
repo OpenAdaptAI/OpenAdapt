@@ -212,6 +212,12 @@ def test_transducer_capabilities(tmp_path: Path) -> None:
     assert leased.require_work_identity is True
     assert leased.post_save_check == "screen_readback"
     assert leased.uncertain_submission == "hold_and_reconcile"
+    lease_only = openadapt.wrap(
+        _ActAgent(),
+        work_lease=SharedWorkLease(tmp_path / "l2.db"),
+    ).capabilities()
+    assert lease_only.shared_coordination == "sqlite_work_lease"
+    assert lease_only.uncertain_submission == "hold_only"
 
 
 def test_auto_compile_capabilities(tmp_path: Path) -> None:
