@@ -767,11 +767,114 @@ def test_transducer_stops_releasing_commits_after_claim_is_lost(
     assert t.act({}, task).is_commit is True
 
     clock.now += 11
-    assert lease_b.claim("", "k").decision is ClaimDecision.TAKEOVER
+    # The released commit holds the item uncertain, so the TTL alone does not
+    # free it; an operator who checked it does, and then another worker wins.
+    assert lease_b.claim("", "k").decision is ClaimDecision.HELD_UNCERTAIN
+    assert lease_b.resolve("", "k", committed=False) is True
+    assert lease_b.claim("", "k").decision is ClaimDecision.GRANTED
 
     second = t.act({}, task)
     assert isinstance(second, TransducerAction) and second.is_abstained
     assert second.raw_action["trap_code"] == "WORK_LEASE_LOST"
+
+
+def _transducer_crash_worker(lease_path: str, ready: Any) -> None:
+    """Release one commit through the lease gate, then die before it is verified."""
+    lease = SharedWorkLease(lease_path, worker_id="crasher", ttl_s=0.5)
+    t = SimplexTransducer(_Agent([_save()]), work_lease=lease)
+    action = t.act({}, {"run_id": "r", "task_id": "t", "item_key": "INV-9"})
+    ready.put(bool(action.is_commit))
+    ready.close()
+    ready.join_thread()
+    os._exit(1)
+
+
+def test_commit_released_then_crash_blocks_second_worker_after_ttl(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "l.db")
+    SharedWorkLease(path)
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Queue()
+    proc = ctx.Process(target=_transducer_crash_worker, args=(path, ready))
+    proc.start()
+    assert ready.get(timeout=60) is True
+    proc.join(timeout=60)
+    assert proc.exitcode == 1
+
+    survivor = SharedWorkLease(path, worker_id="survivor", ttl_s=5)
+    rec = survivor.status("", "inv-9")
+    assert rec is not None and rec.uncertain and rec.note == "commit_in_flight"
+    time.sleep(max(0.0, rec.expires_at - time.time()) + 0.1)
+    assert survivor.status("", "inv-9").expires_at <= time.time()
+
+    worker_b = SimplexTransducer(_Agent([_save(), _save()]), work_lease=survivor)
+    task = {"run_id": "rb", "task_id": "t", "item_key": "inv-9"}
+    blocked = worker_b.act({}, task)
+    assert blocked.type == "wait"
+    assert blocked.raw_action["guard"] == "WORK_LEASE_HELD"
+    assert worker_b.wal.get("rb", "t", 1) is None  # nothing sent twice
+    assert survivor.claim("", "inv-9").decision is ClaimDecision.HELD_UNCERTAIN
+
+    # A person checks the record and settles it; the item is then skipped.
+    assert survivor.resolve("", "inv-9", committed=True) is True
+    skipped = worker_b.act({}, task)
+    assert skipped.raw_action["trap_code"] == "WORK_ITEM_ALREADY_COMMITTED"
+
+
+def test_verified_commit_clears_the_reservation(tmp_path: Path) -> None:
+    lease = SharedWorkLease(tmp_path / "l.db", worker_id="a")
+    verified = {"ok": False}
+    t = SimplexTransducer(
+        _Agent([_save(), _Act(type="click")]),
+        work_lease=lease,
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        rung3_verifier=lambda o, t, s: {"verified": verified["ok"]},
+    )
+    task = {"run_id": "r", "task_id": "t", "item_key": "k"}
+    assert t.act({}, task).is_commit is True
+    held = lease.status("", "k")
+    assert held is not None and held.uncertain and held.state is LeaseState.PENDING
+    verified["ok"] = True
+    t.act({}, task)
+    done = lease.status("", "k")
+    assert done is not None and done.state is LeaseState.COMMITTED
+    assert done.uncertain is False
+
+
+def test_require_work_identity_refuses_unkeyed_commit(tmp_path: Path) -> None:
+    lease = SharedWorkLease(tmp_path / "l.db")
+    t = SimplexTransducer(
+        _Agent([_save()]), work_lease=lease, require_work_identity=True
+    )
+    refused = t.act({}, {"run_id": "r", "task_id": "t"})
+    assert isinstance(refused, TransducerAction) and refused.is_abstained
+    assert refused.raw_action["trap_code"] == "WORK_IDENTITY_REQUIRED"
+    assert "work identity required for coordinated execution" in (
+        refused.raw_action["reason"].lower()
+    )
+    assert lease.records() == []
+    assert t.wal.get("r", "t", 1) is None
+
+    keyed = SimplexTransducer(
+        _Agent([_save()]), work_lease=lease, require_work_identity=True
+    )
+    assert keyed.act({}, {"run_id": "r", "task_id": "t", "item_key": "k"}).is_commit
+
+
+def test_require_work_identity_needs_a_lease_and_passes_through_wrap(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="needs a work_lease"):
+        SimplexTransducer(_Agent([]), require_work_identity=True)
+    wrapped = openadapt.wrap(
+        _Agent([_save()]),
+        work_lease=SharedWorkLease(tmp_path / "l.db"),
+        require_work_identity=True,
+    )
+    assert wrapped.capabilities().require_work_identity is True
+    refused = wrapped.act({}, {"run_id": "r", "task_id": "t"})
+    assert refused.raw_action["trap_code"] == "WORK_IDENTITY_REQUIRED"
 
 
 def test_wrap_rejects_work_lease_for_plain_function(tmp_path: Path) -> None:

@@ -21,9 +21,10 @@
   ``COMPLETED_UNVERIFIED`` or ``UNCHECKED`` (absence could not be confirmed,
   so nothing was sent).
 * ``WorkLeaseHooks`` connects a lease to one ``SimplexTransducer``: an episode
-  claims its work item before its first commit is released, renews the claim
-  every step, stops releasing commits once the claim is lost, and marks it
-  committed once a commit is verified.
+  claims its work item before its first commit is released, reserves it as
+  uncertain before every commit (as ``BoundedSettleAndReconcile`` does before
+  a submit), renews the claim every step, stops releasing commits once the
+  claim is lost, and marks it committed once a commit is verified.
 
 Nothing here names an application. Apps and item keys are whatever the caller
 or the task carries.
@@ -1320,15 +1321,34 @@ class WorkLeaseHooks:
     replaced by a wait; if the item is already committed the episode stops
     with ``WORK_ITEM_ALREADY_COMMITTED``. The claim is renewed every step and
     before every later commit; once it is lost (taken over after its TTL) the
-    episode stops with ``WORK_LEASE_LOST`` instead of releasing the commit. It
-    is committed once a commit is verified. A claim whose commit was never
-    verified is not released when the episode ends: the save may have landed,
-    so the TTL (or a settle step) decides.
+    episode stops with ``WORK_LEASE_LOST`` instead of releasing the commit.
+
+    Before a commit is released the item is marked uncertain on the lease, the
+    same reservation ``BoundedSettleAndReconcile`` makes before a submit. If
+    the worker dies after the save left and before it was verified, the TTL
+    passes but no other worker may take the item over (``HELD_UNCERTAIN``)
+    until a verified commit or an operator's ``resolve`` settles it, so the
+    save is never sent twice. A verified commit marks the item committed.
+
+    With ``require_work_identity`` a commit whose task names no work item is
+    refused (``WORK_IDENTITY_REQUIRED``) instead of running unclaimed.
     """
 
-    def __init__(self, owner: SimplexTransducer, lease: SharedWorkLease | None):
+    def __init__(
+        self,
+        owner: SimplexTransducer,
+        lease: SharedWorkLease | None,
+        *,
+        require_work_identity: bool = False,
+    ):
+        if require_work_identity and lease is None:
+            raise ValueError(
+                "require_work_identity needs a work_lease: there is nothing to "
+                "coordinate without one"
+            )
         self.owner = owner
         self.lease = lease
+        self.require_work_identity = bool(require_work_identity)
         self._lock = threading.RLock()
         self._claims: dict[tuple[str, str], LeaseClaim] = {}
 
@@ -1349,7 +1369,7 @@ class WorkLeaseHooks:
             return action
         held = self.claim_for(state)
         if held is not None:
-            if self.lease.heartbeat(held):
+            if self._reserve(held):
                 return action
             return self.owner._abstain_action(
                 state,
@@ -1362,13 +1382,34 @@ class WorkLeaseHooks:
             )
         item = work_item_for(task, observation)
         if item is None:
-            return action
+            if not self.require_work_identity:
+                return action
+            return self.owner._abstain_action(
+                state,
+                trap_code="WORK_IDENTITY_REQUIRED",
+                reason=(
+                    "Work identity required for coordinated execution: the task "
+                    "names no work_item_key or item_key, so this commit could not "
+                    "be claimed and was not released."
+                ),
+                commit_index=state.next_commit_index,
+            )
         app, item_key = item
         claim = self.lease.claim(app, item_key)
         if claim.granted:
             with self._lock:
                 self._claims[(state.run_id, state.task_id)] = claim
-            return action
+            if self._reserve(claim):
+                return action
+            return self.owner._abstain_action(
+                state,
+                trap_code="WORK_LEASE_LOST",
+                reason=(
+                    f"Work item {item_key!r} could not be reserved before the "
+                    "commit; not releasing it."
+                ),
+                commit_index=state.next_commit_index,
+            )
         if claim.decision is ClaimDecision.SKIP_COMMITTED:
             return self.owner._abstain_action(
                 state,
@@ -1385,6 +1426,13 @@ class WorkLeaseHooks:
             observation,
             f"Work item {item_key!r} is held by {holder} ({claim.decision.value}).",
             guard="WORK_LEASE_HELD",
+        )
+
+    def _reserve(self, claim: LeaseClaim) -> bool:
+        """Renew *claim* and hold it uncertain before a commit is released."""
+        assert self.lease is not None
+        return self.lease.heartbeat(claim) and self.lease.mark_uncertain(
+            claim, note="commit_in_flight"
         )
 
     def on_verified(self, state: EpisodeState) -> None:

@@ -62,6 +62,7 @@ from openadapt.transducer_v3_runtime import (
     observation_state_prefix,
     with_screen_flags,
 )
+from openadapt.wrap_contract import WrapCapabilities, transducer_capabilities
 
 try:
     import fcntl
@@ -2349,6 +2350,7 @@ class SimplexTransducer:
         compounding_handoff: Any = None,
         work_lease: SharedWorkLease | None = None,
         fetch_observer: FetchObserver | None = None,
+        require_work_identity: bool = False,
     ) -> None:
         if not callable(getattr(agent, "act", None)):
             raise TypeError(
@@ -2405,12 +2407,18 @@ class SimplexTransducer:
         self._facts = FactLedgerHooks(self)
         self.finalize_on_step_cap = self._facts.finalize_on_step_cap
         self.work_lease = work_lease
-        self._lease = WorkLeaseHooks(self, work_lease)
+        self._lease = WorkLeaseHooks(
+            self, work_lease, require_work_identity=require_work_identity
+        )
 
     @property
     def last_receipt(self) -> TransducerReceipt | None:
         with self._last_receipt_lock:
             return self._last_receipt
+
+    def capabilities(self) -> WrapCapabilities:
+        """What this runtime enforces (see ``openadapt.wrap_contract``)."""
+        return transducer_capabilities(self)
 
     def _set_last_receipt(self, receipt: TransducerReceipt) -> None:
         with self._last_receipt_lock:

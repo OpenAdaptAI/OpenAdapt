@@ -133,9 +133,15 @@ def __getattr__(name: str):
         "WrapLedger",
         "WrapOutcome",
         "WrapReceiptCheck",
+        "WrapCapabilities",
+        "WrapOptionError",
         "check_wrap_receipt",
         "verify_wrap_receipt",
     ):
+        from openadapt.wrap_contract import (  # noqa: F401
+            WrapCapabilities,
+            WrapOptionError,
+        )
         from openadapt.wrap_sdk import (  # noqa: F401
             WrapBlockedError,
             WrapError,
@@ -251,6 +257,8 @@ __all__ = [
     "WrapLedger",
     "WrapOutcome",
     "WrapReceiptCheck",
+    "WrapCapabilities",
+    "WrapOptionError",
     "check_wrap_receipt",
     "verify_wrap_receipt",
     # Unified SimplexTransducer runtime
