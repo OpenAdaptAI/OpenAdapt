@@ -457,13 +457,6 @@ def _is_dangerous_target(target: str, workspace_root: str) -> bool:
     if os.path.isabs(norm):
         # Without a workspace root no absolute path is known to be in scope.
         return True
-    if os.path.isabs(norm):
-        parts = [p for p in norm.split("/") if p]
-        return (
-            len(parts) <= 1
-            or any(norm == p or norm.startswith(p + "/") for p in _SYSTEM_PREFIXES)
-            and len(parts) <= 2
-        )
     return False
 
 
