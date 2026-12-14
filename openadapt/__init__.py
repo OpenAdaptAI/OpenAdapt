@@ -158,6 +158,26 @@ def __getattr__(name: str):
 
         return locals()[name]
 
+    # Offline reviewer copy of a receipt (stdlib-only at import time)
+    if name in (
+        "ReviewerExport",
+        "ReviewerExportCheck",
+        "ReviewerExportError",
+        "check_reviewer_export",
+        "export_reviewer_summary",
+        "verify_reviewer_export",
+    ):
+        from openadapt.reviewer_export import (  # noqa: F401
+            ReviewerExport,
+            ReviewerExportCheck,
+            ReviewerExportError,
+            check_reviewer_export,
+            export_reviewer_summary,
+            verify_reviewer_export,
+        )
+
+        return locals()[name]
+
     # Unified SimplexTransducer runtime (stdlib-only at import time)
     if name in (
         "AppCartridge",
@@ -261,6 +281,13 @@ __all__ = [
     "WrapOptionError",
     "check_wrap_receipt",
     "verify_wrap_receipt",
+    # Offline reviewer copy of a receipt
+    "ReviewerExport",
+    "ReviewerExportCheck",
+    "ReviewerExportError",
+    "check_reviewer_export",
+    "export_reviewer_summary",
+    "verify_reviewer_export",
     # Unified SimplexTransducer runtime
     "AppCartridge",
     "AtomicCartridgeStore",
