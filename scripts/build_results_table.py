@@ -363,6 +363,11 @@ def safety_rows() -> list[SafetyRow]:
 
 NOT_IN_README = {
     STWEB_N40: f"superseded by {STWEB} for every metric: its arms shared app state on one set of instances and ran on gpt-5.4",
+    "stweb_policy_gate_2888_n44_results.json": (
+        "PR #2888 3-arm ST-WebAgentBench rerun (claude-opus-5-5, claude-haiku-5-5 judge): "
+        "reported in benchmarks/public-runs/README.md (ask_the_user violations dropped 15->6 and 16->6; "
+        "primary any-step PVR did not improve, 27->30)"
+    ),
     VETO: "a verifier accuracy study, not an end-to-end run; reported in benchmarks/public-runs/README.md",
 }
 
