@@ -405,6 +405,18 @@ class WrapReceipt(Mapping[str, Any]):
             allow_digest_only=allow_digest_only,
         )
 
+    def export_reviewer_summary(
+        self, out_dir: str | os.PathLike[str] | None = None, **options: Any
+    ) -> Any:
+        """A signed reviewer copy of this receipt, written to ``out_dir`` when given.
+
+        See :func:`openadapt.reviewer_export.export_reviewer_summary`. Nothing
+        is uploaded.
+        """
+        from openadapt.reviewer_export import export_reviewer_summary
+
+        return export_reviewer_summary(self, out_dir=out_dir, **options)
+
     def __getitem__(self, key: str) -> Any:
         return self.to_dict()[key]
 

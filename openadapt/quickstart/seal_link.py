@@ -7,6 +7,9 @@ signature over that run's ``report.json``).
 
 Putting a Seal online is ``openadapt seal publish`` (:mod:`openadapt.seal_publish`):
 it uploads the run's signed public card, and only after the person says yes.
+A reviewer copy (:func:`write_reviewer_copy`) is a signed summary written into
+``RUN_DIR/reviewer-copy/`` for the person to hand on themselves; it is never
+uploaded.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ from typing import Any, Mapping, Optional
 
 RECEIPT_SCHEMA = "openadapt.run-receipt/v2"
 SEAL_SCHEMA = "openadapt.local-seal/v1"
+#: Where a run's reviewer copy goes, apart from its private evidence.
+REVIEWER_DIR = "reviewer-copy"
 
 
 @dataclass(frozen=True)
@@ -75,9 +80,36 @@ def read_card(run_dir: Path) -> Optional[SealCard]:
         return None
 
 
+def write_reviewer_copy(
+    run_dir: Path, *, out_dir: Optional[Path] = None, signer: Any = None
+) -> Any:
+    """Write the run's reviewer copy into ``RUN_DIR/reviewer-copy/``. No network.
+
+    Reads the run's ``seal.json`` with its run summary or, for a run on the
+    sample app, its signed ``receipt.json``. Signed with ``signer``, by
+    default the key that signed the run: the demo key for the sample app
+    (a run there is never signed with this computer's Seal key), else the
+    Seal key. A reviewer checks it against the key they pin for the run.
+    Returns the :class:`openadapt.reviewer_export.ReviewerExport`.
+    """
+    from openadapt.reviewer_export import export_reviewer_summary, run_provenance
+
+    if signer is None:
+        from openadapt_flow import offline_seal
+
+        sample = run_provenance(run_dir) == "synthetic-tutorial"
+        get_signer = offline_seal.demo_signer_for if sample else offline_seal.signer_for
+        signer = get_signer(offline_seal.seal_home())
+    return export_reviewer_summary(
+        run_dir, out_dir=out_dir or run_dir / REVIEWER_DIR, signing_key=signer
+    )
+
+
 __all__ = [
+    "REVIEWER_DIR",
     "SealCard",
     "read_card",
+    "write_reviewer_copy",
 ]
 
 
