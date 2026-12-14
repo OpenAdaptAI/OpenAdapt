@@ -172,7 +172,9 @@ class ReviewerExport:
         json_path = folder / JSON_NAME
         html_path = folder / HTML_NAME
         json_path.write_bytes(self.json_bytes)
-        html_path.write_text(self.html, encoding="utf-8")
+        # Bytes, not text: a text write on Windows turns \n into \r\n, and the
+        # page must stay byte-for-byte the page drawn from the signed JSON.
+        html_path.write_bytes(self.html.encode("utf-8"))
         return json_path, html_path
 
 
