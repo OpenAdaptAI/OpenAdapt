@@ -7,6 +7,9 @@ signature over that run's ``report.json``).
 
 Putting a Seal online is ``openadapt seal publish`` (:mod:`openadapt.seal_publish`):
 it uploads the run's signed public card, and only after the person says yes.
+A reviewer copy (:func:`write_reviewer_copy`) is a signed summary written into
+``RUN_DIR/reviewer-copy/`` for the person to hand on themselves; it is never
+uploaded.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ from typing import Any, Mapping, Optional
 
 RECEIPT_SCHEMA = "openadapt.run-receipt/v2"
 SEAL_SCHEMA = "openadapt.local-seal/v1"
+#: Where a run's reviewer copy goes, apart from its private evidence.
+REVIEWER_DIR = "reviewer-copy"
 
 
 @dataclass(frozen=True)
@@ -75,9 +80,34 @@ def read_card(run_dir: Path) -> Optional[SealCard]:
         return None
 
 
+def write_reviewer_copy(
+    run_dir: Path, *, out_dir: Optional[Path] = None, signer: Any = None
+) -> Any:
+    """Write the run's reviewer copy into ``RUN_DIR/reviewer-copy/``. No network.
+
+    Signed with ``signer``, by default the Seal key that signed the run, so a
+    reviewer checks it against the same key they pin for the run's Seal.
+    Returns the :class:`openadapt.reviewer_export.ReviewerExport`.
+    """
+    from openadapt.reviewer_export import ReviewerExportError, export_reviewer_summary
+
+    card = read_card(run_dir)
+    if card is None:
+        raise ReviewerExportError(f"no Seal to summarize in {run_dir.name}")
+    if signer is None:
+        from openadapt_flow.offline_seal import seal_home, signer_for
+
+        signer = signer_for(seal_home())
+    return export_reviewer_summary(
+        card, out_dir=out_dir or run_dir / REVIEWER_DIR, signing_key=signer
+    )
+
+
 __all__ = [
+    "REVIEWER_DIR",
     "SealCard",
     "read_card",
+    "write_reviewer_copy",
 ]
 
 
