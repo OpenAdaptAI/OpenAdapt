@@ -85,21 +85,22 @@ def write_reviewer_copy(
 ) -> Any:
     """Write the run's reviewer copy into ``RUN_DIR/reviewer-copy/``. No network.
 
-    Signed with ``signer``, by default the Seal key that signed the run, so a
-    reviewer checks it against the same key they pin for the run's Seal.
+    Reads the run's ``seal.json`` with its run summary or, for a run on the
+    sample app, its signed ``receipt.json``. Signed with ``signer``, by
+    default the key that signed the run: the demo key for the sample app
+    (a run there is never signed with this computer's Seal key), else the
+    Seal key. A reviewer checks it against the key they pin for the run.
     Returns the :class:`openadapt.reviewer_export.ReviewerExport`.
     """
-    from openadapt.reviewer_export import ReviewerExportError, export_reviewer_summary
+    from openadapt.reviewer_export import export_reviewer_summary, run_provenance
 
-    card = read_card(run_dir)
-    if card is None:
-        raise ReviewerExportError(f"no Seal to summarize in {run_dir.name}")
     if signer is None:
-        from openadapt_flow.offline_seal import seal_home, signer_for
+        from openadapt_flow.offline_seal import demo_signer_for, seal_home, signer_for
 
-        signer = signer_for(seal_home())
+        sample = run_provenance(run_dir) == "synthetic-tutorial"
+        signer = (demo_signer_for if sample else signer_for)(seal_home())
     return export_reviewer_summary(
-        card, out_dir=out_dir or run_dir / REVIEWER_DIR, signing_key=signer
+        run_dir, out_dir=out_dir or run_dir / REVIEWER_DIR, signing_key=signer
     )
 
 

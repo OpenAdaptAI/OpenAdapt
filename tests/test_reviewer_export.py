@@ -510,3 +510,140 @@ def test_same_input_same_bytes():
     one = export_reviewer_summary(receipt, signing_key=signer, now=when)
     two = export_reviewer_summary(receipt, signing_key=signer, now=when)
     assert one.json_bytes == two.json_bytes and one.html == two.html
+
+
+# -- quickstart runs on the sample app: a signed receipt.json, no seal.json ----
+
+
+def _statement(level: str = "reopened") -> dict:
+    """The shape of a sample-app run's receipt statement, from a real quickstart run."""
+    return {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [
+            {"name": "report.json", "digest": {"sha256": "5" * 64}},
+            {"name": "report.canonical", "digest": {"sha256": "a" * 64}},
+            {"name": "bundle", "digest": {"sha256": "8" * 64}},
+        ],
+        "predicateType": "https://openadapt.ai/record/run/v1",
+        "predicate": {
+            "checks": {
+                "effects": {"confirmed": 1, "required": 1},
+                "postconditions": {"confirmed": 9, "required": 9},
+                "identity": {"confirmed": 5, "required": 5},
+            },
+            "evidence_scope": {
+                "basis": "reopened_record",
+                "check_level": level,
+                "not_covered": ["outbound_effects", "server_side_async_effects"],
+                "word": "VERIFIED",
+            },
+            "lines": [{"check": "confirmed", "operation": "irreversible_write"}],
+            "model_calls": 0,
+            "outcome": "VERIFIED",
+            "program": {"id": "prog-7f5b6f0dccd7811e"},
+            "started_hour": "2026-12-14T03:00:00Z",
+            "steps": {"ok": 6, "total": 6},
+        },
+    }
+
+
+def _sample_run(tmp_path: Path, key, statement=None) -> Path:
+    run = tmp_path / "openadapt-quickstart" / "run-1"
+    run.mkdir(parents=True)
+    payload = json.dumps(statement or _statement()).encode()
+    envelope = {
+        "payloadType": "application/vnd.in-toto+json",
+        "payload": base64.b64encode(payload).decode(),
+        "signatures": [
+            {
+                "keyid": "seal-ed25519-35a8d62c86322161",
+                "sig": base64.b64encode(key.sign(payload)).decode(),
+            }
+        ],
+    }
+    (run / "receipt.json").write_text(json.dumps(envelope), encoding="utf-8")
+    summary = {
+        "schema_version": "openadapt.run-receipt/v2",
+        "outcome": "VERIFIED",
+        "provenance": "synthetic-tutorial",
+    }
+    (run / "run-summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (run / "report.json").write_text(
+        json.dumps({"params": {"patient": PATIENT_NAME}, "path": ALICE_PATH}),
+        encoding="utf-8",
+    )
+    return run
+
+
+def test_sample_app_run_reports_the_reopen(tmp_path):
+    signer = _key()
+    run = _sample_run(tmp_path, _key())
+    export = write_reviewer_copy(run, signer=signer)
+    summary = export.summary
+    assert summary["source"]["kind"] == "quickstart_receipt"
+    assert summary["source"]["sha256"] == "5" * 64  # report.json, not the bundle
+    assert summary["source"]["provenance"] == "synthetic-tutorial"
+    assert summary["result"]["word"] == "VERIFIED"
+    assert summary["check"]["checked_how"] == "reopened"
+    assert summary["check"]["reopened"] is True
+    assert summary["check"]["not_covered"] == [
+        "outbound_effects",
+        "server_side_async_effects",
+    ]
+    assert "The bundled sample app" in export.html
+    assert "outbound effects" in export.html
+    assert verify_reviewer_export(export.json_bytes, signer.public_key())
+    for path in export.written:
+        text = path.read_text(encoding="utf-8")
+        assert PATIENT_NAME not in text and "prog-7f5b" not in text
+
+
+def test_sample_app_run_not_reopened_says_so(tmp_path):
+    run = _sample_run(tmp_path, _key(), _statement(level="same_screen"))
+    summary = write_reviewer_copy(run, signer=_key()).summary
+    assert summary["check"]["reopened"] is False
+    assert "not_reopened" in summary["unknowns"]
+
+
+def test_sample_app_run_is_signed_with_the_demo_key(tmp_path, monkeypatch):
+    """A run on the sample app is never signed with this computer's Seal key."""
+    offline_seal = pytest.importorskip("openadapt_flow.offline_seal")
+    demo = _key()
+
+    class Signer:
+        def __init__(self, key):
+            self.key = key
+
+        def sign(self, message):
+            return self.key.sign(message)
+
+        def public_raw(self):
+            return bytes.fromhex(_pub_hex(self.key))
+
+    def seal_key(_home):
+        raise AssertionError("the sample app's copy asked for the Seal key")
+
+    monkeypatch.setattr(offline_seal, "signer_for", seal_key)
+    monkeypatch.setattr(offline_seal, "demo_signer_for", lambda _home: Signer(demo))
+    export = write_reviewer_copy(_sample_run(tmp_path, demo))
+    assert verify_reviewer_export(export.json_bytes, demo.public_key())
+
+
+def test_not_covered_items_are_shape_checked(tmp_path):
+    statement = _statement()
+    statement["predicate"]["evidence_scope"]["not_covered"] = ["see /Users/alice/x"]
+    run = _sample_run(tmp_path, _key(), statement)
+    with pytest.raises(ReviewerExportError):
+        write_reviewer_copy(run, signer=_key())
+
+
+def test_hex_key_file_verifies(tmp_path):
+    """A ``.pub`` file holding hex and a newline, as the Seal home writes it."""
+    signer = _key()
+    export_reviewer_summary(_receipt(signer), signing_key=signer, out_dir=tmp_path)
+    key_file = tmp_path / "ed25519.pub"
+    key_file.write_text(_pub_hex(signer) + "\n", encoding="ascii")
+    data = (tmp_path / JSON_NAME).read_bytes()
+    assert verify_reviewer_export(data, key_file.read_bytes())
+    path = str(tmp_path / JSON_NAME)
+    assert reviewer_export.main(["verify", path, "--key", str(key_file)]) == 0
