@@ -83,8 +83,12 @@ def _no_redirects(session: Any) -> dict[str, Any]:
     injected session keeps its own ``get`` signature.
     """
 
-    module = type(session).__module__ or ""
-    return {"allow_redirects": False} if module.startswith("requests") else {}
+    # Any class in the session's ancestry: the default session is a subclass
+    # of ``requests.Session`` defined in ``openadapt_flow.loopback``.
+    from_requests = any(
+        (base.__module__ or "").startswith("requests") for base in type(session).__mro__
+    )
+    return {"allow_redirects": False} if from_requests else {}
 
 
 class RestRecordVerifier(VerifierAdapterBase):
@@ -217,14 +221,11 @@ class RestRecordVerifier(VerifierAdapterBase):
         same ``status_code`` / ``json()`` on the response.
         """
         if self._session is None:
-            try:
-                import requests  # lazy: keep module import light
-            except ModuleNotFoundError:
-                import httpx
+            from openadapt_flow.loopback import http_session  # lazy: light import
 
-                self._session = httpx.Client()
-            else:
-                self._session = requests.Session()
+            # An app under test on 127.0.0.1 is read directly, never through
+            # HTTP_PROXY.
+            self._session = http_session()
         return self._session
 
     def _get_json(self, url: str) -> Any:

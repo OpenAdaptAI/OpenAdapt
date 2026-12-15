@@ -974,9 +974,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m openadapt.reviewer_export",
         description="Check a reviewer summary offline against keys you trust.",
+        allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    verify = sub.add_parser("verify", help="check a reviewer-summary.json or .html")
+    verify = sub.add_parser(
+        "verify",
+        help="check a reviewer-summary.json or .html",
+        allow_abbrev=False,
+    )
     verify.add_argument("file")
     verify.add_argument(
         "--key",

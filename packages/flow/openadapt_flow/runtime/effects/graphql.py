@@ -218,14 +218,11 @@ class GraphQLRecordVerifier(VerifierAdapterBase):
         response.
         """
         if self._session is None:
-            try:
-                import requests  # lazy: keep module import light
-            except ModuleNotFoundError:
-                import httpx
+            from openadapt_flow.loopback import http_session  # lazy: light import
 
-                self._session = httpx.Client()
-            else:
-                self._session = requests.Session()
+            # An app under test on 127.0.0.1 is read directly, never through
+            # HTTP_PROXY.
+            self._session = http_session()
         return self._session
 
     def _fetch_records(self) -> Optional[list[dict[str, Any]]]:
