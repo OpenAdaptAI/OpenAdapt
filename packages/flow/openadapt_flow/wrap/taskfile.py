@@ -298,6 +298,39 @@ def _unpinned(path: Path) -> dict[str, Any]:
     return parse_task(data, path.suffix)
 
 
+def _record_fields(task: Mapping[str, Any]) -> None:
+    """Refuse a record task whose fields the summary can't print.
+
+    The loader checks the same types when the pinned file runs; here they
+    are checked before a person is shown anything.
+    """
+
+    instruction, url = task.get("instruction"), task.get("url")
+    if type(instruction) is not str or not instruction.strip():
+        raise TaskSetupError("INVALID_TASK_PARAMETERS")
+    if url is not None and type(url) is not str:
+        raise TaskSetupError("INVALID_TASK_OPTIONS")
+    names = task.get("parameters")
+    if type(names) is not list or any(type(name) is not str for name in names):
+        raise TaskSetupError("INVALID_TASK_STRINGS")
+    for key in ("on_screen", "constants", "allow_origins"):
+        value = task.get(key, [])
+        if type(value) is not list or any(type(item) is not str for item in value):
+            raise TaskSetupError("INVALID_TASK_STRINGS")
+    expect = task.get("expect")
+    if type(expect) is not dict or any(
+        type(k) is not str or not k or type(v) is not str for k, v in expect.items()
+    ):
+        raise TaskSetupError("INVALID_TASK_EXPECT")
+    if type(task.get("verifier")) is not dict:
+        raise TaskSetupError("INVALID_GENERATED_READ")
+    canaries = task.get("canary_params")
+    if not canaries and (canaries is None or type(canaries) is list):
+        raise TaskSetupError("PIN_NEEDS_CANARY")
+    if type(canaries) is not list or any(type(row) is not dict for row in canaries):
+        raise TaskSetupError("INVALID_CANARY_PARAMETERS")
+
+
 def pin_main(
     rows: Sequence[str],
     *,
@@ -343,8 +376,8 @@ def pin_main(
         if task.get("verifier") == SCREEN_VERIFIER:
             # Every screen-task rule, before a person is asked anything.
             screen_task(task)
-        elif not task.get("canary_params"):
-            raise TaskSetupError("PIN_NEEDS_CANARY")
+        else:
+            _record_fields(task)
     except TaskSetupError as exc:
         from openadapt_flow.wrap.cli import task_error_line
 

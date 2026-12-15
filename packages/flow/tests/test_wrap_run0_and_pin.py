@@ -279,6 +279,20 @@ def test_an_unchecked_save_exits_nonzero_and_says_why(
     assert said in err and "[UNCHECKED]" in err
 
 
+def test_a_read_back_from_a_changed_expect_field_names_the_field(
+    monkeypatch, capsys, tmp_path
+):
+    monkeypatch.setenv("OPENADAPT_HOME", str(tmp_path))
+    read_back = {"reopened": True, "checked": [], "missing": []}
+    read_back["expect_changed"] = ["status"]
+    _attended(monkeypatch, {"status": "READ_BACK", "read_back": read_back})
+    argv = ["--url", "http://127.0.0.1:1/", "--param", "invoice=1", "--", "agent"]
+    assert cli.main(argv) == 0
+    err = capsys.readouterr().err
+    assert "found the declared value in: status. This" in err
+    assert "typed: ." not in err
+
+
 def test_a_contradicted_expect_exits_nonzero(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("OPENADAPT_HOME", str(tmp_path))
     read_back = {"reopened": True, "checked": [], "missing": []}
@@ -391,6 +405,28 @@ def test_an_app_that_never_opens_saved_nothing(tmp_path):
     )
     assert result["status"] == "APP_UNREACHABLE" and trace is None
     assert result["saves_approved"] == 0 and result["verified"] is False
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"expect": ["status"]}, "INVALID_TASK_EXPECT"),
+        ({"expect": {"status": 1}}, "INVALID_TASK_EXPECT"),
+        ({"canary_params": 3}, "INVALID_CANARY_PARAMETERS"),
+        ({"canary_params": ["body"]}, "INVALID_CANARY_PARAMETERS"),
+        ({"parameters": 7}, "INVALID_TASK_STRINGS"),
+        ({"on_screen": 7}, "INVALID_TASK_STRINGS"),
+        ({"verifier": "sql"}, "INVALID_GENERATED_READ"),
+    ],
+)
+def test_pin_refuses_a_record_task_with_a_field_of_the_wrong_type(
+    tmp_path, capsys, change, code
+):
+    path = tmp_path / "task.draft.json"
+    path.write_text(json.dumps(dict(_record_task(tmp_path), status="draft", **change)))
+    assert _pin(path) == 2
+    assert f"[{code}]" in capsys.readouterr().err
+    assert not (tmp_path / "task.json").exists()
 
 
 # -- 6. pin and the hash lock ----------------------------------------------------
@@ -654,12 +690,21 @@ def invoice_app():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path.startswith("/record"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            other = query.get("to", [""])[0]
+            if self.path.startswith("/moved") and saved:
+                # Once saved, the record's address redirects to another site.
+                self.send_response(302)
+                self.send_header("Location", other + "/evil")
+                self.end_headers()
+                return
+            if self.path.startswith(("/record", "/leaky", "/moved")):
                 status = "Submitted" if saved else "Open"
+                image = f"<img src='{other}/leak'>" if other else ""
                 page = (
                     "<html><body><h1>Invoice INV-1042</h1>"
                     f"<input name='note' value='{saved.get('note', '')}'>"
-                    f"<input name='status' value='{status}'></body></html>"
+                    f"<input name='status' value='{status}'>{image}</body></html>"
                 )
             elif self.path.startswith("/secure"):
                 # Its own form: every field of a form with a password field
@@ -772,7 +817,9 @@ def test_a_real_attended_run_holds_the_save_and_reads_the_record_back(
     assert "I verified" not in json.dumps(built) + json.dumps(result)
 
 
-def _real_run(base, tmp_path, drive, values, *, path="/", secret=(), expect=None):
+def _real_run(
+    base, tmp_path, drive, values, *, path="/", secret=(), expect=None, reopen="/record"
+):
     from openadapt_flow.integrations.agents.skills import FrameworkAgent
 
     task = run0.screen_task_from_flags(
@@ -788,7 +835,7 @@ def _real_run(base, tmp_path, drive, values, *, path="/", secret=(), expect=None
         FrameworkAgent(drive),
         approve=lambda request: True,
         work_dir=tmp_path / "work",
-        reopen_url=base + "/record",
+        reopen_url=base + reopen,
         secret=secret,
     )
 
@@ -900,6 +947,98 @@ def test_a_real_password_field_keeps_its_value_out_of_everything(
     for file in (tmp_path / "work").rglob("*"):
         if file.is_file():
             assert SECRET.encode() not in file.read_bytes(), file.name
+
+
+@pytest.fixture
+def other_site():
+    """A second origin the task never declared; it records what reaches it."""
+
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            body = b"<html><body>Invoice INV-1042 Paid in full</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", hits
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.timeout(300)
+def test_a_real_read_back_never_fetches_from_an_undeclared_origin(
+    invoice_app, other_site, tmp_path, monkeypatch
+):
+    """The reopened record page embeds an image from another site. The read
+    tab never asks that site for it, and the tab's own requests still pass
+    through the scope guard on the browser context."""
+
+    pytest.importorskip("playwright.sync_api")
+    from openadapt_flow.teach_scope import TeachGuard
+
+    monkeypatch.setenv("OPENADAPT_HOME", str(tmp_path / "home"))
+    base, saved, _ = invoice_app
+    other, hits = other_site
+    guarded: list[str] = []
+    route = TeachGuard._route
+
+    def watched(self: Any, intercepted: Any) -> None:
+        guarded.append(str(intercepted.request.url))
+        route(self, intercepted)
+
+    monkeypatch.setattr(TeachGuard, "_route", watched)
+    reopen = f"/leaky?to={other}"
+    result, _ = _real_run(
+        base,
+        tmp_path,
+        _types_the_note_and_saves,
+        {"note": "Paid in full"},
+        reopen=reopen,
+    )
+    assert saved == {"note": "Paid in full"}
+    assert result["status"] == "READ_BACK" and result["read_back"]["checked"] == [
+        "note"
+    ]
+    assert hits == []
+    # Only the read tab opens this address, and the guard saw it both times.
+    assert guarded.count(base + reopen) == 2
+
+
+@pytest.mark.timeout(300)
+def test_a_real_read_back_redirected_to_an_undeclared_origin_is_unchecked(
+    invoice_app, other_site, tmp_path, monkeypatch
+):
+    """After the save, the record's address redirects to another site that
+    shows the typed value. That page is never read, so the save is not
+    called read back."""
+
+    pytest.importorskip("playwright.sync_api")
+    monkeypatch.setenv("OPENADAPT_HOME", str(tmp_path / "home"))
+    base, saved, _ = invoice_app
+    other, _ = other_site
+    result, trace = _real_run(
+        base,
+        tmp_path,
+        _types_the_note_and_saves,
+        {"note": "Paid in full"},
+        reopen=f"/moved?to={other}",
+    )
+    assert saved == {"note": "Paid in full"} and result["saves_approved"] == 1
+    assert result["status"] == "UNCHECKED"
+    assert result["read_back"] == {"reopened": False, "checked": [], "missing": []}
+    assert trace.field_deltas == {}
 
 
 @pytest.mark.timeout(300)

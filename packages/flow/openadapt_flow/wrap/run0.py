@@ -305,24 +305,38 @@ class _PageRead:
     fields: Mapping[str, str]
 
 
-def _read_page(page: Any, url: str) -> Optional[_PageRead]:
+def _read_page(
+    page: Any, url: str, allows_origin: Callable[[Optional[str]], bool]
+) -> Optional[_PageRead]:
     """Open ``url`` in a second tab that can only read, and read it.
 
-    Every request other than GET, HEAD or OPTIONS is aborted, so the read
-    can't save anything. None when the page can't be read.
+    Every request the tab starts other than GET, HEAD or OPTIONS is aborted,
+    so the read can't save anything, and so is every one it starts to an
+    origin the task did not declare. A request that may go is handed on to
+    the browser context's own route (the scope guard) rather than sent from
+    here. The browser follows a redirect without asking either route, so a
+    redirect to another origin is still requested; None when the page ended
+    on an undeclared origin, or can't be read: that page's text is never read.
     """
 
     def reads_only(route: Any) -> None:
-        if route.request.method in ("GET", "HEAD", "OPTIONS"):
-            route.continue_()
-        else:
+        request = route.request
+        if request.method not in ("GET", "HEAD", "OPTIONS") or not allows_origin(
+            str(request.url)
+        ):
             route.abort()
+            return
+        # ``fallback`` runs the next route (the guard); ``continue_`` would
+        # send the request past it.
+        (getattr(route, "fallback", None) or route.continue_)()
 
-    def read() -> _PageRead:
+    def read() -> Optional[_PageRead]:
         tab = page.context.new_page()
         try:
             tab.route("**/*", reads_only)
             tab.goto(url, wait_until="load", timeout=15_000)
+            if not allows_origin(str(getattr(tab, "url", ""))):
+                return None
             fields = tab.evaluate(_FIELDS_JS)
             return _PageRead(
                 text=str(tab.inner_text("body")),
@@ -469,7 +483,7 @@ def run_screen_task(
         if where is not None:
             if not scope.allows_origin(where):
                 raise TaskSetupError("REOPEN_URL_OUT_OF_SCOPE")
-            before = _read_page(page, where)
+            before = _read_page(page, where, scope.allows_origin)
         harness = Harness(
             session.computer,
             SaveGate(identity, hold),
@@ -521,7 +535,7 @@ def run_screen_task(
             # back before saying anything about it.
             target = where or str(getattr(page, "url", ""))
             if target and scope.allows_origin(target):
-                after = _read_page(page, target)
+                after = _read_page(page, target, scope.allows_origin)
             if after is not None:
                 if where is not None:
                     # The record page as it was before the agent acted. If

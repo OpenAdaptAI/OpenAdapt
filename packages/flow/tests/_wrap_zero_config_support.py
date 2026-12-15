@@ -96,6 +96,7 @@ class _Tab:
         self._page.routed.append(pattern)
 
     def goto(self, url: str, **_: Any) -> None:
+        self.url = url
         self._page.reopened.append(url)
         if self._page.unreadable:
             raise RuntimeError("no page")

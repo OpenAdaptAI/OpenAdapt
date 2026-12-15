@@ -621,10 +621,15 @@ def _run_screen(
     if status == "APP_UNREACHABLE":
         say(_UNREACHABLE)
     elif status == "READ_BACK":
+        found = "every value that was typed: " + ", ".join(read_back["checked"])
+        if not read_back["checked"]:
+            # Nothing typed was new to the page; a declared field changed.
+            found = "the declared value in: " + ", ".join(
+                read_back.get("expect_changed") or ["the expect fields"]
+            )
         say(
-            "reopened the page and found every value that was typed: "
-            + ", ".join(read_back["checked"])
-            + ". This is a screen check, not a read of the app's records"
+            f"reopened the page and found {found}. This is a screen check, "
+            "not a read of the app's records"
         )
     elif status == "READ_BACK_MISMATCH":
         say(
