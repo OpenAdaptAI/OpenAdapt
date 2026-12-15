@@ -19,17 +19,18 @@
 
 ### Zero-file wrap, YAML tasks, MCP auto-wiring, and hash-locked pin
 
-- `openadapt wrap --url <URL> -- <agent>` runs an agent once without a hand-written task file, records a trace-only `draft.py`, enforces declared origins (including blocking redirect egress on read-back), and masks private fields locally (#2988).
-- `openadapt wrap init` scaffolds `.yaml`/`.yml` task files interactively with duplicate-key validation and actionable setup diagnostics (#2988).
+- `openadapt wrap --url <URL> -- <agent>` runs an agent without a hand-written task file, enforces declared origins (including blocking redirect egress on read-back), withholds sign-in values and inputs typed into forms with a password field, and writes a `<slug>.draft.yaml` trace file when run with `--learn` or `--draft-out` (#2988).
+- `openadapt wrap init` writes a starter `.yaml`, `.yml`, or `.json` task file from CLI arguments; task-file loading now supports `.yaml`/`.yml`, rejects duplicate YAML keys, and returns actionable setup diagnostics (#2988).
 - `openadapt wrap` automatically writes a per-run `0600` MCP configuration for Claude Code and Codex so wrapped agents use OpenAdapt tools without manual JSON setup (#2988).
-- `openadapt wrap pin` locks a verified script with a `.sha256` hash via terminal-only confirmation (#2988).
-- Distinguishes retryable `APP_UNREACHABLE` errors from `RECONCILIATION_REQUIRED` and bypasses HTTP proxies safely for local loopback calls (#2988).
+- `openadapt wrap pin` pins a draft task file with a `.sha256` hash lock via terminal-only confirmation (#2988).
+- Distinguishes retryable `APP_UNREACHABLE` errors from `RECONCILIATION_REQUIRED` and bypasses HTTP proxies for local loopback calls (#2988).
 
 ### Verification, Prepare review, and security hardening
 
 - Local loopback Prepare review page and encrypted receipt evidence in zero-PHI mode (#2955).
-- Central verdict handling, destructive-control holds under irreversibility policy, and refusal of prefilled fields or unsettled saves (#2954).
-- Extension scope storage barriers, frame-clock input stamping, and dependency security updates (#2961, #2963, #2968).
+- Central verdict handling, destructive-control holds under irreversibility policy in unprofiled and Demo runs, and refusal of prefilled fields (#2954).
+- Keeps Co-Pilot page lookups in the side panel's window with a non-extractable guard receipt key (#2961).
+- Bumps `filelock` to 4.5.1 and clears four code-scanning alerts (#2962).
 
 ## v4.2.0 (2026-12-08)
 
