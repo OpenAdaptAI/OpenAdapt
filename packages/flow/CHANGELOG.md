@@ -15,6 +15,22 @@
 
 <!-- version list -->
 
+## v4.3.0 (2026-12-15)
+
+### Zero-file wrap, YAML tasks, MCP auto-wiring, and hash-locked pin
+
+- `openadapt wrap --url <URL> -- <agent>` runs an agent once without a hand-written task file, records a trace-only `draft.py`, enforces declared origins (including blocking redirect egress on read-back), and masks private fields locally (#2988).
+- `openadapt wrap init` scaffolds `.yaml`/`.yml` task files interactively with duplicate-key validation and actionable setup diagnostics (#2988).
+- `openadapt wrap` automatically writes a per-run `0600` MCP configuration for Claude Code and Codex so wrapped agents use OpenAdapt tools without manual JSON setup (#2988).
+- `openadapt wrap pin` locks a verified script with a `.sha256` hash via terminal-only confirmation (#2988).
+- Distinguishes retryable `APP_UNREACHABLE` errors from `RECONCILIATION_REQUIRED` and bypasses HTTP proxies safely for local loopback calls (#2988).
+
+### Verification, Prepare review, and security hardening
+
+- Local loopback Prepare review page and encrypted receipt evidence in zero-PHI mode (#2955).
+- Central verdict handling, destructive-control holds under irreversibility policy, and refusal of prefilled fields or unsettled saves (#2954).
+- Extension scope storage barriers, frame-clock input stamping, and dependency security updates (#2961, #2963, #2968).
+
 ## v4.2.0 (2026-12-08)
 
 ### Python 3.13 and 3.14
