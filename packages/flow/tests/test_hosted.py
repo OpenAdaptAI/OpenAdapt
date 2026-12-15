@@ -3808,3 +3808,132 @@ def test_push_contract_uuid_rejects_nil_and_noncanonical_forms():
     assert not hosted._is_push_contract_uuid(_PUSH_INGEST_ID.replace("-", ""))
     assert not hosted._is_push_contract_uuid("aaaaaaaa-aaaa-9aaa-8aaa-aaaaaaaaaaaa")
     assert not hosted._is_push_contract_uuid(None)
+
+
+# -- opt-in approval block on the success rail ---------------------------------
+
+
+def _approval_block() -> dict:
+    checks = lambda codes: [  # noqa: E731
+        {"code": code, "passed": True, "detail": "ok"} for code in codes
+    ]
+    return {
+        "mode": "problems_only",
+        "channel": "desktop_run_it_list_with_header",
+        "switch_id": "sw-1",
+        "switch_record_sha256": "sha256:" + "e" * 64,
+        "pre_checks": checks(
+            [
+                "switch_on",
+                "signed_in_user",
+                "right_record",
+                "same_screens",
+                "record_check_ready",
+            ]
+        ),
+        "post_checks": checks(["verified", "whole_run_clean"]),
+        "saves_without_person": 1,
+        "decision": "no_person",
+        "needs_person": False,
+        "switch_log_recorded": True,
+    }
+
+
+def _verified_run_with_approval(run_dir: Path, **overrides) -> Path:
+    return _successful_run(
+        run_dir,
+        execution_profile="standard",
+        execution_outcome="VERIFIED",
+        production_eligible=True,
+        execution_completed=True,
+        outcome_envelope=_outcome_envelope(
+            "VERIFIED",
+            profile="standard",
+            completed=True,
+            production_eligible=True,
+            model_calls=2,
+        ),
+        **overrides,
+    )
+
+
+def test_report_run_leaves_the_approval_block_local_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENADAPT_FLOW_REPORT_APPROVAL", raising=False)
+    run_dir = tmp_path / "runs" / "approval-default"
+    _verified_run_with_approval(run_dir, approval=_approval_block())
+    recorder: dict = {}
+    monkeypatch.setattr(httpx, "post", _capture_post(recorder, 202, _run_response()))
+    hosted.report_run(run_dir, host="https://h.test", token="tok")
+    assert "approval" not in recorder["kw"]["json"]
+
+
+@pytest.mark.parametrize("how", ["argument", "environment"])
+def test_report_run_sends_the_approval_block_only_when_asked(
+    tmp_path, monkeypatch, how
+):
+    from openadapt_flow.approval_mode.model import ApprovalModeItemEvidence
+
+    monkeypatch.delenv("OPENADAPT_FLOW_REPORT_APPROVAL", raising=False)
+    run_dir = tmp_path / "runs" / f"approval-{how}"
+    _verified_run_with_approval(run_dir, approval=_approval_block())
+    recorder: dict = {}
+    monkeypatch.setattr(httpx, "post", _capture_post(recorder, 202, _run_response()))
+    options: dict = {}
+    if how == "argument":
+        options["include_approval"] = True
+    else:
+        monkeypatch.setenv("OPENADAPT_FLOW_REPORT_APPROVAL", "1")
+    hosted.report_run(run_dir, host="https://h.test", token="tok", **options)
+
+    posted = recorder["kw"]["json"]
+    assert posted["schema"] == hosted.RUN_SUMMARY_SCHEMA
+    block = posted["approval"]
+    assert block["schema_version"] == "openadapt.approval-mode-item/v1"
+    assert block["decision"] == "no_person"
+    assert block["needs_person"] is False
+    assert block["switch_record_sha256"] == "sha256:" + "e" * 64
+    assert {c["code"] for c in block["post_checks"]} == {"verified", "whole_run_clean"}
+    # What leaves is exactly what Flow's own model accepts.
+    assert (
+        ApprovalModeItemEvidence.model_validate(block).model_dump(mode="json") == block
+    )
+    # None of the report's free text rides along with it.
+    text = json.dumps(posted)
+    for private in ("Jane", "12345", "example-clinic"):
+        assert private not in text
+
+
+def test_report_run_explicit_false_overrides_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENADAPT_FLOW_REPORT_APPROVAL", "1")
+    run_dir = tmp_path / "runs" / "approval-off"
+    _verified_run_with_approval(run_dir, approval=_approval_block())
+    recorder: dict = {}
+    monkeypatch.setattr(httpx, "post", _capture_post(recorder, 202, _run_response()))
+    hosted.report_run(
+        run_dir, host="https://h.test", token="tok", include_approval=False
+    )
+    assert "approval" not in recorder["kw"]["json"]
+
+
+def test_report_run_with_no_approval_gate_sends_no_block(tmp_path, monkeypatch):
+    run_dir = tmp_path / "runs" / "no-gate"
+    _verified_run_with_approval(run_dir)
+    recorder: dict = {}
+    monkeypatch.setattr(httpx, "post", _capture_post(recorder, 202, _run_response()))
+    hosted.report_run(
+        run_dir, host="https://h.test", token="tok", include_approval=True
+    )
+    assert "approval" not in recorder["kw"]["json"]
+
+
+def test_legacy_summary_never_carries_an_approval_block(tmp_path, monkeypatch):
+    run_dir = tmp_path / "runs" / "legacy"
+    _successful_run(run_dir, approval=_approval_block())
+    recorder: dict = {}
+    monkeypatch.setattr(httpx, "post", _capture_post(recorder, 202, _run_response()))
+    hosted.report_run(
+        run_dir, host="https://h.test", token="tok", include_approval=True
+    )
+    posted = recorder["kw"]["json"]
+    assert posted["schema"] == hosted.LEGACY_RUN_SUMMARY_SCHEMA
+    assert "approval" not in posted
