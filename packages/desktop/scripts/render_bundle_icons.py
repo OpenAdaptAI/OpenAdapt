@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""Render app icons and the macOS DMG window from the OpenAdapt robot mark.
+"""Render the Apex Gate app icons and the macOS DMG background.
 
-The v0.15.0 DMG shipped a green rounded square with a bar. Finder read that
-as a minus. This script paints the website robot mark onto a full-bleed ink
-square. macOS applies the squircle mask; do not bake one. It also paints a
-drag-to-Applications DMG background.
-
-Requires Pillow. macOS ``iconutil`` writes ``icon.icns``. Optional
-``rsvg-convert`` rasterizes the SVG mark at the target size.
-
-Brand mark: ``src-tauri/icons/brand/openadapt-mark.png`` copied from
-``openadapt-web`` ``public/apple-touch-icon.png``, plus
-``openadapt-mark.svg`` from ``public/images/favicon.svg``.
-
-Design tokens: ``--ink`` #0B1220, ``--inset-text`` #E2E8F0.
+Requires Pillow and macOS iconutil. With rsvg-convert installed, regenerate
+the PNG master from openadapt-mark.svg. Otherwise use the committed PNG.
 """
 
 from __future__ import annotations
@@ -24,7 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 ICONS = ROOT / "src-tauri" / "icons"
@@ -32,8 +21,7 @@ MARK = ICONS / "brand" / "openadapt-mark.png"
 MARK_SVG = ICONS / "brand" / "openadapt-mark.svg"
 DMG_BG = ROOT / "src-tauri" / "dmg" / "background.png"
 
-# Canonical tokens from src/styles/vendor/openadapt-web/tokens.json.
-INK = (11, 18, 32, 255)  # --ink #0B1220
+OBSIDIAN = (5, 8, 13, 255)  # Apex Gate ground, #05080d
 INSET_TEXT = (226, 232, 240, 255)  # --inset-text #E2E8F0
 INSET_MUTED = (226, 232, 240, 170)
 FORBIDDEN_PNG_SHA256 = "bfe0288bd6f672e2883e771ae509769f25e704bb"
@@ -61,56 +49,26 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_mark(min_px: int) -> Image.Image:
-    """Load the robot mark as RGBA, preferring a sharp SVG raster."""
+def refresh_mark() -> None:
+    """Keep the fallback PNG in sync with the full-colour SVG."""
     rsvg = shutil.which("rsvg-convert")
-    if MARK_SVG.is_file() and rsvg:
-        with tempfile.TemporaryDirectory(prefix="oa-mark-") as raw:
-            out = Path(raw) / "mark.png"
-            subprocess.run(
-                [
-                    rsvg,
-                    "-w",
-                    str(min_px),
-                    "-h",
-                    str(min_px),
-                    "-o",
-                    str(out),
-                    str(MARK_SVG),
-                ],
-                check=True,
-            )
-            return Image.open(out).convert("RGBA")
-    return Image.open(MARK).convert("RGBA")
-
-
-def robot_layer(size: int) -> Image.Image:
-    """Return a size x size luminance mask of the robot glyph."""
-    mark = load_mark(max(size * 2, 512))
-    # Flatten onto white so a transparent SVG and an opaque PNG share one path.
-    flat = Image.new("RGBA", mark.size, (255, 255, 255, 255))
-    flat.alpha_composite(mark)
-    glyph = ImageOps.invert(flat.convert("L"))
-    box = glyph.getbbox()
-    if box:
-        glyph = glyph.crop(box)
-    pad = int(size * 0.18)
-    inner = max(1, size - pad * 2)
-    fitted = ImageOps.contain(glyph, (inner, inner), Image.Resampling.LANCZOS)
-    layer = Image.new("L", (size, size), 0)
-    x = (size - fitted.width) // 2
-    y = (size - fitted.height) // 2
-    layer.paste(fitted, (x, y))
-    return layer
+    if rsvg:
+        subprocess.run(
+            [rsvg, "-w", "1024", "-h", "1024", "-o", str(MARK), str(MARK_SVG)],
+            check=True,
+        )
+    elif not MARK.is_file():
+        raise SystemExit(f"missing brand mark: {MARK}")
 
 
 def render_app_icon(size: int) -> Image.Image:
-    """Full-bleed ink square. Do not bake a squircle; the OS applies the mask."""
-    img = Image.new("RGBA", (size, size), INK)
-    robot = robot_layer(size)
-    glyph = Image.new("RGBA", (size, size), (255, 255, 255, 255))
-    glyph.putalpha(robot)
-    img.alpha_composite(glyph)
+    """Use the brand kit's 340px mark on a 512px square. The OS masks the corners."""
+    img = Image.new("RGBA", (size, size), OBSIDIAN)
+    offset = round(size * 86 / 512)
+    side = size - 2 * offset
+    with Image.open(MARK) as mark:
+        glyph = mark.convert("RGBA").resize((side, side), Image.Resampling.LANCZOS)
+    img.alpha_composite(glyph, (offset, offset))
     return img
 
 
@@ -161,9 +119,9 @@ def _font(size: int) -> ImageFont.ImageFont:
 
 
 def dmg_background() -> Image.Image:
-    """Ink plate, wordmark, drag hint, arrow. No empty slots under the icons."""
+    """Leave room for the Finder icons between the drag hint and the mark."""
     width, height = DMG_SIZE
-    img = Image.new("RGBA", (width, height), INK)
+    img = Image.new("RGBA", (width, height), OBSIDIAN)
     draw = ImageDraw.Draw(img)
     font = _font(22)
     small = _font(13)
@@ -183,16 +141,12 @@ def dmg_background() -> Image.Image:
         ],
         fill=INSET_MUTED,
     )
-    robot = robot_layer(36)
-    badge = Image.new("RGBA", (36, 36), (255, 255, 255, 255))
-    badge.putalpha(robot)
-    img.alpha_composite(badge, (330 - 18, height - 56))
+    img.alpha_composite(render_app_icon(36), (330 - 18, height - 56))
     return img.convert("RGB")
 
 
 def main() -> None:
-    if not MARK.is_file():
-        raise SystemExit(f"missing brand mark: {MARK}")
+    refresh_mark()
     master = render_app_icon(1024)
     write_png(ICONS / "icon.png", master)
     digest = sha256_file(ICONS / "icon.png")
