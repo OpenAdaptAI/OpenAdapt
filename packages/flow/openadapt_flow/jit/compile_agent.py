@@ -441,6 +441,17 @@ def _environment(origin: str, environment_id: Any) -> str:
     return f"{origin}#{text}"
 
 
+class AppNotOpened(RuntimeError):
+    """A capture's browser could not load the app's URL, so its agent never acted.
+
+    Raised only from the open that starts a capture of a web app with no
+    setup hook, before the agent gets a computer: the browser did not start
+    or the first load of the URL failed. No page of the app loaded and no
+    action was sent, so this capture saved nothing. The message is the
+    cause's type name only.
+    """
+
+
 @dataclass(frozen=True)
 class TaskRequest:
     """What the agent is asked to do on a cache miss."""
@@ -622,13 +633,28 @@ class Recording:
         capture_settle = getattr(owner.app, "capture_settle_timeout_s", None)
         if capture_settle is not None:
             settle["settle_timeout_s"] = capture_settle
-        if self.guard is not None and isinstance(owner.app, WebApp):
-            backend, self._close = owner.app.open(
-                before_goto=self.guard.install,
-                context_options=self.guard.context_options(),
-            )
-        else:
-            backend, self._close = owner.app.open()
+        try:
+            if self.guard is not None and isinstance(owner.app, WebApp):
+                backend, self._close = owner.app.open(
+                    before_goto=self.guard.install,
+                    context_options=self.guard.context_options(),
+                )
+            else:
+                backend, self._close = owner.app.open()
+        except Exception as error:
+            if (
+                isinstance(owner.app, WebApp)
+                and owner.app.setup is None
+                and type(error).__module__.startswith("playwright")
+            ):
+                # The browser itself reported it, and only its launch and
+                # the first load of the URL ran: no page loaded and the
+                # agent has no computer yet.
+                raise AppNotOpened(type(error).__name__) from error
+            # Anything else, a setup hook (it may sign in) or a native
+            # surface ran code this can't vouch for; the caller treats it
+            # as "may have saved".
+            raise
         try:
             # Withholding is requested for this capture. A missing field
             # seam is unsupported, never proof that no credential is present.

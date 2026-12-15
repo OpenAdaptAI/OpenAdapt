@@ -216,6 +216,10 @@ class WrappedTask:
         if begin.kind != "new":
             if begin.kind == "conflict":
                 return dict(envelope, status="REQUEST_ID_CONFLICT", verified=False)
+            if begin.kind == "retry_limit":
+                # Every earlier attempt proved nothing was written; there is
+                # nothing to reconcile, only a cause to fix.
+                return dict(envelope, status="RETRY_LIMIT", verified=False)
             record = begin.record or {}
             result = record.get("result")
             if record.get("state") == "finished" and isinstance(result, dict):
@@ -225,6 +229,9 @@ class WrappedTask:
                 return replay
             return dict(envelope, status="RECONCILIATION_REQUIRED", verified=False)
         assert begin.record is not None
+        from openadapt_flow.jit.compile_agent import AppNotOpened
+
+        reason = "cached_tool_result"
         try:
             context = RequestContext.from_record(begin.record)
             with request_scope(context):
@@ -261,6 +268,13 @@ class WrappedTask:
                         "status": "REFUSED",
                         "reason": "RECEIPT_BINDING_UNAVAILABLE",
                     }
+        except AppNotOpened:
+            # The first run's capture never opened the app: no page loaded and
+            # the agent never acted, so nothing was saved and there is nothing
+            # to reconcile. The reason is retryable, so the same request can
+            # run again once the app answers.
+            result = dict(envelope, status="APP_UNREACHABLE", verified=False)
+            reason = "app_unreachable"
         except Exception as exc:  # noqa: BLE001 - preserve uncertain writes without reflecting values
             # The call may have written before failing. A terminal, nonretryable
             # result keeps this request from being sent again. Name the error's
@@ -279,7 +293,7 @@ class WrappedTask:
             result = dict(envelope, status="RECONCILIATION_REQUIRED", verified=False)
         if "receipt_binding" not in result:
             result["receipt_binding"] = unbound("NO_RECEIPT")
-        result["reason"] = "cached_tool_result"
+        result["reason"] = reason
         # The stored result is the reply, so a retry replays all of it.
         result = self.finalize(result)
         store.finish(begin.record, result)

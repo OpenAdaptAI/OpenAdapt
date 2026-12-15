@@ -38,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "openadapt wrap --example runs the whole loop on a bundled synthetic "
             "task (see its --help). "
+            "openadapt wrap --url URL [--param ...] -- COMMAND runs your agent "
+            "once with no task file: a person approves each save at this "
+            "terminal, the page is reopened and read back, and --learn keeps "
+            "what was observed as a draft task file. "
+            "openadapt wrap init writes a starter task file; openadapt wrap "
+            "pin DRAFT --person NAME accepts a draft (see their --help). "
             "openadapt wrap --task TASK [--param ...] -- COMMAND runs your own "
             "agent command for the first run: it gets OPENADAPT_MCP_URL, "
             "OPENADAPT_MCP_TOKEN and OPENADAPT_TASK, and drives OpenAdapt's "
@@ -51,7 +57,47 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--task", required=True, help="Generated task and read-back configuration"
+        "--task",
+        help="Task file (.json, .yaml or .yml): the task and how a save is checked",
+    )
+    parser.add_argument(
+        "--url",
+        help="Run once with no task file: where the app opens. A person "
+        "approves each save at this terminal",
+    )
+    parser.add_argument(
+        "--instruction",
+        help="With --url: what to do (default: the prompt in COMMAND)",
+    )
+    parser.add_argument(
+        "--expect",
+        action="append",
+        default=[],
+        metavar="FIELD=VALUE",
+        help="With --url: a field every record this task saves must show",
+    )
+    parser.add_argument(
+        "--on-screen",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="With --url: text that must be on screen before a save "
+        "(default: this run's --param values)",
+    )
+    parser.add_argument("--policy", help="With --url: a shipped policy name")
+    parser.add_argument(
+        "--reopen-url",
+        help="A screen task's record page, read back after the save; {name} "
+        "is an input (default: the page the save landed on)",
+    )
+    parser.add_argument(
+        "--learn",
+        action="store_true",
+        help="After an attended run, write what was observed as a draft "
+        "task file (.openadapt/tasks/<name>.draft.yaml)",
+    )
+    parser.add_argument(
+        "--draft-out", help="Where --learn writes the draft (implies --learn)"
     )
     parser.add_argument("--provider", choices=("claude", "openai"), default="claude")
     parser.add_argument("--model")
@@ -249,12 +295,12 @@ def _stderr_input(prompt: str) -> str:
     return sys.stdin.readline().rstrip("\n")
 
 
-def _params(rows: Sequence[str]) -> dict[str, str]:
+def _params(rows: Sequence[str], flag: str = "--param") -> dict[str, str]:
     values: dict[str, str] = {}
     for row in rows:
         name, separator, value = row.partition("=")
         if not separator or not name or name in values:
-            raise TaskArgumentsError("--param requires unique NAME=VALUE pairs")
+            raise TaskArgumentsError(f"{flag} requires unique NAME=VALUE pairs")
         values[name] = value
     return values
 
@@ -346,14 +392,324 @@ def _person_teach_authority(
         parser.exit(2, f"openadapt wrap: {exc}\n")
 
 
+#: What each fixed task-setup code means and what to do next. The codes hold
+#: no value from the task file, so they are safe to print; nothing else from
+#: the file ever is.
+_TASK_ERRORS: dict[str, str] = {
+    "TASK_FILE_NOT_FOUND": "no task file at {path}. Create one with: openadapt "
+    "wrap init --url https://your-app.example --out {path}. Or run without a "
+    "file: openadapt wrap --url https://your-app.example -- COMMAND",
+    "TASK_FILE_UNREADABLE": "{path} can't be read; check that it is a file "
+    "you may read",
+    "TASK_TOO_LARGE": "{path} is larger than 64 KiB; a task file is small",
+    "INVALID_TASK_JSON": "{path} is not valid JSON. A YAML task file must be "
+    "named .yaml or .yml. For a valid starter: openadapt wrap init",
+    "INVALID_TASK_YAML": "{path} is not valid YAML (one document, string "
+    "keys, no merge keys). For a valid starter: openadapt wrap init",
+    "DUPLICATE_TASK_KEY": "{path} names a key twice; keep one of them",
+    "INVALID_TASK_KEYS": "{path} is missing a required key or has an unknown "
+    "one. Required: instruction, parameters, url, verifier, expect, "
+    "on_screen, canary_params. Compare with: openadapt wrap init --out "
+    "example.yaml",
+    "INVALID_TASK_SCHEMA": "{path} has an unknown schema; use "
+    "openadapt.wrap-task/v1 or leave it out",
+    "INVALID_TASK_STATUS": "{path} has a status that is not draft or pinned, "
+    "or pin details on a file that is not pinned",
+    "INVALID_TASK_PARAMETERS": "the instruction and parameters in {path} "
+    "don't match: each {{name}} in the instruction must be a parameter, and "
+    "a task with a record read needs at least one",
+    "INVALID_TASK_STRINGS": "on_screen, constants and allow_origins in "
+    "{path} must be lists of text",
+    "INVALID_TASK_EXPECT": "expect in {path} must map field names to text "
+    "(and name at least one field for a task with a record read)",
+    "UNKNOWN_POLICY": "the policy is not one OpenAdapt ships. Use one of: "
+    "{path}. An attended run records the name in the task file and is not "
+    "governed by it",
+    "INVALID_TASK_OPTIONS": "an option in {path} has the wrong type, or url "
+    "is not an http(s) address",
+    "INVALID_CANARY_PARAMETERS": "canary_params in {path} must be a list of "
+    "input sets, each with exactly the task's parameters (at least one set "
+    "for a task with a record read)",
+    "INVALID_GENERATED_READ": "verifier in {path} is not a usable read. Use "
+    "kind: ui_readback (reopen the record on screen), or a rest, sql or fhir "
+    "read of the app's records",
+    "GENERATED_READ_CHANGED": "the saved read for {path} was changed on "
+    "disk; remove it from the task's cache_dir and run again",
+    "TASK_CHANGED": "{path} does not match its hash file ({path}.sha256): it "
+    "was edited after it was pinned, or was never pinned. Nothing ran. "
+    "Review the change, then: openadapt wrap pin {path} --person NAME",
+    "DRAFT_NOT_PINNED": "{path} is a draft. A draft runs attended only "
+    "(openadapt wrap --task {path} -- COMMAND at a terminal) and is never "
+    "admitted or run unattended. Accept it with: openadapt wrap pin {path} "
+    "--person NAME",
+    "SCREEN_TASK_ATTENDED_ONLY": "{path} is checked by reopening the screen "
+    "(verifier kind ui_readback), so a person attends every run: openadapt "
+    "wrap --task {path} -- COMMAND. Unattended runs need a rest, sql or fhir "
+    "read in verifier",
+    "TASK_HAS_TODO": "{path} still has a TODO; fill in the instruction and on_screen",
+    "ON_SCREEN_REQUIRED": "nothing names the right record. Pass --on-screen "
+    "TEXT (text shown beside the record before a save) or a --param value",
+    "REOPEN_URL_OUT_OF_SCOPE": "--reopen-url is outside the task's origins; "
+    "nothing was read back",
+    "PIN_NEEDS_CANARY": "{path} has no canary_params. Add one set of safe "
+    "test values (a real save is made with them before a program is "
+    "admitted), then pin again",
+    "TASK_FILE_EXISTS": "{path} already exists; nothing was written",
+}
+
+
+def task_error_line(prog: str, exc: BaseException, path: Any) -> str:
+    """One line for a task-setup refusal: what, where and what to do next.
+
+    Only the fixed code and the path the caller typed are printed. An
+    unknown code is printed as the code alone.
+    """
+
+    code = str(exc)
+    shown = str(path) if path else "the task"
+    if code not in _TASK_ERRORS:
+        if not code.isupper() or not code.replace("_", "").isalnum():
+            code = "INVALID_TASK"
+        return f"{prog}: the task setup was refused [{code}]"
+    if code == "UNKNOWN_POLICY":
+        from openadapt_flow.policy import builtin_policy_names
+
+        # The shipped names only; the name that was typed is not echoed.
+        shown = ", ".join(builtin_policy_names())
+    return f"{prog}: {_TASK_ERRORS[code].format(path=shown)} [{code}]"
+
+
+def _admits(args: argparse.Namespace) -> bool:
+    """True when the call could admit a program or run one unattended."""
+
+    return bool(
+        args.serve
+        or args.person
+        or args.admit_key
+        or args.admission_policy
+        or args.teach_authorization
+    )
+
+
+def _screen_task_from_flags(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    command: Sequence[str] | None,
+    values: Mapping[str, str],
+    *,
+    replay_only: bool,
+) -> Any:
+    """``--url``: a screen task built in memory. Always a draft."""
+
+    from openadapt_flow.wrap import run0
+
+    if args.task:
+        parser.error("give --task or --url, not both")
+    if replay_only or _admits(args) or command is None:
+        parser.error(
+            "--url runs once, attended: openadapt wrap --url URL -- COMMAND. "
+            "It can't be used with run, --serve, --person or an admission key"
+        )
+    return run0.screen_task_from_flags(
+        url=args.url,
+        params=list(values),
+        instruction=args.instruction,
+        expect=_params(args.expect, "--expect"),
+        on_screen=args.on_screen,
+        policy=args.policy,
+        command=command,
+    )
+
+
+def _screen_task_from_file(
+    args: argparse.Namespace, *, attended_first_run: bool
+) -> Any:
+    """The screen task ``--task`` names, or None for a task with a record read.
+
+    A draft is read only here, for an attended first run; every unattended
+    or admitting path refuses it.
+    """
+
+    from openadapt_flow.integrations.agents.recording import (
+        DRAFT,
+        TaskSetupError,
+        read_task,
+    )
+    from openadapt_flow.wrap import run0
+
+    document = read_task(args.task, allow_draft=True)
+    if document.status == DRAFT and not attended_first_run:
+        raise TaskSetupError("DRAFT_NOT_PINNED")
+    if not document.screen:
+        # A task with a record read; load_task reads it again and refuses a
+        # draft of one outright.
+        return None
+    if not attended_first_run:
+        raise TaskSetupError("SCREEN_TASK_ATTENDED_ONLY")
+    return run0.screen_task(document.task)
+
+
+def _approve_at_terminal(
+    values: Mapping[str, str], secret: Sequence[str], *, declared: bool
+) -> Any:
+    """The person's answer to each held save, asked on stderr.
+
+    A sign-in value is named and never shown.
+    """
+
+    def approve(request: Any) -> bool:
+        out = lambda line: print(line, file=sys.stderr)  # noqa: E731
+        out("")
+        out(f"The agent is about to press {request.control!r}.")
+        out(f"  Page:         {request.url}")
+        if declared:
+            out(f"  Right record: {', '.join(request.identity)} is on screen")
+        else:
+            out(
+                "  Right record: not checked. No --on-screen text was given, so "
+                "only this run's inputs were looked for; check the record yourself"
+            )
+        for name, value in values.items():
+            out(
+                f"  {name}: {'(sign-in value, not shown)' if name in secret else value}"
+            )
+        return _stderr_input("Send this save? [y/N] ").strip().lower() in ("y", "yes")
+
+    return approve
+
+
+def _run_screen(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    task: Any,
+    agent: Any,
+    values: Mapping[str, str],
+    secret: Sequence[str] = (),
+) -> int:
+    """One attended run of a screen task; prints its JSON result.
+
+    ``secret`` names the inputs that came from ``OPENADAPT_FLOW_SECRET_<NAME>``.
+    """
+
+    from pathlib import Path
+
+    from openadapt_flow import at_rest
+    from openadapt_flow.wrap import draft, run0
+    from openadapt_flow.wrap.taskfile import interactive
+
+    if not interactive():
+        # Without a person to approve it, the save is never sent.
+        parser.error(
+            "this run holds every save for a person to approve, so it needs "
+            "an interactive terminal; nothing ran"
+        )
+    if set(values) != set(task.parameters):
+        raise TaskArgumentsError("supply exactly the task's declared parameters")
+    with _commands_stopped_on_signal(True), at_rest.one_warning_line():
+        result, trace = run0.run_screen_task(
+            task,
+            dict(values),
+            agent,
+            approve=_approve_at_terminal(values, secret, declared=bool(task.on_screen)),
+            work_dir=run0.run_dir(),
+            reopen_url=args.reopen_url,
+            secret=secret,
+        )
+    status = result["status"]
+    say = lambda line: print(f"openadapt wrap: {line}", file=sys.stderr)  # noqa: E731
+    read_back = result["read_back"]
+    if status == "APP_UNREACHABLE":
+        say(_UNREACHABLE)
+    elif status == "READ_BACK":
+        say(
+            "reopened the page and found every value that was typed: "
+            + ", ".join(read_back["checked"])
+            + ". This is a screen check, not a read of the app's records"
+        )
+    elif status == "READ_BACK_MISMATCH":
+        say(
+            "a save was sent, but the reopened page shows another value for: "
+            + ", ".join(read_back["expect_mismatch"])
+            + ". Check the record in the app"
+        )
+    elif status == "READ_BACK_MISSING":
+        say(
+            "a save was sent, but the reopened page does not show: "
+            + ", ".join(read_back["missing"])
+            + ". Check the record in the app"
+        )
+    elif status == "UNCHECKED":
+        why = "the page could not be reopened"
+        if read_back.get("expect_unread"):
+            why = "the reopened page has no field named " + ", ".join(
+                read_back["expect_unread"]
+            )
+        elif read_back.get("already_shown") and not read_back.get("checked"):
+            why = (
+                "the page already showed "
+                + ", ".join(read_back["already_shown"])
+                + " before the save, so finding it again proves nothing"
+            )
+        elif read_back.get("reopened"):
+            why = "nothing that was typed could be looked for"
+        say(
+            f"a save was sent and was not read back: {why}. Pass --reopen-url "
+            "with the record's page, and check the record in the app [UNCHECKED]"
+        )
+    elif result["saves_approved"]:
+        say(f"the run stopped after a save was sent; check the record [{status}]")
+    else:
+        say(f"no save was sent [{status}]")
+    wants_draft = bool(args.learn or args.draft_out)
+    if trace is not None and result["saves_approved"] and wants_draft:
+        built = draft.build_draft(
+            trace,
+            instruction=task.instruction,
+            params=values,
+            on_screen=task.on_screen,
+            expect_declared=task.expect,
+            policy=task.policy,
+            secret=secret,
+        )
+        path = (
+            Path(args.draft_out).expanduser()
+            if args.draft_out
+            else draft.draft_path(task.instruction)
+        )
+        draft.write_draft(built, path)
+        result["draft"] = str(path)
+        say(f"draft written: {path}")
+        say(f'next: openadapt wrap pin {path} --person "Your Name"')
+    elif result["saves_approved"] and not wants_draft and args.url:
+        say("add --learn to keep what this run observed as a draft task file")
+    print(json.dumps(result, sort_keys=True))
+    exit_code = getattr(agent, "exit_code", None)
+    if isinstance(exit_code, int) and exit_code != 0:
+        return exit_code if 0 < exit_code < 256 else 1
+    return 0 if status == "READ_BACK" else 1
+
+
+_UNREACHABLE = (
+    "the app did not open: no page loaded at the task's url, so the agent "
+    "never started and nothing was saved. Check the address, that the app is "
+    "running and that the browser is installed (playwright install "
+    "chromium), then run the same command again [APP_UNREACHABLE]"
+)
+
+
 def _task(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
     *,
     command_agent: Any = None,
     replay_only: bool = False,
-) -> WrappedTask:
-    from openadapt_flow.integrations.agents.recording import load_task
+) -> Any:
+    """The wrapped task, or a ``run0.ScreenTask`` for an attended screen run."""
+
+    from openadapt_flow.integrations.agents.recording import (
+        TaskSetupError,
+        load_task,
+    )
 
     options: dict[str, Any] = {}
     if args.admission_policy and not args.admit_key:
@@ -369,7 +725,9 @@ def _task(
 
         options["admitter"] = _admitter(args)
     if args.person:
-        if args.serve or not (sys.stdin.isatty() and sys.stderr.isatty()):
+        from openadapt_flow.wrap.taskfile import interactive
+
+        if args.serve or not interactive():
             # A person's typed confirmation is the admission evidence, so it
             # must come from a terminal. Unattended admission uses --admit-key.
             parser.error(
@@ -387,7 +745,22 @@ def _task(
             review=prompts.review,
             hold=prompts.hold,
         )
-    setup = load_task(args.task, **options)
+    try:
+        setup = load_task(args.task, **options)
+    except TaskSetupError as refused:
+        if str(refused) not in ("DRAFT_NOT_PINNED", "SCREEN_TASK_ATTENDED_ONLY"):
+            raise
+        # Not a task to compile or admit. An attended first run may still run
+        # it as a screen task; every other path gets the refusal.
+        screen = _screen_task_from_file(
+            args,
+            attended_first_run=command_agent is not None
+            and not replay_only
+            and not _admits(args),
+        )
+        if screen is None:
+            raise
+        return screen
     # The cache key depends on parameter names, not their current values.
     # A healthy hit needs neither a provider SDK nor a model credential.
     names = dict.fromkeys(setup.parameters, "")
@@ -645,6 +1018,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         from openadapt_flow.wrap.publish import main as publish_main
 
         return publish_main(rows[1:])
+    if rows[:1] == ["init"]:
+        from openadapt_flow.wrap.taskfile import init_main
+
+        return init_main(rows[1:])
+    if rows[:1] == ["pin"]:
+        from openadapt_flow.wrap.taskfile import pin_main
+
+        return pin_main(rows[1:])
     command = rows[rows.index("--") + 1 :] if "--" in rows else None
     replay_only = head[:1] == ["run"]
     if replay_only:
@@ -653,6 +1034,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if replay_only:
         parser.prog = "openadapt wrap run"
     args = parser.parse_args(head)
+    if not args.task and not args.url:
+        parser.error(
+            "give --task TASK, or --url URL to run once with no task file "
+            "(openadapt wrap init writes a starter task file)"
+        )
     if command is not None and (replay_only or args.serve):
         parser.error(
             "-- COMMAND runs the first run; it can't be used with run or --serve"
@@ -661,9 +1047,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("-- needs a command to run")
     if args.serve and (args.param or args.request_id):
         parser.error("--serve takes request IDs and parameters from MCP calls")
-    if not args.serve and not args.request_id:
+    if not args.serve and not args.request_id and not args.url:
         if command is None and not replay_only:
             parser.error("a run requires --request-id")
+    from openadapt_flow.integrations.agents.recording import TaskSetupError
     from openadapt_flow.jit.keys import PROVIDER_ENV, MissingModelKey
 
     agent = None
@@ -671,7 +1058,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cdp_url = _resolve_cdp_url(args.cdp_url)
         values = _params(args.param)
-        derived_id = not args.serve and not args.request_id
+        screen = None
+        if args.url:
+            screen = _screen_task_from_flags(
+                args, parser, command, values, replay_only=replay_only
+            )
+        elif args.instruction or args.expect or args.on_screen or args.policy:
+            parser.error("--instruction, --expect, --on-screen and --policy need --url")
+        derived_id = not args.serve and not args.request_id and screen is None
         if derived_id:
             from openadapt_flow.wrap.process import request_id_for
 
@@ -683,10 +1077,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             agent = ProcessAgent(
                 command, timeout_s=args.command_timeout, cdp_url=cdp_url
             )
-        if agent is None and not replay_only:
+        if screen is not None:
+            task = screen
+        elif agent is None and not replay_only:
             task = _task(args, parser)
         else:
             task = _task(args, parser, command_agent=agent, replay_only=replay_only)
+        from openadapt_flow.wrap.run0 import ScreenTask
+
+        if isinstance(task, ScreenTask):
+            inputs = _with_secret_env(values, task.parameters)
+            with _with_cdp_env(cdp_url):
+                return _run_screen(
+                    args, parser, task, agent, inputs, sorted(set(inputs) - set(values))
+                )
+        if args.reopen_url or args.learn or args.draft_out:
+            parser.error(
+                "--reopen-url, --learn and --draft-out are for a screen task "
+                "(--url, or a task whose verifier is ui_readback)"
+            )
         if agent is not None and task.agent is not agent:
             print(
                 "openadapt wrap: this task has an admitted program; it runs "
@@ -718,6 +1127,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except TaskArgumentsError as exc:
         parser.error(str(exc))
+    except TaskSetupError as exc:
+        # A fixed code and the path the caller typed; never a value from
+        # the task file or from this run's inputs.
+        print(task_error_line(parser.prog, exc, args.task), file=sys.stderr)
+        return 2
     except NoAdmittedProgram as exc:
         if exc.draft is not None:
             print(
@@ -752,13 +1166,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if derived_id and result.get("status") == "RECONCILIATION_REQUIRED":
-        # An earlier attempt was interrupted after it may have saved: a new
-        # request ID now could save twice, so the record comes first.
+    if result.get("status") == "APP_UNREACHABLE":
+        # Nothing loaded and the agent never started: there is no save to
+        # reconcile, and the same command can simply be run again.
+        print(f"openadapt wrap: {_UNREACHABLE}", file=sys.stderr)
+    elif derived_id and result.get("status") == "RECONCILIATION_REQUIRED":
+        # An attempt stopped after it may have saved: a new request ID now
+        # could save twice, so the record comes first.
+        which = (
+            "has an unfinished earlier attempt; the earlier attempt"
+            if result.get("replayed") is True
+            else "stopped before it had a result; this attempt"
+        )
         print(
-            f"openadapt wrap: request {args.request_id} has an unfinished "
-            "earlier attempt; the earlier attempt may have saved; check the "
-            "record in the app before rerunning with a new --request-id",
+            f"openadapt wrap: request {args.request_id} {which} may have "
+            "saved; check the record in the app before rerunning with a new "
+            "--request-id",
             file=sys.stderr,
         )
     elif derived_id and result.get("replayed") is True:

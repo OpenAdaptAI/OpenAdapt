@@ -51,7 +51,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+from openadapt_flow.loopback import is_loopback
 
 #: The guided tutorial pauses before each scripted demonstration action and
 #: each replay step. The fast tutorial keeps a zero delay.
@@ -243,7 +245,10 @@ def _http_json(url: str, *, method: str = "GET", body: Any = None) -> Any:
         method=method,
         headers={"Content-Type": "application/json"} if data else {},
     )
-    with urlopen(request, timeout=10) as response:  # noqa: S310
+    # A loopback request never goes through HTTP_PROXY or HTTPS_PROXY: a
+    # company proxy can't reach this computer's own demo app and answers 400.
+    opener = build_opener(ProxyHandler({})).open if is_loopback(url) else urlopen
+    with opener(request, timeout=10) as response:  # noqa: S310
         payload = response.read().decode("utf-8")
     return json.loads(payload) if payload else None
 
