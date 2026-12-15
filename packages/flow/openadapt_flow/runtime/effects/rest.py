@@ -83,8 +83,12 @@ def _no_redirects(session: Any) -> dict[str, Any]:
     injected session keeps its own ``get`` signature.
     """
 
-    module = type(session).__module__ or ""
-    return {"allow_redirects": False} if module.startswith("requests") else {}
+    # Any class in the session's ancestry: the default session is a subclass
+    # of ``requests.Session`` defined in ``openadapt_flow.loopback``.
+    from_requests = any(
+        (base.__module__ or "").startswith("requests") for base in type(session).__mro__
+    )
+    return {"allow_redirects": False} if from_requests else {}
 
 
 class RestRecordVerifier(VerifierAdapterBase):

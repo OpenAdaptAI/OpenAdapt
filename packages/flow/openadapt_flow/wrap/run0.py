@@ -46,6 +46,7 @@ from openadapt_flow.integrations.agents.recording import (
     SCREEN_VERIFIER,
     TaskSetupError,
 )
+from openadapt_flow.verdict import Errored, FailClosed, Observed, observe
 from openadapt_flow.wrap.draft import Trace
 
 __all__ = [
@@ -311,31 +312,32 @@ def _read_page(page: Any, url: str) -> Optional[_PageRead]:
     can't save anything. None when the page can't be read.
     """
 
-    tab = None
-    try:
+    def reads_only(route: Any) -> None:
+        if route.request.method in ("GET", "HEAD", "OPTIONS"):
+            route.continue_()
+        else:
+            route.abort()
+
+    def read() -> _PageRead:
         tab = page.context.new_page()
+        try:
+            tab.route("**/*", reads_only)
+            tab.goto(url, wait_until="load", timeout=15_000)
+            fields = tab.evaluate(_FIELDS_JS)
+            return _PageRead(
+                text=str(tab.inner_text("body")),
+                fields={str(k): str(v) for k, v in dict(fields).items()},
+            )
+        finally:
+            # The read is already decided; a tab that won't close changes
+            # nothing about it.
+            observe(tab.close)
 
-        def reads_only(route: Any) -> None:
-            if route.request.method in ("GET", "HEAD", "OPTIONS"):
-                route.continue_()
-            else:
-                route.abort()
-
-        tab.route("**/*", reads_only)
-        tab.goto(url, wait_until="load", timeout=15_000)
-        fields = tab.evaluate(_FIELDS_JS)
-        return _PageRead(
-            text=str(tab.inner_text("body")),
-            fields={str(k): str(v) for k, v in dict(fields).items()},
-        )
-    except Exception:  # noqa: BLE001 - an unreadable page is "not checked"
-        return None
-    finally:
-        if tab is not None:
-            try:
-                tab.close()
-            except Exception:  # noqa: BLE001, S110 - the read is already decided
-                pass
+    # An unreadable page is "not checked".
+    seen = observe(read)
+    if isinstance(seen, Observed) and isinstance(seen.value, _PageRead):
+        return seen.value
+    return None
 
 
 def _fold(text: str) -> str:
@@ -376,11 +378,10 @@ def run_screen_task(
     None when no page of the app loaded.
     """
 
-    from openadapt_flow.compile_agent.harness import GateRefused, Harness, SaveGate
+    from openadapt_flow.compile_agent.harness import Harness, SaveGate
     from openadapt_flow.jit.compile_agent import AppNotOpened, TaskRequest
     from openadapt_flow.privacy import task_bindings
-    from openadapt_flow.teach_scope import ScopeViolation, TeachGuard, TeachScope
-    from openadapt_flow.wrap.process import CommandFailed
+    from openadapt_flow.teach_scope import TeachGuard, TeachScope
 
     if set(values) != set(task.parameters) or any(
         type(v) is not str for v in values.values()
@@ -440,17 +441,18 @@ def run_screen_task(
     def hold(request: Any) -> bool:
         # What the page showed before the save, outside its form fields: a
         # value already there proves nothing when it is found afterwards.
-        try:
-            held_text[:] = [str(page.inner_text("body"))]
-        except Exception:  # noqa: BLE001 - no baseline: nothing is countable
-            held_text.clear()
+        # With no baseline read, nothing is countable.
+        shown = observe(lambda: str(page.inner_text("body")))
+        held_text[:] = [str(shown.value)] if isinstance(shown, Observed) else []
         if not heading:
-            try:
-                seen = page.evaluate(_HEADING_JS)
-            except Exception:  # noqa: BLE001 - no heading read, none offered
-                seen = None
-            if isinstance(seen, str) and seen.strip():
-                heading.append(seen)
+            # With no heading read, none is offered.
+            seen = observe(lambda: page.evaluate(_HEADING_JS))
+            if (
+                isinstance(seen, Observed)
+                and isinstance(seen.value, str)
+                and seen.value.strip()
+            ):
+                heading.append(seen.value)
         return bool(approve(request))
 
     status = "NO_SAVE"
@@ -480,14 +482,19 @@ def run_screen_task(
             instruction=_render(task.instruction, values),
             inputs=dict(values),
         )
-        failure: Optional[str] = None
-        try:
+
+        def drive() -> None:
             agent.drive(request, harness)
             guard.finish()
-        except (GateRefused, ScopeViolation, CommandFailed) as error:
-            failure = type(error).__name__
-        except Exception as error:  # noqa: BLE001 - its type only, never its text
-            failure = type(error).__name__
+
+        # Whatever stops the agent (a refused save, a scope violation, a
+        # failed command, anything else) is kept by its type only, never its
+        # text.
+        try:
+            drove = observe(drive)
+        except FailClosed as error:
+            drove = Errored(type(error).__name__, "")
+        failure = drove.exc_type if isinstance(drove, Errored) else None
         decisions = [str(entry.get("decision")) for entry in harness.gate_log]
         approved = decisions.count("approved_by_hold")
         result["saves_approved"] = approved

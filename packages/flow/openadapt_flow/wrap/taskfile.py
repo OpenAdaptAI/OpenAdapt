@@ -239,9 +239,9 @@ def init_main(rows: Sequence[str]) -> int:
 def pinned_path(draft: Path) -> Path:
     """``name.draft.yaml`` pins to ``name.yaml``; any other name pins in place."""
 
-    stem = draft.name[: -len(draft.suffix)] if draft.suffix else draft.name
+    stem = draft.name.removesuffix(draft.suffix)
     if stem.endswith(".draft"):
-        return draft.with_name(stem[: -len(".draft")] + draft.suffix)
+        return draft.with_name(stem.removesuffix(".draft") + draft.suffix)
     return draft
 
 

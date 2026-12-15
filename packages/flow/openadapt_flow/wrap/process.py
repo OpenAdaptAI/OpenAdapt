@@ -427,8 +427,7 @@ def wire_client(
 
     program = Path(command[0]).name.lower()
     for suffix in (".exe", ".cmd"):
-        if program.endswith(suffix):
-            program = program[: -len(suffix)]
+        program = program.removesuffix(suffix)
     wire = _CLIENTS.get(program)
     if wire is None:
         return WiredCommand(list(command))
