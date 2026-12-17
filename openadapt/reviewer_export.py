@@ -177,6 +177,30 @@ class ReviewerExport:
         html_path.write_bytes(self.html.encode("utf-8"))
         return json_path, html_path
 
+    def write_pdf(self, out_dir: str | Path) -> Path:
+        """Print only the in-memory canonical page, never a path or remote URL."""
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(java_script_enabled=False, offline=True)
+                    page.set_content(self.html)
+                    pdf = page.pdf(format="Letter", print_background=True)
+                finally:
+                    browser.close()
+        except Exception as exc:
+            # Playwright can be installed without the matching Chromium binary.
+            raise ReviewerExportError(
+                "Could not print the PDF. Install Playwright with 'python -m pip "
+                "install playwright' and 'python -m playwright install chromium', "
+                "or open reviewer-summary.html in a browser and print to PDF."
+            ) from exc
+        path = Path(out_dir) / "reviewer-summary.pdf"
+        path.write_bytes(pdf)
+        return path
+
 
 @dataclass(frozen=True)
 class ReviewerExportCheck:
@@ -729,7 +753,9 @@ def _file_bytes(envelope: Mapping[str, Any]) -> bytes:
 
 
 _PRE_OPEN = '<pre id="signed-summary">'
-_PAGE_CSS = (
+# Keep the original v1 renderer frozen so existing signed pages still
+# verify byte for byte, including every byte outside the embedded JSON.
+_LEGACY_CSS = (
     "body{font:15px/1.5 system-ui,sans-serif;max-width:44rem;margin:2rem auto;"
     "padding:0 1rem;color:#1d1d1f;background:#fff}"
     "table{border-collapse:collapse;width:100%}"
@@ -741,7 +767,7 @@ _PAGE_CSS = (
 )
 
 
-def _render_html(body: Mapping[str, Any], data: bytes) -> str:
+def _legacy_html(body: Mapping[str, Any], data: bytes) -> str:
     esc = html.escape
     source, result, check = body["source"], body["result"], body["check"]
     rows: list[tuple[str, str]] = [
@@ -802,7 +828,7 @@ def _render_html(body: Mapping[str, Any], data: bytes) -> str:
         "style-src 'unsafe-inline'\">"
         '<meta name="referrer" content="no-referrer">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>Reviewer summary</title><style>{_PAGE_CSS}</style></head><body>"
+        f"<title>Reviewer summary</title><style>{_LEGACY_CSS}</style></head><body>"
         f"<h1>Reviewer summary</h1>{banner}<table>{table}</table>"
         f"<h2>What this summary can't tell you</h2><ul>{unknowns}</ul>"
         "<h2>Signed summary</h2>"
@@ -812,6 +838,147 @@ def _render_html(body: Mapping[str, Any], data: bytes) -> str:
         f"<footer>{esc(FOOTER)}: <code>python -m openadapt.reviewer_export verify "
         "reviewer-summary.json --key KEY</code>, with the signer's public key "
         "obtained from them directly, not from this file.</footer>"
+        "</body></html>\n"
+    )
+
+
+_PAGE_CSS = """
+@page { size: letter; margin: 0.5in; }
+* { box-sizing: border-box }
+body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #152f42;
+       background: white; font: 15px/1.4 system-ui,sans-serif }
+header { border-top: 4px solid #08756c; padding-top: 12px }
+header b, h2 { color: #08675f; font-size: .85em; letter-spacing: .08em;
+               text-transform: uppercase }
+h1 { margin: 0 0 12px; font-size: 2em; letter-spacing: -.025em }
+h2 { border-bottom: 1px solid #aec6ca; margin: 18px 0 7px; padding-bottom: 4px }
+table { width: 100%; table-layout: fixed; border-collapse: collapse }
+th, td { padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere }
+th { font-size: .84em; font-weight: 500; color: #415767; padding-bottom: 0 }
+td { font-weight: 600; padding-top: 1px }
+tr:first-child, tr:nth-child(2) { background: #e9f5f4 }
+p, ul { margin: 6px 0 }
+ul { padding-left: 1.2em }
+code, pre { font: .92em/1.35 ui-monospace,monospace; overflow-wrap: anywhere }
+pre { background: #f3f6f8; padding: 12px; overflow: auto }
+.signature code, footer code { display: block }
+.signature b { font-size: .86em; color: #415767; font-weight: 500 }
+.unsigned { border: 2px solid #aa1531; padding: 8px }
+footer { border-left: 3px solid #08756c; background: #f3f6f8; margin-top: 16px; padding: 10px }
+footer code { margin: 4px 0 }
+.limits, footer { font-size: .9em }
+@media print {
+  body { max-width: none; margin: 0; padding: 0; font: 10pt/1.25 Arial,sans-serif;
+         print-color-adjust: exact; -webkit-print-color-adjust: exact }
+  .payload { display: none }
+  th, td { padding-left: 6pt; padding-right: 6pt }
+  code { font: 8.5pt/1.3 monospace }
+  .limits { font-size: 9pt }
+  .gaps { font: 8pt/1.2 monospace; word-break: break-all }
+  footer { break-inside: avoid }
+}
+"""
+
+
+def _render_html(body: Mapping[str, Any], data: bytes) -> str:
+    """Show only validated summary fields. Keep the full envelope on screen."""
+    esc = html.escape
+    source, result, check = body["source"], body["result"], body["check"]
+    level = check["checked_how"]
+    outcome = result["outcome"]
+    reopened = {True: "Yes", False: "No", None: "Not recorded"}[check["reopened"]]
+    rows = [
+        (
+            "Transaction category",
+            body["task_category"] or "Not specified",
+            "Execution outcome",
+            outcome,
+        ),
+        (
+            "Verification tier",
+            level.replace("_", " ").capitalize(),
+            "Record reopened",
+            reopened,
+        ),
+        (
+            "Source time (UTC)",
+            source["timestamp"],
+            "Summary issued (UTC)",
+            body["exported_at"],
+        ),
+    ]
+    if "steps_total" in result:
+        rows.append(
+            (
+                "Steps completed",
+                f"{result['steps_ok']} of {result['steps_total']}",
+                "Model calls",
+                str(result["model_calls"]),
+            )
+        )
+        rows.append(
+            (
+                "Effects confirmed",
+                f"{check['effects_confirmed']} of {check['effects_required']}",
+                "Checks confirmed",
+                f"{check['checks_confirmed']} of {check['checks_required']}",
+            )
+        )
+    else:
+        rows.append(
+            (
+                "Receipt word",
+                result["word"],
+                "Pinned fields",
+                str(check["pinned_fields"]),
+            )
+        )
+    table = "".join(
+        f"<tr><th>{esc(a)}</th><th>{esc(b)}</th></tr>"
+        f"<tr><td>{esc(x)}</td><td>{esc(y)}</td></tr>"
+        for a, x, b, y in rows
+    )
+    unknowns = "".join(f"<li>{esc(UNKNOWN_WORDS[u])}</li>" for u in body["unknowns"])
+    gaps = ", ".join(g.replace("_", " ") for g in check.get("not_covered", []))
+    uncovered = (
+        f'<p class="gaps">Not covered by the check: {esc(gaps)}.</p>' if gaps else ""
+    )
+    sample = (
+        "<p><strong>The bundled sample app, with synthetic data</strong></p>"
+        if source["provenance"] == "synthetic-tutorial"
+        else ""
+    )
+    signer = body["signer"]
+    signature = '<p class="unsigned"><strong>Unsigned summary.</strong> No key signed this file.</p>'
+    if signer:
+        encoded = json.loads(data)["signature"]
+        signature = (
+            f"<p><b>Summary signer key ID</b> <code>{esc(signer['key_id'])}</code></p>"
+            f"<p><b>Signer fingerprint (SHA-256)</b><code>{esc(signer['key_fingerprint'])}</code></p>"
+            f"<p><b>Ed25519 signature of the summary</b><code>{esc(str(encoded))}</code></p>"
+        )
+    digest = "Receipt" if source["kind"] == "wrap_receipt" else "Report"
+    return (
+        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        "style-src 'unsafe-inline'\">"
+        '<meta name="referrer" content="no-referrer">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>Case audit summary</title><style>{_PAGE_CSS}</style></head><body>"
+        "<header><b>OpenAdapt &nbsp; / &nbsp; Reviewer copy</b><h1>Case audit summary</h1></header>"
+        f"{sample}<table>{table}</table><p>{esc(CHECK_WORDS[level])}</p>"
+        '<section class="signature"><h2>Source and signature</h2>'
+        f"<p><b>{digest} SHA-256</b><code>{esc(source['sha256'])}</code></p>"
+        f"<p><b>Source signer key ID</b><code>{esc(source['key_id'] or 'Not signed')}</code></p>"
+        f'{signature}</section><section class="limits"><h2>Scope and limits</h2>'
+        f"<ul>{unknowns}</ul>{uncovered}</section>"
+        f"<footer><strong>{esc(FOOTER)}</strong>"
+        "<code>python -m openadapt.reviewer_export verify reviewer-summary.json --key KEY</code>"
+        "Use a public key obtained independently. The PDF is a print copy. "
+        "Keep the signed JSON or HTML for verification.</footer>"
+        '<section class="payload"><h2>Signed summary</h2>'
+        "<p>These are the exact bytes of reviewer-summary.json.</p>"
+        f"{_PRE_OPEN}{esc(data.decode('ascii'))}</pre></section>"
         "</body></html>\n"
     )
 
@@ -874,7 +1041,9 @@ def check_reviewer_export(
     # a page must be exactly the page drawn from it, so the table a person
     # reads can't say something the signed bytes don't.
     if _file_bytes(envelope) != raw or (
-        from_page and _render_html(body, raw).encode("utf-8") != data
+        from_page
+        and _render_html(body, raw).encode("utf-8") != data
+        and _legacy_html(body, raw).encode("utf-8") != data
     ):
         return ReviewerExportCheck(
             False, "not_canonical", "the file's bytes were changed after it was written"

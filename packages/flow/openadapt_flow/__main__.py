@@ -4592,6 +4592,14 @@ def _resume_approval_mode(args: argparse.Namespace, authorization):
     """
     from openadapt_flow.approval_mode.model import resolve_approval_mode
 
+    if (
+        getattr(args, "_regulated", False)
+        and getattr(authorization, "execution_profile", None) != "regulated"
+    ):
+        print(
+            "Resume REFUSED: regulated mode requires a run admitted under the regulated profile."
+        )
+        return 3
     requested = getattr(args, "approval_mode", None)
     retained = getattr(authorization, "approval_mode", None)
     if retained is not None:
@@ -10230,9 +10238,20 @@ def main(
     record_check_proof_source: Optional[Fixture] = None,
 ) -> int:
     """CLI entry point. Returns a process exit code."""
+    from openadapt_flow._regulated_policy import RegulatedModeError
+    from openadapt_flow.cli_regulated import regulated_invocation
+
+    try:
+        with regulated_invocation(list(sys.argv[1:] if argv is None else argv)) as raw:
+            return _dispatch(raw, record_check_proof_source)
+    except RegulatedModeError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+
+
+def _dispatch(raw: list[str], record_check_proof_source: Optional[Fixture]) -> int:
     from openadapt_flow.cli_tasks import alias_notice, translate
 
-    raw = list(sys.argv[1:] if argv is None else argv)
     routed = translate(raw)
     if routed[:1] in (["demo"], ["tutorial"]) and not _PREWARM_SKIP_FLAGS & set(routed):
         # Building the parser imports for a second or two on a new install;
@@ -10256,6 +10275,9 @@ def main(
     no_outbound.enforce_from_env()
     parser = build_parser()
     args = parser.parse_args(argv)
+    from openadapt_flow.cli_regulated import enforce_execution
+
+    enforce_execution(args)
     alias_notice(raw, getattr(parser, "task_names", {}), "openadapt-flow")
     if record_check_proof_source is not None:
         if getattr(args, "func", None) is not _cmd_scaffold_verifier:

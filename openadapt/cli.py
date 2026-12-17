@@ -52,6 +52,18 @@ class _FlowAliasCommand(click.Command):
 class _FlowFirstGroup(click.Group):
     """Present task names while retaining every original Click command."""
 
+    def parse_args(self, ctx, args):
+        # Lift this global switch before Click routes a task. The wrapped
+        # command after a literal -- owns its own arguments.
+        end = args.index("--") if "--" in args else len(args)
+        if "--regulated" in args[:end]:
+            args = [
+                "--regulated",
+                *(a for a in args[:end] if a != "--regulated"),
+                *args[end:],
+            ]
+        return super().parse_args(ctx, args)
+
     def list_commands(self, ctx):
         from openadapt.cli_tasks import TASKS
 
@@ -163,8 +175,14 @@ class _FlowFirstGroup(click.Group):
             raw = ["receipt", "verify", *raw[2:]]
         args = translate(raw, set(self.commands), normalize)
         name = normalize(args[0]) if args and normalize else (args[0] if args else "")
+        if not ctx.resilient_parsing:
+            from openadapt.regulated import regulated_dispatch
+
+            ctx.with_resource(
+                regulated_dispatch([name, *args[1:]], ctx.params["regulated"])
+            )
         command = self.commands.get(name)
-        if name == "flow":
+        if name in {"flow", "wrap"}:
             ctx.meta["task_argv"] = args[1:]
         elif isinstance(command, _FlowAliasCommand):
             # Retain main's native alias parser/callback and its version guard.
@@ -212,6 +230,11 @@ def _print_version(ctx: click.Context, _param, value: bool) -> None:
 
 @click.group(cls=_FlowFirstGroup)
 @click.option(
+    "--regulated",
+    is_flag=True,
+    help="Require signed, approved local execution with strict privacy controls.",
+)
+@click.option(
     "--version",
     is_flag=True,
     expose_value=False,
@@ -219,7 +242,7 @@ def _print_version(ctx: click.Context, _param, value: bool) -> None:
     callback=_print_version,
     help="Show the version and exit.",
 )
-def main():
+def main(regulated: bool):
     """Record, compile and run workflows with OpenAdapt.
 
     Compile a demonstrated workflow into deterministic local replay. Healthy
@@ -416,6 +439,22 @@ def _invoke_flow(argv: list[str]) -> int:
         click.echo("Error: openadapt-flow not installed.", err=True)
         click.echo("Reinstall with: pip install --upgrade openadapt", err=True)
         return 1
+
+    if os.environ.get("OPENADAPT_REGULATED_MODE") == "1" and argv[:1] in (
+        ["run"],
+        ["replay"],
+        ["resume"],
+        ["record"],
+        ["compile"],
+    ):
+        try:
+            from openadapt_flow.cli_regulated import enforce_execution  # noqa: F401
+        except ImportError:
+            click.echo(
+                "Regulated mode requires a newer openadapt-flow. Ask IT to update the local engine.",
+                err=True,
+            )
+            return 2
 
     from contextlib import AbstractContextManager, nullcontext
 
@@ -1246,6 +1285,8 @@ def _quickstart_publish_offer():
     """
     from openadapt.seal_publish import in_ci
 
+    if os.environ.get("OPENADAPT_REGULATED_MODE") == "1":
+        return None
     if in_ci() or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
     if not _public_seals_available():
@@ -2645,26 +2686,8 @@ def wrap(command_ctx: click.Context) -> None:
             "Error: this openadapt-flow installation has no wrap command.", err=True
         )
         sys.exit(2)
-    sys.exit(int(wrap_main(_wrap_arguments(list(command_ctx.args))) or 0))
-
-
-def _wrap_arguments(parsed: list[str]) -> list[str]:
-    """``wrap``'s arguments with the ``--`` before a wrapped command kept.
-
-    Click consumes ``--``, but ``openadapt wrap --task T -- CMD`` needs it to
-    tell wrap's options from the command's. The process's own argv is used
-    only when it holds exactly the same arguments apart from separators.
-    """
-
-    argv = list(sys.argv[1:])
-    if "wrap" not in argv:
-        return parsed
-    raw = argv[argv.index("wrap") + 1 :]
-    if "--" in raw and [a for a in raw if a != "--"] == [
-        a for a in parsed if a != "--"
-    ]:
-        return raw
-    return parsed
+    argv = command_ctx.meta.get("task_argv", list(command_ctx.args))
+    sys.exit(int(wrap_main(argv) or 0))
 
 
 @main.command(
@@ -3710,7 +3733,8 @@ def seal(command_ctx: click.Context) -> None:
 
     A folder is a run folder (or a folder of them, such as the quickstart's)
     signed on this computer; each run's report is checked against its
-    `seal.json`. `openadapt seal view RUN_DIR` writes the run's Seal as one
+    `seal.json`. `openadapt seal export RUN_DIR` signs a one-page reviewer
+    summary. `openadapt seal view RUN_DIR` writes the run's Seal as one
     offline page (`RUN_DIR/seal.html`) and opens it. `openadapt seal publish
     [RUN_DIR]` uploads the run's public Seal (counts, outcomes and digests
     only) after you say yes and prints its link; `openadapt seal unpublish
@@ -3722,6 +3746,8 @@ def seal(command_ctx: click.Context) -> None:
     """
     _require_supported_python()
     args = list(command_ctx.args)
+    if args[:1] == ["export"]:
+        sys.exit(_export_seal(args[1:]))
     if args[:1] == ["view"]:
         sys.exit(_view_sealed_runs(args[1:]))
     if args[:1] == ["publish"]:
@@ -3742,6 +3768,67 @@ def seal(command_ctx: click.Context) -> None:
         click.echo("Upgrade with: pip install --upgrade openadapt-agent", err=True)
         sys.exit(1)
     sys.exit(int(agent_main(["seal", *command_ctx.args]) or 0))
+
+
+def _export_seal(argv: list[str]) -> int:
+    """Write a signed, local reviewer copy, optionally with a printable PDF."""
+    from openadapt.regulated import RegulatedModeError, required_signing_key
+    from openadapt.reviewer_export import (
+        ReviewerExportError,
+        export_reviewer_summary,
+        run_provenance,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="openadapt seal export",
+        description="Sign a local case audit summary for offline review.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("run_dir", type=Path, metavar="RUN_DIR")
+    parser.add_argument("--out", type=Path, metavar="DIR", help="Default: RUN_DIR")
+    parser.add_argument(
+        "--category", metavar="LABEL", help="Short non-identifying lowercase label"
+    )
+    parser.add_argument(
+        "--pdf",
+        action="store_true",
+        help="Also print a Letter PDF with headless Chromium",
+    )
+    options = parser.parse_args(argv)
+    try:
+        if run_provenance(options.run_dir) == "synthetic-tutorial":
+            # Keep synthetic receipts separate from the machine identity,
+            # just as quickstart.write_reviewer_copy does.
+            try:
+                from openadapt_flow.offline_seal import demo_signer_for
+            except ImportError:
+                raise ReviewerExportError(
+                    "Upgrade openadapt-flow to sign sample runs with the demo key."
+                ) from None
+            signer = demo_signer_for()
+        else:
+            signer = required_signing_key()
+        copy = export_reviewer_summary(
+            options.run_dir,
+            task_category=options.category,
+            signing_key=signer,
+        )
+        if not copy.signed:
+            raise ReviewerExportError("No signature. Run 'openadapt trust init' first.")
+        for path in copy.write(options.out or options.run_dir):
+            click.echo(f"Wrote {path}")
+        if options.pdf:
+            click.echo(f"Wrote {copy.write_pdf(options.out or options.run_dir)}")
+    except (RegulatedModeError, ReviewerExportError) as exc:
+        click.echo(f"Export stopped. {exc}", err=True)
+        return 1
+    except (OSError, RuntimeError, ValueError, TypeError):
+        click.echo(
+            "Export stopped. Check the run files, signing key and output permissions.",
+            err=True,
+        )
+        return 1
+    return 0
 
 
 def _seal_view_parser() -> argparse.ArgumentParser:
