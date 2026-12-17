@@ -9,7 +9,13 @@ from unittest.mock import MagicMock
 
 import pytest
 from click.testing import CliRunner
-from test_reviewer_export import _key, _quickstart_run, _sample_run
+from test_reviewer_export import (
+    _key,
+    _quickstart_run,
+    _receipt_run,
+    _sample_run,
+    _tamper,
+)
 
 from openadapt import reviewer_export as reviewer
 from openadapt.cli import main
@@ -39,7 +45,13 @@ def export(run, *args):
 
 
 @pytest.mark.parametrize("regulated", [True, False])
-def test_cli_signed_one_page(tmp_path, run, regulated):
+def test_cli_signed_one_page(tmp_path, monkeypatch, regulated):
+    init_trust_key(storage="file")
+    # Seal under the same policy that will verify the source.
+    with monkeypatch.context() as env:
+        if regulated:
+            env.setenv("OPENADAPT_REGULATED_MODE", "1")
+        run = _quickstart_run(tmp_path)
     out = tmp_path / "review" if regulated else run
     options = ["--regulated", "--out", str(out)] if regulated else []
     result = export(run, "--category", "case-review", *options)
@@ -109,15 +121,100 @@ def test_refuses_without_key_or_on_leak_before_writing(tmp_path, monkeypatch):
         assert not out.exists()
 
 
-def test_sample_runs_use_only_demo_key(tmp_path, monkeypatch):
-    from openadapt_flow import offline_seal
+@pytest.mark.parametrize(
+    "make_run,change",
+    [
+        (_receipt_run, "receipt_payload"),
+        (_receipt_run, "receipt_signature"),
+        (_receipt_run, "receipt_unsigned"),
+        (_receipt_run, "report"),
+        (_quickstart_run, "seal_signature"),
+        (_quickstart_run, "seal_unsigned"),
+        (_quickstart_run, "report"),
+        (_quickstart_run, "summary"),
+    ],
+)
+def test_cli_refuses_unverified_run(tmp_path, make_run, change, chromium):
+    init_trust_key(storage="file")
+    source = make_run(tmp_path)
+    _tamper(source, change)
+    result = export(source, "--pdf")
+    assert result.exit_code != 0
+    assert "Not verified" in result.output
+    assert not list(source.glob("reviewer-summary.*"))
+    chromium.launch.assert_not_called()
 
+
+@pytest.mark.parametrize(
+    "bad", ["seal_signature", "receipt_signature", "receipt_payload"]
+)
+def test_one_valid_signature_cannot_rescue_a_broken_source(run, bad):
+    from openadapt_flow.receipt_record import write_receipt_record
+
+    write_receipt_record(run)
+    _tamper(run, bad)
+    result = export(run)
+    assert result.exit_code != 0 and "Not verified" in result.output
+    assert not list(run.glob("reviewer-summary.*"))
+
+
+def test_cli_rejects_changed_receipt_just_like_verify(tmp_path):
+    init_trust_key(storage="file")
+    source = _receipt_run(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(main, ["verify", str(source)]).exit_code == 0
+    _tamper(source, "receipt_payload")
+    _tamper(source, "receipt_signature")
+    for args in (["verify", str(source)], ["seal", "export", str(source)]):
+        result = runner.invoke(main, args)
+        assert result.exit_code != 0 and "Not verified" in result.output
+    assert not list(source.glob("reviewer-summary.*"))
+
+
+def test_cli_signed_receipt(tmp_path):
+    init_trust_key(storage="file")
+    source = _receipt_run(tmp_path)
+    result = export(source)
+    assert result.exit_code == 0, result.output
+    for name in (reviewer.JSON_NAME, reviewer.HTML_NAME):
+        checked = reviewer.check_reviewer_export(
+            (source / name).read_bytes(), load_public_key()
+        )
+        assert checked.ok
+        assert checked.summary["source"]["kind"] == "quickstart_receipt"
+        assert checked.summary["result"]["outcome"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("make_run", [_quickstart_run, _receipt_run])
+def test_source_registry_unknown_revoked_and_pinned(tmp_path, monkeypatch, make_run):
+    from openadapt_flow.offline_seal import public_key_entry
+    from openadapt_types.receipt import REGISTRY_SCHEMA
+
+    init_trust_key(storage="file")
+    source = make_run(tmp_path)
+    entry = dict(public_key_entry(), role="this_computer")
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(tmp_path / "other"))
+    result = export(source)
+    assert result.exit_code != 0 and "Not verified" in result.output
+    assert not list(source.glob("reviewer-summary.*"))
+
+    keys = tmp_path / "pinned.json"
+    revoked = dict(entry, status="revoked", revoked_at="2026-01-01T00:00:00Z")
+    keys.write_text(json.dumps({"schema": REGISTRY_SCHEMA, "keys": [revoked]}))
+    result = export(source, "--keys", str(keys))
+    assert result.exit_code != 0 and "revoked_key" in result.output
+    assert not list(source.glob("reviewer-summary.*"))
+
+    keys.write_text(json.dumps({"schema": REGISTRY_SCHEMA, "keys": [entry]}))
+    result = export(source, "--keys", str(keys))
+    assert result.exit_code == 0, result.output
+    data = (source / reviewer.JSON_NAME).read_bytes()
+    assert reviewer.check_reviewer_export(data, load_public_key()).ok
+
+
+def test_sample_runs_use_only_demo_key(tmp_path, monkeypatch):
     signer = _key()
-    demo = SimpleNamespace(
-        sign=signer.sign, public_raw=signer.public_key().public_bytes_raw
-    )
-    monkeypatch.setattr(offline_seal, "demo_signer_for", lambda: demo, raising=False)
-    source = _sample_run(tmp_path, signer)
+    source = _sample_run(tmp_path, monkeypatch, signer)
     result = export(source, "--regulated")
     assert result.exit_code == 0, result.output
     assert reviewer.check_reviewer_export(

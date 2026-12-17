@@ -49,14 +49,18 @@ browser traffic and other processes.
 ## Export one case
 
 ```sh
-openadapt seal verify RUN_DIR
+openadapt verify RUN_DIR
 openadapt seal export RUN_DIR --out REVIEW_DIR --category case-review --pdf
 python -m openadapt.reviewer_export verify REVIEW_DIR/reviewer-summary.html --key PUBLIC_KEY
 ```
 
-First verify the source Seal. The export signs a separate summary. Use a
-generic category with up to 48 lowercase letters, digits, hyphens or
-underscores, starting with a letter. Never use a name or record identifier.
+Export checks the run's Seal or signed receipt against the current
+`report.json`. If both are present, both must verify. Use `--keys FILE` to
+pin a source key registry. If verification fails, export writes no files.
+
+The export signs a separate summary. Use a generic category of up to 48
+lowercase letters, digits, hyphens or underscores. Start with a letter.
+Never use a name or record identifier.
 The export refuses detected identifiers. Review the label before sharing.
 
 Omit `--out` to write beside the run. Share only the reviewer files. Keep the

@@ -3773,11 +3773,7 @@ def seal(command_ctx: click.Context) -> None:
 def _export_seal(argv: list[str]) -> int:
     """Write a signed, local reviewer copy, optionally with a printable PDF."""
     from openadapt.regulated import RegulatedModeError, required_signing_key
-    from openadapt.reviewer_export import (
-        ReviewerExportError,
-        export_reviewer_summary,
-        run_provenance,
-    )
+    from openadapt.reviewer_export import ReviewerExportError, export_reviewer_summary
 
     parser = argparse.ArgumentParser(
         prog="openadapt seal export",
@@ -3785,6 +3781,9 @@ def _export_seal(argv: list[str]) -> int:
         allow_abbrev=False,
     )
     parser.add_argument("run_dir", type=Path, metavar="RUN_DIR")
+    parser.add_argument(
+        "--keys", type=Path, metavar="FILE", help="Pinned source keys, as for verify"
+    )
     parser.add_argument("--out", type=Path, metavar="DIR", help="Default: RUN_DIR")
     parser.add_argument(
         "--category", metavar="LABEL", help="Short non-identifying lowercase label"
@@ -3796,22 +3795,11 @@ def _export_seal(argv: list[str]) -> int:
     )
     options = parser.parse_args(argv)
     try:
-        if run_provenance(options.run_dir) == "synthetic-tutorial":
-            # Keep synthetic receipts separate from the machine identity,
-            # just as quickstart.write_reviewer_copy does.
-            try:
-                from openadapt_flow.offline_seal import demo_signer_for
-            except ImportError:
-                raise ReviewerExportError(
-                    "Upgrade openadapt-flow to sign sample runs with the demo key."
-                ) from None
-            signer = demo_signer_for()
-        else:
-            signer = required_signing_key()
         copy = export_reviewer_summary(
             options.run_dir,
             task_category=options.category,
-            signing_key=signer,
+            keys=options.keys,
+            signer_factory=required_signing_key,
         )
         if not copy.signed:
             raise ReviewerExportError("No signature. Run 'openadapt trust init' first.")
