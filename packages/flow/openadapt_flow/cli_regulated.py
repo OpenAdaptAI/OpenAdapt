@@ -100,3 +100,44 @@ def enforce_execution(args: argparse.Namespace) -> None:
             "Regulated mode needs an Ed25519 signing key. Run 'openadapt trust init' "
             "or configure OPENADAPT_SEAL_KEY."
         ) from None
+
+
+def resume_approval_mode(args: argparse.Namespace, authorization):
+    """Resolve approval mode on resume while enforcing regulated-profile admission."""
+    from openadapt_flow.approval_mode.model import resolve_approval_mode
+
+    if (
+        getattr(args, "_regulated", False)
+        and getattr(authorization, "execution_profile", None) != "regulated"
+    ):
+        print(
+            "Resume REFUSED: regulated mode requires a run admitted under the regulated profile."
+        )
+        return 3
+    requested = getattr(args, "approval_mode", None)
+    retained = getattr(authorization, "approval_mode", None)
+    if retained is not None:
+        if requested is not None and requested != retained:
+            print(
+                f"Resume REFUSED: this run was admitted in the {retained} approval "
+                f"mode, not {requested}. Nothing was executed."
+            )
+            return 3
+        return resolve_approval_mode(retained)
+    profile = getattr(authorization, "execution_profile", None)
+    if profile in {"standard", "regulated"} or requested is not None:
+        return resolve_approval_mode(requested)
+    return None
+
+
+def run_cli_regulated(argv, dispatch, record_check_proof_source) -> int:
+    """Wrap Flow CLI dispatch with regulated mode locks and refusal handling."""
+    import sys
+
+    try:
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        with regulated_invocation(raw_argv) as raw:
+            return dispatch(raw, record_check_proof_source)
+    except RegulatedModeError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2

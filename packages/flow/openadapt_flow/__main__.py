@@ -4583,37 +4583,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _resume_approval_mode(args: argparse.Namespace, authorization):
-    """The approval mode a resume must use, or an exit code when refused.
+    """The approval mode a resume must use, or an exit code when refused."""
+    from openadapt_flow.cli_regulated import resume_approval_mode
 
-    A run's retained authorization decides: a resume can never pick another
-    mode. A Standard or Regulated run retained without a mode (it predates
-    approval modes, or Cloud minted it) resumes as ``each_item`` unless the
-    caller names a mode, as the hosted runner names ``not_gated``.
-    """
-    from openadapt_flow.approval_mode.model import resolve_approval_mode
-
-    if (
-        getattr(args, "_regulated", False)
-        and getattr(authorization, "execution_profile", None) != "regulated"
-    ):
-        print(
-            "Resume REFUSED: regulated mode requires a run admitted under the regulated profile."
-        )
-        return 3
-    requested = getattr(args, "approval_mode", None)
-    retained = getattr(authorization, "approval_mode", None)
-    if retained is not None:
-        if requested is not None and requested != retained:
-            print(
-                f"Resume REFUSED: this run was admitted in the {retained} approval "
-                f"mode, not {requested}. Nothing was executed."
-            )
-            return 3
-        return resolve_approval_mode(retained)
-    profile = getattr(authorization, "execution_profile", None)
-    if profile in {"standard", "regulated"} or requested is not None:
-        return resolve_approval_mode(requested)
-    return None
+    return resume_approval_mode(args, authorization)
 
 
 def _carry_item_approval_to_pause(
@@ -10238,15 +10211,9 @@ def main(
     record_check_proof_source: Optional[Fixture] = None,
 ) -> int:
     """CLI entry point. Returns a process exit code."""
-    from openadapt_flow._regulated_policy import RegulatedModeError
-    from openadapt_flow.cli_regulated import regulated_invocation
+    from openadapt_flow.cli_regulated import run_cli_regulated
 
-    try:
-        with regulated_invocation(list(sys.argv[1:] if argv is None else argv)) as raw:
-            return _dispatch(raw, record_check_proof_source)
-    except RegulatedModeError as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
-        return 2
+    return run_cli_regulated(argv, _dispatch, record_check_proof_source)
 
 
 def _dispatch(raw: list[str], record_check_proof_source: Optional[Fixture]) -> int:
