@@ -1,8 +1,6 @@
 """Icon management for OpenAdapt Tray.
 
-The tray icon is the OpenAdapt mark (the chat/robot face), color-stylized per
-recording-lifecycle state so the state stays readable at a glance in the menu
-bar / system tray:
+The tray tints the Apex Gate mark to show the current recording state.
 
 * idle            -> brand blue
 * recording start -> amber (spinning up)
@@ -233,9 +231,8 @@ class IconManager:
     def tint_mark(master: Image.Image, color: str, size: int) -> Image.Image:
         """Tint the mark master's silhouette with ``color`` at ``size`` px.
 
-        The master is a transparent image whose alpha encodes the mark (eyes and
-        smile are negative space). We keep that alpha and replace the colour, so
-        every state is the same recognizable mark in its own colour.
+        The master's alpha channel defines the silhouette. Only the colour
+        changes between states.
 
         Args:
             master: The transparent mark master image (RGBA).
