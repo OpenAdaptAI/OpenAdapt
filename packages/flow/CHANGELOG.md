@@ -15,6 +15,29 @@
 
 <!-- version list -->
 
+## v4.3.0 (2026-12-15)
+
+### Zero-file wrap, YAML tasks, MCP auto-wiring, and hash-locked pin
+
+- `openadapt wrap --url <URL> -- <agent>` runs an agent without a hand-written task file, withholds sign-in values and inputs typed into forms with a password field, and writes a `<name>.draft.yaml` trace file when run with `--learn` or `--draft-out`. The read-back tab aborts requests it starts to undeclared origins, and a read-back that a redirect carries to an undeclared origin is not read (the run ends `UNCHECKED`) (#2988).
+- `openadapt wrap init` writes a starter `.yaml`, `.yml`, or `.json` task file from CLI arguments; task-file loading supports `.yaml`/`.yml`, refuses duplicate YAML keys, and returns actionable setup diagnostics (#2988).
+- `openadapt wrap` writes a per-run `0600` MCP configuration for Claude Code and Codex so wrapped agents use OpenAdapt tools without manual JSON setup (#2988).
+- `openadapt wrap pin` pins a draft task file with a `.sha256` hash lock via terminal-only confirmation (#2988).
+- Distinguishes retryable `APP_UNREACHABLE` errors from `RECONCILIATION_REQUIRED` and bypasses HTTP proxies for local loopback calls (#2988).
+- `openadapt wrap` adds canary suffixes on name collisions, exits 0 on admission, and tightens at-rest handling (#2864).
+
+### Receipts, key roles, and durable settlement
+
+- Adds run receipts, signer key roles and locks, sealed receipt sets, durable resume settlement, and Windows private file permissions across Flow (#2832).
+- Encrypts receipt evidence in zero-PHI mode (`encrypted_sidecar.py`, `write_receipt.py`) (#2955).
+
+### Verification, safety controls, and extension hardening
+
+- Local runs reserve the deployment's idempotency key and refuse repeats or unset keys, unexpected browser dialogs halt browser runs, receipts with writes and no read-back block are not marked `VERIFIED`, deployments without a database or API default to `screen-write`, prefilled fields are refused, and unsettled frames halt unprofiled and Demo runs (#2954).
+- Hardens `sanitized_artifact.py`, `privacy.py`, `at_rest.py`, `teach_scope.py`, enforcement/verifier contracts, check-level fault qualification, and pixel prepare cards (#2838, #2862, #2925, #2942).
+- Tightens Chrome extension capture-run tab/host permissions, native host evidence handling, and keeps Co-Pilot page lookups in the side panel's window (#2804, #2805, #2815, #2961).
+- Consent text in `wrap/person_authorization.py` takes input names from declared parameters instead of the values dict, and updates `filelock` to 4.5.1 in `uv.lock` (#2962).
+
 ## v4.2.0 (2026-12-08)
 
 ### Python 3.13 and 3.14
