@@ -46,9 +46,11 @@ from typing import Any, Callable, Literal, TypeVar
 
 from openadapt.wrap_contract import (
     GUARD_OPTIONS,
+    PROXY_UNENFORCED,
     TRANSDUCER_OPTIONS,
     WrapCapabilities,
     WrapOptionError,
+    check_pre_egress_boundary,
     guard_capabilities,
     is_set,
     proxy_capabilities,
@@ -2321,8 +2323,25 @@ def _build_wrapped_callable(
     signing_key: Any,
     on_receipt: Callable[[WrapReceipt | None], None] | None = None,
     allow_sync_with_async_check: bool = False,
+    pre_egress_boundary: Any = None,
 ) -> Callable[..., Any]:
     is_async_fn = _is_async_callable(fn)
+    # The boundary's wrapper goes outside the guard, so the guard and its check
+    # see real values while the caller (a model) sees tokens. It mirrors
+    # ``last_receipt`` from the guarded function.
+    mirrors: list[Any] = []
+
+    def _with_boundary(wrapper: Any, guard: _CallableGuard) -> Any:
+        if pre_egress_boundary is None:
+            return wrapper
+        guard.pre_egress_boundary = pre_egress_boundary
+        outer = pre_egress_boundary.wrap_tool(wrapper)
+        outer.__dict__.update(
+            {k: v for k, v in wrapper.__dict__.items() if k != "__wrapped__"}
+        )
+        mirrors.append(outer)
+        return outer
+
     if (
         not is_async_fn
         and check_fn is not None
@@ -2360,6 +2379,8 @@ def _build_wrapped_callable(
 
         def _update_async_receipt(receipt: WrapReceipt | None) -> None:
             _async_wrapped.last_receipt = receipt  # type: ignore[attr-defined]
+            for mirror in mirrors:
+                mirror.last_receipt = receipt
             if on_receipt is not None:
                 on_receipt(receipt)
 
@@ -2380,7 +2401,7 @@ def _build_wrapped_callable(
             signing_key=signing_key,
             on_receipt=_update_async_receipt,
         )
-        return _attach_wrapper_attrs(_async_wrapped, guard)
+        return _with_boundary(_attach_wrapper_attrs(_async_wrapped, guard), guard)
 
     @functools.wraps(fn, assigned=assigned)
     def _sync_wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -2388,6 +2409,8 @@ def _build_wrapped_callable(
 
     def _update_sync_receipt(receipt: WrapReceipt | None) -> None:
         _sync_wrapped.last_receipt = receipt  # type: ignore[attr-defined]
+        for mirror in mirrors:
+            mirror.last_receipt = receipt
         if on_receipt is not None:
             on_receipt(receipt)
 
@@ -2408,7 +2431,7 @@ def _build_wrapped_callable(
         signing_key=signing_key,
         on_receipt=_update_sync_receipt,
     )
-    return _attach_wrapper_attrs(_sync_wrapped, guard)
+    return _with_boundary(_attach_wrapper_attrs(_sync_wrapped, guard), guard)
 
 
 class WrappedAgentProxy:
@@ -2602,6 +2625,7 @@ def wrap(
     auto_compile: Mapping[str, Any] | str | None = None,
     fetch_observer: Any = None,
     require_work_identity: bool = False,
+    pre_egress_boundary: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2629,6 +2653,18 @@ def wrap(
     worker dies before the save is verified nobody takes the item over and
     saves it again. With ``require_work_identity=True`` a commit whose task
     names no work item is refused instead of running unclaimed.
+
+    ``pre_egress_boundary`` (a ``PreEgressBoundary`` from
+    ``openadapt_flow.runtime.pre_egress_boundary``; off by default) keeps
+    sensitive values on this computer. For a function a model calls as a
+    tool, the model's arguments hold session tokens (``[PT_01]``) that are
+    restored just before the function runs, and what it returns is tokenized
+    and checked for raw values before it goes back. For an ``.act`` agent,
+    the observation, task and history are tokenized before ``.act`` sees them
+    and the action's tokens are restored before it is carried out. The check
+    and the receipt are made here from the real values. A ``.run``/``.step``
+    agent can't take it (``WrapOptionError``); ``.capabilities()`` reports it
+    as ``pre_egress_boundary``.
 
     An option the chosen path can't enforce (``check=`` on an ``.act`` agent,
     ``rung3_verifier=`` on a function) raises ``WrapOptionError`` naming the
@@ -2659,6 +2695,8 @@ def wrap(
         return _auto_compile_bridge(
             target, auto_compile, signing_key=signing_key, work_lease=work_lease
         )
+    if pre_egress_boundary is not None:
+        check_pre_egress_boundary(pre_egress_boundary)
     if check is not None and expect is not None:
         raise ValueError("pass either check= or expect=, not both")
     resolved_check = check if check is not None else expect
@@ -2722,7 +2760,12 @@ def wrap(
             reject_unenforced("transducer", GUARD_OPTIONS, bound, defaults)
         else:
             path = "callable" if callable(obj) and not inspect.isclass(obj) else "proxy"
-            reject_unenforced(path, TRANSDUCER_OPTIONS, bound, defaults)
+            unenforced = (
+                TRANSDUCER_OPTIONS
+                if path == "callable"
+                else {**TRANSDUCER_OPTIONS, **PROXY_UNENFORCED}
+            )
+            reject_unenforced(path, unenforced, bound, defaults)
         return acts
 
     if target is not None:
@@ -2738,8 +2781,12 @@ def wrap(
         if _check_path(obj):
             from openadapt.simplex_transducer import SimplexTransducer
 
-            return SimplexTransducer(
-                obj,
+            transducer = SimplexTransducer(
+                # With a boundary the agent sees tokens and its action's
+                # tokens are restored before the runtime carries it out.
+                obj
+                if pre_egress_boundary is None
+                else pre_egress_boundary.wrap_act_agent(obj),
                 config=supervisor_config,
                 decision_resolver=decision_resolver,
                 vault=vault,
@@ -2767,6 +2814,9 @@ def wrap(
                 work_lease=work_lease,
                 require_work_identity=require_work_identity,
             )
+            if pre_egress_boundary is not None:
+                transducer.pre_egress_boundary = pre_egress_boundary
+            return transducer
         if callable(obj) and not inspect.isclass(obj):
             action_name = (
                 name
@@ -2789,6 +2839,7 @@ def wrap(
                 block_mode=block_mode,
                 unverified_mode=unverified_mode,
                 signing_key=_receipt_key(),
+                pre_egress_boundary=pre_egress_boundary,
             )
         base_name = name or type(obj).__qualname__
         return WrappedAgentProxy(
