@@ -1,0 +1,1 @@
+| Export a one-page case summary with `openadapt seal export RUN_DIR`. The signed JSON and script-free HTML verify offline. Optional headless Chromium prints a Letter PDF. | Branch | [CLI and signature tests](tests/test_seal_export.py) | [Case review](docs/regulated-mode.md#export-one-case) |

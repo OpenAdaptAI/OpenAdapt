@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import base64
 import getpass
+import hashlib
 import json
 import platform
 import socket
@@ -62,6 +63,9 @@ def _no_network(monkeypatch):
 def _no_trust_key(tmp_path, monkeypatch):
     """No test reads the real ``openadapt trust init`` key."""
     monkeypatch.setenv("OPENADAPT_TRUST_DIR", str(tmp_path / "no-trust"))
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(tmp_path / "seal"))
+    monkeypatch.delenv("OPENADAPT_SEAL_KEY", raising=False)
+    monkeypatch.delenv("OPENADAPT_SEAL_KEY_FILE", raising=False)
     monkeypatch.setattr("openadapt.wrap_sdk._default_signing_key", lambda: None)
 
 
@@ -245,10 +249,24 @@ def test_unknown_signer_fails():
     assert check_reviewer_export(data, None).reason == "unknown_signer"
 
 
-def test_key_named_in_the_file_is_never_trusted():
+def test_key_named_in_the_file_is_never_trusted(tmp_path):
     """A forger signs with their own key and names it inside the file."""
+    from openadapt_flow.seal_keys import SoftwareSigner
+    from openadapt_types.receipt import REGISTRY_SCHEMA
+
     signer, forger = _key(), _key()
-    data = export_reviewer_summary(_receipt(signer), signing_key=forger).json_bytes
+    receipt = _receipt(signer)
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(receipt, signing_key=forger)
+    # Pin the genuine source independently of the key signing the copy.
+    entry = SoftwareSigner(signer, "generated").registry_entry()
+    keys = tmp_path / "registry.json"
+    keys.write_text(
+        json.dumps(
+            {"schema": REGISTRY_SCHEMA, "keys": [dict(entry, role="this_computer")]}
+        )
+    )
+    data = export_reviewer_summary(receipt, keys=keys, signing_key=forger).json_bytes
     embedded = json.loads(data)["summary"]["signer"]["public_key"]
     assert embedded == _pub_hex(forger)
     assert check_reviewer_export(data, signer.public_key()).reason == "unknown_signer"
@@ -275,6 +293,20 @@ def test_unsigned_summary_is_labelled_and_refused():
         check_reviewer_export(export.json_bytes, _key().public_key()).reason
         == "unsigned"
     )
+
+
+@pytest.mark.parametrize("change", ["unsigned", "payload", "signature"])
+def test_unsigned_or_changed_wrap_cannot_get_a_signed_copy(tmp_path, change):
+    signer = _key()
+    data = _receipt(None if change == "unsigned" else signer).to_dict()
+    if change == "payload":
+        data["outcome"] = "refuted"
+    elif change == "signature":
+        data["signature"] = base64.b64encode(bytes(64)).decode()
+    out = tmp_path / "copy"
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(data, signing_key=signer, out_dir=out)
+    assert not out.exists()
 
 
 def test_duplicate_keys_and_extra_fields_are_malformed():
@@ -421,18 +453,154 @@ def test_page_makes_no_requests_and_runs_no_script():
 # -- quickstart runs -----------------------------------------------------------
 
 
-def _quickstart_run(tmp_path: Path) -> Path:
-    from test_quickstart import RECEIPT, SEAL
+def _report_run(tmp_path: Path, *, sample=False) -> Path:
+    from openadapt_flow.ir import RunReport
+    from openadapt_flow.receipt import _build_tutorial_receipt, build_receipt
 
     run = tmp_path / "openadapt-quickstart" / "run-1"
     run.mkdir(parents=True)
-    (run / "run-summary.json").write_text(json.dumps(RECEIPT), encoding="utf-8")
-    (run / "seal.json").write_text(json.dumps(SEAL), encoding="utf-8")
-    (run / "report.json").write_text(
-        json.dumps({"params": {"patient": PATIENT_NAME}, "path": ALICE_PATH}),
-        encoding="utf-8",
-    )
+    fixture = Path(__file__).parent / "fixtures" / "seal_view" / "run-1" / "report.json"
+    report = json.loads(fixture.read_bytes())
+    report["params"].update(patient=PATIENT_NAME, path=ALICE_PATH)
+    if sample:
+        report["synthetic_app"] = True
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    build = _build_tutorial_receipt if sample else build_receipt
+    summary = build(RunReport.model_validate(report))
+    (run / "run-summary.json").write_bytes(summary.canonical_json())
     return run
+
+
+def _quickstart_run(tmp_path: Path) -> Path:
+    from openadapt_flow.offline_seal import seal_run
+
+    run = _report_run(tmp_path)
+    seal_run(run, enqueue=False)
+    return run
+
+
+def _receipt_run(tmp_path: Path) -> Path:
+    from openadapt_flow.receipt_record import write_receipt_record
+
+    run = _report_run(tmp_path)
+    write_receipt_record(run)
+    return run
+
+
+def _tamper(run: Path, change: str) -> None:
+    def flip(text):
+        return ("A" if text[0] != "A" else "B") + text[1:]
+
+    if change == "report":
+        path = run / "report.json"
+        (run / "report.pre-seal.json").write_bytes(path.read_bytes())
+        data = json.loads(path.read_bytes())
+        data["params"]["extra"] = "changed"
+    elif change == "summary":
+        path = run / "run-summary.json"
+        data = json.loads(path.read_bytes())
+        data["steps_ok"] = data["steps_total"] = 42
+        # A self-consistent unsigned digest cannot authorize different facts.
+        del data["receipt_digest"]
+        canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+        data["receipt_digest"] = hashlib.sha256(canonical).hexdigest()
+    elif change.startswith("seal"):
+        path = run / "seal.json"
+        data = json.loads(path.read_bytes())
+        if change == "seal_unsigned":
+            del data["signature"]
+        else:
+            data["signature"] = flip(data["signature"])
+    else:
+        path = run / "receipt.json"
+        data = json.loads(path.read_bytes())
+        if change == "receipt_unsigned":
+            data["signatures"] = []
+        elif change == "receipt_signature":
+            data["signatures"][0]["sig"] = flip(data["signatures"][0]["sig"])
+        else:
+            payload = json.loads(base64.b64decode(data["payload"]))
+            payload["predicate"]["model_calls"] += 1
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            data["payload"] = base64.b64encode(raw).decode()
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "make_run,change",
+    [
+        (_quickstart_run, "seal_signature"),
+        (_quickstart_run, "seal_unsigned"),
+        (_quickstart_run, "report"),
+        (_quickstart_run, "summary"),
+        (_receipt_run, "receipt_payload"),
+        (_receipt_run, "receipt_signature"),
+        (_receipt_run, "receipt_unsigned"),
+        (_receipt_run, "report"),
+        (_receipt_run, "summary"),
+    ],
+)
+def test_invalid_run_is_refused_before_signing(tmp_path, make_run, change):
+    from unittest.mock import Mock
+
+    run = make_run(tmp_path)
+    _tamper(run, change)
+    signer = Mock()
+    signer.public_raw.return_value = bytes.fromhex(_pub_hex(_key()))
+    out = tmp_path / "review"
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(run, signing_key=signer, out_dir=out)
+    signer.sign.assert_not_called()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("make_run", [_quickstart_run, _receipt_run])
+def test_signature_must_use_canonical_base64(tmp_path, make_run):
+    run = make_run(tmp_path)
+    is_seal = make_run is _quickstart_run
+    path = run / ("seal.json" if is_seal else "receipt.json")
+    data = json.loads(path.read_bytes())
+    entry, field = (data, "signature") if is_seal else (data["signatures"][0], "sig")
+    signature = entry[field]
+    # Only the two high bits of the last base64 digit carry signature data.
+    entry[field] = signature[:-3] + chr(ord(signature[-3]) + 1) + "=="
+    assert base64.b64decode(entry[field]) == base64.b64decode(signature)
+    path.write_text(json.dumps(data))
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(run, signing_key=_key())
+
+
+@pytest.mark.parametrize("make_run", [_quickstart_run, _receipt_run])
+def test_missing_report_refuses_even_with_a_signed_pre_seal_report(tmp_path, make_run):
+    run = make_run(tmp_path)
+    (run / "report.json").rename(run / "report.pre-seal.json")
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(run, signing_key=_key())
+
+
+def test_legacy_summary_needs_a_valid_seal(tmp_path):
+    run = _quickstart_run(tmp_path)
+    (run / "run-summary.json").rename(run / "receipt.json")
+    signer = _key()
+    copy = export_reviewer_summary(run, signing_key=signer)
+    assert verify_reviewer_export(copy.json_bytes, signer.public_key())
+
+    (run / "seal.json").unlink()
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(run, signing_key=signer)
+
+
+def test_receipt_without_summary_or_evidence_scope(tmp_path):
+    from openadapt_flow.receipt_record import write_receipt_record
+
+    report = {"results": [], "execution_outcome": "VERIFIED"}
+    (tmp_path / "report.json").write_text(json.dumps(report))
+    write_receipt_record(tmp_path)
+    signer = _key()
+    copy = export_reviewer_summary(tmp_path, signing_key=signer)
+    assert copy.summary["result"]["outcome"] == "VERIFIED"
+    assert copy.summary["check"]["reopened"] is None
+    assert verify_reviewer_export(copy.json_bytes, signer.public_key())
 
 
 def test_quickstart_run_writes_a_reviewer_copy(tmp_path):
@@ -465,21 +633,25 @@ def test_quickstart_run_writes_a_reviewer_copy(tmp_path):
 def test_quickstart_reviewer_copy_signed_by_the_seal_signer(tmp_path, monkeypatch):
     """The default signer is the Seal key from ``openadapt_flow`` (a ``public_raw`` signer)."""
 
-    class SealSigner:
-        def __init__(self, key):
-            self.key = key
-
-        def sign(self, message: bytes) -> bytes:
-            return self.key.sign(message)
-
-        def public_raw(self) -> bytes:
-            return bytes.fromhex(_pub_hex(self.key))
+    from openadapt_flow.seal_keys import SoftwareSigner
 
     key = _key()
     offline_seal = pytest.importorskip("openadapt_flow.offline_seal")
-    monkeypatch.setattr(offline_seal, "signer_for", lambda _home: SealSigner(key))
+    signer = SoftwareSigner(key, "generated")
+    monkeypatch.setattr(offline_seal, "signer_for", lambda *args, **kwargs: signer)
     export = write_reviewer_copy(_quickstart_run(tmp_path))
     assert verify_reviewer_export(export.json_bytes, key.public_key())
+
+
+def test_card_must_still_match_a_verified_run(tmp_path):
+    run = _quickstart_run(tmp_path)
+    card = read_card(run)
+    signer = _key()
+    copy = export_reviewer_summary(card, signing_key=signer)
+    assert verify_reviewer_export(copy.json_bytes, signer.public_key())
+    _tamper(run, "report")
+    with pytest.raises(ReviewerExportError, match="Not verified"):
+        export_reviewer_summary(card, signing_key=signer)
 
 
 def test_no_seal_no_copy(tmp_path):
@@ -515,75 +687,57 @@ def test_same_input_same_bytes():
 # -- quickstart runs on the sample app: a signed receipt.json, no seal.json ----
 
 
-def _statement(level: str = "reopened") -> dict:
-    """The shape of a sample-app run's receipt statement, from a real quickstart run."""
-    return {
-        "_type": "https://in-toto.io/Statement/v1",
-        "subject": [
-            {"name": "report.json", "digest": {"sha256": "5" * 64}},
-            {"name": "report.canonical", "digest": {"sha256": "a" * 64}},
-            {"name": "bundle", "digest": {"sha256": "8" * 64}},
-        ],
-        "predicateType": "https://openadapt.ai/record/run/v1",
-        "predicate": {
-            "checks": {
-                "effects": {"confirmed": 1, "required": 1},
-                "postconditions": {"confirmed": 9, "required": 9},
-                "identity": {"confirmed": 5, "required": 5},
-            },
-            "evidence_scope": {
-                "basis": "reopened_record",
-                "check_level": level,
-                "not_covered": ["outbound_effects", "server_side_async_effects"],
-                "word": "VERIFIED",
-            },
-            "lines": [{"check": "confirmed", "operation": "irreversible_write"}],
-            "model_calls": 0,
-            "outcome": "VERIFIED",
-            "program": {"id": "prog-7f5b6f0dccd7811e"},
-            "started_hour": "2026-12-14T03:00:00Z",
-            "steps": {"ok": 6, "total": 6},
-        },
-    }
+def _sample_run(tmp_path, monkeypatch, key, level="reopened") -> Path:
+    from openadapt_flow import offline_seal
+    from openadapt_flow.receipt_record import build_statement
+    from openadapt_flow.seal_keys import SoftwareSigner
+    from openadapt_types import receipt as r
+    from openadapt_types.check_level import VERIFIED_LEVELS, CheckLevel
 
-
-def _sample_run(tmp_path: Path, key, statement=None) -> Path:
-    run = tmp_path / "openadapt-quickstart" / "run-1"
-    run.mkdir(parents=True)
-    payload = json.dumps(statement or _statement()).encode()
-    envelope = {
-        "payloadType": "application/vnd.in-toto+json",
-        "payload": base64.b64encode(payload).decode(),
-        "signatures": [
-            {
-                "keyid": "seal-ed25519-35a8d62c86322161",
-                "sig": base64.b64encode(key.sign(payload)).decode(),
-            }
-        ],
-    }
-    (run / "receipt.json").write_text(json.dumps(envelope), encoding="utf-8")
-    summary = {
-        "schema_version": "openadapt.run-receipt/v2",
-        "outcome": "VERIFIED",
-        "provenance": "synthetic-tutorial",
-    }
-    (run / "run-summary.json").write_text(json.dumps(summary), encoding="utf-8")
-    (run / "report.json").write_text(
-        json.dumps({"params": {"patient": PATIENT_NAME}, "path": ALICE_PATH}),
-        encoding="utf-8",
+    demo = SoftwareSigner(key, "generated", "demo")
+    monkeypatch.setattr(
+        offline_seal, "demo_signer_for", lambda home=None: demo, raising=False
     )
+    run = _report_run(tmp_path, sample=True)
+    raw = (run / "report.json").read_bytes()
+    statement, _ = build_statement(json.loads(raw), hashlib.sha256(raw).hexdigest())
+    predicate = statement["predicate"]
+    scope = predicate["evidence_scope"]
+    scope.update(
+        check_level=level,
+        not_covered=["outbound_effects", "server_side_async_effects"],
+        read_back_at="2026-12-14T03:00:00Z",
+    )
+    if CheckLevel.from_label(level) in VERIFIED_LEVELS:
+        scope["basis"] = (
+            "reopened_record" if level == "reopened" else "post_save_screen"
+        )
+    else:
+        # Types before 0.24.3 called this screen check SHOWN.
+        scope.pop("basis", None)
+        scope["word"] = "SHOWN"
+        predicate["outcome"] = "UNKNOWN"
+    envelope = r.sign_statement(statement, [(demo.key_id, demo.sign)])
+    (run / "receipt.json").write_text(json.dumps(envelope), encoding="utf-8")
     return run
 
 
-def test_sample_app_run_reports_the_reopen(tmp_path):
+def test_sample_app_run_reports_the_reopen(tmp_path, monkeypatch):
+    from openadapt_types.check_level import VERIFIED_LEVELS, CheckLevel
+
     signer = _key()
-    run = _sample_run(tmp_path, _key())
+    run = _sample_run(tmp_path, monkeypatch, _key())
     export = write_reviewer_copy(run, signer=signer)
     summary = export.summary
     assert summary["source"]["kind"] == "quickstart_receipt"
-    assert summary["source"]["sha256"] == "5" * 64  # report.json, not the bundle
+    assert (
+        summary["source"]["sha256"]
+        == hashlib.sha256((run / "report.json").read_bytes()).hexdigest()
+    )
     assert summary["source"]["provenance"] == "synthetic-tutorial"
-    assert summary["result"]["word"] == "VERIFIED"
+    assert summary["result"]["word"] == (
+        "VERIFIED" if CheckLevel.REOPENED in VERIFIED_LEVELS else "SHOWN"
+    )
     assert summary["check"]["checked_how"] == "reopened"
     assert summary["check"]["reopened"] is True
     assert summary["check"]["not_covered"] == [
@@ -598,8 +752,8 @@ def test_sample_app_run_reports_the_reopen(tmp_path):
         assert PATIENT_NAME not in text and "prog-7f5b" not in text
 
 
-def test_sample_app_run_not_reopened_says_so(tmp_path):
-    run = _sample_run(tmp_path, _key(), _statement(level="same_screen"))
+def test_sample_app_run_not_reopened_says_so(tmp_path, monkeypatch):
+    run = _sample_run(tmp_path, monkeypatch, _key(), level="same_screen")
     summary = write_reviewer_copy(run, signer=_key()).summary
     assert summary["check"]["reopened"] is False
     assert "not_reopened" in summary["unknowns"]
@@ -610,31 +764,29 @@ def test_sample_app_run_is_signed_with_the_demo_key(tmp_path, monkeypatch):
     offline_seal = pytest.importorskip("openadapt_flow.offline_seal")
     demo = _key()
 
-    class Signer:
-        def __init__(self, key):
-            self.key = key
-
-        def sign(self, message):
-            return self.key.sign(message)
-
-        def public_raw(self):
-            return bytes.fromhex(_pub_hex(self.key))
-
-    def seal_key(_home):
+    def seal_key(*args, **kwargs):
         raise AssertionError("the sample app's copy asked for the Seal key")
 
     monkeypatch.setattr(offline_seal, "signer_for", seal_key)
-    monkeypatch.setattr(
-        offline_seal, "demo_signer_for", lambda _home: Signer(demo), raising=False
-    )
-    export = write_reviewer_copy(_sample_run(tmp_path, demo))
+    export = write_reviewer_copy(_sample_run(tmp_path, monkeypatch, demo))
     assert verify_reviewer_export(export.json_bytes, demo.public_key())
 
 
-def test_not_covered_items_are_shape_checked(tmp_path):
-    statement = _statement()
+def test_not_covered_items_are_shape_checked(tmp_path, monkeypatch):
+    from openadapt_types import receipt as r
+
+    key = _key()
+    run = _sample_run(tmp_path, monkeypatch, key)
+    path = run / "receipt.json"
+    envelope = json.loads(path.read_bytes())
+    statement = json.loads(base64.b64decode(envelope["payload"]))
     statement["predicate"]["evidence_scope"]["not_covered"] = ["see /Users/alice/x"]
-    run = _sample_run(tmp_path, _key(), statement)
+    payload = r.canonical_json(statement).encode()
+    envelope["payload"] = base64.b64encode(payload).decode()
+    envelope["signatures"][0]["sig"] = base64.b64encode(
+        key.sign(r.pae(r.PAYLOAD_TYPE, payload))
+    ).decode()
+    path.write_text(json.dumps(envelope))
     with pytest.raises(ReviewerExportError):
         write_reviewer_copy(run, signer=_key())
 
