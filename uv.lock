@@ -3173,8 +3173,10 @@ core = [
 dev = [
     { name = "build" },
     { name = "cbor2", marker = "python_full_version < '3.15'" },
+    { name = "cryptography" },
     { name = "cwt", marker = "python_full_version < '3.15'" },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "ruff" },
 ]
 evals = [
@@ -3224,6 +3226,7 @@ requires-dist = [
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2.0" },
     { name = "cbor2", marker = "python_full_version < '3.15' and extra == 'dev'", specifier = ">=5.6,<6" },
     { name = "click", specifier = ">=8.0.0" },
+    { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42.0" },
     { name = "cwt", marker = "python_full_version < '3.15' and extra == 'dev'", specifier = ">=3.3,<4" },
     { name = "openadapt", extras = ["browser", "core", "grounding", "retrieval", "privacy", "flow", "windows", "rdp", "agent"], marker = "extra == 'all'" },
     { name = "openadapt", extras = ["capture", "ml", "evals", "viewer"], marker = "extra == 'core'" },
@@ -3250,6 +3253,7 @@ requires-dist = [
     { name = "openadapt-verify", marker = "python_full_version < '3.13'", specifier = ">=0.2.1,<0.3" },
     { name = "openadapt-viewer", marker = "extra == 'viewer'", specifier = ">=0.1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
+    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "rich", marker = "python_full_version < '3.15'", specifier = ">=13.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.1.0" },
     { name = "uvicorn", marker = "python_full_version < '3.15' and extra == 'a2a'", specifier = ">=0.29" },

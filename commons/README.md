@@ -1,15 +1,27 @@
 # OpenAdapt Commons
 
-This directory holds starter kits, reference fixtures, and community task submissions for OpenAdapt Commons.
+This directory holds starter kits, reference fixtures, signed public receipts, raw no-code task drops, and community task submissions for OpenAdapt Commons.
+
+## Maturity tiers
+
+Every task carries an explicit maturity tier:
+
+1. **Fixture tested**: checks reset and verifier logic offline; does not launch the app yet.
+2. **App tested**: writes/drives a real app artifact (for example a LibreOffice Calc `.ods` workbook), saves, and verifies persisted state in a second independent process.
+3. **Independently reproduced**: reproduced by a second contributor with a signed receipt.
 
 ## Directory layout
 
-- `commons/starters/`: copy-paste starter templates for each track:
+- `commons/starters/`: copy-paste `Fixture tested` starter templates:
   - [`track1a/`](starters/track1a/): open-source app task (`cu.env/1.0` + deterministic `verify.py`)
   - [`track1b/`](starters/track1b/): Bring-Your-Own-License (BYOL) task kit (synthetic `s_0`, scrubbed Layer T recording, output-file `verify.py`, zero proprietary binaries)
 - `commons/fixtures/`: end-to-end verified reference fixtures checked on every PR:
-  - [`track1a_sample_calc_budget/`](fixtures/track1a_sample_calc_budget/): working Track 1A LibreOffice Calc budget fixture + signed `cu/1.0` bundle
+  - [`track1a_calc_app_tested/`](fixtures/track1a_calc_app_tested/): `App tested` LibreOffice Calc `.ods` budget task with second-process reopen verification
+  - [`track1a_sample_calc_budget/`](fixtures/track1a_sample_calc_budget/): `Fixture tested` Track 1A CSV budget ledger fixture
+  - [`redteam_sample_calc_break/`](fixtures/redteam_sample_calc_break/): working `red-team` verifier-break + hardened verifier + permanent regression test
   - `funnel_metrics_sample_prs.json`: offline sample data for testing `scripts/commons_funnel_metrics.py`
+- [`commons/receipts/`](receipts/): canonical Ed25519-signed public receipts and `KEYS.json` public verifying key registry.
+- [`commons/raw/`](raw/README.md): no-code synthetic file drops (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`) compiled by `scripts/commons_compile_raw.py`.
 - [`commons/submissions/`](submissions/README.md): place new community pull requests here (`commons/submissions/<your-slug>/`).
 
-See the root [CONTRIBUTING.md](../CONTRIBUTING.md) for install commands, track rules, and local verification.
+See the root [CONTRIBUTING.md](../CONTRIBUTING.md) for the 3-second local check command, track rules, and runners.

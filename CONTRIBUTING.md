@@ -4,26 +4,52 @@ Thank you for contributing to OpenAdapt! Participation in this project is govern
 
 ## Quick start (OpenAdapt Commons)
 
+Run the offline Commons CI gate in about 3 seconds using `uv` (no full monorepo or Playwright install required):
+
 ```bash
 git clone https://github.com/OpenAdaptAI/OpenAdapt.git
 cd OpenAdapt
-python3 -m pip install -e ".[dev]"
+uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters
 ```
 
-Verify the offline Commons CI gate locally:
+Expected output:
+
+```text
+PASS [track red-team | Fixture tested] commons/fixtures/redteam_sample_calc_break (task_id=redteam-calc-non-target-tamper-v1)
+PASS [track 1a | App tested] commons/fixtures/track1a_calc_app_tested (task_id=track1a-calc-ods-reconcile-v1)
+PASS [track 1a | Fixture tested] commons/fixtures/track1a_sample_calc_budget (task_id=track1a-calc-budget-reconcile-v1)
+PASS [track 1a | Fixture tested] commons/starters/track1a (task_id=starter-track1a-vscode-settings-v1)
+PASS [track 1b | Fixture tested] commons/starters/track1b (task_id=starter-track1b-excel-expense-summary-v1)
+```
+
+Verify the signed public receipts in `commons/receipts/` as well:
 
 ```bash
-python3 scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters
+uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters --verify-receipts commons/receipts
+```
+
+## Task maturity tiers
+
+Every Commons task states its maturity tier explicitly:
+
+1. **Fixture tested** (`maturity: fixture_tested`): checks reset and verifier logic offline; does not launch the app yet. The starter CSV/JSON templates under `commons/starters/` are `Fixture tested`.
+2. **App tested** (`maturity: app_tested`): drives a real app or document archive (such as LibreOffice Calc `.ods`), saves the file, and reopens it in a second independent process to verify persisted values and formulas. Trivial in-memory stubs are flagged in `Fixture tested` output and blocked from `App tested`.
+3. **Independently reproduced** (`maturity: independently_reproduced`): verified by a second contributor with a signed receipt in `commons/receipts/`.
+
+Run the `App tested` LibreOffice Calc runner locally:
+
+```bash
+uv run scripts/commons_run.py commons/fixtures/track1a_calc_app_tested
 ```
 
 ## Pick a Commons track
 
-Every Commons submission lives in its own folder under `commons/submissions/<your-slug>/` and must pass `scripts/commons_ci_gate.py` before merge. Open an issue from one of the 12 `good-first-task` templates in [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) or open a pull request directly with [`.github/PULL_REQUEST_TEMPLATE/commons_submission.md`](.github/PULL_REQUEST_TEMPLATE/commons_submission.md).
+Every Commons submission lives in its own folder under `commons/submissions/<your-slug>/` and must pass `scripts/commons_ci_gate.py` before merge. Open an issue from the templates in [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) (including the No-Code Task Spec form if you prefer not to write Python) or open a pull request directly with [`.github/PULL_REQUEST_TEMPLATE/commons_submission.md`](.github/PULL_REQUEST_TEMPLATE/commons_submission.md).
 
 ### Track 1A: Open-source app task (`cu.env/1.0` + `verify.py`)
 
 Target apps: **LibreOffice Calc, LibreOffice Writer, GIMP, Inkscape, VS Code, Thunderbird, Odoo Community, ERPNext**.
-Starter template: [`commons/starters/track1a/`](commons/starters/track1a/) · Reference fixture: [`commons/fixtures/track1a_sample_calc_budget/`](commons/fixtures/track1a_sample_calc_budget/).
+Starter template (`Fixture tested`): [`commons/starters/track1a/`](commons/starters/track1a/) · `App tested` reference: [`commons/fixtures/track1a_calc_app_tested/`](commons/fixtures/track1a_calc_app_tested/) · `Fixture tested` CSV reference: [`commons/fixtures/track1a_sample_calc_budget/`](commons/fixtures/track1a_sample_calc_budget/).
 
 Copy-paste `env.yaml`:
 
@@ -32,6 +58,7 @@ format: cu.env/1.0
 id: my-calc-task-v1
 track: "1a"
 app: libreoffice-calc
+maturity: fixture_tested
 instruction: Reconcile budget.csv and update Total to match the exact sum.
 target: my_target
 verifier: my_verifier
@@ -42,15 +69,15 @@ goal:
 ```
 
 Requirements checked by CI:
-- `fixture.py` exposes `TARGETS`, baseline `policy(obs, info)`, and `WRONG_ACTION` (or `plant_wrong_state(target)`).
-- `verify.py` exposes `VERIFIERS` and checks state independently of agent output.
-- Passes **10 consecutive clean resets** with zero cross-reset state leaks and **rejects 1 planted wrong state** (plus unmodified `s_0`).
-- Any optional `bundle/` directory passes canonical manifest, SHA-256 inventory, and Ed25519 signature checks in `scripts/commons_ci_gate.py`.
+- `fixture.py` exposes `TARGETS`, baseline `policy(obs, info)`, and `WRONG_ACTION` (or `WRONG_ACTIONS` / `plant_wrong_state(target)`).
+- `verify.py` exposes `VERIFIERS` and checks persisted state independently of agent output.
+- Passes **repeated-seed determinism** (resets the same seed twice after policy mutation and compares starting state hashes) plus **10 consecutive clean resets** and **rejects planted wrong states** (plus unmodified `s_0`).
+- Any optional `bundle/` directory passes canonical manifest, SHA-256 inventory, Ed25519 signature, and `manifest.json` `task_id` checks matching `env.yaml` `id` or folder slug.
 
 ### Track 1B: Bring-Your-Own-License (BYOL) task kit
 
 Target apps you already own locally: **Microsoft Excel, Microsoft Word, Microsoft PowerPoint, Adobe Photoshop**.
-Starter template: [`commons/starters/track1b/`](commons/starters/track1b/).
+Starter template (`Fixture tested`): [`commons/starters/track1b/`](commons/starters/track1b/).
 
 Copy-paste `byol_task.yaml`:
 
@@ -59,6 +86,7 @@ format: cu.byol/1.0
 id: my-excel-byol-task-v1
 track: "1b"
 app: microsoft-excel
+maturity: fixture_tested
 license_model: byol
 synthetic_only: true
 instruction: Update Cloud Hosting to 420 and recalculate Total to 1120.
@@ -78,12 +106,43 @@ Requirements checked by CI:
 - **Zero proprietary binaries:** `.exe`, `.msi`, `.dmg`, `.pkg`, `.app`, `.dll`, `.so`, `.dylib`, and installers are rejected automatically.
 - Passes **10 consecutive clean sandbox resets** of `s_0` and **rejects 1 planted wrong output** (plus unmodified `s_0`).
 
+### Red-Team (`red-team`): Verifier-Break Track (Builders vs. Breakers)
+
+Found a way to fool an existing verifier (`false_pass`) or a valid solution that an existing verifier rejects (`false_fail`)? Submit a verifier break under `commons/submissions/<your-break-slug>/`.
+Working reference: [`commons/fixtures/redteam_sample_calc_break/`](commons/fixtures/redteam_sample_calc_break/).
+
+Required files:
+- `redteam.yaml` (`format: cu.redteam/1.0`, `track: "red-team"`, `target_task`, `attack_kind: false_pass | false_fail`)
+- `attack.py` (`ATTACK_ACTION` or `build_attack_state(before, goal)` proving the break against the unhardened verifier)
+- `hardened_verify.py` (patched verifier registering `VERIFIERS[...]`)
+- `regression_test.py` (`run_regression(target_env, hardened_verifier)` or `test_*()` assertions)
+
+CI proves that the attack breaks the unhardened verifier, is fixed by `hardened_verify.py`, preserves 10 clean resets and wrong-state rejection, and passes `regression_test.py`.
+
+### No-code task drops (`commons/raw/`)
+
+If you know the workflow but prefer not to write Python, submit a synthetic raw pack (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`) via the **Commons No-Code Task Spec** issue template or under `commons/raw/<slug>/`. See [`commons/raw/README.md`](commons/raw/README.md) and `scripts/commons_compile_raw.py` to compile it into a validated submission with a `Co-authored-by:` credit trailer.
+
+### Frontier-gap scoring (`scripts/commons_frontier_score.py`)
+
+Score an `App tested` task against a stock open-weights VLM (`Qwen/Qwen2.5-VL-7B-Instruct` over an OpenAI-compatible local vLLM/Ollama endpoint) across 10 seeds to measure whether `stock_vlm <= 2/10` while `human_verifier == 10/10`:
+
+```bash
+uv run scripts/commons_frontier_score.py commons/fixtures/track1a_calc_app_tested \
+  --endpoint http://localhost:8000/v1/chat/completions
+```
+
 ## Local verification before opening a PR
 
 ```bash
-python3 scripts/commons_ci_gate.py --submission commons/submissions/<your-slug>
+uv run scripts/commons_ci_gate.py --submission commons/submissions/<slug>
+ruff check commons/submissions/<slug>
+```
+
+If you are editing repository scripts or tests, run the Commons pytest suite too:
+
+```bash
 pytest -q tests/test_commons_funnel.py
-ruff check openadapt scripts/commons_ci_gate.py scripts/commons_funnel_metrics.py tests/test_commons_funnel.py
 ```
 
 Batch your fixes into one push rather than pushing per edit. Every push to a pull request starts a new CI run and cancels the run in progress.
