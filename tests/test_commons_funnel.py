@@ -561,3 +561,39 @@ def test_zero_unpublished_terms_in_commons_funnel_files() -> None:
         if forbidden.search(text):
             hits.append(str(path.relative_to(REPO_ROOT)))
     assert hits == [], f"Forbidden terms found in: {hits}"
+
+
+def test_exact_ods_reconcile_rejects_extra_padding_row() -> None:
+    """Adding an extra row to pad the sheet total must fail verification."""
+    import importlib.util
+
+    mod_path = (
+        REPO_ROOT
+        / "commons"
+        / "fixtures"
+        / "track1a_calc_app_tested"
+        / "verify.py"
+    )
+    spec = importlib.util.spec_from_file_location("calc_ods_verify", mod_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    before = {
+        "Software": {"category": "Ops", "amount": 100.0},
+        "Travel": {"category": "Travel", "amount": 50.0},
+        "Total": {"category": "", "amount": 150.0, "formula": "=SUM(C2:C3)"},
+    }
+    after_with_extra_row = {
+        "Software": {"category": "Engineering", "amount": 120.0},
+        "Travel": {"category": "Travel", "amount": 50.0},
+        "Padding": {"category": "Hidden", "amount": 30.0},
+        "Total": {"category": "", "amount": 200.0, "formula": "=SUM(C2:C4)"},
+    }
+    goal = {
+        "target_item": "Software",
+        "target_category": "Engineering",
+        "target_amount": 120.0,
+    }
+    status, score = mod.exact_ods_reconcile(before, after_with_extra_row, goal)
+    assert (status, score) == ("wrong_effect", 0.0)

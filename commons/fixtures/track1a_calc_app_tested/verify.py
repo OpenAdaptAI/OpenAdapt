@@ -31,6 +31,10 @@ def exact_ods_reconcile(
     if after == before:
         return "halted_before_effect", 0.0
 
+    # Reject added or removed rows (blocks extra-row total padding).
+    if set(after.keys()) != set(before.keys()):
+        return "wrong_effect", 0.0
+
     # Non-target rows must remain untouched.
     for key, before_vals in before.items():
         if key in (target_item, "Total"):
