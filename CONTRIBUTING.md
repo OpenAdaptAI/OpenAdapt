@@ -1,161 +1,119 @@
-# Contributing to OpenAdapt
+# Contributing to OpenAdapt & OpenAdapt Commons
 
-Thank you for your interest in contributing to OpenAdapt!
+Thank you for contributing to OpenAdapt! Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). OpenAdapt collects zero local CLI telemetry.
 
-Participation in this project is governed by the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+## Quick start (OpenAdapt Commons)
 
-## Product boundary
+```bash
+git clone https://github.com/OpenAdaptAI/OpenAdapt.git
+cd OpenAdapt
+python3 -m pip install -e ".[dev]"
+```
 
-`OpenAdaptAI/OpenAdapt` is a monorepo. The root holds the `openadapt`
-launcher, and `packages/` holds the engine (`packages/flow`), the MCP server
-(`packages/agent`), the shared contracts (`packages/types`), the recorder
-(`packages/capture`), privacy scrubbing (`packages/privacy`), OpenAdapt
-Desktop (`packages/desktop`) and its menu-bar and tray controller
-(`packages/tray`). New engine, replay, repair, policy, and backend
-work belongs in `packages/flow`. Open new issues and pull requests here.
+Verify the offline Commons CI gate locally:
 
-The [signed Production record](https://docs.openadapt.ai/production-lifecycle.json)
-provides the current admission state. Do not infer a lifecycle state from
-package availability, repository text, or a sibling repository.
+```bash
+python3 scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters
+```
 
-## Where to Contribute
+## Pick a Commons track
 
-- **Root (`openadapt/`, `tests/`)**: launcher packaging, unified CLI
-  compatibility, and CI.
-- **`packages/flow`**: compiler, replay, verification, governed repair, and
-  backend implementation. The MCP server's code is in `openadapt_flow.agent`.
-- **`packages/types`**: the shared request, result and receipt models
-  (`openadapt-types`). It depends only on Pydantic and must never import Flow;
-  Flow depends on it and re-exports it as `openadapt_flow.contracts`.
-- **`packages/agent`**: the `openadapt-agent` package, which keeps the old
-  imports and commands working on top of `openadapt_flow.agent`.
-- **`packages/capture`, `packages/privacy`, `packages/desktop`,
-  `packages/tray`**: each keeps its own README, tests and lockfile. Open issues
-  and pull requests here.
-- **Other repositories** (research such as openadapt-ml and the rest): open
-  issues only when their stated lifecycle and contribution guide match the
-  proposed work.
+Every Commons submission lives in its own folder under `commons/submissions/<your-slug>/` and must pass `scripts/commons_ci_gate.py` before merge. Open an issue from one of the 12 `good-first-task` templates in [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) or open a pull request directly with [`.github/PULL_REQUEST_TEMPLATE/commons_submission.md`](.github/PULL_REQUEST_TEMPLATE/commons_submission.md).
 
-## Getting started
+### Track 1A: Open-source app task (`cu.env/1.0` + `verify.py`)
 
-1. Fork and clone the repository.
-2. Create a focused branch from current `origin/main`.
-3. Install what you're changing in development mode. For the launcher:
+Target apps: **LibreOffice Calc, LibreOffice Writer, GIMP, Inkscape, VS Code, Thunderbird, Odoo Community, ERPNext**.
+Starter template: [`commons/starters/track1a/`](commons/starters/track1a/) · Reference fixture: [`commons/fixtures/track1a_sample_calc_budget/`](commons/fixtures/track1a_sample_calc_budget/).
 
-   ```bash
-   python -m pip install -e '.[dev]'
-   ```
+Copy-paste `env.yaml`:
 
-   For a package, install it from its directory, with Flow from the same
-   checkout. For example, for the MCP server:
+```yaml
+format: cu.env/1.0
+id: my-calc-task-v1
+track: "1a"
+app: libreoffice-calc
+instruction: Reconcile budget.csv and update Total to match the exact sum.
+target: my_target
+verifier: my_verifier
+seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+max_steps: 1
+goal:
+  expected_total: 45000
+```
 
-   ```bash
-   cd packages/agent
-   python -m pip install -e '../flow[agent]' -e '.[dev]'
-   ```
+Requirements checked by CI:
+- `fixture.py` exposes `TARGETS`, baseline `policy(obs, info)`, and `WRONG_ACTION` (or `plant_wrong_state(target)`).
+- `verify.py` exposes `VERIFIERS` and checks state independently of agent output.
+- Passes **10 consecutive clean resets** with zero cross-reset state leaks and **rejects 1 planted wrong state** (plus unmodified `s_0`).
+- Any optional `bundle/` directory passes canonical manifest, SHA-256 inventory, and Ed25519 signature checks in `scripts/commons_ci_gate.py`.
 
-   [`.github/workflows/packages.yml`](.github/workflows/packages.yml) has the
-   exact install and test commands CI runs for each package.
+### Track 1B: Bring-Your-Own-License (BYOL) task kit
 
-4. Run the focused test suite and formatting checks. For the launcher:
+Target apps you already own locally: **Microsoft Excel, Microsoft Word, Microsoft PowerPoint, Adobe Photoshop**.
+Starter template: [`commons/starters/track1b/`](commons/starters/track1b/).
 
-   ```bash
-   pytest
-   ruff check openadapt tests
-   ```
+Copy-paste `byol_task.yaml`:
 
-   For a package, run `pytest -q` in its directory.
+```yaml
+format: cu.byol/1.0
+id: my-excel-byol-task-v1
+track: "1b"
+app: microsoft-excel
+license_model: byol
+synthetic_only: true
+instruction: Update Cloud Hosting to 420 and recalculate Total to 1120.
+starting_file: s_0.csv
+expected_output_file: expected_output.csv
+wrong_output_file: wrong_output.csv
+layer_t_recording: recording_layer_t.json
+verifier: csv_total_exact
+goal:
+  target_item: Cloud Hosting
+  target_amount: 420
+  expected_total: 1120
+```
 
-5. Open a pull request. The pull-request template lists the required release
-   and source-boundary checks.
+Requirements checked by CI:
+- **Synthetic files only:** `s_0`, outputs, and scrubbed Layer T recording (`cu.layer_t/1.0` JSON or signed `cu/1.0` bundle) contain zero PII and zero employer or customer data.
+- **Zero proprietary binaries:** `.exe`, `.msi`, `.dmg`, `.pkg`, `.app`, `.dll`, `.so`, `.dylib`, and installers are rejected automatically.
+- Passes **10 consecutive clean sandbox resets** of `s_0` and **rejects 1 planted wrong output** (plus unmodified `s_0`).
 
-## Guidelines
+## Local verification before opening a PR
 
-- Follow the existing code style.
-- Test durable behavior and package contracts rather than ordinary copy.
-- Keep changes focused and update the canonical documentation when behavior
-  changes.
-- A capability change documents itself in the same pull request: add or edit
-  its row file under `capabilities/` (one file per row of the
-  [CAPABILITIES.md](CAPABILITIES.md) tables; `capabilities/README.md` says
-  how). Don't edit or regenerate `CAPABILITIES.md` or `llms-full.txt`: a
-  workflow regenerates them after your change lands, so your pull request
-  doesn't conflict with the others that add rows. CI fails a hand edit.
-- Never place customer-derived data, deployment recipes, or secrets in a public
-  fixture or package artifact.
+```bash
+python3 scripts/commons_ci_gate.py --submission commons/submissions/<your-slug>
+pytest -q tests/test_commons_funnel.py
+ruff check openadapt scripts/commons_ci_gate.py scripts/commons_funnel_metrics.py tests/test_commons_funnel.py
+```
 
-### Pushing to a pull request
+Batch your fixes into one push rather than pushing per edit. Every push to a pull request starts a new CI run and cancels the run in progress.
 
-Every push to a pull request starts a full CI run and cancels the run in
-progress. All open pull requests share the same CI runners, so each extra run
-delays every other pull request. In early November 2026, about 40% of
-pull-request CI time went to runs that a newer push cancelled.
+## Monorepo packages and code contributions
 
-- Run the tests you touched locally before you push, for example
-  `pytest -q tests/test_x.py` in the package's directory.
-- Batch your fixes, including fixes for review comments, into one push.
-  Don't push each fix on its own.
-- Merge `main` into your branch only to resolve a conflict. CI already tests
-  your branch merged with the current `main`, and branch protection doesn't
-  require it to be up to date.
-- To retry a failed job, re-run it with `gh run rerun <run-id> --failed`.
-  Don't push an empty commit to start CI again.
+`OpenAdaptAI/OpenAdapt` is a monorepo:
+- **Root (`openadapt/`, `tests/`)**: launcher packaging, unified CLI compatibility, and CI.
+- **`packages/flow`**: compiler, replay, verification, governed repair, and backend implementation. The MCP server's code is in `openadapt_flow.agent`. New engine, replay, repair, policy, and backend work belongs in `packages/flow`.
+- **`packages/types`**: shared request, result, and receipt models (`openadapt-types`). Depends only on Pydantic and never imports Flow.
+- **`packages/agent`**: the `openadapt-agent` package on top of `openadapt_flow.agent`.
+- **`packages/capture`, `packages/privacy`, `packages/desktop`, `packages/tray`**: each keeps its own README, tests, and lockfile.
+
+See [`.github/workflows/packages.yml`](.github/workflows/packages.yml) for per-package install and test commands, and the [signed Production record](https://docs.openadapt.ai/production-lifecycle.json) for the current admission state.
+
+Capability changes document themselves in the same pull request under `capabilities/` (one file per row of [CAPABILITIES.md](CAPABILITIES.md)). Do not hand-edit `CAPABILITIES.md` or `llms-full.txt`; CI rejects manual edits and regenerates them after merge.
 
 ## Licensing and the open-core boundary
 
-OpenAdapt is open-core. The public repositories (this monorepo with the
-launcher and engine, `openadapt-capture`, `openadapt-desktop`, and the other
-`openadapt-*` repos) are MIT licensed: the mechanism and the public
-interfaces are open. The hosted control plane (OpenAdapt Cloud) is a
-proprietary commercial service, and certain data and empirical tuning stay
-private by policy.
+OpenAdapt is open-core. The public repositories are **MIT licensed** (with Apache 2.0 permitted where noted for starter assets). The hosted control plane (OpenAdapt Cloud) is a proprietary commercial service, and certain customer data and tuning stay private by policy.
 
-What this means for contributions to the public repos:
+- Never contribute real customer or employer fixtures, production data, secrets, deployment recipes, or proprietary system identifiers tied to real deployments. CI enforces `scripts/check_source_boundary.py` using [`source-policy.public.json`](source-policy.public.json) and stops if that file is missing or incomplete. Synthetic, reproducible fixtures are welcome.
+- Never copy or vendor GPL, AGPL, SSPL, or other non-MIT-compatible code into this repository or its built packages.
+- The OpenAdapt name and logo are trademarks and are not covered by the MIT License; see [TRADEMARKS.md](TRADEMARKS.md).
 
-- Do not contribute application-specific recipes, customer fixtures, or
-  proprietary system identifiers derived from real deployments (for example,
-  automation content tied to a specific customer's EHR configuration). CI
-  runs `scripts/check_source_boundary.py` to reject that class of content.
-  That script keeps no denylist of its own: it reads
-  [`source-policy.public.json`](source-policy.public.json), a generated file
-  rendered from OpenAdapt's canonical source-availability manifest. Do not edit
-  the generated file by hand; a rule changes at its source, and the guard fails
-  closed if the file is missing or incomplete.
-- Do not contribute deployment-derived corpora, tuned adversary parameters,
-  thresholds, oracle or connector recipes, or datasets tied to real systems
-  of record. Synthetic, reproducible fixtures are welcome.
-- Do not copy or vendor GPL/AGPL/SSPL or otherwise non-MIT-compatible
-  material into these repositories or their built packages.
-- The OpenAdapt name and logo are trademarks and are not covered by the MIT
-  License; see [TRADEMARKS.md](TRADEMARKS.md).
+## Developer Certificate of Origin and CLA
 
-## Developer Certificate of Origin
+By submitting a contribution you certify the [Developer Certificate of Origin (DCO) 1.1](https://developercertificate.org/): that you wrote the contribution or otherwise have the right to submit it under the MIT License. Signing off your commits (`git commit -s`) is appreciated, and the certification applies to every contribution regardless.
 
-By submitting a contribution you certify the
-[Developer Certificate of Origin (DCO) 1.1](https://developercertificate.org/):
-that you wrote the contribution or otherwise have the right to submit it
-under the MIT License. Signing off your commits (`git commit -s`) is
-appreciated but the certification applies to every contribution regardless.
-
-## Contributor License Agreement
-
-A Contributor License Agreement is published:
-[`packages/flow/CLA.md`](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/packages/flow/CLA.md)
-for individuals, and
-[`packages/flow/CCLA.md`](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/packages/flow/CCLA.md)
-for companies whose employees contribute on company time. It gives MLDSAI Inc.
-an explicit copyright and patent license, which the MIT License alone doesn't
-provide, and it keeps the option of relicensing the combined work later.
-
-It is not enforced here yet. You don't agree to it by opening a pull request,
-and nothing is implied. You agree when you sign, either through the automated
-CLA check once that check is turned on for this repository, or by email. Until
-then the DCO and the MIT License are what govern your contribution.
-
-The open-core boundary above is the reason this matters. Your contribution may
-end up in the proprietary products MLDSAI Inc. builds on this code. The MIT
-License already permits that. The CLA says it out loud so nobody is surprised.
+An optional Contributor License Agreement is published at [`packages/flow/CLA.md`](packages/flow/CLA.md) (individuals) and [`packages/flow/CCLA.md`](packages/flow/CCLA.md) (companies). It is not enforced yet; until enabled, the DCO and the MIT License govern your contribution.
 
 ## Questions?
 

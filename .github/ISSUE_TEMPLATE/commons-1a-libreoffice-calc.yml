@@ -1,0 +1,50 @@
+name: "Commons Track 1A: LibreOffice Calc Task"
+description: "Contribute a resettable OpenEnv 1.0 LibreOffice Calc task with deterministic verify.py"
+title: "[Commons 1A][LibreOffice Calc] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A — LibreOffice Calc OpenEnv 1.0 Task
+        Package a synthetic LibreOffice Calc task (for example: reconciling a monthly budget sheet, fixing a broken SUM formula, or formatting a clean expense ledger) as a resettable `cu.env/1.0` fixture under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/` or inspect the working example in `commons/fixtures/track1a_sample_calc_budget/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      description: Lowercase identifier for your directory under commons/submissions/
+      placeholder: calc-expense-reconcile-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic spreadsheet scenario and exact goal state
+      description: Describe the starting spreadsheet (s_0), the edit required, and what verify.py checks.
+      placeholder: |
+        - Starting state: 12 synthetic monthly line items with one miscategorized row and an outdated total formula.
+        - Goal: Move the row to Operations and recalculate column C total to 4250.00.
+        - Planted wrong state: Wrong total or wrong category row must be rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic data only (zero real company or personal financial data)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

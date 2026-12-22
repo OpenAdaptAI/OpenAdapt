@@ -1,0 +1,48 @@
+name: "Commons Track 1A: ERPNext Task"
+description: "Contribute a resettable OpenEnv 1.0 ERPNext workflow task with deterministic verify.py"
+title: "[Commons 1A][ERPNext] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A — ERPNext OpenEnv 1.0 Task
+        Package a synthetic ERPNext task (for example: submitting a purchase order, reconciling a warehouse stock transfer, or closing a support ticket) under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: erpnext-purchase-order-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic ERPNext workflow and post-action verification
+      placeholder: |
+        - Starting state: Synthetic ERPNext inventory ledger with item SKU-SYN-42 at qty 5.
+        - Goal: Submit Purchase Order PO-SYN-100 for qty 20 from supplier "Fabrikam Parts".
+        - Planted wrong state: Wrong supplier or wrong quantity rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic records only (zero real vendor, customer, or employee data)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

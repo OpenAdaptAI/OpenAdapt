@@ -1,0 +1,48 @@
+name: "Commons Track 1A: Odoo Community Task"
+description: "Contribute a resettable OpenEnv 1.0 Odoo Community workflow task with deterministic verify.py"
+title: "[Commons 1A][Odoo] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A — Odoo Community OpenEnv 1.0 Task
+        Package a synthetic Odoo Community workflow (for example: creating a draft customer invoice, updating a synthetic SKU inventory count, or approving a vendor bill) under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: odoo-invoice-draft-post-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic Odoo workflow and post-action verification
+      placeholder: |
+        - Starting state: Synthetic Odoo sandbox state with partner "Northwind Synthetic LLC" and 3 draft items.
+        - Goal: Confirm invoice INV-SYN-001 with line total 1200.00 and state == "posted".
+        - Planted wrong state: Wrong amount or still in "draft" state rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Uses 100% synthetic company/partner/invoice data (zero real business records)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

@@ -1,0 +1,75 @@
+name: Commons PR Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "commons/**"
+      - "scripts/commons_ci_gate.py"
+      - ".github/workflows/commons-pr-gate.yml"
+      - "tests/test_commons_funnel.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commons-pr-gate-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  commons-pr-gate:
+    name: commons-pr-gate
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: .github/ci-tools/uv.lock
+          cache-suffix: commons-pr-gate-py312
+
+      - name: Install locked test dependencies
+        run: |
+          python scripts/ci/locked_install.py --lock .github/ci-tools:test,claims,wrap-ts
+
+      - name: Validate reference Commons fixtures and starters
+        run: |
+          python3 scripts/commons_ci_gate.py \
+            --all commons/fixtures \
+            --all commons/starters \
+            --resets 10 \
+            --json-out commons-gate-fixtures.json
+
+      - name: Validate changed Commons submissions in this PR
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/commons_ci_gate.py \
+            --changed-from HEAD^1 \
+            --resets 10 \
+            --json-out commons-gate-pr.json
+
+      - name: Run Commons funnel tests
+        run: |
+          python3 -m pytest -q tests/test_commons_funnel.py
+
+      - name: Upload gate report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: commons-pr-gate-report
+          path: commons-gate-*.json
+          if-no-files-found: ignore
