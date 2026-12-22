@@ -1,0 +1,50 @@
+name: "Commons Track 1A: Thunderbird Local Mail Task"
+description: "Contribute a resettable offline Thunderbird mail organization task with deterministic verify.py"
+title: "[Commons 1A][Thunderbird] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A: Thunderbird Offline Mail Task
+        Package a synthetic offline Thunderbird task (for example: moving synthetic local messages into a target folder, applying a message filter rule, or saving a synthetic draft reply using `@example.com` addresses) under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      description: Lowercase identifier for your directory under commons/submissions/
+      placeholder: thunderbird-local-filter-sort-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic local mailbox state and deterministic verify.py check
+      description: Describe the synthetic local mailbox (using only example.com / synthetic.invalid addresses) and what verify.py inspects.
+      placeholder: |
+        - Starting state: Local mbox/JSON fixture with 5 synthetic messages from billing@example.com and team@example.com.
+        - Goal: Move all invoice messages into Local Folders/Invoices without deleting other messages.
+        - Planted wrong state: Missing message or non-invoice message moved rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic offline messages only using example.com/synthetic.invalid addresses (zero real email or PII)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

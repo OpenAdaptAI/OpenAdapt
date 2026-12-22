@@ -1,0 +1,39 @@
+{
+  "format": "cu.layer_t/1.0",
+  "task_id": "starter-track1b-excel-expense-summary-v1",
+  "app": "microsoft-excel",
+  "scrubbed": true,
+  "synthetic_only": true,
+  "events": [
+    {
+      "seq": 0,
+      "t_ms": 120,
+      "kind": "cell.select",
+      "target": "C3"
+    },
+    {
+      "seq": 1,
+      "t_ms": 640,
+      "kind": "text.commit",
+      "text": "420"
+    },
+    {
+      "seq": 2,
+      "t_ms": 1150,
+      "kind": "cell.select",
+      "target": "C5"
+    },
+    {
+      "seq": 3,
+      "t_ms": 1520,
+      "kind": "text.commit",
+      "text": "=SUM(C2:C4)"
+    },
+    {
+      "seq": 4,
+      "t_ms": 2040,
+      "kind": "file.save",
+      "target": "output.csv"
+    }
+  ]
+}

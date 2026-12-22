@@ -1,0 +1,51 @@
+name: "Commons Track 1B (BYOL): Microsoft Excel Task Kit"
+description: "Contribute a synthetic Bring-Your-Own-License Excel task kit (s_0 + scrubbed Layer T + output verify.py)"
+title: "[Commons 1B][Excel BYOL] "
+labels: ["good-first-task", "commons", "track-1b"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1B — Microsoft Excel Bring-Your-Own-License (BYOL) Task Kit
+        Record a workflow on your own licensed copy of Microsoft Excel using **synthetic files only**. Bundle:
+        1. `byol_task.yaml` (`format: cu.byol/1.0`, `license_model: byol`, `synthetic_only: true`)
+        2. Synthetic starting file `s_0` (e.g. `.xlsx` or `.csv`)
+        3. Scrubbed Layer T recording (`recording_layer_t.json` or signed `cu/1.0` bundle)
+        4. Output-file `verify.py` + `expected_output` and `wrong_output` test fixtures
+
+        **Never bundle proprietary binaries or real work spreadsheets.**
+        **Starter kit:** copy `commons/starters/track1b/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: excel-quarterly-pivot-audit-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic workbook task and output verifier check
+      placeholder: |
+        - Starting file (s_0): Synthetic quarterly sales table with 20 rows and 4 regions.
+        - Output check: verify.py checks region totals, formulas, and sorted summary rows in the saved output file.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic workbook only; zero PII, employer files, or proprietary binaries
+          required: true
+        - label: Layer T recording is scrubbed and contains zero sensitive strings
+          required: true
+        - label: Passes 10 clean resets + 1 planted wrong output rejection in scripts/commons_ci_gate.py
+          required: true

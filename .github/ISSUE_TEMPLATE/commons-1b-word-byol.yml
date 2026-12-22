@@ -1,0 +1,51 @@
+name: "Commons Track 1B (BYOL): Microsoft Word Task Kit"
+description: "Contribute a synthetic Bring-Your-Own-License Word task kit (s_0 + scrubbed Layer T + output verify.py)"
+title: "[Commons 1B][Word BYOL] "
+labels: ["good-first-task", "commons", "track-1b"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1B — Microsoft Word Bring-Your-Own-License (BYOL) Task Kit
+        Record a workflow on your own licensed copy of Microsoft Word using **synthetic files only** (for example: accepting/rejecting tracked changes, normalizing heading styles, or filling a synthetic memo template). Bundle:
+        1. `byol_task.yaml` (`format: cu.byol/1.0`, `license_model: byol`, `synthetic_only: true`)
+        2. Synthetic starting file `s_0` (e.g. `.docx` or `.txt`)
+        3. Scrubbed Layer T recording (`recording_layer_t.json` or signed `cu/1.0` bundle)
+        4. Output-file `verify.py` + `expected_output` and `wrong_output` test fixtures
+
+        **Never bundle proprietary binaries or real client/employer documents.**
+        **Starter kit:** copy `commons/starters/track1b/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: word-synthetic-memo-cleanup-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic document task and output verifier check
+      placeholder: |
+        - Starting file (s_0): Synthetic 2-page policy memo with two placeholder fields and inconsistent heading levels.
+        - Output check: verify.py inspects saved XML/text paragraphs and rejects missing replacements.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic document only; zero PII, employer files, or proprietary binaries
+          required: true
+        - label: Layer T recording is scrubbed and contains zero sensitive strings
+          required: true
+        - label: Passes 10 clean resets + 1 planted wrong output rejection in scripts/commons_ci_gate.py
+          required: true
