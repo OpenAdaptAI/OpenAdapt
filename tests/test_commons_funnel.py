@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -11,6 +12,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "scripts"
@@ -21,9 +24,57 @@ import commons_ci_gate  # noqa: E402
 import commons_funnel_metrics  # noqa: E402
 
 TRACK1A_FIXTURE = REPO_ROOT / "commons" / "fixtures" / "track1a_sample_calc_budget"
+TRACK1A_APP_FIXTURE = REPO_ROOT / "commons" / "fixtures" / "track1a_calc_app_tested"
+REDTEAM_FIXTURE = REPO_ROOT / "commons" / "fixtures" / "redteam_sample_calc_break"
 TRACK1A_STARTER = REPO_ROOT / "commons" / "starters" / "track1a"
 TRACK1B_STARTER = REPO_ROOT / "commons" / "starters" / "track1b"
 METRICS_SAMPLE = REPO_ROOT / "commons" / "fixtures" / "funnel_metrics_sample_prs.json"
+
+
+def _make_signed_cu_bundle(
+    bundle_dir: Path,
+    *,
+    task_id: str | None = "track1a-calc-budget-reconcile-v1",
+) -> Path:
+    """Create a valid Ed25519-signed cu/1.0 bundle directory for testing."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    payload_files = {
+        "README.md": b"# Synthetic bundle\n",
+        "episodes.parquet": b"PAR1-ep",
+        "events.parquet": b"PAR1-ev",
+        "frames.parquet": b"PAR1-fr",
+        "geometry.parquet": b"PAR1-ge",
+        "steps.parquet": b"PAR1-st",
+    }
+    inventory = []
+    for name in sorted(payload_files):
+        data = payload_files[name]
+        (bundle_dir / name).write_bytes(data)
+        inventory.append(
+            {
+                "path": name,
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+
+    priv = Ed25519PrivateKey.generate()
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    unsigned: dict[str, object] = {
+        "files": inventory,
+        "format": "cu/1.0",
+        "license": "MIT",
+        "policy": "synthetic-fixture",
+        "public_key": pub_hex,
+    }
+    if task_id is not None:
+        unsigned["task_id"] = task_id
+    sig_hex = priv.sign(
+        commons_ci_gate.CU_MANIFEST_TAG + commons_ci_gate.canonical_json(unsigned)
+    ).hex()
+    manifest = dict(unsigned, signature=sig_hex)
+    (bundle_dir / "manifest.json").write_bytes(commons_ci_gate.canonical_json(manifest))
+    return bundle_dir
 
 
 # ---------------------------------------------------------------------------
@@ -32,20 +83,22 @@ METRICS_SAMPLE = REPO_ROOT / "commons" / "fixtures" / "funnel_metrics_sample_prs
 
 
 def test_track1a_fixture_passes_10_resets_and_rejects_wrong_state() -> None:
+    assert not (TRACK1A_FIXTURE / "bundle").exists()
     res = commons_ci_gate.validate_submission(TRACK1A_FIXTURE, resets=10)
     assert res["passed"] is True
     assert res["track"] == "1a"
+    assert res["maturity_tier"] == "Fixture tested"
     assert res["resets_passed"] == 10
     assert res["wrong_state_rejected"] is True
     assert res["wrong_state_outcome"] == "wrong_effect"
-    assert isinstance(res["bundle_manifest_sha256"], str)
-    assert len(res["bundle_manifest_sha256"]) == 64
+    assert res["bundle_manifest_sha256"] is None
 
 
 def test_track1a_starter_passes_10_resets() -> None:
     res = commons_ci_gate.validate_submission(TRACK1A_STARTER, resets=10)
     assert res["passed"] is True
     assert res["track"] == "1a"
+    assert res["maturity_tier"] == "Fixture tested"
     assert res["resets_passed"] == 10
     assert res["wrong_state_rejected"] is True
 
@@ -68,9 +121,40 @@ def test_track1a_rejects_permissive_verifier_that_passes_wrong_state(
         commons_ci_gate.validate_submission(copy_dir, resets=2)
 
 
+def test_track1a_validates_matching_cu_bundle_and_rejects_mismatched_task_id(
+    tmp_path: Path,
+) -> None:
+    copy_dir = tmp_path / "calc_with_bundle"
+    shutil.copytree(TRACK1A_FIXTURE, copy_dir)
+    _make_signed_cu_bundle(
+        copy_dir / "bundle", task_id="track1a-calc-budget-reconcile-v1"
+    )
+    res = commons_ci_gate.validate_submission(copy_dir, resets=2)
+    assert res["passed"] is True
+    assert isinstance(res["bundle_manifest_sha256"], str)
+    assert len(res["bundle_manifest_sha256"]) == 64
+
+    # Mismatched task ID (like the removed Restore poster.txt bundle) must fail.
+    bad_dir = tmp_path / "calc_mismatched_bundle"
+    shutil.copytree(TRACK1A_FIXTURE, bad_dir)
+    _make_signed_cu_bundle(bad_dir / "bundle", task_id="restore-poster-txt")
+    with pytest.raises(commons_ci_gate.GateError, match="does not match submission"):
+        commons_ci_gate.validate_submission(bad_dir, resets=2)
+
+    # Missing task ID in manifest.json must also fail.
+    missing_dir = tmp_path / "calc_missing_task_id_bundle"
+    shutil.copytree(TRACK1A_FIXTURE, missing_dir)
+    _make_signed_cu_bundle(missing_dir / "bundle", task_id=None)
+    with pytest.raises(commons_ci_gate.GateError, match="must declare task_id"):
+        commons_ci_gate.validate_submission(missing_dir, resets=2)
+
+
 def test_track1a_rejects_tampered_cu_bundle_signature(tmp_path: Path) -> None:
     copy_dir = tmp_path / "calc_bad_bundle"
     shutil.copytree(TRACK1A_FIXTURE, copy_dir)
+    _make_signed_cu_bundle(
+        copy_dir / "bundle", task_id="track1a-calc-budget-reconcile-v1"
+    )
     manifest_path = copy_dir / "bundle" / "manifest.json"
     body = json.loads(manifest_path.read_text(encoding="utf-8"))
     sig = body["signature"]
@@ -86,6 +170,9 @@ def test_track1a_rejects_tampered_cu_bundle_signature(tmp_path: Path) -> None:
 def test_track1a_rejects_tampered_bundle_file_contents(tmp_path: Path) -> None:
     copy_dir = tmp_path / "calc_bad_bundle_file"
     shutil.copytree(TRACK1A_FIXTURE, copy_dir)
+    _make_signed_cu_bundle(
+        copy_dir / "bundle", task_id="track1a-calc-budget-reconcile-v1"
+    )
     (copy_dir / "bundle" / "README.md").write_text("tampered\n", encoding="utf-8")
     with pytest.raises(commons_ci_gate.GateError, match="inventory does not match"):
         commons_ci_gate.validate_submission(copy_dir, resets=2)
@@ -100,6 +187,7 @@ def test_track1b_starter_passes_10_resets_and_rejects_wrong_output() -> None:
     res = commons_ci_gate.validate_submission(TRACK1B_STARTER, resets=10)
     assert res["passed"] is True
     assert res["track"] == "1b"
+    assert res["maturity_tier"] == "Fixture tested"
     assert res["resets_passed"] == 10
     assert res["wrong_state_rejected"] is True
     assert res["wrong_state_outcome"] == "wrong_effect"
@@ -136,6 +224,8 @@ def test_ci_gate_cli_runs_end_to_end_on_fixtures_and_starters(tmp_path: Path) ->
             str(REPO_ROOT / "commons" / "fixtures"),
             "--all",
             str(REPO_ROOT / "commons" / "starters"),
+            "--verify-receipts",
+            str(REPO_ROOT / "commons" / "receipts"),
             "--resets",
             "10",
             "--json-out",
@@ -148,8 +238,9 @@ def test_ci_gate_cli_runs_end_to_end_on_fixtures_and_starters(tmp_path: Path) ->
     assert proc.returncode == 0, proc.stderr + proc.stdout
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["passed"] is True
-    assert report["checked"] == 3
+    assert report["checked"] == 5
     assert report["failed"] == 0
+    assert len(report["receipts_verified"]) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -197,10 +288,11 @@ def test_funnel_metrics_handles_empty_input() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_twelve_good_first_task_issue_templates_and_pr_template() -> None:
+def test_good_first_task_issue_templates_and_pr_template() -> None:
     issue_dir = REPO_ROOT / ".github" / "ISSUE_TEMPLATE"
     templates = sorted(issue_dir.glob("commons-*.yml"))
-    assert len(templates) == 12
+    assert len(templates) == 13
+    assert any(t.name == "commons-nocode-spec.yml" for t in templates)
     for tpl in templates:
         doc = yaml.safe_load(tpl.read_text(encoding="utf-8"))
         assert isinstance(doc, dict), tpl.name
@@ -215,6 +307,12 @@ def test_twelve_good_first_task_issue_templates_and_pr_template() -> None:
         REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE" / "commons_submission.md"
     ).read_text(encoding="utf-8")
     for required_phrase in (
+        "Track 1A",
+        "Track 1B",
+        "Red-Team",
+        "Fixture tested",
+        "App tested",
+        "Independently reproduced",
         "Synthetic data only",
         "Zero PII or employer data",
         "MIT / Apache 2.0",
@@ -233,6 +331,9 @@ def test_zero_unpublished_terms_in_commons_funnel_files() -> None:
     files_to_scan: list[Path] = [
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "scripts" / "commons_ci_gate.py",
+        REPO_ROOT / "scripts" / "commons_run.py",
+        REPO_ROOT / "scripts" / "commons_compile_raw.py",
+        REPO_ROOT / "scripts" / "commons_frontier_score.py",
         REPO_ROOT / "scripts" / "commons_funnel_metrics.py",
         REPO_ROOT / ".github" / "workflows" / "commons-pr-gate.yml",
         REPO_ROOT / ".github" / "workflows" / "commons-metrics.yml",

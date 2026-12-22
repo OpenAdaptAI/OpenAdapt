@@ -1,0 +1,93 @@
+name: "Commons No-Code Task Spec (Raw Fixture Pack)"
+description: "Submit synthetic before/after files and plain-English checks; an agent compiles env.yaml, fixture.py, and verify.py."
+title: "[Commons Raw Spec] "
+labels: ["good-first-task", "commons", "nocode-spec"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Humans Specify, Agents Package (No-Code Track)
+        You do not need to write Python to contribute a task to OpenAdapt Commons. Provide:
+        1. A synthetic starting file (`s_0`)
+        2. The exact expected saved output (`expected_output`)
+        3. One plausible wrong output (`wrong_output`)
+        4. Plain-English post-save checks (what a careful person checks after reopening the file)
+
+        A maintainer or contributor compiles your raw drop folder under `commons/raw/<task-slug>/` using `uv run scripts/commons_compile_raw.py` and credits you with a `Co-authored-by:` trailer on the PR commit.
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      description: Lowercase identifier for commons/raw/<task-slug>/ and commons/submissions/<task-slug>/
+      placeholder: calc-invoice-subtotal-v1
+    validations:
+      required: true
+
+  - type: input
+    id: target_app
+    attributes:
+      label: Target application
+      description: Open-source app (LibreOffice Calc, Writer, GIMP, Inkscape, VS Code, Thunderbird, Odoo, ERPNext) or BYOL desktop app
+      placeholder: libreoffice-calc
+    validations:
+      required: true
+
+  - type: textarea
+    id: instruction
+    attributes:
+      label: Plain-English task instruction
+      description: One or two concrete sentences telling an operator what to change in the starting file.
+      placeholder: Update Cloud Storage to 450 in Operations and update Total so it equals the sum of all line items.
+    validations:
+      required: true
+
+  - type: textarea
+    id: synthetic_files
+    attributes:
+      label: Synthetic s_0, expected_output, and wrong_output
+      description: Attach or paste synthetic CSV/JSON files (or link to a PR branch under commons/raw/<task-slug>/).
+      placeholder: |
+        ### s_0.csv
+        item,category,amount
+        Office Supplies,Operations,150
+        Cloud Storage,Unassigned,300
+        Total,Summary,450
+
+        ### expected_output.csv
+        item,category,amount
+        Office Supplies,Operations,150
+        Cloud Storage,Operations,450
+        Total,Summary,600
+
+        ### wrong_output.csv
+        item,category,amount
+        Office Supplies,Operations,150
+        Cloud Storage,Operations,450
+        Total,Summary,450
+    validations:
+      required: true
+
+  - type: textarea
+    id: post_save_checks
+    attributes:
+      label: Plain-English post-save checks
+      description: What would a careful person check after saving and reopening the file?
+      placeholder: |
+        - Cloud Storage category is Operations and amount is 450.
+        - Office Supplies did not change.
+        - Total equals the exact sum of all non-Total rows (600).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: legal_checks
+    attributes:
+      label: Required legal and privacy checks
+      options:
+        - label: Synthetic data only (zero real customer, patient, or employer files)
+          required: true
+        - label: Zero PII (no real names, emails, phone numbers, credentials, or account numbers)
+          required: true
+        - label: Contributed under the MIT License and Developer Certificate of Origin (DCO) 1.1
+          required: true

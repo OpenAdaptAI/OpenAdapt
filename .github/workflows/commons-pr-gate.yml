@@ -3,11 +3,7 @@ name: Commons PR Gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "commons/**"
-      - "scripts/commons_ci_gate.py"
-      - ".github/workflows/commons-pr-gate.yml"
-      - "tests/test_commons_funnel.py"
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -30,12 +26,33 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
+      - name: Detect Commons file changes
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "merge_group" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          if grep -qE '^(commons/|scripts/commons_.*\.py|\.github/workflows/commons-pr-gate\.yml|\.github/PULL_REQUEST_TEMPLATE/commons_submission\.md|\.github/ISSUE_TEMPLATE/commons-.*\.yml|tests/test_commons_.*\.py)' <<<"$changed"; then
+            echo "Commons files changed; running full Commons gate."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Commons files changed; passing required gate"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Python 3.12
+        if: steps.scope.outputs.run == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
+        if: steps.scope.outputs.run == 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
@@ -43,31 +60,35 @@ jobs:
           cache-suffix: commons-pr-gate-py312
 
       - name: Install locked test dependencies
+        if: steps.scope.outputs.run == 'true'
         run: |
           python scripts/ci/locked_install.py --lock .github/ci-tools:test,claims,wrap-ts
 
-      - name: Validate reference Commons fixtures and starters
+      - name: Validate reference Commons fixtures, starters, and signed receipts
+        if: steps.scope.outputs.run == 'true'
         run: |
           python3 scripts/commons_ci_gate.py \
             --all commons/fixtures \
             --all commons/starters \
+            --verify-receipts commons/receipts \
             --resets 10 \
             --json-out commons-gate-fixtures.json
 
       - name: Validate changed Commons submissions in this PR
-        if: github.event_name == 'pull_request'
+        if: steps.scope.outputs.run == 'true' && github.event_name == 'pull_request'
         run: |
           python3 scripts/commons_ci_gate.py \
             --changed-from HEAD^1 \
             --resets 10 \
             --json-out commons-gate-pr.json
 
-      - name: Run Commons funnel tests
+      - name: Run Commons test suite
+        if: steps.scope.outputs.run == 'true'
         run: |
-          python3 -m pytest -q tests/test_commons_funnel.py
+          python3 -m pytest -q tests/test_commons_*.py
 
       - name: Upload gate report
-        if: always()
+        if: always() && steps.scope.outputs.run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: commons-pr-gate-report

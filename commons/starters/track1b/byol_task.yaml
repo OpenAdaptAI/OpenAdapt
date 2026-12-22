@@ -2,6 +2,7 @@ format: cu.byol/1.0
 id: starter-track1b-excel-expense-summary-v1
 track: "1b"
 app: microsoft-excel
+maturity: fixture_tested
 license_model: byol
 synthetic_only: true
 instruction: In Excel, update the Cloud Hosting row from 350 to 420 and recalculate the Total row to 1120.
