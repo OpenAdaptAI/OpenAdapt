@@ -4,11 +4,13 @@ Thank you for contributing to OpenAdapt! Participation in this project is govern
 
 ## Quick start (OpenAdapt Commons)
 
-Run the offline Commons CI gate in about 3 seconds using `uv` (no full monorepo or Playwright install required):
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/OpenAdaptAI/OpenAdapt?quickstart=1)
+
+Open a ready-made environment in your browser with the button above, or run the Commons CI gate on your computer. You need Git and [`uv`](https://docs.astral.sh/uv/). This sparse checkout is about 6.8 MB and leaves out the rest of the monorepo:
 
 ```bash
-git clone https://github.com/OpenAdaptAI/OpenAdapt.git
-cd OpenAdapt
+git clone --depth 1 --filter=blob:none --sparse https://github.com/OpenAdaptAI/OpenAdapt.git
+cd OpenAdapt && git sparse-checkout set commons scripts
 uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters
 ```
 
@@ -28,6 +30,14 @@ Verify the signed public receipts in `commons/receipts/` as well:
 uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters --verify-receipts commons/receipts
 ```
 
+To open a pull request, fork the repository on GitHub and use your fork's URL in the `git clone` command.
+
+More Commons guides:
+
+- [Attribution Charter](commons/CHARTER.md): the credit you get for merged work
+- [Project ideas for 2027](commons/IDEAS_2027.md): longer projects for Google Summer of Code applicants
+- [90-minute lab](commons/LAB_PACK.md): a software testing class for universities
+
 ## Task maturity tiers
 
 Every Commons task states its maturity tier explicitly:
@@ -41,6 +51,33 @@ Run the `App tested` LibreOffice Calc runner locally:
 ```bash
 uv run scripts/commons_run.py commons/fixtures/track1a_calc_app_tested
 ```
+
+## Reproduction Swaps
+
+In a swap, two contributors each run the other's merged task on their own computer. If it works, the task moves up to `Independently reproduced`, and the person who reproduced it earns a signed receipt.
+
+Both tasks must be merged and `App tested`. The gate does not let a `Fixture tested` stub move up.
+
+1. **Find a partner.** Comment on their merged pull request, or ask in [Discord](https://discord.gg/yF527cQbDG).
+2. **Run their task** from a fresh checkout of `main`, on a computer they have not used:
+
+   ```bash
+   git rev-parse HEAD
+   uv run scripts/commons_ci_gate.py --submission commons/submissions/<partner-slug>
+   ```
+
+3. **If it fails,** open an issue with the output. A failure you can explain is useful, and it can become a [Red-Team](#red-team-red-team-verifier-break-track-builders-vs-breakers) submission.
+4. **If it passes,** open a pull request that changes two lines in their `env.yaml`:
+
+   ```yaml
+   maturity: independently_reproduced
+   independent_reproductions: 1
+   ```
+
+   If the task already has reproductions, add 1 to the number. In the pull request, link the original one and include the commit from step 2, the gate output, your operating system, and the app version.
+5. **Your partner does the same** with your task.
+
+Before merging, a maintainer signs the receipt and adds it to your pull request under `commons/receipts/`. Don't sign it yourself or edit `KEYS.json`. The same person can't be both author and reproducer.
 
 ## Pick a Commons track
 
@@ -71,6 +108,7 @@ goal:
 Requirements checked by CI:
 - `fixture.py` exposes `TARGETS`, baseline `policy(obs, info)`, and `WRONG_ACTION` (or `WRONG_ACTIONS` / `plant_wrong_state(target)`).
 - `verify.py` exposes `VERIFIERS` and checks persisted state independently of agent output.
+- `verify.py` uses no mocks. The gate rejects `unittest.mock`, `MagicMock`, and `monkeypatch` in every track's verifier, including `hardened_verify.py`.
 - Passes **repeated-seed determinism** (resets the same seed twice after policy mutation and compares starting state hashes) plus **10 consecutive clean resets** and **rejects planted wrong states** (plus unmodified `s_0`).
 - Any optional `bundle/` directory passes canonical manifest, SHA-256 inventory, Ed25519 signature, and `manifest.json` `task_id` checks matching `env.yaml` `id` or folder slug.
 
@@ -139,7 +177,7 @@ uv run scripts/commons_ci_gate.py --submission commons/submissions/<slug>
 ruff check commons/submissions/<slug>
 ```
 
-If you are editing repository scripts or tests, run the Commons pytest suite too:
+If you are editing repository scripts or tests, run the Commons pytest suite too. A sparse checkout needs the full file tree first (`git sparse-checkout disable`):
 
 ```bash
 pytest -q tests/test_commons_funnel.py

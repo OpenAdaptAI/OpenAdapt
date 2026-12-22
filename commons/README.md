@@ -24,4 +24,6 @@ Every task carries an explicit maturity tier:
 - [`commons/raw/`](raw/README.md): no-code synthetic file drops (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`) compiled by `scripts/commons_compile_raw.py`.
 - [`commons/submissions/`](submissions/README.md): place new community pull requests here (`commons/submissions/<your-slug>/`).
 
+Guides: [Attribution Charter](CHARTER.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
+
 See the root [CONTRIBUTING.md](../CONTRIBUTING.md) for the 3-second local check command, track rules, and runners.

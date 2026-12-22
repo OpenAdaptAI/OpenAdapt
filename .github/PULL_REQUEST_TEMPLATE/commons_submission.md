@@ -17,6 +17,12 @@ Mark one:
 - **Target app:**
 - **Related issue (if any):** `#`
 
+### Your Planted Mistake (required)
+Answer both by hand, in your own words. One or two sentences each is enough. We do not merge a submission with either answer blank.
+
+1. Which mistake did you plant?
+2. Why would a real person or agent make it?
+
 ### Local CI Gate Output
 Paste the output of `uv run scripts/commons_ci_gate.py --submission <path>`:
 

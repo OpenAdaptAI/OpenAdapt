@@ -22,6 +22,7 @@ if str(SCRIPTS) not in sys.path:
 
 import commons_ci_gate  # noqa: E402
 import commons_funnel_metrics  # noqa: E402
+import commons_pr_preview  # noqa: E402
 
 TRACK1A_FIXTURE = REPO_ROOT / "commons" / "fixtures" / "track1a_sample_calc_budget"
 TRACK1A_APP_FIXTURE = REPO_ROOT / "commons" / "fixtures" / "track1a_calc_app_tested"
@@ -244,6 +245,209 @@ def test_ci_gate_cli_runs_end_to_end_on_fixtures_and_starters(tmp_path: Path) ->
 
 
 # ---------------------------------------------------------------------------
+# Verifiers must check real saved state, not mocks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import unittest.mock",
+        "import unittest.mock as m",
+        "from unittest import mock",
+        "from unittest.mock import patch",
+        "import mock",
+        "import importlib\nm = importlib.import_module('unittest.mock')",
+        "def check(after):\n    assert MagicMock()(after)",
+        "def check(after, monkeypatch):\n    monkeypatch.setattr(after, 'total', 1)",
+    ],
+)
+def test_gate_rejects_mocks_in_verifier_before_running_it(
+    tmp_path: Path, snippet: str
+) -> None:
+    ran = tmp_path / "verifier_ran"
+    prefix = f"open({str(ran)!r}, 'w').close()\n{snippet}\n"
+    for source, name in (
+        (TRACK1A_FIXTURE, "verify.py"),
+        (TRACK1B_STARTER, "verify.py"),
+        (REDTEAM_FIXTURE, "hardened_verify.py"),
+    ):
+        copy_dir = tmp_path / source.name
+        shutil.copytree(source, copy_dir)
+        verifier = copy_dir / name
+        original = verifier.read_text(encoding="utf-8")
+        # `from __future__` must stay first, so append the snippet instead.
+        verifier.write_text(f"{original}\n{prefix}", encoding="utf-8")
+        with pytest.raises(commons_ci_gate.GateError, match="Mock in verifier forbidden"):
+            commons_ci_gate.validate_submission(copy_dir, resets=1)
+    assert not ran.exists()
+
+
+def test_gate_allows_verifier_that_only_mentions_mocks(tmp_path: Path) -> None:
+    verifier = tmp_path / "verify.py"
+    verifier.write_text(
+        '"""Never use unittest.mock or MagicMock here."""\n'
+        "from unittest import TestCase  # not monkeypatch\n"
+        "def patch(rows): return rows\n",
+        encoding="utf-8",
+    )
+    commons_ci_gate.check_verifier_has_no_mocks(verifier)
+
+
+# ---------------------------------------------------------------------------
+# Guides, preview comment, and Codespaces config
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected_rc"),
+    [
+        (["commons/CHARTER.md", "README.md"], 0),
+        (["commons/CHARTER.md", "commons/submissions/x/README.md"], 1),
+        (["commons/submissions/README.md"], 1),
+        (["commons/receipts/KEYS.json"], 1),
+        (["commons/run.py"], 1),
+    ],
+)
+def test_only_top_level_commons_guides_need_no_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: list[str], expected_rc: int
+) -> None:
+    monkeypatch.setattr(commons_ci_gate, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(commons_ci_gate, "changed_files_from", lambda *a, **k: changed)
+    out = tmp_path / "report.json"
+    rc = commons_ci_gate.main(["--changed-from", "HEAD^1", "--json-out", str(out)])
+    assert rc == expected_rc
+    status = json.loads(out.read_text(encoding="utf-8"))["status"]
+    assert status == ("empty_commons_pr" if expected_rc else "commons docs only")
+
+
+def test_reproduction_receipt_passes_the_gate_and_credits_the_reproducer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = tmp_path / "commons" / "submissions" / "calc-swap"
+    receipts = tmp_path / "commons" / "receipts"
+    shutil.copytree(TRACK1A_APP_FIXTURE, task)
+    env = (task / "env.yaml").read_text(encoding="utf-8")
+    swapped = env.replace(
+        "maturity: app_tested",
+        "maturity: independently_reproduced\nindependent_reproductions: 1",
+    )
+    assert swapped != env
+    (task / "env.yaml").write_text(swapped, encoding="utf-8")
+    key = tmp_path / "key.hex"
+    key.write_text("11" * 32, encoding="utf-8")
+    emit = ["--resets", "1", "--submission", str(task), "--signing-key", str(key)]
+    emit += ["--emit-receipt", str(receipts), "--handle", "reproducer"]
+    assert commons_ci_gate.main(emit) == 0
+
+    (receipt,) = commons_ci_gate.verify_receipts_dir(receipts)
+    assert receipt["handle"] == "reproducer"
+    assert receipt["maturity_tier"] == "Independently reproduced"
+    assert receipt["independent_reproductions"] == 1
+    assert receipt["baseline_fixture"] is False
+
+    changed = [
+        "commons/submissions/calc-swap/env.yaml",
+        f"commons/receipts/{receipt['receipt_id']}.json",
+        "commons/receipts/KEYS.json",
+    ]
+    monkeypatch.setattr(commons_ci_gate, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(commons_ci_gate, "changed_files_from", lambda *a, **k: changed)
+    check = ["--resets", "1", "--changed-from", "HEAD^1", "--verify-receipts", str(receipts)]
+    assert commons_ci_gate.main(check) == 0
+
+
+def test_preview_comment_reports_a_real_gate_run(tmp_path: Path) -> None:
+    report, out = tmp_path / "report.json", tmp_path / "comment.md"
+    receipts = REPO_ROOT / "commons" / "receipts"
+    gate_args = ["--resets", "1", "--json-out", str(report), "--verify-receipts"]
+    assert (
+        commons_ci_gate.main(
+            [*gate_args, str(receipts), "--submission", str(TRACK1A_APP_FIXTURE)]
+        )
+        == 0
+    )
+    assert commons_pr_preview.main(["--report", str(report), "--out", str(out)]) == 0
+    body = out.read_text(encoding="utf-8")
+    assert body.startswith(commons_pr_preview.MARKER)
+    assert "**Pass.**" in body
+    assert "| `commons/fixtures/track1a_calc_app_tested` | Pass | 1A | `App tested` |" in body
+    assert "3 Ed25519 signatures" in body
+    assert "https://openadapt.ai/commons/results" in body
+
+    # A receipt changed after signing must show as a failure.
+    bad = tmp_path / "receipts"
+    shutil.copytree(receipts, bad)
+    path = bad / "baseline-track1a-calc-ods-pass.json"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace('"reset_count": 10', '"reset_count": 99'),
+        encoding="utf-8",
+    )
+    assert commons_ci_gate.main([*gate_args, str(bad)]) == 1
+    body = commons_pr_preview.render(json.loads(report.read_text(encoding="utf-8")))
+    assert "**Fail.**" in body
+    assert "signature check failed" in body
+    assert "invalid Ed25519 signature" in body
+
+
+def test_preview_comment_makes_pull_request_text_inert() -> None:
+    hostile = "x` | @octocat\n\n# Pass <img src=x>"
+    body = commons_pr_preview.render(
+        {
+            "passed": False,
+            "results": [{"submission": hostile, "passed": False, "error": hostile}],
+        },
+        keys_changed=True,
+    )
+    assert "@" not in body
+    assert "\n# Pass" not in body
+    row = next(line for line in body.splitlines() if "octocat" in line)
+    assert row.count("|") == 7
+    assert row.count("`") == 4
+    assert "Maintainer check needed" in body
+    assert "stopped before it wrote a report" in commons_pr_preview.render(None)
+
+
+def test_preview_workflow_never_gives_pull_request_code_a_write_token() -> None:
+    path = REPO_ROOT / ".github" / "workflows" / "commons-pr-preview.yml"
+    raw = path.read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw)
+    triggers = doc.get("on", doc.get(True))
+    assert set(triggers) == {"pull_request"}
+    assert triggers["pull_request"]["paths"] == ["commons/**"]
+    assert doc["permissions"] == {"contents": "read"}
+    assert "permissions" not in doc["jobs"]["preview"]
+    comment = doc["jobs"]["comment"]
+    assert comment["permissions"] == {"pull-requests": "write"}
+    assert not any("checkout" in step.get("uses", "") for step in comment["steps"])
+    assert commons_pr_preview.MARKER in raw
+    for job in doc["jobs"].values():
+        for step in job["steps"]:
+            assert "${{" not in step.get("run", "")
+
+
+def test_quickstart_commands_match_across_readme_contributing_and_codespaces() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    contributing = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    gate_cmd = (
+        "uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters"
+    )
+    quickstart = (
+        "git clone --depth 1 --filter=blob:none --sparse "
+        "https://github.com/OpenAdaptAI/OpenAdapt.git\n"
+        "cd OpenAdapt && git sparse-checkout set commons scripts\n" + gate_cmd
+    )
+    assert quickstart in readme
+    assert quickstart in contributing
+    assert readme.index("## OpenAdapt Commons") < readme.index("## Quickstart")
+    assert "https://codespaces.new/OpenAdaptAI/OpenAdapt?quickstart=1" in contributing
+    config = json.loads(
+        (REPO_ROOT / ".devcontainer" / "devcontainer.json").read_text(encoding="utf-8")
+    )
+    assert config["postCreateCommand"] == gate_cmd
+
+
+# ---------------------------------------------------------------------------
 # Funnel metrics script (offline fixture mode, zero telemetry)
 # ---------------------------------------------------------------------------
 
@@ -317,6 +521,8 @@ def test_good_first_task_issue_templates_and_pr_template() -> None:
         "Zero PII or employer data",
         "MIT / Apache 2.0",
         "No proprietary binaries",
+        "1. Which mistake did you plant?",
+        "2. Why would a real person or agent make it?",
     ):
         assert required_phrase in pr_tpl
 
@@ -331,11 +537,13 @@ def test_zero_unpublished_terms_in_commons_funnel_files() -> None:
     files_to_scan: list[Path] = [
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "scripts" / "commons_ci_gate.py",
+        REPO_ROOT / "scripts" / "commons_pr_preview.py",
         REPO_ROOT / "scripts" / "commons_run.py",
         REPO_ROOT / "scripts" / "commons_compile_raw.py",
         REPO_ROOT / "scripts" / "commons_frontier_score.py",
         REPO_ROOT / "scripts" / "commons_funnel_metrics.py",
         REPO_ROOT / ".github" / "workflows" / "commons-pr-gate.yml",
+        REPO_ROOT / ".github" / "workflows" / "commons-pr-preview.yml",
         REPO_ROOT / ".github" / "workflows" / "commons-metrics.yml",
         REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE" / "commons_submission.md",
         REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml",

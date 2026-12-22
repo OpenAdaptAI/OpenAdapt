@@ -8,6 +8,7 @@
 Runs offline with zero telemetry:
 - Track 1A (open-source app `cu.env/1.0` fixture):
   * Rejects symlinks and proprietary binaries.
+  * Rejects verifiers that use mocks or monkeypatching (also in Track 1B and Red-Team).
   * Checks task maturity tier (`Fixture tested`, `App tested`, `Independently reproduced`),
     flags trivial in-memory stubs in `Fixture tested`, and blocks them from `App tested`.
   * Verifies any optional `bundle/` (`cu/1.0` canonical manifest, SHA-256 inventory,
@@ -154,6 +155,10 @@ PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+# Names that replace real saved state with canned answers when used in a verifier.
+VERIFIER_MOCK_NAMES = frozenset({"MagicMock", "AsyncMock", "MonkeyPatch", "monkeypatch"})
+VERIFIER_MOCK_MODULES = ("unittest.mock", "mock", "pytest_mock")
+
 SUBMISSION_MARKERS = ("env.yaml", "byol_task.yaml", "redteam.yaml")
 
 # AST tokens indicating real file or app/process interaction rather than an in-memory stub.
@@ -238,6 +243,58 @@ def normalize_maturity_tier(raw: Any, *, default: str = "Fixture tested") -> str
             "fixture_tested, app_tested, independently_reproduced"
         )
     return MATURITY_MAP[key]
+
+
+def _is_mock_module(name: str) -> bool:
+    return any(name == mod or name.startswith(mod + ".") for mod in VERIFIER_MOCK_MODULES)
+
+
+def check_verifier_has_no_mocks(verifier_path: Path) -> None:
+    """Reject a verifier that uses mocks or monkeypatching instead of real saved state.
+
+    Parses the file without running it, so call this before importing the verifier.
+    """
+    if not verifier_path.is_file():
+        raise GateError(f"Missing required Python file: {verifier_path}")
+    try:
+        tree = ast.parse(verifier_path.read_text(encoding="utf-8"), filename=str(verifier_path))
+    except SyntaxError as exc:
+        raise GateError(f"Syntax error in {verifier_path.name}: {exc}") from exc
+
+    for node in ast.walk(tree):
+        found: str | None = None
+        if isinstance(node, ast.Import):
+            found = next((a.name for a in node.names if _is_mock_module(a.name)), None)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported = [node.module, *(f"{node.module}.{a.name}" for a in node.names)]
+            found = next((name for name in imported if _is_mock_module(name)), None)
+        elif isinstance(node, ast.Call):
+            # importlib.import_module("unittest.mock") and __import__("unittest.mock")
+            func = node.func
+            func_name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            if func_name in ("import_module", "__import__"):
+                found = next(
+                    (
+                        a.value
+                        for a in node.args
+                        if isinstance(a, ast.Constant)
+                        and isinstance(a.value, str)
+                        and _is_mock_module(a.value)
+                    ),
+                    None,
+                )
+        elif isinstance(node, ast.Name) and node.id in VERIFIER_MOCK_NAMES:
+            found = node.id
+        elif isinstance(node, ast.arg) and node.arg in VERIFIER_MOCK_NAMES:
+            found = node.arg
+        elif isinstance(node, ast.Attribute) and node.attr in VERIFIER_MOCK_NAMES:
+            found = node.attr
+        if found:
+            line = getattr(node, "lineno", 0)
+            raise GateError(
+                f"Mock in verifier forbidden: {verifier_path.name}:{line} uses {found!r}. "
+                "A verifier must check the state the task saved."
+            )
 
 
 def inspect_task_rigor(task_dir: Path, maturity_tier: str) -> list[str]:
@@ -633,6 +690,7 @@ def load_track_1a_env(task_dir: Path) -> tuple[Track1AEnvironment, ModuleType, d
     if "goal" not in spec:
         raise GateError("env.yaml missing goal")
 
+    check_verifier_has_no_mocks(task_dir / "verify.py")
     fixture_mod, verify_mod = _load_task_modules(task_dir)
     targets = getattr(fixture_mod, "TARGETS", None)
     verifiers = getattr(verify_mod, "VERIFIERS", None)
@@ -844,6 +902,7 @@ def validate_track_1a(submission_dir: Path, *, resets: int = 10) -> dict[str, An
 
     env, fixture_mod, spec = load_track_1a_env(submission_dir)
     maturity_tier = normalize_maturity_tier(spec.get("maturity"))
+    repro_count = 0
     if maturity_tier == "Independently reproduced":
         repro_count = spec.get("independent_reproductions", 0)
         if type(repro_count) is not int or repro_count < 1:
@@ -874,6 +933,7 @@ def validate_track_1a(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         "passed": True,
         "outcome_kind": "pass",
         "resets_passed": resets,
+        "independent_reproductions": repro_count,
         "determinism_checked_seeds": determinism_seeds,
         "wrong_state_rejected": True,
         "wrong_states_checked": wrong_count,
@@ -967,6 +1027,7 @@ def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         if not isinstance(rec.get("events"), list) or not rec["events"]:
             raise GateError("Layer T recording must include at least one scrubbed event")
 
+    check_verifier_has_no_mocks(submission_dir / "verify.py")
     verify_mod = _load_python_module(submission_dir / "verify.py")
     verifiers = getattr(verify_mod, "VERIFIERS", None)
     if not isinstance(verifiers, dict) or spec["verifier"] not in verifiers:
@@ -1075,6 +1136,7 @@ def validate_red_team(submission_dir: Path, *, resets: int = 10) -> dict[str, An
     target_env, target_fixture_mod, target_spec = load_track_1a_env(target_dir)
     verifier_name = target_spec["verifier"]
 
+    check_verifier_has_no_mocks(submission_dir / "hardened_verify.py")
     attack_mod = _load_python_module(submission_dir / "attack.py")
     hardened_mod = _load_python_module(submission_dir / "hardened_verify.py")
     regression_mod = _load_python_module(submission_dir / "regression_test.py")
@@ -1564,6 +1626,12 @@ def discover_changed_submissions(
     return sorted(candidates), commons_changed
 
 
+def is_commons_doc(rel: str) -> bool:
+    """True for a guide directly under commons/, such as commons/README.md."""
+    path = Path(rel)
+    return len(path.parts) == 2 and path.parts[0] == "commons" and path.suffix == ".md"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="commons_ci_gate.py",
@@ -1673,6 +1741,7 @@ def main(argv: list[str] | None = None) -> int:
 
     failures = 0
     receipts_verified: list[str] = []
+    receipts_error: str | None = None
     if args.verify_receipts is not None:
         try:
             verified = verify_receipts_dir(args.verify_receipts)
@@ -1683,11 +1752,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as exc:
             failures += 1
+            receipts_error = str(exc)
             print(f"FAIL [receipts] {args.verify_receipts}: {exc}", file=sys.stderr)
 
     # Handle --changed-from when no valid submissions were discovered.
     if args.changed_from and not targets:
-        if commons_changed or declared_commons_pr:
+        # A change to the guides directly under commons/ needs no submission.
+        docs_only = bool(commons_changed) and all(is_commons_doc(rel) for rel in commons_changed)
+        if (commons_changed and not docs_only) or declared_commons_pr:
             err_msg = (
                 "PR touches commons/ (or declares a Commons PR) but contains zero valid "
                 "submissions (expected env.yaml, byol_task.yaml, or redteam.yaml under "
@@ -1700,6 +1772,7 @@ def main(argv: list[str] | None = None) -> int:
                 "failed": 1,
                 "commons_files_changed": commons_changed,
                 "receipts_verified": receipts_verified,
+                "receipts_error": receipts_error,
                 "error": err_msg,
                 "results": [],
             }
@@ -1710,15 +1783,16 @@ def main(argv: list[str] | None = None) -> int:
 
         summary = {
             "passed": failures == 0,
-            "status": "no commons changes",
+            "status": "commons docs only" if docs_only else "no commons changes",
             "checked": 0,
             "failed": failures,
             "receipts_verified": receipts_verified,
+            "receipts_error": receipts_error,
             "results": [],
         }
         if args.json_out:
             args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        print("OK: no commons changes")
+        print(f"OK: {summary['status']}")
         return 0 if failures == 0 else 1
 
     if not targets:
@@ -1728,6 +1802,7 @@ def main(argv: list[str] | None = None) -> int:
             "checked": 0,
             "failed": failures,
             "receipts_verified": receipts_verified,
+            "receipts_error": receipts_error,
             "results": [],
         }
         if args.json_out:
@@ -1766,6 +1841,8 @@ def main(argv: list[str] | None = None) -> int:
                     private_key=signing_key,
                     handle=args.handle,
                     source_pr_url=args.source_pr_url,
+                    # Work in commons/submissions/ is from the community, not a baseline.
+                    baseline_fixture=sub.resolve().parent.name != "submissions",
                 )
                 emitted_receipts.append(str(receipt_path))
         except Exception as exc:
@@ -1784,6 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
         "checked": len(results),
         "failed": failures,
         "receipts_verified": receipts_verified,
+        "receipts_error": receipts_error,
         "emitted_receipts": emitted_receipts,
         "results": results,
     }
