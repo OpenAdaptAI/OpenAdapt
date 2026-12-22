@@ -3,7 +3,34 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
+
+META_KEY = "__meta__"
+LAYOUT_FLAGS = ("duplicate_keys", "extra_sheets", "extra_columns", "malformed_rows")
+
+# One SUM over one range in column C, as ODF `[.C2:.C4]` or plain `C2:C4`. Spaces are allowed
+# only between tokens, and `$` only before a column or row.
+SUM_FORMULA = re.compile(
+    r"\s*(?:of:)?\s*=\s*SUM\s*\(\s*(?:"
+    r"\[\s*\.\$?C\$?([1-9][0-9]*)\s*:\s*\.\$?C\$?([1-9][0-9]*)\s*\]"
+    r"|\$?C\$?([1-9][0-9]*)\s*:\s*\$?C\$?([1-9][0-9]*)"
+    r")\s*\)\s*",
+    re.IGNORECASE,
+)
+
+
+def _is_full_column_sum(formula: Any, row_numbers: list[int]) -> bool:
+    """Return True only for one SUM over exactly the amount cells in `row_numbers`."""
+    if not row_numbers:
+        return False
+    first, last = min(row_numbers), max(row_numbers)
+    if sorted(row_numbers) != list(range(first, last + 1)):
+        return False
+    match = SUM_FORMULA.fullmatch(str(formula or ""))
+    if match is None:
+        return False
+    return [int(row) for row in match.groups() if row] == [first, last]
 
 
 def exact_ods_reconcile(
@@ -13,6 +40,14 @@ def exact_ods_reconcile(
 ) -> tuple[str, float | None]:
     if before is None or after is None:
         return "reconciliation_required", None
+
+    # Reject content that the row mapping cannot represent, such as a second row with the
+    # same item name, another sheet, or a filled cell beyond column C.
+    meta = after.get(META_KEY) or {}
+    if any(meta.get(flag) for flag in LAYOUT_FLAGS):
+        return "wrong_effect", 0.0
+    before = {key: vals for key, vals in before.items() if key != META_KEY}
+    after = {key: vals for key, vals in after.items() if key != META_KEY}
 
     target_item = str(goal["target_item"])
     target_category = str(goal["target_category"])
@@ -49,8 +84,12 @@ def exact_ods_reconcile(
         return "wrong_effect", 0.0
 
     if goal.get("require_sum_formula", True):
-        formula = str(after["Total"].get("formula") or "")
-        if "SUM(" not in formula.upper():
+        # Without reader metadata, rows are numbered in order below the header row.
+        positions = meta.get("row_numbers") or {
+            key: number for number, key in enumerate(after, start=2)
+        }
+        amount_rows = [positions[key] for key in after if key != "Total"]
+        if not _is_full_column_sum(after["Total"].get("formula"), amount_rows):
             return "wrong_effect", 0.0
 
     expected_total = round(

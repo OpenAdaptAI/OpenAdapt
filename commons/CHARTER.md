@@ -1,31 +1,31 @@
 # OpenAdapt Commons v1.0 Attribution Charter
 
-This charter says what credit you get for work merged into OpenAdapt Commons. The rules are the same for students, professionals, and maintainers.
+Work merged into OpenAdapt Commons earns public credit. The same rules apply to students, professionals, and maintainers.
 
 ## What counts
 
 A **merged receipt** is a signed JSON file in [`commons/receipts/`](receipts/) for a task, verifier, or verifier break that passed review and CI and was merged. Before merging, a maintainer adds the receipt to your pull request, signed with an Ed25519 key listed in [`KEYS.json`](receipts/KEYS.json). It records your GitHub handle, the task, the pull request, and the commit.
 
-A **metamorphic verifier suite** changes a valid output in ways that should not matter, such as row order or number format, and checks that the verifier still accepts it. It also checks that planted mistakes still fail. [Issue #3009](https://github.com/OpenAdaptAI/OpenAdapt/issues/3009) defines one.
+A **metamorphic verifier suite** changes a valid output in ways that should not affect the result, such as row order or number format, and confirms that the verifier still accepts it. It also confirms that the verifier still rejects planted mistakes. [Issue #3009](https://github.com/OpenAdaptAI/OpenAdapt/issues/3009) defines one.
 
-## What you get
+## Credit
 
 | Merged work | Credit |
 | --- | --- |
 | 1 receipt | Your handle on the [public results page](https://openadapt.ai/commons/results), linked to your pull request, and your name in the contributor list of the next dataset release and its DOI record |
 | 3 or more receipts, **or** 1 metamorphic verifier suite and 2 tasks | All of the above, a Founding Cohort badge, and an invitation to co-author the community dataset report |
 
-The community dataset report is a standalone report about the Commons tasks and how they were checked.
-
 ## Co-authorship
 
-The invitation is an offer, not an automatic listing. To be named as an author, you must also:
+The community dataset report describes the merged Commons tasks, their verifiers, and how those verifiers were tested.
 
-1. Help write or revise the report, or check its data.
+Meeting the threshold above earns an invitation, not automatic authorship. To be named as an author, you must also:
+
+1. Help write or revise the report, or verify its data.
 2. Read and approve the final version.
 3. Agree to answer questions about the part you contributed.
 
-If you decline, we thank you by name in the acknowledgments unless you ask us not to.
+If you decline, we name you in the acknowledgments unless you ask us not to.
 
 ## Rules
 

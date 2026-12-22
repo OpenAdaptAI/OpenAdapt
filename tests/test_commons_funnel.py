@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
@@ -563,21 +567,220 @@ def test_zero_unpublished_terms_in_commons_funnel_files() -> None:
     assert hits == [], f"Forbidden terms found in: {hits}"
 
 
-def test_exact_ods_reconcile_rejects_extra_padding_row() -> None:
-    """Adding an extra row to pad the sheet total must fail verification."""
-    import importlib.util
+# ---------------------------------------------------------------------------
+# App tested Calc verifier: known false passes stay closed
+# ---------------------------------------------------------------------------
 
-    mod_path = (
-        REPO_ROOT
-        / "commons"
-        / "fixtures"
-        / "track1a_calc_app_tested"
-        / "verify.py"
-    )
-    spec = importlib.util.spec_from_file_location("calc_ods_verify", mod_path)
+ODS_GOAL = {
+    "target_item": "Cloud Storage",
+    "target_category": "Operations",
+    "target_amount": 450.0,
+}
+
+
+def _load_ods_module(name: str) -> ModuleType:
+    path = TRACK1A_APP_FIXTURE / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"calc_ods_{name}", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def _ods_rows(*, solved: bool, formula: str = "of:=SUM([.C2:.C4])") -> list[dict[str, Any]]:
+    storage = ("Operations", 450.0) if solved else ("Unassigned", 300.0)
+    return [
+        {"item": "Office Supplies", "category": "Operations", "amount": 150.0},
+        {"item": "Bandwidth", "category": "Infrastructure", "amount": 220.0},
+        {"item": "Cloud Storage", "category": storage[0], "amount": storage[1]},
+        {
+            "item": "Total",
+            "category": "Summary",
+            "amount": 370.0 + storage[1],
+            "formula": formula,
+        },
+    ]
+
+
+def _ods_state(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        row["item"]: {
+            "category": row["category"],
+            "amount": row["amount"],
+            "formula": row.get("formula"),
+        }
+        for row in rows
+    }
+
+
+def _verify_saved_ods(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[dict[str, Any]],
+    *edits: tuple[str, str],
+) -> tuple[str, float | None]:
+    """Save `rows`, apply (old, new) edits to content.xml, reopen the file, and verify it."""
+    monkeypatch.setenv("COMMONS_DISABLE_SOFFICE", "1")
+    fixture = _load_ods_module("fixture")
+    before_path, after_path = tmp_path / "before.ods", tmp_path / "after.ods"
+    fixture.write_ods_workbook(before_path, _ods_rows(solved=False))
+    content = fixture._render_content_xml(rows)
+    for old, new in edits:
+        assert content.count(old) == 1, old
+        content = content.replace(old, new)
+    with zipfile.ZipFile(after_path, "w") as zf:
+        zf.writestr("content.xml", content)
+    before = fixture.reopen_ods_in_second_process(before_path)
+    after = fixture.reopen_ods_in_second_process(after_path)
+    assert before is not None and after is not None
+    return _load_ods_module("verify").exact_ods_reconcile(before, after, ODS_GOAL)
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "of:=SUM([.C2:.C4])",
+        "=SUM([.C2:.C4])",
+        "=SUM(C2:C4)",
+        " of:= sum( [.C2 : .C4] ) ",
+        "=SUM($C$2:$C$4)",
+    ],
+)
+def test_exact_ods_reconcile_accepts_genuine_sum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, formula: str
+) -> None:
+    before, rows = _ods_rows(solved=False), _ods_rows(solved=True, formula=formula)
+    verify = _load_ods_module("verify").exact_ods_reconcile
+    assert verify(_ods_state(before), _ods_state(rows), ODS_GOAL) == ("verified", 1.0)
+    assert _verify_saved_ods(tmp_path, monkeypatch, rows) == ("verified", 1.0)
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "",
+        "=SUM(0)+820",
+        "=SUM(C2:C3)+450",
+        "=IF(TRUE();820;SUM(C2:C4))",
+        "of:=SUM([.C2:.C3])+450",
+        "of:=IF(TRUE();820;SUM([.C2:.C4]))",
+        "=SUM(C2:C4)+0",
+        "=SUM(C2:C4;0)",
+        "=SUM(C2:C3)",
+        "=SUM(C2:C5)",
+        "=SUM(B2:B4)",
+        "=SUM([$Sheet2.C2:.C4])",
+        "=S$UM(C2:C4)",
+        "=SU M(C2:C4)",
+        "=SUM(C2:C 4)",
+        "=SUM([.C2:C4])",
+        "820",
+    ],
+)
+def test_exact_ods_reconcile_rejects_spoofed_sum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, formula: str
+) -> None:
+    before, rows = _ods_rows(solved=False), _ods_rows(solved=True, formula=formula)
+    verify = _load_ods_module("verify").exact_ods_reconcile
+    assert verify(_ods_state(before), _ods_state(rows), ODS_GOAL) == ("wrong_effect", 0.0)
+    assert _verify_saved_ods(tmp_path, monkeypatch, rows) == ("wrong_effect", 0.0)
+
+
+@pytest.mark.parametrize("item", ["Padding", "Cloud Storage"])
+@pytest.mark.parametrize("position", [0, 3, 4])
+def test_exact_ods_reconcile_rejects_added_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item: str, position: int
+) -> None:
+    """An added row fails, including one that hides behind an existing item name."""
+    rows = _ods_rows(solved=True)
+    rows.insert(position, {"item": item, "category": "Operations", "amount": 450.0})
+    assert _verify_saved_ods(tmp_path, monkeypatch, rows) == ("wrong_effect", 0.0)
+
+
+STORAGE_CELL = "<text:p>Cloud Storage</text:p>"
+STORAGE_AMOUNT = "<text:p>450.00</text:p></table:table-cell>"
+STRING_CELL = '<table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell>'
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        pytest.param(STORAGE_AMOUNT, STORAGE_AMOUNT + STRING_CELL, id="column-d"),
+        pytest.param(
+            STORAGE_AMOUNT,
+            STORAGE_AMOUNT
+            + '<table:table-cell office:value-type="string" office:string-value="x"/>',
+            id="column-d-without-text",
+        ),
+        pytest.param(
+            STORAGE_AMOUNT,
+            STORAGE_AMOUNT
+            + '<table:table-cell office:value-type="boolean" office:boolean-value="true"/>',
+            id="column-d-boolean",
+        ),
+        pytest.param(
+            STORAGE_AMOUNT,
+            STORAGE_AMOUNT
+            + '<table:table-cell table:number-columns-repeated="5"/>'
+            + STRING_CELL,
+            id="column-i-after-empty-run",
+        ),
+        pytest.param(
+            "</table:table>",
+            '</table:table><table:table table:name="Sheet2"/>',
+            id="sheet2",
+        ),
+        pytest.param(
+            "</table:table>",
+            f"<table:table-row>{STRING_CELL}</table:table-row></table:table>",
+            id="partial-row",
+        ),
+        pytest.param(
+            '<table:table-row><table:table-cell office:value-type="string">' + STORAGE_CELL,
+            '<table:table-row table:number-rows-repeated="2">'
+            '<table:table-cell office:value-type="string">' + STORAGE_CELL,
+            id="repeated-row",
+        ),
+    ],
+)
+def test_exact_ods_reconcile_rejects_extra_sheet_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old: str, new: str
+) -> None:
+    rows = _ods_rows(solved=True)
+    result = _verify_saved_ods(tmp_path, monkeypatch, rows, (old, new))
+    assert result == ("wrong_effect", 0.0)
+
+
+def test_exact_ods_reconcile_accepts_the_empty_padding_calc_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = '<table:table-cell table:number-columns-repeated="16381"/>'
+    result = _verify_saved_ods(
+        tmp_path,
+        monkeypatch,
+        _ods_rows(solved=True),
+        (STORAGE_AMOUNT, STORAGE_AMOUNT + empty),
+        (
+            "</table:table>",
+            f'<table:table-row table:number-rows-repeated="1048571">{empty}'
+            "</table:table-row></table:table>",
+        ),
+    )
+    assert result == ("verified", 1.0)
+
+
+@pytest.mark.parametrize("flag", ["duplicate_keys", "extra_sheets", "extra_columns"])
+def test_exact_ods_reconcile_rejects_reader_flags(flag: str) -> None:
+    after = _ods_state(_ods_rows(solved=True))
+    after["__meta__"] = {flag: ["Cloud Storage"]}
+    verify = _load_ods_module("verify").exact_ods_reconcile
+    before = _ods_state(_ods_rows(solved=False))
+    assert verify(before, after, ODS_GOAL) == ("wrong_effect", 0.0)
+
+
+def test_exact_ods_reconcile_rejects_extra_padding_row() -> None:
+    """Adding an extra row to pad the sheet total must fail verification."""
+    mod = _load_ods_module("verify")
 
     before = {
         "Software": {"category": "Ops", "amount": 100.0},

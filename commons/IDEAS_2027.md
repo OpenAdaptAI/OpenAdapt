@@ -1,6 +1,8 @@
 # Google Summer of Code 2027: project ideas
 
-These are project ideas for contributors who want to apply to work on OpenAdapt through Google Summer of Code (GSoC) 2027. Google chooses the participating organizations each year. Check the [GSoC site](https://summerofcode.withgoogle.com/) for the current list before you apply. You can work on any of these ideas without GSoC.
+**Status:** OpenAdapt is preparing to apply to Google Summer of Code (GSoC) 2027 and has not been accepted.
+
+Google chooses the participating organizations each year. Check the [GSoC site](https://summerofcode.withgoogle.com/) for the current list before you apply. You can work on any of these projects without GSoC.
 
 ## Before you apply
 
@@ -12,7 +14,7 @@ In your proposal, link the merged pull request, name the project, list what you 
 
 ### 1. Task packs for LibreOffice, GIMP, and Inkscape
 
-Build a set of `App tested` tasks. Each one opens a synthetic file in the real app, saves it, reopens it in a second process, and checks the result.
+Build a set of `App tested` tasks. Each one opens a synthetic file in the real app, saves it, reopens it in a second process, and verifies the result.
 
 - **Deliver:** 10 tasks across at least two apps, each with three planted mistakes.
 - **Skills:** Python, one of the three apps, file formats such as ODS, PNG, or SVG.
@@ -30,7 +32,7 @@ Write verifiers for business records such as invoices and purchase orders. Each 
 
 ### 3. Metamorphic verifier suite
 
-Write reusable checks that change a valid output in ways that should not matter, then confirm the verifier still accepts it. Cover row order, number formats, currencies, and different starting values.
+Write reusable tests that change a valid output in ways that should not affect the result, then confirm that the verifier still accepts it. Cover row order, number formats, currencies, and different starting values.
 
 - **Deliver:** a small library that any Track 1A task can use, applied to every task already in `commons/`.
 - **Skills:** Python, property-based testing.
@@ -39,7 +41,7 @@ Write reusable checks that change a valid output in ways that should not matter,
 
 ### 4. `seal-view` tooling
 
-`seal-view` turns the signed record of a run into one HTML page that works offline. Make that page easier to read and add a way to compare two runs. The code is in [`openadapt/seal_view/`](../openadapt/seal_view/).
+`seal-view` turns the signed record of a run into one HTML page that works offline. Improve the page layout and add a way to compare two runs. The code is in [`openadapt/seal_view/`](../openadapt/seal_view/).
 
 - **Deliver:** a side-by-side view of two runs, keyboard and screen reader support, and tests that a changed record is shown as invalid.
 - **Skills:** Python, HTML, JavaScript, accessibility.
@@ -48,7 +50,7 @@ Write reusable checks that change a valid output in ways that should not matter,
 
 ### 5. No-code spec compiler
 
-`scripts/commons_compile_raw.py` turns a plain-English spec and example files into a runnable task. Its offline mode reads CSV and JSON. Extend it to more file types and give authors clearer errors.
+`scripts/commons_compile_raw.py` turns a plain-English spec and example files into a runnable task. Its offline mode reads CSV and JSON. Add support for spreadsheet files and improve the error messages.
 
 - **Deliver:** offline support for ODS and XLSX, error messages that name the line to fix, and five compiled example packs.
 - **Skills:** Python, parsing, technical writing.

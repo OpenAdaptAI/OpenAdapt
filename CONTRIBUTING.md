@@ -34,9 +34,9 @@ To open a pull request, fork the repository on GitHub and use your fork's URL in
 
 More Commons guides:
 
-- [Attribution Charter](commons/CHARTER.md): the credit you get for merged work
-- [Project ideas for 2027](commons/IDEAS_2027.md): longer projects for Google Summer of Code applicants
-- [90-minute lab](commons/LAB_PACK.md): a software testing class for universities
+- [Attribution Charter](commons/CHARTER.md): how merged work earns credit
+- [Project ideas for 2027](commons/IDEAS_2027.md): longer projects, including for people who plan to apply to Google Summer of Code
+- [90-minute lab](commons/LAB_PACK.md): a verifier-testing exercise for university classes
 
 ## Task maturity tiers
 

@@ -1,6 +1,6 @@
-# 90-minute lab: test the checker
+# 90-minute lab: test the verifier
 
-Students write a program that checks a saved budget, then try to fool another pair's checker. The lab teaches metamorphic testing: change a valid answer in a way that should not matter, and confirm the checker still accepts it. It is based on [issue #3009](https://github.com/OpenAdaptAI/OpenAdapt/issues/3009).
+Students improve a verifier, a program that checks a saved budget, and then try to fool another pair's verifier. The lab teaches metamorphic testing: change a valid answer in a way that should not affect the result, and confirm that the verifier still accepts it. It is based on [issue #3009](https://github.com/OpenAdaptAI/OpenAdapt/issues/3009).
 
 **Students need:** basic Python, Git, [uv](https://docs.astral.sh/uv/), and a GitHub account. They work in pairs. All data is synthetic, and the checks run offline.
 
@@ -16,9 +16,9 @@ Students write a program that checks a saved budget, then try to fool another pa
 | Minutes | Activity |
 | --- | --- |
 | 0–10 | Set up and run the checks |
-| 10–20 | Discuss: what should a checker ignore, and what must it catch? |
-| 20–50 | Part 1: improve your checker |
-| 50–75 | Part 2: swap and break another pair's checker |
+| 10–20 | Discuss: what should a verifier ignore, and what must it catch? |
+| 20–50 | Part 1: improve your verifier |
+| 50–75 | Part 2: swap and break another pair's verifier |
 | 75–90 | Show the best breaks and choose the top three |
 
 ## Setup
@@ -35,9 +35,9 @@ uv run scripts/commons_ci_gate.py --submission commons/submissions/pair-a
 
 The last command should print `PASS`. In `env.yaml`, change `id` to `pair-a-budget-v1`.
 
-## Part 1: improve your checker
+## Part 1: improve your verifier
 
-The checker is `verify.py`. The task is `fixture.py`: set Cloud Storage to 450 and update the total.
+The verifier is `verify.py`. The task is `fixture.py`: set Cloud Storage to 450 and update the total.
 
 Save this as `commons/submissions/pair-a/metamorphic_check.py`:
 
@@ -48,9 +48,9 @@ import runpy
 from pathlib import Path
 
 HERE = Path(__file__).parent
-checker = runpy.run_path(str(HERE / "verify.py"))
-verify = checker["VERIFIERS"]["exact_budget_reconcile"]
-parse_cents = checker["parse_cents"]
+verifier = runpy.run_path(str(HERE / "verify.py"))
+verify = verifier["VERIFIERS"]["exact_budget_reconcile"]
+parse_cents = verifier["parse_cents"]
 GOAL = {
     "target_item": "Cloud Storage",
     "target_category": "Operations",
@@ -115,19 +115,19 @@ It fails with `KeyError: 'parse_cents'`. Your job:
 3. Add one more change that should not matter and one more mistake that should fail.
 4. Run the `commons_ci_gate.py` command from Setup again. It should still pass.
 
-Mocks are not allowed in `verify.py`. The gate rejects them because a checker must look at the saved result.
+Mocks are not allowed in `verify.py`. The gate rejects them because a verifier must look at the saved result.
 
 Push your work:
 
 ```bash
 git add commons/submissions/pair-a
-git commit -m "Add pair-a checker"
+git commit -m "Add pair-a verifier"
 git push -u origin pair-a
 ```
 
 ## Part 2: swap and break
 
-Get another pair's checker, and copy the sample break:
+Get another pair's verifier, and copy the sample break:
 
 ```bash
 git fetch origin pair-b
@@ -140,8 +140,8 @@ If each pair has its own fork, replace `origin` with the URL of the other pair's
 In `commons/submissions/pair-a-breaks-b/`:
 
 1. In `redteam.yaml`, set `target_task` to `commons/submissions/pair-b`, and change `id` and `description`.
-2. In `attack.py`, delete the `UNHARDENED_VERIFIER` function. The gate then attacks pair B's real checker instead of the sample one.
-3. In `attack.py`, change `build_attack_state` to return a wrong result that you think pair B's checker will accept.
+2. In `attack.py`, delete the `UNHARDENED_VERIFIER` function. The gate then attacks pair B's real verifier instead of the sample one.
+3. In `attack.py`, change `build_attack_state` to return a wrong result that you think pair B's verifier will accept.
 4. Run the gate:
 
 ```bash
@@ -150,9 +150,9 @@ uv run scripts/commons_ci_gate.py --submission commons/submissions/pair-a-breaks
 
 | The gate says | Meaning |
 | --- | --- |
-| `did not fool the unhardened verifier` | Pair B's checker caught it. Try another idea. |
-| `Hardened verifier failed to reject` | You broke the checker. Now fix `hardened_verify.py`. |
-| `PASS` | You broke the checker and fixed it. |
+| `did not fool the unhardened verifier` | Pair B's verifier caught it. Try another idea. |
+| `Hardened verifier failed to reject` | You broke the verifier. Now fix `hardened_verify.py`. |
+| `PASS` | You broke the verifier and fixed it. |
 
 Ideas to try: add an extra row, change the category of the total row, or add a field that nobody checks.
 
@@ -164,7 +164,7 @@ A break must be a mistake that a person or program could make. Write one sentenc
 | --- | --- |
 | 3 | `metamorphic_check.py` passes on all 10 seeds |
 | 2 | Your own extra change and extra mistake |
-| 3 | A break of another pair's checker, or a record of three attempts it caught |
+| 3 | A break of another pair's verifier, or a record of three attempts it caught |
 | 2 | A clear explanation of why your planted mistake could really happen |
 
 ## After class (instructor)
