@@ -45,44 +45,91 @@ with zipfile.ZipFile(ods_path, "r") as zf:
     content = zf.read("content.xml")
 
 root = ET.fromstring(content)
-table = root.find(f".//{{{TABLE_NS}}}table")
-if table is None:
+sheets = root.findall(
+    f"{{{OFFICE_NS}}}body/{{{OFFICE_NS}}}spreadsheet/{{{TABLE_NS}}}table"
+)
+if not sheets:
     raise SystemExit(2)
 
-rows = []
-for row_el in table.findall(f"{{{TABLE_NS}}}table-row"):
-    entries = []
-    for item_el in row_el.findall(f"{{{TABLE_NS}}}table-cell"):
-        val_type = item_el.attrib.get(f"{{{OFFICE_NS}}}value-type", "string")
-        num_val = item_el.attrib.get(f"{{{OFFICE_NS}}}value")
-        formula = item_el.attrib.get(f"{{{TABLE_NS}}}formula")
-        p_el = item_el.find(f"{{{TEXT_NS}}}p")
-        text_val = p_el.text if p_el is not None and p_el.text is not None else ""
-        entries.append(
-            {
-                "value_type": val_type,
-                "value": float(num_val) if num_val is not None else text_val,
-                "text": text_val,
-                "formula": formula,
-            }
-        )
-    if entries:
-        rows.append(entries)
+CELL_TAGS = {f"{{{TABLE_NS}}}table-cell", f"{{{TABLE_NS}}}covered-table-cell"}
 
+
+def parse_cell(item_el):
+    num_val = item_el.attrib.get(f"{{{OFFICE_NS}}}value")
+    text_val = "\n".join(
+        "".join(p_el.itertext()) for p_el in item_el.findall(f"{{{TEXT_NS}}}p")
+    )
+    return {
+        "value": num_val if num_val is not None else text_val,
+        "text": text_val,
+        "formula": item_el.attrib.get(f"{{{TABLE_NS}}}formula"),
+        # Padding cells carry only style and repeat attributes.
+        "filled": len(item_el) > 0
+        or f"{{{TABLE_NS}}}formula" in item_el.attrib
+        or any(key.startswith(f"{{{OFFICE_NS}}}") for key in item_el.attrib),
+    }
+
+
+# Calc stores runs of identical cells and rows once with a repeat count, and pads saved
+# sheets with very long empty runs. Track positions by count instead of expanding them.
 result = {}
-for row in rows[1:]:
-    if len(row) < 3:
+row_numbers = {}
+duplicate_keys = []
+extra_columns = []
+malformed_rows = []
+next_row = 1
+for row_el in sheets[0].iter(f"{{{TABLE_NS}}}table-row"):
+    row_number = next_row
+    row_repeat = int(row_el.attrib.get(f"{{{TABLE_NS}}}number-rows-repeated", "1"))
+    next_row += row_repeat
+
+    row = []
+    column = 0
+    has_extra = False
+    for item_el in row_el:
+        if item_el.tag not in CELL_TAGS:
+            continue
+        repeat = int(item_el.attrib.get(f"{{{TABLE_NS}}}number-columns-repeated", "1"))
+        entry = parse_cell(item_el)
+        row.extend([entry] * min(repeat, max(0, 3 - column)))
+        column += repeat
+        if column > 3 and entry["filled"]:
+            has_extra = True
+    if has_extra:
+        extra_columns.append(row_number)
+    if row_number == 1 or not any(entry["filled"] for entry in row):
+        # Repeated header text is data below the header.
+        if row_number == 1 and row_repeat > 1 and any(entry["filled"] for entry in row):
+            malformed_rows.append(2)
         continue
+
     name = str(row[0]["text"])
-    category = str(row[1]["text"])
-    amount = round(float(row[2]["value"]), 2)
+    try:
+        amount = round(float(row[2]["value"]), 2)
+    except (IndexError, ValueError):
+        malformed_rows.append(row_number)
+        continue
+    if name in result or name == "__meta__" or row_repeat > 1:
+        duplicate_keys.append(name)
+        continue
     result[name] = {
-        "category": category,
+        "category": str(row[1]["text"]),
         "amount": amount,
         "formula": row[2]["formula"],
     }
+    row_numbers[name] = row_number
 
-print(json.dumps(result, sort_keys=True))
+result["__meta__"] = {
+    "duplicate_keys": duplicate_keys,
+    "extra_sheets": [
+        sheet.attrib.get(f"{{{TABLE_NS}}}name", "") for sheet in sheets[1:]
+    ],
+    "extra_columns": extra_columns,
+    "malformed_rows": malformed_rows,
+    "row_numbers": row_numbers,
+}
+
+print(json.dumps(result))
 """
 
 
@@ -188,7 +235,12 @@ def _soffice_reconvert(soffice_bin: str, src_ods: Path, out_dir: Path, profile_d
 
 
 def reopen_ods_in_second_process(ods_path: Path) -> dict[str, dict[str, Any]] | None:
-    """Reopen a saved .ods workbook in a second independent process and read its rows."""
+    """Reopen a saved .ods workbook in a second independent process and read its rows.
+
+    Rows are keyed by item name. The extra `__meta__` entry reports anything that mapping
+    cannot show: duplicate row keys, extra sheets, rows with content beyond column C,
+    malformed rows, and the sheet row number of each item.
+    """
     if not ods_path.is_file():
         return None
     target_path = ods_path
@@ -255,6 +307,7 @@ class CalcOdsWorkbookTarget:
         state = self.read()
         if state is None:
             return None, True, {}
+        state.pop("__meta__", None)  # Reader metadata, not a sheet row.
 
         item = str(action["item"])
         if item in state:
