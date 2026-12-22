@@ -32,7 +32,7 @@ jobs:
 
       - name: Compute metrics.json from GitHub PR data
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 scripts/commons_funnel_metrics.py \
