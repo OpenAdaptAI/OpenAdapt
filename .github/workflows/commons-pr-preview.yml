@@ -1,0 +1,116 @@
+name: Commons PR Preview
+
+# Runs the pull request's own Python, so this uses `pull_request`, never
+# `pull_request_target`. The job that runs that code has a read-only token. A
+# separate job that runs no repository code posts the comment.
+# The required pass/fail check is commons-pr-gate.yml; this one only reports.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "commons/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commons-pr-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    name: Build Commons preview
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: .github/ci-tools/uv.lock
+          cache-suffix: commons-pr-gate-py312
+
+      - name: Install locked test dependencies
+        run: |
+          python scripts/ci/locked_install.py --lock .github/ci-tools:test,claims,wrap-ts
+
+      - name: Run the gate and check receipt signatures
+        run: |
+          set -euo pipefail
+          python3 scripts/commons_ci_gate.py \
+            --changed-from HEAD^1 \
+            --verify-receipts commons/receipts \
+            --resets 10 \
+            --json-out commons-preview.json \
+            || echo "::warning::The Commons gate failed. The preview shows why."
+
+      - name: Write the preview
+        run: |
+          set -euo pipefail
+          args=()
+          if ! git diff --quiet HEAD^1 HEAD -- commons/receipts/KEYS.json; then
+            args+=(--keys-changed)
+          fi
+          python3 scripts/commons_pr_preview.py \
+            --report commons-preview.json --out comment.md "${args[@]}"
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: commons-pr-preview
+          path: comment.md
+          retention-days: 7
+
+  comment:
+    name: Post Commons preview
+    needs: preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download the preview
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: commons-pr-preview
+
+      - name: Post or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "::notice::$1 The preview is in this run's summary."
+            exit 0
+          }
+          # GitHub gives pull requests from forks a read-only token.
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            skip "This pull request comes from a fork, so no comment was posted."
+          fi
+          existing="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- openadapt-commons-pr-preview -->"))) | .id')" \
+            || skip "Could not read the comments."
+          existing="${existing%%$'\n'*}"
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$existing" \
+              -F body=@comment.md --silent || skip "Could not update the comment."
+          else
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" \
+              -F body=@comment.md --silent || skip "Could not post the comment."
+          fi

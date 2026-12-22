@@ -18,6 +18,17 @@
 
 OpenAdapt wraps browser and desktop agents with before-click verification, post-write read-back, an on-disk write-ahead log, deterministic compiled replay, and a receipt for each write that records how it was checked.
 
+## OpenAdapt Commons
+
+Build a small computer-use task with a checker, or break someone else's checker. The checks run offline.
+Pick a [`good first issue`](https://github.com/OpenAdaptAI/OpenAdapt/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), read about the [Commons](https://openadapt.ai/commons), or see the [signed results](https://openadapt.ai/commons/results). This sparse checkout is about 6.8 MB:
+
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/OpenAdaptAI/OpenAdapt.git
+cd OpenAdapt && git sparse-checkout set commons scripts
+uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters
+```
+
 ## Quickstart
 
 ### Install
