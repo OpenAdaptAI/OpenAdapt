@@ -1,0 +1,6 @@
+{
+  "notification.title": "OpenAdapt 需要您做出决定",
+  "notification.body.zero": "请打开 OpenAdapt 查看。",
+  "notification.body.one": "此电脑上有 {count} 项待处理决定。请打开 OpenAdapt 查看。",
+  "notification.body.other": "此电脑上有 {count} 项待处理决定。请打开 OpenAdapt 查看。"
+}

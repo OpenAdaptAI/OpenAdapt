@@ -11,6 +11,7 @@
 
 mod commands;
 mod ffmpeg;
+mod i18n;
 mod pairing;
 mod sidecar;
 mod tray;
@@ -107,6 +108,7 @@ fn main() {
             commands::ensure_control_overlay_capture_excluded,
             commands::set_control_overlay_layout,
             tray::set_shadow_tray_status,
+            commands::set_tray_locale,
             ffmpeg::ffmpeg_status,
             ffmpeg::retry_ffmpeg_provisioning,
             // typed convenience commands (forward to the sidecar)

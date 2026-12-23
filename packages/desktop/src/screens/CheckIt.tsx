@@ -17,6 +17,8 @@
 // record, how it confirms the save. The full contract stays reachable under
 // "Advanced: exact checks".
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useT } from "../i18n/context";
+import { getActiveLocale, t as coreT } from "../i18n/core";
 import { CMD, EVT, engineInvoke, engineTry, onEngineEvent } from "../lib/engine";
 import {
   TIER_CHOICES,
@@ -67,42 +69,45 @@ function StepBadge({
   index: number;
   passed: boolean;
 }) {
+  const { t } = useT();
   if (state === "done") {
     return (
-      <span className={`check-badge done${passed ? " passed" : ""}`} aria-label="Done">
+      <span className={`check-badge done${passed ? " passed" : ""}`} aria-label={t("check_it.badge.done")}>
         <Icon name="check" />
       </span>
     );
   }
   if (state === "missing") {
     return (
-      <span className="check-badge missing" aria-label="Needs an answer">
+      <span className="check-badge missing" aria-label={t("check_it.badge.missing")}>
         <Icon name="attention" />
       </span>
     );
   }
   if (state === "not_needed") {
     return (
-      <span className="check-badge skip" aria-label="Not needed">
+      <span className="check-badge skip" aria-label={t("check_it.badge.not_needed")}>
         <Icon name="minus" />
       </span>
     );
   }
   return (
-    <span className="check-badge todo" aria-label="To do">
+    <span className="check-badge todo" aria-label={t("check_it.badge.todo")}>
       {index}
     </span>
   );
 }
 
-function stateWord(state: StepState, doneWord = "Confirmed"): string {
+function stateWord(state: StepState, doneWord?: string): string {
+  const locale = getActiveLocale();
+  const tr = (key: string) => coreT(key, undefined, { locale });
   return state === "done"
-    ? doneWord
+    ? (doneWord ?? tr("check_it.state.confirmed"))
     : state === "missing"
-      ? "Needs an answer"
+      ? tr("check_it.badge.missing")
       : state === "not_needed"
-        ? "Not needed"
-        : "To confirm";
+        ? tr("check_it.badge.not_needed")
+        : tr("check_it.state.to_confirm");
 }
 
 function CheckSection({
@@ -110,6 +115,7 @@ function CheckSection({
   title,
   state,
   doneWord,
+  isPassed = false,
   fold = true,
   children,
 }: {
@@ -117,13 +123,14 @@ function CheckSection({
   title: string;
   state: StepState;
   doneWord?: string;
+  isPassed?: boolean;
   /** A finished part folds to its title unless it still holds the next action. */
   fold?: boolean;
   children: React.ReactNode;
 }) {
   // Green marks a check that ran and passed (the practice run, the drills).
   // A part a person confirmed or approved stays ink.
-  const passed = doneWord === "Passed";
+  const passed = isPassed || doneWord === "Passed";
   return (
     <section
       className={`check-step ${state}${passed ? " passed" : ""}`}
@@ -156,11 +163,14 @@ function CheckSection({
 }
 
 function targetSummary(target: ExecutionTarget | null): string {
-  if (!target) return "Not set";
-  const label = TARGETS[target.backend]?.label ?? target.backend;
+  const locale = getActiveLocale();
+  if (!target) return coreT("run_it.target_not_set", undefined, { locale });
+  const label = coreT(`target.backend.${target.backend}.label`, undefined, { locale }) || TARGETS[target.backend]?.label || target.backend;
   const where = target.url || target.macos_app || target.linux_app || target.rdp_host || target.rdp_window || "";
   const summary = where ? `${label}: ${where}` : label;
-  return attachedBrowser(target) ? `${summary}, in your signed-in browser` : summary;
+  return attachedBrowser(target)
+    ? coreT("check_it.in_signed_in_browser", { summary }, { locale })
+    : summary;
 }
 
 /** Runs attach to the person's signed-in browser instead of opening a new one. */
@@ -209,6 +219,7 @@ function EffectQuestion({
   busy: boolean;
   onSave: (answer: EffectAnswer) => void;
 }) {
+  const { t } = useT();
   const [answer, setAnswer] = useState<EffectAnswer>({
     kind: "field_equals",
     matchParam: inputs[0]?.name ?? "",
@@ -224,13 +235,9 @@ function EffectQuestion({
     (answer.kind === "record_written" || (answer.field.trim() && answer.valueParam));
   return (
     <div className="question effect-question">
-      <p>
-        OpenAdapt didn't see where this save lands in your system. Answer these
-        so it can read the record back. Ask your IT team if you're not sure of a
-        name; they connect OpenAdapt to the records once.
-      </p>
+      <p>{t("check_it.effect.intro")}</p>
       <fieldset className="plain-choices">
-        <legend>What does this step save?</legend>
+        <legend>{t("check_it.effect.what_saves")}</legend>
         <label>
           <input
             type="radio"
@@ -238,7 +245,7 @@ function EffectQuestion({
             checked={answer.kind === "field_equals"}
             onChange={() => set({ kind: "field_equals" })}
           />
-          It changes a field on an existing record
+          {t("check_it.effect.changes_field")}
         </label>
         <label>
           <input
@@ -247,11 +254,11 @@ function EffectQuestion({
             checked={answer.kind === "record_written"}
             onChange={() => set({ kind: "record_written" })}
           />
-          It adds a new entry to a record
+          {t("check_it.effect.adds_entry")}
         </label>
       </fieldset>
       <div className="single-form">
-        <Field label="Which value identifies the record?" htmlFor={`${idPrefix}-match-param`}>
+        <Field label={t("check_it.effect.id_param")} htmlFor={`${idPrefix}-match-param`}>
           <select
             id={`${idPrefix}-match-param`}
             className="input"
@@ -266,8 +273,8 @@ function EffectQuestion({
           </select>
         </Field>
         <Field
-          label="What is that ID called in your system's records?"
-          hint="The field or column name, for example member_id."
+          label={t("check_it.effect.id_field")}
+          hint={t("check_it.effect.id_field_hint")}
           htmlFor={`${idPrefix}-match-field`}
         >
           <input
@@ -278,7 +285,11 @@ function EffectQuestion({
           />
         </Field>
         <Field
-          label={answer.kind === "field_equals" ? "Which field gets the new value?" : "Which field holds the entry? (optional)"}
+          label={
+            answer.kind === "field_equals"
+              ? t("check_it.effect.field_new")
+              : t("check_it.effect.field_entry")
+          }
           htmlFor={`${idPrefix}-field`}
         >
           <input
@@ -288,14 +299,16 @@ function EffectQuestion({
             onChange={(event) => set({ field: event.target.value })}
           />
         </Field>
-        <Field label="Which value goes there?" htmlFor={`${idPrefix}-value-param`}>
+        <Field label={t("check_it.effect.value_param")} htmlFor={`${idPrefix}-value-param`}>
           <select
             id={`${idPrefix}-value-param`}
             className="input"
             value={answer.valueParam}
             onChange={(event) => set({ valueParam: event.target.value })}
           >
-            {answer.kind === "record_written" && <option value="">Not needed</option>}
+            {answer.kind === "record_written" && (
+              <option value="">{t("check_it.badge.not_needed")}</option>
+            )}
             {inputs.map((input) => (
               <option key={input.name} value={input.name}>
                 {sentenceCase(humanizeInput(input.name))}
@@ -305,7 +318,7 @@ function EffectQuestion({
         </Field>
       </div>
       <fieldset className="plain-choices">
-        <legend>How should OpenAdapt read the record back?</legend>
+        <legend>{t("check_it.effect.how_read_back")}</legend>
         {TIER_CHOICES.map((choice) => (
           <label key={choice.tier}>
             <input
@@ -322,7 +335,7 @@ function EffectQuestion({
         ))}
       </fieldset>
       <Button size="sm" variant="primary" disabled={busy || !ready} onClick={() => onSave(answer)}>
-        Save how it confirms the save
+        {t("check_it.effect.save_button")}
       </Button>
     </div>
   );
@@ -436,6 +449,7 @@ export function CheckIt({
   /** Approving creates a sealed version with a new id. */
   onReplaced?: (workflowId: string) => void;
 }) {
+  const { t } = useT();
   const idPrefix = useId();
   // The version Check it works on. It seals the workflow before the practice
   // item, so the cases, the approval and the runs all bind the one sealed
@@ -1013,7 +1027,7 @@ export function CheckIt({
   // recording, folded, and changeable.
   const testSettings = plan ? (
     <details className="technical">
-      <summary>Change the test values or where it runs</summary>
+      <summary>{t("check_it.change_test_values")}</summary>
       <div className="technical-body">
         {inputs.length > 0 && (
           <div className="single-form">
@@ -1021,7 +1035,7 @@ export function CheckIt({
               <Field
                 key={input.name}
                 label={sentenceCase(humanizeInput(input.name))}
-                hint={input.example != null ? "From your recording" : undefined}
+                hint={input.example != null ? t("check_it.from_recording") : undefined}
                 htmlFor={`${idPrefix}-value-${input.name}`}
               >
                 <input
@@ -1045,8 +1059,8 @@ export function CheckIt({
           />
         )}
         <Field
-          label="Deployment settings file (for IT)"
-          hint="Optional. A local YAML or JSON file with record-check and policy settings. It replaces the record check Check it learned."
+          label={t("run_it.deployment_label")}
+          hint={t("check_it.deployment_hint")}
           htmlFor={`${idPrefix}-config`}
         >
           <input
@@ -1086,35 +1100,39 @@ export function CheckIt({
   const checksPassed = practicePassed && plan?.drillsState === "done";
   const q2State: StepState = checksPassed ? "done" : "todo";
   const answeredBy = (answer?: { by: "person" | "agent" }) =>
-    answer ? (answer.by === "agent" ? "Your agent answered yes." : "You answered yes.") : "";
+    answer
+      ? answer.by === "agent"
+        ? t("check_it.agent_answered_yes")
+        : t("check_it.you_answered_yes")
+      : "";
 
   return (
     <div className="content simple">
       <PageHead
-        title={name ? `Check it: ${name}` : "Check it"}
+        title={name ? t("check_it.title_named", { name }) : t("check_it.title_default")}
         sub={
           learned && !manual
-            ? "OpenAdapt set this up from your recording. It asks you three things."
-            : "OpenAdapt filled this in from your recording. Confirm each part. It won't guess anything you leave unconfirmed."
+            ? t("check_it.sub_guided")
+            : t("check_it.sub_manual")
         }
         action={
           <Button size="sm" onClick={() => onExactChecks(activeId.current)}>
-            Advanced: exact checks
+            {t("check_it.advanced_exact")}
           </Button>
         }
       />
 
       {loadError && (
-        <Callout tone="warn" title="Desktop couldn't read this workflow's checks">
+        <Callout tone="warn" title={t("check_it.load_error_title")}>
           {loadError}
           <div className="callout-actions">
             <Button size="sm" onClick={() => void load()}>
-              Try again
+              {t("common.try_again")}
             </Button>
           </div>
         </Callout>
       )}
-      {busy === "loading" && !plan && <p className="simple-sub">Reading your recording…</p>}
+      {busy === "loading" && !plan && <p className="simple-sub">{t("check_it.reading_recording")}</p>}
 
       {issue && (
         <div className="notice warn" role="alert">
@@ -1131,8 +1149,8 @@ export function CheckIt({
       )}
 
       {plan && agentAnswered && !approved && (
-        <Callout tone="info" title="Your agent answered for you">
-          Check its answers below before you approve. Only you can approve.
+        <Callout tone="info" title={t("check_it.agent_callout_title")}>
+          {t("check_it.agent_callout_body")}
         </Callout>
       )}
 
@@ -1141,9 +1159,9 @@ export function CheckIt({
           {guided && learned ? (
             <CheckSection
               index={1}
-              title="Is this the right record check?"
+              title={t("check_it.q1_title")}
               state={firstThreeDone ? "done" : "todo"}
-              doneWord="Yes"
+              doneWord={t("ui.judgment.yes")}
             >
               <LearnedCheck
                 learned={learned}
@@ -1160,17 +1178,17 @@ export function CheckIt({
                     disabled={busy !== null}
                     onClick={() => void acceptRecordCheck()}
                   >
-                    {busy === "confirm" ? "Saving…" : "Yes, use this check"}
+                    {busy === "confirm" ? t("teach.saving") : t("check_it.yes_use_check")}
                   </Button>
                   <Button variant="ghost" disabled={busy !== null} onClick={() => setManual(true)}>
-                    Change
+                    {t("check_it.change_button")}
                   </Button>
                 </div>
               )}
             </CheckSection>
           ) : (
             <>
-              <CheckSection index={1} title="What it changes" state={foundState(plan.changes)}>
+              <CheckSection index={1} title={t("check_it.part1_title")} state={foundState(plan.changes)}>
                 {plan.writes.length === 0 && plan.unproven.length === 0 ? (
                   <p>
                     This workflow only reads. None of its steps saves anything, so there's
@@ -1226,7 +1244,7 @@ export function CheckIt({
 
               <CheckSection
                 index={2}
-                title="How it makes sure it's the right record"
+                title={t("check_it.part2_title")}
                 state={foundState(plan.rightRecord)}
               >
                 {plan.writes.length === 0 && plan.unproven.length > 0 && (
@@ -1266,7 +1284,7 @@ export function CheckIt({
 
               <CheckSection
                 index={3}
-                title="How it confirms the save"
+                title={t("check_it.part3_title")}
                 state={foundState(plan.recordCheck)}
               >
                 {plan.writes.length === 0 && plan.unproven.length > 0 && (
@@ -1312,7 +1330,7 @@ export function CheckIt({
                       disabled={busy !== null}
                       onClick={() => void confirmFound()}
                     >
-                      {busy === "confirm" ? "Saving…" : "These look right"}
+                      {busy === "confirm" ? t("teach.saving") : t("check_it.looks_right")}
                     </Button>
                   </div>
                 )}
@@ -1376,9 +1394,10 @@ export function CheckIt({
 
           <CheckSection
             index={guided ? 2 : 4}
-            title="Which values change per item?"
+            title={t("check_it.values_title")}
             state={q2State}
-            doneWord="Passed"
+            doneWord={t("check_it.passed")}
+            isPassed
           >
             {valueRows.length > 0 ? (
               <>
@@ -1420,16 +1439,11 @@ export function CheckIt({
               <p>This workflow takes no values: every item is the same.</p>
             )}
             <div className="check-dry-run">
-              <h3>Check without saving</h3>
-              <p className="simple-sub">
-                Open the prefilled screen first. This check observes it and refuses
-                every application input. A step that needs typing, clicking or
-                navigation stops the check. Web checks use your already-open,
-                signed-in browser.
-              </p>
+              <h3>{t("check_it.dry_run.title")}</h3>
+              <p className="simple-sub">{t("check_it.dry_run.sub")}</p>
               <Button disabled={busy !== null || !valuesReady || !target}
                 onClick={() => void checkWithoutSaving()}>
-                {busy === "dry_run" ? "Checking without saving…" : "Check without saving"}
+                {busy === "dry_run" ? t("check_it.dry_run.busy") : t("check_it.dry_run.title")}
               </Button>
               {dryRunCurrent && dryRunNote && <p role="status" className="result-line">{dryRunNote}</p>}
               {dryRunCurrent && dryRun?.dry_run?.checks.some((check) => check.passed) && (
@@ -1499,23 +1513,23 @@ export function CheckIt({
                     onClick={() => void practiceWithValues()}
                   >
                     {busy === "practice"
-                      ? "Running the practice item…"
+                      ? t("check_it.practice.running")
                       : busy === "drills"
-                        ? "Running the drills…"
-                        : "Yes, practice once with these test values"}
+                        ? t("check_it.drills.running")
+                        : t("check_it.practice.button")}
                   </Button>
                 ) : (
                   <Button disabled={busy !== null} onClick={() => void runDrills()}>
                     {busy === "drills"
-                      ? "Running the drills…"
+                      ? t("check_it.drills.running")
                       : attachedBrowser(target)
-                        ? "Run the next drill"
-                        : "Run the drills"}
+                        ? t("check_it.drills.next")
+                        : t("check_it.drills.run")}
                   </Button>
                 )}
                 {!firstThreeDone && (
                   <span className="simple-sub">
-                    {guided ? "Answer the first question first." : "Confirm the first three parts first."}
+                    {guided ? t("check_it.answer_first") : t("check_it.confirm_first_three")}
                   </span>
                 )}
               </div>
@@ -1524,63 +1538,54 @@ export function CheckIt({
 
           <CheckSection
             index={guided ? 3 : 5}
-            title="Approve?"
-            doneWord="Approved"
+            title={t("check_it.approve.title")}
+            doneWord={t("check_it.approve.done")}
             state={approved ? "done" : "todo"}
             fold={false}
           >
             {approved ? (
               <div className="approved">
                 <Status tone="ok" icon="check">
-                  Approved and locked
+                  {t("check_it.approve.status_locked")}
                 </Status>
-                <p>
-                  This version is checked, approved, and encrypted on this
-                  computer. It&rsquo;s ready to run on real items, and it stops
-                  to ask you only when something doesn&rsquo;t match.
-                </p>
+                <p>{t("check_it.approve.locked_body")}</p>
                 <Button variant="primary" onClick={() => onRun(approvedId ?? activeId.current)}>
-                  Run it
+                  {t("run_it.title_default")}
                 </Button>
               </div>
             ) : (
               <>
-                <p>
-                  You approve a workflow once. After that it runs on its own and
-                  stops to ask a person only when something doesn&rsquo;t match.
-                  Approving locks this version, so any change is checked again.
-                  OpenAdapt lets you approve only when every check above has
-                  passed.
-                </p>
+                <p>{t("check_it.approve.intro")}</p>
                 {checksPassed && (
                   <details className="technical">
-                    <summary>What you&rsquo;re approving</summary>
+                    <summary>{t("check_it.approve.what_approving")}</summary>
                     <ul className="technical-body">
                       {learned && (
                         <li>
-                          Record check: {learned.read}, as learned from your recording.{" "}
+                          {t("check_it.approve.record_check_line", { read: learned.read })}{" "}
                           {answeredBy(setup?.answers.record_check)}
                         </li>
                       )}
                       {setup && setup.values.length > 0 && (
                         <li>
-                          Changes per item:{" "}
-                          {setup.values
-                            .filter((item) => item.changes)
-                            .map((item) => humanizeInput(item.name))
-                            .join(", ") || "nothing"}
-                          .{" "}
-                          {setup.answers.values?.by === "agent" ? "Your agent answered." : ""}
+                          {t("check_it.approve.changes_line", {
+                            items:
+                              setup.values
+                                .filter((item) => item.changes)
+                                .map((item) => humanizeInput(item.name))
+                                .join(", ") || t("check_it.approve.nothing"),
+                          })}{" "}
+                          {setup.answers.values?.by === "agent" ? t("check_it.approve.agent_answered") : ""}
                         </li>
                       )}
-                      <li>Practice item: passed.</li>
-                      <li>Safety drills: all {plan.drills.length} passed.</li>
+                      <li>{t("check_it.approve.practice_passed")}</li>
+                      <li>{t("check_it.approve.drills_passed", { count: plan.drills.length })}</li>
                     </ul>
                   </details>
                 )}
                 {plan.blockers.length > 0 && (
                   <TechnicalDetails>
-                    <p>Still open in the exact checks:</p>
+                    <p>{t("check_it.approve.still_open")}</p>
                     <ul className="technical-text">
                       {plan.blockers.slice(0, 8).map((blocker) => (
                         <li key={blocker}>{blocker}</li>
@@ -1594,7 +1599,7 @@ export function CheckIt({
                     disabled={busy !== null || !checksPassed}
                     onClick={() => void approve()}
                   >
-                    {busy === "approve" ? "Approving…" : "Approve this workflow"}
+                    {busy === "approve" ? t("check_it.approve.approving") : t("check_it.approve.button")}
                   </Button>
                 </div>
               </>
@@ -1602,12 +1607,7 @@ export function CheckIt({
           </CheckSection>
         </div>
       )}
-      {plan && (
-        <p className="fine-print">
-          OpenAdapt records when this version was approved. The full record of
-          each check, test run, and approval is under Advanced: exact checks.
-        </p>
-      )}
+      {plan && <p className="fine-print">{t("check_it.fine_print")}</p>}
     </div>
   );
 }

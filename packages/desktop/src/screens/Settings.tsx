@@ -1,6 +1,8 @@
 // Settings — deployment lane, hosted host, auth, usage stats, and updates.
 // The lane is the PHI-boundary routing control (spec §1.3/§3e).
 import { useEffect, useState } from "react";
+import { useLocale, useT } from "../i18n/context";
+import { localeNativeLabel, type LocalePreference } from "../i18n/core";
 import {
   CMD,
   EVT,
@@ -51,6 +53,8 @@ export function Settings({
   onConnectCloud: () => void;
   onSignedOut: () => void;
 }) {
+  const { t } = useT();
+  const { preference, systemLocale, setLocale } = useLocale();
   const [cfg, setCfg] = useState<Cfg>({
     host: "https://app.openadapt.ai",
     deployment_lane: "cloud",
@@ -91,7 +95,7 @@ export function Settings({
         params,
       );
       if (!result.ok) {
-        setPrivacyError(result.error || "The setting was refused.");
+        setPrivacyError(result.error || t("settings.error.refused"));
         return;
       }
       setPrivacy(result);
@@ -99,7 +103,7 @@ export function Settings({
         setRelease(await engineTry<UpdateStatus | null>(CMD.GET_UPDATE_STATUS, {}, null));
       }
     } catch (error) {
-      setPrivacyError(`The setting was not saved: ${String(error)}`);
+      setPrivacyError(t("settings.error.not_saved", { error: String(error) }));
     }
   }
 
@@ -133,7 +137,7 @@ export function Settings({
         { key, value },
       );
       if (!result.ok) {
-        setConfigError(result.error || "The setting was refused.");
+        setConfigError(result.error || t("settings.error.refused"));
         setCfg(await engineTry<Cfg>(CMD.GET_CONFIG, {}, cfg));
         return;
       }
@@ -142,30 +146,28 @@ export function Settings({
         [key]: key === "host" && result.host ? result.host : value,
       }));
     } catch (error) {
-      setConfigError(`The setting was not saved: ${String(error)}`);
+      setConfigError(t("settings.error.not_saved", { error: String(error) }));
       setCfg(await engineTry<Cfg>(CMD.GET_CONFIG, {}, cfg));
     }
   }
 
   async function checkUpdate() {
-    setUpdateMsg("Checking for updates…");
+    setUpdateMsg(t("settings.updates.checking"));
     try {
       const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
       setUpdateMsg(
         update
-          ? `Update ${update.version} available. Downloading…`
-          : "You're on the latest version.",
+          ? t("settings.updates.downloading", { version: update.version })
+          : t("settings.updates.latest"),
       );
       if (update) {
         await update.downloadAndInstall();
-        setUpdateMsg(`Installed ${update.version}. Restart to apply.`);
+        setUpdateMsg(t("settings.updates.installed", { version: update.version }));
       }
     } catch (e) {
       console.warn("update check failed", e);
-      setUpdateMsg(
-        "OpenAdapt couldn't check for updates. Try again later, or get the latest version from the releases page.",
-      );
+      setUpdateMsg(t("settings.updates.failed"));
     }
   }
 
@@ -175,9 +177,7 @@ export function Settings({
       await saveOverlayPresentation(next);
       setIncludeOverlay(next);
     } catch {
-      setOverlayError(
-        "OpenAdapt could not save the presentation-export preference. Raw capture remains overlay-free, and the previous export setting was kept.",
-      );
+      setOverlayError(t("settings.overlay.error_body"));
     }
   }
 
@@ -185,21 +185,41 @@ export function Settings({
     <div className="content simple">
       <div className="simple-head">
         <div>
-          <h1>Settings</h1>
-          <p className="simple-sub">
-            Your account, where your data stays, and how OpenAdapt works on
-            this computer.
-          </p>
+          <h1>{t("settings.title")}</h1>
+          <p className="simple-sub">{t("settings.sub")}</p>
         </div>
       </div>
 
       <Card>
         <CardHead
-          title="Account"
+          title={t("settings.language.title")}
+          sub={t("settings.language.sub")}
+        />
+        <Field label={t("settings.language.label")}>
+          <SegControl<LocalePreference>
+            value={preference}
+            onChange={(v) => void setLocale(v)}
+            options={[
+              {
+                value: "auto",
+                label: t("settings.language.auto", {
+                  resolved: localeNativeLabel(systemLocale),
+                }),
+              },
+              { value: "en", label: t("settings.language.en") },
+              { value: "zh-CN", label: t("settings.language.zh_CN") },
+            ]}
+          />
+        </Field>
+      </Card>
+
+      <Card>
+        <CardHead
+          title={t("settings.account.title")}
           sub={
             auth.authenticated
-              ? "Connected to OpenAdapt Cloud."
-              : "Local only. OpenAdapt works on this computer without an account."
+              ? t("settings.account.connected")
+              : t("settings.account.local_only")
           }
         />
         <div className="row">
@@ -211,7 +231,7 @@ export function Settings({
               variant="ghost"
               onClick={() => openExternal(`${cfg.host}/dashboard`)}
             >
-              Open Cloud dashboard
+              {t("settings.account.open_dashboard")}
             </Button>
           )}
           {auth.authenticated ? (
@@ -222,18 +242,18 @@ export function Settings({
                 onSignedOut();
               }}
             >
-              Sign out
+              {t("settings.account.sign_out")}
             </Button>
           ) : (
             <Button variant="primary" onClick={onConnectCloud}>
-              Connect to OpenAdapt Cloud
+              {t("settings.account.connect")}
             </Button>
           )}
         </div>
         <details className="technical">
-          <summary>Cloud address (for IT)</summary>
+          <summary>{t("settings.account.cloud_address")}</summary>
           <div className="technical-body">
-            <Field label="Host">
+            <Field label={t("settings.account.host")}>
               <input
                 className="input"
                 value={cfg.host}
@@ -246,7 +266,7 @@ export function Settings({
           </div>
         </details>
         {configError && (
-          <Callout tone="warn" title="That setting didn't change">
+          <Callout tone="warn" title={t("settings.error.unchanged_title")}>
             {configError}
           </Callout>
         )}
@@ -254,25 +274,22 @@ export function Settings({
 
       <Card>
         <CardHead
-          title="Where your data stays"
-          sub="Choose where recordings and workflows live, and whether they can leave this computer."
+          title={t("settings.data.title")}
+          sub={t("settings.data.sub")}
         />
-        <Field label="Data location">
+        <Field label={t("settings.data.location")}>
           <SegControl<DeploymentLane>
             value={cfg.deployment_lane}
             onChange={(v) => save("deployment_lane", v)}
             options={[
-              { value: "cloud", label: "OpenAdapt Cloud (no PHI)" },
-              { value: "byoc", label: "Your own environment (PHI allowed)" },
+              { value: "cloud", label: t("settings.data.lane_cloud") },
+              { value: "byoc", label: t("settings.data.lane_byoc") },
             ]}
           />
         </Field>
         {cfg.deployment_lane === "byoc" && (
-          <Callout tone="info" title="Protected data stays in your environment">
-            OpenAdapt doesn't upload recordings, workflows, or fixes. When a stopped
-            run is reported, only a short note about it, with no PHI, goes to
-            your dashboard. Backup, sync, and security software on this
-            computer can still copy its files.
+          <Callout tone="info" title={t("settings.data.byoc_title")}>
+            {t("settings.data.byoc_body")}
           </Callout>
         )}
       </Card>
@@ -290,8 +307,8 @@ export function Settings({
 
       <Card>
         <CardHead
-          title="On-screen controls"
-          sub="A small status panel stays on top while OpenAdapt records or runs. It never shows screenshots, typed values, or record details."
+          title={t("settings.overlay.title")}
+          sub={t("settings.overlay.sub")}
         />
         <label className="check-row">
           <input
@@ -302,16 +319,14 @@ export function Settings({
             }
           />
           <span>
-            Include the OpenAdapt overlay in presentation exports
+            {t("settings.overlay.include_label")}
             <span className="hint" style={{ display: "block" }}>
-              Raw recordings and evidence always exclude it. Turn this on to
-              add the status and exact retained target timeline to a separate
-              presentation export.
+              {t("settings.overlay.include_hint")}
             </span>
           </span>
         </label>
         {overlayError && (
-          <Callout tone="warn" title="Overlay export preference unchanged">
+          <Callout tone="warn" title={t("settings.overlay.error_title")}>
             {overlayError}
           </Callout>
         )}
@@ -319,8 +334,8 @@ export function Settings({
 
       <Card>
         <CardHead
-          title="Usage stats"
-          sub="Anonymous counts of which features are used and whether they work. No screen content, keystrokes, file paths, or task text."
+          title={t("settings.usage.title")}
+          sub={t("settings.usage.sub")}
         />
         <label className="check-row">
           <input
@@ -332,16 +347,16 @@ export function Settings({
             }
           />
           <span>
-            Share anonymous usage stats
+            {t("settings.usage.share_label")}
             <span className="hint" style={{ display: "block" }}>
               {privacy?.usage_stats_managed_by_env
-                ? "Set on this computer by DO_NOT_TRACK, OPENADAPT_TELEMETRY=0, or OPENADAPT_TELEMETRY_ENABLED."
-                : "Each event carries a random install id, the app version, and the operating system. Nothing is sent while this is off."}
+                ? t("settings.usage.env_hint")
+                : t("settings.usage.default_hint")}
             </span>
           </span>
         </label>
         {privacyError && (
-          <Callout tone="warn" title="That setting didn't change">
+          <Callout tone="warn" title={t("settings.error.unchanged_title")}>
             {privacyError}
           </Callout>
         )}
@@ -349,22 +364,22 @@ export function Settings({
 
       <Card>
         <CardHead
-          title="Version and updates"
+          title={t("settings.updates.title")}
           sub={
             canUpdate
-              ? "Check for a new version and install it from here."
-              : "Automatic updates stay off until signed releases ship. Each new release has to be installed by hand."
+              ? t("settings.updates.sub_can_update")
+              : t("settings.updates.sub_manual")
           }
         />
         <div className="row">
           {canUpdate ? (
             <Button variant="ghost" onClick={checkUpdate}>
-              Check for updates
+              {t("settings.updates.check_button")}
             </Button>
           ) : null}
           {canUpdate === false ? (
             <Button variant="ghost" onClick={() => void openExternal(RELEASES_URL)}>
-              Open the releases page
+              {t("settings.updates.releases_button")}
             </Button>
           ) : null}
           {updateMsg && <span className="page-sub">{updateMsg}</span>}
@@ -379,11 +394,11 @@ export function Settings({
             }
           />
           <span>
-            Check for new versions once a day
+            {t("settings.updates.daily_label")}
             <span className="hint" style={{ display: "block" }}>
               {privacy?.update_check_managed_by_env
-                ? "Turned off on this computer by OPENADAPT_UPDATE_CHECK."
-                : "An anonymous request to GitHub's release list. It sends no install id or account."}
+                ? t("settings.updates.daily_env_hint")
+                : t("settings.updates.daily_default_hint")}
             </span>
           </span>
         </label>
@@ -391,14 +406,17 @@ export function Settings({
           <div className="row">
             <span className="page-sub">
               {release.available && release.latest_version
-                ? `OpenAdapt ${release.latest_version} is available. You have ${release.current_version}.`
+                ? t("settings.updates.available_msg", {
+                    latest: release.latest_version,
+                    current: release.current_version,
+                  })
                 : release.checked_at
-                  ? `You have ${release.current_version}, the latest version.`
-                  : `You have ${release.current_version}.`}
+                  ? t("settings.updates.up_to_date_msg", { current: release.current_version })
+                  : t("settings.updates.current_msg", { current: release.current_version })}
             </span>
             {release.available ? (
               <Button variant="primary" size="sm" onClick={() => void openExternal(release.url)}>
-                Download {release.latest_version}
+                {t("settings.updates.download_version", { version: release.latest_version })}
               </Button>
             ) : (
               <Button
@@ -407,7 +425,7 @@ export function Settings({
                 disabled={checkingRelease}
                 onClick={() => void checkReleaseNow()}
               >
-                {checkingRelease ? "Checking…" : "Check now"}
+                {checkingRelease ? t("settings.updates.checking_short") : t("settings.updates.check_now")}
               </Button>
             )}
           </div>
@@ -444,6 +462,7 @@ function GroundingModelCard({
   signedIn: boolean;
   onConnectCloud: () => void;
 }) {
+  const { t } = useT();
   const gm = policy?.grounding_model ?? null;
   const isAdmin = Boolean(policy?.is_admin);
   const enabled = Boolean(gm?.enabled);
@@ -456,65 +475,60 @@ function GroundingModelCard({
   return (
     <Card>
       <CardHead
-        title="How OpenAdapt finds buttons and fields"
-        sub="It works on this computer by default. An AI model is used only as a last resort, and only if your admin turns it on."
+        title={t("settings.grounding.title")}
+        sub={t("settings.grounding.sub")}
       />
 
       <details className="technical">
-        <summary>Technical details</summary>
+        <summary>{t("common.technical_details")}</summary>
         <div className="technical-body">
-          <p className="technical-text">
-            Targets are located with a local ladder (structural and OCR) that
-            makes no outbound calls. The grounding-model rung is consulted only
-            when the local rungs can't locate a target on a surface with no
-            usable text. Turning the rung on doesn't by itself send pixels off
-            this computer; model-grounding egress is a separate opt-in. In PHI
-            mode, egress is allowed only to attested allowlisted endpoints, and
-            public aggregators are blocked unless a signed BAA is attested.
-          </p>
+          <p className="technical-text">{t("settings.grounding.tech_body")}</p>
         </div>
       </details>
 
       {policy === null ? (
         <p className="page-sub" style={{ marginTop: "var(--space-3)" }}>
-          Desktop can't read this setting from the local engine right now.
+          {t("settings.grounding.engine_unreadable")}
         </p>
       ) : noOrgPolicy ? (
         <>
-          <Field label="AI model">
-            <Pill tone="ok">Off (local only)</Pill>
+          <Field label={t("settings.grounding.ai_model")}>
+            <Pill tone="ok">{t("settings.grounding.off_local")}</Pill>
           </Field>
           <p className="page-sub">
             {localOnly
-              ? "No OpenAdapt Cloud workspace is connected, so the model stays off and OpenAdapt finds buttons and fields on this computer only. Connect a workspace to use your organization's setting."
-              : "OpenAdapt Cloud can't be reached and there's no saved copy of your organization's setting, so the model stays off for now."}
+              ? t("settings.grounding.no_workspace")
+              : t("settings.grounding.cloud_unreachable")}
           </p>
         </>
       ) : gm === null ? (
         <p className="page-sub" style={{ marginTop: "var(--space-3)" }}>
-          Your organization manages this setting in OpenAdapt Cloud. Sign in
-          and open the dashboard to see or change it.
+          {t("settings.grounding.org_managed")}
         </p>
       ) : (
         <>
-          <Field label="AI model">
-            <Pill tone={enabled ? "warn" : "ok"}>{enabled ? "On" : "Off (local only)"}</Pill>
+          <Field label={t("settings.grounding.ai_model")}>
+            <Pill tone={enabled ? "warn" : "ok"}>
+              {enabled ? t("settings.grounding.on") : t("settings.grounding.off_local")}
+            </Pill>
           </Field>
           {enabled && (
             <>
-              <ReadRow label="Provider" value={gm!.provider} />
+              <ReadRow label={t("settings.grounding.provider")} value={gm!.provider} />
               {gm!.provider === "openai_compatible" && (
-                <ReadRow label="Base URL" value={gm!.base_url} />
+                <ReadRow label={t("settings.grounding.base_url")} value={gm!.base_url} />
               )}
-              <ReadRow label="Model" value={gm!.model} />
-              <ReadRow label="API key env var" value={gm!.api_key_env} />
+              <ReadRow label={t("settings.grounding.model")} value={gm!.model} />
+              <ReadRow label={t("settings.grounding.api_key_env")} value={gm!.api_key_env} />
               <ReadRow
-                label="PHI allowlist"
+                label={t("settings.grounding.phi_allowlist")}
                 value={(gm!.phi_grounding_allowlist ?? []).join(", ")}
               />
-              <Field label="PHI egress to public aggregator">
+              <Field label={t("settings.grounding.phi_egress")}>
                 <Pill tone={gm!.phi_egress_attested ? "warn" : "ok"}>
-                  {gm!.phi_egress_attested ? "Attested (BAA)" : "Not attested"}
+                  {gm!.phi_egress_attested
+                    ? t("settings.grounding.attested")
+                    : t("settings.grounding.not_attested")}
                 </Pill>
               </Field>
             </>
@@ -526,23 +540,25 @@ function GroundingModelCard({
         <div className="row" style={{ marginTop: "var(--space-4)" }}>
           <span className="spacer" />
           <Button variant="ghost" onClick={onConnectCloud}>
-            Connect to OpenAdapt Cloud
+            {t("settings.account.connect")}
           </Button>
         </div>
       ) : policy !== null ? (
         <div className="row" style={{ marginTop: "var(--space-4)" }}>
-          <Pill tone="neutral">read-only</Pill>
+          <Pill tone="neutral">{t("settings.grounding.read_only")}</Pill>
           <span className="page-sub">
             {isAdmin
-              ? "Admins change this in the OpenAdapt Cloud dashboard."
-              : "Only an organization admin can change this."}
+              ? t("settings.grounding.admin_hint")
+              : t("settings.grounding.non_admin_hint")}
           </span>
           <span className="spacer" />
           <Button
             variant="ghost"
             onClick={() => openExternal(`${host}/dashboard/settings`)}
           >
-            {isAdmin ? "Manage in cloud dashboard" : "Open cloud dashboard"}
+            {isAdmin
+              ? t("settings.grounding.manage_dashboard")
+              : t("settings.grounding.open_dashboard")}
           </Button>
         </div>
       ) : null}

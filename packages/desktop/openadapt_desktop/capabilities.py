@@ -40,7 +40,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from .macos_permissions import control_permission_guidance
 
@@ -101,18 +101,40 @@ class SurfaceCapability:
     driver_name: str | None = None
     driver_version: str | None = None
     blocking: bool = True
+    detail_key: str | None = None
+    detail_params: dict[str, Any] | None = None
+    remediation_key: str | None = None
+    remediation_params: dict[str, Any] | None = None
 
-    def to_dict(self) -> dict:
-        """Render the machine-readable per-surface report entry."""
+    def to_dict(self, *, include_i18n: bool = False) -> dict:
+        """Render the machine-readable per-surface report entry.
+
+        When ``include_i18n`` is ``False`` (the default), the returned dict
+        preserves the exact v1 schema keys (``state``, ``detail``,
+        ``remediation``, ``driver``).  When ``True`` (used by the UI IPC
+        command ``get_capabilities``), optional ``detail_key`` /
+        ``detail_params`` / ``remediation_key`` / ``remediation_params`` keys
+        are included alongside the unchanged English strings.
+        """
         driver = None
         if self.driver_name is not None:
             driver = {"name": self.driver_name, "version": self.driver_version}
-        return {
+        entry: dict[str, Any] = {
             "state": self.state,
             "detail": self.detail,
             "remediation": self.remediation,
             "driver": driver,
         }
+        if include_i18n:
+            if self.detail_key is not None:
+                entry["detail_key"] = self.detail_key
+                if self.detail_params:
+                    entry["detail_params"] = dict(self.detail_params)
+            if self.remediation_key is not None:
+                entry["remediation_key"] = self.remediation_key
+                if self.remediation_params:
+                    entry["remediation_params"] = dict(self.remediation_params)
+        return entry
 
 
 class CapabilityError(RuntimeError):
@@ -240,6 +262,8 @@ def _check_web() -> SurfaceCapability:
             requirement="the Playwright browser driver",
             driver_name="playwright",
             driver_version=None,
+            detail_key="capability.web.playwright_missing.detail",
+            remediation_key="capability.web.playwright_missing.remediation",
         )
     version = _dist_version("playwright")
     if not _chromium_installed():
@@ -255,6 +279,8 @@ def _check_web() -> SurfaceCapability:
             driver_name="playwright",
             driver_version=version,
             blocking=False,
+            detail_key="capability.web.chromium_missing.detail",
+            remediation_key="capability.web.chromium_missing.remediation",
         )
     return SurfaceCapability(
         surface="web",
@@ -262,6 +288,7 @@ def _check_web() -> SurfaceCapability:
         detail="Playwright with a local Chromium build is ready.",
         driver_name="playwright",
         driver_version=version,
+        detail_key="capability.web.available.detail",
     )
 
 
@@ -282,6 +309,8 @@ def _check_windows() -> SurfaceCapability:
                 requirement="the uiautomation (UI Automation) driver",
                 driver_name="uiautomation",
                 driver_version=None,
+                detail_key="capability.windows.uiautomation_missing.detail",
+                remediation_key="capability.windows.uiautomation_missing.remediation",
             )
         return SurfaceCapability(
             surface="windows",
@@ -293,6 +322,7 @@ def _check_windows() -> SurfaceCapability:
             ),
             driver_name="uiautomation",
             driver_version=_dist_version("uiautomation"),
+            detail_key="capability.windows.win32_available.detail",
         )
     if not _find_spec("requests"):
         return SurfaceCapability(
@@ -306,6 +336,8 @@ def _check_windows() -> SurfaceCapability:
             requirement="the requests HTTP client for the WAA agent",
             driver_name="requests",
             driver_version=None,
+            detail_key="capability.windows.requests_missing.detail",
+            remediation_key="capability.windows.requests_missing.remediation",
         )
     return SurfaceCapability(
         surface="windows",
@@ -317,23 +349,25 @@ def _check_windows() -> SurfaceCapability:
         ),
         driver_name="requests",
         driver_version=_dist_version("requests"),
+        detail_key="capability.windows.remote_available.detail",
     )
 
 
 def _check_macos() -> SurfaceCapability:
     if sys.platform != "darwin":
+        host_os = platform.system() or sys.platform
         return SurfaceCapability(
             surface="macos",
             state="unsupported_host",
-            detail=(
-                f"The macOS Accessibility (AX) surface cannot exist on "
-                f"{platform.system() or sys.platform}."
-            ),
+            detail=f"The macOS Accessibility (AX) surface cannot exist on {host_os}.",
             remediation=(
                 "Run OpenAdapt Desktop on the Mac that owns the target window, "
                 "or drive the remote Mac's client window through the RDP surface."
             ),
             requirement="a macOS host",
+            detail_key="capability.macos.unsupported_host.detail",
+            detail_params={"os": host_os},
+            remediation_key="capability.macos.unsupported_host.remediation",
         )
     if not _find_spec("ApplicationServices"):
         return SurfaceCapability(
@@ -347,6 +381,8 @@ def _check_macos() -> SurfaceCapability:
             requirement="the pyobjc ApplicationServices/Quartz frameworks",
             driver_name="pyobjc-framework-applicationservices",
             driver_version=None,
+            detail_key="capability.macos.pyobjc_missing.detail",
+            remediation_key="capability.macos.pyobjc_missing.remediation",
         )
     driver_version = _dist_version("pyobjc-framework-applicationservices")
     guidance = control_permission_guidance()
@@ -362,6 +398,8 @@ def _check_macos() -> SurfaceCapability:
             requirement="the macOS " + guidance["label"] + " permission",
             driver_name="pyobjc-framework-applicationservices",
             driver_version=driver_version,
+            detail_key="capability.macos.accessibility_denied.detail",
+            remediation_key="capability.macos.accessibility_denied.remediation",
         )
     if _mac_screen_recording_granted() is not True:
         return SurfaceCapability(
@@ -375,6 +413,8 @@ def _check_macos() -> SurfaceCapability:
             requirement="the macOS Screen Recording permission",
             driver_name="pyobjc-framework-applicationservices",
             driver_version=driver_version,
+            detail_key="capability.macos.screen_recording_denied.detail",
+            remediation_key="capability.macos.screen_recording.remediation",
         )
     return SurfaceCapability(
         surface="macos",
@@ -385,23 +425,25 @@ def _check_macos() -> SurfaceCapability:
         ),
         driver_name="pyobjc-framework-applicationservices",
         driver_version=driver_version,
+        detail_key="capability.macos.available.detail",
     )
 
 
 def _check_linux() -> SurfaceCapability:
     if not sys.platform.startswith("linux"):
+        host_os = platform.system() or sys.platform
         return SurfaceCapability(
             surface="linux",
             state="unsupported_host",
-            detail=(
-                f"The Linux AT-SPI surface cannot exist on "
-                f"{platform.system() or sys.platform}."
-            ),
+            detail=f"The Linux AT-SPI surface cannot exist on {host_os}.",
             remediation=(
                 "Run OpenAdapt Desktop on the Linux host that owns the target "
                 "window, or drive it remotely through the RDP surface."
             ),
             requirement="a Linux host",
+            detail_key="capability.linux.unsupported_host.detail",
+            detail_params={"os": host_os},
+            remediation_key="capability.linux.unsupported_host.remediation",
         )
     if not _find_spec("gi"):
         return SurfaceCapability(
@@ -416,6 +458,8 @@ def _check_linux() -> SurfaceCapability:
             requirement="the PyGObject AT-SPI bindings",
             driver_name="PyGObject",
             driver_version=None,
+            detail_key="capability.linux.pygobject_missing.detail",
+            remediation_key="capability.linux.pygobject_missing.remediation",
         )
     if not _atspi_typelib_available():
         return SurfaceCapability(
@@ -430,6 +474,8 @@ def _check_linux() -> SurfaceCapability:
             requirement="the AT-SPI 2.0 typelib and runtime",
             driver_name="PyGObject",
             driver_version=_dist_version("PyGObject"),
+            detail_key="capability.linux.atspi_missing.detail",
+            remediation_key="capability.linux.atspi_missing.remediation",
         )
     return SurfaceCapability(
         surface="linux",
@@ -440,6 +486,7 @@ def _check_linux() -> SurfaceCapability:
         ),
         driver_name="PyGObject",
         driver_version=_dist_version("PyGObject"),
+        detail_key="capability.linux.available.detail",
     )
 
 
@@ -479,6 +526,8 @@ def _check_rdp() -> SurfaceCapability:
                 requirement="the pyobjc Quartz window-capture framework",
                 driver_name="pyobjc-framework-quartz",
                 driver_version=None,
+                detail_key="capability.rdp.quartz_missing.detail",
+                remediation_key="capability.rdp.quartz_missing.remediation",
             )
         if _mac_screen_recording_granted() is not True:
             return SurfaceCapability(
@@ -493,6 +542,8 @@ def _check_rdp() -> SurfaceCapability:
                 requirement="the macOS Screen Recording permission",
                 driver_name="pyobjc-framework-quartz",
                 driver_version=quartz_version,
+                detail_key="capability.rdp.screen_recording_denied.detail",
+                remediation_key="capability.macos.screen_recording.remediation",
             )
         return SurfaceCapability(
             surface="rdp",
@@ -502,6 +553,7 @@ def _check_rdp() -> SurfaceCapability:
             ),
             driver_name="pyobjc-framework-quartz",
             driver_version=quartz_version,
+            detail_key="capability.rdp.darwin_available.detail",
         )
     if sys.platform == "win32":
         # Flow captures Win32 windows through ctypes, so no package is the driver.
@@ -511,6 +563,7 @@ def _check_rdp() -> SurfaceCapability:
             detail=(
                 "Local client-window capture (Win32) is ready. " + _rdp_network_note()
             ),
+            detail_key="capability.rdp.win32_available.detail",
         )
     if not _find_spec("aardwolf"):
         return SurfaceCapability(
@@ -525,6 +578,8 @@ def _check_rdp() -> SurfaceCapability:
             requirement="the aardwolf network RDP client",
             driver_name="aardwolf",
             driver_version=None,
+            detail_key="capability.rdp.aardwolf_missing.detail",
+            remediation_key="capability.rdp.aardwolf_missing.remediation",
         )
     return SurfaceCapability(
         surface="rdp",
@@ -535,18 +590,20 @@ def _check_rdp() -> SurfaceCapability:
         ),
         driver_name="aardwolf",
         driver_version=_dist_version("aardwolf"),
+        detail_key="capability.rdp.network_available.detail",
     )
 
 
 def _check_citrix() -> SurfaceCapability:
     if sys.platform not in ("darwin", "win32"):
+        host_os = platform.system() or sys.platform
         return SurfaceCapability(
             surface="citrix",
             state="unsupported_host",
             detail=(
                 "Citrix Workspace window replay requires the native macOS "
                 "(Quartz) or Windows (Win32) window client; on "
-                f"{platform.system() or sys.platform} Flow requires an "
+                f"{host_os} Flow requires an "
                 "injected window client."
             ),
             remediation=(
@@ -554,6 +611,9 @@ def _check_citrix() -> SurfaceCapability:
                 "Windows host."
             ),
             requirement="a macOS or Windows host",
+            detail_key="capability.citrix.unsupported_host.detail",
+            detail_params={"os": host_os},
+            remediation_key="capability.citrix.unsupported_host.remediation",
         )
     if sys.platform == "darwin" and not _find_spec("Quartz"):
         return SurfaceCapability(
@@ -567,6 +627,8 @@ def _check_citrix() -> SurfaceCapability:
             requirement="the pyobjc Quartz window-capture framework",
             driver_name="pyobjc-framework-quartz",
             driver_version=None,
+            detail_key="capability.citrix.quartz_missing.detail",
+            remediation_key="capability.citrix.quartz_missing.remediation",
         )
     installed, app_version = _citrix_workspace_installed()
     if not installed:
@@ -582,6 +644,9 @@ def _check_citrix() -> SurfaceCapability:
             requirement="the Citrix Workspace app",
             driver_name="Citrix Workspace",
             driver_version=None,
+            detail_key="capability.citrix.app_missing.detail",
+            remediation_key="capability.citrix.app_missing.remediation",
+            remediation_params={"owner": owner},
         )
     if sys.platform == "darwin" and _mac_screen_recording_granted() is not True:
         return SurfaceCapability(
@@ -595,6 +660,8 @@ def _check_citrix() -> SurfaceCapability:
             requirement="the macOS Screen Recording permission",
             driver_name="Citrix Workspace",
             driver_version=app_version,
+            detail_key="capability.citrix.screen_recording_denied.detail",
+            remediation_key="capability.macos.screen_recording.remediation",
         )
     owner = "'Citrix Viewer'" if sys.platform == "darwin" else "wfica32"
     return SurfaceCapability(
@@ -606,6 +673,8 @@ def _check_citrix() -> SurfaceCapability:
         ),
         driver_name="Citrix Workspace",
         driver_version=app_version,
+        detail_key="capability.citrix.available.detail",
+        detail_params={"owner": owner},
     )
 
 
@@ -626,22 +695,31 @@ def detect_capability(surface: str) -> SurfaceCapability:
     """Detect one surface's capability state; never raises."""
     check = _CHECKS.get(surface)
     if check is None:
+        surfaces_list = ", ".join(SURFACES)
         return SurfaceCapability(
             surface=surface,
             state="unsupported_host",
             detail=f"Unknown execution surface {surface!r}.",
-            remediation="Choose one of: " + ", ".join(SURFACES) + ".",
+            remediation=f"Choose one of: {surfaces_list}.",
             requirement="a known execution surface",
+            detail_key="capability.unknown_surface.detail",
+            detail_params={"surface": surface},
+            remediation_key="capability.unknown_surface.remediation",
+            remediation_params={"surfaces": surfaces_list},
         )
     try:
         return check()
     except Exception as exc:  # defensive: probes are guarded, but never raise
+        error_type = type(exc).__name__
         return SurfaceCapability(
             surface=surface,
             state="driver_required",
-            detail=f"Capability detection failed unexpectedly: {type(exc).__name__}.",
+            detail=f"Capability detection failed unexpectedly: {error_type}.",
             remediation="Run: openadapt-desktop doctor for a full dependency check.",
             requirement="a working capability probe",
+            detail_key="capability.probe_failed.detail",
+            detail_params={"error_type": error_type},
+            remediation_key="capability.probe_failed.remediation",
         )
 
 
@@ -650,7 +728,7 @@ def detect_capabilities() -> dict[str, SurfaceCapability]:
     return {surface: detect_capability(surface) for surface in SURFACES}
 
 
-def capability_report() -> dict:
+def capability_report(*, include_i18n: bool = False) -> dict:
     """The machine-readable capability report (schema v1); never raises."""
     from openadapt_desktop import __version__
 
@@ -668,7 +746,7 @@ def capability_report() -> dict:
             "app_version": __version__,
         },
         "surfaces": {
-            surface: capability.to_dict()
+            surface: capability.to_dict(include_i18n=include_i18n)
             for surface, capability in detect_capabilities().items()
         },
     }

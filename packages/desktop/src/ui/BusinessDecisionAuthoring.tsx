@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke } from "../lib/engine";
 import type {
   QualificationBusinessDecisionContract,
@@ -72,6 +73,7 @@ export function BusinessDecisionAuthoring({
   project: QualificationProject;
   onProject: (project: QualificationProject) => void;
 }) {
+  const { t } = useT();
   const controls = project.controls.business_decisions || {
     available: false,
     required_flow_capability: "qualification.set_business_decision" as const,
@@ -171,7 +173,7 @@ export function BusinessDecisionAuthoring({
       setRevalidationKind("anchor_resolves");
       setRevalidationState(decision.revalidation?.state_id || "");
     }
-    setError(decision.editable ? "" : "This decision uses a revalidation contract that this form cannot safely replace.");
+    setError(decision.editable ? "" : t("ui.decision.not_editable"));
   }
 
   function startNew() {
@@ -250,13 +252,9 @@ export function BusinessDecisionAuthoring({
   if (!controls.available) {
     return (
       <Card id="qualification-business-decisions-section">
-        <CardHead
-          title="Qualified decision branches"
-        />
-        <Callout tone="info" title="Runtime update required">
-          Update the embedded OpenAdapt Flow runtime to author typed decisions. Risk,
-          identity, effect, case, certification, and deployment controls remain
-          available in this build.
+        <CardHead title={t("ui.decision.unavailable_title")} />
+        <Callout tone="info" title={t("ui.decision.runtime_update_title")}>
+          {t("ui.decision.runtime_update_body")}
         </Callout>
       </Card>
     );
@@ -265,20 +263,17 @@ export function BusinessDecisionAuthoring({
   return (
     <Card id="qualification-business-decisions-section">
       <CardHead
-        title="Capture the choices that require institutional knowledge"
-        sub="Add a reviewed question where the program must stop and ask an authorized person which qualified branch can continue."
+        title={t("ui.decision.title")}
+        sub={t("ui.decision.sub")}
       />
 
-      <Callout tone="info" title="A decision selects a branch. It does not prove success.">
-        One signed answer selects one declared successor for this run. The runner
-        checks the live application again before it continues. The successor still
-        needs its normal authorization, identity, postcondition, and effect checks.
-        An answer does not change future workflow policy.
+      <Callout tone="info" title={t("ui.decision.callout_title")}>
+        {t("ui.decision.callout_body")}
       </Callout>
 
       {existingDecisions.length > 0 && (
         <div className="field">
-          <label htmlFor="qualification-existing-decision">Existing decisions</label>
+          <label htmlFor="qualification-existing-decision">{t("ui.decision.existing_label")}</label>
           <div className="row">
             <select
               id="qualification-existing-decision"
@@ -300,7 +295,7 @@ export function BusinessDecisionAuthoring({
                 }
               }}
             >
-              <option value="">Add a new decision</option>
+              <option value="">{t("ui.decision.add_new_option")}</option>
               {existingDecisions.map((item) => (
                 <option
                   key={`${item.graph.id}-${item.state.id}`}
@@ -310,14 +305,14 @@ export function BusinessDecisionAuthoring({
                 </option>
               ))}
             </select>
-            {editingStateId && <Button onClick={startNew}>Add another</Button>}
+            {editingStateId && <Button onClick={startNew}>{t("ui.decision.add_another")}</Button>}
           </div>
         </div>
       )}
 
       <div className="grid grid-2">
         <div className="field">
-          <label htmlFor="qualification-decision-graph">Workflow section</label>
+          <label htmlFor="qualification-decision-graph">{t("ui.decision.section_label")}</label>
           <select
             id="qualification-decision-graph"
             className="input"
@@ -334,7 +329,7 @@ export function BusinessDecisionAuthoring({
         </div>
         <div className="field">
           <label htmlFor="qualification-decision-position">
-            {editingStateId ? "Decision node" : "Ask before this step"}
+            {editingStateId ? t("ui.decision.node_label") : t("ui.decision.before_step_label")}
           </label>
           {editingStateId ? (
             <input
@@ -361,20 +356,20 @@ export function BusinessDecisionAuthoring({
       </div>
 
       <div className="field">
-        <label htmlFor="qualification-decision-question">Question for the operator</label>
+        <label htmlFor="qualification-decision-question">{t("ui.decision.question_label")}</label>
         <textarea
           id="qualification-decision-question"
           className="input"
           rows={3}
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
-          placeholder="Which reviewed path should this item follow?"
+          placeholder={t("ui.decision.question_placeholder")}
         />
       </div>
 
       <div className="grid grid-2">
         <div className="field">
-          <label htmlFor="qualification-decision-roles">Authorized roles</label>
+          <label htmlFor="qualification-decision-roles">{t("ui.decision.roles_label")}</label>
           <input
             id="qualification-decision-roles"
             className="input"
@@ -382,10 +377,10 @@ export function BusinessDecisionAuthoring({
             onChange={(event) => setRoles(event.target.value)}
             placeholder="operator, supervisor"
           />
-          <span className="page-sub">Use role names from the authenticated operator route.</span>
+          <span className="page-sub">{t("ui.decision.roles_hint")}</span>
         </div>
         <div className="field">
-          <label htmlFor="qualification-decision-expiry">Answer window</label>
+          <label htmlFor="qualification-decision-expiry">{t("ui.decision.expiry_label")}</label>
           <div className="row">
             <input
               id="qualification-decision-expiry"
@@ -396,18 +391,18 @@ export function BusinessDecisionAuthoring({
               value={expiryMinutes}
               onChange={(event) => setExpiryMinutes(Number(event.target.value))}
             />
-            <span className="page-sub">minutes</span>
+            <span className="page-sub">{t("ui.decision.minutes")}</span>
           </div>
         </div>
       </div>
 
       <details open>
-        <summary>Qualified answers and branches</summary>
+        <summary>{t("ui.decision.answers_summary")}</summary>
         <div style={{ marginTop: "var(--space-3)" }}>
           {options.map((option, index) => (
             <div className="card-inset" key={option.key} style={{ marginBottom: 12 }}>
               <div className="row" style={{ marginBottom: 8 }}>
-                <Pill tone="neutral">Answer {index + 1}</Pill>
+                <Pill tone="neutral">{t("ui.decision.answer_n", { n: index + 1 })}</Pill>
                 <span className="spacer" />
                 {options.length > 2 && (
                   <Button
@@ -417,14 +412,14 @@ export function BusinessDecisionAuthoring({
                       )
                     }
                   >
-                    Remove
+                    {t("portal_screen.devices.remove")}
                   </Button>
                 )}
               </div>
               <div className="grid grid-3">
                 <div className="field">
                   <label htmlFor={`decision-option-label-${option.key}`}>
-                    Answer shown to the operator
+                    {t("ui.decision.answer_shown")}
                   </label>
                   <input
                     id={`decision-option-label-${option.key}`}
@@ -437,7 +432,7 @@ export function BusinessDecisionAuthoring({
                 </div>
                 <div className="field">
                   <label htmlFor={`decision-option-value-${option.key}`}>
-                    Recorded value
+                    {t("ui.decision.recorded_value")}
                   </label>
                   <input
                     id={`decision-option-value-${option.key}`}
@@ -450,7 +445,7 @@ export function BusinessDecisionAuthoring({
                 </div>
                 <div className="field">
                   <label htmlFor={`decision-option-target-${option.key}`}>
-                    Qualified next step
+                    {t("ui.decision.next_step")}
                   </label>
                   <select
                     id={`decision-option-target-${option.key}`}
@@ -470,7 +465,7 @@ export function BusinessDecisionAuthoring({
               </div>
               {evidence.length > 0 && (
                 <div className="row" style={{ alignItems: "flex-start" }}>
-                  <span className="page-sub">Required local evidence:</span>
+                  <span className="page-sub">{t("ui.decision.required_evidence")}</span>
                   {evidence.map((item) => {
                     return (
                       <label className="checkbox-row" key={`${option.key}-${item.key}`}>
@@ -510,19 +505,19 @@ export function BusinessDecisionAuthoring({
                 ])
               }
             >
-              Add answer
+              {t("ui.decision.add_answer")}
             </Button>
           )}
         </div>
       </details>
 
       <details>
-        <summary>Optional evidence requirements</summary>
+        <summary>{t("ui.decision.evidence_summary")}</summary>
         <div style={{ marginTop: "var(--space-3)" }}>
           {evidence.map((item) => (
             <div className="grid grid-3" key={item.key}>
               <div className="field">
-                <label htmlFor={`decision-evidence-id-${item.key}`}>Evidence id</label>
+                <label htmlFor={`decision-evidence-id-${item.key}`}>{t("ui.decision.evidence_id")}</label>
                 <input
                   id={`decision-evidence-id-${item.key}`}
                   className="input mono"
@@ -540,7 +535,7 @@ export function BusinessDecisionAuthoring({
               </div>
               <div className="field">
                 <label htmlFor={`decision-evidence-label-${item.key}`}>
-                  What the operator must review
+                  {t("ui.decision.evidence_label")}
                 </label>
                 <input
                   id={`decision-evidence-label-${item.key}`}
@@ -572,7 +567,7 @@ export function BusinessDecisionAuthoring({
                   );
                 }}
               >
-                Remove
+                {t("portal_screen.devices.remove")}
               </Button>
             </div>
           ))}
@@ -588,16 +583,16 @@ export function BusinessDecisionAuthoring({
               ])
             }
           >
-            Add evidence requirement
+            {t("ui.decision.add_evidence")}
           </Button>
         </div>
       </details>
 
       <details open>
-        <summary>Live check before the selected branch continues</summary>
+        <summary>{t("ui.decision.live_check_summary")}</summary>
         <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
           <div className="field">
-            <label htmlFor="qualification-decision-revalidation-kind">Check</label>
+            <label htmlFor="qualification-decision-revalidation-kind">{t("ui.decision.check_label")}</label>
             <select
               id="qualification-decision-revalidation-kind"
               className="input"
@@ -608,13 +603,13 @@ export function BusinessDecisionAuthoring({
                 )
               }
             >
-              <option value="anchor_resolves">A retained target still resolves</option>
-              <option value="text_present">Reviewed text is still visible</option>
+              <option value="anchor_resolves">{t("ui.decision.check_anchor")}</option>
+              <option value="text_present">{t("ui.decision.check_text")}</option>
             </select>
           </div>
           {revalidationKind === "anchor_resolves" ? (
             <div className="field">
-              <label htmlFor="qualification-decision-revalidation-state">Target</label>
+              <label htmlFor="qualification-decision-revalidation-state">{t("ui.decision.target_label")}</label>
               <select
                 id="qualification-decision-revalidation-state"
                 className="input"
@@ -630,7 +625,7 @@ export function BusinessDecisionAuthoring({
             </div>
           ) : (
             <div className="field">
-              <label htmlFor="qualification-decision-revalidation-text">Visible text</label>
+              <label htmlFor="qualification-decision-revalidation-text">{t("ui.decision.visible_text_label")}</label>
               <input
                 id="qualification-decision-revalidation-text"
                 className="input"
@@ -643,10 +638,10 @@ export function BusinessDecisionAuthoring({
       </details>
 
       <details>
-        <summary>Stable workflow identifiers</summary>
+        <summary>{t("ui.decision.ids_summary")}</summary>
         <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
           <div className="field">
-            <label htmlFor="qualification-decision-state-id">Decision state id</label>
+            <label htmlFor="qualification-decision-state-id">{t("ui.decision.state_id_label")}</label>
             <input
               id="qualification-decision-state-id"
               className="input mono"
@@ -656,7 +651,7 @@ export function BusinessDecisionAuthoring({
             />
           </div>
           <div className="field">
-            <label htmlFor="qualification-decision-output">Decision output</label>
+            <label htmlFor="qualification-decision-output">{t("ui.decision.output_label")}</label>
             <input
               id="qualification-decision-output"
               className="input mono"
@@ -668,7 +663,7 @@ export function BusinessDecisionAuthoring({
         </div>
       </details>
 
-      {error && <Callout tone="crit" title="Decision contract not saved">{error}</Callout>}
+      {error && <Callout tone="crit" title={t("ui.decision.error_title")}>{error}</Callout>}
       <div className="row" style={{ marginTop: "var(--space-4)" }}>
         <Button
           variant="primary"
@@ -690,12 +685,9 @@ export function BusinessDecisionAuthoring({
           onClick={() => void save()}
           data-testid="save-business-decision"
         >
-          {busy ? "Saving…" : editingStateId ? "Save decision version" : "Add decision"}
+          {busy ? t("teach.saving") : editingStateId ? t("ui.decision.save_version") : t("ui.decision.add_button")}
         </Button>
-        <span className="page-sub">
-          Saving creates a new qualification revision. Existing case evidence must be
-          run again before certification.
-        </span>
+        <span className="page-sub">{t("ui.decision.save_note")}</span>
       </div>
     </Card>
   );

@@ -2,6 +2,7 @@
 // one next step (Show it, Check it, or Run it). Everything else for a task is
 // one click deeper under "More".
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { onlyProblemsComeToYou } from "../lib/approvalMode";
 import { CMD, engineInvoke, engineTry, openExternal } from "../lib/engine";
 import { resultCopy } from "../lib/outcomes";
@@ -14,7 +15,6 @@ import {
   PageHead,
   Status,
   iconForTone,
-  plural,
 } from "../ui/simple";
 
 export interface TaskActions {
@@ -29,12 +29,14 @@ export interface TaskActions {
 }
 
 function LastResult({ workflow }: { workflow: Workflow }) {
+  const { t } = useT();
   if (!workflow.last_result) return null;
   // Only the label shows here, and no label claims anything about a write.
   const copy = resultCopy({ key: workflow.last_result, nothingWritten: false });
   return (
     <span className="task-meta-item">
-      Last run: <Status tone={copy.tone} icon={iconForTone(copy.tone)}>{copy.label}</Status>
+      {t("tasks.last_run")}{" "}
+      <Status tone={copy.tone} icon={iconForTone(copy.tone)}>{copy.label}</Status>
     </span>
   );
 }
@@ -54,6 +56,7 @@ function TaskCard({
   modeBusy: boolean;
   onTurnOff: () => void;
 }) {
+  const { t, tp } = useT();
   const status = taskStatus(task, { onlyProblems: onlyProblemsComeToYou(mode) });
   const counts = taskCounts(task, summary);
   const id = task.current.id;
@@ -80,19 +83,19 @@ function TaskCard({
         <div className="task-meta">
           <LastResult workflow={task.current} />
           <span className="task-meta-item tnum">
-            {plural(task.current.steps, "step")}
+            {tp("tasks.steps", task.current.steps)}
           </span>
           {task.current.version != null && (
             <span className="task-meta-item mono tnum">v{task.current.version}</span>
           )}
           {counts.done_checked > 0 && (
             <span className="task-meta-item tnum">
-              {plural(counts.done_checked, "item")} done and checked
+              {tp("tasks.done_checked", counts.done_checked)}
             </span>
           )}
           {counts.wrong_record_prevented > 0 && (
             <span className="task-meta-item tnum">
-              {plural(counts.wrong_record_prevented, "wrong-record save")} prevented
+              {tp("tasks.prevented", counts.wrong_record_prevented)}
             </span>
           )}
         </div>
@@ -107,24 +110,24 @@ function TaskCard({
           />
         )}
         <details className="task-more">
-          <summary>More</summary>
+          <summary>{t("common.more")}</summary>
           <div className="task-more-body">
             <Button size="sm" onClick={() => actions.onWatch(id)}>
-              See the last run
+              {t("tasks.see_last_run")}
             </Button>
             <Button size="sm" onClick={() => actions.onExactChecks(id)}>
-              Exact checks
+              {t("tasks.exact_checks")}
             </Button>
             <Button size="sm" onClick={() => actions.onTeach(id)}>
-              Teach a fix
+              {t("tasks.teach_fix")}
             </Button>
             {status.next !== "check" && (
               <Button size="sm" onClick={() => actions.onCheck(id)}>
-                Check it again
+                {t("tasks.check_again")}
               </Button>
             )}
             <Button size="sm" onClick={actions.onShow}>
-              Show it again
+              {t("tasks.show_again")}
             </Button>
           </div>
         </details>
@@ -142,6 +145,7 @@ export function Tasks({
   attention,
   ...actions
 }: TaskActions & { attention: number }) {
+  const { t } = useT();
   const [workflows, setWorkflows] = useState<Workflow[] | null>(null);
   const [summary, setSummary] = useState<ResultsSummary | null>(null);
   const [modes, setModes] = useState<Record<string, ApprovalModeState>>({});
@@ -187,7 +191,7 @@ export function Tasks({
         mode?: ApprovalModeState;
       }>(CMD.TURN_OFF_APPROVAL_MODE, { workflow_id: workflowId });
       if (!response.ok) {
-        setModeError(response.error || "OpenAdapt couldn't turn the switch off.");
+        setModeError(response.error || t("tasks.switch_off_error"));
         return;
       }
       const mode = response.mode;
@@ -209,36 +213,32 @@ export function Tasks({
   return (
     <div className="content simple">
       <PageHead
-        title="Workflows"
+        title={t("tasks.title")}
         action={
           tasks.length > 0 ? (
             <Button variant="primary" onClick={actions.onShow}>
-              Record a workflow
+              {t("tasks.record_button")}
             </Button>
           ) : undefined
         }
       />
 
       {workflows === null ? (
-        <p className="simple-sub">Loading…</p>
+        <p className="simple-sub">{t("common.loading")}</p>
       ) : tasks.length === 0 ? (
-        <section className="first-task" aria-label="Get started">
-          <h2>Hand off your first workflow</h2>
-          <p>
-            You or an AI agent do a workflow in the app where it's
-            normally done. OpenAdapt repeats it, checks each saved record, and stops to ask you
-            when something doesn't match.
-          </p>
+        <section className="first-task" aria-label={t("tasks.empty_aria")}>
+          <h2>{t("tasks.empty_title")}</h2>
+          <p>{t("tasks.empty_body")}</p>
           <div className="choice-row">
             <ChoiceButton
               tone="primary"
-              title="Show OpenAdapt your workflow"
-              sub="Do it on test data, or have a connected AI agent do it."
+              title={t("tasks.empty_show_title")}
+              sub={t("tasks.empty_show_sub")}
               onClick={actions.onShow}
             />
             <ChoiceButton
-              title="See it work on a sample app"
-              sub="A built-in sample app with made-up data. No setup."
+              title={t("tasks.empty_sample_title")}
+              sub={t("tasks.empty_sample_sub")}
               onClick={actions.onSample}
             />
           </div>

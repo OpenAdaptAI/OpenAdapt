@@ -8,7 +8,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#05080d">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
-<title>OpenAdapt decisions</title>
+<title data-i18n="portal.page.title">OpenAdapt decisions</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="stylesheet" href="/styles.css">
 <link rel="stylesheet" href="/stops.css">
@@ -17,23 +17,24 @@
 <div class="app" id="app">
   <header class="top">
     <span class="brand"><span class="mark" aria-hidden="true"></span>OpenAdapt</span>
-    <a class="top-link" href="/stops">Review stops</a>
+    <a class="top-link" href="/stops" data-i18n="portal.nav.review_stops">Review stops</a>
     <span class="status" id="status" hidden><span class="dot" aria-hidden="true"></span><span id="device" class="device"></span></span>
   </header>
-  <p class="offline-bar" id="offline-bar" role="status" hidden>Offline. Answers are off until this phone reconnects. Nothing is queued.</p>
+  <p class="offline-bar" id="offline-bar" role="status" hidden data-i18n="portal.offline.bar">Offline. Answers are off until this phone reconnects. Nothing is queued.</p>
   <div class="queue" id="queue-row" hidden><span class="count" id="count"></span><span class="pips" id="pips" aria-hidden="true"></span></div>
-  <main id="main" class="deck">Loading…</main>
+  <main id="main" class="deck" data-i18n="portal.loading">Loading…</main>
   <footer id="actions" class="answers" hidden></footer>
   <p class="hint" id="hint"></p>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden>
     <p class="toast-msg" id="toast-msg"></p>
-    <button type="button" id="undo" hidden>Undo</button>
+    <button type="button" id="undo" hidden data-i18n="portal.toast.undo">Undo</button>
     <span class="toast-bar" id="toast-bar" aria-hidden="true"></span>
   </div>
   <div class="scrim" id="scrim" hidden></div>
   <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section>
   <p class="sr" id="announce" aria-live="assertive"></p>
 </div>
+<script src="/i18n.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

@@ -6,6 +6,7 @@
 // second time, the app shows "saved" but drops the entry, so the reader sees
 // what OpenAdapt does when the screen and the record disagree.
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, EVT, engineInvoke, onEngineEvent } from "../lib/engine";
 import { humanizeInput, plainStep, resultCopy, sentenceCase } from "../lib/outcomes";
 import type { SampleResponse, SampleRun } from "../lib/types";
@@ -19,10 +20,8 @@ import {
   iconForTone,
 } from "../ui/simple";
 
-const PROVENANCE =
-  "Run on this computer with OpenAdapt's built-in sample app. All records and data are made up.";
-
 function SampleRunCard({ run }: { run: SampleRun }) {
+  const { t } = useT();
   const copy = resultCopy({ key: run.result, nothingWritten: run.nothing_written });
   const normal = run.kind === "normal";
   const typed = Object.entries(run.inputs)
@@ -32,7 +31,7 @@ function SampleRunCard({ run }: { run: SampleRun }) {
     <article className={`sample-run ${normal ? "ok" : "warn"}`}>
       <header>
         <p className="sample-run-kicker">
-          {normal ? "Run 1: the app saves normally" : "Run 2: the app drops the save"}
+          {normal ? t("sample.run1.kicker") : t("sample.run2.kicker")}
         </p>
         <Status tone={copy.tone} icon={iconForTone(copy.tone)}>
           {copy.label}
@@ -40,9 +39,12 @@ function SampleRunCard({ run }: { run: SampleRun }) {
       </header>
       <p className="sample-run-story">
         {normal && run.result === "done_checked"
-          ? `OpenAdapt checked it had the right record, typed the note, and saved it. Then it read the record back: ${run.record_checks_confirmed} of ${run.record_checks_confirmed + run.record_checks_failed} checks matched.`
+          ? t("sample.run1.story", {
+              confirmed: run.record_checks_confirmed,
+              total: run.record_checks_confirmed + run.record_checks_failed,
+            })
           : !normal && run.result === "check_record"
-            ? "The app showed “Encounter saved”, but when OpenAdapt read the record back, the note wasn't there. OpenAdapt stopped and flagged the record for a person to check. It doesn't try again on its own."
+            ? t("sample.run2.story")
             : copy.sentence}
       </p>
       {run.screen?.data_url && (
@@ -50,7 +52,7 @@ function SampleRunCard({ run }: { run: SampleRun }) {
           dataUrl={run.screen.data_url}
           width={run.screen.width ?? 0}
           height={run.screen.height ?? 0}
-          caption={normal ? "The screen after saving" : "The screen said saved. The record didn't."}
+          caption={normal ? t("sample.run1.caption") : t("sample.run2.caption")}
           region="top"
         />
       )}
@@ -60,24 +62,24 @@ function SampleRunCard({ run }: { run: SampleRun }) {
             <Icon name={step.ok ? "check" : "search"} />
             <span>
               {plainStep(step.intent)}
-              {step.saves && <em> (saves)</em>}
+              {step.saves && <em>{t("sample.step_saves")}</em>}
             </span>
           </li>
         ))}
       </ol>
       <TechnicalDetails>
         <dl className="technical-list">
-          <dt>Execution outcome</dt>
+          <dt>{t("needs_you.tech.execution_outcome")}</dt>
           <dd className="mono">{run.execution_outcome || "none"}</dd>
-          <dt>Transaction outcome</dt>
+          <dt>{t("needs_you.tech.transaction_outcome")}</dt>
           <dd className="mono">{run.transaction_outcome || "none"}</dd>
-          <dt>Right-record checks passed</dt>
+          <dt>{t("sample.tech.right_record")}</dt>
           <dd className="tnum">{run.right_record_checks}</dd>
-          <dt>AI model calls</dt>
-          <dd className="tnum">{run.model_calls ?? "not reported"}</dd>
+          <dt>{t("sample.tech.model_calls")}</dt>
+          <dd className="tnum">{run.model_calls ?? t("sample.tech.not_reported")}</dd>
           {typed && (
             <>
-              <dt>Values typed</dt>
+              <dt>{t("sample.tech.values_typed")}</dt>
               <dd>{typed}</dd>
             </>
           )}
@@ -96,6 +98,7 @@ export function Sample({
   onTasks: () => void;
   onRunningChange?: (running: boolean) => void;
 }) {
+  const { t } = useT();
   const [state, setState] = useState<"idle" | "running" | "done" | "error">("idle");
   const [detail, setDetail] = useState("");
   const [response, setResponse] = useState<SampleResponse | null>(null);
@@ -105,16 +108,16 @@ export function Sample({
       EVT.SAMPLE_PROGRESS,
       (payload: { state?: string; detail?: string }) => {
         if (payload?.state === "browser") {
-          setDetail(payload.detail || "Preparing the browser…");
+          setDetail(payload.detail || t("sample.progress.browser"));
         } else if (payload?.state === "running") {
-          setDetail("Running the sample workflow twice…");
+          setDetail(t("sample.progress.running"));
         }
       },
     );
     return () => {
       void unlisten.then((stop) => stop()).catch(() => {});
     };
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     onRunningChange?.(state === "running");
@@ -122,7 +125,7 @@ export function Sample({
 
   async function run() {
     setState("running");
-    setDetail("Starting…");
+    setDetail(t("sample.progress.starting"));
     try {
       const result = await engineInvoke<SampleResponse>(CMD.RUN_SAMPLE, {});
       setResponse(result);
@@ -136,32 +139,24 @@ export function Sample({
   return (
     <div className="content simple">
       <PageHead
-        title="See it work on a sample app"
-        sub="OpenAdapt adds a follow-up note to a made-up record in a built-in sample app, then reads the record back to check it saved."
+        title={t("sample.title")}
+        sub={t("sample.sub")}
       />
 
       {state !== "done" && (
         <section className="sample-intro">
           <ol className="sample-plan">
             <li>
-              <strong>Run 1.</strong> The sample app saves normally. OpenAdapt
-              confirms the note is in the record.
+              <strong>{t("sample.plan.run1_label")}</strong> {t("sample.plan.run1_body")}
             </li>
             <li>
-              <strong>Run 2.</strong> The sample app shows “saved” but quietly
-              drops the note. You'll see what OpenAdapt does when the screen and
-              the record disagree.
+              <strong>{t("sample.plan.run2_label")}</strong> {t("sample.plan.run2_body")}
             </li>
           </ol>
-          <p className="simple-sub">
-            It runs on this computer in a hidden browser, with no account and
-            no permissions, and OpenAdapt doesn't send the run anywhere. It
-            takes 1 to 3 minutes; the first time can take longer while
-            OpenAdapt downloads and prepares its browser.
-          </p>
+          <p className="simple-sub">{t("sample.intro_note")}</p>
           <div className="row">
             <Button variant="primary" disabled={state === "running"} onClick={() => void run()}>
-              {state === "running" ? "Running the sample…" : "Run the sample"}
+              {state === "running" ? t("sample.button.running") : t("sample.button.run")}
             </Button>
             {state === "running" && (
               <Status tone="run" icon="dot">
@@ -170,8 +165,8 @@ export function Sample({
             )}
           </div>
           {state === "error" && (
-            <Callout tone="warn" title="The sample didn't run">
-              {response?.error || "Check that the OpenAdapt engine is running, then try again."}
+            <Callout tone="warn" title={t("sample.error_title")}>
+              {response?.error || t("sample.error_fallback")}
             </Callout>
           )}
         </section>
@@ -184,18 +179,15 @@ export function Sample({
               <SampleRunCard key={item.kind} run={item} />
             ))}
           </div>
-          <p className="provenance-line">{PROVENANCE}</p>
+          <p className="provenance-line">{t("sample.provenance")}</p>
           <section className="sample-next">
-            <h2>Now try your own workflow</h2>
-            <p>
-              Do a workflow in the app where it's normally done, or have
-              an AI agent do it. Use a test record.
-            </p>
+            <h2>{t("sample.next.title")}</h2>
+            <p>{t("sample.next.body")}</p>
             <div className="row">
               <Button variant="primary" onClick={onShow}>
-                Show OpenAdapt your workflow
+                {t("welcome.choice_show.title")}
               </Button>
-              <Button onClick={onTasks}>Back to Workflows</Button>
+              <Button onClick={onTasks}>{t("sample.next.back_workflows")}</Button>
             </div>
           </section>
         </>
