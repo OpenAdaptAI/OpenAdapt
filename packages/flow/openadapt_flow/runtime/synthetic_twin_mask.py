@@ -1207,7 +1207,7 @@ def mask_screenshot_png(
     unlisted_kinds: list[str] = []
     unlisted_leaks = 0
     for idx, found in enumerate(raw_unlisted):
-        visible = painted_texts.get(idx, ocr_boxes[idx].text)
+        visible_text = painted_texts.get(idx, ocr_boxes[idx].text)
         for kind, value in found:
             # Every word of the value is audited on its own, so a value only
             # partly replaced still counts. A word inside a dossier value is
@@ -1219,7 +1219,9 @@ def mask_screenshot_png(
                 if len(t.group(0)) > 1
                 and not any(a <= t.start() and t.end() <= b for a, b in dossier)
             ]
-            if any(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", visible) for t in words):
+            if any(
+                re.search(rf"(?<!\w){re.escape(t)}(?!\w)", visible_text) for t in words
+            ):
                 unlisted_leaks += 1
                 leaked_boxes.add(idx)
                 if f"unlisted:{kind}" not in unlisted_kinds:
