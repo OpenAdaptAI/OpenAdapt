@@ -17,3 +17,5 @@ When `soffice` (`libreoffice`) is installed on `PATH`, the runner uses two separ
 ```bash
 uv run scripts/commons_ci_gate.py --submission commons/fixtures/track1a_calc_app_tested
 ```
+
+For the 103-case verifier audit (`22/62 -> 0/62` false accepts and `30/41 -> 0/41` false rejects with real LibreOffice 24.2.7.2 recalculation), see [`commons/CALC_VERIFIER_AUDIT.md`](../../CALC_VERIFIER_AUDIT.md).

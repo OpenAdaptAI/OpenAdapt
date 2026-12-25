@@ -1,6 +1,8 @@
 # Raw No-Code Task Drops (`commons/raw/`)
 
-Domain experts do not need to write Python to contribute a Commons task. Drop a folder of synthetic example files here and let `scripts/commons_compile_raw.py` compile the runnable `cu.env/1.0` task package, verify 10 clean resets and 3 wrong-state controls through `scripts/commons_ci_gate.py`, and prepare a draft PR commit crediting you via `Co-authored-by:`.
+Domain experts do not need to write Python to propose a Commons task. Drop a folder of synthetic example files here and use `scripts/commons_compile_raw.py` to generate a draft `cu.env/1.0` task scaffold, run the baseline CI checks (`scripts/commons_ci_gate.py`) against your example files, and prepare a draft PR commit crediting you via `Co-authored-by:`.
+
+> **Human review is required before merge.** `commons_compile_raw.py` is a scaffolding helper, not an automated zero-human verifier generator. Every generated verifier must be read, tested against additional edge cases and untouched surfaces, and approved by a human maintainer before it is merged into OpenAdapt Commons.
 
 ## Folder layout
 
@@ -24,7 +26,7 @@ instruction: Update Cloud Storage to 450 in Operations and update Total to match
 - Total equals the exact sum of all non-Total rows.
 ```
 
-## Compile a raw drop into a validated submission
+## Generate a draft task scaffold from a raw drop
 
 With local Claude Code (zero paid API spend; paid API keys are stripped automatically):
 
@@ -43,4 +45,4 @@ uv run scripts/commons_compile_raw.py commons/raw/<task-slug> \
   --contributor "Jane Doe <jane@example.com>"
 ```
 
-To stage a draft PR commit with the `Co-authored-by:` trailer automatically, pass `--commit`.
+Inspect the generated `verify.py` and `env.yaml` manually, add any missing untouched-surface or negative checks, and confirm everything passes `uv run scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>` before opening a pull request. To stage a draft PR commit with the `Co-authored-by:` trailer, pass `--commit`.

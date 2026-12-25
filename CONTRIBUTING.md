@@ -159,7 +159,7 @@ CI proves that the attack breaks the unhardened verifier, is fixed by `hardened_
 
 ### No-code task drops (`commons/raw/`)
 
-If you know the workflow but prefer not to write Python, submit a synthetic raw pack (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`) via the **Commons No-Code Task Spec** issue template or under `commons/raw/<slug>/`. See [`commons/raw/README.md`](commons/raw/README.md) and `scripts/commons_compile_raw.py` to compile it into a validated submission with a `Co-authored-by:` credit trailer.
+If you know the workflow but prefer not to write Python, submit a synthetic raw pack (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`) via the **Commons No-Code Task Spec** issue template or under `commons/raw/<slug>/`. See [`commons/raw/README.md`](commons/raw/README.md) and `scripts/commons_compile_raw.py` to generate a draft task scaffold with a `Co-authored-by:` credit trailer for human review and independent verification before merge.
 
 ### Frontier-gap scoring (`scripts/commons_frontier_score.py`)
 
