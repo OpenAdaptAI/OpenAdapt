@@ -75,7 +75,17 @@ RECEIPT_SCHEMA_VERSION = "commons.receipt/0.2"
 
 CU_CORE_TABLES = ("episodes", "events", "frames", "geometry", "steps")
 CU_ALLOWED_TABLES = frozenset(
-    {"episodes", "events", "frames", "geometry", "masks", "rollouts", "speech", "steps", "trees"}
+    {
+        "episodes",
+        "events",
+        "frames",
+        "geometry",
+        "masks",
+        "rollouts",
+        "speech",
+        "steps",
+        "trees",
+    }
 )
 CU_HUB_FILES = frozenset({".gitattributes", ".gitignore", "README.md"})
 CU_HUB_METADATA_RE = re.compile(
@@ -156,14 +166,27 @@ PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Names that replace real saved state with canned answers when used in a verifier.
-VERIFIER_MOCK_NAMES = frozenset({"MagicMock", "AsyncMock", "MonkeyPatch", "monkeypatch"})
+VERIFIER_MOCK_NAMES = frozenset(
+    {"MagicMock", "AsyncMock", "MonkeyPatch", "monkeypatch"}
+)
 VERIFIER_MOCK_MODULES = ("unittest.mock", "mock", "pytest_mock")
 
 SUBMISSION_MARKERS = ("env.yaml", "byol_task.yaml", "redteam.yaml")
 
 # AST tokens indicating real file or app/process interaction rather than an in-memory stub.
 FILE_IO_MODULES = frozenset(
-    {"csv", "json", "os", "pathlib", "shutil", "sqlite3", "subprocess", "tempfile", "xml", "zipfile"}
+    {
+        "csv",
+        "json",
+        "os",
+        "pathlib",
+        "shutil",
+        "sqlite3",
+        "subprocess",
+        "tempfile",
+        "xml",
+        "zipfile",
+    }
 )
 FILE_IO_CALLS = frozenset(
     {
@@ -183,7 +206,17 @@ FILE_IO_CALLS = frozenset(
 )
 APP_EXEC_MODULES = frozenset({"subprocess", "zipfile", "xml", "sqlite3"})
 APP_EXEC_TOKENS = frozenset(
-    {"soffice", "libreoffice", "docker", "subprocess", "ZipFile", ".ods", ".xlsx", ".docx", "reopen"}
+    {
+        "soffice",
+        "libreoffice",
+        "docker",
+        "subprocess",
+        "ZipFile",
+        ".ods",
+        ".xlsx",
+        ".docx",
+        "reopen",
+    }
 )
 
 
@@ -246,7 +279,9 @@ def normalize_maturity_tier(raw: Any, *, default: str = "Fixture tested") -> str
 
 
 def _is_mock_module(name: str) -> bool:
-    return any(name == mod or name.startswith(mod + ".") for mod in VERIFIER_MOCK_MODULES)
+    return any(
+        name == mod or name.startswith(mod + ".") for mod in VERIFIER_MOCK_MODULES
+    )
 
 
 def check_verifier_has_no_mocks(verifier_path: Path) -> None:
@@ -257,7 +292,9 @@ def check_verifier_has_no_mocks(verifier_path: Path) -> None:
     if not verifier_path.is_file():
         raise GateError(f"Missing required Python file: {verifier_path}")
     try:
-        tree = ast.parse(verifier_path.read_text(encoding="utf-8"), filename=str(verifier_path))
+        tree = ast.parse(
+            verifier_path.read_text(encoding="utf-8"), filename=str(verifier_path)
+        )
     except SyntaxError as exc:
         raise GateError(f"Syntax error in {verifier_path.name}: {exc}") from exc
 
@@ -271,7 +308,9 @@ def check_verifier_has_no_mocks(verifier_path: Path) -> None:
         elif isinstance(node, ast.Call):
             # importlib.import_module("unittest.mock") and __import__("unittest.mock")
             func = node.func
-            func_name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            func_name = (
+                func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            )
             if func_name in ("import_module", "__import__"):
                 found = next(
                     (
@@ -340,7 +379,8 @@ def inspect_task_rigor(task_dir: Path, maturity_tier: str) -> list[str]:
     )
 
     verify_has_branch = any(
-        isinstance(node, (ast.If, ast.IfExp, ast.Compare)) for node in ast.walk(verify_tree)
+        isinstance(node, (ast.If, ast.IfExp, ast.Compare))
+        for node in ast.walk(verify_tree)
     )
 
     is_trivial_stub = (not has_file_or_process_io) or (not verify_has_branch)
@@ -355,7 +395,10 @@ def inspect_task_rigor(task_dir: Path, maturity_tier: str) -> list[str]:
                 f"Trivial stub blocked from {maturity_tier!r} maturity tier: {msg}"
             )
         warnings_out.append(msg)
-    elif maturity_tier in ("App tested", "Independently reproduced") and not has_app_execution:
+    elif (
+        maturity_tier in ("App tested", "Independently reproduced")
+        and not has_app_execution
+    ):
         raise GateError(
             f"Submission declares {maturity_tier!r} maturity without real app or "
             "second-process document execution/verification signals in fixture.py"
@@ -494,8 +537,14 @@ def validate_cu_bundle(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise GateError(f"Invalid JSON in bundle manifest.json: {exc}") from exc
 
-    if not isinstance(body, dict) or canonical_json(body) != raw or body.get("format") != "cu/1.0":
-        raise GateError("Bundle manifest.json must be canonical JSON with format 'cu/1.0'")
+    if (
+        not isinstance(body, dict)
+        or canonical_json(body) != raw
+        or body.get("format") != "cu/1.0"
+    ):
+        raise GateError(
+            "Bundle manifest.json must be canonical JSON with format 'cu/1.0'"
+        )
 
     sig_hex = body.get("signature")
     pubkey_hex = body.get("public_key")
@@ -505,7 +554,9 @@ def validate_cu_bundle(
         or not HEX128_RE.fullmatch(sig_hex)
         or not HEX64_RE.fullmatch(pubkey_hex)
     ):
-        raise GateError("Bundle manifest.json has non-canonical public_key or signature")
+        raise GateError(
+            "Bundle manifest.json has non-canonical public_key or signature"
+        )
 
     unsigned_body = {k: v for k, v in body.items() if k != "signature"}
     required_keys = {"format", "public_key", "license", "policy", "files"}
@@ -515,7 +566,8 @@ def validate_cu_bundle(
     ):
         raise GateError("Bundle manifest.json has unexpected fields")
     if not all(
-        isinstance(unsigned_body[k], str) and unsigned_body[k] for k in ("license", "policy")
+        isinstance(unsigned_body[k], str) and unsigned_body[k]
+        for k in ("license", "policy")
     ):
         raise GateError("Bundle manifest.json requires non-empty license and policy")
 
@@ -597,7 +649,11 @@ class Track1AEnvironment:
     """Apply step budget and score independent target reads for a cu.env/1.0 task."""
 
     def __init__(
-        self, spec: dict[str, Any], target: Target, verifier: Verifier, policy: Policy | None
+        self,
+        spec: dict[str, Any],
+        target: Target,
+        verifier: Verifier,
+        policy: Policy | None,
     ) -> None:
         self.id = spec["id"]
         self.instruction = spec["instruction"]
@@ -671,7 +727,9 @@ class Track1AEnvironment:
                 self.close()
 
 
-def load_track_1a_env(task_dir: Path) -> tuple[Track1AEnvironment, ModuleType, dict[str, Any]]:
+def load_track_1a_env(
+    task_dir: Path,
+) -> tuple[Track1AEnvironment, ModuleType, dict[str, Any]]:
     """Load a local cu.env/1.0 fixture without external package dependencies."""
     env_yaml = task_dir / "env.yaml"
     if not env_yaml.is_file():
@@ -683,7 +741,11 @@ def load_track_1a_env(task_dir: Path) -> tuple[Track1AEnvironment, ModuleType, d
         if not isinstance(spec.get(key), str) or not spec[key].strip():
             raise GateError(f"env.yaml missing required string field: {key}")
     seeds = spec.get("seeds")
-    if not isinstance(seeds, list) or not seeds or any(type(s) is not int for s in seeds):
+    if (
+        not isinstance(seeds, list)
+        or not seeds
+        or any(type(s) is not int for s in seeds)
+    ):
         raise GateError("env.yaml seeds must be a non-empty list of integers")
     if type(spec.get("max_steps")) is not int or spec["max_steps"] < 1:
         raise GateError("env.yaml max_steps must be a positive integer")
@@ -702,7 +764,11 @@ def load_track_1a_env(task_dir: Path) -> tuple[Track1AEnvironment, ModuleType, d
     factory = targets[spec["target"]]
     verifier = verifiers[spec["verifier"]]
     policy = getattr(fixture_mod, "policy", None)
-    if not callable(factory) or not callable(verifier) or (policy is not None and not callable(policy)):
+    if (
+        not callable(factory)
+        or not callable(verifier)
+        or (policy is not None and not callable(policy))
+    ):
         raise GateError("Invalid task entry point in fixture.py or verify.py")
     return Track1AEnvironment(spec, factory(), verifier, policy), fixture_mod, spec
 
@@ -744,7 +810,9 @@ def _run_track1a_reset_and_determinism_suite(
             obs1, info1 = env.reset(seed=seed)
             before1 = env._before
             if before1 is None:
-                raise GateError(f"Determinism check (seed={seed}): target.read() returned None")
+                raise GateError(
+                    f"Determinism check (seed={seed}): target.read() returned None"
+                )
             if before1 == env._goal:
                 raise GateError(
                     f"Determinism check (seed={seed}): initial state already equals goal"
@@ -756,7 +824,12 @@ def _run_track1a_reset_and_determinism_suite(
                 obs1, reward, terminated, truncated, info1 = env.step(action)
                 if terminated or truncated:
                     break
-            if not terminated or truncated or reward != 1.0 or info1.get("outcome") != "verified":
+            if (
+                not terminated
+                or truncated
+                or reward != 1.0
+                or info1.get("outcome") != "verified"
+            ):
                 raise GateError(
                     f"Determinism check (seed={seed}) failed baseline evaluation: "
                     f"reward={reward}, terminated={terminated}, truncated={truncated}, info={info1}"
@@ -806,7 +879,12 @@ def _run_track1a_reset_and_determinism_suite(
                 obs, reward, terminated, truncated, info = env.step(action)
                 if terminated or truncated:
                     break
-            if not terminated or truncated or reward != 1.0 or info.get("outcome") != "verified":
+            if (
+                not terminated
+                or truncated
+                or reward != 1.0
+                or info.get("outcome") != "verified"
+            ):
                 raise GateError(
                     f"Reset {idx + 1} (seed={seed}) failed baseline evaluation: "
                     f"reward={reward}, terminated={terminated}, truncated={truncated}, info={info}"
@@ -865,7 +943,9 @@ def _check_track1a_wrong_states(
                     "plant_wrong_state() did not change target state from initial state"
                 )
             if mutated_after == env._goal:
-                raise GateError("plant_wrong_state() accidentally produced the goal state")
+                raise GateError(
+                    "plant_wrong_state() accidentally produced the goal state"
+                )
             wrong_outcome, wrong_reward = active_verify(
                 before_wrong, mutated_after, env._goal
             )
@@ -1019,13 +1099,17 @@ def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         _scan_text_for_pii(raw_rec, spec["layer_t_recording"])
         rec = json.loads(raw_rec)
         if not isinstance(rec, dict) or rec.get("format") != "cu.layer_t/1.0":
-            raise GateError("Layer T recording JSON must declare format: cu.layer_t/1.0")
+            raise GateError(
+                "Layer T recording JSON must declare format: cu.layer_t/1.0"
+            )
         if rec.get("scrubbed") is not True or rec.get("synthetic_only") is not True:
             raise GateError(
                 "Layer T recording must declare scrubbed: true and synthetic_only: true"
             )
         if not isinstance(rec.get("events"), list) or not rec["events"]:
-            raise GateError("Layer T recording must include at least one scrubbed event")
+            raise GateError(
+                "Layer T recording must include at least one scrubbed event"
+            )
 
     check_verifier_has_no_mocks(submission_dir / "verify.py")
     verify_mod = _load_python_module(submission_dir / "verify.py")
@@ -1131,7 +1215,9 @@ def validate_red_team(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         else (REPO_ROOT / raw_target).resolve()
     )
     if not target_dir.is_dir():
-        raise GateError(f"Red-Team target_task directory not found: {spec['target_task']}")
+        raise GateError(
+            f"Red-Team target_task directory not found: {spec['target_task']}"
+        )
 
     target_env, target_fixture_mod, target_spec = load_track_1a_env(target_dir)
     verifier_name = target_spec["verifier"]
@@ -1142,7 +1228,10 @@ def validate_red_team(submission_dir: Path, *, resets: int = 10) -> dict[str, An
     regression_mod = _load_python_module(submission_dir / "regression_test.py")
 
     hardened_verifiers = getattr(hardened_mod, "VERIFIERS", None)
-    if not isinstance(hardened_verifiers, dict) or verifier_name not in hardened_verifiers:
+    if (
+        not isinstance(hardened_verifiers, dict)
+        or verifier_name not in hardened_verifiers
+    ):
         raise GateError(
             f"hardened_verify.py must register VERIFIERS[{verifier_name!r}]"
         )
@@ -1282,7 +1371,9 @@ def _resolve_git_commit_sha(repo_root: Path | None = None) -> str:
     return "0" * 40
 
 
-def _load_or_generate_signing_key(signing_key_path: Path | None = None) -> Ed25519PrivateKey:
+def _load_or_generate_signing_key(
+    signing_key_path: Path | None = None,
+) -> Ed25519PrivateKey:
     env_hex = os.environ.get("COMMONS_SIGNING_KEY_HEX", "").strip()
     if signing_key_path is not None:
         raw = signing_key_path.read_text(encoding="utf-8").strip()
@@ -1293,11 +1384,7 @@ def _load_or_generate_signing_key(signing_key_path: Path | None = None) -> Ed255
 
 
 def public_key_hex_from_private(private_key: Ed25519PrivateKey) -> str:
-    return (
-        private_key.public_key()
-        .public_bytes(Encoding.Raw, PublicFormat.Raw)
-        .hex()
-    )
+    return private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
 
 def sign_receipt(
@@ -1359,13 +1446,19 @@ def verify_receipt_object(
 
     for int_field in ("reset_count", "independent_reproductions"):
         if type(receipt[int_field]) is not int or receipt[int_field] < 0:
-            raise GateError(f"{source_label}: {int_field} must be a non-negative integer")
+            raise GateError(
+                f"{source_label}: {int_field} must be a non-negative integer"
+            )
 
     rate = receipt["stock_vlm_pass_rate"]
     if rate is not None and (
-        isinstance(rate, bool) or not isinstance(rate, (int, float)) or not (0.0 <= float(rate) <= 1.0)
+        isinstance(rate, bool)
+        or not isinstance(rate, (int, float))
+        or not (0.0 <= float(rate) <= 1.0)
     ):
-        raise GateError(f"{source_label}: stock_vlm_pass_rate must be null or float in [0.0, 1.0]")
+        raise GateError(
+            f"{source_label}: stock_vlm_pass_rate must be null or float in [0.0, 1.0]"
+        )
 
     fg = receipt["frontier_gap"]
     if fg is not None and type(fg) is not bool:
@@ -1375,13 +1468,17 @@ def verify_receipt_object(
     if not isinstance(commit_sha, str) or not HEX40_RE.fullmatch(commit_sha):
         raise GateError(f"{source_label}: commit_sha must be 40-char lowercase hex")
     if commit_sha.startswith("b4c0e3d8"):
-        raise GateError(f"{source_label}: placeholder commit_sha {commit_sha!r} is forbidden")
+        raise GateError(
+            f"{source_label}: placeholder commit_sha {commit_sha!r} is forbidden"
+        )
 
     ts = receipt["timestamp_utc"]
     if not isinstance(ts, str) or not ISO_UTC_RE.fullmatch(ts):
         raise GateError(f"{source_label}: timestamp_utc must be ISO-8601 UTC string")
     if ts.endswith("T00:00:00Z") or ts.endswith("T00:00:00.000Z"):
-        raise GateError(f"{source_label}: zero midnight placeholder timestamp_utc is forbidden")
+        raise GateError(
+            f"{source_label}: zero midnight placeholder timestamp_utc is forbidden"
+        )
     try:
         datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError as exc:
@@ -1414,7 +1511,11 @@ def load_trusted_receipt_keys(receipts_dir: Path) -> set[str]:
     if not keys_path.is_file():
         raise GateError(f"Missing public verifying key registry: {keys_path}")
     data = json.loads(keys_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("keys"), list) or not data["keys"]:
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("keys"), list)
+        or not data["keys"]
+    ):
         raise GateError(f"{keys_path}: must contain a non-empty 'keys' list")
     trusted: set[str] = set()
     for entry in data["keys"]:
@@ -1448,7 +1549,9 @@ def verify_receipts_dir(receipts_dir: Path) -> list[dict[str, Any]]:
             obj = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise GateError(f"{path.name}: invalid JSON: {exc}") from exc
-        verify_receipt_object(obj, trusted_public_keys=trusted_keys, source_label=path.name)
+        verify_receipt_object(
+            obj, trusted_public_keys=trusted_keys, source_label=path.name
+        )
         rid = obj["receipt_id"]
         if rid in seen_ids:
             raise GateError(f"{path.name}: duplicate receipt_id {rid!r}")
@@ -1521,7 +1624,9 @@ def emit_receipt_from_result(
         keys_doc = json.loads(keys_path.read_text(encoding="utf-8"))
     else:
         keys_doc = {"schema_version": "commons.keys/0.2", "keys": []}
-    existing = {k.get("public_key_hex") for k in keys_doc.get("keys", []) if isinstance(k, dict)}
+    existing = {
+        k.get("public_key_hex") for k in keys_doc.get("keys", []) if isinstance(k, dict)
+    }
     if pubkey_hex not in existing:
         keys_doc.setdefault("keys", []).append(
             {
@@ -1613,10 +1718,15 @@ def discover_changed_submissions(
     for rel in commons_changed:
         rel_path = Path(rel)
         parts = rel_path.parts
-        if len(parts) >= 3 and parts[0] == "commons" and parts[1] in (
-            "submissions",
-            "fixtures",
-            "starters",
+        if (
+            len(parts) >= 3
+            and parts[0] == "commons"
+            and parts[1]
+            in (
+                "submissions",
+                "fixtures",
+                "starters",
+            )
         ):
             sub_dir = root / parts[0] / parts[1] / parts[2]
             if sub_dir.is_dir() and any(
@@ -1634,6 +1744,7 @@ def is_commons_doc(rel: str) -> bool:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         prog="commons_ci_gate.py",
         description=(
             "Automated offline CI gate for OpenAdapt Commons submissions "
@@ -1729,7 +1840,8 @@ def main(argv: list[str] | None = None) -> int:
 
     commons_changed: list[str] = []
     declared_commons_pr = args.declare_commons_pr or (
-        os.environ.get("COMMONS_PR_DECLARED", "").strip().lower() in {"1", "true", "yes"}
+        os.environ.get("COMMONS_PR_DECLARED", "").strip().lower()
+        in {"1", "true", "yes"}
     )
     if args.changed_from:
         changed_subs, commons_changed = discover_changed_submissions(args.changed_from)
@@ -1758,7 +1870,9 @@ def main(argv: list[str] | None = None) -> int:
     # Handle --changed-from when no valid submissions were discovered.
     if args.changed_from and not targets:
         # A change to the guides directly under commons/ needs no submission.
-        docs_only = bool(commons_changed) and all(is_commons_doc(rel) for rel in commons_changed)
+        docs_only = bool(commons_changed) and all(
+            is_commons_doc(rel) for rel in commons_changed
+        )
         if (commons_changed and not docs_only) or declared_commons_pr:
             err_msg = (
                 "PR touches commons/ (or declares a Commons PR) but contains zero valid "
@@ -1777,7 +1891,9 @@ def main(argv: list[str] | None = None) -> int:
                 "results": [],
             }
             if args.json_out:
-                args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+                args.json_out.write_text(
+                    json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+                )
             print(f"FAIL: {err_msg}", file=sys.stderr)
             return 1
 
@@ -1791,7 +1907,9 @@ def main(argv: list[str] | None = None) -> int:
             "results": [],
         }
         if args.json_out:
-            args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_text(
+                json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+            )
         print(f"OK: {summary['status']}")
         return 0 if failures == 0 else 1
 
@@ -1806,7 +1924,9 @@ def main(argv: list[str] | None = None) -> int:
             "results": [],
         }
         if args.json_out:
-            args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_text(
+                json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+            )
         if args.verify_receipts is None:
             print("OK: no Commons submissions selected to validate.")
         return 0 if failures == 0 else 1

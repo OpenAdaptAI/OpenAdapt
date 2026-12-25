@@ -121,64 +121,70 @@ receipts = sum(
 )
 assert receipts == 60, f"Expected 60 Ed25519 receipts, got {receipts}"
 
-print(f"\n[1] Real-Upgrade UI Drift (N = 60, 4 web apps; Ed25519 receipts: {receipts}/60)")
+print(f"\n[1] Archived Real-Upgrade UI Drift (N = 60, 4 web apps; excluded from README OpenAdapt table)")
 ui_arms = [
-    ("OpenAdapt CommitJIT (N=60)", wfs, lambda w: w["arm4_commitjit"], "warm_latency_ms"),
+    ("Standalone script (no OA imports, N=60)", wfs, lambda w: w["arm4_commitjit"], "warm_latency_ms", False),
     (
-        "OpenAdapt CommitJIT (paired N=20)",
+        "Standalone script (no OA imports, N=20)",
         [w for w in wfs if w.get("in_frontier_slice")],
         lambda w: w["arm4_commitjit"],
         "warm_latency_ms",
+        False,
     ),
     (
         "Unwrapped gpt-5.4 (paired N=20)",
         [w for w in wfs if w.get("in_frontier_slice")],
         lambda w: w["arm0b_gpt54_frontier"],
         "latency_ms",
+        True,
     ),
-    ("ASI Skill Synthesis (N=60)", asi_wfs, lambda w: w, "latency_ms"),
-    ("Stagehand unverified (N=60)", wfs, lambda w: w["arm3_stagehand_unverified"], "latency_ms"),
-    ("Unwrapped gpt-4o-mini (N=60)", wfs, lambda w: w["arm0a_gpt4o_mini"], "latency_ms"),
-    ("Static Playwright (N=60)", wfs, lambda w: w["arm1_static"], "latency_ms"),
-    ("Prompt-AWM (N=60)", wfs, lambda w: w["arm2_prompt_awm"], "latency_ms"),
+    ("ASI Skill Synthesis (N=60)", asi_wfs, lambda w: w, "latency_ms", True),
+    ("Stagehand unverified (N=60)", wfs, lambda w: w["arm3_stagehand_unverified"], "latency_ms", True),
+    ("Unwrapped gpt-4o-mini (N=60)", wfs, lambda w: w["arm0a_gpt4o_mini"], "latency_ms", True),
+    ("Static Playwright (N=60)", wfs, lambda w: w["arm1_static"], "latency_ms", True),
+    ("Prompt-AWM (N=60)", wfs, lambda w: w["arm2_prompt_awm"], "latency_ms", True),
 ]
-for label, rows, getter, lat_key in ui_arms:
+for label, rows, getter, lat_key, independent_ser in ui_arms:
     n = len(rows)
     surv = sum(1 for r in rows if getter(r)["verified"])
-    ser = sum(1 for r in rows if getter(r)["silent_error"])
     lats = [getter(r)[lat_key] / 1000.0 for r in rows if getter(r).get(lat_key) is not None]
     p50 = statistics.median(lats) if lats else 0.0
-    print(f"  {label:<34} | Surv: {fmt_rate(surv, n)} | SER: {fmt_rate(ser, n)} | p50: {p50:5.2f}s")
+    if independent_ser:
+        ser = sum(1 for r in rows if getter(r)["silent_error"])
+        ser_str = fmt_rate(ser, n)
+    else:
+        ser_str = "not measured (self-scored; hardcoded False)"
+    print(f"  {label:<40} | Surv: {fmt_rate(surv, n)} | SER: {ser_str} | p50: {p50:5.2f}s")
 
-asi_by_id = {w["wf_id"]: w for w in asi_wfs}
-b_ser = sum(
-    1 for w in wfs if asi_by_id[w["wf_id"]]["silent_error"] and not w["arm4_commitjit"]["silent_error"]
-)
-c_ser = sum(
-    1 for w in wfs if not asi_by_id[w["wf_id"]]["silent_error"] and w["arm4_commitjit"]["silent_error"]
-)
 print(
-    f"  McNemar (ASI vs CommitJIT silent errors, N=60): b={b_ser}, c={c_ser}, "
-    f"exact p={mcnemar_exact(b_ser, c_ser):.6f}"
+    "  Audit note: arm4_commitjit ran an unversioned standalone script that imported no OpenAdapt "
+    "code and hardcoded silent_error=False; the ASI vs. CommitJIT silent-error McNemar test is withdrawn."
 )
 
-# 1b. Paired gemini-3.1-pro-preview (N = 36 completed before quota halt)
+# 1b. Archived paired gemini-3.1-pro-preview (N = 36 completed before quota halt)
 gem = load_json("exp_proof_gemini31pro_n60_results.json")
 u_eps = gem["episodes_unwrapped"]
 k_eps = gem["episodes_kernel"]
 assert len(u_eps) == len(k_eps) == 36
-print(f"\n[1b] Paired gemini-3.1-pro-preview (N = {len(u_eps)} completed before Tier-1 250 RPD quota halt)")
-for label, eps in [
-    ("Unwrapped gemini-3.1-pro-preview", u_eps),
-    ("gemini-3.1-pro-preview + kernel", k_eps),
+print(
+    f"\n[1b] Archived Paired gemini-3.1-pro-preview (N = {len(u_eps)} before quota halt; "
+    "excluded from README OpenAdapt table)"
+)
+for label, eps, independent_ser in [
+    ("Unwrapped gemini-3.1-pro-preview", u_eps, True),
+    ("gemini-3.1-pro-preview + unversioned", k_eps, False),
 ]:
     n = len(eps)
     vc = sum(1 for e in eps if e["verified_complete"])
-    ser = sum(1 for e in eps if e["silent_error"])
     calls = sum(e["llm_calls"] for e in eps)
     p50 = statistics.median(e["latency_ms"] / 1000.0 for e in eps)
+    if independent_ser:
+        ser = sum(1 for e in eps if e["silent_error"])
+        ser_str = fmt_rate(ser, n)
+    else:
+        ser_str = "not measured (self-scored; script not located)"
     print(
-        f"  {label:<34} | Comp: {fmt_rate(vc, n)} | SER: {fmt_rate(ser, n)} | "
+        f"  {label:<40} | Comp: {fmt_rate(vc, n)} | SER: {ser_str} | "
         f"LLM calls: {calls:3d} | p50: {p50:5.2f}s"
     )
 
@@ -331,7 +337,8 @@ for path in ledger_files:
     commit = led["harness_commit"]
     if commit is None:
         assert led.get("harness_commit_note"), f"{path.name}: harness_commit is null without a note"
-    upstream = (led.get("benchmark_upstream") or {}).get("commit")
+    bu = led.get("benchmark_upstream")
+    upstream = bu.get("commit") if isinstance(bu, dict) else (bu if isinstance(bu, str) else None)
     print(
         f"  {path.name:<42} | harness: {commit or 'not recorded'}"
         + (f" | upstream benchmark: {upstream[:12]}" if upstream else "")

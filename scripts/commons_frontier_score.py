@@ -107,7 +107,10 @@ def score_frontier_gap(
     task_dir = task_dir.resolve()
     env, _fixture_mod, spec = gate.load_track_1a_env(task_dir)
     maturity_tier = gate.normalize_maturity_tier(spec.get("maturity"))
-    if not allow_fixture_tested and maturity_tier not in ("App tested", "Independently reproduced"):
+    if not allow_fixture_tested and maturity_tier not in (
+        "App tested",
+        "Independently reproduced",
+    ):
         raise gate.GateError(
             f"Frontier-gap scoring requires an 'App tested' task (got {maturity_tier!r}). "
             "Pass --allow-fixture-tested to override during local testing."
@@ -124,7 +127,9 @@ def score_frontier_gap(
 
     with env:
         if env._policy is None:
-            raise gate.GateError("Task fixture.py must expose baseline policy(obs, info)")
+            raise gate.GateError(
+                "Task fixture.py must expose baseline policy(obs, info)"
+            )
         for idx, seed in enumerate(seeds):
             # 1. Human / reference baseline verifier pass on this seed.
             obs, info = env.reset(seed=seed)
@@ -133,7 +138,12 @@ def score_frontier_gap(
                 obs, reward, terminated, truncated, info = env.step(action)
                 if terminated or truncated:
                     break
-            human_ok = bool(terminated and not truncated and reward == 1.0 and info.get("outcome") == "verified")
+            human_ok = bool(
+                terminated
+                and not truncated
+                and reward == 1.0
+                and info.get("outcome") == "verified"
+            )
             if human_ok:
                 human_passes += 1
 
@@ -153,7 +163,10 @@ def score_frontier_gap(
                     _, v_reward, v_term, v_trunc, v_info = env.step(vlm_action)
                     stock_outcome = str(v_info.get("outcome", "unknown"))
                     stock_ok = bool(
-                        v_term and not v_trunc and v_reward == 1.0 and stock_outcome == "verified"
+                        v_term
+                        and not v_trunc
+                        and v_reward == 1.0
+                        and stock_outcome == "verified"
                     )
                 except Exception:
                     stock_outcome = "action_error"
@@ -193,10 +206,13 @@ def score_frontier_gap(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         prog="commons_frontier_score.py",
         description="Score an App tested Commons task against a stock open-weights VLM (Qwen2.5-VL-7B).",
     )
-    parser.add_argument("task_dir", type=Path, help="Path to an App tested Track 1A task directory.")
+    parser.add_argument(
+        "task_dir", type=Path, help="Path to an App tested Track 1A task directory."
+    )
     parser.add_argument(
         "--endpoint",
         default=DEFAULT_ENDPOINT,
@@ -250,7 +266,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.metadata_out is not None:
         args.metadata_out.parent.mkdir(parents=True, exist_ok=True)
-        args.metadata_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.metadata_out.write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8"
+        )
 
     print(
         f"SCORED {report['task_id']} [{report['stock_model_id']}]: "

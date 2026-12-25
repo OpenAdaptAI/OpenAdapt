@@ -39,7 +39,9 @@ def render(report: dict[str, Any] | None, *, keys_changed: bool = False) -> str:
     """Render the comment body. `report` is None when the gate wrote no report."""
     lines = [MARKER, "### OpenAdapt Commons preview", ""]
     if not isinstance(report, dict):
-        lines.append("**Fail.** The gate stopped before it wrote a report. See the workflow log.")
+        lines.append(
+            "**Fail.** The gate stopped before it wrote a report. See the workflow log."
+        )
         return "\n".join(lines) + "\n"
 
     results = report.get("results") or []
@@ -63,16 +65,27 @@ def render(report: dict[str, Any] | None, *, keys_changed: bool = False) -> str:
         for res in results[:MAX_ROWS]:
             name = code(relative_submission(res.get("submission", "")))
             if res.get("passed") is True:
-                track = TRACK_LABELS.get(str(res.get("track")), code(res.get("track", "")))
-                caught = "rejected" if res.get("wrong_state_rejected") is True else "not checked"
+                track = TRACK_LABELS.get(
+                    str(res.get("track")), code(res.get("track", ""))
+                )
+                caught = (
+                    "rejected"
+                    if res.get("wrong_state_rejected") is True
+                    else "not checked"
+                )
                 lines.append(
                     f"| {name} | Pass | {track} | {code(res.get('maturity_tier', ''))} "
                     f"| {code(res.get('resets_passed', ''))} | {caught} |"
                 )
             else:
-                lines.append(f"| {name} | Fail: {code(res.get('error', 'unknown error'))} | | | | |")
+                lines.append(
+                    f"| {name} | Fail: {code(res.get('error', 'unknown error'))} | | | | |"
+                )
         if len(results) > MAX_ROWS:
-            lines += ["", f"{len(results) - MAX_ROWS} more submissions are in the workflow log."]
+            lines += [
+                "",
+                f"{len(results) - MAX_ROWS} more submissions are in the workflow log.",
+            ]
 
         warnings = [w for res in results for w in res.get("warnings") or []]
         if warnings:
@@ -80,10 +93,14 @@ def render(report: dict[str, Any] | None, *, keys_changed: bool = False) -> str:
 
     lines.append("")
     if report.get("receipts_error"):
-        lines.append(f"Receipts: **signature check failed.** {code(report['receipts_error'])}")
+        lines.append(
+            f"Receipts: **signature check failed.** {code(report['receipts_error'])}"
+        )
     elif report.get("receipts_verified"):
         count = len(report["receipts_verified"])
-        lines.append(f"Receipts: {count} Ed25519 signatures in `commons/receipts/` are valid.")
+        lines.append(
+            f"Receipts: {count} Ed25519 signatures in `commons/receipts/` are valid."
+        )
     else:
         lines.append("Receipts: none to check.")
     if keys_changed:
@@ -98,9 +115,15 @@ def render(report: dict[str, Any] | None, *, keys_changed: bool = False) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--report", type=Path, required=True, help="JSON from commons_ci_gate.py")
-    parser.add_argument("--out", type=Path, required=True, help="Markdown file to write")
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False, description=__doc__.splitlines()[0]
+    )
+    parser.add_argument(
+        "--report", type=Path, required=True, help="JSON from commons_ci_gate.py"
+    )
+    parser.add_argument(
+        "--out", type=Path, required=True, help="Markdown file to write"
+    )
     parser.add_argument(
         "--keys-changed",
         action="store_true",
@@ -111,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
         report = json.loads(args.report.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         report = None
-    args.out.write_text(render(report, keys_changed=args.keys_changed), encoding="utf-8")
+    args.out.write_text(
+        render(report, keys_changed=args.keys_changed), encoding="utf-8"
+    )
     return 0
 
 
