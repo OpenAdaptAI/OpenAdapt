@@ -71,29 +71,6 @@ def test_rows_agree_with_ledger_summaries() -> None:
     """Per-run counts match each ledger's own summary, so an extractor can't drift silently."""
     rows = {row.ledgers[0]: row for row in table.task_rows()}
 
-    ui = table.load(table.UI_DRIFT)["summary"]
-    ui_row = rows[table.UI_DRIFT]
-    assert ui_row.wrapped.verified == ui["arm4_commitjit_n60"]["verified_count"]
-    assert (
-        ui_row.wrapped.silent_errors == ui["arm4_commitjit_n60"]["silent_error_count"]
-    )
-    stagehand = ui_row.strongest_baseline
-    assert stagehand.name == "Stagehand-style self-heal"
-    assert (
-        stagehand.silent_errors
-        == ui["arm3_stagehand_unverified_n60"]["silent_error_count"]
-    )
-
-    gem = table.load(table.GEMINI)["summary"]
-    gem_row = rows[table.GEMINI]
-    for arm, key in (
-        (gem_row.wrapped, "kernel_gemini_3_1_pro_preview"),
-        (gem_row.strongest_baseline, "unwrapped_gemini_3_1_pro_preview"),
-    ):
-        assert arm.verified == gem[key]["verified_complete"]
-        assert arm.silent_errors == gem[key]["silent_errors"]
-        assert arm.halted == gem[key]["halted"]
-
     for name, prefix in (
         (table.HAB_SINGLE, "clean_commit_jit"),
         (table.HAB_MULTI, "clean_multitab_jit"),
@@ -146,10 +123,13 @@ def test_ledger_has_no_internal_paths_or_labels(path: Path) -> None:
     assert not hits, f"{path.name} carries internal paths or labels: {hits}"
 
 
-def test_self_scored_silent_errors_are_not_published_as_zero() -> None:
-    """A read-back that is also the scoring check can't measure silent errors."""
-    rows = {row.ledgers[0]: row for row in table.task_rows()}
-    for name in (table.UI_DRIFT, table.GEMINI):
-        assert rows[name].wrapped.cell().split(" / ")[1] == "not measured"
+def test_unversioned_self_scored_ui_drift_ledgers_are_excluded_from_readme() -> None:
+    """The unversioned UI-drift and Gemini ledgers must never appear as OpenAdapt rows."""
+    row_ledgers = {name for row in table.task_rows() for name in row.ledgers}
+    for name in (table.UI_DRIFT, table.ASI, table.GEMINI):
+        assert name not in row_ledgers
+        assert name in table.NOT_IN_README
     block = table.render()
-    assert "not measured" in block
+    assert "Real web app upgrades" not in block
+    assert "219 model calls" not in block
+    assert "benchmarks/public-runs/README.md" in block

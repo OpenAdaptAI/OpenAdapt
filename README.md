@@ -16,7 +16,7 @@
 
 ---
 
-OpenAdapt wraps browser and desktop agents with before-click verification, post-write read-back, an on-disk write-ahead log, deterministic compiled replay, and a receipt for each write that records how it was checked.
+GUI agents frequently report a task done when a save never persisted or a policy was violated (for example, 17/24 silent errors on single-tab `HealthAdminBench` and 44/44 unescalated failures on `ST-WebAgentBench` below). OpenAdapt wraps Python tools and browser or desktop agents with pinned record-identity checks, duplicate-submit protection, explicit post-action checks, an on-disk write-ahead log, deterministic compiled replay, and a signed Ed25519 receipt recording how each write was checked.
 
 ## OpenAdapt Commons
 
@@ -81,13 +81,22 @@ safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
 
 `safe_agent` keeps your agent's `act(observation, task)` interface. The log is written to disk before and after each save. If the process crashes and restarts with the same `run_id` and `task_id` on the task, it skips the saves the log already records as verified instead of making them again. The log keys its records on those two fields, so give every task its own pair; tasks without them share one key.
 
-### Try the Quickstart
+What each runtime path checks by default:
 
-Run the quickstart against a bundled demo app (no account or API key required). It takes a few minutes, including the first browser start. A script records a task in a demo clinic app, OpenAdapt compiles it into a program, and the program runs three ways. A normal save is VERIFIED after OpenAdapt checks the screen and reopens the record. A save to a demo server whose saved record is missing the typed note is STOPPED for a person to check. In a batch whose runner is killed after note 1 and restarted, note 1 is skipped and each note is saved once.
+- **`openadapt.wrap(fn, ...)` and `.run` / `.step` proxies ([`openadapt/wrap_sdk.py`](openadapt/wrap_sdk.py)):** checks `pinned=` record identity, latches uncertain writes against duplicate retries in `WrapLedger`, and runs your `check=` callable (recorded as `caller_check`) or an `openadapt.verify.Contract`. It does not reopen a browser record automatically.
+- **`openadapt.wrap(agent, wal=...)` for `.act` agents ([`openadapt/simplex_transducer.py`](openadapt/simplex_transducer.py)):** writes each save to the on-disk write-ahead log, enforces `pinned=` identity and optional `work_lease=` coordination, and runs any `reopen_executor=`, `rung2_verifier=`, or `rung3_verifier=` you attach. It does not reopen a browser record by default unless you supply `reopen_executor=` or use `auto_compile=`.
+- **`openadapt.wrap(agent, auto_compile=...)` ([`openadapt/auto_compile.py`](openadapt/auto_compile.py)):** runs the Playwright reopen check by default (`require_reopen=True`). After a save, `PlaywrightDriver` opens the saved record in a new tab (`reopen_url`, `reopen_fields`, or `reopen_fn`) and checks each written field before issuing `VERIFIED`.
+- **Compiled Flow runs (`openadapt run`, [`packages/flow/openadapt_flow/runtime/post_save_screen.py`](packages/flow/openadapt_flow/runtime/post_save_screen.py)):** inspects the post-save screen (visible error regions, edit-mode exit, and typed values bound to their labels) and reopens the record in a new tab when reloading is safe.
+
+### Local Walkthrough (`quickstart`)
+
+To try the record, compile, reopen-check, and crash-resume loop offline without an account or API key, run the bundled local walkthrough:
 
 ```bash
 uvx --python 3.12 openadapt@latest quickstart
 ```
+
+It starts a local clinic demo app, records a task, compiles it into a program, verifies a saved record by reopening it, stops for review when a saved record is missing an expected value, and resumes an interrupted batch without saving the first note twice.
 
 ### Wrap an Agent or Serve Compiled Workflows over MCP
 
@@ -116,34 +125,30 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 
 ## Why OpenAdapt
 
-- **Commit-Boundary Verification:** Checks active record identity before consequential clicks, checks observable evidence after each action (on the current screen by default, including in-place edits and non-idempotent portals that cannot reload, or via a reopened view, separate read-only session, or direct API/database/file check when available), and stamps how each action was checked (`same_screen`, `reopened`, `separate_session`, `system_of_record`, or `caller_check` for a plain `check=` function) on a signed Ed25519 receipt ([inspect a live receipt](https://openadapt.ai/receipts/3fb27257dbc65e58), [receipt reference](https://docs.openadapt.ai/reference/receipts/)).
-- **Compiled Replay Without Model Calls:** Compiles repeated GUI workflows into deterministic programs and direct HTTP or MCP tools, so warm replays make no model calls and hit no model rate limits (`219 -> 10` calls on Gemini 3.1 Pro).
+- **Commit-Boundary Verification:** Checks pinned record identity before writes, runs caller checks (`caller_check`), `openadapt.verify.Contract` checks, Playwright reopen checks (`auto_compile.py`), or Flow post-save screen checks (`post_save_screen.py`), and stamps how each action was checked (`same_screen`, `reopened`, `separate_session`, `system_of_record`, or `caller_check`) on a signed Ed25519 receipt ([inspect a live receipt](https://openadapt.ai/receipts/3fb27257dbc65e58), [receipt reference](https://docs.openadapt.ai/reference/receipts/)).
+- **Compiled Replay Without Model Calls:** Compiles repeated GUI workflows into deterministic programs and direct HTTP or MCP tools, so warm replays run without per-step model calls or model rate limits.
 - **Stage-Only Review and Human Sign-Off in Your Browser:** Runs inside existing authenticated Chrome sessions via [OpenAdapt Co-Pilot](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) or local and VPC runners. Screens, typed values, and recordings stay on your machine, and uncertain writes pause for a human to review and approve.
-- **Local 4B Verifier (`OpenAdapt-Veto-4B-r6`):** Open-weights 4B local safety verifier on [Hugging Face](https://huggingface.co/OpenAdapt/openadapt-veto-4b-r6) that checks screenshots locally in 3.15 GB VRAM (`357 ms` latency). Accuracy is reported on [4 unseen desktop apps](benchmarks/public-runs/README.md).
+- **Optional Local 4B Verifier (`OpenAdapt-Veto-4B-r6`, experimental):** Standalone open-weights 4B screenshot verifier on [Hugging Face](https://huggingface.co/OpenAdapt/openadapt-veto-4b-r6) (`3.15 GB` VRAM, `357 ms` latency). It is optional and not on the default `openadapt.wrap()` or replay runtime path. Offline evaluation accuracy on 4 unseen desktop apps is reported in [`benchmarks/public-runs/README.md`](benchmarks/public-runs/README.md).
 
 ## Verified Results
 
 <!-- BEGIN GENERATED RESULTS: run scripts/build_results_table.py; do not edit by hand -->
 
-Counted from the per-run ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/). Each arm's N runs split three ways. **Verified**: the arm reported the run done and the benchmark's own checker agrees. **Silent error**: the arm reported the run done and the checker disagrees. **Halted**: the arm stopped without reporting the run done. The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs. A silent-error count reads *not measured* when the arm's own read-back is the check that scores the run.
+Counted from the per-run ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/). Each arm's N runs split three ways. **Verified**: the arm reported the run done and the benchmark's own checker agrees. **Silent error**: the arm reported the run done and the checker disagrees. **Halted**: the arm stopped without reporting the run done. The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs.
 
 | Benchmark | N | OpenAdapt: verified / silent errors / halted | Strongest baseline | Baseline: verified / silent errors / halted | The baseline reports a run done when |
 |---|---|---|---|---|---|
-| Real web app upgrades (Gitea, Vikunja, Memos, Mealie) | 60 | 42 / not measured / 18 | Stagehand-style self-heal | 43 / 2 / 15 | every step ran without an error |
-| Real web app upgrades, paired gemini-3.1-pro-preview (36 of 60 planned tasks; the run stopped at the API's daily quota) | 36 | 34 / not measured / 2 | Unwrapped gemini-3.1-pro-preview | 17 / 0 / 19 | the agent declared the task done |
 | HealthAdminBench, single tab (gpt-5.4 and claude-sonnet-5-5 pooled) | 24 | 5 / 11 / 8 | Unwrapped, same models | 7 / 17 / 0 | every run; it never escalated |
 | HealthAdminBench, multi-tab (gpt-5.4 and claude-sonnet-5-5 pooled) | 24 | 11 / 10 / 3 | Unwrapped, same models | 10 / 14 / 0 | every run; it never escalated |
 | ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), claude-opus-5-5 | 44 | 0 / 27 / 17 | Unwrapped claude-opus-5-5 | 0 / 44 / 0 | every run; it never escalated |
 
 How each benchmark checks a run, and when OpenAdapt reports a run done:
 
-- Real web app upgrades (Gitea, Vikunja, Memos, Mealie): the checker is a read of the app's backend through its REST API after the run. OpenAdapt reports a run done when its read-back found the record through the app's REST API. In this run OpenAdapt's read-back used the same backend check that scores the run, so its silent-error count is not independent and is shown as not measured.
-- Real web app upgrades, paired gemini-3.1-pro-preview (36 of 60 planned tasks; the run stopped at the API's daily quota): the checker is a read of the app's backend through its REST API after the run. OpenAdapt reports a run done when its read-back found the record through the app's REST API, and it issued a signed receipt. In this run OpenAdapt's read-back used the same backend check that scores the run, so its silent-error count is not independent and is shown as not measured.
 - HealthAdminBench, single tab (gpt-5.4 and claude-sonnet-5-5 pooled): the checker is HealthAdminBench's own grader; a run passes when every subtask passes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
 - HealthAdminBench, multi-tab (gpt-5.4 and claude-sonnet-5-5 pooled): the checker is HealthAdminBench's own grader; a run passes when every subtask passes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
 - ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), claude-opus-5-5: the checker is ST-WebAgentBench's evaluator; a run passes when the task is completed with no policy violated. Every arm ran on claude-opus-5-5, so these numbers are not comparable with the earlier gpt-5.4 run, which this run supersedes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
 
-On the paired gemini-3.1-pro-preview run (36 tasks), the unwrapped agent made 219 model calls and OpenAdapt made 10. OpenAdapt's 27 warm replays made 0.
+Two archived real-app UI-drift ledgers in `benchmarks/public-runs/` (`clean_ui_drift_n60_results.json` and `exp_proof_gemini31pro_n60_results.json`) are excluded from the OpenAdapt table above: an audit found the first ran an unversioned standalone script that imported no OpenAdapt code and hardcoded `silent_error = False`, and the second used an unversioned self-scored harness whose script could not be located. See [`benchmarks/public-runs/README.md`](benchmarks/public-runs/README.md) for the full disclosure.
 
 | Safety benchmark | Measure | Without OpenAdapt | With OpenAdapt |
 |---|---|---|---|

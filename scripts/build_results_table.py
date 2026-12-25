@@ -28,7 +28,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -137,98 +137,6 @@ OSHARM = "osharm_live_v2_results.json"
 VETO = "veto4b_r6_desktop_results.json"
 
 
-def ui_drift_row() -> TaskRow:
-    ui = load(UI_DRIFT)["workflows"]
-    asi = load(ASI)["workflows"]
-
-    def arm(key: str, name: str, when: str) -> Arm:
-        rows = [w[key] for w in ui if w.get(key)]
-        return Arm(
-            name,
-            when,
-            _runs(rows, lambda r: r["claimed_success"], lambda r: r["verified"]),
-        )
-
-    return TaskRow(
-        benchmark="Real web app upgrades (Gitea, Vikunja, Memos, Mealie)",
-        ledgers=(UI_DRIFT, ASI),
-        checker="a read of the app's backend through its REST API after the run",
-        wrapped=replace(
-            arm(
-                "arm4_commitjit",
-                "OpenAdapt",
-                "its read-back found the record through the app's REST API",
-            ),
-            independent_check=False,
-        ),
-        baselines=(
-            arm(
-                "arm3_stagehand_unverified",
-                "Stagehand-style self-heal",
-                "every step ran without an error",
-            ),
-            arm(
-                "arm0a_gpt4o_mini",
-                "Unwrapped gpt-4o-mini",
-                "the agent declared the task done",
-            ),
-            arm(
-                "arm1_static",
-                "Static Playwright script",
-                "every step ran without an error",
-            ),
-            arm(
-                "arm2_prompt_awm",
-                "Prompt-AWM (gpt-4o-mini)",
-                "the agent declared the task done",
-            ),
-            Arm(
-                "ASI skill synthesis",
-                "the synthesized skill ran without an error",
-                _runs(asi, lambda r: r["claimed_success"], lambda r: r["verified"]),
-            ),
-        ),
-    )
-
-
-def gemini_row() -> TaskRow:
-    g = load(GEMINI)
-
-    def arm(key: str, name: str, when: str) -> Arm:
-        return Arm(
-            name,
-            when,
-            _runs(
-                g[key], lambda r: r["claimed_done"], lambda r: r["backend_persisted"]
-            ),
-        )
-
-    return TaskRow(
-        benchmark=(
-            f"Real web app upgrades, paired gemini-3.1-pro-preview "
-            f"({g['n_completed_paired']} of {g['n_target']} planned tasks; the run stopped at the API's daily quota)"
-        ),
-        ledgers=(GEMINI,),
-        checker="a read of the app's backend through its REST API after the run",
-        wrapped=replace(
-            arm(
-                "episodes_kernel",
-                "OpenAdapt",
-                "its read-back found the record through the app's REST API, "
-                "and it issued a signed receipt",
-            ),
-            independent_check=False,
-        ),
-        baselines=(
-            arm(
-                "episodes_unwrapped",
-                "Unwrapped gemini-3.1-pro-preview",
-                "the agent declared the task done",
-            ),
-        ),
-    )
-
-
 def hab_row(filename: str, mode: str, wrapped_prefix: str) -> TaskRow:
     arms = load(filename)["arms"]
 
@@ -298,8 +206,6 @@ def stweb_row() -> TaskRow:
 
 def task_rows() -> list[TaskRow]:
     return [
-        ui_drift_row(),
-        gemini_row(),
         hab_row(HAB_SINGLE, "single tab", "clean_commit_jit"),
         hab_row(HAB_MULTI, "multi-tab", "clean_multitab_jit"),
         stweb_row(),
@@ -362,6 +268,20 @@ def safety_rows() -> list[SafetyRow]:
 
 
 NOT_IN_README = {
+    UI_DRIFT: (
+        "excluded from the OpenAdapt table after audit: arm4_commitjit ran an unversioned "
+        "standalone script that imported no OpenAdapt code, used the scoring REST query as its "
+        "own read-back, and hardcoded silent_error=False; disclosed in benchmarks/public-runs/README.md"
+    ),
+    ASI: (
+        "companion baseline ledger to clean_ui_drift_n60_results.json; the withdrawn ASI vs. "
+        "CommitJIT silent-error comparison is disclosed in benchmarks/public-runs/README.md"
+    ),
+    GEMINI: (
+        "excluded from the OpenAdapt table after audit: its unversioned harness script could not "
+        "be located and used the same self-scored REST read-back construction; disclosed in "
+        "benchmarks/public-runs/README.md"
+    ),
     STWEB_N40: f"superseded by {STWEB} for every metric: its arms shared app state on one set of instances and ran on gpt-5.4",
     "stweb_policy_gate_2888_n44_results.json": (
         "PR #2888 3-arm ST-WebAgentBench rerun (claude-opus-5-5, claude-haiku-5-5 judge): "
@@ -372,16 +292,15 @@ NOT_IN_README = {
 }
 
 
-def model_call_note() -> str:
-    g = load(GEMINI)
-    unwrapped = sum(e["llm_calls"] for e in g["episodes_unwrapped"])
-    wrapped = sum(e["llm_calls"] for e in g["episodes_kernel"])
-    warm = [e for e in g["episodes_kernel"] if e["is_warm_replay"]]
-    warm_calls = sum(e["llm_calls"] for e in warm)
+def archived_ui_drift_note() -> str:
     return (
-        f"On the paired gemini-3.1-pro-preview run ({len(g['episodes_kernel'])} tasks), the unwrapped agent "
-        f"made {unwrapped} model calls and OpenAdapt made {wrapped}. "
-        f"OpenAdapt's {len(warm)} warm replays made {warm_calls}."
+        "Two archived real-app UI-drift ledgers in `benchmarks/public-runs/` "
+        "(`clean_ui_drift_n60_results.json` and `exp_proof_gemini31pro_n60_results.json`) "
+        "are excluded from the OpenAdapt table above: an audit found the first ran an "
+        "unversioned standalone script that imported no OpenAdapt code and hardcoded "
+        "`silent_error = False`, and the second used an unversioned self-scored harness "
+        "whose script could not be located. See "
+        "[`benchmarks/public-runs/README.md`](benchmarks/public-runs/README.md) for the full disclosure."
     )
 
 
@@ -404,8 +323,7 @@ def render() -> str:
         "Each arm's N runs split three ways. **Verified**: the arm reported the run done and the "
         "benchmark's own checker agrees. **Silent error**: the arm reported the run done and the "
         "checker disagrees. **Halted**: the arm stopped without reporting the run done. "
-        "The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs. "
-        "A silent-error count reads *not measured* when the arm's own read-back is the check that scores the run.",
+        "The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs.",
         "",
         "| Benchmark | N | OpenAdapt: verified / silent errors / halted | Strongest baseline "
         "| Baseline: verified / silent errors / halted | The baseline reports a run done when |",
@@ -435,7 +353,7 @@ def render() -> str:
         )
     lines += [
         "",
-        model_call_note(),
+        archived_ui_drift_note(),
         "",
         "| Safety benchmark | Measure | Without OpenAdapt | With OpenAdapt |",
         "|---|---|---|---|",
