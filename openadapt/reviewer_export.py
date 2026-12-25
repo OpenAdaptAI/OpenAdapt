@@ -40,7 +40,7 @@ import json
 import platform
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,6 +88,8 @@ CHECK_WORDS: Mapping[str, str] = {
     "system_of_record": "Read back from the system of record.",
     "unchecked": "Not checked after the action.",
     "run_checks": "Each step's check ran on the screen during the run.",
+    "not_recorded": "The receipt did not record how the result was checked.",
+    "counterparty_confirmed": "The counterparty confirmed the result.",
 }
 
 #: What a summary cannot tell its reader, by code.
@@ -177,6 +179,30 @@ class ReviewerExport:
         html_path.write_bytes(self.html.encode("utf-8"))
         return json_path, html_path
 
+    def write_pdf(self, out_dir: str | Path) -> Path:
+        """Print only the in-memory canonical page, never a path or remote URL."""
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(java_script_enabled=False, offline=True)
+                    page.set_content(self.html)
+                    pdf = page.pdf(format="Letter", print_background=True)
+                finally:
+                    browser.close()
+        except Exception as exc:
+            # Playwright can be installed without the matching Chromium binary.
+            raise ReviewerExportError(
+                "Could not print the PDF. Install Playwright with 'python -m pip "
+                "install playwright' and 'python -m playwright install chromium', "
+                "or open reviewer-summary.html in a browser and print to PDF."
+            ) from exc
+        path = Path(out_dir) / "reviewer-summary.pdf"
+        path.write_bytes(pdf)
+        return path
+
 
 @dataclass(frozen=True)
 class ReviewerExportCheck:
@@ -204,23 +230,45 @@ def export_reviewer_summary(
     out_dir: str | Path | None = None,
     task_category: Optional[str] = None,
     signing_key: Any = None,
+    keys: Path | None = None,
+    signer_factory: Callable[[], Any] | None = None,
     sign: bool = True,
     now: Optional[datetime] = None,
 ) -> ReviewerExport:
     """Build a reviewer copy of ``source``; write it to ``out_dir`` when given.
 
     ``source`` is a ``WrapReceipt`` (or its ``to_dict()``), a quickstart run
-    folder holding ``run-summary.json`` and ``seal.json``, or a quickstart
-    ``SealCard``. ``task_category`` is an optional short label such as
+    folder, or a ``SealCard`` from that folder. A run's Seal and signed receipt
+    must verify against the current report. ``keys`` pins a source registry
+    as in ``openadapt verify``. A wrap receipt can also be checked against
+    the signer's own public key. A digest-only wrap receipt can produce
+    only an unsigned copy. ``task_category`` is an optional short label such as
     ``chart-note`` (lowercase letters, digits, ``-`` and ``_``).
 
     ``signing_key`` is an Ed25519 private key (object, 32-byte seed, hex
     seed or PEM path) or a Seal signer with ``sign()`` and ``public_raw()``.
-    With none, this computer's ``openadapt trust init`` key signs it. With
-    no key at all, or ``sign=False``, the copy says ``unsigned_summary``.
+    Without an explicit key, verified sample runs use the demo key. Other
+    runs use ``signer_factory()`` if supplied, else the local trust key.
+    With no key or ``sign=False``, the copy says ``unsigned_summary``.
     """
-    body = _summary_body(source, task_category=task_category, now=now)
+    if hasattr(source, "to_dict"):
+        source = source.to_dict()
+    if isinstance(source, Mapping):
+        source = dict(source)
+    body = _summary_body(source, task_category=task_category, now=now, keys=keys)
+    if sign and signing_key is None:
+        if body["source"]["provenance"] == "synthetic-tutorial":
+            try:
+                from openadapt_flow.offline_seal import demo_signer_for
+
+                signing_key = demo_signer_for()
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                raise ReviewerExportError("Cannot sign with the demo key.") from exc
+        elif signer_factory is not None:
+            signing_key = signer_factory()
     signer = _signer(signing_key) if sign else None
+    if isinstance(source, Mapping):
+        _verify_wrap(source, keys, signer[1] if signer else None)
     if signer is None:
         body["integrity"] = UNSIGNED
         body["signer"] = None
@@ -262,23 +310,40 @@ def export_reviewer_summary(
 
 
 def _summary_body(
-    source: Any, *, task_category: Optional[str], now: Optional[datetime]
+    source: Any,
+    *,
+    task_category: Optional[str],
+    now: Optional[datetime],
+    keys: Path | None,
 ) -> dict[str, Any]:
     if task_category is not None and not _CATEGORY.match(str(task_category)):
         raise ReviewerExportError(
             "task_category must be a short label: lowercase letters, digits, - and _"
         )
-    if isinstance(source, (str, Path)):
-        parts = _from_run_dir(Path(source))
-    elif hasattr(source, "report_sha256") and hasattr(source, "seal"):
-        parts = _from_card(source)
-    elif hasattr(source, "to_dict") or isinstance(source, Mapping):
-        data = source.to_dict() if hasattr(source, "to_dict") else source
-        parts = _from_wrap_receipt(data)
-    else:
+    from openadapt.quickstart.seal_link import SealCard
+
+    try:
+        if isinstance(source, (str, Path, SealCard)):
+            card = source if isinstance(source, SealCard) else None
+            run_dir = card.run_dir if card else Path(source)
+            if run_dir is None:
+                raise ReviewerExportError(
+                    "Not verified: a Seal card needs its run folder."
+                )
+            parts = _from_run_dir(run_dir, keys, card)
+        elif isinstance(source, Mapping):
+            parts = _from_wrap_receipt(source)
+        else:
+            raise ReviewerExportError(
+                "source must be a WrapReceipt, a receipt mapping or a quickstart run folder"
+            )
+    except ReviewerExportError:
+        raise
+    except Exception as exc:
+        # Fail closed without printing paths, private openings or report values.
         raise ReviewerExportError(
-            "source must be a WrapReceipt, a receipt mapping or a quickstart run folder"
-        )
+            "Not verified: cannot check the source files or keys."
+        ) from exc
     when = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     return {
         "schema": REVIEWER_SCHEMA,
@@ -288,13 +353,36 @@ def _summary_body(
     }
 
 
+def _verify_wrap(
+    data: Mapping[str, Any], keys: Path | None, signer: bytes | None
+) -> None:
+    from openadapt.receipt_verify import _wrap_registry
+    from openadapt.wrap_sdk import check_wrap_receipt
+
+    try:
+        if keys is None and signer is None and data.get("signature") is None:
+            checked = check_wrap_receipt(data, allow_digest_only=True)
+        else:
+            # A wrapper can sign its own reviewer copy. Never take a key
+            # from the receipt, and always honor an explicit registry.
+            own = signer is not None and data.get("key_id") == _key_names(signer)[0]
+            trusted = [signer] if keys is None and own else _wrap_registry(keys)
+            checked = check_wrap_receipt(data, trusted_keys=trusted)
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        raise ReviewerExportError(
+            "Not verified: cannot check the wrap receipt."
+        ) from exc
+    if not checked.ok or checked.key_id != data.get("key_id"):
+        raise ReviewerExportError("Not verified: invalid wrap receipt.")
+    if checked.signed:
+        _check_encoding(data["signature"])
+
+
 def _from_wrap_receipt(data: Mapping[str, Any]) -> dict[str, Any]:
     from openadapt.wrap_sdk import RECEIPT_SCHEMA, wrap_receipt_word
 
-    if data.get("schema") != RECEIPT_SCHEMA:
-        raise ReviewerExportError(f"a wrap receipt's schema is {RECEIPT_SCHEMA}")
+    signature = data.get("signature")
     checked_how = data.get("checked_how")
-    signature = data.get("signature") or None
     unknowns = ["record_values", "source_signer_trust"]
     if checked_how not in ("system_of_record",):
         unknowns.insert(0, "check_declared_by_caller")
@@ -329,116 +417,252 @@ def _from_wrap_receipt(data: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_provenance(run_dir: Path) -> Optional[str]:
-    """The run summary's ``provenance`` (``synthetic-tutorial`` for the sample app)."""
-    for name in ("run-summary.json", "receipt.json"):
-        try:
-            data = json.loads((run_dir / name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(data, dict) and "schema_version" in data:
-            value = data.get("provenance")
-            return value if value in _PROVENANCE else None
-    return None
+def _check_encoding(value: str) -> None:
+    """Reject changed base64 padding bits even if they decode to the same bytes."""
+    if (
+        base64.b64encode(base64.b64decode(value, validate=True)).decode("ascii")
+        != value
+    ):
+        raise ReviewerExportError("Not verified: noncanonical base64.")
 
 
-def _from_run_dir(run_dir: Path) -> dict[str, Any]:
-    """A quickstart run: its ``seal.json`` (with the run summary) or its signed ``receipt.json``."""
-    from openadapt.quickstart.seal_link import read_card
+def _run_json(path: Path) -> dict[str, Any] | None:
+    """Only absence permits another format. Null, duplicate keys and bad files refuse."""
+    from openadapt_flow import sealed_set
+    from openadapt_types.receipt import loads_strict
 
-    card = read_card(run_dir)
-    if card is not None:
-        return _from_card(card, provenance=run_provenance(run_dir))
     try:
-        envelope = json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        envelope = None
-    if isinstance(envelope, dict) and "payloadType" in envelope:
-        return _from_run_receipt(envelope, provenance=run_provenance(run_dir))
-    raise ReviewerExportError(
-        "no signed quickstart run there: no seal.json with its run summary, "
-        "and no signed receipt.json"
+        raw = sealed_set.read_bytes(path)
+    except FileNotFoundError:
+        return None
+    data = loads_strict(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ReviewerExportError(f"Not verified: malformed {path.name}.")
+    return data
+
+
+def _from_run_dir(run_dir: Path, keys: Path | None, card: Any) -> dict[str, Any]:
+    """Verify the same documents we summarize. Never fall back after a bad signature."""
+    from openadapt_flow import sealed_set
+    from openadapt_types import receipt as r
+
+    from openadapt.quickstart.seal_link import RECEIPT_SCHEMA
+
+    seal = _run_json(run_dir / "seal.json")
+    envelope = _run_json(run_dir / "receipt.json")
+    summary = _run_json(run_dir / "run-summary.json")
+    if envelope is not None and envelope.get("schema_version") == RECEIPT_SCHEMA:
+        # Before Flow 3.5 receipt.json held the unsigned run summary.
+        if summary is not None and summary != envelope:
+            raise ReviewerExportError("Not verified: conflicting run summaries.")
+        summary, envelope = envelope, None
+    if card is not None and (card.seal != seal or card.receipt != summary):
+        raise ReviewerExportError("Not verified: the Seal card changed.")
+
+    raw = sealed_set.read_bytes(run_dir / "report.json")
+    digest = hashlib.sha256(raw).hexdigest()
+    report = r.loads_strict(raw.decode("utf-8"))
+    if (
+        not isinstance(report, dict)
+        or type(report.get("synthetic_app", False)) is not bool
+    ):
+        raise ReviewerExportError("Not verified: malformed report.json.")
+    sample = report.get("synthetic_app", False)
+    if summary is not None:
+        from openadapt_flow.receipt import RunReceipt
+
+        checked = RunReceipt.model_validate(summary)
+        tutorial = checked.provenance == "synthetic-tutorial"
+        if "synthetic_app" in report and sample != tutorial:
+            raise ReviewerExportError("Not verified: conflicting run provenance.")
+        sample = sample or tutorial
+        # A summary's digest alone is unsigned. Cross-check its display fields
+        # against the report covered by the Seal or the receipt below.
+        facts = _report_facts(report)
+        if checked.bundle_digest != report.get("bundle_content_digest") or any(
+            getattr(checked, name) != value for name, value in facts.items()
+        ):
+            raise ReviewerExportError(
+                "Not verified: the run summary differs from report.json."
+            )
+
+    if seal is not None:
+        _verify_seal(seal, report, digest, keys)
+    if envelope is not None:
+        return _verified_receipt(run_dir, envelope, report, digest, sample, keys)
+    if seal is None:
+        raise ReviewerExportError("Not verified: no signed Seal or receipt.")
+    return _from_seal(seal, _report_facts(report), sample)
+
+
+def _verify_seal(
+    seal: dict[str, Any], report: dict[str, Any], digest: str, keys: Path | None
+) -> None:
+    from openadapt_flow import offline_seal
+
+    registry = (
+        offline_seal.load_registry(keys)
+        if keys is not None
+        else offline_seal.parse_key_registry([offline_seal.public_key_entry()])
+    )
+    verified = offline_seal.verify_local_seal(seal, digest, registry)
+    if not verified.ok:
+        raise ReviewerExportError(f"Not verified: seal.json ({verified.reason}).")
+    _check_encoding(seal["signature"])
+    if (
+        seal.get("subject_kind") != "run-report"
+        or seal.get("outcome") not in (None, report.get("execution_outcome"))
+        or seal != offline_seal.LocalSealV1.model_validate(seal).wire()
+    ):
+        raise ReviewerExportError("Not verified: the Seal does not describe this run.")
+
+
+def _report_facts(report: Mapping[str, Any]) -> dict[str, Any]:
+    """The run summary fields that the signed report actually covers."""
+    from openadapt_flow.public_seal import _checks
+
+    results = report["results"]
+    checks = _checks(report)
+    return {
+        "outcome": report["execution_outcome"],
+        "steps_ok": sum(step["ok"] is True for step in results),
+        "steps_total": len(results),
+        "model_calls": report.get("model_calls", 0),
+        "effects_confirmed": checks["effects"]["confirmed"],
+        "effects_required": checks["effects"]["required"],
+        "postconditions_confirmed": checks["postconditions"]["confirmed"],
+        "postconditions_required": checks["postconditions"]["required"],
+    }
+
+
+def _verified_receipt(
+    run_dir: Path,
+    envelope: dict[str, Any],
+    report: dict[str, Any],
+    digest: str,
+    sample: bool,
+    keys: Path | None,
+) -> dict[str, Any]:
+    from openadapt_flow.receipt_record import (
+        PRIVATE_FILE,
+        _with_anchor,
+        load_role_registry,
+    )
+    from openadapt_types import receipt as r
+
+    from openadapt.receipt_verify import _registry
+
+    if sample:
+        from openadapt.quickstart.engine import demo_key_registry
+
+        registry = (
+            load_role_registry(keys)
+            if keys is not None
+            else r.parse_registry(demo_key_registry())
+        )
+    else:
+        registry = _registry(keys)
+    openings = _run_json(run_dir / PRIVATE_FILE)
+    result = r.verify_receipt(envelope, registry, openings=openings)
+    if result.ok:
+        result = _with_anchor(run_dir, envelope, result, registry)
+    if not result.ok or result.statement is None:
+        raise ReviewerExportError(f"Not verified: receipt.json ({result.reason}).")
+    _check_encoding(envelope["payload"])
+    for signature in envelope["signatures"]:
+        _check_encoding(signature["sig"])
+    if sample and not result.demo:
+        raise ReviewerExportError("Not verified: the sample needs a demo signature.")
+    # Unlike folder verification, export cannot accept an older pre-seal
+    # report or a canonical match in place of a changed file digest.
+    subjects = {s["name"]: s["digest"]["sha256"] for s in result.statement["subject"]}
+    if ("report.json" in subjects and subjects["report.json"] != digest) or (
+        "report.canonical" in subjects
+        and subjects["report.canonical"] != r.report_canonical_sha256(report)
+    ):
+        raise ReviewerExportError(
+            "Not verified: receipt.json does not match report.json."
+        )
+    return _from_run_receipt(
+        result.statement, envelope["signatures"][0], digest, result.demo
     )
 
 
 def _from_run_receipt(
-    envelope: Mapping[str, Any], *, provenance: Optional[str]
+    statement: Mapping[str, Any],
+    signature: Mapping[str, str],
+    digest: str,
+    sample: bool,
 ) -> dict[str, Any]:
-    """A run's signed in-toto receipt: read only the fields the summary allows."""
-    try:
-        statement = json.loads(base64.b64decode(envelope["payload"], validate=True))
-        (signature,) = envelope["signatures"]
-        # The run report's digest: the same file a Seal signs.
-        (subject,) = [s for s in statement["subject"] if s["name"] == "report.json"]
-        predicate = statement["predicate"]
-        scope = predicate["evidence_scope"]
-        checks = predicate["checks"]
-        if statement["predicateType"] != RUN_RECEIPT_TYPE:
-            raise ValueError(statement["predicateType"])
-        level = scope["check_level"]
-        parts = {
-            "source": {
-                "kind": "quickstart_receipt",
-                "schema": RUN_RECEIPT_TYPE,
-                "sha256": subject["digest"]["sha256"],
-                "signature": signature["sig"],
-                "key_id": signature["keyid"],
-                "timestamp": predicate["started_hour"],
-                "provenance": provenance,
-            },
-            "result": {
-                "outcome": predicate["outcome"],
-                "word": scope["word"],
-                "steps_ok": predicate["steps"]["ok"],
-                "steps_total": predicate["steps"]["total"],
-                "model_calls": predicate["model_calls"],
-            },
-            "check": {
-                "checked_how": level,
-                "reopened": level in _REOPENED,
-                "effects_confirmed": checks["effects"]["confirmed"],
-                "effects_required": checks["effects"]["required"],
-                "checks_confirmed": checks["postconditions"]["confirmed"],
-                "checks_required": checks["postconditions"]["required"],
-                "not_covered": sorted(set(scope.get("not_covered") or [])),
-            },
-        }
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ReviewerExportError(f"the run's receipt.json can't be read: {exc}")
+    """Copy only allow-listed fields of the verified in-toto statement."""
+    predicate = statement["predicate"]
+    scope = predicate.get("evidence_scope", {})
+    checks = predicate["checks"]
+    level = scope.get("check_level", "not_recorded")
+    parts = {
+        "source": {
+            "kind": "quickstart_receipt",
+            "schema": RUN_RECEIPT_TYPE,
+            "sha256": digest,
+            "signature": signature["sig"],
+            "key_id": signature["keyid"],
+            "timestamp": predicate["started_hour"],
+            "provenance": "synthetic-tutorial" if sample else None,
+        },
+        "result": {
+            "outcome": predicate["outcome"],
+            "word": scope.get("word", "RECORDED"),
+            "steps_ok": predicate["steps"]["ok"],
+            "steps_total": predicate["steps"]["total"],
+            "model_calls": predicate["model_calls"],
+        },
+        "check": {
+            "checked_how": level,
+            "reopened": None if not scope else level in _REOPENED,
+            "effects_confirmed": checks["effects"]["confirmed"],
+            "effects_required": checks["effects"]["required"],
+            "checks_confirmed": checks["postconditions"]["confirmed"],
+            "checks_required": checks["postconditions"]["required"],
+            "not_covered": sorted(set(scope.get("not_covered") or [])),
+        },
+    }
     unknowns = ["record_values", "source_signer_trust"]
-    if level not in _REOPENED:
+    if not scope:
+        unknowns.append("reopen_not_recorded")
+    elif level not in _REOPENED:
         unknowns.append("not_reopened")
     parts["unknowns"] = sorted(unknowns)
     return parts
 
 
-def _from_card(card: Any, *, provenance: Optional[str] = None) -> dict[str, Any]:
+def _from_seal(
+    seal: dict[str, Any], facts: dict[str, Any], sample: bool
+) -> dict[str, Any]:
     from openadapt.quickstart.seal_link import SEAL_SCHEMA
 
-    seal = card.seal
     return {
         "source": {
             "kind": "quickstart_run",
             "schema": SEAL_SCHEMA,
-            "sha256": card.report_sha256,
-            "signature": seal.get("signature"),
-            "key_id": card.key_id,
-            "timestamp": seal.get("issued_at"),
-            "provenance": provenance,
+            "sha256": seal["subject_sha256"],
+            "signature": seal["signature"],
+            "key_id": seal["key_id"],
+            "timestamp": seal["issued_at"],
+            "provenance": "synthetic-tutorial" if sample else None,
         },
         "result": {
-            "outcome": card.outcome,
-            "steps_ok": card.steps_ok,
-            "steps_total": card.steps_total,
-            "model_calls": card.model_calls,
+            "outcome": facts["outcome"],
+            "steps_ok": facts["steps_ok"],
+            "steps_total": facts["steps_total"],
+            "model_calls": facts["model_calls"],
         },
         "check": {
             "checked_how": "run_checks",
             "reopened": None,
-            "effects_confirmed": card.effects_confirmed,
-            "effects_required": card.effects_required,
-            "checks_confirmed": card.checks_confirmed,
-            "checks_required": card.checks_required,
+            "effects_confirmed": facts["effects_confirmed"],
+            "effects_required": facts["effects_required"],
+            "checks_confirmed": facts["postconditions_confirmed"],
+            "checks_required": facts["postconditions_required"],
         },
         "unknowns": sorted(
             ["record_values", "reopen_not_recorded", "source_signer_trust"]
@@ -620,9 +844,14 @@ def _validate_summary(body: Any) -> None:
                 isinstance(result["word"], str) and bool(_WORDS.match(result["word"])),
                 "receipt word",
             )
-            _require(check["checked_how"] in VALID_CHECKED_HOW, "checked_how")
+            level = check["checked_how"]
             _require(
-                check["reopened"] is (check["checked_how"] in _REOPENED),
+                level in (*VALID_CHECKED_HOW, "counterparty_confirmed", "not_recorded"),
+                "checked_how",
+            )
+            _require(
+                check["reopened"]
+                is (None if level == "not_recorded" else level in _REOPENED),
                 "reopened flag",
             )
             gaps = check["not_covered"]
@@ -729,7 +958,9 @@ def _file_bytes(envelope: Mapping[str, Any]) -> bytes:
 
 
 _PRE_OPEN = '<pre id="signed-summary">'
-_PAGE_CSS = (
+# Keep the original v1 renderer frozen so existing signed pages still
+# verify byte for byte, including every byte outside the embedded JSON.
+_LEGACY_CSS = (
     "body{font:15px/1.5 system-ui,sans-serif;max-width:44rem;margin:2rem auto;"
     "padding:0 1rem;color:#1d1d1f;background:#fff}"
     "table{border-collapse:collapse;width:100%}"
@@ -741,7 +972,7 @@ _PAGE_CSS = (
 )
 
 
-def _render_html(body: Mapping[str, Any], data: bytes) -> str:
+def _legacy_html(body: Mapping[str, Any], data: bytes) -> str:
     esc = html.escape
     source, result, check = body["source"], body["result"], body["check"]
     rows: list[tuple[str, str]] = [
@@ -802,7 +1033,7 @@ def _render_html(body: Mapping[str, Any], data: bytes) -> str:
         "style-src 'unsafe-inline'\">"
         '<meta name="referrer" content="no-referrer">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>Reviewer summary</title><style>{_PAGE_CSS}</style></head><body>"
+        f"<title>Reviewer summary</title><style>{_LEGACY_CSS}</style></head><body>"
         f"<h1>Reviewer summary</h1>{banner}<table>{table}</table>"
         f"<h2>What this summary can't tell you</h2><ul>{unknowns}</ul>"
         "<h2>Signed summary</h2>"
@@ -812,6 +1043,147 @@ def _render_html(body: Mapping[str, Any], data: bytes) -> str:
         f"<footer>{esc(FOOTER)}: <code>python -m openadapt.reviewer_export verify "
         "reviewer-summary.json --key KEY</code>, with the signer's public key "
         "obtained from them directly, not from this file.</footer>"
+        "</body></html>\n"
+    )
+
+
+_PAGE_CSS = """
+@page { size: letter; margin: 0.5in; }
+* { box-sizing: border-box }
+body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #152f42;
+       background: white; font: 15px/1.4 system-ui,sans-serif }
+header { border-top: 4px solid #08756c; padding-top: 12px }
+header b, h2 { color: #08675f; font-size: .85em; letter-spacing: .08em;
+               text-transform: uppercase }
+h1 { margin: 0 0 12px; font-size: 2em; letter-spacing: -.025em }
+h2 { border-bottom: 1px solid #aec6ca; margin: 18px 0 7px; padding-bottom: 4px }
+table { width: 100%; table-layout: fixed; border-collapse: collapse }
+th, td { padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere }
+th { font-size: .84em; font-weight: 500; color: #415767; padding-bottom: 0 }
+td { font-weight: 600; padding-top: 1px }
+tr:first-child, tr:nth-child(2) { background: #e9f5f4 }
+p, ul { margin: 6px 0 }
+ul { padding-left: 1.2em }
+code, pre { font: .92em/1.35 ui-monospace,monospace; overflow-wrap: anywhere }
+pre { background: #f3f6f8; padding: 12px; overflow: auto }
+.signature code, footer code { display: block }
+.signature b { font-size: .86em; color: #415767; font-weight: 500 }
+.unsigned { border: 2px solid #aa1531; padding: 8px }
+footer { border-left: 3px solid #08756c; background: #f3f6f8; margin-top: 16px; padding: 10px }
+footer code { margin: 4px 0 }
+.limits, footer { font-size: .9em }
+@media print {
+  body { max-width: none; margin: 0; padding: 0; font: 10pt/1.25 Arial,sans-serif;
+         print-color-adjust: exact; -webkit-print-color-adjust: exact }
+  .payload { display: none }
+  th, td { padding-left: 6pt; padding-right: 6pt }
+  code { font: 8.5pt/1.3 monospace }
+  .limits { font-size: 9pt }
+  .gaps { font: 8pt/1.2 monospace; word-break: break-all }
+  footer { break-inside: avoid }
+}
+"""
+
+
+def _render_html(body: Mapping[str, Any], data: bytes) -> str:
+    """Show only validated summary fields. Keep the full envelope on screen."""
+    esc = html.escape
+    source, result, check = body["source"], body["result"], body["check"]
+    level = check["checked_how"]
+    outcome = result["outcome"]
+    reopened = {True: "Yes", False: "No", None: "Not recorded"}[check["reopened"]]
+    rows = [
+        (
+            "Transaction category",
+            body["task_category"] or "Not specified",
+            "Execution outcome",
+            outcome,
+        ),
+        (
+            "Verification tier",
+            level.replace("_", " ").capitalize(),
+            "Record reopened",
+            reopened,
+        ),
+        (
+            "Source time (UTC)",
+            source["timestamp"],
+            "Summary issued (UTC)",
+            body["exported_at"],
+        ),
+    ]
+    if "steps_total" in result:
+        rows.append(
+            (
+                "Steps completed",
+                f"{result['steps_ok']} of {result['steps_total']}",
+                "Model calls",
+                str(result["model_calls"]),
+            )
+        )
+        rows.append(
+            (
+                "Effects confirmed",
+                f"{check['effects_confirmed']} of {check['effects_required']}",
+                "Checks confirmed",
+                f"{check['checks_confirmed']} of {check['checks_required']}",
+            )
+        )
+    else:
+        rows.append(
+            (
+                "Receipt word",
+                result["word"],
+                "Pinned fields",
+                str(check["pinned_fields"]),
+            )
+        )
+    table = "".join(
+        f"<tr><th>{esc(a)}</th><th>{esc(b)}</th></tr>"
+        f"<tr><td>{esc(x)}</td><td>{esc(y)}</td></tr>"
+        for a, x, b, y in rows
+    )
+    unknowns = "".join(f"<li>{esc(UNKNOWN_WORDS[u])}</li>" for u in body["unknowns"])
+    gaps = ", ".join(g.replace("_", " ") for g in check.get("not_covered", []))
+    uncovered = (
+        f'<p class="gaps">Not covered by the check: {esc(gaps)}.</p>' if gaps else ""
+    )
+    sample = (
+        "<p><strong>The bundled sample app, with synthetic data</strong></p>"
+        if source["provenance"] == "synthetic-tutorial"
+        else ""
+    )
+    signer = body["signer"]
+    signature = '<p class="unsigned"><strong>Unsigned summary.</strong> No key signed this file.</p>'
+    if signer:
+        encoded = json.loads(data)["signature"]
+        signature = (
+            f"<p><b>Summary signer key ID</b> <code>{esc(signer['key_id'])}</code></p>"
+            f"<p><b>Signer fingerprint (SHA-256)</b><code>{esc(signer['key_fingerprint'])}</code></p>"
+            f"<p><b>Ed25519 signature of the summary</b><code>{esc(str(encoded))}</code></p>"
+        )
+    digest = "Receipt" if source["kind"] == "wrap_receipt" else "Report"
+    return (
+        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        "style-src 'unsafe-inline'\">"
+        '<meta name="referrer" content="no-referrer">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>Case audit summary</title><style>{_PAGE_CSS}</style></head><body>"
+        "<header><b>OpenAdapt &nbsp; / &nbsp; Reviewer copy</b><h1>Case audit summary</h1></header>"
+        f"{sample}<table>{table}</table><p>{esc(CHECK_WORDS[level])}</p>"
+        '<section class="signature"><h2>Source and signature</h2>'
+        f"<p><b>{digest} SHA-256</b><code>{esc(source['sha256'])}</code></p>"
+        f"<p><b>Source signer key ID</b><code>{esc(source['key_id'] or 'Not signed')}</code></p>"
+        f'{signature}</section><section class="limits"><h2>Scope and limits</h2>'
+        f"<ul>{unknowns}</ul>{uncovered}</section>"
+        f"<footer><strong>{esc(FOOTER)}</strong>"
+        "<code>python -m openadapt.reviewer_export verify reviewer-summary.json --key KEY</code>"
+        "Use a public key obtained independently. The PDF is a print copy. "
+        "Keep the signed JSON or HTML for verification.</footer>"
+        '<section class="payload"><h2>Signed summary</h2>'
+        "<p>These are the exact bytes of reviewer-summary.json.</p>"
+        f"{_PRE_OPEN}{esc(data.decode('ascii'))}</pre></section>"
         "</body></html>\n"
     )
 
@@ -874,7 +1246,9 @@ def check_reviewer_export(
     # a page must be exactly the page drawn from it, so the table a person
     # reads can't say something the signed bytes don't.
     if _file_bytes(envelope) != raw or (
-        from_page and _render_html(body, raw).encode("utf-8") != data
+        from_page
+        and _render_html(body, raw).encode("utf-8") != data
+        and _legacy_html(body, raw).encode("utf-8") != data
     ):
         return ReviewerExportCheck(
             False, "not_canonical", "the file's bytes were changed after it was written"

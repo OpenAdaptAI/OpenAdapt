@@ -9,8 +9,11 @@ scheme, and anything that doesn't parse.
 from __future__ import annotations
 
 import ipaddress
+import os
 from typing import Optional
 from urllib.parse import urlsplit
+
+from openadapt_flow._regulated_policy import is_regulated_mode
 
 
 def _loopback(host: str) -> bool:
@@ -28,11 +31,21 @@ def regulated_transport_refusal(url: str) -> Optional[str]:
     try:
         parts = urlsplit((url or "").strip())
         host = (parts.hostname or "").lower()
+        if parts.username is not None or "\\" in parts.netloc:
+            return "the model endpoint has an ambiguous authority"
+        _ = parts.port  # reject malformed and out-of-range ports
     except ValueError:
         return "the model endpoint URL does not parse"
     if not host:
         return "the model endpoint URL names no host"
     if parts.scheme == "https":
+        if is_regulated_mode(()) and not _loopback(host):
+            allowed = os.environ.get("OPENADAPT_ALLOWED_MODEL_HOSTS", "").split(",")
+            if host not in {item.strip().lower() for item in allowed}:
+                return (
+                    "regulated mode requires a loopback model or an HTTPS host "
+                    "explicitly listed in OPENADAPT_ALLOWED_MODEL_HOSTS"
+                )
         return None
     if parts.scheme == "http" and _loopback(host):
         return None

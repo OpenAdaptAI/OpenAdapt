@@ -1867,8 +1867,10 @@ def build_replayer(
         if not ok:
             print(f"PHI mode: {reason}; replaying FULLY LOCAL.")
             appliance = None
-    # Regulated if either the authorization or the deployment names it.
-    regulated = "regulated" in {
+    # The machine lock also applies to programmatically built deployments.
+    from openadapt_flow._regulated_policy import is_regulated_mode
+
+    regulated = is_regulated_mode(()) or "regulated" in {
         getattr(governed_authorization, "execution_profile", None),
         getattr(runtime_config, "profile", None),
     }

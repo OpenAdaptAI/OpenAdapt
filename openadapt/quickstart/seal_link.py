@@ -15,7 +15,7 @@ uploaded.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -41,6 +41,8 @@ class SealCard:
     report_sha256: str
     receipt: Mapping[str, Any]
     seal: Mapping[str, Any]
+    # A card is a display snapshot. Export must recheck the original files.
+    run_dir: Optional[Path] = field(default=None, repr=False, compare=False)
 
     @property
     def short_digest(self) -> str:
@@ -75,6 +77,7 @@ def read_card(run_dir: Path) -> Optional[SealCard]:
             report_sha256=str(seal["subject_sha256"]),
             receipt=receipt,
             seal=seal,
+            run_dir=run_dir,
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -92,16 +95,18 @@ def write_reviewer_copy(
     Seal key. A reviewer checks it against the key they pin for the run.
     Returns the :class:`openadapt.reviewer_export.ReviewerExport`.
     """
-    from openadapt.reviewer_export import export_reviewer_summary, run_provenance
+    from openadapt.reviewer_export import export_reviewer_summary
 
-    if signer is None:
+    def seal_signer():
         from openadapt_flow import offline_seal
 
-        sample = run_provenance(run_dir) == "synthetic-tutorial"
-        get_signer = offline_seal.demo_signer_for if sample else offline_seal.signer_for
-        signer = get_signer(offline_seal.seal_home())
+        return offline_seal.signer_for(offline_seal.seal_home())
+
     return export_reviewer_summary(
-        run_dir, out_dir=out_dir or run_dir / REVIEWER_DIR, signing_key=signer
+        run_dir,
+        out_dir=out_dir or run_dir / REVIEWER_DIR,
+        signing_key=signer,
+        signer_factory=seal_signer,
     )
 
 
