@@ -100,7 +100,9 @@ def run_docker_calc_reopen(image: str, ods_path: Path) -> Path:
         raise gate.GateError(f"Docker LibreOffice reopen failed: {proc.stderr.strip()}")
     out_file = work_dir / "reopened" / ods_path.name
     if not out_file.is_file():
-        raise gate.GateError(f"Docker LibreOffice did not produce reopened file: {out_file}")
+        raise gate.GateError(
+            f"Docker LibreOffice did not produce reopened file: {out_file}"
+        )
     return out_file
 
 
@@ -163,6 +165,7 @@ def run_task(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         prog="commons_run.py",
         description="Run an App tested OpenAdapt Commons task with save + second-process reopen verification.",
     )

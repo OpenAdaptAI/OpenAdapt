@@ -89,7 +89,9 @@ def compute_funnel_metrics(
     track_counts: Counter[str] = Counter()
 
     for pr in commons_prs:
-        author = str(pr.get("author") or (pr.get("user") or {}).get("login") or "unknown")
+        author = str(
+            pr.get("author") or (pr.get("user") or {}).get("login") or "unknown"
+        )
         opened_by_author[author] += 1
 
         track = _infer_track(pr)
@@ -162,7 +164,13 @@ def fetch_github_prs(
     records: list[dict[str, Any]] = []
     for page in range(1, max_pages + 1):
         query = urllib.parse.urlencode(
-            {"state": "all", "per_page": 100, "page": page, "sort": "created", "direction": "desc"}
+            {
+                "state": "all",
+                "per_page": 100,
+                "page": page,
+                "sort": "created",
+                "direction": "desc",
+            }
         )
         url = f"https://api.github.com/repos/{repo}/pulls?{query}"
         batch = _github_get_json(url, token)
@@ -207,7 +215,9 @@ def fetch_github_prs(
                 ]
                 if gate_runs:
                     gate_runs.sort(key=lambda r: r.get("started_at") or "")
-                    record["ci_first_pass"] = gate_runs[0].get("conclusion") == "success"
+                    record["ci_first_pass"] = (
+                        gate_runs[0].get("conclusion") == "success"
+                    )
 
             records.append(record)
         if len(batch) < 100:
@@ -217,6 +227,7 @@ def fetch_github_prs(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         prog="commons_funnel_metrics.py",
         description="Compute OpenAdapt Commons contributor funnel metrics (zero local CLI telemetry).",
     )

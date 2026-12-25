@@ -80,7 +80,12 @@ def parse_spec_md(spec_path: Path, slug: str) -> dict[str, str]:
                 break
     if not instruction:
         instruction = f"Apply the specified edits to complete {slug}."
-    return {"id": f"{slug}-v1", "app": app, "instruction": instruction, "raw_spec": text}
+    return {
+        "id": f"{slug}-v1",
+        "app": app,
+        "instruction": instruction,
+        "raw_spec": text,
+    }
 
 
 def discover_raw_files(raw_dir: Path) -> tuple[Path, Path, Path, Path]:
@@ -121,7 +126,9 @@ def _compile_deterministic_csv(
     exp_rows = list(csv.DictReader(io.StringIO(expected_text)))
     wrong_rows = list(csv.DictReader(io.StringIO(wrong_text)))
     if not s0_rows or not exp_rows or not wrong_rows:
-        raise gate.GateError("CSV raw drop files must contain a header and at least one row")
+        raise gate.GateError(
+            "CSV raw drop files must contain a header and at least one row"
+        )
     fieldnames = list(s0_rows[0].keys())
     if list(exp_rows[0].keys()) != fieldnames:
         raise gate.GateError("expected_output.csv columns must match s_0.csv")
@@ -276,7 +283,11 @@ def _compile_deterministic_json(
     s0_obj = json.loads(s0_text)
     exp_obj = json.loads(expected_text)
     wrong_obj = json.loads(wrong_text)
-    if not isinstance(s0_obj, dict) or not isinstance(exp_obj, dict) or not isinstance(wrong_obj, dict):
+    if (
+        not isinstance(s0_obj, dict)
+        or not isinstance(exp_obj, dict)
+        or not isinstance(wrong_obj, dict)
+    ):
         raise gate.GateError("JSON raw drop files must be JSON objects")
     if s0_obj == exp_obj:
         raise gate.GateError("expected_output.json is identical to s_0.json")
@@ -444,7 +455,9 @@ def _try_compile_with_claude(
         bundle = json.loads(match.group(0))
     except json.JSONDecodeError:
         return False
-    if not all(isinstance(bundle.get(k), str) for k in ("env_yaml", "fixture_py", "verify_py")):
+    if not all(
+        isinstance(bundle.get(k), str) for k in ("env_yaml", "fixture_py", "verify_py")
+    ):
         return False
 
     (out_dir / "env.yaml").write_text(bundle["env_yaml"], encoding="utf-8")
@@ -480,7 +493,9 @@ def compile_raw_drop(
     out_dir.mkdir(parents=True, exist_ok=True)
     compiler_used = "deterministic"
 
-    if not dry_run and _try_compile_with_claude(meta, s0_path, expected_path, wrong_path, out_dir):
+    if not dry_run and _try_compile_with_claude(
+        meta, s0_path, expected_path, wrong_path, out_dir
+    ):
         try:
             gate_res = gate.validate_track_1a(out_dir, resets=10)
             compiler_used = "claude-code-sonnet"
@@ -550,10 +565,13 @@ def compile_raw_drop(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         prog="commons_compile_raw.py",
         description="Compile a no-code commons/raw/<slug>/ pack into a validated Commons submission.",
     )
-    parser.add_argument("raw_dir", type=Path, help="Path to raw drop folder (commons/raw/<slug>).")
+    parser.add_argument(
+        "raw_dir", type=Path, help="Path to raw drop folder (commons/raw/<slug>)."
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -585,7 +603,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    out_dir = args.out or (gate.REPO_ROOT / "commons" / "submissions" / args.raw_dir.name)
+    out_dir = args.out or (
+        gate.REPO_ROOT / "commons" / "submissions" / args.raw_dir.name
+    )
     try:
         summary = compile_raw_drop(
             args.raw_dir,
