@@ -21,8 +21,19 @@ Every task carries an explicit maturity tier:
   - [`redteam_sample_calc_break/`](fixtures/redteam_sample_calc_break/): working `red-team` verifier-break + hardened verifier + permanent regression test
   - `funnel_metrics_sample_prs.json`: offline sample data for testing `scripts/commons_funnel_metrics.py`
 - [`commons/receipts/`](receipts/): canonical Ed25519-signed public receipts and `KEYS.json` public verifying key registry.
-- [`commons/raw/`](raw/README.md): no-code synthetic file drops (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`) compiled by `scripts/commons_compile_raw.py`.
+- [`commons/raw/`](raw/README.md): plain-English task specs and synthetic example files (`spec.md`, `s_0.*`, `expected_output.*`, `wrong_output.*`). `scripts/commons_compile_raw.py` turns a raw drop into a draft task scaffold for human review and independent verification.
 - [`commons/submissions/`](submissions/README.md): place new community pull requests here (`commons/submissions/<your-slug>/`).
+
+## Verifier validation: LibreOffice Calc audit
+
+Verifiers in OpenAdapt Commons are tested against both wrong edits (false passes) and valid alternatives (false rejections), not assumed to be correct by inspection.
+
+In a 103-case `.ods` stress audit (`62` wrong edits and `41` valid solutions, including `4` held-out sheet layouts) of the Calc verifier:
+
+- The offline XML verifier accepted **22/62** wrong edits (`35.5%`) and rejected **30/41** valid edits (`73.2%`).
+- Adding schema-aware untouched-surface checks plus second-process reopen and 2 perturbation probes in real headless LibreOffice Calc 24.2.7.2 (`--network=none`) reduced false accepts to **0/62** and false rejects to **0/41** (`~2.47 s` per task, `$0` API cost).
+
+Read the full breakdown, root causes, and limitations in [`CALC_VERIFIER_AUDIT.md`](CALC_VERIFIER_AUDIT.md).
 
 Guides: [Attribution Charter](CHARTER.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
 

@@ -48,11 +48,11 @@ Write reusable tests that change a valid output in ways that should not affect t
 - **Size:** 175 hours. **Difficulty:** medium.
 - **Start with:** any `good first issue` for your receipt, then run `openadapt seal view --help`.
 
-### 5. No-code spec compiler
+### 5. No-code task scaffold helper
 
-`scripts/commons_compile_raw.py` turns a plain-English spec and example files into a runnable task. Its offline mode reads CSV and JSON. Add support for spreadsheet files and improve the error messages.
+`scripts/commons_compile_raw.py` turns a plain-English spec and synthetic example files into a draft task scaffold that a contributor and maintainer review before merge. Its offline mode reads CSV and JSON. Add support for spreadsheet files and improve the error messages.
 
-- **Deliver:** offline support for ODS and XLSX, error messages that name the line to fix, and five compiled example packs.
+- **Deliver:** offline scaffold support for ODS and XLSX, error messages that name the line to fix, and five human-reviewed example packs.
 - **Skills:** Python, parsing, technical writing.
 - **Size:** 175 hours. **Difficulty:** medium.
 - **Start with:** [#3011](https://github.com/OpenAdaptAI/OpenAdapt/issues/3011) and the [raw pack guide](raw/README.md).
