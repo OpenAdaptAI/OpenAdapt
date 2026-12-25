@@ -9,6 +9,8 @@ import {
   type ReactNode,
 } from "react";
 import type { Tone } from "../lib/outcomes";
+import { useT } from "../i18n/context";
+import { getActiveLocale, t as coreT } from "../i18n/core";
 
 export type StatusIcon =
   | "check"
@@ -283,9 +285,10 @@ export function ScreenCrop({
 
 /** A plain disclosure for exact engine terms one level deeper. */
 export function TechnicalDetails({ children }: { children: ReactNode }) {
+  const { t } = useT();
   return (
     <details className="technical">
-      <summary>Technical details</summary>
+      <summary>{t("common.technical_details")}</summary>
       <div className="technical-body">{children}</div>
     </details>
   );
@@ -301,6 +304,7 @@ export function GearMenu({
   disabled?: boolean;
   title?: string;
 }) {
+  const { t } = useT();
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   const menuId = useId();
@@ -326,7 +330,7 @@ export function GearMenu({
       <button
         type="button"
         className="gear-button"
-        aria-label="Settings and advanced tools"
+        aria-label={t("ui.simple.gear_aria")}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={menuId}
@@ -372,16 +376,17 @@ export function relativeTime(iso: string | null | undefined, now = Date.now()): 
   if (!iso) return "";
   const then = Date.parse(iso);
   if (Number.isNaN(then)) return "";
+  const locale = getActiveLocale();
   const seconds = Math.max(0, Math.round((now - then) / 1000));
-  if (seconds < 60) return "just now";
+  if (seconds < 60) return coreT("ui.time.just_now", undefined, { locale });
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 60) return coreT("ui.time.min_ago", { n: minutes }, { locale });
   const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} h ago`;
+  if (hours < 24) return coreT("ui.time.h_ago", { n: hours }, { locale });
   const days = Math.round(hours / 24);
-  if (days === 1) return "yesterday";
-  if (days < 7) return `${days} days ago`;
-  return new Date(then).toLocaleDateString(undefined, {
+  if (days === 1) return coreT("ui.time.yesterday", undefined, { locale });
+  if (days < 7) return coreT("ui.time.days_ago", { n: days }, { locale });
+  return new Date(then).toLocaleDateString(locale === "zh-CN" ? "zh-CN" : undefined, {
     month: "short",
     day: "numeric",
   });
@@ -390,13 +395,16 @@ export function relativeTime(iso: string | null | undefined, now = Date.now()): 
 /** "1 h 40 min", "12 min", "45 s". */
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds)) return "";
+  const locale = getActiveLocale();
   const total = Math.max(0, Math.round(seconds));
-  if (total < 120) return `${total} s`;
+  if (total < 120) return coreT("ui.duration.sec", { n: total }, { locale });
   const minutes = Math.round(total / 60);
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 60) return coreT("ui.duration.min", { n: minutes }, { locale });
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+  return rest
+    ? coreT("ui.duration.h_min", { h: hours, m: rest }, { locale })
+    : coreT("ui.duration.h", { h: hours }, { locale });
 }
 
 export function plural(count: number, one: string, many = `${one}s`): string {

@@ -6,6 +6,7 @@
 // evidence, and no action: those belong to openadapt-flow and are shown on the
 // phone, not here.
 import { useCallback, useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { Button, Callout, Card, CardHead, EmptyState, Pill } from "../ui/primitives";
 
@@ -54,6 +55,7 @@ type PairingStatus = {
 const STOPPED: PortalStatus = { running: false, ingress: {}, devices: [] };
 
 export function DecisionPortal() {
+  const { t, tp } = useT();
   const [status, setStatus] = useState<PortalStatus>(STOPPED);
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [scan, setScan] = useState<PairingStatus | null>(null);
@@ -120,33 +122,33 @@ export function DecisionPortal() {
   return (
     <div className="content">
       <header className="page-head">
-        <h2>Decisions on a phone</h2>
-        <span className="page-sub">
-          When a run halts, a paired staff device can review the signed task.
-          The runner checks the live application again before an action resumes.
-        </span>
+        <h2>{t("portal_screen.title")}</h2>
+        <span className="page-sub">{t("portal_screen.sub")}</span>
       </header>
 
       {error && <Callout tone="warn">{error}</Callout>}
 
       <Card>
         <CardHead
-          title={status.running ? "Portal running" : "Portal stopped"}
+          title={status.running ? t("portal_screen.status.running_title") : t("portal_screen.status.stopped_title")}
           sub={
             status.running
-              ? `Listening on ${ingress.bind_host}:${status.port}`
-              : "Start the portal to pair a phone."
+              ? t("portal_screen.status.listening", {
+                  host: ingress.bind_host ?? "",
+                  port: status.port ?? "",
+                })
+              : t("portal_screen.status.start_sub")
           }
         />
         <div className="row">
           <Pill tone={status.running ? "ok" : "neutral"}>
-            {status.running ? "running" : "stopped"}
+            {status.running ? t("portal_screen.pill.running") : t("portal_screen.pill.stopped")}
           </Pill>
           <Pill tone={published ? "ok" : "neutral"}>
-            {published ? "published to your network" : "this computer only"}
+            {published ? t("portal_screen.pill.published") : t("portal_screen.pill.local_only")}
           </Pill>
           {status.running && status.console_alive === false && (
-            <Pill tone="warn">decision service stopped</Pill>
+            <Pill tone="warn">{t("portal_screen.pill.console_stopped")}</Pill>
           )}
         </div>
         <div className="row">
@@ -156,7 +158,7 @@ export function DecisionPortal() {
               disabled={busy}
               onClick={() => act(() => engineInvoke(CMD.PORTAL_STOP, {}))}
             >
-              Stop portal
+              {t("portal_screen.stop_button")}
             </Button>
           ) : (
             <Button
@@ -164,7 +166,7 @@ export function DecisionPortal() {
               disabled={busy}
               onClick={() => act(() => engineInvoke(CMD.PORTAL_START, {}))}
             >
-              Start portal
+              {t("portal_screen.start_button")}
             </Button>
           )}
         </div>
@@ -172,23 +174,19 @@ export function DecisionPortal() {
 
       {!published && (
         <Callout tone="info">
-          The portal is available on this computer only. To let a phone reach
-          it, publish it as your organization&rsquo;s own HTTPS origin through a
-          reverse proxy or VPN: set <code>portal_ingress_mode</code> to{" "}
-          <code>customer_ingress</code>, set <code>portal_public_origin</code> to
-          the https hostname your reverse proxy serves, and set{" "}
-          <code>portal_ingress_acknowledged</code> to true. OpenAdapt will not
-          widen its own network exposure for you.
+          {t("portal_screen.local_callout_1")} <code>portal_ingress_mode</code> {t("portal_screen.local_callout_to")}{" "}
+          <code>customer_ingress</code>, {t("portal_screen.local_callout_set")} <code>portal_public_origin</code> {t("portal_screen.local_callout_2")}{" "}
+          <code>portal_ingress_acknowledged</code> {t("portal_screen.local_callout_3")}
           {ingress.error ? ` ${ingress.error}` : ""}
         </Callout>
       )}
 
       <Card>
         <CardHead
-          title="Pair a phone"
-          sub="Scan, then finish by typing the code the phone shows you."
+          title={t("portal_screen.pair.title")}
+          sub={t("portal_screen.pair.sub")}
         />
-        {!status.running && <p className="page-sub">Start the portal first.</p>}
+        {!status.running && <p className="page-sub">{t("portal_screen.pair.start_first")}</p>}
         {status.running && !pairing && (
           <Button
             variant="primary"
@@ -199,7 +197,7 @@ export function DecisionPortal() {
               )
             }
           >
-            Show pairing code
+            {t("portal_screen.pair.show_code")}
           </Button>
         )}
         {pairing && (
@@ -210,24 +208,24 @@ export function DecisionPortal() {
               // image element cannot execute anything the encoder produced.
               <img
                 className="pairing-qr"
-                alt="Pairing QR code"
+                alt={t("portal_screen.pair.qr_alt")}
                 src={pairing.qr_svg}
               />
             ) : (
               <p className="page-sub">
-                Open this link on the phone: <code>{pairing.url}</code>
+                {t("portal_screen.pair.open_link")} <code>{pairing.url}</code>
               </p>
             )}
             {scan?.state === "claimed" ? (
               <div className="stack">
                 <p className="page-sub">
-                  A device ({scan.device_label ?? "phone"}) scanned this code.
-                  Type the code it is showing you. If the phone in your hand is
-                  not showing a code, cancel instead of approving.
+                  {t("portal_screen.pair.claimed", {
+                    device: scan.device_label ?? t("portal_screen.pair.default_device"),
+                  })}
                 </p>
                 <input
                   className="pairing-input"
-                  aria-label="Code shown on the phone"
+                  aria-label={t("portal_screen.pair.code_aria")}
                   autoComplete="off"
                   spellCheck={false}
                   maxLength={7}
@@ -237,15 +235,12 @@ export function DecisionPortal() {
                 />
                 {scan.attempts_remaining < 3 && (
                   <span className="page-sub">
-                    {scan.attempts_remaining} attempt
-                    {scan.attempts_remaining === 1 ? "" : "s"} left.
+                    {tp("portal_screen.pair.attempts_left", scan.attempts_remaining)}
                   </span>
                 )}
               </div>
             ) : (
-              <p className="page-sub">
-                Scan this on the phone. It expires in five minutes and works once.
-              </p>
+              <p className="page-sub">{t("portal_screen.pair.scan_hint")}</p>
             )}
             {pairing.note && <Callout tone="info">{pairing.note}</Callout>}
             <div className="row">
@@ -264,7 +259,7 @@ export function DecisionPortal() {
                   })
                 }
               >
-                Approve this phone
+                {t("portal_screen.pair.approve_button")}
               </Button>
               <Button
                 variant="ghost"
@@ -280,7 +275,7 @@ export function DecisionPortal() {
                   })
                 }
               >
-                Cancel
+                {t("common.cancel")}
               </Button>
             </div>
           </div>
@@ -289,16 +284,13 @@ export function DecisionPortal() {
 
       <Card>
         <CardHead
-          title="Paired phones"
-          sub={
-            "Pairing authenticates this device. It does not authenticate the " +
-            "operator identity that your policy can require."
-          }
+          title={t("portal_screen.devices.title")}
+          sub={t("portal_screen.devices.sub")}
         />
         {status.devices.length === 0 ? (
           <EmptyState
-            title="No phones paired"
-            body="Pair a phone above to answer decisions away from this computer."
+            title={t("portal_screen.devices.empty_title")}
+            body={t("portal_screen.devices.empty_body")}
           />
         ) : (
           <ul className="list">
@@ -306,7 +298,9 @@ export function DecisionPortal() {
               <li key={device.session_id} className="list-row">
                 <span>{device.device_label}</span>
                 <Pill tone={device.approved ? "ok" : "warn"}>
-                  {device.approved ? "paired" : "awaiting approval"}
+                  {device.approved
+                    ? t("portal_screen.devices.paired")
+                    : t("portal_screen.devices.awaiting")}
                 </Pill>
                 <Button
                   size="sm"
@@ -320,7 +314,7 @@ export function DecisionPortal() {
                     )
                   }
                 >
-                  Remove
+                  {t("portal_screen.devices.remove")}
                 </Button>
               </li>
             ))}

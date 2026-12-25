@@ -3,6 +3,7 @@
 // Before/After step frame preview. All frames stay local (inert data:image/*
 // URIs only, never uploaded or fetched over the network).
 import { useEffect, useRef, useState } from "react";
+import { useT } from "../i18n/context";
 import type { RunStep, StepFrame, StepState } from "../lib/types";
 
 type FrameMode = "split" | "before" | "after";
@@ -41,29 +42,32 @@ function defaultSelectedIndex(steps: RunStep[]): number | null {
   return priority ? priority.index : null;
 }
 
-function effectChip(step: RunStep) {
+function EffectChip({ step }: { step: RunStep }) {
+  const { t } = useT();
   if (step.effect === "verified")
-    return <span className="chip verified">✓ verified</span>;
+    return <span className="chip verified">{t("ui.replay.chip.verified")}</span>;
   if (step.effect === "not_verified")
-    return <span className="chip notverified">✕ not verified</span>;
+    return <span className="chip notverified">{t("ui.replay.chip.not_verified")}</span>;
   if (step.effect === "checking" || step.state === "running")
-    return <span className="chip checking">◐ checking…</span>;
+    return <span className="chip checking">{t("ui.replay.chip.checking")}</span>;
   if (step.state === "halted")
-    return <span className="chip halted">⚠ halted</span>;
+    return <span className="chip halted">{t("ui.replay.chip.halted")}</span>;
   return <span className="chip" />;
 }
 
 function FrameCard({
-  label,
+  kind,
   frame,
   step,
   blurred,
 }: {
-  label: "Before" | "After";
+  kind: "before" | "after";
   frame: StepFrame | null;
   step: RunStep;
   blurred: boolean;
 }) {
+  const { t } = useT();
+  const label = kind === "before" ? t("ui.replay.before") : t("ui.replay.after");
   const validDims = Boolean(frame && frame.width && frame.width > 0 && frame.height && frame.height > 0);
   const focus = frame?.focus;
   const hasFocus = Boolean(
@@ -83,16 +87,16 @@ function FrameCard({
     <figure className="step-frame-card">
       <div className="step-frame-card-head">
         <span className="step-frame-label">{label}</span>
-        {label === "Before" && (
+        {kind === "before" && (
           <span className="step-frame-target mono">
             {step.action} &apos;{step.target}&apos;
           </span>
         )}
-        {label === "After" && step.effect === "verified" && (
-          <span className="step-frame-verdict verified">read-back matched</span>
+        {kind === "after" && step.effect === "verified" && (
+          <span className="step-frame-verdict verified">{t("ui.replay.verdict_matched")}</span>
         )}
-        {label === "After" && step.effect === "not_verified" && (
-          <span className="step-frame-verdict halted">not verified</span>
+        {kind === "after" && step.effect === "not_verified" && (
+          <span className="step-frame-verdict halted">{t("ui.replay.verdict_not_verified")}</span>
         )}
       </div>
       <div className="step-frame-viewport">
@@ -100,7 +104,12 @@ function FrameCard({
           <>
             <img
               src={frame.data_url}
-              alt={`${label} frame for step ${step.index + 1}: ${step.action} ${step.target}`}
+              alt={t("ui.replay.frame_alt", {
+                label,
+                step: step.index + 1,
+                action: step.action,
+                target: step.target,
+              })}
               className={blurred ? "step-frame-img frame-img-blurred" : "step-frame-img"}
             />
             {hasFocus && (
@@ -117,7 +126,7 @@ function FrameCard({
           </>
         ) : (
           <div className="step-frame-missing">
-            No {label.toLowerCase()} frame captured
+            {kind === "before" ? t("ui.replay.no_before_frame") : t("ui.replay.no_after_frame")}
           </div>
         )}
       </div>
@@ -134,6 +143,7 @@ export function ReplayMonitor({
   steps: RunStep[];
   total: number;
 }) {
+  const { t } = useT();
   const [selectedIndex, setSelectedIndex] = useState<number | null>(() =>
     defaultSelectedIndex(steps),
   );
@@ -184,22 +194,22 @@ export function ReplayMonitor({
           <strong>{workflowName}</strong>
         </div>
         <span className="monitor-count tnum">
-          {done}/{total} steps
+          {t("ui.replay.steps_count", { done, total })}
         </span>
       </div>
 
-      <div className="rail-bar" aria-label="replay progress rail">
+      <div className="rail-bar" aria-label={t("ui.replay.rail_aria")}>
         {ticks.map((state, i) => (
           <div key={i} className={`rail-tick ${state}`} />
         ))}
       </div>
 
-      <div className="log" role="list" aria-label="Replay steps">
+      <div className="log" role="list" aria-label={t("ui.replay.steps_aria")}>
         {steps.length === 0 && (
           <div className="log-line log-line-empty">
             <span className="step">—</span>
-            <span className="action-tag">waiting</span>
-            <span className="target">no steps yet</span>
+            <span className="action-tag">{t("ui.replay.waiting_tag")}</span>
+            <span className="target">{t("ui.replay.no_steps")}</span>
             <span />
             <span className="lat" />
           </div>
@@ -247,12 +257,12 @@ export function ReplayMonitor({
                 <span className="target">
                   {s.target}
                   {hasFrames && (
-                    <span className="frame-dot" title="Local Before/After frames available" aria-hidden="true">
+                    <span className="frame-dot" title={t("ui.replay.frames_available")} aria-hidden="true">
                       ◫
                     </span>
                   )}
                 </span>
-                {effectChip(s)}
+                <EffectChip step={s} />
                 <span className="lat tnum">
                   {s.latency_ms != null ? `${s.latency_ms} ms` : "—"}
                 </span>
@@ -265,25 +275,29 @@ export function ReplayMonitor({
       {selectedStep && (
         <section
           className="step-frame-panel"
-          aria-label={`Step ${selectedStep.index + 1} frame preview`}
+          aria-label={t("ui.replay.preview_aria", { step: selectedStep.index + 1 })}
         >
           <div className="step-frame-bar">
             <div className="step-frame-meta">
               <strong className="tnum">
-                Step {String(selectedStep.index + 1).padStart(2, "0")} · {selectedStep.action} {selectedStep.target}
+                {t("ui.replay.step_heading", {
+                  step: String(selectedStep.index + 1).padStart(2, "0"),
+                  action: selectedStep.action,
+                  target: selectedStep.target,
+                })}
               </strong>
-              <span className="step-frame-local">Local only · stays on device</span>
+              <span className="step-frame-local">{t("ui.replay.local_only")}</span>
             </div>
 
             <div className="step-frame-controls">
               {hasAnyFrame && (
                 <>
-                  <div className="seg seg-compact" role="group" aria-label="Frame view mode">
+                  <div className="seg seg-compact" role="group" aria-label={t("ui.replay.view_mode_aria")}>
                     {(
                       [
-                        { id: "split", label: "Side by side" },
-                        { id: "before", label: "Before" },
-                        { id: "after", label: "After" },
+                        { id: "split", label: t("ui.replay.side_by_side") },
+                        { id: "before", label: t("ui.replay.before") },
+                        { id: "after", label: t("ui.replay.after") },
                       ] as const
                     ).map((opt) => (
                       <button
@@ -307,7 +321,7 @@ export function ReplayMonitor({
                     aria-pressed={blurSensitive}
                     onClick={() => setBlurSensitive((prev) => !prev)}
                   >
-                    {blurSensitive ? "Sensitive text blurred" : "Blur sensitive text"}
+                    {blurSensitive ? t("ui.replay.blurred") : t("ui.replay.blur")}
                   </button>
                 </>
               )}
@@ -324,7 +338,7 @@ export function ReplayMonitor({
             >
               {(frameMode === "split" || frameMode === "before") && (
                 <FrameCard
-                  label="Before"
+                  kind="before"
                   frame={beforeFrame}
                   step={selectedStep}
                   blurred={blurSensitive}
@@ -332,7 +346,7 @@ export function ReplayMonitor({
               )}
               {(frameMode === "split" || frameMode === "after") && (
                 <FrameCard
-                  label="After"
+                  kind="after"
                   frame={afterFrame}
                   step={selectedStep}
                   blurred={blurSensitive}
@@ -340,10 +354,7 @@ export function ReplayMonitor({
               )}
             </div>
           ) : (
-            <div className="step-frame-empty">
-              No local frames were retained on disk for this step. Run evidence and
-              signed read-back checks remain available below.
-            </div>
+            <div className="step-frame-empty">{t("ui.replay.no_frames_retained")}</div>
           )}
         </section>
       )}

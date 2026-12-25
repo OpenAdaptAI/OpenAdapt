@@ -2,6 +2,7 @@
 // it (the sealed, approved one is a new version), so the Tasks screen shows the
 // newest version of each recording and adds up what every version did.
 
+import { getActiveLocale, t as coreT, tp as coreTp } from "../i18n/core";
 import type { ResultCounts, ResultsSummary, Workflow } from "./types";
 
 export interface Task {
@@ -79,71 +80,68 @@ export function taskStatus(
   task: Task,
   { onlyProblems = false }: { onlyProblems?: boolean } = {},
 ): TaskStatus {
+  const locale = getActiveLocale();
+  const tr = (key: string) => coreT(key, undefined, { locale });
   if (task.blocked) {
     return {
-      word: "Check the record",
+      word: tr("lib.tasks.blocked.word"),
       tone: "warn",
       icon: "search",
       next: "needs",
-      nextLabel: "Open Needs you",
-      detail:
-        "A save may have gone through. Check that record before OpenAdapt runs more items.",
+      nextLabel: tr("run_it.open_needs_you"),
+      detail: tr("lib.tasks.blocked.detail"),
     };
   }
   if (task.teachingItems > 0) {
     return {
-      word: "Needs a fix",
+      word: tr("lib.tasks.fix.word"),
       tone: "warn",
       icon: "attention",
       next: "show",
-      nextLabel: "Show it",
-      detail:
-        "OpenAdapt couldn't do a step the way you showed it. Show it the right way; a person approves the fix before it's used.",
+      nextLabel: tr("welcome.step1.title"),
+      detail: tr("lib.tasks.fix.detail"),
     };
   }
   if (task.openItems > 0) {
     return {
-      word: "Needs you",
+      word: tr("needs_you.title"),
       tone: "warn",
       icon: "attention",
       next: "needs",
-      nextLabel: "Open Needs you",
-      detail:
-        task.openItems === 1
-          ? "1 item is waiting for your decision."
-          : `${task.openItems} items are waiting for your decision.`,
+      nextLabel: tr("run_it.open_needs_you"),
+      detail: coreTp("lib.tasks.open_items", task.openItems, undefined, { locale }),
     };
   }
   const readiness = task.current.readiness ?? "new";
   if (readiness === "ready") {
     return {
-      word: "Ready",
+      word: tr("run_it.status.ready"),
       tone: "ok",
       icon: "play",
       next: "run",
-      nextLabel: "Run it",
+      nextLabel: tr("run_it.title_default"),
       detail: onlyProblems
-        ? "Checked and approved. Only problems come to you."
-        : "Checked and approved. Give it a list of items to work through.",
+        ? tr("lib.tasks.ready.detail_problems")
+        : tr("lib.tasks.ready.detail_default"),
     };
   }
   if (readiness === "checking") {
     return {
-      word: "Checking",
+      word: tr("lib.tasks.checking.word"),
       tone: "neutral",
       icon: "half",
       next: "check",
-      nextLabel: "Continue checking",
-      detail: "Finish checking this workflow before it runs on real items.",
+      nextLabel: tr("lib.tasks.checking.next"),
+      detail: tr("lib.tasks.checking.detail"),
     };
   }
   return {
-    word: "Not checked",
+    word: tr("lib.tasks.unchecked.word"),
     tone: "neutral",
     icon: "ring",
     next: "check",
-    nextLabel: "Check it",
-    detail: "Confirm what it changes and how it checks the record. About 5 minutes.",
+    nextLabel: tr("run_it.check_it"),
+    detail: tr("lib.tasks.unchecked.detail"),
   };
 }
 

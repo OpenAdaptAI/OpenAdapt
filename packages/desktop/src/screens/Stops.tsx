@@ -10,6 +10,7 @@
 // card to a batch of similar stops, Shift+1-9 answers the whole batch, Esc
 // clears the batch, ? shows the keys.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import type {
   AttentionScreenshot,
@@ -33,6 +34,7 @@ interface Shot {
 }
 
 function useScreenshot(card: StopCard | null): Shot | null {
+  const { t } = useT();
   const [shot, setShot] = useState<Shot | null>(null);
   const ref = card?.evidence.screenshot ?? null;
   const key = ref ? JSON.stringify(ref) : "";
@@ -52,7 +54,7 @@ function useScreenshot(card: StopCard | null): Shot | null {
             dataUrl: frame.data_url,
             width: frame.width ?? 0,
             height: frame.height ?? 0,
-            caption: "Where the run stopped",
+            caption: t("stops.shot_stopped"),
           });
         }
       } else if (card) {
@@ -63,7 +65,7 @@ function useScreenshot(card: StopCard | null): Shot | null {
         );
         const url = state?.request?.request_id === ref.approval ? state.request.screenshot : null;
         if (live && url) {
-          setShot({ dataUrl: url, width: 0, height: 0, caption: "The form, before saving" });
+          setShot({ dataUrl: url, width: 0, height: 0, caption: t("stops.shot_form") });
         }
       }
     })();
@@ -76,9 +78,10 @@ function useScreenshot(card: StopCard | null): Shot | null {
 }
 
 function Screen({ card }: { card: StopCard }) {
+  const { t } = useT();
   const shot = useScreenshot(card);
   if (!shot) {
-    return card.evidence.screenshot ? <p className="simple-sub">Loading the screen…</p> : null;
+    return card.evidence.screenshot ? <p className="simple-sub">{t("stops.loading_screen")}</p> : null;
   }
   return shot.width > 0 ? (
     <ScreenCrop
@@ -95,20 +98,23 @@ function Screen({ card }: { card: StopCard }) {
 
 /** The item next to each possible match, one row per field, differences marked. */
 function Comparison({ card }: { card: StopCard }) {
+  const { t } = useT();
   const matches = card.evidence.candidates.filter((c) => c.fields.length);
   const compared = new Set(matches.flatMap((c) => c.fields.map((f) => f.field)));
   const rows = card.evidence.source.filter((row) => compared.has(row.field));
   const rest = card.evidence.source.filter((row) => !compared.has(row.field));
   return (
-    <section className="stop-side" aria-label="The item next to the possible matches">
+    <section className="stop-side" aria-label={t("stops.compare_aria")}>
       <table className="stop-compare">
         <thead>
           <tr>
-            <th scope="col">Field</th>
-            <th scope="col">The item</th>
+            <th scope="col">{t("stops.col.field")}</th>
+            <th scope="col">{t("stops.col.item")}</th>
             {matches.map((_, i) => (
               <th scope="col" key={i}>
-                {matches.length > 1 ? `Possible match ${i + 1}` : "Possible match in the app"}
+                {matches.length > 1
+                  ? t("stops.col.match_n", { n: i + 1 })
+                  : t("stops.col.match_one")}
               </th>
             ))}
           </tr>
@@ -117,14 +123,16 @@ function Comparison({ card }: { card: StopCard }) {
           {rows.map((row) => (
             <tr key={row.field}>
               <th scope="row">{fieldLabel(row.field)}</th>
-              <td>{row.value === "" ? <em>Empty</em> : row.value}</td>
+              <td>{row.value === "" ? <em>{t("common.empty")}</em> : row.value}</td>
               {matches.map((match, i) => {
                 const cell = match.fields.find((f) => f.field === row.field);
                 if (!cell) return <td key={i} />;
                 return (
                   <td key={i} className={cell.same ? "stop-same" : "stop-differs"}>
-                    {cell.value === "" ? <em>Empty</em> : cell.value}
-                    <span className="stop-record-value">{cell.same ? "Same" : "Different"}</span>
+                    {cell.value === "" ? <em>{t("common.empty")}</em> : cell.value}
+                    <span className="stop-record-value">
+                      {cell.same ? t("stops.same") : t("stops.differs")}
+                    </span>
                   </td>
                 );
               })}
@@ -134,12 +142,12 @@ function Comparison({ card }: { card: StopCard }) {
       </table>
       {rest.length > 0 && (
         <details className="technical">
-          <summary>The item's other values ({rest.length})</summary>
+          <summary>{t("stops.other_values", { count: rest.length })}</summary>
           <dl className="technical-body">
             {rest.map((row) => (
               <div key={row.field}>
                 <dt>{fieldLabel(row.field)}</dt>
-                <dd>{row.value === "" ? <em>Left empty</em> : row.value}</dd>
+                <dd>{row.value === "" ? <em>{t("common.left_empty")}</em> : row.value}</dd>
               </div>
             ))}
           </dl>
@@ -150,6 +158,7 @@ function Comparison({ card }: { card: StopCard }) {
 }
 
 function Evidence({ card }: { card: StopCard }) {
+  const { t } = useT();
   const structured = card.evidence.candidates.some((c) => c.fields.length);
   const differences = new Map(card.evidence.differences.map((d) => [d.field, d]));
   return (
@@ -157,8 +166,8 @@ function Evidence({ card }: { card: StopCard }) {
       {structured ? (
         <Comparison card={card} />
       ) : (
-        <section className="stop-side" aria-label="The item">
-          <h3>The item</h3>
+        <section className="stop-side" aria-label={t("stops.item_heading")}>
+          <h3>{t("stops.item_heading")}</h3>
           {card.evidence.source.length ? (
             <dl>
               {card.evidence.source.map((row) => {
@@ -168,11 +177,11 @@ function Evidence({ card }: { card: StopCard }) {
                   <div key={row.field} className={differs ? "stop-differs" : undefined}>
                     <dt>{fieldLabel(row.field)}</dt>
                     <dd>
-                      {row.value === "" ? <em>Left empty</em> : row.value}
+                      {row.value === "" ? <em>{t("common.left_empty")}</em> : row.value}
                       {diff && (
                         <span className="stop-record-value">
-                          {differs ? "Record: " : "Record matches: "}
-                          <strong>{diff.record === "" ? "empty" : diff.record}</strong>
+                          {differs ? t("stops.record_prefix") : t("stops.record_matches_prefix")}
+                          <strong>{diff.record === "" ? t("stops.record_empty") : diff.record}</strong>
                         </span>
                       )}
                     </dd>
@@ -181,13 +190,13 @@ function Evidence({ card }: { card: StopCard }) {
               })}
             </dl>
           ) : (
-            <p className="simple-sub">No values to compare.</p>
+            <p className="simple-sub">{t("stops.no_values")}</p>
           )}
         </section>
       )}
       {(!structured || card.evidence.screenshot) && (
-        <section className="stop-side" aria-label="What the app shows">
-          <h3>{card.kind === "approve_save" ? "The form" : "What the app shows"}</h3>
+        <section className="stop-side" aria-label={t("stops.app_shows_aria")}>
+          <h3>{card.kind === "approve_save" ? t("stops.the_form") : t("stops.what_app_shows")}</h3>
           {card.evidence.candidates
             .filter((c) => !c.fields.length)
             .map((c, i) => (
@@ -238,12 +247,14 @@ export const ENGINE_BACKEND: StopBackend = {
 export function Stops({
   onDone,
   backend = ENGINE_BACKEND,
-  title = "Review stops",
+  title,
 }: {
   onDone?: () => void;
   backend?: StopBackend;
   title?: string;
 }) {
+  const { t } = useT();
+  const resolvedTitle = title ?? t("stops.title");
   const [cards, setCards] = useState<StopCard[] | null>(null);
   const [keyReady, setKeyReady] = useState<StopCardsResponse["approver_key"] | null>(null);
   const [index, setIndex] = useState(0);
@@ -307,23 +318,25 @@ export function Stops({
           approval,
         });
         if (!response.ok) {
-          setError(response.error || "Nothing changed.");
+          setError(response.error || t("stops.nothing_changed"));
         } else if (choiceId !== "leave") {
           setNotice(
-            ids.length > 1 ? `Answered ${response.changed ?? ids.length} stops.` : "Answered.",
+            ids.length > 1
+              ? t("stops.answered_batch", { count: response.changed ?? ids.length })
+              : t("stops.answered_one"),
           );
           setBatch([]);
         } else {
           setIndex((i) => i + 1);
         }
       } catch (failure) {
-        setError(`Nothing changed. (${String(failure)})`);
+        setError(t("stops.nothing_changed_err", { error: String(failure) }));
       } finally {
         setBusy(false);
         await refresh();
       }
     },
-    [backend, busy, list, refresh],
+    [backend, busy, list, refresh, t],
   );
 
   useLayoutEffect(() => {
@@ -376,7 +389,7 @@ export function Stops({
   if (cards === null) {
     return (
       <div className="content simple">
-        <PageHead title={title} sub="Reading the stops…" />
+        <PageHead title={resolvedTitle} sub={t("stops.loading_sub")} />
       </div>
     );
   }
@@ -384,18 +397,19 @@ export function Stops({
   return (
     <div className="content simple stops">
       <PageHead
-        title={title}
+        title={resolvedTitle}
         sub={
           list.length
-            ? `${list.length} waiting. Answer each with one key: 1 to ${Math.max(
-                ...list.map((c) => c.choices.length),
-              )}. Press ? for all keys.`
-            : "Nothing is waiting for you."
+            ? t("stops.waiting_sub", {
+                count: list.length,
+                max: Math.max(...list.map((c) => c.choices.length)),
+              })
+            : t("stops.empty_sub")
         }
         action={
           onDone ? (
             <button type="button" className="btn btn-ghost" onClick={onDone}>
-              Back to Needs you
+              {t("stops.back_to_needs")}
             </button>
           ) : undefined
         }
@@ -404,22 +418,20 @@ export function Stops({
         keyReady.in_app ? (
           <ApproverKeySetup onReady={refresh} />
         ) : (
-          <Callout tone="warn" title="Answers need your approver key">
-            Set it up once in Settings &gt; Approver key. Until then, nothing here changes.
+          <Callout tone="warn" title={t("stops.key_needed_title")}>
+            {t("stops.key_needed_body")}
           </Callout>
         )
       )}
       {keyReady && keyReady.ready && keyReady.pinned === false && list.length > 0 && (
-        <Callout tone="warn" title="No approver root is pinned on this computer">
-          Answers here won't count until an administrator pins the root with{" "}
+        <Callout tone="warn" title={t("stops.root_unpinned_title")}>
+          {t("stops.root_unpinned_body")}{" "}
           <code>openadapt-desktop approver-pin</code>.
         </Callout>
       )}
       {help && (
-        <Callout tone="info" title="Keys">
-          1-9 answer this stop. J or ↓ next, K or ↑ previous. X adds this stop to a batch
-          of similar stops; Shift+1-9 answers the batch with one Touch ID. Esc clears the
-          batch.
+        <Callout tone="info" title={t("stops.keys_title")}>
+          {t("stops.keys_body")}
         </Callout>
       )}
       {notice && (
@@ -442,7 +454,7 @@ export function Stops({
         >
           <header className="stop-head">
             <p className="eyebrow">
-              {index + 1} of {list.length}
+              {t("stops.position", { current: index + 1, total: list.length })}
               {current.task_name ? ` · ${current.task_name}` : ""}
               {current.label ? ` · ${current.label}` : ""}
             </p>
@@ -463,15 +475,12 @@ export function Stops({
             ))}
           </div>
           {similar.length > 1 && (
-            <section className="stop-batch" aria-label="Similar stops">
+            <section className="stop-batch" aria-label={t("stops.similar_aria")}>
               <h3>
-                {similar.length} similar stops
-                {batch.length ? ` · ${batch.length} in this batch` : ""}
+                {t("stops.similar_heading", { count: similar.length })}
+                {batch.length ? t("stops.in_batch", { count: batch.length }) : ""}
               </h3>
-              <p className="fine-print">
-                Check each one before you add it. A batch is answered with one choice and
-                one Touch ID, and each stop is still checked on its own.
-              </p>
+              <p className="fine-print">{t("stops.similar_note")}</p>
               <ul>
                 {similar.map((card) => (
                   <li key={card.card_id}>

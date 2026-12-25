@@ -27,6 +27,18 @@ const POLL_MS = 10000;
 const MAX_BATCH = 25;
 const PHONE_KINDS = new Set(["same_record", "confirm_save", "halted", "exception"]);
 
+function tr(key, params, fallback) {
+  if (typeof window.oaT === "function") return window.oaT(key, params, fallback);
+  return fallback !== undefined ? fallback : key;
+}
+
+function trMsg(res, fallbackKey, fallbackText) {
+  if (window.oaI18n && typeof window.oaI18n.resolveMessage === "function") {
+    return window.oaI18n.resolveMessage(res, fallbackKey, fallbackText);
+  }
+  return (res && (res.message || res.error)) || tr(fallbackKey, null, fallbackText);
+}
+
 const store = window.sessionStorage;
 const state = {
   cards: [],
@@ -118,29 +130,50 @@ function needsPairing(text) {
   const main = $("main");
   main.replaceChildren(
     el("section", { className: "stops-card" }, [
-      el("h1", { className: "stops-q", text: "Pair this phone first" }),
+      el("h1", { className: "stops-q", text: tr("portal.stops.pair.title", null, "Pair this phone first") }),
       el("p", { className: "stops-sub", text: text }),
-      el("a", { className: "stops-button", text: "Open Decisions", attrs: { href: "/" } }),
+      el("a", {
+        className: "stops-button",
+        text: tr("portal.stops.pair.open_decisions", null, "Open Decisions"),
+        attrs: { href: "/" },
+      }),
     ]),
   );
 }
 
 async function load({ quiet = false } = {}) {
   if (!session().token) {
-    needsPairing("Scan the pairing code on the computer, then come back to Review stops.");
+    needsPairing(
+      tr(
+        "portal.stops.pair.scan_first",
+        null,
+        "Scan the pairing code on the computer, then come back to Review stops.",
+      ),
+    );
     return;
   }
   const { status, body } = await api("/api/portal/stops");
   if (status === 401 || status === 202) {
     needsPairing(
       status === 202
-        ? "Confirm the code on the computer, then come back."
-        : "This phone isn't paired, or its pairing ended.",
+        ? tr(
+            "portal.stops.pair.confirm_first",
+            null,
+            "Confirm the code on the computer, then come back.",
+          )
+        : tr(
+            "portal.stops.pair.not_paired",
+            null,
+            "This phone isn't paired, or its pairing ended.",
+          ),
     );
     return;
   }
   if (status !== 200 || !body || !body.ok) {
-    say("error", (body && (body.message || body.error)) || "The computer didn't answer. Nothing changed.");
+    say(
+      "error",
+      trMsg(body, "portal.stops.error.no_answer", "The computer didn't answer. Nothing changed."),
+    );
     return;
   }
   const keep = current() && current().card_id;
@@ -193,7 +226,10 @@ async function loadShot(card) {
 function showShot(card) {
   const slot = $("shot");
   if (!slot || !state.shot || state.shot.cardId !== card.card_id) return;
-  const caption = card.kind === "approve_save" ? "The form, before saving" : "Where the run stopped";
+  const caption =
+    card.kind === "approve_save"
+      ? tr("portal.stops.shot.before_saving", null, "The form, before saving")
+      : tr("portal.stops.shot.where_stopped", null, "Where the run stopped");
   slot.replaceChildren(
     el("figure", { className: "stops-shot" }, [
       el("img", { attrs: { src: state.shot.url, alt: caption } }),
@@ -207,7 +243,10 @@ function showShot(card) {
 function candidate(row, index, count) {
   const fields = (row && row.fields) || [];
   if (!fields.length) return el("li", { text: (row && row.text) || String(row) });
-  const title = count > 1 ? `Possible match ${index + 1}` : "Possible match in the app";
+  const title =
+    count > 1
+      ? tr("portal.stops.candidate.multi", { index: index + 1 }, `Possible match ${index + 1}`)
+      : tr("portal.stops.candidate.single", null, "Possible match in the app");
   return el("li", {}, [
     el("h3", { text: title }),
     el(
@@ -217,8 +256,15 @@ function candidate(row, index, count) {
         el("div", { className: f.same ? "stops-row stops-same" : "stops-row stops-differs" }, [
           el("dt", { text: label(f.field) }),
           el("dd", {}, [
-            f.value === "" ? el("em", { text: "Empty" }) : document.createTextNode(f.value),
-            el("span", { className: "stops-flag", text: f.same ? "Same" : "Different" }),
+            f.value === ""
+              ? el("em", { text: tr("portal.stops.value.empty", null, "Empty") })
+              : document.createTextNode(f.value),
+            el("span", {
+              className: "stops-flag",
+              text: f.same
+                ? tr("portal.stops.value.same", null, "Same")
+                : tr("portal.stops.value.different", null, "Different"),
+            }),
           ]),
         ]),
       ),
@@ -233,42 +279,86 @@ function evidence(card) {
     const diff = diffs.get(row.field);
     const differs = diff ? !diff.same : false;
     const value = el("dd", {}, [
-      row.value === "" ? el("em", { text: "Left empty" }) : document.createTextNode(row.value),
+      row.value === ""
+        ? el("em", { text: tr("portal.stops.value.left_empty", null, "Left empty") })
+        : document.createTextNode(row.value),
     ]);
     if (diff) {
       value.appendChild(
         el("span", { className: "stops-record" }, [
-          document.createTextNode(differs ? "App shows: " : "App matches: "),
-          el("strong", { text: diff.record === "" ? "empty" : diff.record }),
+          document.createTextNode(
+            differs
+              ? tr("portal.stops.value.app_shows", null, "App shows: ")
+              : tr("portal.stops.value.app_matches", null, "App matches: "),
+          ),
+          el("strong", {
+            text:
+              diff.record === ""
+                ? tr("portal.fields.empty_plain", null, "empty")
+                : diff.record,
+          }),
         ]),
       );
     }
     return el("div", { className: differs ? "stops-row stops-differs" : "stops-row" }, [
       el("dt", {}, [
         document.createTextNode(label(row.field)),
-        differs ? el("span", { className: "stops-flag", text: "Differs" }) : null,
+        differs
+          ? el("span", {
+              className: "stops-flag",
+              text: tr("portal.stops.value.differs", null, "Differs"),
+            })
+          : null,
       ]),
       value,
     ]);
   });
-  const item = el("section", { className: "stops-side", attrs: { "aria-label": "The item" } }, [
-    el("h2", { text: "The item" }),
-    rows.length ? el("dl", {}, rows) : el("p", { className: "stops-sub", text: "No values to compare." }),
+  const itemHeading = tr("portal.stops.item.heading", null, "The item");
+  const item = el("section", { className: "stops-side", attrs: { "aria-label": itemHeading } }, [
+    el("h2", { text: itemHeading }),
+    rows.length
+      ? el("dl", {}, rows)
+      : el("p", {
+          className: "stops-sub",
+          text: tr("portal.stops.item.no_values", null, "No values to compare."),
+        }),
   ]);
-  const app = el("section", { className: "stops-side", attrs: { "aria-label": "What the app shows" } }, [
-    el("h2", { text: card.kind === "approve_save" ? "The form" : "What the app shows" }),
+  const appAria = tr("portal.stops.app.heading", null, "What the app shows");
+  const app = el("section", { className: "stops-side", attrs: { "aria-label": appAria } }, [
+    el("h2", {
+      text:
+        card.kind === "approve_save"
+          ? tr("portal.stops.app.form_heading", null, "The form")
+          : appAria,
+    }),
   ]);
   if ((ev.candidates || []).length) {
     app.appendChild(
       el(
         "ul",
-        { className: "stops-candidates", attrs: { "aria-label": "Possible matches the app listed" } },
+        {
+          className: "stops-candidates",
+          attrs: {
+            "aria-label": tr(
+              "portal.stops.candidate.aria",
+              null,
+              "Possible matches the app listed",
+            ),
+          },
+        },
         ev.candidates.map((row, i) => candidate(row, i, ev.candidates.length)),
       ),
     );
   }
   if (ev.screenshot) {
-    app.appendChild(el("div", { attrs: { id: "shot" } }, [el("p", { className: "stops-sub", text: "Loading the screen…" })]));
+    app.appendChild(
+      el("div", { attrs: { id: "shot" } }, [
+        el("p", {
+          className: "stops-sub",
+          text: tr("portal.stops.shot.loading", null, "Loading the screen…"),
+        }),
+      ]),
+    );
   }
   if (ev.reason) app.appendChild(el("p", { className: "stops-reason", text: ev.reason }));
   return el("div", { className: "stops-evidence" }, [item, app]);
@@ -301,13 +391,29 @@ async function answer(choiceId, ids) {
   state.busy = false;
   state.armed = null;
   if (status === 0) {
-    say("error", "The answer may not have reached the computer. Check the queue before answering again.");
+    say(
+      "error",
+      tr(
+        "portal.stops.answer.uncertain",
+        null,
+        "The answer may not have reached the computer. Check the queue before answering again.",
+      ),
+    );
   } else if (!body || !body.ok) {
-    say("error", (body && (body.error || body.message)) || "Nothing changed.");
+    say("error", trMsg(body, "portal.stops.answer.nothing_changed", "Nothing changed."));
   } else if (choiceId === "leave") {
     state.index += 1;
   } else {
-    say("notice", single ? "Answered." : `Answered ${body.changed ?? ids.length} stops.`);
+    say(
+      "notice",
+      single
+        ? tr("portal.stops.answer.done_one", null, "Answered.")
+        : tr(
+            "portal.stops.answer.done_many",
+            { count: body.changed ?? ids.length },
+            `Answered ${body.changed ?? ids.length} stops.`,
+          ),
+    );
     state.batch = [];
   }
   await load();
@@ -316,13 +422,23 @@ async function answer(choiceId, ids) {
 function choices(card) {
   if (card.kind === "approve_save") {
     return el("div", { className: "stops-viewonly" }, [
-      el("p", { text: "Answer this save on the Decisions page. It shows the exact form and signs your answer." }),
-      el("a", { className: "stops-button", text: "Open Decisions", attrs: { href: "/" } }),
+      el("p", {
+        text: tr(
+          "portal.stops.viewonly.save",
+          null,
+          "Answer this save on the Decisions page. It shows the exact form and signs your answer.",
+        ),
+      }),
+      el("a", {
+        className: "stops-button",
+        text: tr("portal.stops.pair.open_decisions", null, "Open Decisions"),
+        attrs: { href: "/" },
+      }),
     ]);
   }
   if (!PHONE_KINDS.has(card.kind)) {
     return el("div", { className: "stops-viewonly" }, [
-      el("p", { text: "Answer this on the computer." }),
+      el("p", { text: tr("portal.stops.viewonly.computer", null, "Answer this on the computer.") }),
     ]);
   }
   return el(
@@ -343,13 +459,31 @@ function choices(card) {
 function batchBlock(card) {
   const group = similar(card);
   if (group.length < 2) return null;
-  const section = el("section", { className: "stops-batch", attrs: { "aria-label": "Similar stops" } }, [
-    el("h2", { text: `${group.length} similar stops${state.batch.length ? ` · ${state.batch.length} picked` : ""}` }),
-    el("p", {
-      className: "stops-sub",
-      text: "Check each one before you pick it. A batch gets one answer, and each stop is still checked on its own.",
-    }),
-  ]);
+  const headingText = state.batch.length
+    ? tr(
+        "portal.stops.batch.heading_picked",
+        { count: group.length, picked: state.batch.length },
+        `${group.length} similar stops · ${state.batch.length} picked`,
+      )
+    : tr("portal.stops.batch.heading", { count: group.length }, `${group.length} similar stops`);
+  const section = el(
+    "section",
+    {
+      className: "stops-batch",
+      attrs: { "aria-label": tr("portal.stops.batch.aria", null, "Similar stops") },
+    },
+    [
+      el("h2", { text: headingText }),
+      el("p", {
+        className: "stops-sub",
+        text: tr(
+          "portal.stops.batch.sub",
+          null,
+          "Check each one before you pick it. A batch gets one answer, and each stop is still checked on its own.",
+        ),
+      }),
+    ],
+  );
   const list = el("ul", {});
   for (const other of group.slice(0, MAX_BATCH)) {
     const box = el("input", { attrs: { type: "checkbox" } });
@@ -380,7 +514,17 @@ function batchBlock(card) {
       const button = el("button", { className: armed ? "stops-choice primary" : "stops-choice", attrs: { type: "button" } }, [
         el("span", {
           className: "stops-choice-label",
-          text: armed ? `Tap again: ${choice.label} for ${state.batch.length} stops` : `${choice.label} (${state.batch.length})`,
+          text: armed
+            ? tr(
+                "portal.stops.batch.tap_again",
+                { label: choice.label, count: state.batch.length },
+                `Tap again: ${choice.label} for ${state.batch.length} stops`,
+              )
+            : tr(
+                "portal.stops.batch.count_label",
+                { label: choice.label, count: state.batch.length },
+                `${choice.label} (${state.batch.length})`,
+              ),
         }),
         el("span", { className: "stops-choice-then", text: choice.consequence }),
       ]);
@@ -408,24 +552,46 @@ function render() {
   if (!card) {
     main.replaceChildren(
       el("section", { className: "stops-card" }, [
-        el("h1", { className: "stops-q", text: "Nothing is waiting for you" }),
-        el("p", { className: "stops-sub", text: "New stops show up here on their own." }),
+        el("h1", {
+          className: "stops-q",
+          text: tr("portal.stops.empty.title", null, "Nothing is waiting for you"),
+        }),
+        el("p", {
+          className: "stops-sub",
+          text: tr("portal.stops.empty.sub", null, "New stops show up here on their own."),
+        }),
       ]),
     );
     return;
   }
   if (!state.shownAt.has(card.card_id)) state.shownAt.set(card.card_id, Date.now());
-  const where = [`${state.index + 1} of ${state.cards.length}`, card.task_name, card.label]
+  const where = [
+    tr(
+      "portal.stops.where",
+      { index: state.index + 1, total: state.cards.length },
+      `${state.index + 1} of ${state.cards.length}`,
+    ),
+    card.task_name,
+    card.label,
+  ]
     .filter(Boolean)
     .join(" · ");
   const nav = el("nav", { className: "stops-nav" });
-  const prev = el("button", { className: "stops-nav-btn", text: "Previous", attrs: { type: "button" } });
+  const prev = el("button", {
+    className: "stops-nav-btn",
+    text: tr("portal.stops.nav.previous", null, "Previous"),
+    attrs: { type: "button" },
+  });
   prev.disabled = state.index <= 0;
   prev.addEventListener("click", () => {
     state.index = Math.max(0, state.index - 1);
     render();
   });
-  const next = el("button", { className: "stops-nav-btn", text: "Next", attrs: { type: "button" } });
+  const next = el("button", {
+    className: "stops-nav-btn",
+    text: tr("portal.stops.nav.next", null, "Next"),
+    attrs: { type: "button" },
+  });
   next.disabled = state.index >= state.cards.length - 1;
   next.addEventListener("click", () => {
     state.index = Math.min(state.cards.length - 1, state.index + 1);
@@ -441,7 +607,11 @@ function render() {
         ? null
         : el("p", {
             className: "stops-warn",
-            text: "Answers from this phone need the decision portal's approver key. Set it up on the computer. Until then, nothing here changes.",
+            text: tr(
+              "portal.stops.warn.no_key",
+              null,
+              "Answers from this phone need the decision portal's approver key. Set it up on the computer. Until then, nothing here changes.",
+            ),
           }),
       card.kind === "exception" ? null : evidence(card),
       choices(card),
@@ -452,7 +622,9 @@ function render() {
   loadShot(card);
 }
 
-load();
-setInterval(() => {
-  if (!state.busy && !state.armed) load({ quiet: true });
-}, POLL_MS);
+(window.oaI18n && window.oaI18n.ready ? window.oaI18n.ready : Promise.resolve()).then(() => {
+  load();
+  setInterval(() => {
+    if (!state.busy && !state.armed) load({ quiet: true });
+  }, POLL_MS);
+});

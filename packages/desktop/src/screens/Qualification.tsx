@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke } from "../lib/engine";
 import type {
   QualificationEffectKind,
@@ -715,20 +716,21 @@ export function Qualification({
 
   const state = project ? certificationState(project) : null;
   const digest = project?.graph.bundle.provenance.content_digest;
+  const { t } = useT();
 
   return (
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          <p className="eyebrow">Qualification</p>
-          <h1>{project?.graph.bundle.name || "Workflow review"}</h1>
+          <p className="eyebrow">{t("app.crumb.qualify")}</p>
+          <h1>{project?.graph.bundle.name || t("qual.title_default")}</h1>
           <span className="page-sub mono">{workflowId}</span>
         </div>
         <Button onClick={onBack}>{backLabel}</Button>
       </div>
 
       {error && (
-        <Callout tone="crit" title="Qualification stopped">
+        <Callout tone="crit" title={t("qual.error_title")}>
           {error}
         </Callout>
       )}
@@ -736,26 +738,25 @@ export function Qualification({
       {!project ? (
         <Card>
           <p className="page-sub">
-            {busy === "loading" ? "Opening the sealed workflow…" : "No workflow loaded."}
+            {busy === "loading" ? t("qual.loading") : t("qual.no_workflow")}
           </p>
         </Card>
       ) : reviewOnly ? (
         <>
-          <Callout tone="info" title="Review the actions before the first run">
-            Mark an action as read-only only when it cannot change the target
-            application. Then return to the supervised run.
+          <Callout tone="info" title={t("qual.review_only.callout_title")}>
+            {t("qual.review_only.callout_body")}
           </Callout>
           <Card id="qualification-actions-section">
             <CardHead
-              title="What can each action change?"
-              sub="Mark every action as read-only before you start the supervised run."
+              title={t("qual.review_only.card_title")}
+              sub={t("qual.review_only.card_sub")}
             />
             <table>
               <thead>
                 <tr>
-                  <th>Action</th>
-                  <th>Risk</th>
-                  <th>Target evidence</th>
+                  <th>{t("qual.col.action")}</th>
+                  <th>{t("qual.col.risk")}</th>
+                  <th>{t("qual.col.target_evidence")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -809,7 +810,7 @@ export function Qualification({
           {(project.migration_required || project.draft_environment) && (
             <Card id="qualification-environment-section">
               <CardHead
-                title="Qualify this recording"
+                title={t("qual.start.title")}
                 sub="OpenAdapt fills the application, environment, identity, and effect pins from the recording. Confirm them here. If a pin is missing, the run halts."
               />
               <Button
@@ -935,24 +936,24 @@ export function Qualification({
                 onClick={() => void initializeQualification()}
               >
                 {busy === "initialize"
-                  ? "Starting qualification…"
-                  : "Start qualification project"}
+                  ? t("qual.start.starting")
+                  : t("qual.start.button")}
               </Button>
             </Card>
           )}
 
           <Card id="qualification-summary-section">
             <CardHead
-              title="Qualification contract"
+              title={t("qual.contract.title")}
               sub={
                 digest
-                  ? `sealed bundle ${digest.slice(0, 16)}…`
-                  : "bundle seal is being prepared"
+                  ? t("qual.contract.sealed_sub", { digest: digest.slice(0, 16) })
+                  : t("qual.contract.preparing_sub")
               }
             />
             <div className="metrics">
               <div className="metric">
-                <span className="label">Actions reviewed</span>
+                <span className="label">{t("qual.metrics.actions_reviewed")}</span>
                 <span className="metric-value">
                   {project.project
                     ? Object.keys(project.controls.actions).filter(
@@ -1055,7 +1056,7 @@ export function Qualification({
           {uncoveredConsequentialActions.length > 0 && (
             <Card>
               <CardHead
-                title="Actions still missing identity or effect coverage"
+                title={t("qual.missing.title")}
                 sub="Open the exact action below to complete its retained identity and independent effect-verification contract."
               />
               {uncoveredConsequentialActions.map(({ action, refusals }) => (
@@ -1089,7 +1090,7 @@ export function Qualification({
 
           <Card id="qualification-graph-section">
             <CardHead
-              title="Compiled structure and evidence contract"
+              title={t("ui.workbench_preview.card_title")}
               sub="Inspect the exact topology, recorded target evidence, identity gates, independent checks, and stop rules before you qualify this version."
             />
             <ProgramWorkbench
@@ -1151,7 +1152,7 @@ export function Qualification({
 
           <Card id="qualification-actions-section">
             <CardHead
-              title="Actions, identity, and effects"
+              title={t("qual.actions.title")}
               sub="Risk corrections reseal the bundle and require certification again."
             />
             <table>
@@ -1240,7 +1241,7 @@ export function Qualification({
 
           <Card id="qualification-contract-section">
             <CardHead
-              title="Arm identity and bind the business effect"
+              title={t("qual.arm_bind.title")}
               sub="These controls edit Flow's sealed workflow contract directly. Every change invalidates prior certification and reseals the bundle."
             />
             <div className="field">
@@ -2024,7 +2025,7 @@ export function Qualification({
             project.lint.findings.length > 0) && (
             <Card>
               <CardHead
-                title="What must be resolved"
+                title={t("qual.resolve.title")}
                 sub="Every item names the exact action and contract that prevented certification."
               />
               {project.report.refusals.map((refusal, index) => (

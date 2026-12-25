@@ -3,6 +3,7 @@
 // sample and browser tasks need neither, and the recording screen checks each
 // app type just in time. It stays reachable under Advanced for IT.
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import {
   CMD,
   engineTry,
@@ -38,14 +39,18 @@ const UNKNOWN: PermissionStatus = {
   input_monitoring: false,
 };
 
-function permissionPill(granted: boolean | null, known: boolean) {
-  if (!known || granted === null) return <Pill tone="neutral">unknown</Pill>;
+function PermissionPill({ granted, known }: { granted: boolean | null; known: boolean }) {
+  const { t } = useT();
+  if (!known || granted === null) return <Pill tone="neutral">{t("onboarding.perms.unknown")}</Pill>;
   return (
-    <Pill tone={granted ? "ok" : "warn"}>{granted ? "granted" : "needed"}</Pill>
+    <Pill tone={granted ? "ok" : "warn"}>
+      {granted ? t("onboarding.perms.granted") : t("onboarding.perms.needed")}
+    </Pill>
   );
 }
 
 export function Onboarding({ onStart }: { onStart?: () => void }) {
+  const { t } = useT();
   const [perms, setPerms] = useState<PermissionStatus>(UNKNOWN);
   const [checked, setChecked] = useState(false);
   // False when the engine didn't answer. Its fallback is not a real answer,
@@ -110,36 +115,29 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
   return (
     <div className="content">
       <div className="hero">
-        <h1>Recording setup</h1>
-        <p>
-          Recording a desktop app, a remote desktop, or Citrix needs these
-          permissions and the local video engine. Browser workflows and the sample
-          app don't need either.
-        </p>
+        <h1>{t("onboarding.title")}</h1>
+        <p>{t("onboarding.sub")}</p>
         <div className="row" style={{ justifyContent: "center" }}>
           {onStart && (
             <Button variant="primary" disabled={!ready} onClick={onStart}>
-              Choose an app and workflow
+              {t("onboarding.choose_app")}
             </Button>
           )}
           <Button variant="ghost" onClick={refresh}>
-            Re-check permissions
+            {t("onboarding.recheck")}
           </Button>
         </div>
         {MAC && checked && !known && (
-          <p className="hint">
-            Desktop can't reach the local engine, so it can't check these
-            permissions yet. If this doesn't clear, quit and reopen OpenAdapt.
-          </p>
+          <p className="hint">{t("onboarding.engine_unreachable")}</p>
         )}
         {!permissionsReady && checked && known && (
-          <p className="hint">Grant the permissions below to record desktop apps.</p>
+          <p className="hint">{t("onboarding.grant_below")}</p>
         )}
         {permissionsReady && !videoReady && (
           <p className="hint">
             {videoBusy
-              ? "Preparing the local video engine…"
-              : "The local video engine needs attention below."}
+              ? t("onboarding.video_preparing_hint")
+              : t("onboarding.video_attention_hint")}
           </p>
         )}
       </div>
@@ -148,48 +146,54 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
         {MAC && (
           <Card>
             <CardHead
-              title="Screen and input permissions"
-              sub="Check these permissions, then check access to the app you chose."
+              title={t("onboarding.perms.title")}
+              sub={t("onboarding.perms.sub")}
             />
             <div className="stack">
               <div className="row">
-                {permissionPill(perms.screen_recording, known)}
+                <PermissionPill granted={perms.screen_recording} known={known} />
                 <span className="spacer" />
-                <span>Screen Recording</span>
+                <span>{t("onboarding.perms.screen_recording")}</span>
                 <Button size="sm" onClick={() => openExternal(SCREEN_PANE)}>
-                  Open pane
+                  {t("onboarding.perms.open_pane")}
                 </Button>
               </div>
               <div className="row">
                 {control.setup_mode === "legacy" ? (
-                  permissionPill(perms.accessibility, known)
+                  <PermissionPill granted={perms.accessibility} known={known} />
                 ) : (
                   <Pill tone="neutral">
-                    {!known ? "unknown" : perms.accessibility ? "check target" : "not confirmed"}
+                    {!known
+                      ? t("onboarding.perms.unknown")
+                      : perms.accessibility
+                        ? t("onboarding.perms.check_target")
+                        : t("onboarding.perms.not_confirmed")}
                   </Pill>
                 )}
                 <span className="spacer" />
                 <span>{control.label}</span>
                 <Button size="sm" onClick={() => openExternal(control.settings_url)}>
-                  Open settings
+                  {t("onboarding.perms.open_settings")}
                 </Button>
               </div>
               <p className="hint">{control.instructions}</p>
               <div className="row">
-                {permissionPill(perms.input_monitoring, known)}
+                <PermissionPill granted={perms.input_monitoring} known={known} />
                 <span className="spacer" />
-                <span>Input Monitoring</span>
+                <span>{t("onboarding.perms.input_monitoring")}</span>
                 {known && !perms.input_monitoring && (
                   <Button
                     size="sm"
                     disabled={requestingInput}
                     onClick={() => void requestInputMonitoring()}
                   >
-                    {requestingInput ? "Requesting…" : "Request access"}
+                    {requestingInput
+                      ? t("onboarding.perms.requesting")
+                      : t("onboarding.perms.request_access")}
                   </Button>
                 )}
                 <Button size="sm" onClick={() => openExternal(INPUT_PANE)}>
-                  Open pane
+                  {t("onboarding.perms.open_pane")}
                 </Button>
               </div>
             </div>
@@ -198,8 +202,8 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
 
         <Card>
           <CardHead
-            title="Local video engine"
-            sub="OpenAdapt downloads its video recorder once and checks it before use."
+            title={t("onboarding.video.title")}
+            sub={t("onboarding.video.sub")}
           />
           <div className="stack">
             <div className="row">
@@ -214,18 +218,18 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
                 }
               >
                 {videoReady
-                  ? "ready"
+                  ? t("onboarding.video.pill_ready")
                   : videoBusy
-                    ? "preparing"
-                    : "needs attention"}
+                    ? t("onboarding.video.pill_preparing")
+                    : t("onboarding.video.pill_attention")}
               </Pill>
               <span className="spacer" />
               <span>
                 {videoBusy
-                  ? "OpenAdapt is preparing video recording"
+                  ? t("onboarding.video.status_preparing")
                   : videoReady
-                    ? "Ready for video recording"
-                    : "Video recording is not ready"}
+                    ? t("onboarding.video.status_ready")
+                    : t("onboarding.video.status_not_ready")}
               </span>
               {!videoBusy && !videoReady && (
                 <Button
@@ -234,17 +238,14 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
                     void retryFfmpegRuntime().then(setVideoRuntime)
                   }
                 >
-                  Retry
+                  {t("common.retry")}
                 </Button>
               )}
             </div>
             {videoRuntime.detail && !videoReady && (
               <Callout tone="info">{videoRuntime.detail}</Callout>
             )}
-            <p className="hint">
-              Video recording runs locally. Workflow data is not sent anywhere
-              during setup.
-            </p>
+            <p className="hint">{t("onboarding.video.local_hint")}</p>
           </div>
         </Card>
 

@@ -1,6 +1,7 @@
 // Watch-it-run — trigger a replay and watch the compile/replay rail + live log.
 // Consumes replay_progress / log_line events; falls back to get_run_report.
 import { useEffect, useId, useRef, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry, onEngineEvent, EVT } from "../lib/engine";
 import type {
   BrowserRuntimeStatus,
@@ -53,11 +54,11 @@ function issueForReport(report: RunReport): RunIssue | null {
   };
 }
 
-const CONTRACT_LABELS = {
-  authorization: "Allowed to act",
-  identity: "Right record",
-  postcondition: "Screen checks",
-  effect: "Read-back",
+const CONTRACT_LABEL_KEYS = {
+  authorization: "watch.contract.authorization",
+  identity: "watch.contract.identity",
+  postcondition: "watch.contract.postcondition",
+  effect: "watch.contract.effect",
 } as const;
 
 function reviewRisk(
@@ -147,6 +148,7 @@ export function WatchRun({
   ) => void;
   onTeach: (id: string) => void;
 }) {
+  const { t } = useT();
   const [report, setReport] = useState<RunReport | null>(null);
   const [review, setReview] = useState<QualificationProject | null>(null);
   const [reviewLoaded, setReviewLoaded] = useState(false);
@@ -385,24 +387,24 @@ export function WatchRun({
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          {firstWorkflow && <p className="eyebrow">First supervised run</p>}
+          {firstWorkflow && <p className="eyebrow">{t("watch.first_eyebrow")}</p>}
           <h1>
             {firstWorkflow
-              ? "Review the workflow, then watch it run"
-              : report?.workflow_name ?? "Watch it run"}
+              ? t("watch.first_title")
+              : report?.workflow_name ?? t("watch.title_default")}
           </h1>
         </div>
         {!firstWorkflow && (
           <div className="row">
             <Button disabled={executionBusy} onClick={() => execute("replay")}>
-              {executionBusy ? "Running…" : "Replay the recording"}
+              {executionBusy ? t("watch.running") : t("watch.replay_button")}
             </Button>
             <Button
               variant="primary"
               disabled={executionBusy}
               onClick={() => execute("run")}
             >
-              Run it
+              {t("run_it.title_default")}
             </Button>
           </div>
         )}
@@ -411,27 +413,27 @@ export function WatchRun({
       {firstWorkflow && (
         <Card>
           <CardHead
-            title="Check the steps"
-            sub="Read the steps and inputs before OpenAdapt touches the app."
+            title={t("watch.check_steps.title")}
+            sub={t("watch.check_steps.sub")}
           />
           {reviewReady && currentReview ? (
             <>
               <div className="metrics">
                 <div className="metric">
-                  <span className="label">Actions</span>
+                  <span className="label">{t("watch.metrics.actions")}</span>
                   <span className="metric-value tnum">
                     {reviewActions.length}
                   </span>
                 </div>
                 <div className="metric">
-                  <span className="label">Detected inputs</span>
+                  <span className="label">{t("watch.metrics.detected_inputs")}</span>
                   <span className="metric-value tnum">
                     {reviewParameters.length}
                   </span>
                 </div>
               </div>
 
-              <h3 style={{ marginTop: "var(--space-5)" }}>Compiled steps</h3>
+              <h3 style={{ marginTop: "var(--space-5)" }}>{t("watch.compiled_steps")}</h3>
               <ol className="first-workflow-steps">
                 {reviewActions.map((action) => {
                   const risk = reviewRisk(currentReview, action.id);
@@ -444,23 +446,21 @@ export function WatchRun({
                 })}
               </ol>
 
-              <h3>Detected inputs</h3>
+              <h3>{t("watch.metrics.detected_inputs")}</h3>
               {reviewParameters.length ? (
                 <ul className="first-workflow-inputs">
                   {reviewParameters.map((parameter) => (
                     <li key={parameter.name}>
                       <span className="mono">{parameter.name}</span>
                       <span className="page-sub">
-                        {parameter.secret ? "protected input" : parameter.type}
-                        {parameter.required ? ", required" : ", optional"}
+                        {parameter.secret ? t("watch.input_protected") : parameter.type}
+                        {parameter.required ? t("watch.input_required") : t("watch.input_optional")}
                       </span>
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="page-sub">
-                  OpenAdapt didn't detect a reusable input in this recording.
-                </p>
+                <p className="page-sub">{t("watch.no_inputs")}</p>
               )}
 
               {firstReplaySafe ? (
@@ -474,42 +474,36 @@ export function WatchRun({
                       )
                     }
                   />
-                  <span>
-                    I reviewed these steps. The workflow uses test data, and I will
-                    keep the target app in view.
-                  </span>
+                  <span>{t("watch.reviewed_confirm")}</span>
                 </label>
               ) : (
                 <Callout
                   tone="warn"
-                  title="Review these actions before the first run"
+                  title={t("watch.review_before.title")}
                 >
-                  One or more actions still need risk review or can cause a
-                  consequential change. Open the qualification review before
-                  OpenAdapt acts.
+                  {t("watch.review_before.body")}
                   <div style={{ marginTop: "var(--space-3)" }}>
                     <Button
                       size="sm"
                       variant="primary"
                       onClick={() => onQualify(workflowId, false, target)}
                     >
-                      Review before running
+                      {t("watch.review_before.button")}
                     </Button>
                   </div>
                 </Callout>
               )}
             </>
           ) : !reviewLoaded ? (
-            <Callout tone="info" title="Loading the compiled review">
-              OpenAdapt is reading the retained workflow graph and input schema.
+            <Callout tone="info" title={t("watch.review_loading.title")}>
+              {t("watch.review_loading.body")}
             </Callout>
           ) : (
-            <Callout tone="warn" title="Open the compiled review">
-              Desktop couldn't read the workflow steps. Retry the local review
-              before the first run.
+            <Callout tone="warn" title={t("watch.review_error.title")}>
+              {t("watch.review_error.body")}
               <div style={{ marginTop: "var(--space-3)" }}>
                 <Button size="sm" onClick={() => void loadReview()}>
-                  Retry review
+                  {t("watch.review_error.retry")}
                 </Button>
               </div>
             </Callout>
@@ -520,8 +514,8 @@ export function WatchRun({
       {firstWorkflow && (
         <Card>
           <CardHead
-            title="Recorded application target"
-            sub="The supervised run uses the same application target as the recording."
+            title={t("watch.target_card.title")}
+            sub={t("watch.target_card.sub")}
           />
           <ExecutionTargetForm
             target={target}
@@ -535,23 +529,19 @@ export function WatchRun({
           />
           {!completedFirstRun && !firstRunLocked && firstReplaySafe && (
             <div style={{ marginTop: "var(--space-5)" }}>
-              <p className="page-sub">
-                Keep the target app visible and watch each step.
-              </p>
+              <p className="page-sub">{t("watch.keep_visible")}</p>
               <Button
                 variant="primary"
                 disabled={executionBusy || !reviewed}
                 onClick={() => execute("replay")}
               >
-                {executionBusy ? "Running…" : "Run once while I watch"}
+                {executionBusy ? t("watch.running") : t("watch.run_once_button")}
               </Button>
             </div>
           )}
           {firstRunLocked && (
-            <Callout tone="warn" title="Check the target before another attempt">
-              The prior run might have reached the application. Check the target
-              and restore the test state if it changed. Desktop won't dispatch
-              this workflow again until you confirm that check.
+            <Callout tone="warn" title={t("watch.locked.title")}>
+              {t("watch.locked.body")}
               <div style={{ marginTop: "var(--space-3)" }}>
                 <Button
                   size="sm"
@@ -560,7 +550,7 @@ export function WatchRun({
                     onReconcile?.(workflowId);
                   }}
                 >
-                  I checked the target. Review again
+                  {t("watch.locked.button")}
                 </Button>
               </div>
             </Callout>
@@ -574,10 +564,10 @@ export function WatchRun({
             tone={runtime.state === "error" ? "warn" : "info"}
             title={
               runtime.state === "installing"
-                ? "Preparing the browser"
+                ? t("record.browser.preparing")
                 : runtime.state === "error"
-                  ? "Browser setup needs attention"
-                  : "Checking the browser"
+                  ? t("record.browser.attention")
+                  : t("record.browser.checking")
             }
           >
             {runtime.detail}
@@ -590,18 +580,18 @@ export function WatchRun({
           >
             {runIssue.message}{" "}
             {runIssue.preActionRefusal
-              ? "Correct the configuration before trying again. OpenAdapt didn't start the run."
+              ? t("watch.issue.pre_action")
               : runIssue.nothingWritten === false
-                ? "Look at the record and the run evidence below before you run it again."
+                ? t("watch.issue.check_evidence")
                 : runIssue.nothingWritten
                   ? ""
-                  : "The run may have saved something. Look at the record before you run it again."}
+                  : t("watch.issue.may_have_saved")}
           </Callout>
         )}
         {report?.persistence && report.persistence.state !== "persisted" && (
           <Callout
             tone={report.persistence.state === "failed" ? "crit" : "warn"}
-            title="Local run history needs attention"
+            title={t("watch.persistence.title")}
           >
             {report.persistence.message}
             {persistenceIssue && <div>{persistenceIssue}</div>}
@@ -612,7 +602,7 @@ export function WatchRun({
                   disabled={retryingPersistence}
                   onClick={() => void retryPersistence()}
                 >
-                  {retryingPersistence ? "Saving…" : "Retry local history save"}
+                  {retryingPersistence ? t("teach.saving") : t("teach.retry_save")}
                 </Button>
               </div>
             )}
@@ -628,7 +618,7 @@ export function WatchRun({
       {report?.halt && (
         <Card className="halt-card">
           <CardHead
-            title="Where it stopped"
+            title={t("watch.halt.title")}
             sub={resultCopy(plainResultForReport(report)).label}
           />
           <Callout tone="warn" title={report.halt.step_intent}>
@@ -645,7 +635,7 @@ export function WatchRun({
               }
               onClick={() => onTeach(workflowId)}
             >
-              Show OpenAdapt the right way
+              {t("watch.halt.teach_button")}
             </Button>
           </div>
         </Card>
@@ -655,11 +645,11 @@ export function WatchRun({
         <Card className="evidence-card">
           <div className="evidence-head">
             <CardHead
-              title="What was checked"
-              sub="What this run had to prove, what passed, and anything it reached outside this computer."
+              title={t("watch.checked.title")}
+              sub={t("watch.checked.sub")}
             />
             {report.run_id && (
-              <span className="receipt-id mono" title="Signed receipt ID">
+              <span className="receipt-id mono" title={t("watch.checked.receipt_title")}>
                 {report.run_id}
               </span>
             )}
@@ -670,8 +660,8 @@ export function WatchRun({
             </Pill>
             <Pill tone={report.outcome_details.execution_completed ? "ok" : "warn"}>
               {report.outcome_details.execution_completed
-                ? "Ran to the end"
-                : "Stopped before the end"}
+                ? t("watch.checked.ran_to_end")
+                : t("watch.checked.stopped_early")}
             </Pill>
             <Pill
               tone={
@@ -679,23 +669,23 @@ export function WatchRun({
               }
             >
               {report.outcome_details.production_eligible
-                ? "Ready for real items"
-                : "Not ready for real items yet"}
+                ? t("watch.checked.prod_ready")
+                : t("watch.checked.prod_not_ready")}
             </Pill>
             {report.outcome_details.profile && (
-              <span className="technical-text" title="Profile">
+              <span className="technical-text" title={t("watch.checked.profile_title")}>
                 {report.outcome_details.profile}
               </span>
             )}
           </div>
           <div className="metrics" style={{ marginTop: "var(--space-4)" }}>
             {(
-              Object.keys(CONTRACT_LABELS) as Array<
-                keyof typeof CONTRACT_LABELS
+              Object.keys(CONTRACT_LABEL_KEYS) as Array<
+                keyof typeof CONTRACT_LABEL_KEYS
               >
             ).map((contract) => (
               <div className="metric" key={contract}>
-                <span className="label">{CONTRACT_LABELS[contract]}</span>
+                <span className="label">{t(CONTRACT_LABEL_KEYS[contract])}</span>
                 <span className="metric-value tnum">
                   {report.outcome_details?.passed_contracts[contract]}/
                   {report.outcome_details?.required_contracts[contract]}
@@ -703,19 +693,19 @@ export function WatchRun({
               </div>
             ))}
             <div className="metric">
-              <span className="label">Model calls</span>
+              <span className="label">{t("watch.checked.model_calls")}</span>
               <span className="metric-value tnum">
                 {report.outcome_details.model_calls}
               </span>
             </div>
             <div className="metric">
-              <span className="label">External network</span>
+              <span className="label">{t("watch.checked.ext_network")}</span>
               <span className="metric-value">
                 {report.outcome_details.external_network_calls}
               </span>
             </div>
             <div className="metric">
-              <span className="label">Compensating actions</span>
+              <span className="label">{t("watch.checked.compensating")}</span>
               <span className="metric-value tnum">
                 {report.outcome_details.compensation_actions}
               </span>
@@ -735,15 +725,15 @@ export function WatchRun({
 
       {report?.metrics && (
         <Card>
-          <CardHead title="Run details" />
+          <CardHead title={t("watch.details.title")} />
           <div className="metrics">
             <div className="metric">
-              <span className="label">Steps</span>
+              <span className="label">{t("workflow_library.col.steps")}</span>
               <span className="metric-value tnum">{report.total_steps}</span>
             </div>
             {report.metrics.duration_s != null && (
               <div className="metric">
-                <span className="label">Duration</span>
+                <span className="label">{t("watch.details.duration")}</span>
                 <span className="metric-value tnum">
                   {report.metrics.duration_s.toFixed(1)}s
                 </span>
@@ -751,7 +741,7 @@ export function WatchRun({
             )}
             {report.metrics.cost_usd != null && (
               <div className="metric">
-                <span className="label">Cost</span>
+                <span className="label">{t("watch.details.cost")}</span>
                 <span className="metric-value tnum">
                   ${report.metrics.cost_usd.toFixed(3)}
                 </span>
@@ -765,13 +755,13 @@ export function WatchRun({
         <details className="card target-drawer" open={!report}>
           <summary className="target-drawer-summary">
             <div>
-              <strong>Where should this workflow run?</strong>
+              <strong>{t("watch.drawer.title")}</strong>
               <span className="page-sub">
-                Target: <span className="mono">{target.backend}</span>
+                {t("watch.drawer.target_prefix")} <span className="mono">{target.backend}</span>
                 {target.url ? ` · ${target.url}` : ""}
               </span>
             </div>
-            <span className="target-drawer-hint">Configure target</span>
+            <span className="target-drawer-hint">{t("watch.drawer.configure")}</span>
           </summary>
           <div className="target-drawer-body">
             <ExecutionTargetForm
@@ -785,11 +775,11 @@ export function WatchRun({
               disabled={executionBusy}
             />
             <details className="advanced-target">
-              <summary>Settings for the person who sets this up</summary>
+              <summary>{t("watch.drawer.advanced_summary")}</summary>
               <div className="advanced-target-body">
                 <Field
-                  label="Deployment config"
-                  hint="Optional local YAML/JSON file for policy, effect verification, credentials, and other advanced Flow settings."
+                  label={t("watch.drawer.deployment_label")}
+                  hint={t("watch.drawer.deployment_hint")}
                   htmlFor={`${fieldPrefix}-deployment-config`}
                   hintId={`${fieldPrefix}-deployment-config-hint`}
                 >
@@ -808,9 +798,7 @@ export function WatchRun({
                   className="page-sub"
                   id={`${fieldPrefix}-deployment-config-note`}
                 >
-                  Desktop merges target details into a short-lived private config.
-                  Secret and selector values stay off the process command line and
-                  out of Desktop logs.
+                  {t("watch.drawer.deployment_note")}
                 </p>
               </div>
             </details>
@@ -821,18 +809,15 @@ export function WatchRun({
       {firstRunFinished && (
         <Card>
           <CardHead
-            title="Next: check it for everyday use"
-            sub="Your supervised run is saved. Now define which record may change and what result proves success."
+            title={t("watch.next_qualify.title")}
+            sub={t("watch.next_qualify.sub")}
           />
-          <p className="page-sub">
-            The qualification review also applies the policy for each
-            consequential action.
-          </p>
+          <p className="page-sub">{t("watch.next_qualify.body")}</p>
           <Button
             variant="primary"
             onClick={() => onQualify(workflowId, true, target)}
           >
-            Review identity, effects, and policy
+            {t("watch.next_qualify.button")}
           </Button>
         </Card>
       )}

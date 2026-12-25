@@ -5,6 +5,7 @@ import type {
   ReactNode,
 } from "react";
 import type { StepState } from "../lib/types";
+import { useT } from "../i18n/context";
 
 export function Eyebrow({ children }: { children: ReactNode }) {
   return <p className="eyebrow">{children}</p>;
@@ -64,21 +65,22 @@ export function CardHead({
   );
 }
 
-const PILL_MAP: Record<StepState, { cls: string; label: string }> = {
-  pending: { cls: "pill-neutral", label: "queued" },
-  running: { cls: "pill-run", label: "running" },
-  verified: { cls: "pill-ok", label: "verified" },
-  halted: { cls: "pill-warn", label: "halted" },
-  attention: { cls: "pill-warn", label: "needs attention" },
-  failed: { cls: "pill-crit", label: "failed" },
+const PILL_MAP: Record<StepState, { cls: string; labelKey: string }> = {
+  pending: { cls: "pill-neutral", labelKey: "ui.primitives.state.pending" },
+  running: { cls: "pill-run", labelKey: "ui.primitives.state.running" },
+  verified: { cls: "pill-ok", labelKey: "ui.primitives.state.verified" },
+  halted: { cls: "pill-warn", labelKey: "ui.primitives.state.halted" },
+  attention: { cls: "pill-warn", labelKey: "ui.primitives.state.attention" },
+  failed: { cls: "pill-crit", labelKey: "ui.primitives.state.failed" },
 };
 
 export function StatePill({ state }: { state: StepState }) {
+  const { t } = useT();
   const p = PILL_MAP[state];
   return (
     <span className={`pill ${p.cls}`}>
       <span className="dot" />
-      {p.label}
+      {t(p.labelKey)}
     </span>
   );
 }

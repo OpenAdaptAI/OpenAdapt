@@ -3,6 +3,7 @@
 // `openadapt-flow teach` LOCALLY and promotes a new bundle if gated. Teaching
 // sends nothing to Cloud; this is the regulated-lane correction surface.
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import type { RunPersistenceRetryResponse, RunReport } from "../lib/types";
 import { Button, Card, CardHead, Callout, Field, SegControl } from "../ui/primitives";
@@ -32,6 +33,7 @@ export function Teach({
   workflowId: string;
   onDone: () => void;
 }) {
+  const { t } = useT();
   const [report, setReport] = useState<RunReport | null>(null);
   const [note, setNote] = useState("");
   const [mode, setMode] = useState<"record" | "describe">("record");
@@ -52,7 +54,7 @@ export function Teach({
 
   async function recordFix() {
     if (!report?.run_id) {
-      setResult("Open the halted run before you record a correction.");
+      setResult(t("teach.open_halted_record"));
       return;
     }
     setPhase("recording");
@@ -77,9 +79,9 @@ export function Teach({
       );
       if (stopped.correction) {
         setCorrection(stopped.correction);
-        setResult("Correction recorded. Submit it when you are ready.");
+        setResult(t("teach.correction_recorded"));
       } else {
-        setResult("Desktop could not bind this recording to the halted run.");
+        setResult(t("teach.bind_failed"));
       }
     } catch (error) {
       setResult(String(error));
@@ -90,7 +92,7 @@ export function Teach({
 
   async function teach() {
     if (!report?.run_id) {
-      setResult("Open the halted run before you submit a correction.");
+      setResult(t("teach.open_halted_submit"));
       return;
     }
     setPhase("teaching");
@@ -113,8 +115,8 @@ export function Teach({
       );
       setResult(
         r?.promoted
-          ? "Fix accepted and promoted locally."
-          : r?.message ?? "Teach submitted.",
+          ? t("teach.promoted")
+          : r?.message ?? t("teach.submitted"),
       );
       setBranchOffer(r?.branch_offer ?? null);
     } catch (e) {
@@ -132,7 +134,7 @@ export function Teach({
         CMD.TEACH_BRANCH,
         { workflow_id: workflowId, step_key: branchOffer.step_key },
       );
-      setResult(r?.message ?? "Branch request sent.");
+      setResult(r?.message ?? t("teach.branch_sent"));
       if (r?.ok) setBranchOffer(null);
     } catch (e) {
       setResult(String(e));
@@ -152,12 +154,12 @@ export function Teach({
       );
       if (response.ok && response.report) {
         setReport(response.report);
-        setResult("The run is now saved in local history and is ready for Teach.");
+        setResult(t("teach.persistence_saved"));
       } else {
-        setResult(response.error || "Desktop could not save the run in local history.");
+        setResult(response.error || t("teach.persistence_failed"));
       }
     } catch {
-      setResult("Desktop could not save the run in local history.");
+      setResult(t("teach.persistence_failed"));
     } finally {
       setRetryingPersistence(false);
     }
@@ -167,13 +169,13 @@ export function Teach({
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          <h1>Teach the fix</h1>
+          <h1>{t("teach.title")}</h1>
         </div>
       </div>
 
       {report?.halt && (
         <Card>
-          <CardHead eyebrow="Halted step" title={report.halt.step_intent} />
+          <CardHead eyebrow={t("teach.halted_step")} title={report.halt.step_intent} />
           <Callout tone="warn">{report.halt.reason}</Callout>
         </Card>
       )}
@@ -181,7 +183,7 @@ export function Teach({
       {report?.persistence && report.persistence.state !== "persisted" && (
         <Card>
           <CardHead
-            title="Save this run before teaching"
+            title={t("teach.save_before_title")}
             sub={report.persistence.message}
           />
           {report.persistence.retryable && (
@@ -189,7 +191,7 @@ export function Teach({
               disabled={retryingPersistence}
               onClick={() => void retryPersistence()}
             >
-              {retryingPersistence ? "Saving…" : "Retry local history save"}
+              {retryingPersistence ? t("teach.saving") : t("teach.retry_save")}
             </Button>
           )}
         </Card>
@@ -197,8 +199,8 @@ export function Teach({
 
       <Card>
         <CardHead
-          title="Show OpenAdapt the right action"
-          sub="Re-demonstrate the halted step, or describe the correct target."
+          title={t("teach.show_title")}
+          sub={t("teach.show_sub")}
         />
 
         <div className="teach-mode-bar">
@@ -206,8 +208,8 @@ export function Teach({
             value={mode}
             onChange={setMode}
             options={[
-              { value: "record", label: "Re-record the step" },
-              { value: "describe", label: "Describe the fix" },
+              { value: "record", label: t("teach.mode_record") },
+              { value: "describe", label: t("teach.mode_describe") },
             ]}
           />
         </div>
@@ -219,24 +221,22 @@ export function Teach({
                 <>
                   <span className="rec-dot" />
                   <Button variant="danger" onClick={stopFix}>
-                    Stop fix recording
+                    {t("teach.stop_fix_recording")}
                   </Button>
                 </>
               ) : (
                 <>
                   <Button variant="ghost" onClick={recordFix}>
-                    Record the correct action
+                    {t("teach.record_correct")}
                   </Button>
-                  <span className="page-sub">
-                    Demonstrate just this step; OpenAdapt does not upload this correction.
-                  </span>
+                  <span className="page-sub">{t("teach.record_note")}</span>
                 </>
               )}
             </div>
           ) : (
             <Field
-              label="What should this step do?"
-              hint="Describe the target, not the record's data (e.g. 'the Save button in the toolbar')."
+              label={t("teach.describe_label")}
+              hint={t("teach.describe_hint")}
             >
               <textarea
                 className="input"
@@ -249,7 +249,7 @@ export function Teach({
 
         <div className="teach-footer">
           <Button variant="ghost" onClick={onDone}>
-            Back to library
+            {t("teach.back_library")}
           </Button>
           <Button
             variant="primary"
@@ -260,7 +260,7 @@ export function Teach({
             }
             onClick={teach}
           >
-            {phase === "teaching" ? "Teaching…" : "Submit fix"}
+            {phase === "teaching" ? t("teach.teaching") : t("teach.submit_fix")}
           </Button>
         </div>
 
@@ -274,8 +274,8 @@ export function Teach({
       {branchOffer && (
         <Card>
           <CardHead
-            title={`You resolved this step ${branchOffer.examples} times`}
-            sub="OpenAdapt can learn one branch that applies when the screen shows what these halts had in common. It uses no model at run time, and it stays inactive until its tests pass and you approve it."
+            title={t("teach.branch_title", { count: branchOffer.examples })}
+            sub={t("teach.branch_sub")}
           />
           <div className="row">
             <Button
@@ -283,10 +283,10 @@ export function Teach({
               disabled={branching}
               onClick={() => void teachBranch()}
             >
-              {branching ? "Learning…" : "Learn a branch from these fixes"}
+              {branching ? t("teach.branch_learning") : t("teach.branch_button")}
             </Button>
             <Button variant="ghost" onClick={() => setBranchOffer(null)}>
-              Not now
+              {t("common.not_now")}
             </Button>
           </div>
         </Card>

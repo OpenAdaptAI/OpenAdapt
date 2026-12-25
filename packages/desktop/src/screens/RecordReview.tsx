@@ -2,6 +2,8 @@
 // Recording state comes from the engine via events + get_status; after stop the
 // capture can be scrubbed (PHI gate) and compiled into a workflow.
 import { useEffect, useId, useRef, useState } from "react";
+import { useT } from "../i18n/context";
+import { t as coreT, getActiveLocale } from "../i18n/core";
 import { CMD, engineInvoke, engineTry, onEngineEvent, EVT } from "../lib/engine";
 import type {
   BrowserRuntimeStatus,
@@ -45,42 +47,44 @@ interface CompileProgress {
 }
 
 function firstTargetIssue(target: ExecutionTarget): string | null {
+  const locale = getActiveLocale();
+  const tr = (key: string) => coreT(key, undefined, { locale });
   switch (target.backend) {
     case "web":
       if (!target.url?.trim()) {
-        return "Enter the page URL for the app you want to record.";
+        return tr("record.issue.web_url_missing");
       }
       try {
         const url = new URL(target.url);
         return url.protocol === "http:" || url.protocol === "https:"
           ? null
-          : "Enter a complete HTTP or HTTPS page URL.";
+          : tr("record.issue.web_url_invalid");
       } catch {
-        return "Enter a complete HTTP or HTTPS page URL.";
+        return tr("record.issue.web_url_invalid");
       }
     case "windows":
       return target.agent_url?.trim()
         ? null
-        : "Enter the Windows connection for the computer that owns the app.";
+        : tr("record.issue.windows_missing");
     case "macos":
       return target.macos_app?.trim()
         ? null
-        : "Enter the name of the Mac app you want to record.";
+        : tr("record.issue.macos_missing");
     case "linux":
       if (!target.linux_app?.trim()) {
-        return "Enter the Linux application name.";
+        return tr("record.issue.linux_app_missing");
       }
       return target.linux_window_title?.trim()
         ? null
-        : "Enter the exact Linux window title.";
+        : tr("record.issue.linux_title_missing");
     case "rdp":
       return target.rdp_host?.trim() || target.rdp_window?.trim()
         ? null
-        : "Choose the RDP host or the local client window.";
+        : tr("record.issue.rdp_missing");
     case "citrix":
       return target.rdp_readiness_text?.trim()
         ? null
-        : "Enter stable text from the app screen you plan to record.";
+        : tr("record.issue.citrix_missing");
   }
 }
 
@@ -89,15 +93,28 @@ function firstCapabilityIssue(
   capabilities: CapabilityReport | null,
   loaded: boolean,
 ): string | null {
-  if (!loaded) return "Checking whether this app is ready to record.";
+  const locale = getActiveLocale();
+  const tr = (key: string) => coreT(key, undefined, { locale });
+  if (!loaded) return tr("record.cap.checking");
   const capability = capabilities?.surfaces?.[target.backend];
   if (!capability) {
-    return "Desktop couldn't check this app. Check the local engine, then try again.";
+    return tr("record.cap.check_failed");
   }
   if (capability.state === "available") return null;
+  const detailKey = capability.reason_key ?? capability.detail_key;
+  const detailParams = capability.reason_params ?? capability.detail_params ?? undefined;
+  const detailText =
+    detailKey && coreT(detailKey, detailParams, { locale }) !== detailKey
+      ? coreT(detailKey, detailParams, { locale })
+      : capability.detail;
+  const remKey = capability.remediation_key;
+  const remText =
+    remKey && coreT(remKey, capability.remediation_params ?? undefined, { locale }) !== remKey
+      ? coreT(remKey, capability.remediation_params ?? undefined, { locale })
+      : capability.remediation;
   return (
-    [capability.detail, capability.remediation].filter(Boolean).join(" ") ||
-    "This app isn't ready to record on this computer."
+    [detailText, remText].filter(Boolean).join(" ") ||
+    tr("record.cap.not_ready")
   );
 }
 
@@ -112,6 +129,7 @@ export function RecordReview({
   initialTarget?: ExecutionTarget;
   initialTask?: string;
 }) {
+  const { t } = useT();
   const [status, setStatus] = useState<EngineStatus>({
     recording: false,
     paused: false,
@@ -196,8 +214,7 @@ export function RecordReview({
           setPhase("compiling");
         } else if (next.state === "failed" || next.state === "review_failed") {
           setCompileError(
-            next.error ||
-              "OpenAdapt could not compile this recording. The raw recording was retained.",
+            next.error || t("record.error.compile_failed"),
           );
           setPhase("failed");
         } else if (next.bundle_id) {
@@ -209,15 +226,15 @@ export function RecordReview({
       }),
       onEngineEvent(EVT.RECORDING_ERROR, (next: { error?: string }) => {
         setRecordingError(
-          next.error || "Desktop couldn't start this recording. Check the setup and try again.",
+          next.error || t("record.error.start_failed"),
         );
         setBusy(false);
         void refresh();
       }),
     ];
-    const t = setInterval(refresh, 1000);
+    const timer = setInterval(refresh, 1000);
     return () => {
-      clearInterval(t);
+      clearInterval(timer);
       unsubs.forEach((p) => p.then((u) => u()).catch(() => {}));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -233,7 +250,7 @@ export function RecordReview({
     void engineTry<PresentationExportStatus>(
       CMD.GET_PRESENTATION_EXPORT_STATUS,
       { capture_id: lastCapture },
-      { ready: false, reason: "The local engine could not inspect this recording." },
+      { ready: false, reason: t("record.error.inspect_failed") },
     ).then(setPresentationStatus);
   }, [lastCapture]);
 
@@ -258,7 +275,7 @@ export function RecordReview({
           ? error.message
           : typeof error === "string"
             ? error
-            : "Desktop couldn't start this recording. Check the setup and try again.",
+            : t("record.error.start_failed"),
       );
     } finally {
       setBusy(false);
@@ -279,7 +296,7 @@ export function RecordReview({
           ? error.message
           : typeof error === "string"
             ? error
-            : "Desktop couldn't stop this recording cleanly. Try again before closing Desktop.",
+            : t("record.error.stop_failed"),
       );
     } finally {
       setBusy(false);
@@ -294,8 +311,7 @@ export function RecordReview({
       return;
     }
     setCompileError(
-      compiled.error ||
-        "OpenAdapt could not compile this recording. The raw recording was retained.",
+      compiled.error || t("record.error.compile_failed"),
     );
     setPhase("failed");
   }
@@ -313,15 +329,12 @@ export function RecordReview({
         openCompiledWorkflow(r.workflow_id);
       } else {
         setCompileError(
-          r.error ||
-            "OpenAdapt could not compile this recording. The raw recording was retained.",
+          r.error || t("record.error.compile_failed"),
         );
         setPhase("failed");
       }
     } catch {
-      setCompileError(
-        "OpenAdapt could not start compilation. The raw recording is still available.",
-      );
+      setCompileError(t("record.error.compile_start_failed"));
       setPhase("failed");
     }
   }
@@ -357,18 +370,15 @@ export function RecordReview({
         <div className="titles">
           <h1>
             {firstWorkflow
-              ? "Show OpenAdapt a workflow"
-              : "Record with all options"}
+              ? t("record.title.first")
+              : t("record.title.all_options")}
           </h1>
         </div>
       </div>
 
       {firstWorkflow && (
-        <Callout title="Pick a workflow you can check yourself">
-          Do the workflow on a test record, the way you normally would. A
-          good workflow takes a minute or two and ends with a save you can see.
-          OpenAdapt doesn't send this recording anywhere unless you choose to
-          share or upload it.
+        <Callout title={t("record.first_callout.title")}>
+          {t("record.first_callout.body")}
         </Callout>
       )}
 
@@ -376,13 +386,13 @@ export function RecordReview({
         <CardHead
           title={
             firstWorkflow
-              ? "Which app, and what's the workflow?"
-              : "What are you recording?"
+              ? t("record.card.title_first")
+              : t("record.card.title_default")
           }
           sub={
             firstWorkflow
-              ? "Open the app first. Choose its type here, then say in a few words what the workflow does."
-              : "OpenAdapt will run this workflow in the same place you record it."
+              ? t("record.card.sub_first")
+              : t("record.card.sub_default")
           }
         />
         <ExecutionTargetForm
@@ -399,15 +409,15 @@ export function RecordReview({
             disabled={!capabilitiesLoaded}
             onClick={() => void refreshCapabilities()}
           >
-            {capabilitiesLoaded ? "Check again" : "Checking…"}
+            {capabilitiesLoaded ? t("record.cap.check_again") : t("settings.updates.checking_short")}
           </Button>
         )}
         <Field
-          label={firstWorkflow ? "What does this workflow do?" : "Workflow description"}
+          label={firstWorkflow ? t("record.task.label_first") : t("record.task.label_default")}
           hint={
             firstWorkflow
-              ? "For example: Add a note to a customer record. This name shows on the workflow's card."
-              : "Optional. Saved with the recording. OpenAdapt doesn't send it anywhere unless you choose to upload the recording."
+              ? t("record.task.hint_first")
+              : t("record.task.hint_default")
           }
           htmlFor={`${fieldPrefix}-record-task`}
           hintId={`${fieldPrefix}-record-task-hint`}
@@ -421,45 +431,42 @@ export function RecordReview({
             onChange={(event) => setTask(event.target.value)}
             placeholder={
               firstWorkflow
-                ? "Add a note to a customer record"
+                ? t("record.task.placeholder_first")
                 : undefined
             }
           />
         </Field>
         {firstWorkflow && (taskMissing || targetIssue) && (
-          <Callout tone="info" title="Finish the workflow setup">
+          <Callout tone="info" title={t("record.setup_callout.title")}>
             {taskMissing
-              ? "Describe the workflow you want to record."
+              ? t("record.setup_callout.describe")
               : targetIssue}
           </Callout>
         )}
         {recordingError && (
           <div role="alert">
-            <Callout tone="warn" title="Recording needs attention">
+            <Callout tone="warn" title={t("record.error.attention_title")}>
               {recordingError}
               {!recording && (
                 <div style={{ marginTop: "var(--space-3)" }}>
                   <Button size="sm" onClick={() => void start()}>
-                    Try recording again
+                    {t("record.try_again")}
                   </Button>
                 </div>
               )}
             </Callout>
           </div>
         )}
-        <p className="page-sub">
-          OpenAdapt keeps what you enter here out of its logs, and doesn't
-          send it anywhere unless you choose to deploy the workflow.
-        </p>
+        <p className="page-sub">{t("record.privacy_note")}</p>
         {target.backend === "web" && runtime && runtime.state !== "ready" && (
           <Callout
             tone={runtime.state === "error" ? "warn" : "info"}
             title={
               runtime.state === "installing"
-                ? "Preparing the browser"
+                ? t("record.browser.preparing")
                 : runtime.state === "error"
-                  ? "Browser setup needs attention"
-                  : "Checking the browser"
+                  ? t("record.browser.attention")
+                  : t("record.browser.checking")
             }
           >
             {runtime.detail}
@@ -470,12 +477,12 @@ export function RecordReview({
           {recording ? (
             <>
               {!status.paused && <span className="rec-dot" />}
-              <strong>Recording</strong>
-              {status.paused && <Pill tone="warn">paused</Pill>}
+              <strong>{t("app.status.recording")}</strong>
+              {status.paused && <Pill tone="warn">{t("record.status.paused")}</Pill>}
             </>
           ) : (
             <>
-              <span className="page-sub">Not recording</span>
+              <span className="page-sub">{t("record.status.not_recording")}</span>
             </>
           )}
           <span className="spacer" />
@@ -489,7 +496,7 @@ export function RecordReview({
               disabled={busy || (firstWorkflow && !firstWorkflowReady)}
               onClick={start}
             >
-              {firstWorkflow ? "Record this workflow" : "Start recording"}
+              {firstWorkflow ? t("record.button.record_first") : t("record.button.start")}
             </Button>
           ) : (
             <>
@@ -505,10 +512,10 @@ export function RecordReview({
                   status.paused
                     ? status.controls?.resume
                       ? undefined
-                      : "Resume is not available for this recorder"
+                      : t("record.controls.resume_unavailable")
                     : status.controls?.pause
                       ? undefined
-                      : "Pause is not available for this recorder; stop finalizes the recording safely"
+                      : t("record.controls.pause_unavailable")
                 }
                 onClick={() =>
                   engineInvoke(
@@ -517,14 +524,14 @@ export function RecordReview({
                   )
                 }
               >
-                {status.paused ? "Resume" : "Pause"}
+                {status.paused ? t("common.resume") : t("common.pause")}
               </Button>
               <Button
                 variant="danger"
                 disabled={busy || status.controls?.stop === false}
                 onClick={stop}
               >
-                Stop
+                {t("common.stop")}
               </Button>
             </>
           )}
@@ -536,32 +543,27 @@ export function RecordReview({
           <CardHead
             title={
               phase === "compiling"
-                ? "Building the workflow from your recording"
+                ? t("record.compile.title_compiling")
                 : phase === "failed"
-                  ? "OpenAdapt couldn't build the workflow"
-                  : "Your recording is saved"
+                  ? t("record.compile.title_failed")
+                  : t("record.compile.title_saved")
             }
-            sub={`capture ${lastCapture}`}
+            sub={t("record.compile.capture_sub", { id: lastCapture })}
           />
           <div role="status" aria-live="polite">
             {phase === "compiling" && (
-              <Callout tone="info" title="Building the workflow">
-                OpenAdapt is turning your recording into steps it can repeat
-                exactly. Your recording stays as it was.
+              <Callout tone="info" title={t("record.compile.callout_title")}>
+                {t("record.compile.callout_body")}
               </Callout>
             )}
             {phase === "failed" && (
-              <Callout tone="warn" title="The recording is safe">
+              <Callout tone="warn" title={t("record.compile.safe_title")}>
                 {compileError}
               </Callout>
             )}
           </div>
-          <Callout tone="info" title="OpenAdapt uploads only what you choose">
-            OpenAdapt doesn't upload this recording on its own. Before any
-            upload you choose, it removes sensitive data, and it blocks the
-            upload if it can't. In a self-hosted setup nothing goes to
-            OpenAdapt Cloud. Backup, sync, and security software on this
-            computer can still copy its files.
+          <Callout tone="info" title={t("record.upload_notice.title")}>
+            {t("record.upload_notice.body")}
           </Callout>
           <div className="row" style={{ marginTop: "var(--space-4)" }}>
             <Button
@@ -570,10 +572,10 @@ export function RecordReview({
               onClick={retryCompile}
             >
               {phase === "compiling"
-                ? "Building…"
+                ? t("record.compile.building")
                 : phase === "failed"
-                  ? "Try building again"
-                  : "Build the workflow"}
+                  ? t("record.compile.retry")
+                  : t("record.compile.build")}
             </Button>
             <Button
               variant="ghost"
@@ -581,7 +583,7 @@ export function RecordReview({
                 engineInvoke(CMD.SCRUB_CAPTURE, { capture_id: lastCapture })
               }
             >
-              Remove personal data and review
+              {t("record.scrub_button")}
             </Button>
             {presentationStatus?.ready && (
               <Button
@@ -590,25 +592,23 @@ export function RecordReview({
                 onClick={exportPresentation}
               >
                 {exportingPresentation
-                  ? "Exporting presentation…"
-                  : "Export presentation video"}
+                  ? t("record.export.exporting")
+                  : t("record.export.button")}
               </Button>
             )}
           </div>
           {presentationStatus && !presentationStatus.ready && (
             <p className="page-sub" style={{ marginTop: "var(--space-3)" }}>
-              Presentation export will appear when this recording retains an
-              exact OpenAdapt status timeline bound to its raw video.
+              {t("record.export.not_ready")}
             </p>
           )}
           {presentationResult && (
-            <Callout tone="info" title="Presentation video exported">
-              A separate MP4 was created at {presentationResult.path}. The raw
-              recording and its SHA-256 were unchanged.
+            <Callout tone="info" title={t("record.export.done_title")}>
+              {t("record.export.done_body", { path: presentationResult.path })}
             </Callout>
           )}
           {presentationError && (
-            <Callout tone="warn" title="Presentation export didn't finish">
+            <Callout tone="warn" title={t("record.export.error_title")}>
               {presentationError}
             </Callout>
           )}
