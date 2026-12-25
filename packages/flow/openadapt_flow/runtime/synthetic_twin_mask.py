@@ -156,6 +156,7 @@ _UNLISTED_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
 class InsecureTwinSeedWarning(UserWarning):
     """A projector was built from a guessable seed instead of a secret key."""
 
+
 _FIRST_NAMES: tuple[str, ...] = (
     "Claire",
     "David",
