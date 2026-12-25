@@ -1,0 +1,380 @@
+{
+  "schema": "openadapt.cloud-prepare-signoff-vectors/v1",
+  "generated_from": {
+    "repo": "openadapt-cloud",
+    "commit": "51ea7dbf6e32f7fa01f76327de73c9c90210673c",
+    "files": [
+      "src/lib/prepareCard.ts",
+      "src/lib/prepareSigning.server.ts"
+    ]
+  },
+  "domain": "openadapt.prepare-signoff/v1\u0000",
+  "verified_at_utc": "2026-12-15T11:00:00Z",
+  "keys": {
+    "a": {
+      "key_id": "prepare-ed25519-9a92d2b54a9a5402",
+      "public_key_b64": "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83/MH50="
+    },
+    "b": {
+      "key_id": "prepare-ed25519-3097e2dee2cb4a34",
+      "public_key_b64": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI="
+    }
+  },
+  "vectors": [
+    {
+      "name": "approve_signed",
+      "description": "Approval signed by key A; null office, numeric-string keys.",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_001",
+        "portal_origin": "https://portal.example.test",
+        "office_name": null,
+        "portal_name": null,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "approve",
+        "resolution": {
+          "card_id": "prep_vector_001",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {
+            "3": "Primary"
+          },
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z"
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "3": "Primary",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "verification_status": "verified",
+        "org_id": "org_vector_1",
+        "resolved_by_role": "admin",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "fe2ff65126581e100428d225902a5acbbecece5485246aa138787856aa4f74b6",
+        "signature_scheme": "ed25519+sha256",
+        "signature": "sMg/fIjL+47KG1hIKa+QyrjnB/7jE+lV5M+ZKkTNkUhe/gZppkg6QMX22lfLR4gp1/PWeaVbHKPT1kbp1Ct5DA==",
+        "signer_key_id": "prepare-ed25519-9a92d2b54a9a5402",
+        "signer_public_key": "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83/MH50="
+      },
+      "cloud_status": "verified_signature"
+    },
+    {
+      "name": "approve_signed_non_ascii",
+      "description": "Approval with non-ASCII, escapes and a named office.",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_002",
+        "portal_origin": "https://portal.example.test",
+        "office_name": "Clinique Montréal",
+        "portal_name": "Portail \"Santé\" ✓",
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "approve",
+        "resolution": {
+          "card_id": "prep_vector_002",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {
+            "3": "Primary"
+          },
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z"
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "3": "Primary",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "note": "Vérifié\tpar l’équipe   ok 😀",
+        "verification_status": "verified",
+        "org_id": "org_vector_1",
+        "resolved_by_role": "owner",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "f2f9dbdb08fe8a8ef8bcd040fb801140df9a140b159356b3c39d56ee8880b3e7",
+        "signature_scheme": "ed25519+sha256",
+        "signature": "n0d7IV1QsX8hhGeWjwM6HTu+nirk1v7GoIWDTQrGrlG9bPlsoPFZAQijD/K6HV34cRPJ9e0mClEpc1ynjiZsAA==",
+        "signer_key_id": "prepare-ed25519-9a92d2b54a9a5402",
+        "signer_public_key": "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83/MH50="
+      },
+      "cloud_status": "verified_signature"
+    },
+    {
+      "name": "reject_signed",
+      "description": "Rejection signed by key A.",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_003",
+        "portal_origin": "https://portal.example.test",
+        "office_name": null,
+        "portal_name": null,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "reject",
+        "resolution": {
+          "card_id": "prep_vector_003",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {},
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z",
+          "rejection_reason": "Wrong plan staged"
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "rejection_reason": "Wrong plan staged",
+        "verification_status": "halted",
+        "org_id": "org_vector_1",
+        "resolved_by_role": "member",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "f08b3985808096b2c535b45f2140fd36b4c93f73468056592cb010f396105097",
+        "signature_scheme": "ed25519+sha256",
+        "signature": "w3+szaRydY91QMWSLvQUd49WLtV4GMkbZcKNPTh3RiItuqgrMxS1cLH4KPrRO0kgl6ndgseJBGbVWktse35NCg==",
+        "signer_key_id": "prepare-ed25519-9a92d2b54a9a5402",
+        "signer_public_key": "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83/MH50="
+      },
+      "cloud_status": "verified_signature"
+    },
+    {
+      "name": "approve_signed_rotated_key",
+      "description": "Approval signed by key B (the rotated-in key).",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_004",
+        "portal_origin": "https://portal.example.test",
+        "office_name": null,
+        "portal_name": null,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "approve",
+        "resolution": {
+          "card_id": "prep_vector_004",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {
+            "3": "Primary"
+          },
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z"
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "3": "Primary",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "verification_status": "verified",
+        "org_id": "org_vector_1",
+        "resolved_by_role": "admin",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "279e0e24b202a1e0a39a8cea245edccb02968fa26d4d8c0c354d335e236b79f9",
+        "signature_scheme": "ed25519+sha256",
+        "signature": "C5oCiq4PhtPZbmgK48etr4VgbD9TEijR/PcmMIPB3JBH0TXWFUe//NQrUIp8lNsW68nr9jMosSmgPoS1KIJPAw==",
+        "signer_key_id": "prepare-ed25519-3097e2dee2cb4a34",
+        "signer_public_key": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI="
+      },
+      "cloud_status": "verified_signature"
+    },
+    {
+      "name": "approve_digest_only",
+      "description": "Approval with no signer configured: informational only.",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_005",
+        "portal_origin": "https://portal.example.test",
+        "office_name": null,
+        "portal_name": null,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "approve",
+        "resolution": {
+          "card_id": "prep_vector_005",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {
+            "3": "Primary"
+          },
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z"
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "3": "Primary",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "verification_status": "verified",
+        "org_id": "org_vector_1",
+        "resolved_by_role": "admin",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "c4e024cc827f4647afc8746d43366819b29a96d474afb59e3f4b5e46b7b0b084",
+        "signature_scheme": "sha256-digest-only"
+      },
+      "cloud_status": "verified_digest_only"
+    },
+    {
+      "name": "approve_signed_no_org",
+      "description": "Signed approval that names no org or role.",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_006",
+        "portal_origin": "https://portal.example.test",
+        "office_name": null,
+        "portal_name": null,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "approve",
+        "resolution": {
+          "card_id": "prep_vector_006",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {
+            "3": "Primary"
+          },
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z"
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "3": "Primary",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "verification_status": "verified",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "08572e568bcf2672fbeb08c33879aae53a10a5e99783851a981485fabd897ec9",
+        "signature_scheme": "ed25519+sha256",
+        "signature": "ZZdUs+T4M6+F2z0hLfNbkd9f2NogRGXPYP1AU57+pBtrkP9Obxj3CPcYXaLYAYFPtDBI2Xl+MC4EZwTiM9gRBA==",
+        "signer_key_id": "prepare-ed25519-9a92d2b54a9a5402",
+        "signer_public_key": "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83/MH50="
+      },
+      "cloud_status": "verified_signature"
+    },
+    {
+      "name": "approve_signed_locale_ordered_keys",
+      "description": "Signed approval whose parameter_values keys sort differently under localeCompare and code-point order.",
+      "payload": {
+        "schema_version": "prepare_signoff_v1",
+        "card_id": "prep_vector_007",
+        "portal_origin": "https://portal.example.test",
+        "office_name": null,
+        "portal_name": null,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "action": "approve",
+        "resolution": {
+          "card_id": "prep_vector_007",
+          "operator_id": "reviewer_7",
+          "slot_bindings": {
+            "3": "Primary"
+          },
+          "approve_all": false,
+          "resolved_at_utc": "2026-12-15T10:00:00.000Z",
+          "parameter_values": {
+            "a_b": "one",
+            "a1": "two",
+            "Zeta": "three",
+            "alpha": "four"
+          }
+        },
+        "merged_bindings": {
+          "0": "$member_id",
+          "2": "$plan_code",
+          "3": "Primary",
+          "10": "$visit_reason"
+        },
+        "zero_phi_verified": true,
+        "verification_status": "verified",
+        "org_id": "org_vector_1",
+        "resolved_by_role": "admin",
+        "card_created_at_utc": "2026-12-15T09:00:00Z",
+        "issued_at_utc": "2026-12-15T10:00:00.000Z",
+        "expires_at_utc": "2026-12-16T10:00:00.000Z",
+        "digest_sha256": "db2fe70957fd4f16c75f14e233d55675d11b9a51c7e52987d7647be16e89bf23",
+        "signature_scheme": "ed25519+sha256",
+        "signature": "KEAkrS3m/3B6U3g0SjUV3vSQyrFiYhpeFqXq/UKI2n0bWuSFzPeVjMwr3a3CfgbUw94kSpA+4F71mGV76ccfDg==",
+        "signer_key_id": "prepare-ed25519-9a92d2b54a9a5402",
+        "signer_public_key": "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83/MH50="
+      },
+      "cloud_status": "verified_signature"
+    }
+  ],
+  "canonical_cases": [
+    {
+      "value": {
+        "a": 1,
+        "b": [
+          true,
+          false,
+          null
+        ],
+        "c": {
+          "1": "z",
+          "2": "y",
+          "10": "x"
+        }
+      },
+      "canonical": "{\"a\":1,\"b\":[true,false,null],\"c\":{\"1\":\"z\",\"10\":\"x\",\"2\":\"y\"}}"
+    },
+    {
+      "value": {
+        "text": "quote \" backslash \\ tab \t nl \n ctl \u0001 del  sep   é 😀"
+      },
+      "canonical": "{\"text\":\"quote \\\" backslash \\\\ tab \\t nl \\n ctl \\u0001 del  sep   é 😀\"}"
+    },
+    {
+      "value": {
+        "nested": [
+          {
+            "z": 1,
+            "y": {
+              "b": 2,
+              "a": 3
+            }
+          },
+          []
+        ],
+        "empty": {},
+        "big": 9007199254740991,
+        "neg": -42
+      },
+      "canonical": "{\"big\":9007199254740991,\"empty\":{},\"neg\":-42,\"nested\":[{\"y\":{\"a\":3,\"b\":2},\"z\":1},[]]}"
+    },
+    {
+      "value": {
+        "snake_case_a": 1,
+        "snake_case_b": 2,
+        "snake": 3,
+        "snakes": 4,
+        "card_created_at_utc": 5,
+        "card_id": 6
+      },
+      "canonical": "{\"card_created_at_utc\":5,\"card_id\":6,\"snake\":3,\"snake_case_a\":1,\"snake_case_b\":2,\"snakes\":4}"
+    }
+  ],
+  "locale_order_probe": {
+    "keys": [
+      "a_b",
+      "a1",
+      "Zeta",
+      "alpha"
+    ],
+    "locale_compare": [
+      "a_b",
+      "a1",
+      "alpha",
+      "Zeta"
+    ]
+  }
+}

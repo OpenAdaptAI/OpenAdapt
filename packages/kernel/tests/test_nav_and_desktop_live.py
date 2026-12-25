@@ -214,7 +214,9 @@ def test_uia_and_citrix_driver_integrated_with_nav_graph_and_reconciliation(tmp_
     assert isinstance(citrix, CitrixBoxGraphDriver)
     inv = citrix.invoke_control(DesktopControlAction("fill", target_node_id="ed_title", value="Draft Value"))
     assert inv.ok is True
-    assert citrix.read_back("ed_title") == "Draft Value"
+    # The driver records the intended value; without a screen reader it observes nothing.
+    assert citrix.intended_value("ed_title") == "Draft Value"
+    assert citrix.read_back("ed_title").observed is False
 
     entry_screen = citrix.capture_a11y_tree(screen_id="citrix_entry", url_path="/form")
     record_screen = A11yScreenSpec(

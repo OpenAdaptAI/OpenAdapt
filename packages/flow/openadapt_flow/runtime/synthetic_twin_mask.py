@@ -436,6 +436,25 @@ def _apply_case_style(template: str, word: str) -> str:
     return word[:1].upper() + word[1:].lower() if word else word
 
 
+def infer_sensitive_category(value: str, key_hint: Optional[str] = None) -> str:
+    """The category of a sensitive value (``name``, ``ssn``, ``member_id`` ...)."""
+    return _infer_category(value, key_hint=key_hint)
+
+
+def detect_sensitive_patterns(text: str) -> list[tuple[str, int, int]]:
+    """Non-overlapping ``(category, start, end)`` spans of the PHI/PII patterns.
+
+    The same ordered patterns :meth:`SyntheticTwinProjector.mask_text` uses for
+    values that are not in the dossier: the most specific pattern wins an overlap.
+    """
+    found: list[tuple[str, int, int]] = []
+    for category, pattern in _PATTERN_SPECS:
+        for match in pattern.finditer(text):
+            if all(match.end() <= s or match.start() >= e for _c, s, e in found):
+                found.append((category, match.start(), match.end()))
+    return sorted(found, key=lambda span: span[1])
+
+
 @dataclass(frozen=True)
 class _DossierNeedles:
     """Normalized match targets derived from one dossier value."""
@@ -701,6 +720,18 @@ class SyntheticTwinProjector:
     def dossier_hits(self, text: str) -> set[str]:
         """Dossier keys that occur in ``text``, per :meth:`_match_hits`."""
         return {hit.key for hit in self._match_hits(text)}
+
+    def hit_spans(self, text: str) -> list[tuple[int, int, str]]:
+        """``(start, end, key)`` of every dossier occurrence in ``text``.
+
+        One span per occurrence found by :meth:`_match_hits`, from its first
+        replaced character to its last (a digit sequence written with
+        separators is one span covering them).
+        """
+        return [
+            (hit.parts[0][0], hit.parts[-1][1], hit.key)
+            for hit in self._match_hits(text)
+        ]
 
     def split_hits(self, texts: Sequence[str]) -> dict[str, set[int]]:
         """Dossier values split across consecutive ``texts``.

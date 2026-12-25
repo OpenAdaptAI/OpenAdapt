@@ -218,7 +218,11 @@ def test_citrix_box_graph_driver_and_os_dispatch(monkeypatch: pytest.MonkeyPatch
     )
     assert res.ok is True
     assert res.target_node_id == "fld_code"
-    assert driver.read_back("fld_code") == "J45.909"
+    # No screen reader is attached, so the write is recorded but nothing was observed.
+    assert res.readback_observed is False and res.readback_value == ""
+    assert driver.intended_value("fld_code") == "J45.909"
+    assert driver.read_back("fld_code").observed is False
+    assert not driver.read_back("fld_code").matches("J45.909")
     assert driver.hover_probe(60.0, 25.0) > 0.5
 
     # OS dispatch checks

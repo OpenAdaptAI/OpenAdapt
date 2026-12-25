@@ -748,6 +748,7 @@ UNCONFIRMED_REASONS = frozenset(
         "caller_configuration",
         "switch_not_on_here",
         "switch_mismatch",
+        "field_delta_failed",
     }
 )
 
@@ -947,6 +948,7 @@ def confirm_no_person(
     local_switch: Mapping[str, Any] | None,
     retry_or_repeat: bool,
     caller_configuration: bool,
+    field_delta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Desktop's own checks before an item may close without a person.
 
@@ -959,7 +961,10 @@ def confirm_no_person(
     * the item isn't a retry or a repeat, and the run used the task's own
       configuration (design 7.2; Desktop knows this, Flow doesn't);
     * this computer has the switch on for this task version, with the same
-      switch id and record digest the block names.
+      switch id and record digest the block names;
+    * when the caller passes a :func:`field_delta_check` result (opt-in), it
+      passed. Omitting it changes nothing; passing it can only send an item
+      to a person, never past one.
 
     Any other block is returned unchanged.
     """
@@ -982,6 +987,8 @@ def confirm_no_person(
         or evidence.get("record_sha256") != approval.get("switch_record_sha256")
     ):
         return _unconfirmed(approval, "switch_mismatch")
+    if field_delta is not None and field_delta.get("passed") is not True:
+        return _unconfirmed(approval, "field_delta_failed")
     return dict(approval)
 
 
@@ -1007,6 +1014,183 @@ def saved_without_person(approval: Mapping[str, Any] | None, consistent_tx: str 
     )
 
 
+# ------------------------------------------------- E2: the field-delta check
+
+FIELD_DELTA_SCHEMA = "openadapt-desktop.field-delta-check/v1"
+APPROVAL_EVIDENCE_SCHEMA = "openadapt-desktop.approval-evidence/v1"
+
+#: Why a field-delta check did or didn't pass (closed codes).
+FIELD_DELTA_DETAILS = frozenset(
+    {
+        "ok",
+        "no_intended_fields",
+        "before_not_observed",
+        "after_not_observed",
+        "field_not_observed",
+        "value_already_present",
+        "value_not_written",
+        "other_field_changed",
+    }
+)
+
+
+def _observed_fields(raw: Any) -> dict[str, str] | None:
+    """A read of the record as field name to text, or None if it isn't one."""
+
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, str] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            return None
+        out[name] = value
+    return out
+
+
+def field_delta_check(
+    *,
+    before: Any,
+    after: Any,
+    intended: Any,
+) -> dict[str, Any]:
+    """The E2 check for an update: did exactly the intended fields change?
+
+    ``before`` and ``after`` are two reads of the same record, each a mapping
+    of field name to the text read, taken before the save and read back after
+    it. ``intended`` maps each field the item was meant to change to its new
+    value. The check passes only when:
+
+    * both reads exist and name every intended field (a field missing from a
+      read was not observed, which is not the same as empty);
+    * each intended field read something else before the save. A value that
+      was already there proves nothing: the save could have done nothing and
+      the read-back would still match (the reason ``field_equals`` alone
+      can't close an update);
+    * each intended field reads exactly the intended value afterwards;
+    * no other field differs between the two reads, appeared or disappeared.
+
+    The result holds counts and closed codes only: no field name or value.
+    This is Desktop's check. It can send an item to a person
+    (:func:`confirm_no_person`); it does not meet requirement E2 for a
+    workflow, which Flow's evaluator decides.
+    """
+
+    def result(detail: str, **counts: int) -> dict[str, Any]:
+        return {
+            "schema": FIELD_DELTA_SCHEMA,
+            "code": "field_delta",
+            "passed": detail == "ok",
+            "detail": detail,
+            "fields_intended": counts.get("intended", 0),
+            "fields_changed": counts.get("changed", 0),
+            "unintended_changes": counts.get("unintended", 0),
+        }
+
+    wanted = _observed_fields(intended)
+    if not wanted:
+        return result("no_intended_fields")
+    seen_before = _observed_fields(before)
+    if seen_before is None:
+        return result("before_not_observed", intended=len(wanted))
+    seen_after = _observed_fields(after)
+    if seen_after is None:
+        return result("after_not_observed", intended=len(wanted))
+
+    changed = {
+        name
+        for name in seen_before.keys() | seen_after.keys()
+        if seen_before.get(name) != seen_after.get(name)
+    }
+    unintended = changed - wanted.keys()
+    counts = {
+        "intended": len(wanted),
+        "changed": len(changed),
+        "unintended": len(unintended),
+    }
+    if any(name not in seen_before or name not in seen_after for name in wanted):
+        return result("field_not_observed", **counts)
+    if any(seen_before[name] == value for name, value in wanted.items()):
+        return result("value_already_present", **counts)
+    if any(seen_after[name] != value for name, value in wanted.items()):
+        return result("value_not_written", **counts)
+    if unintended:
+        return result("other_field_changed", **counts)
+    return result("ok", **counts)
+
+
+def _field_delta_summary(raw: Any) -> dict[str, Any] | None:
+    """A caller's field-delta result, kept to closed codes and counts."""
+
+    if not isinstance(raw, Mapping):
+        return None
+    detail = raw.get("detail")
+    known = isinstance(detail, str) and detail in FIELD_DELTA_DETAILS
+
+    def count(name: str) -> int:
+        value = raw.get(name)
+        return value if type(value) is int and 0 <= value <= 10_000 else 0
+
+    return {
+        "code": "field_delta",
+        # Passed only when the result says so in both places it can.
+        "passed": raw.get("passed") is True and detail == "ok",
+        "detail": detail if known else "unknown",
+        "fields_intended": count("fields_intended"),
+        "fields_changed": count("fields_changed"),
+        "unintended_changes": count("unintended_changes"),
+    }
+
+
+def approval_evidence(
+    approval: Mapping[str, Any] | None,
+    *,
+    consistent_tx: str | None,
+    field_delta: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """The ``approval`` block Desktop puts in its own record of an item.
+
+    Opt-in: a caller that doesn't ask for it gets the reports it always got.
+    Built from :func:`item_approval`'s projection (after
+    :func:`confirm_no_person`), so it holds closed codes, counts, opaque ids
+    and digests only. ``saved_without_person`` is :func:`saved_without_person`
+    and, when a field-delta result is supplied, also requires that it passed.
+    Returns None when the item had no approval gate.
+    """
+
+    if approval is None:
+        return None
+    delta = _field_delta_summary(field_delta) if field_delta is not None else None
+    without_person = saved_without_person(approval, consistent_tx) and (
+        delta is None or delta["passed"]
+    )
+    approver_rows = approval.get("approvers")
+    post = approval.get("post_checks")
+    post = post if isinstance(post, Mapping) else {}
+    return {
+        "schema": APPROVAL_EVIDENCE_SCHEMA,
+        "mode": approval.get("mode"),
+        "decision": approval.get("decision"),
+        "reason": approval.get("reason"),
+        "validated": approval.get("validated") is True,
+        "unconfirmed": approval.get("unconfirmed"),
+        # Anything not shown to be saved without a person needs one.
+        "needs_person": approval.get("needs_person") is not False or not without_person
+        if approval.get("decision") == "no_person"
+        else approval.get("needs_person") is not False,
+        "saved_without_person": without_person,
+        "transaction_outcome": consistent_tx if consistent_tx == "VERIFIED" else None,
+        "switch_id": approval.get("switch_id"),
+        "switch_record_sha256": approval.get("switch_record_sha256"),
+        "failed_check": approval.get("failed_check"),
+        "post_checks": {
+            "verified": post.get("verified") is True,
+            "whole_run_clean": post.get("whole_run_clean") is True,
+        },
+        "approver_count": len(approver_rows) if isinstance(approver_rows, list) else 0,
+        "field_delta": delta,
+    }
+
+
 def parse_stored(value: Any) -> dict[str, Any] | None:
     if not value:
         return None
@@ -1018,14 +1202,19 @@ def parse_stored(value: Any) -> dict[str, Any] | None:
 
 
 __all__ = [
+    "APPROVAL_EVIDENCE_SCHEMA",
+    "FIELD_DELTA_DETAILS",
+    "FIELD_DELTA_SCHEMA",
     "NOT_BUILT",
     "OFF_REASONS",
     "SwitchApprovalError",
     "SwitchEnvelope",
     "accept_switch",
+    "approval_evidence",
     "approvers",
     "blockers",
     "confirm_no_person",
+    "field_delta_check",
     "flow_switch_api",
     "item_approval",
     "local_requirements",
