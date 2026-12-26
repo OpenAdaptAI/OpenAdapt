@@ -61,7 +61,7 @@ def run_live_browser_grounding_step(
         "confidence": result.confidence,
         "is_delta": result.is_delta,
         "bandwidth_savings_pct": result.bandwidth_savings_pct,
-        "cloud_bytes_sent": result.cloud_bytes_sent,
+        "egress_policy": result.egress_policy,
         "ed25519_verified": result.ed25519_verified,
     }
 

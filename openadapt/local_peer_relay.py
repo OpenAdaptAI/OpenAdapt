@@ -1,19 +1,20 @@
-"""Zero-egress local-LAN encrypted peer relay (Magic-Wormhole-style pairing + X25519 PFS).
+"""Zero-egress local-LAN encrypted peer relay (high-entropy pairing + X25519 PFS).
 
-Provides a lightweight, authenticated encryption envelope and forward-secret
-session layer for transferring payloads and screen frames between authorized
-local devices on a private LAN (e.g., a low-power workstation and a local
-Apple Silicon / on-prem VLM appliance) with:
+Provides an authenticated encryption envelope and forward-secret session layer
+for transferring payloads and screen frames between authorized local devices on
+a private LAN:
 
-- Ephemeral human-readable pairing codes (e.g., ``42-anchor-pulse``).
-- Forward-secret **X25519** Diffie-Hellman handshake authenticated by an
-  HMAC-SHA256 proof derived from the pairing code (``scrypt`` + ``HKDF-SHA256``),
-  so a passive LAN observer cannot decrypt sessions even if the pairing code
-  is later compromised.
+- **128-bit high-entropy pairing secrets** (``secrets.token_urlsafe(16)`` formatted
+  into readable 4-char groups) — immune to offline brute-force even if a handshake
+  is recorded on the LAN.
+- Forward-secret **X25519** Diffie-Hellman handshake authenticated by HMAC-SHA256
+  covering BOTH the peer's X25519 public key AND (for the server) its Ed25519
+  receipt-signing public key, preventing MITM key substitution.
 - Domain-separated AEAD (AES-256-GCM) with monotonic sequence numbers to block
   replay and tampering.
 - Fail-closed RFC 1918 / loopback / ``.local`` egress guard refusing any public
-  internet endpoint.
+  internet endpoint (with explicit ``allow_tailscale=True`` opt-in for authorized
+  Tailscale tailnets).
 """
 
 from __future__ import annotations
@@ -56,25 +57,7 @@ __all__ = [
 
 DEFAULT_AAD = "openadapt.local_peer_relay/v1"
 HANDSHAKE_INFO = b"openadapt.local_peer_relay.x25519/v1"
-
-_PAIRING_WORDS: tuple[str, ...] = (
-    "anchor",
-    "beacon",
-    "cipher",
-    "delta",
-    "ember",
-    "falcon",
-    "harbor",
-    "ledger",
-    "matrix",
-    "orbit",
-    "pulse",
-    "quartz",
-    "relay",
-    "signal",
-    "vector",
-    "zenith",
-)
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 
 @dataclass(frozen=True)
@@ -108,23 +91,14 @@ class EncryptedEnvelope:
 
 
 def generate_pairing_code() -> str:
-    """Generate a Magic-Wormhole-style one-time pairing code (e.g. ``42-anchor-pulse``)."""
-    num = secrets.randbelow(90) + 10
-    w1 = secrets.choice(_PAIRING_WORDS)
-    w2 = secrets.choice(_PAIRING_WORDS)
-    return f"{num}-{w1}-{w2}"
-
-
-_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+    """Generate a high-entropy 128-bit one-time pairing secret (grouped base32, >=128 bits)."""
+    raw = base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("=")
+    # 26 chars -> groups of 4-5 for readability (128 bits of entropy; infeasible to brute-force)
+    return "-".join(raw[i : i + 5] for i in range(0, len(raw), 5))
 
 
 def assert_local_lan_only(endpoint_url: str, *, allow_tailscale: bool = False) -> str:
-    """Fail-closed egress guard: allow only loopback, RFC 1918 private IPs, or ``.local`` mDNS hosts.
-
-    When ``allow_tailscale=True`` is explicitly enabled for an authorized
-    Tailscale tailnet, also permits RFC 6598 CGNAT (``100.64.0.0/10``) and
-    ``*.ts.net`` MagicDNS hostnames while continuing to block public hosts.
-    """
+    """Fail-closed egress guard: allow only loopback, RFC 1918 private IPs, or ``.local`` mDNS hosts."""
     parsed = urlparse(endpoint_url)
     host = (parsed.hostname or "").strip().lower()
     if not host:
@@ -166,7 +140,7 @@ def encrypt_for_local_peer(
     *,
     aad: str = DEFAULT_AAD,
 ) -> EncryptedEnvelope:
-    """Encrypt a JSON-serializable payload with AES-256-GCM using a one-time pairing code."""
+    """Encrypt a JSON-serializable payload with AES-256-GCM using a high-entropy pairing secret."""
     salt = os.urandom(16)
     nonce = os.urandom(12)
     key = _derive_key(pairing_code, salt)
@@ -206,15 +180,15 @@ def generate_x25519_keypair() -> tuple[X25519PrivateKey, str]:
     return priv, base64.b64encode(pub_raw).decode("ascii")
 
 
-def compute_pairing_mac(pairing_code: str, salt: bytes, pub_b64: str, role: str) -> str:
-    """Authenticate an X25519 public key using a scrypt-derived key from the one-time pairing code."""
+def compute_pairing_mac(pairing_code: str, salt: bytes, bound_material: str, role: str) -> str:
+    """Authenticate handshake key material using a scrypt-derived key from the pairing secret."""
     auth_key = _derive_key(pairing_code, salt)
-    msg = f"{role}:{pub_b64}".encode("utf-8")
+    msg = f"{role}:{bound_material}".encode("utf-8")
     return base64.b64encode(hmac.new(auth_key, msg, sha256).digest()).decode("ascii")
 
 
-def verify_pairing_mac(pairing_code: str, salt: bytes, pub_b64: str, role: str, mac_b64: str) -> bool:
-    expected = compute_pairing_mac(pairing_code, salt, pub_b64, role)
+def verify_pairing_mac(pairing_code: str, salt: bytes, bound_material: str, role: str, mac_b64: str) -> bool:
+    expected = compute_pairing_mac(pairing_code, salt, bound_material, role)
     return hmac.compare_digest(expected, mac_b64)
 
 

@@ -1,17 +1,19 @@
-"""Zero-egress Local-LAN VLM & PHI-Scrubbing Server for Apple Silicon / On-Prem GPU appliances.
+"""Zero-egress Local-LAN VLM & PHI-Scrubbing Server (hardened per security review).
 
-Runs on a local GPU/Apple Silicon host (e.g., MacBook Pro / Mac Studio on an
-authorized private LAN) and serves encrypted grounding AND high-accuracy local
-PHI/PII scrubbing requests from low-power workstations or browsers with:
-
-- Forward-secret X25519 handshake authenticated by a single-use pairing code.
-- AES-256-GCM replay-protected frame & text transport (plus WebCrypto-compatible
-  PBKDF2-SHA256 + AES-256-GCM endpoint for zero-install browser offloading).
-- Pluggable local-only VLM backends (Ollama, MLX-VLM / OpenAI-compatible local
-  server, or deterministic test backend) guarded by ``assert_local_lan_only()``.
-- Optional auto-generated self-signed TLS certificate with SHA-256 fingerprint
-  for certificate pinning (``--tls``).
-- ``openadapt.wrap_sdk`` Ed25519 signed receipts on every response.
+Security & correctness guarantees:
+- Single-use 128-bit pairing secret + **5-attempt brute-force lockout** (HTTP 429).
+- Forward-secret X25519 handshake where ``server_mac_b64`` authenticates BOTH
+  ``server_pub_b64`` AND ``server_ed25519_pub_b64`` (blocks receipt-key MITM).
+- **Full-frame reconstruction on the server**: when a thin client sends a
+  differential dirty-rect patch (``is_delta=True`` with ``offset_x``/``offset_y``),
+  the server composites the patch onto the session's last full RGB frame so the
+  VLM ALWAYS sees the complete up-to-date screen (never a 16x16 corner).
+- **Fail-closed grounding**: unparseable VLM answers or confidence below
+  ``min_confidence`` (default ``0.7``) return ``found=False`` and are NEVER
+  stamped ``confirmed`` or returned as clickable coordinates.
+- **Fail-closed Presidio scrubbing**: ``/v1/lan/scrub`` requires an active
+  X25519 session AND refuses to silently fall back to weak regex when
+  ``openadapt-privacy`` (Presidio) is unavailable (HTTP 503).
 """
 
 from __future__ import annotations
@@ -19,9 +21,9 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import io
 import ipaddress
 import json
-import os
 import re
 import secrets
 import tempfile
@@ -34,12 +36,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.x509.oid import NameOID
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image
 from pydantic import BaseModel
 
 from openadapt.local_peer_relay import (
@@ -55,49 +55,19 @@ from openadapt.local_peer_relay import (
 from openadapt.wrap_sdk import WrapLedger, wrap
 
 __all__ = [
+    "DEFAULT_MIN_CONFIDENCE",
     "DeterministicTestVLMBackend",
     "GroundingOutput",
     "LocalVLMBackend",
+    "MAX_FAILED_HANDSHAKES",
     "OllamaLocalVLMBackend",
     "OpenAICompatLocalVLMBackend",
     "create_lan_vlm_app",
     "generate_self_signed_lan_tls",
-    "scrub_text_locally",
 ]
 
-# Fallback Safe Harbor + contextual narrative PHI rules when openadapt-privacy (Presidio) is not installed
-_LOCAL_PHI_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(Patient(?:\s+Name)?|Name)\s*:\s*[^\n]+", re.I), r"\1: [PATIENT]"),
-    (re.compile(r"\b(Provider|Attending|Signed\s+by|PCP)\s*:\s*[^\n]+", re.I), r"\1: [PROVIDER]"),
-    (re.compile(r"\b(?:MRN|FIN|HAR|CSN)\s*[:#]?\s*[A-Z0-9\-]{4,}\b", re.I), "[MRN]"),
-    (re.compile(r"\bDOB\s*[:#]?\s*\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}\b", re.I), "DOB: [DOB]"),
-    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[SSN]"),
-    (re.compile(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b"), "[PHONE]"),
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[EMAIL]"),
-    (re.compile(r"\b\d{1,5}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Dr|Drive|Ln|Lane|Ct|Court|Terrace)\b\.?"), "[ADDRESS]"),
-    (re.compile(r"\b(?:\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}|\d{4}-\d{2}-\d{2})\b"), "[DATE]"),
-    (re.compile(r"\b(?:Dr\.|Mr\.|Mrs\.|Ms\.)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\b"), "[PERSON]"),
-    (re.compile(r"\b(daughter|son|wife|husband|spouse|mother|father|sister|brother|caregiver|followed\s+by|referred\s+by)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b"), r"\1 [PERSON]"),
-    (re.compile(r"\b(?:St\.\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}\s+(?:Hospital|Medical\s+Center|Health\s+System|Clinic|Mercy|Memorial))\b"), "[FACILITY]"),
-]
-
-
-def scrub_text_locally(text: str) -> tuple[str, int, str]:
-    """Scrub PHI/PII 100% locally on the LAN appliance (Presidio if installed, else hybrid rules)."""
-    try:
-        from openadapt_privacy.providers.presidio import PresidioScrubbingProvider  # type: ignore[import-not-found]
-
-        provider = PresidioScrubbingProvider()
-        scrubbed = provider.scrub_text(text)
-        diff_count = 0 if scrubbed == text else max(1, scrubbed.count("<") + scrubbed.count("["))
-        return scrubbed, diff_count, "presidio"
-    except Exception:
-        count = 0
-        out = text
-        for rx, repl in _LOCAL_PHI_RULES:
-            out, n = rx.subn(repl, out)
-            count += n
-        return out, count, "local_hybrid_rules"
+DEFAULT_MIN_CONFIDENCE = 0.70
+MAX_FAILED_HANDSHAKES = 5
 
 
 def generate_self_signed_lan_tls(host: str, out_dir: Path) -> tuple[Path, Path, str]:
@@ -136,16 +106,11 @@ def generate_self_signed_lan_tls(host: str, out_dir: Path) -> tuple[Path, Path, 
     return cert_path, key_path, fp
 
 
-def _derive_webcrypto_key(pairing_code: str, salt: bytes, iterations: int = 100_000) -> bytes:
-    """PBKDF2-SHA256 key derivation matching browser ``window.crypto.subtle`` WebCrypto API."""
-    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=iterations)
-    return kdf.derive(pairing_code.encode("utf-8"))
-
-
 @dataclass(frozen=True)
 class GroundingOutput:
-    x: int
-    y: int
+    found: bool
+    x: int | None
+    y: int | None
     confidence: float
     extracted_text: str = ""
     reasoning: str = ""
@@ -159,14 +124,35 @@ class LocalVLMBackend(Protocol):
 
 
 def _parse_xy_json(raw_text: str, width: int, height: int) -> GroundingOutput:
+    """Fail-closed parser: returns ``found=False`` (never fabricates a center click) on unparseable output."""
     match = re.search(r"\{.*\}", raw_text, re.DOTALL)
     if not match:
-        return GroundingOutput(x=width // 2, y=height // 2, confidence=0.0, reasoning="unparseable_vlm_output")
-    data = json.loads(match.group(0))
-    x = max(0, min(width - 1, int(data.get("x", width // 2))))
-    y = max(0, min(height - 1, int(data.get("y", height // 2))))
-    conf = max(0.0, min(1.0, float(data.get("confidence", 0.5))))
+        return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="unparseable_vlm_output")
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="invalid_json_vlm_output")
+
+    if data.get("found") is False or data.get("x") is None or data.get("y") is None:
+        return GroundingOutput(
+            found=False,
+            x=None,
+            y=None,
+            confidence=0.0,
+            reasoning=str(data.get("reasoning", "target_not_found")),
+        )
+    try:
+        x = int(data["x"])
+        y = int(data["y"])
+        conf = max(0.0, min(1.0, float(data.get("confidence", 0.0))))
+    except (TypeError, ValueError):
+        return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="invalid_coordinate_types")
+
+    if not (0 <= x < width and 0 <= y < height):
+        return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="coordinates_out_of_bounds")
+
     return GroundingOutput(
+        found=True,
         x=x,
         y=y,
         confidence=conf,
@@ -188,7 +174,8 @@ class OllamaLocalVLMBackend:
         assert_local_lan_only(self.base_url)
         prompt = (
             f"Locate the UI element described by: {instruction!r} in this {width}x{height} screenshot. "
-            'Return ONLY JSON: {"x": int, "y": int, "confidence": float, "extracted_text": str, "reasoning": str}.'
+            'If not visible, return {"found": false, "x": null, "y": null, "confidence": 0.0, "reasoning": "not visible"}. '
+            'Otherwise return ONLY JSON: {"found": true, "x": int, "y": int, "confidence": float, "extracted_text": str, "reasoning": str}.'
         )
         resp = httpx.post(
             f"{self.base_url}/api/chat",
@@ -205,7 +192,7 @@ class OllamaLocalVLMBackend:
 
 
 class OpenAICompatLocalVLMBackend:
-    """Local OpenAI-compatible VLM server (MLX-VLM ``mlx_vlm.server``, llama.cpp, or ``services/vlm_service``)."""
+    """Local OpenAI-compatible VLM server (MLX-VLM, llama.cpp, or services/vlm_service)."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8080", model: str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit", timeout_s: float = 30.0) -> None:
         assert_local_lan_only(base_url)
@@ -217,7 +204,8 @@ class OpenAICompatLocalVLMBackend:
         assert_local_lan_only(self.base_url)
         prompt = (
             f"Locate the UI element described by: {instruction!r} in this {width}x{height} image. "
-            'Return ONLY JSON: {"x": int, "y": int, "confidence": float, "extracted_text": str, "reasoning": str}.'
+            'If not visible, return {"found": false, "x": null, "y": null, "confidence": 0.0}. '
+            'Otherwise return ONLY JSON: {"found": true, "x": int, "y": int, "confidence": float, "extracted_text": str, "reasoning": str}.'
         )
         resp = httpx.post(
             f"{self.base_url}/v1/chat/completions",
@@ -244,16 +232,29 @@ class OpenAICompatLocalVLMBackend:
 class DeterministicTestVLMBackend:
     """Deterministic zero-GPU VLM backend for offline testing and CI verification."""
 
-    def __init__(self, target_ratio: tuple[float, float] = (0.5, 0.5)) -> None:
+    def __init__(
+        self,
+        target_ratio: tuple[float, float] = (0.5, 0.5),
+        *,
+        found: bool = True,
+        confidence: float = 0.96,
+    ) -> None:
         self.target_ratio = target_ratio
+        self.found = found
+        self.confidence = confidence
+        self.last_seen_size: tuple[int, int] | None = None
 
     def ground(self, *, image_b64: str, width: int, height: int, instruction: str) -> GroundingOutput:
+        self.last_seen_size = (width, height)
+        if not self.found:
+            return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="not_found_in_test")
         x = int(round(width * self.target_ratio[0]))
         y = int(round(height * self.target_ratio[1]))
         return GroundingOutput(
+            found=True,
             x=max(0, min(width - 1, x)),
             y=max(0, min(height - 1, y)),
-            confidence=0.96,
+            confidence=self.confidence,
             extracted_text=f"grounded:{instruction}",
             reasoning="deterministic_test_vlm",
         )
@@ -265,16 +266,37 @@ class HandshakeRequest(BaseModel):
     client_mac_b64: str
 
 
-class EncryptedGroundRequest(BaseModel):
+class EncryptedSessionRequest(BaseModel):
     session_id: str
     envelope: dict[str, Any]
 
 
-class WebCryptoScrubRequest(BaseModel):
-    salt_b64: str
-    nonce_b64: str
-    ciphertext_b64: str
-    aad: str = "openadapt.webcrypto_scrub/v1"
+@dataclass
+class _SessionState:
+    cipher: SessionCipher
+    last_full_frame: Image.Image | None = None
+
+
+def _reconstruct_full_frame(session: _SessionState, payload: dict[str, Any]) -> tuple[str, int, int]:
+    """Composite differential delta patches onto the session's last full RGB frame so the VLM always sees the whole screen."""
+    raw_bytes = base64.b64decode(str(payload["image_b64"]))
+    incoming_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    is_delta = bool(payload.get("is_delta", False))
+
+    if not is_delta or session.last_full_frame is None:
+        session.last_full_frame = incoming_img.copy()
+        full_img = session.last_full_frame
+    else:
+        offset_x = int(payload.get("offset_x", 0))
+        offset_y = int(payload.get("offset_y", 0))
+        canvas = session.last_full_frame.copy()
+        canvas.paste(incoming_img, (offset_x, offset_y))
+        session.last_full_frame = canvas
+        full_img = canvas
+
+    buf = io.BytesIO()
+    full_img.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), full_img.width, full_img.height
 
 
 def create_lan_vlm_app(
@@ -283,8 +305,9 @@ def create_lan_vlm_app(
     pairing_code: str | None = None,
     signing_key: Ed25519PrivateKey | None = None,
     ledger_path: Path | None = None,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
 ) -> tuple[FastAPI, str, Ed25519PrivateKey]:
-    """Create a FastAPI LAN VLM & local PHI-scrubbing server with X25519 pairing + Ed25519 receipts."""
+    """Create a hardened FastAPI LAN VLM & Presidio-scrubbing server."""
     code = pairing_code or generate_pairing_code()
     priv_key = signing_key or Ed25519PrivateKey.generate()
     pub_b64 = base64.b64encode(priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
@@ -294,72 +317,86 @@ def create_lan_vlm_app(
 
     state: dict[str, Any] = {
         "pairing_consumed": False,
+        "failed_handshakes": 0,
         "sessions": {},
         "_tmp_dir": _tmp_dir,
     }
 
-    app = FastAPI(title="OpenAdapt Zero-Egress Local-LAN VLM & Scrub Server")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["*"],
-    )
+    app = FastAPI(title="OpenAdapt Zero-Egress Local-LAN VLM Server")
 
     @app.get("/v1/lan/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "zero_cloud_egress": True, "server_ed25519_pub_b64": pub_b64}
+        return {
+            "status": "ok",
+            "egress_policy": "local_lan_only_enforced",
+            "server_ed25519_pub_b64": pub_b64,
+        }
 
     @app.post("/v1/lan/handshake")
     def handshake(req: HandshakeRequest) -> dict[str, str]:
+        if state["failed_handshakes"] >= MAX_FAILED_HANDSHAKES:
+            raise HTTPException(status_code=429, detail="Pairing locked out after too many failed attempts")
         if state["pairing_consumed"]:
-            raise HTTPException(status_code=403, detail="One-time pairing code already consumed")
+            raise HTTPException(status_code=403, detail="One-time pairing secret already consumed")
+
         salt = base64.b64decode(req.salt_b64)
         if not verify_pairing_mac(code, salt, req.client_pub_b64, "client", req.client_mac_b64):
-            raise HTTPException(status_code=401, detail="Invalid pairing code authentication")
+            state["failed_handshakes"] += 1
+            raise HTTPException(status_code=401, detail="Invalid pairing secret authentication")
 
         server_priv, server_pub_b64 = generate_x25519_keypair()
         session_key = derive_x25519_session_key(server_priv, req.client_pub_b64, salt)
         session_id = secrets.token_hex(16)
-        state["sessions"][session_id] = SessionCipher(session_key, session_id)
+        state["sessions"][session_id] = _SessionState(cipher=SessionCipher(session_key, session_id))
         state["pairing_consumed"] = True
 
-        server_mac_b64 = compute_pairing_mac(code, salt, server_pub_b64, "server")
+        # Authenticate BOTH server X25519 pubkey AND server Ed25519 receipt pubkey under the pairing MAC
+        server_mac_b64 = compute_pairing_mac(code, salt, f"{server_pub_b64}:{pub_b64}", "server")
         return {
             "session_id": session_id,
             "server_pub_b64": server_pub_b64,
-            "server_mac_b64": server_mac_b64,
             "server_ed25519_pub_b64": pub_b64,
+            "server_mac_b64": server_mac_b64,
         }
 
     @app.post("/v1/lan/ground")
-    def ground(req: EncryptedGroundRequest) -> dict[str, Any]:
-        cipher: SessionCipher | None = state["sessions"].get(req.session_id)
-        if cipher is None:
+    def ground(req: EncryptedSessionRequest) -> dict[str, Any]:
+        sess: _SessionState | None = state["sessions"].get(req.session_id)
+        if sess is None:
             raise HTTPException(status_code=401, detail="Unknown or expired LAN session")
         try:
             env = EncryptedEnvelope.from_dict(req.envelope)
-            payload = cipher.decrypt(env, expected_direction="c2s")
+            payload = sess.cipher.decrypt(env, expected_direction="c2s")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Decryption/replay check failed: {exc}") from exc
 
-        image_b64 = str(payload["image_b64"])
-        width = int(payload["width"])
-        height = int(payload["height"])
+        # Reconstruct full frame on the server so delta crops NEVER blind the VLM to off-crop targets
+        full_b64, full_w, full_h = _reconstruct_full_frame(sess, payload)
         instruction = str(payload["instruction"])
-        frame_digest = hashlib.sha256(image_b64.encode("ascii")).hexdigest()[:16]
+        req_min_conf = max(min_confidence, float(payload.get("min_confidence", min_confidence)))
+        frame_digest = hashlib.sha256(full_b64.encode("ascii")).hexdigest()[:16]
 
         def _infer(*, frame_sha256: str, session_id: str) -> dict[str, Any]:
-            out = backend.ground(image_b64=image_b64, width=width, height=height, instruction=instruction)
+            out = backend.ground(image_b64=full_b64, width=full_w, height=full_h, instruction=instruction)
+            accepted = (
+                out.found
+                and out.x is not None
+                and out.y is not None
+                and 0 <= out.x < full_w
+                and 0 <= out.y < full_h
+                and out.confidence >= req_min_conf
+            )
             return {
                 "frame_sha256": frame_sha256,
                 "session_id": session_id,
-                "x": out.x,
-                "y": out.y,
+                "found": accepted,
+                "x": out.x if accepted else None,
+                "y": out.y if accepted else None,
                 "confidence": out.confidence,
-                "extracted_text": out.extracted_text,
-                "reasoning": out.reasoning,
-                "cloud_bytes_sent": 0,
+                "min_confidence": req_min_conf,
+                "extracted_text": out.extracted_text if accepted else "",
+                "reasoning": out.reasoning if accepted else f"rejected:{out.reasoning or 'below_min_confidence'}",
+                "egress_policy": "local_lan_only_enforced",
             }
 
         wrapped = wrap(
@@ -367,7 +404,7 @@ def create_lan_vlm_app(
             name="lan_vlm_ground",
             pinned={"frame_sha256": frame_digest, "session_id": req.session_id},
             identity_keys=("frame_sha256", "session_id"),
-            check=lambda out, *a, **kw: out["cloud_bytes_sent"] == 0 and 0 <= out["x"] < width and 0 <= out["y"] < height,
+            check=lambda out, *a, **kw: bool(out["found"]) and out["x"] is not None and out["y"] is not None,
             checked_how="caller_check",
             ledger=ledger,
             return_receipt=True,
@@ -379,57 +416,38 @@ def create_lan_vlm_app(
             **res.value,
             "receipt": res.receipt.to_dict(),
         }
-        enc_resp = cipher.encrypt(response_payload, direction="s2c")
+        enc_resp = sess.cipher.encrypt(response_payload, direction="s2c")
         return {"session_id": req.session_id, "envelope": enc_resp.to_dict()}
 
-    @app.post("/v1/lan/scrub-browser")
-    def scrub_browser(req: WebCryptoScrubRequest) -> dict[str, Any]:
-        """WebCrypto-compatible AES-256-GCM endpoint for offloading browser PHI scrubbing to the local LAN appliance."""
+    @app.post("/v1/lan/scrub")
+    def scrub_session(req: EncryptedSessionRequest) -> dict[str, Any]:
+        """Fail-closed Presidio PHI scrubber over an established X25519 session (never silently falls back to regex)."""
+        sess: _SessionState | None = state["sessions"].get(req.session_id)
+        if sess is None:
+            raise HTTPException(status_code=401, detail="Unknown or expired LAN session")
         try:
-            salt = base64.b64decode(req.salt_b64)
-            nonce = base64.b64decode(req.nonce_b64)
-            ct = base64.b64decode(req.ciphertext_b64)
-            key = _derive_webcrypto_key(code, salt)
-            pt = AESGCM(key).decrypt(nonce, ct, req.aad.encode("utf-8"))
-            payload = json.loads(pt.decode("utf-8"))
-            raw_text = str(payload.get("text", ""))
+            env = EncryptedEnvelope.from_dict(req.envelope)
+            payload = sess.cipher.decrypt(env, expected_direction="c2s")
         except Exception as exc:
-            raise HTTPException(status_code=401, detail=f"WebCrypto decryption failed: {exc}") from exc
+            raise HTTPException(status_code=400, detail=f"Decryption/replay check failed: {exc}") from exc
 
-        text_digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
+        try:
+            from openadapt_privacy.providers.presidio import PresidioScrubbingProvider  # type: ignore[import-not-found]
 
-        def _scrub(*, input_sha256: str) -> dict[str, Any]:
-            scrubbed, redaction_count, engine = scrub_text_locally(raw_text)
-            return {
-                "input_sha256": input_sha256,
-                "scrubbed_text": scrubbed,
-                "redaction_count": redaction_count,
-                "engine": engine,
-                "cloud_bytes_sent": 0,
-            }
+            provider = PresidioScrubbingProvider()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Presidio (openadapt-privacy) is required on the LAN scrub server; refusing silent regex fallback.",
+            ) from exc
 
-        wrapped = wrap(
-            _scrub,
-            name="lan_browser_phi_scrub",
-            pinned={"input_sha256": text_digest},
-            identity_keys=("input_sha256",),
-            check=lambda out, *a, **kw: out["cloud_bytes_sent"] == 0,
-            checked_how="caller_check",
-            ledger=ledger,
-            return_receipt=True,
-            signing_key=priv_key,
-            agent_id="openadapt-lan-scrub-server",
+        raw_text = str(payload.get("text", ""))
+        scrubbed = provider.scrub_text(raw_text)
+        enc_resp = sess.cipher.encrypt(
+            {"scrubbed_text": scrubbed, "engine": "presidio", "egress_policy": "local_lan_only_enforced"},
+            direction="s2c",
         )
-        res = wrapped(input_sha256=text_digest)
-        resp_obj = {**res.value, "receipt": res.receipt.to_dict()}
-        resp_nonce = os.urandom(12)
-        resp_ct = AESGCM(key).encrypt(resp_nonce, json.dumps(resp_obj).encode("utf-8"), req.aad.encode("utf-8"))
-        return {
-            "nonce_b64": base64.b64encode(resp_nonce).decode("ascii"),
-            "ciphertext_b64": base64.b64encode(resp_ct).decode("ascii"),
-            "aad": req.aad,
-            "server_ed25519_pub_b64": pub_b64,
-        }
+        return {"session_id": req.session_id, "envelope": enc_resp.to_dict()}
 
     return app, code, priv_key
 
@@ -439,13 +457,13 @@ def main(argv: list[str] | None = None) -> None:
     import argparse
     import uvicorn
 
-    parser = argparse.ArgumentParser(description="OpenAdapt Zero-Egress Local-LAN VLM & PHI-Scrub Server")
+    parser = argparse.ArgumentParser(description="OpenAdapt Zero-Egress Local-LAN VLM Server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8443, help="Bind port (default: 8443)")
     parser.add_argument("--backend", choices=["ollama", "openai-compat", "test"], default="ollama")
     parser.add_argument("--vlm-url", default="http://127.0.0.1:11434", help="Local upstream VLM URL (must be loopback/LAN)")
     parser.add_argument("--model", default="qwen2.5vl:7b", help="Local VLM model name")
-    parser.add_argument("--pairing-code", default=None, help="Optional explicit one-time pairing code")
+    parser.add_argument("--pairing-code", default=None, help="Optional explicit high-entropy pairing secret")
     parser.add_argument("--tls", action="store_true", help="Auto-generate self-signed TLS cert & print SHA-256 fingerprint")
     args = parser.parse_args(argv)
 
@@ -470,7 +488,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"TLS SHA-256 fingerprint : {fp}")
 
     print(f"OpenAdapt Local-LAN VLM Server listening on {scheme}://{args.host}:{args.port}")
-    print(f"One-time pairing code   : {code}")
+    print(f"One-time pairing secret : {code}")
     print(f"Ed25519 public key      : {pub_b64}")
     uvicorn.run(app, host=args.host, port=args.port, **ssl_kwargs)
 

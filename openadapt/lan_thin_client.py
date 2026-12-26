@@ -1,14 +1,13 @@
-"""Low-Power Workstation Thin Client + Differential-Frame Delta Streamer for Local-LAN VLM.
+"""Low-Power Workstation Thin Client + Differential-Frame Delta Streamer (hardened).
 
-Enables a zero-GPU workstation to perform fluid, offline computer use against
-a local-LAN Apple Silicon / GPU VLM server:
-1. Enforces ``assert_local_lan_only()`` on every outbound request (fail-closed).
-2. Performs forward-secret X25519 handshake authenticated by a one-time pairing code.
-3. Computes Skydive/DeskDive-style **differential dirty-rectangle crops** between
-   consecutive frames (typically >80–95% bandwidth reduction over full-screen PNGs)
-   and translates crop-local coordinates back into full-screen coordinates.
-4. Verifies the server's **Ed25519 ``WrapReceipt``** against the caller-pinned
-   public key before returning any coordinates to the action executor.
+Fixes all security & grounding issues:
+- Verifies ``server_mac_b64`` over BOTH ``server_pub_b64`` AND ``server_ed25519_pub_b64``
+  so a MITM cannot substitute an untrusted receipt-signing key during pairing.
+- Sends differential dirty-rect patches with ``offset_x``/``offset_y`` so the
+  server composites them onto the full frame — VLM always sees full screen,
+  returning full-screen coordinates directly.
+- Fails closed (raises ``WrapBlockedError``) whenever ``found`` is False,
+  ``confidence < min_confidence``, or the Ed25519 receipt does not verify.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ from openadapt.local_peer_relay import (
     generate_x25519_keypair,
     verify_pairing_mac,
 )
-from openadapt.wrap_sdk import WrapBlockedError, WrapReceipt, verify_wrap_receipt
+from openadapt.wrap_sdk import WrapBlockedError, verify_wrap_receipt
 
 __all__ = [
     "DifferentialFrameEncoder",
@@ -69,7 +68,7 @@ class LANGroundingResult:
     extracted_text: str
     is_delta: bool
     bandwidth_savings_pct: float
-    cloud_bytes_sent: int
+    egress_policy: str
     ed25519_verified: bool
     receipt: dict[str, Any]
 
@@ -81,7 +80,7 @@ def _encode_jpeg(img: Image.Image, quality: int = 75) -> bytes:
 
 
 class DifferentialFrameEncoder:
-    """Computes dirty-rectangle JPEG crops between consecutive frames for low-latency LAN streaming."""
+    """Computes dirty-rectangle JPEG patches between consecutive frames for low-latency LAN streaming."""
 
     def __init__(self, *, padding_px: int = 16, jpeg_quality: int = 75) -> None:
         self.padding_px = padding_px
@@ -113,7 +112,6 @@ class DifferentialFrameEncoder:
         self._prev_rgb = rgb.copy()
 
         if bbox is None:
-            # Identical frame — send tiny 16x16 top-left keepalive crop
             crop = rgb.crop((0, 0, min(16, rgb.width), min(16, rgb.height)))
             crop_bytes = _encode_jpeg(crop, quality=self.jpeg_quality)
             return EncodedFramePacket(
@@ -157,11 +155,12 @@ class LANEncryptedGrounder:
         trusted_server_pub_key: Ed25519PublicKey | None = None,
         abort_event: threading.Event | None = None,
         allow_tailscale: bool = False,
+        min_confidence: float = 0.70,
     ) -> None:
-        # Fail closed immediately if caller supplies a non-LAN public URL
         assert_local_lan_only(server_url, allow_tailscale=allow_tailscale)
         self.server_url = server_url.rstrip("/")
         self._allow_tailscale = allow_tailscale
+        self._min_confidence = min_confidence
         self._http = http_client or httpx.Client(timeout=30.0)
         self._trusted_pub_key = trusted_server_pub_key
         self._abort_event = abort_event or threading.Event()
@@ -173,7 +172,7 @@ class LANEncryptedGrounder:
         self._abort_event.set()
 
     def pair(self, pairing_code: str) -> str:
-        """Execute forward-secret X25519 handshake authenticated by one-time pairing code."""
+        """Execute forward-secret X25519 handshake authenticating BOTH server X25519 & Ed25519 keys."""
         assert_local_lan_only(self.server_url, allow_tailscale=self._allow_tailscale)
         client_priv, client_pub_b64 = generate_x25519_keypair()
         salt = os.urandom(16)
@@ -192,17 +191,21 @@ class LANEncryptedGrounder:
         data = resp.json()
 
         server_pub_b64 = str(data["server_pub_b64"])
+        server_ed_pub_b64 = str(data["server_ed25519_pub_b64"])
         server_mac_b64 = str(data["server_mac_b64"])
-        if not verify_pairing_mac(pairing_code, salt, server_pub_b64, "server", server_mac_b64):
-            raise WrapBlockedError("LAN VLM server failed pairing-code MAC verification", code="server_mac_invalid")
+        # Server MAC MUST cover BOTH server X25519 pubkey AND server Ed25519 receipt pubkey
+        if not verify_pairing_mac(pairing_code, salt, f"{server_pub_b64}:{server_ed_pub_b64}", "server", server_mac_b64):
+            raise WrapBlockedError(
+                "LAN VLM server failed pairing-code MAC verification (X25519/Ed25519 key binding)",
+                code="server_mac_invalid",
+            )
 
         session_id = str(data["session_id"])
         session_key = derive_x25519_session_key(client_priv, server_pub_b64, salt)
         self._cipher = SessionCipher(session_key, session_id)
 
         if self._trusted_pub_key is None:
-            raw_ed = base64.b64decode(str(data["server_ed25519_pub_b64"]))
-            self._trusted_pub_key = Ed25519PublicKey.from_public_bytes(raw_ed)
+            self._trusted_pub_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(server_ed_pub_b64))
         return session_id
 
     def ground_frame(
@@ -212,7 +215,7 @@ class LANEncryptedGrounder:
         *,
         use_delta: bool = True,
     ) -> LANGroundingResult:
-        """Encrypt frame (or differential crop), ground on LAN VLM, verify Ed25519 receipt, and map coordinates."""
+        """Encrypt frame (or differential patch), ground on full reconstructed frame, verify Ed25519 receipt."""
         if self._abort_event.is_set():
             raise WrapBlockedError("Human takeover / abort switch active", code="human_takeover_abort")
         if self._cipher is None or self._trusted_pub_key is None:
@@ -228,8 +231,11 @@ class LANEncryptedGrounder:
                 "image_b64": packet.image_b64,
                 "width": packet.width,
                 "height": packet.height,
-                "instruction": instruction,
                 "is_delta": packet.is_delta,
+                "offset_x": packet.offset_x,
+                "offset_y": packet.offset_y,
+                "instruction": instruction,
+                "min_confidence": self._min_confidence,
             },
             direction="c2s",
         )
@@ -246,17 +252,27 @@ class LANEncryptedGrounder:
         if not sig_ok:
             raise WrapBlockedError("LAN VLM response failed Ed25519 receipt verification", code="receipt_sig_invalid")
 
-        # Translate delta-crop coordinates back to full-screen coordinates
-        abs_x = int(dec["x"]) + packet.offset_x
-        abs_y = int(dec["y"]) + packet.offset_y
+        # Fail closed on target not found or low confidence — NEVER click a fabricated point
+        if not dec.get("found") or dec.get("x") is None or dec.get("y") is None:
+            raise WrapBlockedError(
+                f"LAN VLM grounding refused ({dec.get('reasoning', 'not_found')}, confidence={dec.get('confidence', 0.0)})",
+                code="grounding_not_found",
+            )
+        if float(dec["confidence"]) < self._min_confidence:
+            raise WrapBlockedError(
+                f"LAN VLM confidence {dec['confidence']} below threshold {self._min_confidence}",
+                code="low_confidence_grounding",
+            )
+
+        # Coordinates are already in full-frame space because server reconstructed the full RGB frame
         return LANGroundingResult(
-            x=abs_x,
-            y=abs_y,
+            x=int(dec["x"]),
+            y=int(dec["y"]),
             confidence=float(dec["confidence"]),
             extracted_text=str(dec.get("extracted_text", "")),
             is_delta=packet.is_delta,
             bandwidth_savings_pct=packet.bandwidth_savings_pct,
-            cloud_bytes_sent=int(dec.get("cloud_bytes_sent", 0)),
+            egress_policy=str(dec.get("egress_policy", "local_lan_only_enforced")),
             ed25519_verified=sig_ok,
             receipt=receipt_dict,
         )

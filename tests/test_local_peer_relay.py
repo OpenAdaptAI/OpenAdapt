@@ -22,7 +22,10 @@ from openadapt.wrap_sdk import WrapBlockedError, WrapLedger, verify_wrap_receipt
 
 def test_generate_pairing_code_format() -> None:
     code = generate_pairing_code()
-    assert re.fullmatch(r"\d{2}-[a-z]+-[a-z]+", code)
+    # 128-bit base32 secret grouped into chunks (26 alphanumeric chars + hyphens)
+    raw = code.replace("-", "")
+    assert len(raw) >= 26
+    assert re.fullmatch(r"[A-Z2-7-]+", code)
 
 
 def test_encrypt_decrypt_roundtrip_and_tamper_rejection() -> None:
