@@ -217,6 +217,40 @@ def test_browser_start_preserves_primary_and_stops_owned_driver(
     assert events == ["driver-start", "driver-stop"]
 
 
+@pytest.mark.parametrize("missing", [["atomic", "GL"], []])
+def test_driver_that_cannot_start_names_the_missing_libraries(monkeypatch, missing):
+    """A minimal Linux gets one clear message, not a driver traceback (#2998)."""
+    import playwright.sync_api
+
+    from openadapt_flow import _browser_setup
+    from openadapt_flow.backends import _browser_process
+
+    crash = Exception("Connection closed while reading from the driver")
+    stopped = []
+
+    class Manager:
+        def start(self):
+            raise crash
+
+        def __exit__(self, *args):
+            stopped.append(True)
+
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", Manager)
+    monkeypatch.setattr(_browser_setup, "require_browser_support", lambda: None)
+    monkeypatch.setattr(
+        _browser_setup, "_missing_chromium_system_libs", lambda: missing
+    )
+    with pytest.raises(Exception) as caught:
+        _browser_process._start_browser(True)
+
+    assert stopped == [True]
+    if missing:
+        assert "sudo apt-get install -y" in str(caught.value)
+        assert caught.value.__cause__ is crash
+    else:
+        assert caught.value is crash
+
+
 @pytest.mark.parametrize("primary_fails", [False, True])
 @pytest.mark.parametrize("cancel_cleanup", [False, True])
 def test_shared_browser_closes_all_process_owners_and_preserves_primary(

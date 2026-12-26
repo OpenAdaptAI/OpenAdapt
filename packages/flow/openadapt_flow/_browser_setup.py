@@ -73,7 +73,17 @@ _LINUX_CHROMIUM_SONAMES = (
     "pango-1.0",
     "cairo",
     "asound",
+    # Not Chromium's own: the Node.js inside Playwright's driver needs libatomic,
+    # and the opencv-python wheel in the browser extra needs libGL. See
+    # _runs_without for the builds that do not.
+    "atomic",
+    "GL",
 )
+
+#: The two libraries above that ``playwright install-deps`` does not install,
+#: with their Debian/Ubuntu packages. Without libatomic that command cannot even
+#: start, because it runs on the same driver.
+_NOT_IN_INSTALL_DEPS = {"atomic": "libatomic1", "GL": "libgl1"}
 
 
 class BrowserSupportMissing(RuntimeError):
@@ -137,19 +147,54 @@ def _playwright_module_command(*args: str) -> str:
     return shlex.join([sys.executable, "-m", "playwright", *args])
 
 
+def _runs_without(soname: str) -> bool:
+    """Return whether the part that usually needs ``soname`` works without it.
+
+    ``opencv-python-headless`` needs no libGL, and older Playwright drivers need
+    no libatomic. Asked only about a library that was not found.
+    """
+    if soname == "GL":
+        try:
+            import cv2  # noqa: F401
+        except ModuleNotFoundError:
+            return True
+        except ImportError:
+            return False
+        return True
+    if soname == "atomic":
+        try:
+            from playwright._impl._driver import compute_driver_executable
+
+            executable = compute_driver_executable()
+            node = executable[0] if isinstance(executable, tuple) else executable
+            result = subprocess.run(
+                [str(node), "--version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+        except (ImportError, OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
+    return False
+
+
 def _missing_chromium_system_libs() -> list[str]:
-    """Return the Chromium shared libraries missing on this Linux machine.
+    """Return the shared libraries the browser lacks on this Linux machine.
 
     Uses ``ctypes.util.find_library`` (an ``ldconfig``-based lookup: cheap,
-    offline, and no subprocess spawned by us). Returns an empty list on
-    non-Linux platforms, where Playwright ships everything Chromium needs.
+    offline, and no subprocess spawned by us when everything is there). Returns
+    an empty list on non-Linux platforms, where Playwright ships everything
+    Chromium needs.
     """
     if sys.platform != "linux":
         return []
     return [
         soname
         for soname in _LINUX_CHROMIUM_SONAMES
-        if ctypes.util.find_library(soname) is None
+        if ctypes.util.find_library(soname) is None and not _runs_without(soname)
     ]
 
 
@@ -164,6 +209,23 @@ def _require_linux_system_libs() -> None:
     if not missing:
         return
     libs = ", ".join(missing)
+    packages = [p for soname, p in _NOT_IN_INSTALL_DEPS.items() if soname in missing]
+    if packages:
+        # First, because the Playwright command below may need them to start.
+        raise RuntimeError(
+            "The browser cannot run on this machine yet: required system "
+            f"libraries are missing ({libs}).\n\n"
+            "On Debian/Ubuntu, install them once:\n\n"
+            f"    sudo apt-get install -y {' '.join(packages)}\n"
+            + (
+                f"    {_playwright_module_command('install-deps', 'chromium')}\n"
+                if len(missing) > len(packages)
+                else ""
+            )
+            + "\nOn another Linux, install the packages that contain these "
+            "libraries.\n\n"
+            "Then run your command again. Nothing was downloaded."
+        )
     install_deps = _playwright_module_command("install-deps", "chromium")
     raise RuntimeError(
         "Chromium cannot launch on this machine yet: required system "
