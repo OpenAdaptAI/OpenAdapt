@@ -117,7 +117,8 @@ _RISK_PATTERNS: dict[str, re.Pattern[str]] = {
     "attestation": re.compile(
         r"\b(?:sign(?:\s+(?:note|orders?|chart|visit|off|and\s+close|&\s*close))?|cosign|co-sign|"
         r"attest(?:ation)?|close\s+(?:visit|encounter|chart)|complete\s+(?:visit|encounter|chart)|"
-        r"lock\s+note|finalize\s+(?:note|chart)|approve(?:\s+(?:order|note|charge|plan)s?)?|"
+        r"lock\s+note|finalize(?:\s+(?:note|chart))?|authorize(?:\s+(?:order|note|charge|plan)s?)?|"
+        r"accept(?:\s+(?:order|note|charge|plan)s?)?|prescribe|approve(?:\s+(?:order|note|charge|plan)s?)?|"
         r"submit\s+(?:charge|claim|order)s?|bill\s+encounter|release\s+orders?|place\s+orders?|(?<!void\s)\border\b)\b",
         re.IGNORECASE,
     ),
@@ -664,7 +665,8 @@ class VerifiedDesktopRecordAdapter:
                         detail=f"Field {fname!r} already contains text; refusing silent overwrite.",
                     )
                 if merge_mode == "append":
-                    target = before if new_text.strip() in before else f"{before.rstrip()}\n\n{new_text.strip()}"
+                    existing_paragraphs = [p.strip() for p in before.split("\n\n") if p.strip()]
+                    target = before if new_text.strip() in existing_paragraphs else f"{before.rstrip()}\n\n{new_text.strip()}"
                 else:
                     target = new_text
             else:

@@ -987,7 +987,13 @@ class CapabilityCertificationHarness:
         undone_text = self.store.undo_last_draft(eid_b)
         undo_ok = undone_text == "Baseline 7B." and self.store.get(eid_b).addendum == "Baseline 7B."
 
-        # Write again with IDENTICAL intent MUST execute and persist (no false-confirm replay)
+        # Write again with IDENTICAL intent and a FRESH single-use clinician approval MUST execute and persist
+        approval_b2 = self._make_signed_approval(
+            entity_id=eid_b,
+            patient_id=pid_b,
+            expected_note_rev=rev_b,
+            addendum_text=addendum_b,
+        )
         receipt_b2 = runtime.execute(
             contract=self.contract,
             entity_id=eid_b,
@@ -1004,7 +1010,7 @@ class CapabilityCertificationHarness:
                 expected_addendum_after=expected_after_b,
                 expected_save_count=2,
             ),
-            signed_approval=approval_b,
+            signed_approval=approval_b2,
             trusted_approval_key=trusted_pub,
         )
         b2_persisted = (

@@ -516,7 +516,8 @@ class CapturedDayPipeline:
                         detail="Existing addendum text present; refusing silent overwrite (merge_mode=overwrite_if_empty).",
                     )
                 if merge_mode == "append":
-                    if plan.addendum_text.strip() in existing_addendum:
+                    existing_paragraphs = [p.strip() for p in existing_addendum.split("\n\n") if p.strip()]
+                    if plan.addendum_text.strip() in existing_paragraphs:
                         target_addendum = existing_addendum
                     else:
                         target_addendum = f"{existing_addendum.rstrip()}\n\n{plan.addendum_text.strip()}"

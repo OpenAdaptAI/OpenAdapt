@@ -733,8 +733,8 @@ def verify_capability_receipt(
 
 
 def _is_cache_drift_error(exc: Exception) -> bool:
-    """Return True when an exception represents disposable cache/locator drift."""
-    return isinstance(exc, (ActuatorDriftError, KeyError, LookupError, TimeoutError))
+    """Return True ONLY on explicit pre-write ActuatorDriftError (never on TimeoutError/KeyError after a possible write)."""
+    return isinstance(exc, ActuatorDriftError)
 
 
 class CapabilityRuntime:
@@ -763,6 +763,16 @@ class CapabilityRuntime:
         self.signing_key = signing_key or Ed25519PrivateKey.generate()
         self.router = router or ActuatorRouter()
         self.abort_event = abort_event or threading.Event()
+        self._entity_locks_guard = threading.Lock()
+        self._entity_locks: dict[str, threading.Lock] = {}
+
+    def _entity_lock(self, entity_id: str) -> threading.Lock:
+        with self._entity_locks_guard:
+            lk = self._entity_locks.get(entity_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._entity_locks[entity_id] = lk
+            return lk
 
     def close(self) -> None:
         """Clean up temporary storage when initialized with ``ledger_path=None``."""
@@ -793,7 +803,31 @@ class CapabilityRuntime:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consumed_approvals (
+                    approval_sha256 TEXT PRIMARY KEY,
+                    entity_id TEXT NOT NULL,
+                    consumed_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
+
+    def _consume_approval_once(self, sig_b64: str, entity_id: str) -> None:
+        digest = hashlib.sha256(sig_b64.encode("utf-8")).hexdigest()
+        with sqlite3.connect(self._lock_db_path) as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO consumed_approvals (approval_sha256, entity_id, consumed_at) VALUES (?, ?, ?)",
+                    (digest, entity_id, _utc_now_iso()),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                raise WrapBlockedError(
+                    "Clinician approval has already been consumed; approvals are single-use.",
+                    code="approval_already_consumed",
+                ) from exc
 
     def get_reconciliation_lock(self, entity_id: str) -> dict[str, str] | None:
         """Return active reconciliation lock metadata for ``entity_id``, if any."""
@@ -932,6 +966,32 @@ class CapabilityRuntime:
         """Execute a governed capability with deterministic safety and verification."""
         t0 = time.perf_counter()
 
+        with self._entity_lock(entity_id):
+            return self._execute_locked(
+                contract=contract,
+                entity_id=entity_id,
+                intent=intent,
+                precondition_check=precondition_check,
+                independent_verifier=independent_verifier,
+                signed_approval=signed_approval,
+                trusted_approval_key=trusted_approval_key,
+                preferred_actuator_id=preferred_actuator_id,
+                t0=t0,
+            )
+
+    def _execute_locked(
+        self,
+        *,
+        contract: CapabilityContract,
+        entity_id: str,
+        intent: dict[str, Any],
+        precondition_check: Callable[[], None],
+        independent_verifier: Callable[[ActuatorOutcome], bool],
+        signed_approval: dict[str, Any] | None,
+        trusted_approval_key: Ed25519PublicKey | None,
+        preferred_actuator_id: str | None,
+        t0: float,
+    ) -> CapabilityReceipt:
         def _elapsed_ms() -> float:
             return round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -979,7 +1039,7 @@ class CapabilityRuntime:
                 detail=f"policy_forbidden_action: Contract {contract.capability_id!r} is forbidden_attestation.",
             )
 
-        # 2. Signed approval verification
+        # 2. Signed approval verification + strict payload binding + single-use consumption
         if contract.require_signed_approval:
             try:
                 _verify_signed_approval(
@@ -988,6 +1048,17 @@ class CapabilityRuntime:
                     contract=contract,
                     entity_id=entity_id,
                 )
+                assert signed_approval is not None
+                for field_key in ("addendum_text", "icd10_codes", "cpt_code", "patient_id"):
+                    if field_key in signed_approval and field_key in intent:
+                        if signed_approval[field_key] != intent[field_key]:
+                            raise WrapBlockedError(
+                                f"Intent {field_key!r} does not match clinician-signed approval.",
+                                code="approval_payload_mismatch",
+                            )
+                sig_b64 = str(signed_approval.get("approval_signature_b64") or "")
+                if sig_b64:
+                    self._consume_approval_once(sig_b64, entity_id)
             except WrapBlockedError as exc:
                 return self._build_signed_receipt(
                     status="blocked_policy",
