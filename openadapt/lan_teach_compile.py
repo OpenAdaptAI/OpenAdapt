@@ -292,11 +292,14 @@ class PixelAnchorStep:
     anchor_w: int
     anchor_h: int
     last_xy: list[int]
+    click_offset_x: int = 24
+    click_offset_y: int = 24
     replay_count: int = 0
     self_heal_count: int = 0
 
 
-def _crop_anchor_b64(img: Image.Image, x: int, y: int, half: int = 24) -> tuple[str, int, int]:
+def _crop_anchor_b64(img: Image.Image, x: int, y: int, half: int = 24) -> tuple[str, int, int, int, int]:
+    """Crop anchor patch and return exact click offset inside the crop (accurate even near screen edges!)."""
     import base64
 
     rgb = img.convert("RGB")
@@ -307,11 +310,18 @@ def _crop_anchor_b64(img: Image.Image, x: int, y: int, half: int = 24) -> tuple[
     crop = rgb.crop((x0, y0, x1, y1))
     buf = io.BytesIO()
     crop.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii"), crop.width, crop.height
+    return base64.b64encode(buf.getvalue()).decode("ascii"), crop.width, crop.height, (x - x0), (y - y0)
 
 
-def _match_pixel_anchor(frame: Image.Image, anchor_png_b64: str, min_score: float = 0.95) -> tuple[int, int, float] | None:
-    """Zero-VLM CPU pixel-anchor matcher (normalized cross-correlation via NumPy)."""
+def _match_pixel_anchor(
+    frame: Image.Image,
+    anchor_png_b64: str,
+    *,
+    click_offset_x: int | None = None,
+    click_offset_y: int | None = None,
+    min_score: float = 0.95,
+) -> tuple[int, int, float] | None:
+    """Zero-VLM CPU pixel-anchor matcher that FAILS CLOSED if 2+ look-alike matches exist (e.g. sibling patient rows)."""
     import base64
     import numpy as np
 
@@ -329,37 +339,52 @@ def _match_pixel_anchor(frame: Image.Image, anchor_png_b64: str, min_score: floa
     if t_norm < 1e-6:
         return None
 
-    best_score = -1.0
-    best_xy = (0, 0)
-    stride = 8
-    for y in range(0, fh - th + 1, stride):
-        for x in range(0, fw - tw + 1, stride):
-            patch = f_arr[y : y + th, x : x + tw]
-            p_zero = patch - patch.mean()
-            p_norm = float(np.linalg.norm(p_zero))
-            if p_norm < 1e-6:
-                continue
-            score = float(np.sum(p_zero * t_zero) / (p_norm * t_norm))
-            if score > best_score:
-                best_score = score
-                best_xy = (x, y)
+    # Exact 1px Normalized Cross-Correlation via FFT + integral images (zero stride aliasing)
+    pad_h = 1 << (fh + th - 1).bit_length()
+    pad_w = 1 << (fw + tw - 1).bit_length()
+    f_fft = np.fft.rfft2(f_arr, s=(pad_h, pad_w))
+    t_fft = np.fft.rfft2(t_zero[::-1, ::-1], s=(pad_h, pad_w))
+    corr_full = np.fft.irfft2(f_fft * t_fft, s=(pad_h, pad_w))
+    num = corr_full[th - 1 : fh, tw - 1 : fw]
 
-    bx, by = best_xy
-    for y in range(max(0, by - stride), min(fh - th + 1, by + stride + 1)):
-        for x in range(max(0, bx - stride), min(fw - tw + 1, bx + stride + 1)):
-            patch = f_arr[y : y + th, x : x + tw]
-            p_zero = patch - patch.mean()
-            p_norm = float(np.linalg.norm(p_zero))
-            if p_norm < 1e-6:
-                continue
-            score = float(np.sum(p_zero * t_zero) / (p_norm * t_norm))
-            if score > best_score:
-                best_score = score
-                best_xy = (x, y)
+    f64 = f_arr.astype(np.float64)
+    s1 = np.pad(f64, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    s2 = np.pad(f64 * f64, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    n_pix = float(th * tw)
+    patch_sum = s1[th:, tw:] - s1[:-th, tw:] - s1[th:, :-tw] + s1[:-th, :-tw]
+    patch_sq = s2[th:, tw:] - s2[:-th, tw:] - s2[th:, :-tw] + s2[:-th, :-tw]
+    var = np.maximum(0.0, patch_sq - (patch_sum * patch_sum) / n_pix)
+    p_norm = np.sqrt(var)
 
+    score_map = np.zeros_like(num, dtype=np.float32)
+    valid = p_norm >= 1e-3
+    score_map[valid] = (num[valid] / (p_norm[valid] * t_norm)).astype(np.float32)
+
+    ambiguity_floor = min_score - 0.03
+    ys, xs = np.nonzero(score_map >= ambiguity_floor)
+    if len(ys) == 0:
+        return None
+
+    cand_scores = score_map[ys, xs]
+    order = np.argsort(cand_scores)[::-1]
+    min_sep_x, min_sep_y = max(1, tw // 2), max(1, th // 2)
+    distinct: list[tuple[float, int, int]] = []
+    for idx in order:
+        sc = float(cand_scores[idx])
+        px = int(xs[idx])
+        py = int(ys[idx])
+        if all(abs(px - dx) >= min_sep_x or abs(py - dy) >= min_sep_y for _, dx, dy in distinct):
+            distinct.append((sc, px, py))
+            if len(distinct) >= 2:
+                # Ambiguous: >=2 look-alike controls on screen (e.g., identical "Open" buttons on sibling rows) -> FAIL CLOSED!
+                return None
+
+    best_score, bx, by = distinct[0]
     if best_score < min_score:
         return None
-    return best_xy[0] + tw // 2, best_xy[1] + th // 2, best_score
+    ox = click_offset_x if click_offset_x is not None else (tw // 2)
+    oy = click_offset_y if click_offset_y is not None else (th // 2)
+    return bx + ox, by + oy, best_score
 
 
 class SelfHealingPixelExecutor:
@@ -400,7 +425,13 @@ class SelfHealingPixelExecutor:
         existing = PixelAnchorStep(**raw) if raw else None
 
         if existing is not None:
-            matched = _match_pixel_anchor(frame, existing.anchor_png_b64, min_score=self.min_match_score)
+            matched = _match_pixel_anchor(
+                frame,
+                existing.anchor_png_b64,
+                click_offset_x=existing.click_offset_x,
+                click_offset_y=existing.click_offset_y,
+                min_score=self.min_match_score,
+            )
             if matched is not None:
                 mx, my, score = matched
                 if not bool(post_check(mx, my)):
@@ -429,7 +460,7 @@ class SelfHealingPixelExecutor:
         if not bool(post_check(grounded.x, grounded.y)):
             raise WrapBlockedError("Pixel VLM click+verify failed; anchor NOT saved", code="pixel_step_refuted")
 
-        anchor_b64, aw, ah = _crop_anchor_b64(frame, grounded.x, grounded.y)
+        anchor_b64, aw, ah, ox, oy = _crop_anchor_b64(frame, grounded.x, grounded.y)
         step = PixelAnchorStep(
             workflow_name=workflow_name,
             step_name=step_name,
@@ -438,6 +469,8 @@ class SelfHealingPixelExecutor:
             anchor_w=aw,
             anchor_h=ah,
             last_xy=[grounded.x, grounded.y],
+            click_offset_x=ox,
+            click_offset_y=oy,
             replay_count=(existing.replay_count if existing else 0),
             self_heal_count=((existing.self_heal_count + 1) if existing else 0),
         )

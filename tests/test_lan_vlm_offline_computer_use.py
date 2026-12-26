@@ -157,3 +157,20 @@ def test_captured_day_bundle_marks_unread_domains_not_checked() -> None:
     assert "note" not in enc.unchecked_domains()
     assert enc.note.clinician_confirmed_reviewed is False
     assert bundle.to_dict()["encounters"][0]["labs"]["status"] == "not_checked"
+
+
+def test_opus_findings_confidence_range_and_ambiguous_pixel_lookalikes() -> None:
+    from openadapt.lan_teach_compile import _crop_anchor_b64, _match_pixel_anchor
+
+    # 1. Confidence > 1.0 or NaN MUST be rejected (not clamped to 1.0!)
+    assert _parse_xy_json('{"found": true, "x": 100, "y": 100, "confidence": 30}', 1280, 720).found is False
+    assert _parse_xy_json('{"found": true, "x": 100, "y": 100, "confidence": -0.5}', 1280, 720).found is False
+
+    # 2. Ambiguous sibling buttons (3 identical buttons) MUST fail closed (return None)!
+    img = Image.new("RGB", (400, 320), color=(240, 244, 248))
+    d = ImageDraw.Draw(img)
+    for y in (60, 140, 220):
+        d.rectangle((100, y - 15, 160, y + 15), fill=(22, 163, 74), outline=(15, 23, 42), width=2)
+        d.line((115, y, 145, y), fill=(255, 255, 255), width=3)
+    anchor_b64, _, _, ox, oy = _crop_anchor_b64(img, 130, 220)
+    assert _match_pixel_anchor(img, anchor_b64, click_offset_x=ox, click_offset_y=oy) is None

@@ -24,6 +24,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 import re
 import secrets
 import tempfile
@@ -144,9 +145,13 @@ def _parse_xy_json(raw_text: str, width: int, height: int) -> GroundingOutput:
     try:
         x = int(data["x"])
         y = int(data["y"])
-        conf = max(0.0, min(1.0, float(data.get("confidence", 0.0))))
+        conf = float(data.get("confidence", 0.0))
     except (TypeError, ValueError):
         return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="invalid_coordinate_types")
+
+    # Reject non-finite or out-of-range confidence (never clamp 30 or NaN to 1.0!)
+    if not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
+        return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="invalid_confidence_range")
 
     if not (0 <= x < width and 0 <= y < height):
         return GroundingOutput(found=False, x=None, y=None, confidence=0.0, reasoning="coordinates_out_of_bounds")
@@ -177,17 +182,17 @@ class OllamaLocalVLMBackend:
             'If not visible, return {"found": false, "x": null, "y": null, "confidence": 0.0, "reasoning": "not visible"}. '
             'Otherwise return ONLY JSON: {"found": true, "x": int, "y": int, "confidence": float, "extracted_text": str, "reasoning": str}.'
         )
-        resp = httpx.post(
-            f"{self.base_url}/api/chat",
-            json={
-                "model": self.model,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0},
-                "messages": [{"role": "user", "content": prompt, "images": [image_b64]}],
-            },
-            timeout=self.timeout_s,
-        )
+        with httpx.Client(timeout=self.timeout_s, trust_env=False) as client:
+            resp = client.post(
+                f"{self.base_url}/api/chat",
+                json={
+                    "model": self.model,
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0},
+                    "messages": [{"role": "user", "content": prompt, "images": [image_b64]}],
+                },
+            )
         resp.raise_for_status()
         content = resp.json().get("message", {}).get("content", "")
         return _parse_xy_json(content, width, height)
@@ -209,23 +214,23 @@ class OpenAICompatLocalVLMBackend:
             'If not visible, return {"found": false, "x": null, "y": null, "confidence": 0.0}. '
             'Otherwise return ONLY JSON: {"found": true, "x": int, "y": int, "confidence": float, "extracted_text": str, "reasoning": str}.'
         )
-        resp = httpx.post(
-            f"{self.base_url}/v1/chat/completions",
-            json={
-                "model": self.model,
-                "temperature": 0.0,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
-                        ],
-                    }
-                ],
-            },
-            timeout=self.timeout_s,
-        )
+        with httpx.Client(timeout=self.timeout_s, trust_env=False) as client:
+            resp = client.post(
+                f"{self.base_url}/v1/chat/completions",
+                json={
+                    "model": self.model,
+                    "temperature": 0.0,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+                            ],
+                        }
+                    ],
+                },
+            )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
         return _parse_xy_json(content, width, height)
@@ -388,7 +393,7 @@ def create_lan_vlm_app(
         req_min_conf = max(min_confidence, float(payload.get("min_confidence", min_confidence)))
         frame_digest = hashlib.sha256(full_b64.encode("ascii")).hexdigest()[:16]
 
-        def _infer(*, frame_sha256: str, session_id: str) -> dict[str, Any]:
+        def _infer(*, frame_sha256: str, session_id: str, instr_sha256: str) -> dict[str, Any]:
             out = backend.ground(image_b64=full_b64, width=full_w, height=full_h, instruction=instruction)
             accepted = (
                 out.found
@@ -411,19 +416,21 @@ def create_lan_vlm_app(
                 "egress_policy": "local_lan_only_enforced",
             }
 
+        instr_digest = hashlib.sha256(instruction.encode("utf-8")).hexdigest()[:12]
         wrapped = wrap(
             _infer,
             name="lan_vlm_ground",
-            pinned={"frame_sha256": frame_digest, "session_id": req.session_id},
-            identity_keys=("frame_sha256", "session_id"),
+            pinned={"frame_sha256": frame_digest, "session_id": req.session_id, "instr_sha256": instr_digest},
+            identity_keys=("frame_sha256", "session_id", "instr_sha256"),
             check=lambda out, *a, **kw: bool(out["found"]) and out["x"] is not None and out["y"] is not None,
             checked_how="caller_check",
             ledger=ledger,
+            block_uncertain_retries=False,
             return_receipt=True,
             signing_key=priv_key,
             agent_id="openadapt-lan-vlm-server",
         )
-        res = wrapped(frame_sha256=frame_digest, session_id=req.session_id)
+        res = wrapped(frame_sha256=frame_digest, session_id=req.session_id, instr_sha256=instr_digest)
         response_payload = {
             **res.value,
             "receipt": res.receipt.to_dict(),

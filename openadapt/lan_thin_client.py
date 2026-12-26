@@ -201,9 +201,9 @@ class LANEncryptedGrounder:
             self._http = http_client
         elif tls_sha256_fingerprint and self.server_url.startswith("https://"):
             _verify_tls_sha256_pin(self.server_url, tls_sha256_fingerprint)
-            self._http = httpx.Client(timeout=30.0, verify=False)
+            self._http = httpx.Client(timeout=30.0, verify=False, trust_env=False)
         else:
-            self._http = httpx.Client(timeout=30.0)
+            self._http = httpx.Client(timeout=30.0, trust_env=False)
         self._trusted_pub_key = trusted_server_pub_key
         self._abort_event = abort_event or threading.Event()
         self._cipher: SessionCipher | None = None
@@ -285,11 +285,16 @@ class LANEncryptedGrounder:
             },
             direction="c2s",
         )
-        resp = self._http.post(
-            f"{self.server_url}/v1/lan/ground",
-            json={"session_id": self._cipher.session_id, "envelope": enc_req.to_dict()},
-        )
-        resp.raise_for_status()
+        try:
+            resp = self._http.post(
+                f"{self.server_url}/v1/lan/ground",
+                json={"session_id": self._cipher.session_id, "envelope": enc_req.to_dict()},
+            )
+            resp.raise_for_status()
+        except Exception:
+            # Force next call to resend full frame so client/server baselines never diverge after a lost response
+            self._encoder.reset()
+            raise
         # Advance delta baseline ONLY AFTER server acknowledges frame delivery!
         self._encoder.commit_frame(pending_rgb)
         enc_resp = EncryptedEnvelope.from_dict(resp.json()["envelope"])

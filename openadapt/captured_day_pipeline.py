@@ -189,7 +189,14 @@ class CapturedDayPipeline:
         pname = banner.get_attribute(s.patient_name_attr) or ""
         dob = banner.get_attribute(s.dob_attr) or ""
         vdate = banner.get_attribute("data-visit-date") or service_date
-        note_text = page.locator(s.note).inner_text()
+        note_text = page.locator(s.note).inner_text().strip()
+        if not pid or not eid:
+            raise WrapBlockedError("Blank patient_id or encounter_id on chart banner", code="capture_missing_identity")
+        note_field = (
+            CapturedField(status=CaptureStatus.CAPTURED, content=note_text, clinician_confirmed_reviewed=False)
+            if note_text
+            else CapturedField(status=CaptureStatus.FAILED, error_reason="blank_or_unloaded_note")
+        )
 
         labs_field = CapturedField(status=CaptureStatus.NOT_CHECKED)
         if capture_labs and page.locator(s.labs_panel).count() > 0:
@@ -214,7 +221,7 @@ class CapturedDayPipeline:
             patient_name=pname,
             dob=dob,
             visit_date=vdate,
-            note=CapturedField(status=CaptureStatus.CAPTURED, content=note_text, clinician_confirmed_reviewed=False),
+            note=note_field,
             labs=labs_field,
             imaging=CapturedField(status=CaptureStatus.NOT_CHECKED),
             medications=CapturedField(status=CaptureStatus.NOT_CHECKED),
@@ -293,6 +300,18 @@ class CapturedDayPipeline:
                     code="identity_drift_pre_save",
                 )
 
+        # Include hash of CURRENT on-screen field values so A -> B -> A revert is NOT skipped as a replay!
+        prior_state_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "addendum": page.locator(s.addendum).input_value(),
+                    "icd10": page.locator(s.icd10).input_value(),
+                    "cpt": page.locator(s.cpt).input_value(),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+
         payload_hash = hashlib.sha256(
             json.dumps(
                 {
@@ -300,6 +319,7 @@ class CapturedDayPipeline:
                     "addendum": plan.addendum_text,
                     "icd10": plan.icd10_codes,
                     "cpt": plan.cpt_code,
+                    "prior_state": prior_state_hash,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -405,10 +425,12 @@ class CapturedDayPipeline:
                 payload_sha256=payload_hash,
             )
         except WrapBlockedError as exc:
+            err_code = str(getattr(exc, "code", "") or "")
+            is_uncertain = "uncertain" in err_code.lower() or "ledger" in err_code.lower()
             return EncounterWriteResult(
                 encounter_id=plan.encounter_id,
                 patient_id=plan.patient_id,
-                status="blocked_identity_drift",
+                status="needs_reconciliation" if is_uncertain else "blocked_identity_drift",
                 tiers_written=[],
                 clinician_attestation_preserved=True,
                 ed25519_verified=False,
