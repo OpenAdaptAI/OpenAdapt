@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from openadapt_flow.backends.remote_display import (
     DEFAULT_FRAME_SETTLE_MAX_MEAN_DELTA,

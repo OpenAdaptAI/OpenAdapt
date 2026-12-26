@@ -26,7 +26,6 @@ from openadapt_flow.backends.remote_window_presets import (
 from openadapt_flow.compiler.auto_select_guard import prune_transient_autoselect_checks
 from openadapt_flow.deployment import BackendConfig
 from openadapt_flow.intake.llm_triage import (
-    DEFAULT_OLLAMA_BASE_URL,
     TriagePolicyError,
     TriageProviderConfig,
     detect_prompt_injection_lines,
@@ -38,19 +37,14 @@ from openadapt_flow.ir import (
     ParamSpec,
     Postcondition,
     PostconditionKind,
-    Region,
     Step,
     Workflow,
 )
 from openadapt_flow.runtime.human_yield import (
-    HumanYieldInterrupt,
-    HumanYieldMonitor,
     LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED,
     LLMHF_INJECTED,
     LLMHF_LOWER_IL_INJECTED,
-    ResumeAuthorization,
-    ResumeAuthorizationError,
     VK_CONTROL,
     VK_F12,
     VK_MENU,
@@ -60,6 +54,10 @@ from openadapt_flow.runtime.human_yield import (
     WM_KEYUP,
     WM_LBUTTONDOWN,
     WM_MOUSEMOVE,
+    HumanYieldInterrupt,
+    HumanYieldMonitor,
+    ResumeAuthorization,
+    ResumeAuthorizationError,
     Win32AudioCaptureMonitor,
     Win32LowLevelInputMonitor,
     YieldReason,

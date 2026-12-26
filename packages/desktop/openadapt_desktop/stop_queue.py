@@ -459,13 +459,17 @@ def card_for_resume(state: dict) -> dict[str, Any] | None:
             label="Authorize & resume from checkpoint"
             if not flagged
             else "Acknowledge flagged text & resume",
-            consequence="Re-verify the live window and continue from the last validated checkpoint.",
+            consequence=(
+                "Re-verify the live window and continue from the last validated checkpoint."
+            ),
             action="resume",
         ),
         Choice(
             id="abort_run",
             label="Abort run (keep checkpoint)",
-            consequence="Stop this run without injecting further input; the checkpoint stays on disk.",
+            consequence=(
+                "Stop this run without injecting further input; the checkpoint stays on disk."
+            ),
             action="abort",
         ),
         _LEAVE,
