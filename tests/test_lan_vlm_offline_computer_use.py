@@ -111,3 +111,50 @@ def test_differential_frame_encoder_bandwidth_reduction() -> None:
     assert p2.offset_x == 900 - 16
     assert p2.offset_y == 500 - 16
     assert p2.encoded_bytes < p2.full_frame_bytes
+
+
+def test_webcrypto_browser_lan_phi_scrub_and_tls_generation(tmp_path) -> None:
+    import base64
+    import json
+    import os
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from openadapt.lan_vlm_server import _derive_webcrypto_key, generate_self_signed_lan_tls
+    from openadapt.wrap_sdk import verify_wrap_receipt
+
+    # 1. Verify auto-TLS self-signed cert generation & SHA-256 fingerprint
+    cert_path, key_path, fp = generate_self_signed_lan_tls("127.0.0.1", tmp_path)
+    assert cert_path.exists() and key_path.exists()
+    assert len(fp) == 64
+
+    # 2. Verify WebCrypto-compatible AES-256-GCM browser -> LAN appliance PHI scrubbing
+    app, pairing_code, server_key = create_lan_vlm_app(backend=DeterministicTestVLMBackend())
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    aad = "openadapt.webcrypto_scrub/v1"
+    key = _derive_webcrypto_key(pairing_code, salt)
+    raw_note = "Patient: SYNTHETIC, MARCUS CHEN\nMRN: MRN-8841209\nDOB: 04/18/1958\nHFrEF LVEF 28%."
+    ct = AESGCM(key).encrypt(nonce, json.dumps({"text": raw_note}).encode("utf-8"), aad.encode("utf-8"))
+
+    with TestClient(app, base_url="http://127.0.0.1:8443") as client:
+        resp = client.post(
+            "/v1/lan/scrub-browser",
+            json={
+                "salt_b64": base64.b64encode(salt).decode("ascii"),
+                "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(ct).decode("ascii"),
+                "aad": aad,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        dec_bytes = AESGCM(key).decrypt(
+            base64.b64decode(body["nonce_b64"]),
+            base64.b64decode(body["ciphertext_b64"]),
+            aad.encode("utf-8"),
+        )
+        dec = json.loads(dec_bytes.decode("utf-8"))
+        assert "MARCUS CHEN" not in dec["scrubbed_text"]
+        assert "MRN-8841209" not in dec["scrubbed_text"]
+        assert "HFrEF LVEF 28%" in dec["scrubbed_text"]
+        assert dec["cloud_bytes_sent"] == 0
+        assert verify_wrap_receipt(dec["receipt"], trusted_keys=[server_key.public_key()]) is True
