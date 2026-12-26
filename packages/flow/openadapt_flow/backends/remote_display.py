@@ -589,18 +589,31 @@ def points_within_hover_jitter(
     observed: tuple[int, int],
     *,
     max_jitter_px: int = DEFAULT_HOVER_JITTER_TOLERANCE_PX,
+    target_box: Optional[tuple[int, int, int, int]] = None,
 ) -> bool:
     """Return True when ``observed`` is within ``max_jitter_px`` of ``expected``.
 
     Uses Chebyshev distance (max of ``|dx|``, ``|dy|``) so a 1 to 2 px
     sub-pixel or hover-highlight shift under H.264/AVC444 compression is
     tolerated while real layout drift or occlusion still fails strictly.
+    When ``target_box`` ``(x, y, w, h)`` is supplied, ``observed`` must also
+    lie inside the target's own bounding box so jitter can never drift onto an
+    adjacent control.
     """
     if max_jitter_px < 0:
         raise ValueError("max_jitter_px must be non-negative")
-    dx = abs(int(expected[0]) - int(observed[0]))
-    dy = abs(int(expected[1]) - int(observed[1]))
-    return max(dx, dy) <= int(max_jitter_px)
+    ox, oy = int(observed[0]), int(observed[1])
+    dx = abs(int(expected[0]) - ox)
+    dy = abs(int(expected[1]) - oy)
+    if max(dx, dy) > int(max_jitter_px):
+        return False
+    if target_box is not None:
+        bx, by, bw, bh = target_box
+        if bw <= 0 or bh <= 0:
+            return False
+        if not (bx <= ox < bx + bw and by <= oy < by + bh):
+            return False
+    return True
 
 
 def _clean_marker(marker: Optional[str], *, name: str) -> Optional[str]:
@@ -864,9 +877,11 @@ class RemoteDisplayBackend:
         session_identity_observer: Optional[Callable[[], Optional[str]]] = None,
         remote_frame_contract: Optional["RemoteFrameContract"] = None,
         hover_jitter_tolerance_px: int = 0,
+        yield_monitor: Optional[Any] = None,
     ) -> None:
         self._client = client if client is not None else _default_window_client()
         self._remote_frame_contract = remote_frame_contract
+        self._yield_monitor = yield_monitor
         self._hover_jitter_tolerance_px = int(hover_jitter_tolerance_px)
         if not (0 <= self._hover_jitter_tolerance_px <= 4):
             raise ValueError("hover_jitter_tolerance_px must be between 0 and 4")
@@ -1148,6 +1163,8 @@ class RemoteDisplayBackend:
         and refuses before its first input edge if the frame changed.
         """
         with self._input_lock:
+            if self._yield_monitor is not None:
+                self._yield_monitor.check_or_raise()
             if self._require_input_trust and not self._client.input_trusted():
                 raise RemoteDisplayError(
                     "process is not trusted to inject OS input; refusing to "
@@ -1871,6 +1888,8 @@ class RemoteDisplayBackend:
         a no-op look like a completed click/keystroke — the silent wrong action
         this project refuses. So refuse to act at all when untrusted.
         """
+        if self._yield_monitor is not None:
+            self._yield_monitor.check_or_raise()
         if self._require_input_trust and not self._client.input_trusted():
             raise RemoteDisplayError(
                 "process is not trusted to inject OS input, so input would be "

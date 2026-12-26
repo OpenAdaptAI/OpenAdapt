@@ -36,7 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover
 def _normalize_kind(kind: Optional[str]) -> str:
     """Canonicalize a backend ``kind`` token (lower-cased, aliases folded)."""
     k = (kind or "web").strip().lower()
-    if k in ("remote-display", "remote_display", "citrix"):
+    if k in ("remote-display", "remote_display", "citrix", "windows_app", "windows-app", "mstsc", "host_window", "host-window"):
         # Convenience aliases: the remote-display client-window path is the
         # local variant of the `rdp` (pixel-only remote desktop) family.
         return "rdp"
@@ -169,11 +169,16 @@ def build_backend(
         )
 
     if kind == "rdp":
+        raw_kind = (cfg.kind or "").strip().lower().replace("-", "_")
+        inferred_preset = getattr(cfg, "rdp_preset", None)
+        if inferred_preset is None and raw_kind in ("windows_app", "mstsc"):
+            inferred_preset = raw_kind
         return _build_rdp_backend(
             cfg,
             rdp_transport=rdp_transport,
             window_client=window_client,
-            citrix=(cfg.kind or "").strip().lower() == "citrix",
+            citrix=raw_kind == "citrix",
+            preset=inferred_preset,
             connect=rdp_connect,
         )
 
@@ -189,6 +194,7 @@ def _build_rdp_backend(
     rdp_transport: Optional["RDPTransport"],
     window_client: Optional["WindowClient"],
     citrix: bool = False,
+    preset: Optional[str] = None,
     connect: bool = True,
 ) -> "Backend":
     """Build the ``rdp`` backend: network RDP (FreeRDP) or local client window.
@@ -215,6 +221,36 @@ def _build_rdp_backend(
             "backend.kind 'citrix' drives a local Citrix Workspace window and "
             "does not accept backend.rdp_host or an RDP transport; use "
             "backend.kind 'rdp' for a network RDP session"
+        )
+
+    if preset:
+        if has_host or rdp_transport is not None:
+            raise ValueError(
+                f"backend preset {preset!r} drives a local host window and "
+                "does not accept backend.rdp_host or an RDP transport"
+            )
+        from openadapt_flow.backends.remote_window_presets import (
+            HostWindowRemoteBackend,
+        )
+
+        return HostWindowRemoteBackend(
+            window_client,
+            preset=preset,
+            owner_substr=cfg.rdp_window or None,
+            window_title=cfg.rdp_window_title,
+            hover_jitter_tolerance_px=getattr(
+                cfg, "rdp_hover_jitter_tolerance_px", None
+            ),
+            frame_settle_max_wait_s=getattr(
+                cfg, "rdp_frame_settle_max_wait_s", None
+            ),
+            max_frame_age_s=cfg.rdp_max_frame_age_s,
+            readiness_probe=readiness_probe,
+            application_marker=cfg.rdp_application_marker,
+            application_version_marker=cfg.rdp_application_version_marker,
+            environment_marker=cfg.rdp_environment_marker,
+            session_marker=cfg.rdp_session_marker,
+            remote_frame_contract=cfg.remote_frame_contract,
         )
 
     if citrix:
@@ -274,6 +310,10 @@ def _build_rdp_backend(
         kwargs["environment_marker"] = cfg.rdp_environment_marker
         kwargs["session_marker"] = cfg.rdp_session_marker
         kwargs["remote_frame_contract"] = cfg.remote_frame_contract
+        if getattr(cfg, "rdp_hover_jitter_tolerance_px", None) is not None:
+            kwargs["hover_jitter_tolerance_px"] = int(
+                cfg.rdp_hover_jitter_tolerance_px
+            )
         return RemoteDisplayBackend(window_client, **kwargs)
 
     raise ValueError(

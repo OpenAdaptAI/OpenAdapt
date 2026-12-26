@@ -393,3 +393,52 @@ def wait_settled(
             result.required_frames,
         )
     return result.png
+
+
+def resolve_postcondition_region(
+    region: tuple[int, int, int, int],
+    *,
+    resolved_box: Optional[tuple[int, int, int, int]],
+    frame_size: tuple[int, int],
+    anchor_relative: bool = False,
+) -> tuple[int, int, int, int]:
+    """Resolve a postcondition region against a live frame size.
+
+    When ``anchor_relative`` is False, validates ``region`` against
+    ``frame_size``. When ``anchor_relative`` is True, interprets ``region``
+    ``(dx, dy, w, h)`` as an offset from the resolved target's top-left
+    ``(resolved_box[0], resolved_box[1])`` so layout reflow (such as switching
+    a remote desktop from 1280x720 to 1440x900) evaluates the control's actual
+    neighborhood instead of stale absolute coordinates.
+
+    Raises ``ValueError("layout_changed: ...")`` when ``anchor_relative`` is
+    True but no resolved target box is available or the shifted region falls
+    outside the live frame.
+    """
+    fw, fh = int(frame_size[0]), int(frame_size[1])
+    rx, ry, rw, rh = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+    if rw <= 0 or rh <= 0:
+        raise ValueError("postcondition region width and height must be positive")
+    if not anchor_relative:
+        if rx < 0 or ry < 0 or rx + rw > fw or ry + rh > fh:
+            raise ValueError(
+                f"layout_changed: absolute postcondition region {(rx, ry, rw, rh)} "
+                f"exceeds live frame {(fw, fh)}"
+            )
+        return (rx, ry, rw, rh)
+    if resolved_box is None:
+        raise ValueError(
+            "layout_changed: anchor_relative postcondition requires a resolved "
+            "target bounding box"
+        )
+    ax, ay, aw, ah = resolved_box
+    if aw <= 0 or ah <= 0:
+        raise ValueError("layout_changed: resolved target bounding box is empty")
+    tx = int(ax) + rx
+    ty = int(ay) + ry
+    if tx < 0 or ty < 0 or tx + rw > fw or ty + rh > fh:
+        raise ValueError(
+            f"layout_changed: anchor-relative postcondition region {(tx, ty, rw, rh)} "
+            f"falls outside live frame {(fw, fh)}"
+        )
+    return (tx, ty, rw, rh)

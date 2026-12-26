@@ -37,6 +37,8 @@ _TARGET_FIELDS = {
     "rdp_window",
     "rdp_window_title",
     "rdp_readiness_text",
+    "rdp_preset",
+    "session_id",
 }
 
 _FIELDS_BY_BACKEND: dict[str, set[str]] = {
@@ -53,11 +55,15 @@ _FIELDS_BY_BACKEND: dict[str, set[str]] = {
         "rdp_window",
         "rdp_window_title",
         "rdp_readiness_text",
+        "rdp_preset",
+        "session_id",
     },
     "citrix": {
         "rdp_window",
         "rdp_window_title",
         "rdp_readiness_text",
+        "rdp_preset",
+        "session_id",
     },
 }
 
@@ -85,6 +91,8 @@ class ExecutionTarget(BaseModel):
     rdp_window: str | None = None
     rdp_window_title: str | None = None
     rdp_readiness_text: str | None = None
+    rdp_preset: str | None = None
+    session_id: str | None = None
 
     @field_validator(
         "url",
@@ -99,6 +107,8 @@ class ExecutionTarget(BaseModel):
         "rdp_window",
         "rdp_window_title",
         "rdp_readiness_text",
+        "rdp_preset",
+        "session_id",
         mode="before",
     )
     @classmethod

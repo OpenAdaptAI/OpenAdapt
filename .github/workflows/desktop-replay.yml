@@ -72,6 +72,7 @@ on:
       - packages/flow/tests/test_native_value_deployment.py
       - packages/flow/tests/test_structural_value_completeness.py
       - packages/flow/tests/test_desktop_readback.py
+      - packages/flow/tests/test_host_window_rdp_yield.py
       - packages/flow/tests/test_binary_file_descriptors.py
       - packages/flow/tests/_binary_descriptor_contract.py
       - packages/flow/benchmark/rdp_pool/**
@@ -173,6 +174,11 @@ jobs:
           assert proof["rows_before"] == proof["rows_after"]
           print(json.dumps({"native_lease_cases": len(expected), "skipped": 0, "rows_unchanged": True}))
           PYTHON
+      - name: Host-window RDP presets, human-yield hooks, and session isolation
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          pytest -v -rs -p no:cacheprovider tests/test_host_window_rdp_yield.py tests/test_win32_window_client.py
       - name: Exact editable values and bounded runtime TYPE retry
         timeout-minutes: 6
         env:
