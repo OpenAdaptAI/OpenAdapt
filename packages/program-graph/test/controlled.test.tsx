@@ -131,8 +131,8 @@ describe("numbering", () => {
     expect(screen.getByRole("button", { name: /^loop: / }).textContent).toContain("LOOP");
     const firstTitle = referralFoldTitle("section:fields-step_000");
     const saveTitle = referralFoldTitle("section:save-step_039");
-    expect(screen.getByRole("button", { name: (name) => name.startsWith(`Steps 01–06, 6 steps: ${firstTitle}.`) })).toBeTruthy();
-    const save = screen.getByRole("button", { name: (name) => name.startsWith(`Steps 28–29, 2 steps: ${saveTitle}.`) });
+    expect(screen.getByRole("button", { name: (name) => name.startsWith(`Steps 01–06, 6 steps · 3 fields: ${firstTitle}.`) })).toBeTruthy();
+    const save = screen.getByRole("button", { name: (name) => name.startsWith(`Steps 28–29, 2 steps · reads the record back: ${saveTitle}.`) });
     expect(save.getAttribute("data-run")).toBe("halted");
     fireEvent.click(screen.getByRole("tab", { name: "Stop rules" }));
     expect(screen.getByText(/this run stopped at step 28/)).toBeTruthy();
