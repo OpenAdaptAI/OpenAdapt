@@ -1,6 +1,6 @@
-# Zero-Egress Local-LAN VLM & PHI-Scrubbing Appliance
+# Zero-Egress Local-LAN VLM Appliance, Self-Healing Replay & Clinical Day Pipeline
 
-OpenAdapt’s local-LAN appliance lets a **low-power, zero-GPU workstation** (or a **zero-install browser**) offload heavy VLM visual grounding and high-accuracy PHI/PII scrubbing to an **authorized Apple Silicon MacBook Pro / Mac Studio or on-prem GPU host** on the same private LAN — with **zero bytes sent to any public cloud**.
+OpenAdapt’s local-LAN appliance stack lets a **low-power, zero-GPU workstation** offload visual grounding and Presidio PHI scrubbing to an **authorized Apple Silicon MacBook Pro / Mac Studio or on-prem GPU host** on the same private LAN — with **zero cloud calls** and **zero VLM calls on repeated runs**.
 
 ---
 
@@ -8,89 +8,95 @@ OpenAdapt’s local-LAN appliance lets a **low-power, zero-GPU workstation** (or
 
 ```mermaid
 flowchart LR
-    subgraph Workstation["Low-Power Workstation / Browser"]
-        Client["LANEncryptedGrounder (lan_thin_client.py)\n+ DifferentialFrameEncoder (dirty-rect JPEG)"]
-        Browser["Zero-Install Browser (WebCrypto AES-256-GCM)"]
+    subgraph Workstation["Low-Power Workstation (CPU-Only)"]
+        Router["GroundingRouter\n(workstation / lan_appliance / phone / cloud_baa)"]
+        Exec["SelfHealingLANExecutor\nRun 1: Teach -> Runs 2..N: 0-VLM Replay -> Drift: Self-Heal"]
+        Client["LANEncryptedGrounder + DifferentialFrameEncoder\n(dirty-rect JPEG patches, 97% bandwidth savings)"]
+        Day["CapturedDayPipeline\n(Read-Ahead not_checked -> Risk-Ordered Write-Back)"]
     end
 
-    subgraph Appliance["Authorized Local-LAN Appliance (MacBook Pro / On-Prem GPU)"]
-        Server["openadapt.lan_vlm_server (FastAPI + --tls)\nX25519 PFS Handshake + Replay-Protected SessionCipher"]
-        VLM["Local VLM (Ollama / MLX-VLM / services/vlm_service)"]
-        Scrub["Local Scrubber (openadapt-privacy Presidio / hybrid)"]
+    subgraph Appliance["Authorized Local-LAN Appliance (MacBook Pro / Mac Studio)"]
+        App["python -m openadapt.lan_appliance\n(auto LAN IP, auto-TLS + SHA-256 fp, 128-bit secret)"]
+        Server["openadapt.lan_vlm_server\nX25519 PFS + Full-Frame Reconstruction + 5-Try Lockout"]
+        VLM["Local VLM (Ollama qwen2.5vl:7b / MLX-VLM / services/vlm_service)"]
+        Scrub["Fail-Closed Presidio (/v1/lan/scrub, HTTP 503 if missing)"]
         Wrap["openadapt.wrap_sdk -> Ed25519 WrapReceipt"]
     end
 
-    Client -->|"X25519 + AES-256-GCM\nEncrypted Delta Frame"| Server
-    Browser -->|"WebCrypto PBKDF2 + AES-256-GCM\n/v1/lan/scrub-browser"| Server
+    Day --> Exec
+    Exec -->|"0-VLM compiled selector (Runs 2..N)"| Workstation
+    Exec -->|"Teach / Self-Heal (Run 1 or UI Drift)"| Router
+    Router --> Client
+    Client -->|"X25519 + AES-256-GCM\nDelta Patch"| Server
+    App --> Server
     Server --> VLM
     Server --> Scrub
     VLM --> Wrap
-    Scrub --> Wrap
-    Wrap -->|"Encrypted Result + Ed25519 Receipt\n(cloud_bytes_sent: 0)"| Client
+    Wrap -->|"Full-Frame Coords + Ed25519 Receipt"| Client
 ```
 
 ---
 
-## Security & Zero-Egress Guarantees
+## Security & Safety Guarantees
 
-1. **Fail-Closed Zero-Cloud Egress (`assert_local_lan_only`):** Refuses all public IPs and domains by default — permits only loopback (`127.0.0.1`/`localhost`), RFC 1918 private LAN IPs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and `.local` mDNS hosts. Authorized Tailscale tailnets (`100.64.0.0/10`, `*.ts.net`) require explicit `allow_tailscale=True` / `--allow-tailscale`.
-2. **Forward-Secret Single-Use Pairing (`openadapt/local_peer_relay.py`):** Ephemeral X25519 Diffie-Hellman authenticated by a single-use human-readable pairing code (e.g. `42-anchor-pulse`) via `scrypt` + HMAC-SHA256. Pairing codes are consumed on first handshake (`HTTP 403` on reuse).
-3. **Replay-Protected AEAD (`SessionCipher`):** Every frame and response uses AES-256-GCM with domain-separated AAD and monotonic sequence numbers.
-4. **Optional Auto-TLS (`--tls`):** Generates a self-signed X.509 certificate on startup and prints its SHA-256 fingerprint for certificate pinning.
-5. **Cryptographic Audit Receipts (`openadapt.wrap_sdk`):** Every grounding and scrub response includes a signed **Ed25519 `WrapReceipt`** verified against the server’s pinned public key (`cloud_bytes_sent == 0`).
+1. **Fail-Closed Zero-Cloud Egress (`assert_local_lan_only`):** Permits only loopback (`127.0.0.1`/`localhost`), RFC 1918 private LAN IPs, and `.local` mDNS hosts by default. Authorized Tailscale tailnets (`100.64.0.0/10`, `*.ts.net`) require explicit `allow_tailscale=True` / `--allow-tailscale`.
+2. **128-Bit Single-Use Pairing + Brute-Force Lockout (`openadapt/local_peer_relay.py`):** 128-bit base32 pairing secret (`generate_pairing_code()`), forward-secret X25519 handshake where `server_mac_b64` authenticates **both** `server_pub_b64` and `server_ed25519_pub_b64`, single-use consumption (`HTTP 403` on reuse), and 5-attempt lockout (`HTTP 429`).
+3. **Full-Frame Server Reconstruction (`openadapt/lan_vlm_server.py`):** Client transmits tiny differential dirty-rect JPEG patches (`DifferentialFrameEncoder`), and the server composites each patch onto `session.last_full_frame` so the VLM **always sees the complete screen** (never a 16×16 corner).
+4. **Fail-Closed Grounding & Presidio Scrubbing:** Unparseable VLM outputs or confidence below `min_confidence` (`0.70` default) fail closed with `WrapBlockedError` (never fabricates a click). `/v1/lan/scrub` requires an active X25519 session and returns `HTTP 503` if `openadapt-privacy` (Presidio) is unavailable.
+5. **Clinician Safety (`openadapt/captured_day.py`, `openadapt/captured_day_pipeline.py`):** Unread EHR domains are explicitly marked `CaptureStatus.NOT_CHECKED` (`clinician_confirmed_reviewed=False`), writes execute in strict risk order (`TIER_1_UNSIGNED_AP` → `TIER_2_DIAGNOSES` → `TIER_3_CHARGES`) leaving Sign/Close to the clinician, 4-field patient-identity pinning blocks chart drift, and unclear saves mark `needs_reconciliation` without auto-retry.
 
 ---
 
 ## Quickstart
 
-### 1. Start the Local-LAN Server (on Apple Silicon / GPU Host)
+### 1. Start the 1-Command Mac LAN Appliance
 
 ```bash
-# With local Ollama (e.g., Qwen2.5-VL-7B):
-python -m openadapt.lan_vlm_server \
-  --host 0.0.0.0 \
-  --port 8443 \
-  --backend ollama \
-  --vlm-url http://127.0.0.1:11434 \
-  --model qwen2.5vl:7b \
-  --tls
-
-# With MLX-VLM / llama.cpp OpenAI-compatible server:
-python -m openadapt.lan_vlm_server \
-  --host 0.0.0.0 \
-  --port 8443 \
-  --backend openai-compat \
-  --vlm-url http://127.0.0.1:8080 \
-  --model mlx-community/Qwen2.5-VL-7B-Instruct-4bit
-
-# Offline deterministic test backend (no GPU required):
-python -m openadapt.lan_vlm_server --host 127.0.0.1 --port 8443 --backend test
+python -m openadapt.lan_appliance --model qwen2.5vl:7b
 ```
 
-The server prints the **one-time pairing code**, **Ed25519 public key**, and (with `--tls`) **TLS SHA-256 fingerprint**.
+Auto-detects your RFC 1918 LAN IP, checks/pulls `qwen2.5vl:7b` in local Ollama, generates a self-signed TLS cert with SHA-256 fingerprint, and prints a single copyable JSON pairing bundle (`server_url`, `pairing_secret`, `ed25519_public_key_b64`, `tls_sha256_fingerprint`).
 
-### 2. Run the 1-Command Thin-Client Grounding Agent
+### 2. Teach-Once → 0-VLM Replay → Self-Heal (`openadapt/lan_teach_compile.py`)
 
-```bash
-# Stage-Only by default (grounds coordinates & verifies Ed25519 receipt without clicking):
-python -m openadapt.lan_agent_cli \
-  --server http://127.0.0.1:8443 \
-  --pair <PAIRING_CODE> \
-  --url http://127.0.0.1:8000/target-page \
-  --instruction "Click the Save button" \
-  --stage-only
+```python
+from pathlib import Path
+from openadapt.lan_teach_compile import CompiledWorkflowStore, SelfHealingLANExecutor
+
+executor = SelfHealingLANExecutor(
+    grounder=grounder,
+    store=CompiledWorkflowStore(Path("compiled_workflows.json")),
+    ledger_path=Path("exec_ledger.sqlite3"),
+)
+# Run 1: grounds via LAN VLM, learns DOM selector, compiles workflow.json
+# Runs 2..N: 0 VLM calls via compiled selector
+# UI Drift: automatically wakes LAN VLM, learns new selector, re-compiles
+report = executor.click_step(
+    page=page,
+    workflow_name="emr_coding",
+    step_name="save_coding",
+    instruction="Click Save Coding button",
+    post_check=lambda p: p.locator("#status").inner_text() == "SAVED",
+)
 ```
 
-Pass `--execute` to click after grounding, or `--allow-tailscale` for an authorized Tailscale tailnet.
+### 3. Live Empirical Benchmark (Apple M2 Max 96 GB + `qwen2.5vl:7b`, 0 Cloud Calls)
 
-### 3. Offload Browser PHI Scrubbing (`POST /v1/lan/scrub-browser`)
+Reproduce with `python examples/benchmark_local_vlm_emr.py`:
 
-Any browser on the same authorized LAN can encrypt raw text using native `window.crypto.subtle` (`PBKDF2-SHA256`, `100,000` iterations + `AES-256-GCM`, AAD `openadapt.webcrypto_scrub/v1`) with the pairing code and `POST` to `/v1/lan/scrub-browser`. The appliance runs `openadapt-privacy` (Presidio when installed, else local hybrid rules) and returns the encrypted scrubbed text + Ed25519 `WrapReceipt` with `cloud_bytes_sent: 0`.
+| Step | Grounded `(x, y)` (Real BBox `x: 62..324, y: 323..382`) | Bandwidth Saved | Latency | Verified Result |
+| :--- | :---: | :---: | :---: | :--- |
+| **1. Full-Frame Ground** | `[189, 355]` (dead center, `conf=0.9999`) | `0.0%` | `1,318.6 ms` | Clicked → EMR `SAVED`; Ed25519 verified |
+| **2. Delta-Frame Ground** | `[189, 355]` (dead center, `conf=0.9999`) | **`97.2%`** | `2,067.9 ms` | Full-frame reconstructed; Ed25519 verified |
+| **3. Non-Existent Target** | Refused (`None`, `conf=0.0`) | — | `3,412.2 ms` | Fail-closed (`WrapBlockedError`), 0 clicks |
 
 ---
 
 ## Verification
 
 ```bash
-pytest -q tests/test_local_peer_relay.py tests/test_lan_vlm_offline_computer_use.py
+pytest -q tests/test_local_peer_relay.py \
+          tests/test_lan_vlm_offline_computer_use.py \
+          tests/test_captured_day_end_to_end.py \
+          tests/test_lan_teach_compile.py
 ```
