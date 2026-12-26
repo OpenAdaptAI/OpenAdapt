@@ -13,11 +13,15 @@ Fixes all security & grounding issues:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import os
+import socket
+import ssl
 import threading
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -90,39 +94,44 @@ class DifferentialFrameEncoder:
     def reset(self) -> None:
         self._prev_rgb = None
 
-    def encode(self, image: Image.Image) -> EncodedFramePacket:
+    def encode(self, image: Image.Image) -> tuple[EncodedFramePacket, Image.Image]:
+        """Encode frame WITHOUT advancing baseline — call ``commit_frame()`` ONLY after server acks!"""
         rgb = image.convert("RGB")
         full_bytes = _encode_jpeg(rgb, quality=self.jpeg_quality)
 
         if self._prev_rgb is None or self._prev_rgb.size != rgb.size:
-            self._prev_rgb = rgb.copy()
-            return EncodedFramePacket(
-                image_b64=base64.b64encode(full_bytes).decode("ascii"),
-                width=rgb.width,
-                height=rgb.height,
-                is_delta=False,
-                offset_x=0,
-                offset_y=0,
-                encoded_bytes=len(full_bytes),
-                full_frame_bytes=len(full_bytes),
+            return (
+                EncodedFramePacket(
+                    image_b64=base64.b64encode(full_bytes).decode("ascii"),
+                    width=rgb.width,
+                    height=rgb.height,
+                    is_delta=False,
+                    offset_x=0,
+                    offset_y=0,
+                    encoded_bytes=len(full_bytes),
+                    full_frame_bytes=len(full_bytes),
+                ),
+                rgb.copy(),
             )
 
         diff = ImageChops.difference(self._prev_rgb, rgb)
         bbox = diff.getbbox()
-        self._prev_rgb = rgb.copy()
 
         if bbox is None:
             crop = rgb.crop((0, 0, min(16, rgb.width), min(16, rgb.height)))
             crop_bytes = _encode_jpeg(crop, quality=self.jpeg_quality)
-            return EncodedFramePacket(
-                image_b64=base64.b64encode(crop_bytes).decode("ascii"),
-                width=crop.width,
-                height=crop.height,
-                is_delta=True,
-                offset_x=0,
-                offset_y=0,
-                encoded_bytes=len(crop_bytes),
-                full_frame_bytes=len(full_bytes),
+            return (
+                EncodedFramePacket(
+                    image_b64=base64.b64encode(crop_bytes).decode("ascii"),
+                    width=crop.width,
+                    height=crop.height,
+                    is_delta=True,
+                    offset_x=0,
+                    offset_y=0,
+                    encoded_bytes=len(crop_bytes),
+                    full_frame_bytes=len(full_bytes),
+                ),
+                rgb.copy(),
             )
 
         x0 = max(0, bbox[0] - self.padding_px)
@@ -132,15 +141,41 @@ class DifferentialFrameEncoder:
         crop = rgb.crop((x0, y0, x1, y1))
         crop_bytes = _encode_jpeg(crop, quality=self.jpeg_quality)
 
-        return EncodedFramePacket(
-            image_b64=base64.b64encode(crop_bytes).decode("ascii"),
-            width=crop.width,
-            height=crop.height,
-            is_delta=True,
-            offset_x=x0,
-            offset_y=y0,
-            encoded_bytes=len(crop_bytes),
-            full_frame_bytes=len(full_bytes),
+        return (
+            EncodedFramePacket(
+                image_b64=base64.b64encode(crop_bytes).decode("ascii"),
+                width=crop.width,
+                height=crop.height,
+                is_delta=True,
+                offset_x=x0,
+                offset_y=y0,
+                encoded_bytes=len(crop_bytes),
+                full_frame_bytes=len(full_bytes),
+            ),
+            rgb.copy(),
+        )
+
+    def commit_frame(self, committed_rgb: Image.Image) -> None:
+        """Advance baseline ONLY after the server has acknowledged receipt of the frame."""
+        self._prev_rgb = committed_rgb
+
+
+def _verify_tls_sha256_pin(server_url: str, expected_sha256_hex: str) -> None:
+    """Verify a self-signed LAN TLS server's exact SHA-256 certificate fingerprint."""
+    parsed = urlparse(server_url)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
+            der = tls_sock.getpeercert(binary_form=True)
+    actual = hashlib.sha256(der).hexdigest().lower()
+    if actual != expected_sha256_hex.strip().lower():
+        raise WrapBlockedError(
+            f"LAN TLS certificate fingerprint mismatch: expected {expected_sha256_hex}, got {actual}",
+            code="tls_pin_mismatch",
         )
 
 
@@ -156,16 +191,27 @@ class LANEncryptedGrounder:
         abort_event: threading.Event | None = None,
         allow_tailscale: bool = False,
         min_confidence: float = 0.70,
+        tls_sha256_fingerprint: str | None = None,
     ) -> None:
         assert_local_lan_only(server_url, allow_tailscale=allow_tailscale)
         self.server_url = server_url.rstrip("/")
         self._allow_tailscale = allow_tailscale
         self._min_confidence = min_confidence
-        self._http = http_client or httpx.Client(timeout=30.0)
+        if http_client is not None:
+            self._http = http_client
+        elif tls_sha256_fingerprint and self.server_url.startswith("https://"):
+            _verify_tls_sha256_pin(self.server_url, tls_sha256_fingerprint)
+            self._http = httpx.Client(timeout=30.0, verify=False)
+        else:
+            self._http = httpx.Client(timeout=30.0)
         self._trusted_pub_key = trusted_server_pub_key
         self._abort_event = abort_event or threading.Event()
         self._cipher: SessionCipher | None = None
         self._encoder = DifferentialFrameEncoder()
+
+    @property
+    def is_aborted(self) -> bool:
+        return self._abort_event.is_set()
 
     def abort(self) -> None:
         """Instant human-takeover kill switch."""
@@ -224,7 +270,7 @@ class LANEncryptedGrounder:
         assert_local_lan_only(self.server_url, allow_tailscale=self._allow_tailscale)
         if not use_delta:
             self._encoder.reset()
-        packet = self._encoder.encode(image)
+        packet, pending_rgb = self._encoder.encode(image)
 
         enc_req = self._cipher.encrypt(
             {
@@ -244,6 +290,8 @@ class LANEncryptedGrounder:
             json={"session_id": self._cipher.session_id, "envelope": enc_req.to_dict()},
         )
         resp.raise_for_status()
+        # Advance delta baseline ONLY AFTER server acknowledges frame delivery!
+        self._encoder.commit_frame(pending_rgb)
         enc_resp = EncryptedEnvelope.from_dict(resp.json()["envelope"])
         dec = self._cipher.decrypt(enc_resp, expected_direction="s2c")
 

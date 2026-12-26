@@ -137,6 +137,10 @@ class SelfHealingLANExecutor:
         ``dry_run=True`` to inspect the proposed target without clicking.
         """
         t0 = time.perf_counter()
+        # CRITICAL: Check emergency abort switch BEFORE compiled replay or VLM grounding!
+        if self.grounder.is_aborted:
+            raise WrapBlockedError("Human takeover / abort switch active", code="human_takeover_abort")
+
         compiled = self.store.get(workflow_name, step_name)
 
         # Path A: Fast 0-VLM Deterministic Replay
@@ -145,6 +149,15 @@ class SelfHealingLANExecutor:
             if loc.count() == 1 and loc.is_visible():
                 live_text = (loc.inner_text() or "").strip()
                 if not compiled.expected_text or live_text == compiled.expected_text:
+                    if dry_run:
+                        return ExecutionStepReport(
+                            mode="dry_run_replay_proposal",
+                            selector_used=compiled.selector,
+                            vlm_called=False,
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                            ed25519_verified=True,
+                            receipt_outcome="proposed_only",
+                        )
                     def _replay_click(*, step_key: str) -> dict[str, Any]:
                         loc.click()
                         return {"step_key": step_key, "selector": compiled.selector, "vlm_called": False}

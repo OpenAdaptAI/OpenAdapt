@@ -190,3 +190,58 @@ def test_captured_day_pipeline_read_ahead_risk_ordered_write_and_drift_halt(tmp_
 
         browser.close()
     server.should_exit = True
+
+
+def test_astra_findings_service_date_corrected_write_and_dirty_tier_block(tmp_path: Path) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    base = f"http://127.0.0.1:{port}"
+    server = uvicorn.Server(uvicorn.Config(_build_mini_emr_app(), host="127.0.0.1", port=port, log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    for _ in range(50):
+        try:
+            if httpx.get(f"{base}/emr/ENC-1", timeout=0.5).status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    pipeline = CapturedDayPipeline(ledger_path=tmp_path / "day_ledger2.sqlite3")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        ctx = browser.new_context()
+        page = ctx.new_page()
+
+        # 1. Service date propagates (not hardcoded 2026-12-26)
+        day = pipeline.capture_day(page, [f"{base}/emr/ENC-1"], service_date="2026-12-27")
+        assert day.encounters[0].visit_date == "2026-12-27"
+
+        # 2. Corrected clinical write on same encounter executes & persists (not silently discarded!)
+        page.goto(f"{base}/emr/ENC-1", wait_until="networkidle")
+        p1 = ApprovedWritePlan(
+            encounter_id="ENC-1", patient_id="PT-1", patient_name="SYNTHETIC, ALICE", dob="1962-05-10",
+            max_risk_tier=WriteRiskTier.TIER_1_UNSIGNED_AP, addendum_text="Draft v1", clinician_approved=True,
+        )
+        r1 = pipeline.execute_approved_write(browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p1)
+        assert r1.status == "confirmed"
+
+        p2 = ApprovedWritePlan(
+            encounter_id="ENC-1", patient_id="PT-1", patient_name="SYNTHETIC, ALICE", dob="1962-05-10",
+            max_risk_tier=WriteRiskTier.TIER_1_UNSIGNED_AP, addendum_text="Corrected Draft v2", clinician_approved=True,
+        )
+        r2 = pipeline.execute_approved_write(browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p2)
+        assert r2.status == "confirmed"
+        page.goto(f"{base}/emr/ENC-1", wait_until="networkidle")
+        assert page.locator("#addendum-textarea").input_value() == "Corrected Draft v2"
+
+        # 3. Tier-1 write refuses shared Save if unapproved ICD-10 field is already dirty!
+        page.fill("#icd10-input", "I48.0")
+        p3 = ApprovedWritePlan(
+            encounter_id="ENC-1", patient_id="PT-1", patient_name="SYNTHETIC, ALICE", dob="1962-05-10",
+            max_risk_tier=WriteRiskTier.TIER_1_UNSIGNED_AP, addendum_text="Draft v3", clinician_approved=True,
+        )
+        r3 = pipeline.execute_approved_write(browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p3)
+        assert r3.status == "blocked_identity_drift" and "Unapproved ICD-10" in r3.detail
+
+        browser.close()
+    server.should_exit = True

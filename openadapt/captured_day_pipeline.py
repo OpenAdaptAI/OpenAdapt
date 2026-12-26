@@ -21,6 +21,8 @@ Implements the complete end-state architecture unifying:
 from __future__ import annotations
 
 import enum
+import hashlib
+import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -172,14 +174,21 @@ class CapturedDayPipeline:
         self.source_ehr = source_ehr
         self.selectors = selectors or EMRSelectors()
 
-    def capture_encounter_from_page(self, page: Page, *, capture_labs: bool = False) -> CapturedEncounter:
-        """Read active encounter DOM into a CapturedEncounter using configured ``self.selectors``."""
+    def capture_encounter_from_page(
+        self,
+        page: Page,
+        *,
+        capture_labs: bool = False,
+        service_date: str = "",
+    ) -> CapturedEncounter:
+        """Read active encounter DOM with pre/post identity check (prevents mid-capture chart mixing)."""
         s = self.selectors
         banner = page.locator(s.banner)
         pid = banner.get_attribute(s.patient_id_attr) or ""
         eid = banner.get_attribute(s.encounter_id_attr) or ""
         pname = banner.get_attribute(s.patient_name_attr) or ""
         dob = banner.get_attribute(s.dob_attr) or ""
+        vdate = banner.get_attribute("data-visit-date") or service_date
         note_text = page.locator(s.note).inner_text()
 
         labs_field = CapturedField(status=CaptureStatus.NOT_CHECKED)
@@ -190,12 +199,21 @@ class CapturedDayPipeline:
                 clinician_confirmed_reviewed=False,
             )
 
+        # Re-read banner AFTER reading note/labs to guarantee no mid-capture chart switch
+        after_pid = banner.get_attribute(s.patient_id_attr) or ""
+        after_eid = banner.get_attribute(s.encounter_id_attr) or ""
+        if after_pid != pid or after_eid != eid:
+            raise WrapBlockedError(
+                f"Mid-capture chart drift detected: started on {pid}/{eid}, ended on {after_pid}/{after_eid}",
+                code="capture_identity_drift",
+            )
+
         return CapturedEncounter(
             encounter_id=eid,
             patient_id=pid,
             patient_name=pname,
             dob=dob,
-            visit_date="2026-12-26",
+            visit_date=vdate,
             note=CapturedField(status=CaptureStatus.CAPTURED, content=note_text, clinician_confirmed_reviewed=False),
             labs=labs_field,
             imaging=CapturedField(status=CaptureStatus.NOT_CHECKED),
@@ -214,7 +232,7 @@ class CapturedDayPipeline:
         encounters: list[CapturedEncounter] = []
         for url in encounter_urls:
             page.goto(url, wait_until="networkidle")
-            encounters.append(self.capture_encounter_from_page(page))
+            encounters.append(self.capture_encounter_from_page(page, service_date=service_date))
         return CapturedDayBundle(service_date=service_date, source_ehr=self.source_ehr, encounters=encounters)
 
     def execute_approved_write(
@@ -260,7 +278,53 @@ class CapturedDayPipeline:
         allowed_tiers = tier_order[: tier_order.index(plan.max_risk_tier) + 1]
         icd_csv = ", ".join(plan.icd10_codes)
 
-        def _perform_write(*, patient_id: str, encounter_id: str, patient_name: str, dob: str) -> dict[str, Any]:
+        def _assert_banner_matches(target_page: Page, stage: str) -> None:
+            b = target_page.locator(s.banner)
+            cur = (
+                b.get_attribute(s.patient_id_attr) or "",
+                b.get_attribute(s.encounter_id_attr) or "",
+                b.get_attribute(s.patient_name_attr) or "",
+                b.get_attribute(s.dob_attr) or "",
+            )
+            exp = (plan.patient_id, plan.encounter_id, plan.patient_name, plan.dob)
+            if cur != exp:
+                raise WrapBlockedError(
+                    f"Patient identity mismatch at {stage}: expected {exp}, saw {cur}",
+                    code="identity_drift_pre_save",
+                )
+
+        payload_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "tier": plan.max_risk_tier.value,
+                    "addendum": plan.addendum_text,
+                    "icd10": plan.icd10_codes,
+                    "cpt": plan.cpt_code,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        def _perform_write(
+            *,
+            patient_id: str,
+            encounter_id: str,
+            patient_name: str,
+            dob: str,
+            payload_sha256: str,
+        ) -> dict[str, Any]:
+            # Block shared-Save submission if unapproved higher-tier fields are already populated/dirty!
+            if WriteRiskTier.TIER_2_DIAGNOSES not in allowed_tiers and page.locator(s.icd10).input_value().strip():
+                raise WrapBlockedError(
+                    "Unapproved ICD-10 field is non-empty on a Tier-1-only write; refusing shared Save.",
+                    code="unapproved_higher_tier_dirty",
+                )
+            if WriteRiskTier.TIER_3_CHARGES not in allowed_tiers and page.locator(s.cpt).input_value().strip():
+                raise WrapBlockedError(
+                    "Unapproved CPT charge field is non-empty on a lower-tier write; refusing shared Save.",
+                    code="unapproved_higher_tier_dirty",
+                )
+
             written: list[str] = []
             if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
                 page.fill(s.addendum, plan.addendum_text)
@@ -273,11 +337,15 @@ class CapturedDayPipeline:
                 written.append(WriteRiskTier.TIER_3_CHARGES.value)
             if on_after_fill_before_save is not None:
                 on_after_fill_before_save(page)
+
+            # Re-verify patient identity IMMEDIATELY before clicking Save!
+            _assert_banner_matches(page, "pre_click_save")
             page.click(s.save_button)
             page.wait_for_selector(s.persisted_selector, timeout=5000)
             return {
                 "patient_id": patient_id,
                 "encounter_id": encounter_id,
+                "payload_sha256": payload_sha256,
                 "tiers_written": written,
                 "clinician_attestation_preserved": True,
             }
@@ -286,6 +354,11 @@ class CapturedDayPipeline:
             vp = browser_context.new_page()
             try:
                 vp.goto(encounter_url, wait_until="networkidle")
+                # Verify reopened chart belongs to the exact pinned patient & encounter!
+                try:
+                    _assert_banner_matches(vp, "reopened_verify")
+                except WrapBlockedError:
+                    return False
                 if vp.locator(s.save_status).get_attribute("data-status") != "persisted":
                     return False
                 if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
@@ -309,8 +382,9 @@ class CapturedDayPipeline:
                 "encounter_id": plan.encounter_id,
                 "patient_name": plan.patient_name,
                 "dob": plan.dob,
+                "payload_sha256": payload_hash,
             },
-            identity_keys=("patient_id", "encounter_id", "patient_name", "dob"),
+            identity_keys=("patient_id", "encounter_id", "patient_name", "dob", "payload_sha256"),
             check=_reopen_verify,
             checked_how="reopened",
             ledger=self.ledger,
@@ -328,6 +402,7 @@ class CapturedDayPipeline:
                 encounter_id=live_eid,
                 patient_name=live_name,
                 dob=live_dob,
+                payload_sha256=payload_hash,
             )
         except WrapBlockedError as exc:
             return EncounterWriteResult(
