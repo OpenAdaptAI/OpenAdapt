@@ -252,6 +252,7 @@ from openadapt_flow.runtime.effects.adapter import (
 from openadapt_flow.runtime.effects.pipeline_safety import (
     _pipeline_safe_verifier,  # noqa: F401
 )
+from openadapt_flow.runtime.human_yield import check_step_yield as _yield_check
 from openadapt_flow.runtime.known_ids import (
     lookalike_class as known_ids_lookalike_class,
 )
@@ -564,11 +565,7 @@ class Replayer(
         yield_monitor: Optional[Any] = None,
     ) -> None:
         self.clinic_hooks = clinic_hooks
-        self._yield_monitor = (
-            yield_monitor
-            if yield_monitor is not None
-            else getattr(backend, "yield_monitor", None)
-        )
+        self._yield_monitor = yield_monitor or getattr(backend, "yield_monitor", None)
         # Per-run secret sources (worklist workers): secret param name -> the
         # NAME of the env var holding its value, so each worker signs in with
         # its own account. Values are never stored here.
@@ -6419,21 +6416,8 @@ class Replayer(
         new page halts.
         """
 
-        if self._yield_monitor is not None:
-            from openadapt_flow.runtime.human_yield import HumanYieldInterrupt
-
-            try:
-                self._yield_monitor.check_or_raise()
-            except HumanYieldInterrupt as exc:
-                return StepResult(
-                    step_id=step.id,
-                    intent=step.intent,
-                    ok=False,
-                    error=str(exc),
-                    safety_halt=True,
-                    failure_category="continuation_preempted",
-                )
-
+        if (halt := _yield_check(self._yield_monitor, step)) is not None:
+            return halt
         pending_error = self._join_pipelined_readback()
         if pending_error is not None:
             # The previous action's deferred read-back failed: refuse to act

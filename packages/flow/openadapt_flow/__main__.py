@@ -1242,16 +1242,9 @@ def _replay_desktop(
     except ValueError as e:
         raise SystemExit(str(e))
     surface_backends = _build_surface_backends(surface_cfgs or {}, page=None)
-    yield_monitor = None
-    if getattr(args, "human_yield", False) or getattr(args, "pause_on_call", False):
-        from openadapt_flow.runtime.human_yield import HumanYieldMonitor
+    from openadapt_flow.cli.run_on_premises import start_yield_monitor_for_args
 
-        yield_monitor = HumanYieldMonitor(
-            pause_on_active_call=bool(getattr(args, "pause_on_call", False)),
-        )
-        yield_monitor.start()
-        if hasattr(backend, "_yield_monitor"):
-            backend._yield_monitor = yield_monitor
+    yield_monitor = start_yield_monitor_for_args(args, backend)
 
     try:
         report = _build_and_run_replayer(
@@ -8802,86 +8795,9 @@ def _add_backend_flags(p: argparse.ArgumentParser) -> None:
             "unavailable. Record refuses this replay-only flag."
         ),
     )
-    p.add_argument(
-        "--rdp-host",
-        default=None,
-        metavar="HOST",
-        help=(
-            "RDP host/IP for --backend rdp (network RDP via FreeRDP). Overrides "
-            "backend.rdp_host. Replay/run only: record cannot connect local "
-            "Capture to this endpoint. Record inside the remote session, or "
-            "capture a local client with --window/--rdp-window."
-        ),
-    )
-    p.add_argument(
-        "--rdp-window",
-        default=None,
-        metavar="OWNER",
-        help=(
-            "Exact local remote-display window owner/process for --backend "
-            "rdp or citrix. On Windows this is the process basename (for "
-            "example wfica32); on macOS it is the app owner (for example "
-            "'Citrix Viewer'). During record it also scopes local Capture to "
-            "that window; during replay/run it overrides backend.rdp_window."
-        ),
-    )
-    p.add_argument(
-        "--rdp-window-title",
-        default=None,
-        metavar="TITLE",
-        help=(
-            "Exact local remote-display window title used to disambiguate "
-            "multiple matching RDP/Citrix client windows. During record it "
-            "also scopes local Capture; during replay/run it overrides "
-            "backend.rdp_window_title."
-        ),
-    )
-    p.add_argument(
-        "--rdp-readiness-text",
-        default=None,
-        metavar="TEXT",
-        help=(
-            "Stable text that must be visible in the current remote frame "
-            "before input. Required for governed Citrix `run`; overrides "
-            "backend.rdp_readiness_text."
-        ),
-    )
-    p.add_argument(
-        "--rdp-preset",
-        default=None,
-        choices=("windows_app", "mstsc", "citrix", "parallels"),
-        help=(
-            "Declarative host-window preset for outside-VDI remote-display "
-            "automation (Microsoft Windows App, mstsc, Citrix Workspace, or "
-            "Parallels). Overrides backend.rdp_preset."
-        ),
-    )
-    p.add_argument(
-        "--session-id",
-        default=None,
-        metavar="ID",
-        help=(
-            "Isolated per-VDI session identifier. Separates state, "
-            "checkpoints, and hash-chained local audit logs per remote window."
-        ),
-    )
-    p.add_argument(
-        "--human-yield",
-        action="store_true",
-        help=(
-            "Immediately suspend execution when physical mouse or keyboard "
-            "input is detected (ignoring synthetic SendInput events) or an "
-            "emergency-stop hotkey is pressed."
-        ),
-    )
-    p.add_argument(
-        "--pause-on-call",
-        action="store_true",
-        help=(
-            "Automatically pause execution while an active microphone/call "
-            "session (Teams, Zoom, Meet, etc.) is detected on the host."
-        ),
-    )
+    from openadapt_flow.cli.run_on_premises import add_rdp_yield_flags
+
+    add_rdp_yield_flags(p)
     p.add_argument(
         "--allow-surface-override",
         action="store_true",

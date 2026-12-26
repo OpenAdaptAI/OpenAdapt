@@ -846,3 +846,23 @@ def validate_resume_authorization(
             "live screen no longer satisfies the last checkpoint's retained "
             "postconditions; refusing unsafe resume"
         )
+
+
+def check_step_yield(monitor: Any, step: Any) -> Any:
+    """Return a halted StepResult if ``monitor`` has yielded, else None."""
+    if monitor is None:
+        return None
+    try:
+        monitor.check_or_raise()
+    except HumanYieldInterrupt as exc:
+        from openadapt_flow.ir import StepResult
+
+        return StepResult(
+            step_id=step.id,
+            intent=step.intent,
+            ok=False,
+            error=str(exc),
+            safety_halt=True,
+            failure_category="continuation_preempted",
+        )
+    return None
