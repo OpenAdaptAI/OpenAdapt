@@ -127,11 +127,14 @@ class SelfHealingLANExecutor:
         instruction: str,
         post_check: Callable[[Page], bool],
         heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
+        approval_cb: Callable[[dict[str, Any]], bool] | None = None,
+        dry_run: bool = False,
     ) -> ExecutionStepReport:
-        """Click a target: 0-VLM replay if compiled & valid; else teach or human-approved self-heal.
+        """Click a target: 0-VLM replay if compiled & valid; else human-approved teach or self-heal.
 
-        Raises ``WrapBlockedError`` on refuted post-checks or unapproved heals,
-        and NEVER persists an unconfirmed/refuted locator.
+        BOTH Run-1 Teach AND Self-Heal require explicit human confirmation via
+        ``approval_cb`` (or ``heal_approval_cb``) BEFORE clicking. Pass
+        ``dry_run=True`` to inspect the proposed target without clicking.
         """
         t0 = time.perf_counter()
         compiled = self.store.get(workflow_name, step_name)
@@ -184,22 +187,34 @@ class SelfHealingLANExecutor:
         grounded = self.grounder.ground_frame(img, instruction)
         learned_selector, learned_text = _extract_dom_locator_at_point(page, grounded.x, grounded.y)
 
-        # Before clicking or replacing a compiled locator on drift, require explicit human approval!
-        if is_heal:
-            proposal = {
-                "workflow_name": workflow_name,
-                "step_name": step_name,
-                "old_selector": compiled.selector,  # type: ignore[union-attr]
-                "new_selector": learned_selector,
-                "new_text": learned_text,
-                "new_xy": [grounded.x, grounded.y],
-                "confidence": grounded.confidence,
-            }
-            if heal_approval_cb is None or not bool(heal_approval_cb(proposal)):
-                raise WrapBlockedError(
-                    f"Self-heal refused without human approval (proposed {learned_selector!r} / {learned_text!r})",
-                    code="heal_approval_required",
-                )
+        proposal = {
+            "mode": "self_heal_vlm" if is_heal else "teach_vlm",
+            "workflow_name": workflow_name,
+            "step_name": step_name,
+            "old_selector": compiled.selector if compiled else None,
+            "new_selector": learned_selector,
+            "new_text": learned_text,
+            "new_xy": [grounded.x, grounded.y],
+            "confidence": grounded.confidence,
+        }
+        if dry_run:
+            return ExecutionStepReport(
+                mode="dry_run_proposal",
+                selector_used=learned_selector,
+                vlm_called=True,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                ed25519_verified=grounded.ed25519_verified,
+                receipt_outcome="proposed_only",
+            )
+
+        # Require explicit human approval BEFORE clicking on BOTH Run-1 Teach AND Self-Heal!
+        gate_cb = approval_cb or heal_approval_cb
+        if gate_cb is None or not bool(gate_cb(proposal)):
+            raise WrapBlockedError(
+                f"{'Self-heal' if is_heal else 'Teach'} refused without human approval "
+                f"(proposed {learned_selector!r} / {learned_text!r})",
+                code="heal_approval_required" if is_heal else "teach_approval_required",
+            )
 
         def _vlm_click(*, step_key: str) -> dict[str, Any]:
             page.mouse.click(grounded.x, grounded.y)
@@ -382,16 +397,24 @@ class SelfHealingPixelExecutor:
                 self._save(existing)
                 return {"x": mx, "y": my, "mode": "pixel_anchor_replay", "vlm_called": False, "match_score": round(score, 4)}
 
-        # Teach (Run 1) or Self-Heal (pixel drift) via Local-LAN VLM
+        # Teach (Run 1) or Self-Heal (pixel drift) via Local-LAN VLM — BOTH require human approval!
         is_heal = existing is not None
         grounded = self.grounder.ground_frame(frame, instruction)
-        if is_heal:
-            proposal = {"workflow_name": workflow_name, "step_name": step_name, "new_xy": [grounded.x, grounded.y]}
-            if heal_approval_cb is None or not bool(heal_approval_cb(proposal)):
-                raise WrapBlockedError("Pixel self-heal refused without human approval", code="pixel_heal_approval_required")
+        proposal = {
+            "mode": "self_heal_vlm" if is_heal else "teach_vlm",
+            "workflow_name": workflow_name,
+            "step_name": step_name,
+            "new_xy": [grounded.x, grounded.y],
+            "confidence": grounded.confidence,
+        }
+        if heal_approval_cb is None or not bool(heal_approval_cb(proposal)):
+            raise WrapBlockedError(
+                f"Pixel {'self-heal' if is_heal else 'teach'} refused without human approval",
+                code="pixel_heal_approval_required" if is_heal else "pixel_teach_approval_required",
+            )
 
         if not bool(post_check(grounded.x, grounded.y)):
-            raise WrapBlockedError("Pixel VLM grounding failed post_check; anchor NOT saved", code="pixel_step_refuted")
+            raise WrapBlockedError("Pixel VLM click+verify failed; anchor NOT saved", code="pixel_step_refuted")
 
         anchor_b64, aw, ah = _crop_anchor_b64(frame, grounded.x, grounded.y)
         step = PixelAnchorStep(

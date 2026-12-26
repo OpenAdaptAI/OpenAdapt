@@ -117,7 +117,7 @@ def test_teach_once_replay_zero_vlm_and_human_gated_self_heal(tmp_path: Path) ->
             page = browser.new_page(viewport={"width": 1280, "height": 720})
             post_check = lambda p: p.locator("#status").inner_text() == "SAVED"
 
-            # Run 1 (Teach)
+            # Run 1 (Teach with human approval)
             page.goto(f"{base}/emr-v1", wait_until="networkidle")
             r1 = executor.click_step(
                 page=page,
@@ -125,6 +125,7 @@ def test_teach_once_replay_zero_vlm_and_human_gated_self_heal(tmp_path: Path) ->
                 step_name="save_coding",
                 instruction="Click Save Coding button",
                 post_check=post_check,
+                approval_cb=lambda prop: prop["new_selector"] == "#btn-save-v1",
             )
             assert r1.mode == "teach_vlm" and r1.selector_used == "#btn-save-v1" and vlm.calls == 1
 
@@ -207,7 +208,30 @@ def test_duet_repro_refuted_self_heal_raises_and_never_persists_wrong_selector(t
             page = browser.new_page(viewport={"width": 1280, "height": 720})
             post_check = lambda p: p.locator("#status").inner_text() == "SAVED"
 
-            # Case 1: No human approval callback -> refuses BEFORE clicking Delete!
+            # Case 0: Run 1 Teach (no compiled step) with no approval_cb -> refuses BEFORE clicking Delete!
+            page.goto(f"{base}/save-or-delete", wait_until="networkidle")
+            dry = executor.click_step(
+                page=page,
+                workflow_name="fresh_wf",
+                step_name="save_btn",
+                instruction="Click Save",
+                post_check=post_check,
+                dry_run=True,
+            )
+            assert dry.mode == "dry_run_proposal" and dry.selector_used == "#del"
+            assert page.locator("#status").inner_text() == "UNCOMMITTED"
+
+            with pytest.raises(WrapBlockedError):
+                executor.click_step(
+                    page=page,
+                    workflow_name="fresh_wf",
+                    step_name="save_btn",
+                    instruction="Click Save",
+                    post_check=post_check,
+                )
+            assert page.locator("#status").inner_text() == "UNCOMMITTED"
+
+            # Case 1: No human approval callback on heal -> refuses BEFORE clicking Delete!
             page.goto(f"{base}/save-or-delete", wait_until="networkidle")
             with pytest.raises(WrapBlockedError):
                 executor.click_step(
@@ -271,7 +295,18 @@ def test_pixel_anchor_requires_identity_post_check_and_heal_approval(tmp_path: P
                 post_check=lambda x, y: True,
             )
 
-        # Run 1 (Teach with passing identity + post_check)
+        # Run 1 (Teach without approval -> blocked!)
+        with pytest.raises(WrapBlockedError):
+            px_exec.locate_on_frame(
+                frame=f1,
+                workflow_name="citrix_epic",
+                step_name="save_btn",
+                instruction="Find Save",
+                identity_check=lambda _: True,
+                post_check=lambda x, y: True,
+            )
+
+        # Run 1b (Teach with passing identity + post_check + human approval)
         r1 = px_exec.locate_on_frame(
             frame=f1,
             workflow_name="citrix_epic",
@@ -279,8 +314,9 @@ def test_pixel_anchor_requires_identity_post_check_and_heal_approval(tmp_path: P
             instruction="Find Save",
             identity_check=lambda _: True,
             post_check=lambda x, y: True,
+            heal_approval_cb=lambda _: True,
         )
-        assert r1["mode"] == "teach_vlm" and vlm.calls == 1
+        assert r1["mode"] == "teach_vlm" and vlm.calls == 2
 
         # Run 2 (0-VLM Pixel Replay when button shifts)
         f2 = _draw_screen((260, 180), (22, 163, 74))
@@ -292,7 +328,7 @@ def test_pixel_anchor_requires_identity_post_check_and_heal_approval(tmp_path: P
             identity_check=lambda _: True,
             post_check=lambda x, y: True,
         )
-        assert r2["mode"] == "pixel_anchor_replay" and r2["vlm_called"] is False and vlm.calls == 1
+        assert r2["mode"] == "pixel_anchor_replay" and r2["vlm_called"] is False and vlm.calls == 2
 
         # Run 3 (Drift without heal_approval_cb -> blocked!)
         vlm.target_xy = (480, 240)

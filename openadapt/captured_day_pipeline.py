@@ -173,19 +173,20 @@ class CapturedDayPipeline:
         self.selectors = selectors or EMRSelectors()
 
     def capture_encounter_from_page(self, page: Page, *, capture_labs: bool = False) -> CapturedEncounter:
-        """Read active encounter DOM into a CapturedEncounter with explicit not_checked provenance."""
-        banner = page.locator("#patient-banner")
-        pid = banner.get_attribute("data-patient-id") or ""
-        eid = banner.get_attribute("data-encounter-id") or ""
-        pname = banner.get_attribute("data-patient-name") or ""
-        dob = banner.get_attribute("data-dob") or ""
-        note_text = page.locator("#clinical-note").inner_text()
+        """Read active encounter DOM into a CapturedEncounter using configured ``self.selectors``."""
+        s = self.selectors
+        banner = page.locator(s.banner)
+        pid = banner.get_attribute(s.patient_id_attr) or ""
+        eid = banner.get_attribute(s.encounter_id_attr) or ""
+        pname = banner.get_attribute(s.patient_name_attr) or ""
+        dob = banner.get_attribute(s.dob_attr) or ""
+        note_text = page.locator(s.note).inner_text()
 
         labs_field = CapturedField(status=CaptureStatus.NOT_CHECKED)
-        if capture_labs and page.locator("#labs-panel").count() > 0:
+        if capture_labs and page.locator(s.labs_panel).count() > 0:
             labs_field = CapturedField(
                 status=CaptureStatus.CAPTURED,
-                content=page.locator("#labs-panel").inner_text(),
+                content=page.locator(s.labs_panel).inner_text(),
                 clinician_confirmed_reviewed=False,
             )
 
@@ -244,11 +245,12 @@ class CapturedDayPipeline:
             )
 
         # Read live patient banner right before action to verify identity
-        banner = page.locator("#patient-banner")
-        live_pid = banner.get_attribute("data-patient-id") or ""
-        live_eid = banner.get_attribute("data-encounter-id") or ""
-        live_name = banner.get_attribute("data-patient-name") or ""
-        live_dob = banner.get_attribute("data-dob") or ""
+        s = self.selectors
+        banner = page.locator(s.banner)
+        live_pid = banner.get_attribute(s.patient_id_attr) or ""
+        live_eid = banner.get_attribute(s.encounter_id_attr) or ""
+        live_name = banner.get_attribute(s.patient_name_attr) or ""
+        live_dob = banner.get_attribute(s.dob_attr) or ""
 
         tier_order = [
             WriteRiskTier.TIER_1_UNSIGNED_AP,
@@ -261,18 +263,18 @@ class CapturedDayPipeline:
         def _perform_write(*, patient_id: str, encounter_id: str, patient_name: str, dob: str) -> dict[str, Any]:
             written: list[str] = []
             if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
-                page.fill("#addendum-textarea", plan.addendum_text)
+                page.fill(s.addendum, plan.addendum_text)
                 written.append(WriteRiskTier.TIER_1_UNSIGNED_AP.value)
             if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and icd_csv:
-                page.fill("#icd10-input", icd_csv)
+                page.fill(s.icd10, icd_csv)
                 written.append(WriteRiskTier.TIER_2_DIAGNOSES.value)
             if WriteRiskTier.TIER_3_CHARGES in allowed_tiers and plan.cpt_code:
-                page.select_option("#cpt-select", plan.cpt_code)
+                page.select_option(s.cpt, plan.cpt_code)
                 written.append(WriteRiskTier.TIER_3_CHARGES.value)
             if on_after_fill_before_save is not None:
                 on_after_fill_before_save(page)
-            page.click("#btn-save-coding")
-            page.wait_for_selector('#save-status[data-status="persisted"]', timeout=5000)
+            page.click(s.save_button)
+            page.wait_for_selector(s.persisted_selector, timeout=5000)
             return {
                 "patient_id": patient_id,
                 "encounter_id": encounter_id,
@@ -284,16 +286,16 @@ class CapturedDayPipeline:
             vp = browser_context.new_page()
             try:
                 vp.goto(encounter_url, wait_until="networkidle")
-                if vp.locator("#save-status").get_attribute("data-status") != "persisted":
+                if vp.locator(s.save_status).get_attribute("data-status") != "persisted":
                     return False
                 if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
-                    if vp.locator("#addendum-textarea").input_value() != plan.addendum_text:
+                    if vp.locator(s.addendum).input_value() != plan.addendum_text:
                         return False
                 if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and icd_csv:
-                    if vp.locator("#icd10-input").input_value() != icd_csv:
+                    if vp.locator(s.icd10).input_value() != icd_csv:
                         return False
                 if WriteRiskTier.TIER_3_CHARGES in allowed_tiers and plan.cpt_code:
-                    if vp.locator("#cpt-select").input_value() != plan.cpt_code:
+                    if vp.locator(s.cpt).input_value() != plan.cpt_code:
                         return False
                 return True
             finally:

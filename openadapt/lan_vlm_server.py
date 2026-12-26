@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.x509.oid import NameOID
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from PIL import Image
 from pydantic import BaseModel
 
@@ -319,8 +319,7 @@ def create_lan_vlm_app(
 
     state: dict[str, Any] = {
         "pairing_consumed": False,
-        "failed_handshakes": 0,
-        "lockout_until": 0.0,
+        "client_failures": {},  # per-client-IP {ip: {"count": int, "lockout_until": float}}
         "sessions": {},
         "_tmp_dir": _tmp_dir,
     }
@@ -336,24 +335,25 @@ def create_lan_vlm_app(
         }
 
     @app.post("/v1/lan/handshake")
-    def handshake(req: HandshakeRequest) -> dict[str, str]:
+    def handshake(req: HandshakeRequest, request: Request) -> dict[str, str]:
         import time as _time
 
         now = _time.monotonic()
-        if state["lockout_until"] > now:
-            raise HTTPException(status_code=429, detail="Pairing temporarily locked out after repeated failed attempts")
-        if state["lockout_until"] > 0.0 and state["lockout_until"] <= now:
-            # Cooldown expired: reset failed attempt counter
-            state["failed_handshakes"] = 0
-            state["lockout_until"] = 0.0
+        client_ip = (request.client.host if request.client else None) or "unknown"
+        rec = state["client_failures"].setdefault(client_ip, {"count": 0, "lockout_until": 0.0})
+        if rec["lockout_until"] > now:
+            raise HTTPException(status_code=429, detail="Client temporarily locked out after repeated failed attempts")
+        if rec["lockout_until"] > 0.0 and rec["lockout_until"] <= now:
+            rec["count"] = 0
+            rec["lockout_until"] = 0.0
         if state["pairing_consumed"]:
             raise HTTPException(status_code=403, detail="One-time pairing secret already consumed")
 
         salt = base64.b64decode(req.salt_b64)
         if not verify_pairing_mac(code, salt, req.client_pub_b64, "client", req.client_mac_b64):
-            state["failed_handshakes"] += 1
-            if state["failed_handshakes"] >= MAX_FAILED_HANDSHAKES:
-                state["lockout_until"] = now + 300.0
+            rec["count"] += 1
+            if rec["count"] >= MAX_FAILED_HANDSHAKES:
+                rec["lockout_until"] = now + 300.0
             raise HTTPException(status_code=401, detail="Invalid pairing secret authentication")
 
         server_priv, server_pub_b64 = generate_x25519_keypair()
