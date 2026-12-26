@@ -780,6 +780,8 @@ class Postcondition(BaseModel):
         data: dict[str, Any] = handler(self)
         if not self.exact:
             data.pop("exact", None)
+        if not self.anchor_relative:
+            data.pop("anchor_relative", None)
         if self.text_clock is None:
             data.pop("text_clock", None)
         if self.field_selector is None:

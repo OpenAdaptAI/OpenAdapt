@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from openadapt_flow.backend import Backend
 from openadapt_flow.runtime.step_timing import timed_span
