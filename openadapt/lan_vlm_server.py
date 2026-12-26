@@ -182,6 +182,8 @@ class OllamaLocalVLMBackend:
             json={
                 "model": self.model,
                 "stream": False,
+                "format": "json",
+                "options": {"temperature": 0},
                 "messages": [{"role": "user", "content": prompt, "images": [image_b64]}],
             },
             timeout=self.timeout_s,
