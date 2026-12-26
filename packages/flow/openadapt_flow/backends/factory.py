@@ -317,8 +317,9 @@ def _build_rdp_backend(
         kwargs["environment_marker"] = cfg.rdp_environment_marker
         kwargs["session_marker"] = cfg.rdp_session_marker
         kwargs["remote_frame_contract"] = cfg.remote_frame_contract
-        if getattr(cfg, "rdp_hover_jitter_tolerance_px", None) is not None:
-            kwargs["hover_jitter_tolerance_px"] = int(cfg.rdp_hover_jitter_tolerance_px)
+        jitter_tol = cfg.rdp_hover_jitter_tolerance_px
+        if jitter_tol is not None:
+            kwargs["hover_jitter_tolerance_px"] = int(jitter_tol)
         return RemoteDisplayBackend(window_client, **kwargs)
 
     raise ValueError(

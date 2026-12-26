@@ -374,11 +374,11 @@ class Win32LowLevelInputMonitor:
             self._thread_id = None
 
     def _run_loop(self) -> None:  # pragma: no cover - Windows-only native loop
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
         self._thread_id = kernel32.GetCurrentThreadId()
 
-        hook_proc_t = ctypes.WINFUNCTYPE(
+        hook_proc_t = ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
             ctypes.c_ssize_t,
             ctypes.c_int,
             ctypes.c_size_t,
@@ -432,7 +432,7 @@ class Win32LowLevelInputMonitor:
         h_mouse = user32.SetWindowsHookExW(WH_MOUSE_LL, mouse_cb, None, 0)
         h_kbd = user32.SetWindowsHookExW(WH_KEYBOARD_LL, kbd_cb, None, 0)
         if not h_mouse or not h_kbd:
-            err = ctypes.get_last_error()
+            err = ctypes.get_last_error()  # type: ignore[attr-defined]
             if h_mouse:
                 user32.UnhookWindowsHookEx(h_mouse)
             if h_kbd:

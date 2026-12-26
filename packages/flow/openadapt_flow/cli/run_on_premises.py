@@ -46,31 +46,16 @@ def _cmd_windows(args: argparse.Namespace) -> int:
 
     windows = list_host_windows(preset=args.preset)
     if args.json:
-        print(
-            json.dumps(
-                [
-                    {
-                        "preset": w.preset,
-                        "owner": w.owner,
-                        "title": w.title,
-                        "window_id": w.window_id,
-                        "pid": w.pid,
-                        "width": w.width,
-                        "height": w.height,
-                    }
-                    for w in windows
-                ],
-                indent=2,
-            )
-        )
+        print(json.dumps(windows, indent=2))
         return 0
     if not windows:
         print("No matching host remote-display windows found.")
         return 0
     for w in windows:
         print(
-            f"[{w.preset}] hwnd={w.window_id} pid={w.pid} "
-            f"{w.width}x{w.height} owner={w.owner!r} title={w.title!r}"
+            f"[{w.get('preset')}] hwnd={w.get('window_id')} pid={w.get('pid')} "
+            f"{w.get('width')}x{w.get('height')} owner={w.get('owner')!r} "
+            f"title={w.get('title')!r}"
         )
     return 0
 
