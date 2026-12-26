@@ -261,6 +261,60 @@ def test_changed_from_passes_unrelated_pr_and_fails_empty_commons_pr(
     assert json.loads(out2.read_text(encoding="utf-8"))["status"] == "empty_commons_pr"
 
 
+RAW_PACK = {
+    "spec.md": "app: libreoffice-calc\ninstruction: Set Hosting to 420.\n",
+    "s_0.csv": "item,amount\nHosting,300\n",
+    "expected_output.csv": "item,amount\nHosting,420\n",
+    "wrong_output.csv": "item,amount\nHosting,402\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_error"),
+    [
+        ({}, None),
+        ({"spec.md": None, "SPEC.md": RAW_PACK["spec.md"]}, None),
+        ({n: f"\xff me@corp.test {n}" for n in RAW_PACK if n != "spec.md"}, None),
+        ({"wrong_output.csv": None}, "Missing wrong_output"),
+        ({"spec.md": None}, "Missing spec.md"),
+        ({"wrong_output.csv": RAW_PACK["s_0.csv"]}, "must all differ"),
+        ({"s_0.csv": "item,amount\nme@corp.test,300\n"}, "non_synthetic_email"),
+        ({"setup.exe": "x"}, "Proprietary binary"),
+        ({"../../run.py": "x"}, "zero valid submissions"),
+    ],
+)
+def test_changed_from_checks_a_raw_pack_without_a_submission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, str | None],
+    expected_error: str | None,
+) -> None:
+    # Issue #3011 asks people for a pull request with only a commons/raw/ folder.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_temp_git_repo(repo)
+    pack = repo / "commons" / "raw" / "calc-hosting"
+    pack.mkdir(parents=True)
+    for name, text in {**RAW_PACK, **changes}.items():
+        if text is not None:
+            # "\xff" stands for a binary file, which is not valid UTF-8.
+            encoding = "latin-1" if text.startswith("\xff") else "utf-8"
+            (pack / name).write_text(text, encoding=encoding)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "raw pack"], cwd=repo, check=True)
+
+    monkeypatch.setattr(gate, "REPO_ROOT", repo)
+    out = tmp_path / "report.json"
+    rc = gate.main(["--changed-from", "HEAD^1", "--json-out", str(out)])
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert rc == (1 if expected_error else 0)
+    assert report["passed"] is (expected_error is None)
+    if expected_error:
+        assert expected_error in json.dumps(report)
+    else:
+        assert report["status"] == "raw packs only"
+
+
 # ---------------------------------------------------------------------------
 # 4. App tested LibreOffice Calc runner + .ods fixture
 # ---------------------------------------------------------------------------

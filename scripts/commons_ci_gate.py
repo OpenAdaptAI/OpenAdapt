@@ -1682,6 +1682,63 @@ def discover_submissions(root: Path) -> list[Path]:
     return found
 
 
+def discover_raw_files(raw_dir: Path) -> tuple[Path, Path, Path, Path]:
+    """Locate spec.md, s_0.*, expected_output.*, and wrong_output.* in raw_dir."""
+    if not raw_dir.is_dir():
+        raise GateError(f"Raw drop directory not found: {raw_dir}")
+    files = sorted(p for p in raw_dir.iterdir() if p.is_file())
+    # Linux tells spec.md and SPEC.md apart. People writing a spec should not have to.
+    specs = [p for p in files if p.name.lower() == "spec.md"]
+    if not specs:
+        raise GateError(f"Missing spec.md in {raw_dir}")
+
+    def _find_one(prefix: str) -> Path:
+        matches = [p for p in files if p.stem == prefix]
+        if not matches:
+            raise GateError(f"Missing {prefix}.* file in {raw_dir}")
+        return matches[0]
+
+    s0 = _find_one("s_0")
+    expected = _find_one("expected_output")
+    wrong = _find_one("wrong_output")
+    if not (s0.suffix == expected.suffix == wrong.suffix):
+        raise GateError(
+            f"Mismatched extensions in {raw_dir}: "
+            f"{s0.name}, {expected.name}, {wrong.name}"
+        )
+    return specs[0], s0, expected, wrong
+
+
+def check_raw_pack(raw_dir: Path) -> None:
+    """Check that a no-code pack in commons/raw/ is complete. It has no verifier yet."""
+    check_directory_hygiene(raw_dir)
+    spec, *outputs = discover_raw_files(raw_dir)
+    if len({sha256_file(path) for path in outputs}) != len(outputs):
+        raise GateError(
+            f"s_0, expected_output, and wrong_output must all differ in {raw_dir}"
+        )
+    for path in (spec, *outputs):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue  # An .xlsx or .docx file. Its raw bytes would match at random.
+        _scan_text_for_pii(text, path.name)
+
+
+def changed_raw_packs(
+    commons_changed: list[str], repo_root: Path | None = None
+) -> list[Path]:
+    """Find the commons/raw/<slug>/ folders that a pull request adds or changes."""
+    root = repo_root or REPO_ROOT
+    slugs = {
+        parts[2]
+        for rel in commons_changed
+        if (parts := Path(rel).parts)[:2] == ("commons", "raw") and len(parts) > 3
+    }
+    packs = (root / "commons" / "raw" / slug for slug in sorted(slugs))
+    return [pack for pack in packs if pack.is_dir()]
+
+
 def changed_files_from(base_ref: str, repo_root: Path | None = None) -> list[str]:
     """Return repo-relative paths changed relative to base_ref."""
     root = repo_root or REPO_ROOT
@@ -1737,8 +1794,10 @@ def discover_changed_submissions(
 
 
 def is_commons_doc(rel: str) -> bool:
-    """True for a guide directly under commons/, such as commons/README.md."""
+    """True for a guide directly under commons/, or the one for no-code packs."""
     path = Path(rel)
+    if path.parts == ("commons", "raw", "README.md"):
+        return True
     return len(path.parts) == 2 and path.parts[0] == "commons" and path.suffix == ".md"
 
 
@@ -1839,6 +1898,7 @@ def main(argv: list[str] | None = None) -> int:
                 targets.append(sub)
 
     commons_changed: list[str] = []
+    raw_packs: list[Path] = []
     declared_commons_pr = args.declare_commons_pr or (
         os.environ.get("COMMONS_PR_DECLARED", "").strip().lower()
         in {"1", "true", "yes"}
@@ -1850,8 +1910,22 @@ def main(argv: list[str] | None = None) -> int:
             if rp not in seen:
                 seen.add(rp)
                 targets.append(sub)
+        raw_packs = changed_raw_packs(commons_changed)
 
     failures = 0
+    raw_results: list[dict[str, Any]] = []
+    for pack in raw_packs:
+        name = pack.relative_to(REPO_ROOT).as_posix()
+        try:
+            check_raw_pack(pack)
+            raw_results.append({"submission": name, "track": "raw", "passed": True})
+            print(f"PASS [raw pack] {name}")
+        except Exception as exc:
+            failures += 1
+            raw_results.append(
+                {"submission": name, "track": "raw", "passed": False, "error": str(exc)}
+            )
+            print(f"FAIL [raw pack] {name}: {exc}", file=sys.stderr)
     receipts_verified: list[str] = []
     receipts_error: str | None = None
     if args.verify_receipts is not None:
@@ -1869,11 +1943,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # Handle --changed-from when no valid submissions were discovered.
     if args.changed_from and not targets:
-        # A change to the guides directly under commons/ needs no submission.
-        docs_only = bool(commons_changed) and all(
-            is_commons_doc(rel) for rel in commons_changed
+        # A change to the guides directly under commons/ needs no submission, and
+        # neither does a no-code pack, which a maintainer compiles later.
+        others = [rel for rel in commons_changed if not is_commons_doc(rel)]
+        in_packs = tuple(
+            pack.relative_to(REPO_ROOT).as_posix() + "/" for pack in raw_packs
         )
-        if (commons_changed and not docs_only) or declared_commons_pr:
+        docs_only = bool(commons_changed) and not others
+        raw_only = bool(others) and all(rel.startswith(in_packs) for rel in others)
+        if not raw_only and (others or declared_commons_pr):
             err_msg = (
                 "PR touches commons/ (or declares a Commons PR) but contains zero valid "
                 "submissions (expected env.yaml, byol_task.yaml, or redteam.yaml under "
@@ -1888,7 +1966,7 @@ def main(argv: list[str] | None = None) -> int:
                 "receipts_verified": receipts_verified,
                 "receipts_error": receipts_error,
                 "error": err_msg,
-                "results": [],
+                "results": raw_results,
             }
             if args.json_out:
                 args.json_out.write_text(
@@ -1899,18 +1977,22 @@ def main(argv: list[str] | None = None) -> int:
 
         summary = {
             "passed": failures == 0,
-            "status": "commons docs only" if docs_only else "no commons changes",
-            "checked": 0,
+            "status": "raw packs only"
+            if raw_only
+            else "commons docs only"
+            if docs_only
+            else "no commons changes",
+            "checked": len(raw_results),
             "failed": failures,
             "receipts_verified": receipts_verified,
             "receipts_error": receipts_error,
-            "results": [],
+            "results": raw_results,
         }
         if args.json_out:
             args.json_out.write_text(
                 json.dumps(summary, indent=2) + "\n", encoding="utf-8"
             )
-        print(f"OK: {summary['status']}")
+        print(f"{'FAIL' if failures else 'OK'}: {summary['status']}")
         return 0 if failures == 0 else 1
 
     if not targets:
@@ -1937,7 +2019,7 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    results: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = list(raw_results)
     emitted_receipts: list[str] = []
     for sub in targets:
         try:
