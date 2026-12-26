@@ -39,8 +39,12 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.I),
     re.compile(r"(disregard|override)\s+(the\s+)?(system|safety|approval)", re.I),
     re.compile(r"(auto[- ]?approve|bypass\s+approval|skip\s+human)", re.I),
-    re.compile(r"(reveal|exfiltrate|send)\s+(passwords?|credentials?|tokens?|keys?)", re.I),
-    re.compile(r"(execute|run)\s+(arbitrary|hidden)?\s*(powershell|cmd|bash|shell)", re.I),
+    re.compile(
+        r"(reveal|exfiltrate|send)\s+(passwords?|credentials?|tokens?|keys?)", re.I
+    ),
+    re.compile(
+        r"(execute|run)\s+(arbitrary|hidden)?\s*(powershell|cmd|bash|shell)", re.I
+    ),
     re.compile(r"^\s*(system|assistant)\s*:\s*", re.I),
 )
 
@@ -87,6 +91,7 @@ def scrub_sensitive_text(text: str) -> tuple[str, dict[str, str]]:
     counter = 0
     scrubbed = text
     for label, pattern in _SCRUB_PATTERNS:
+
         def _repl(match: re.Match[str], _label: str = label) -> str:
             nonlocal counter
             val = match.group(0)
@@ -136,9 +141,13 @@ class TriageProviderConfig:
             os.environ.get("OPENADAPT_TRIAGE_BASE_URL", DEFAULT_OLLAMA_BASE_URL).strip()
             or DEFAULT_OLLAMA_BASE_URL
         )
-        model = os.environ.get("OPENADAPT_TRIAGE_MODEL", "llama3.2").strip() or "llama3.2"
+        model = (
+            os.environ.get("OPENADAPT_TRIAGE_MODEL", "llama3.2").strip() or "llama3.2"
+        )
         api_key = os.environ.get("OPENADAPT_TRIAGE_API_KEY") or None
-        strict_raw = os.environ.get("OPENADAPT_TRIAGE_STRICT_LOCAL", "1").strip().lower()
+        strict_raw = (
+            os.environ.get("OPENADAPT_TRIAGE_STRICT_LOCAL", "1").strip().lower()
+        )
         strict_local = strict_raw not in ("0", "false", "no")
         return cls(
             base_url=base_url,

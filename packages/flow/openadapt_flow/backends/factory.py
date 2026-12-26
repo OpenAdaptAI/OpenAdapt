@@ -36,7 +36,16 @@ if TYPE_CHECKING:  # pragma: no cover
 def _normalize_kind(kind: Optional[str]) -> str:
     """Canonicalize a backend ``kind`` token (lower-cased, aliases folded)."""
     k = (kind or "web").strip().lower()
-    if k in ("remote-display", "remote_display", "citrix", "windows_app", "windows-app", "mstsc", "host_window", "host-window"):
+    if k in (
+        "remote-display",
+        "remote_display",
+        "citrix",
+        "windows_app",
+        "windows-app",
+        "mstsc",
+        "host_window",
+        "host-window",
+    ):
         # Convenience aliases: the remote-display client-window path is the
         # local variant of the `rdp` (pixel-only remote desktop) family.
         return "rdp"
@@ -241,9 +250,7 @@ def _build_rdp_backend(
             hover_jitter_tolerance_px=getattr(
                 cfg, "rdp_hover_jitter_tolerance_px", None
             ),
-            frame_settle_max_wait_s=getattr(
-                cfg, "rdp_frame_settle_max_wait_s", None
-            ),
+            frame_settle_max_wait_s=getattr(cfg, "rdp_frame_settle_max_wait_s", None),
             max_frame_age_s=cfg.rdp_max_frame_age_s,
             readiness_probe=readiness_probe,
             application_marker=cfg.rdp_application_marker,
@@ -311,9 +318,7 @@ def _build_rdp_backend(
         kwargs["session_marker"] = cfg.rdp_session_marker
         kwargs["remote_frame_contract"] = cfg.remote_frame_contract
         if getattr(cfg, "rdp_hover_jitter_tolerance_px", None) is not None:
-            kwargs["hover_jitter_tolerance_px"] = int(
-                cfg.rdp_hover_jitter_tolerance_px
-            )
+            kwargs["hover_jitter_tolerance_px"] = int(cfg.rdp_hover_jitter_tolerance_px)
         return RemoteDisplayBackend(window_client, **kwargs)
 
     raise ValueError(

@@ -342,9 +342,7 @@ class Win32LowLevelInputMonitor:
 
     def start(self, on_event: Callable[[YieldEvent], None]) -> None:
         if sys.platform != "win32":
-            raise RuntimeError(
-                "Win32LowLevelInputMonitor is only supported on Windows"
-            )
+            raise RuntimeError("Win32LowLevelInputMonitor is only supported on Windows")
         if self._thread is not None and self._thread.is_alive():
             return
         self._on_event = on_event
@@ -367,9 +365,7 @@ class Win32LowLevelInputMonitor:
         self._stop_requested.set()
         if sys.platform == "win32" and self._thread_id is not None:
             try:
-                ctypes.windll.user32.PostThreadMessageW(
-                    self._thread_id, WM_QUIT, 0, 0
-                )
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
             except Exception:
                 pass
         if self._thread is not None:
@@ -482,7 +478,9 @@ class Win32AudioCaptureMonitor:
         monitored_processes: Optional[Iterable[str]] = None,
     ) -> None:
         self._probe_fn = probe_fn
-        self._ignored = frozenset(p.strip().lower() for p in ignored_processes if p.strip())
+        self._ignored = frozenset(
+            p.strip().lower() for p in ignored_processes if p.strip()
+        )
         self._monitored = (
             frozenset(p.strip().lower() for p in monitored_processes if p.strip())
             if monitored_processes is not None
@@ -512,7 +510,9 @@ class Win32AudioCaptureMonitor:
         return self._filter(_query_windows_active_mic_processes())
 
 
-def _query_windows_active_mic_processes() -> list[str]:  # pragma: no cover - Windows only
+def _query_windows_active_mic_processes() -> list[
+    str
+]:  # pragma: no cover - Windows only
     """Query Windows registry CapabilityAccessManager + WASAPI fallback for active mic use.
 
     Windows 10/11 maintains live per-process microphone usage timestamps under
@@ -622,7 +622,9 @@ class HumanYieldMonitor:
         if callback is not None:
             callback(event)
 
-    def request_manual_pause(self, detail: str = "operator requested pause") -> YieldEvent:
+    def request_manual_pause(
+        self, detail: str = "operator requested pause"
+    ) -> YieldEvent:
         ev = YieldEvent(
             reason=YieldReason.MANUAL_PAUSE,
             source="operator",
@@ -632,7 +634,9 @@ class HumanYieldMonitor:
         self.record_event(ev)
         return ev
 
-    def trigger_emergency_stop(self, detail: str = "operator emergency stop") -> YieldEvent:
+    def trigger_emergency_stop(
+        self, detail: str = "operator emergency stop"
+    ) -> YieldEvent:
         ev = YieldEvent(
             reason=YieldReason.EMERGENCY_STOP,
             source="operator",
