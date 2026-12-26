@@ -755,6 +755,11 @@ class Postcondition(BaseModel):
     #: (``compiler.empty_result_guard``), where "2 matches were found" must
     #: not pass for "No matches were found.".
     exact: bool = False
+    #: When True, ``region`` is interpreted as an offset relative to the
+    #: resolved target's bounding box rather than absolute frame coordinates,
+    #: preventing false stops when a remote desktop session changes resolution
+    #: or reflows (rdp_avc_real Cause 4).
+    anchor_relative: bool = False
 
     #: TEXT_PRESENT / TEXT_ABSENT: the clock template of a ``text`` read from
     #: the clock (:mod:`openadapt_flow.clock_text`); checked as rendered from

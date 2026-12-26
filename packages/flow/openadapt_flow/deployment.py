@@ -198,6 +198,17 @@ class BackendConfig(BaseModel):
     #: Optional exact case-insensitive title. Zero or multiple exact matches are
     #: refused; the backend never selects a largest partial match.
     rdp_window_title: Optional[str] = None
+    #: Optional host-window preset name (``windows_app``, ``mstsc``, ``citrix``,
+    #: ``parallels``) for outside-VDI pixel attachment.
+    rdp_preset: Optional[str] = None
+    #: Optional hover-to-click jitter tolerance (0..4 px) for AVC444/H.264
+    #: remote-display sessions.
+    rdp_hover_jitter_tolerance_px: Optional[int] = Field(default=None, ge=0, le=4)
+    #: Optional bounded frame-settle wait (seconds) before identity checks on
+    #: remote-display sessions.
+    rdp_frame_settle_max_wait_s: Optional[float] = Field(default=None, ge=0.0, le=30.0)
+    #: Optional isolated VDI session identifier used to partition local state.
+    session_id: Optional[str] = None
 
     # -- canvas (no-DOM HTML5 <canvas> browser VDI / noVNC) ------------------
     #: CSS selector for the target HTML5 ``<canvas>`` element. Defaults to ``"canvas"``.
