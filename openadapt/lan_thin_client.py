@@ -160,23 +160,32 @@ class DifferentialFrameEncoder:
         self._prev_rgb = committed_rgb
 
 
-def _verify_tls_sha256_pin(server_url: str, expected_sha256_hex: str) -> None:
-    """Verify a self-signed LAN TLS server's exact SHA-256 certificate fingerprint."""
+def _verify_tls_sha256_pin(server_url: str, expected_sha256_hex: str) -> ssl.SSLContext:
+    """Verify server leaf cert SHA-256 and return a pinned SSLContext (never uses verify=False)."""
     parsed = urlparse(server_url)
     host = parsed.hostname or ""
     port = parsed.port or 443
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    probe_ctx = ssl.create_default_context()
+    probe_ctx.check_hostname = False
+    probe_ctx.verify_mode = ssl.CERT_NONE
     with socket.create_connection((host, port), timeout=5.0) as sock:
-        with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
+        with probe_ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
             der = tls_sock.getpeercert(binary_form=True)
+    if not der:
+        raise WrapBlockedError("LAN TLS peer presented no certificate", code="tls_pin_failed")
     actual = hashlib.sha256(der).hexdigest().lower()
-    if actual != expected_sha256_hex.strip().lower():
+    want = expected_sha256_hex.replace(":", "").strip().lower()
+    if actual != want:
         raise WrapBlockedError(
             f"LAN TLS certificate fingerprint mismatch: expected {expected_sha256_hex}, got {actual}",
             code="tls_pin_mismatch",
         )
+    # Enforce this exact verified certificate on EVERY subsequent HTTPS request!
+    pem = ssl.DER_cert_to_PEM_cert(der)
+    pinned_ctx = ssl.create_default_context(cadata=pem)
+    pinned_ctx.check_hostname = False
+    pinned_ctx.verify_mode = ssl.CERT_REQUIRED
+    return pinned_ctx
 
 
 class LANEncryptedGrounder:
@@ -200,8 +209,8 @@ class LANEncryptedGrounder:
         if http_client is not None:
             self._http = http_client
         elif tls_sha256_fingerprint and self.server_url.startswith("https://"):
-            _verify_tls_sha256_pin(self.server_url, tls_sha256_fingerprint)
-            self._http = httpx.Client(timeout=30.0, verify=False, trust_env=False)
+            pinned_ctx = _verify_tls_sha256_pin(self.server_url, tls_sha256_fingerprint)
+            self._http = httpx.Client(timeout=30.0, verify=pinned_ctx, trust_env=False)
         else:
             self._http = httpx.Client(timeout=30.0, trust_env=False)
         self._trusted_pub_key = trusted_server_pub_key

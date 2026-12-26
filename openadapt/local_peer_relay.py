@@ -25,6 +25,7 @@ import ipaddress
 import json
 import os
 import secrets
+import socket
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
@@ -97,8 +98,28 @@ def generate_pairing_code() -> str:
     return "-".join(raw[i : i + 5] for i in range(0, len(raw), 5))
 
 
-def assert_local_lan_only(endpoint_url: str, *, allow_tailscale: bool = False) -> str:
-    """Fail-closed egress guard: allow only loopback, RFC 1918 private IPs, or ``.local`` mDNS hosts."""
+def _is_allowed_local_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_tailscale: bool) -> bool:
+    if allow_tailscale and isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT:
+        return True
+    if (ip.is_private or ip.is_loopback or ip.is_link_local) and not (
+        isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT
+    ):
+        return True
+    return False
+
+
+def assert_local_lan_only(
+    endpoint_url: str,
+    *,
+    allow_tailscale: bool = False,
+    require_dns_resolution: bool = False,
+) -> str:
+    """Fail-closed egress guard: allow only loopback, RFC 1918 private IPs, or verified local hosts.
+
+    For hostnames (including ``*.local`` and ``*.ts.net``), resolves DNS via
+    ``socket.getaddrinfo`` and rejects the endpoint if ANY resolved IP is
+    public/non-local (prevents ``/etc/hosts`` or DNS rebinding bypasses).
+    """
     parsed = urlparse(endpoint_url)
     host = (parsed.hostname or "").strip().lower()
     if not host:
@@ -106,23 +127,43 @@ def assert_local_lan_only(endpoint_url: str, *, allow_tailscale: bool = False) -
             f"Invalid local peer endpoint URL: {endpoint_url!r}",
             code="invalid_local_endpoint",
         )
-    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
-        return host
-    if allow_tailscale and host.endswith(".ts.net"):
-        return host
     try:
         ip = ipaddress.ip_address(host)
-        if allow_tailscale and isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT:
+        if _is_allowed_local_ip(ip, allow_tailscale=allow_tailscale):
             return host
-        if (ip.is_private or ip.is_loopback or ip.is_link_local) and not (
-            isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT
-        ):
-            return host
+        raise WrapBlockedError(
+            f"Zero-egress LAN policy blocked non-local IP {endpoint_url!r}.",
+            code="public_egress_blocked",
+        )
     except ValueError:
         pass
+
+    allowed_hostname = (
+        host == "localhost"
+        or host.endswith(".local")
+        or (allow_tailscale and host.endswith(".ts.net"))
+    )
+    if allowed_hostname:
+        try:
+            infos = socket.getaddrinfo(host, None)
+            resolved_ips = {ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos}
+            if resolved_ips and all(_is_allowed_local_ip(rip, allow_tailscale=allow_tailscale) for rip in resolved_ips):
+                return host
+            raise WrapBlockedError(
+                f"Zero-egress LAN policy blocked {endpoint_url!r}: resolved to non-local IP(s) {sorted(str(x) for x in resolved_ips)}.",
+                code="public_egress_blocked",
+            )
+        except socket.gaierror:
+            if require_dns_resolution:
+                raise WrapBlockedError(
+                    f"Zero-egress LAN policy blocked unresolvable host {endpoint_url!r}.",
+                    code="unresolvable_local_endpoint",
+                )
+            return host
+
     raise WrapBlockedError(
         f"Zero-egress LAN policy blocked outbound endpoint {endpoint_url!r}; "
-        "only loopback, RFC 1918 private LAN IPs, or .local hosts are permitted"
+        "only loopback, RFC 1918 private LAN IPs, or verified .local hosts are permitted"
         + (" (or authorized Tailscale 100.64.0.0/10 / *.ts.net)" if allow_tailscale else "")
         + ".",
         code="public_egress_blocked",

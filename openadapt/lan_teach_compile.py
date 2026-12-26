@@ -11,14 +11,17 @@ Safety invariants enforced per security review:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from PIL import Image
 from playwright.sync_api import Page
 
@@ -41,11 +44,17 @@ class CompiledStep:
     step_name: str
     instruction: str
     selector: str
-    expected_text: str
     last_xy: list[int]
+    expected_text_sha256: str = ""  # SHA-256 hash only — NEVER persist raw DOM text / PHI on disk!
     vlm_teach_count: int = 1
     deterministic_replay_count: int = 0
     self_heal_count: int = 0
+    expected_text: str = ""  # hashed & stripped before saving to prevent local PHI persistence
+
+
+def _hash_label(text: str) -> str:
+    norm = (text or "").strip()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24] if norm else ""
 
 
 @dataclass(frozen=True)
@@ -79,7 +88,12 @@ class CompiledWorkflowStore:
 
     def save(self, step: CompiledStep) -> None:
         data = self._load_all()
-        data[f"{step.workflow_name}::{step.step_name}"] = asdict(step)
+        rec = asdict(step)
+        # Never persist raw DOM text on disk: hash into expected_text_sha256 and blank plaintext!
+        if rec.get("expected_text") and not rec.get("expected_text_sha256"):
+            rec["expected_text_sha256"] = _hash_label(str(rec["expected_text"]))
+        rec["expected_text"] = ""
+        data[f"{step.workflow_name}::{step.step_name}"] = rec
         self.path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
@@ -127,11 +141,12 @@ class SelfHealingLANExecutor:
         instruction: str,
         post_check: Callable[[Page], bool],
         identity_check: Callable[[Page], bool] | None = None,
+        is_mutating: bool = False,
         heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
         approval_cb: Callable[[dict[str, Any]], bool] | None = None,
         dry_run: bool = False,
     ) -> ExecutionStepReport:
-        """Click a target: 0-VLM replay if compiled & valid; else human-approved teach or self-heal.
+        """Click a target: 0-VLM replay for read-only steps; mutating steps require identity_check + approval.
 
         BOTH Run-1 Teach AND Self-Heal require explicit human confirmation via
         ``approval_cb`` (or ``heal_approval_cb``) BEFORE clicking, and re-verify
@@ -142,17 +157,24 @@ class SelfHealingLANExecutor:
         # CRITICAL: Check emergency abort switch BEFORE compiled replay or VLM grounding!
         if self.grounder.is_aborted:
             raise WrapBlockedError("Human takeover / abort switch active", code="human_takeover_abort")
+        if is_mutating and identity_check is None:
+            raise WrapBlockedError(
+                "Mutating DOM actions require an explicit identity_check callback",
+                code="identity_check_required",
+            )
         if identity_check is not None and not bool(identity_check(page)):
             raise WrapBlockedError("Context/patient identity check failed before DOM step", code="dom_identity_failed")
 
         compiled = self.store.get(workflow_name, step_name)
 
-        # Path A: Fast 0-VLM Deterministic Replay
+        # Path A: Fast 0-VLM Deterministic Replay (read-only automatic; mutating requires fresh human approval!)
         if compiled is not None and compiled.selector:
             loc = page.locator(compiled.selector)
             if loc.count() == 1 and loc.is_visible():
                 live_text = (loc.inner_text() or "").strip()
-                if not compiled.expected_text or live_text == compiled.expected_text:
+                live_hash = _hash_label(live_text)
+                expected_hash = compiled.expected_text_sha256 or _hash_label(compiled.expected_text)
+                if not expected_hash or live_hash == expected_hash:
                     if dry_run:
                         return ExecutionStepReport(
                             mode="dry_run_replay_proposal",
@@ -162,6 +184,22 @@ class SelfHealingLANExecutor:
                             ed25519_verified=True,
                             receipt_outcome="proposed_only",
                         )
+                    if is_mutating:
+                        gate_cb = approval_cb or heal_approval_cb
+                        replay_proposal = {
+                            "mode": "deterministic_replay_mutating",
+                            "workflow_name": workflow_name,
+                            "step_name": step_name,
+                            "selector": compiled.selector,
+                            "live_text": live_text,
+                        }
+                        if gate_cb is None or not bool(gate_cb(replay_proposal)):
+                            raise WrapBlockedError(
+                                f"Mutating replay refused without fresh human approval ({compiled.selector!r})",
+                                code="mutating_replay_approval_required",
+                            )
+                        if identity_check is not None and not bool(identity_check(page)):
+                            raise WrapBlockedError("Identity drifted during mutating replay approval", code="dom_identity_failed")
                     def _replay_click(*, step_key: str) -> dict[str, Any]:
                         loc.click()
                         return {"step_key": step_key, "selector": compiled.selector, "vlm_called": False}
@@ -279,7 +317,8 @@ class SelfHealingLANExecutor:
             step_name=step_name,
             instruction=instruction,
             selector=learned_selector,
-            expected_text=learned_text,
+            expected_text_sha256=_hash_label(learned_text),
+            expected_text="",  # Never persist raw DOM text on disk!
             last_xy=[grounded.x, grounded.y],
             vlm_teach_count=(compiled.vlm_teach_count if compiled else 1),
             deterministic_replay_count=(compiled.deterministic_replay_count if compiled else 0),
@@ -405,23 +444,58 @@ def _match_pixel_anchor(
 
 
 class SelfHealingPixelExecutor:
-    """Identity- & post-check-gated Pixel-Anchor Executor for Citrix/RDP/Desktop surfaces."""
+    """Identity- & post-check-gated Pixel-Anchor Executor for Citrix/RDP/Desktop surfaces.
 
-    def __init__(self, *, grounder: LANEncryptedGrounder, store_path: Path, min_match_score: float = 0.95) -> None:
+    Supports optional AES-256-GCM encryption at rest (``encryption_key``) and
+    automatic TTL retention pruning (``max_age_seconds``) so screenshot crops
+    are never left in plaintext or retained indefinitely on disk.
+    """
+
+    def __init__(
+        self,
+        *,
+        grounder: LANEncryptedGrounder,
+        store_path: Path,
+        min_match_score: float = 0.95,
+        encryption_key: bytes | None = None,
+        max_age_seconds: int = 86400,
+    ) -> None:
         self.grounder = grounder
         self.store_path = store_path
         self.min_match_score = min_match_score
+        self._aes_key = encryption_key
+        self._max_age_seconds = max_age_seconds
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
 
     def _load(self) -> dict[str, dict[str, Any]]:
         if not self.store_path.exists():
             return {}
-        return json.loads(self.store_path.read_text(encoding="utf-8"))
+        raw_bytes = self.store_path.read_bytes()
+        if self._aes_key is not None:
+            nonce, ct = raw_bytes[:12], raw_bytes[12:]
+            plain = AESGCM(self._aes_key).decrypt(nonce, ct, b"openadapt-pixel-anchors-v1")
+            data = json.loads(plain.decode("utf-8"))
+        else:
+            data = json.loads(raw_bytes.decode("utf-8"))
+        now = time.time()
+        return {
+            k: v
+            for k, v in data.items()
+            if (now - float(v.get("saved_at", now))) <= self._max_age_seconds
+        }
 
     def _save(self, step: PixelAnchorStep) -> None:
         data = self._load()
-        data[f"{step.workflow_name}::{step.step_name}"] = asdict(step)
-        self.store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        rec = asdict(step)
+        rec["saved_at"] = time.time()
+        data[f"{step.workflow_name}::{step.step_name}"] = rec
+        payload = json.dumps(data, indent=2).encode("utf-8")
+        if self._aes_key is not None:
+            nonce = os.urandom(12)
+            ct = AESGCM(self._aes_key).encrypt(nonce, payload, b"openadapt-pixel-anchors-v1")
+            self.store_path.write_bytes(nonce + ct)
+        else:
+            self.store_path.write_bytes(payload)
 
     def locate_on_frame(
         self,
@@ -442,7 +516,11 @@ class SelfHealingPixelExecutor:
             raise WrapBlockedError("Window/patient identity check failed on pixel surface", code="pixel_identity_failed")
 
         raw = self._load().get(f"{workflow_name}::{step_name}")
-        existing = PixelAnchorStep(**raw) if raw else None
+        if raw:
+            raw_clean = {k: v for k, v in raw.items() if k != "saved_at"}
+            existing = PixelAnchorStep(**raw_clean)
+        else:
+            existing = None
 
         if existing is not None:
             matched = _match_pixel_anchor(
@@ -477,11 +555,26 @@ class SelfHealingPixelExecutor:
                 code="pixel_heal_approval_required" if is_heal else "pixel_teach_approval_required",
             )
 
-        # TOCTOU defense: re-verify abort switch and fresh screen identity after human approval!
+        # TOCTOU defense: re-verify abort switch, fresh screen identity, AND target pixels after human approval!
         if self.grounder.is_aborted:
             raise WrapBlockedError("Human takeover / abort switch activated during approval", code="human_takeover_abort")
-        if fresh_frame_cb is not None and not bool(identity_check(fresh_frame_cb())):
-            raise WrapBlockedError("Pixel surface identity drifted during human approval", code="pixel_identity_failed")
+        if fresh_frame_cb is not None:
+            fresh_frame = fresh_frame_cb()
+            if not bool(identity_check(fresh_frame)):
+                raise WrapBlockedError("Pixel surface identity drifted during human approval", code="pixel_identity_failed")
+            approved_b64, _aw, _ah, _ox, _oy = _crop_anchor_b64(frame, grounded.x, grounded.y)
+            recheck = _match_pixel_anchor(
+                fresh_frame,
+                approved_b64,
+                click_offset_x=_ox,
+                click_offset_y=_oy,
+                min_score=0.90,
+            )
+            if recheck is None or abs(recheck[0] - grounded.x) > 4 or abs(recheck[1] - grounded.y) > 4:
+                raise WrapBlockedError(
+                    "Pixel target shifted or disappeared during human approval; refusing stale coordinates",
+                    code="pixel_target_drifted_after_approval",
+                )
 
         if not bool(post_check(grounded.x, grounded.y)):
             raise WrapBlockedError("Pixel VLM click+verify failed; anchor NOT saved", code="pixel_step_refuted")

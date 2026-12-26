@@ -23,6 +23,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -112,6 +113,7 @@ class ApprovedWritePlan:
     icd10_codes: list[str] = field(default_factory=list)
     cpt_code: str = ""
     clinician_approved: bool = False
+    expected_note_revision_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,7 @@ class EMRSelectors:
     patient_name_attr: str = "data-patient-name"
     dob_attr: str = "data-dob"
     note: str = "#clinical-note"
+    note_status_attr: str = "data-note-status"
     labs_panel: str = "#labs-panel"
     addendum: str = "#addendum-textarea"
     icd10: str = "#icd10-input"
@@ -171,9 +174,60 @@ class CapturedDayPipeline:
         selectors: EMRSelectors | None = None,
     ) -> None:
         self.ledger = WrapLedger(ledger_path)
+        self._lock_db_path = Path(f"{ledger_path}.locks.sqlite3")
+        self._init_reconciliation_lock_table()
         self.signing_key = signing_key or Ed25519PrivateKey.generate()
         self.source_ehr = source_ehr
         self.selectors = selectors or EMRSelectors()
+
+    def _init_reconciliation_lock_table(self) -> None:
+        with sqlite3.connect(self._lock_db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS encounter_reconciliation_locks (
+                    encounter_id TEXT PRIMARY KEY,
+                    patient_id TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    locked_at TEXT NOT NULL,
+                    reason TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def _get_reconciliation_lock(self, encounter_id: str) -> dict[str, str] | None:
+        with sqlite3.connect(self._lock_db_path) as conn:
+            row = conn.execute(
+                "SELECT encounter_id, patient_id, tier, locked_at, reason FROM encounter_reconciliation_locks WHERE encounter_id = ?",
+                (encounter_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {"encounter_id": row[0], "patient_id": row[1], "tier": row[2], "locked_at": row[3], "reason": row[4]}
+
+    def _set_reconciliation_lock(self, encounter_id: str, patient_id: str, tier: str, reason: str) -> None:
+        with sqlite3.connect(self._lock_db_path) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO encounter_reconciliation_locks
+                (encounter_id, patient_id, tier, locked_at, reason)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (encounter_id, patient_id, tier, datetime.now(timezone.utc).isoformat(), reason),
+            )
+            conn.commit()
+
+    def clear_reconciliation_lock(self, encounter_id: str, *, clinician_id: str, reason: str) -> bool:
+        """Explicitly clear a persistent reconciliation lock after human chart verification."""
+        if not clinician_id.strip() or not reason.strip():
+            raise ValueError("clinician_id and reason are required to clear a reconciliation lock.")
+        with sqlite3.connect(self._lock_db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM encounter_reconciliation_locks WHERE encounter_id = ?",
+                (encounter_id,),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
     def capture_encounter_from_page(
         self,
@@ -303,14 +357,72 @@ class CapturedDayPipeline:
                     code="identity_drift_pre_save",
                 )
 
+        # Persistent reconciliation lock: NEVER allow retry on an encounter with an unclear prior save
+        # even if a field changed and would produce a new payload_hash!
+        active_lock = self._get_reconciliation_lock(plan.encounter_id)
+        if active_lock is not None:
+            return EncounterWriteResult(
+                encounter_id=plan.encounter_id,
+                patient_id=plan.patient_id,
+                status="needs_reconciliation",
+                tiers_written=[],
+                clinician_attestation_preserved=True,
+                ed25519_verified=False,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                detail=f"Persistent reconciliation lock active since {active_lock['locked_at']}: {active_lock['reason']}",
+            )
+
         if merge_mode not in {"append", "overwrite_if_empty", "force_overwrite"}:
             raise ValueError(f"Unsupported merge_mode: {merge_mode!r}")
+
+        # Verify unsigned note status and optional note-revision binding BEFORE touching any field!
+        note_loc = page.locator(s.note)
+        if note_loc.count() > 0:
+            note_status = (note_loc.get_attribute(s.note_status_attr) or "").strip().lower()
+            if note_status in {"signed", "locked", "closed", "finalized"}:
+                return EncounterWriteResult(
+                    encounter_id=plan.encounter_id,
+                    patient_id=plan.patient_id,
+                    status="blocked_signed_note",
+                    tiers_written=[],
+                    clinician_attestation_preserved=True,
+                    ed25519_verified=False,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    detail=f"Refusing write to non-unsigned note (status={note_status!r}).",
+                )
+            if plan.expected_note_revision_sha256:
+                live_note_hash = hashlib.sha256((note_loc.inner_text() or "").strip().encode("utf-8")).hexdigest()[:16]
+                if live_note_hash != plan.expected_note_revision_sha256:
+                    return EncounterWriteResult(
+                        encounter_id=plan.encounter_id,
+                        patient_id=plan.patient_id,
+                        status="blocked_stale_note",
+                        tiers_written=[],
+                        clinician_attestation_preserved=True,
+                        ed25519_verified=False,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                        detail=f"Note revision changed since approval (expected {plan.expected_note_revision_sha256}, saw {live_note_hash}).",
+                    )
 
         # Snapshot current on-screen fields so we NEVER silently overwrite clinician text
         # AND so A -> B -> A revert is NOT skipped as a ledger replay!
         existing_addendum = page.locator(s.addendum).input_value()
         existing_icd10 = page.locator(s.icd10).input_value()
         existing_cpt = page.locator(s.cpt).input_value()
+
+        # Never silently overwrite an existing CPT charge in append or overwrite_if_empty modes!
+        if WriteRiskTier.TIER_3_CHARGES in allowed_tiers and plan.cpt_code:
+            if existing_cpt.strip() and existing_cpt.strip() != plan.cpt_code and merge_mode != "force_overwrite":
+                return EncounterWriteResult(
+                    encounter_id=plan.encounter_id,
+                    patient_id=plan.patient_id,
+                    status="blocked_existing_content",
+                    tiers_written=[],
+                    clinician_attestation_preserved=True,
+                    ed25519_verified=False,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    detail=f"Existing CPT {existing_cpt!r} present; refusing overwrite with {plan.cpt_code!r} in merge_mode={merge_mode!r}.",
+                )
 
         # Compute non-destructive target values according to merge_mode
         target_addendum = plan.addendum_text
@@ -397,6 +509,9 @@ class CapturedDayPipeline:
                     code="unapproved_higher_tier_dirty",
                 )
 
+            # CRITICAL: Verify patient identity BEFORE filling ANY field (prevents autosave on wrong chart!)
+            _assert_banner_matches(page, "pre_fill")
+
             written: list[str] = []
             if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and target_addendum:
                 page.fill(s.addendum, target_addendum)
@@ -479,6 +594,8 @@ class CapturedDayPipeline:
         except WrapBlockedError as exc:
             err_code = str(getattr(exc, "code", "") or "")
             is_uncertain = "uncertain" in err_code.lower() or "ledger" in err_code.lower()
+            if is_uncertain:
+                self._set_reconciliation_lock(plan.encounter_id, plan.patient_id, plan.max_risk_tier.value, str(exc))
             return EncounterWriteResult(
                 encounter_id=plan.encounter_id,
                 patient_id=plan.patient_id,
@@ -490,6 +607,9 @@ class CapturedDayPipeline:
                 detail=str(exc),
             )
         except Exception as exc:
+            self._set_reconciliation_lock(
+                plan.encounter_id, plan.patient_id, plan.max_risk_tier.value, f"Unclear save state: {exc}"
+            )
             return EncounterWriteResult(
                 encounter_id=plan.encounter_id,
                 patient_id=plan.patient_id,
@@ -498,12 +618,19 @@ class CapturedDayPipeline:
                 clinician_attestation_preserved=True,
                 ed25519_verified=False,
                 latency_ms=round((time.perf_counter() - t0) * 1000, 1),
-                detail=f"Unclear save state — never auto-retried: {exc}",
+                detail=f"Unclear save state — persistently locked until reconciled: {exc}",
             )
 
         sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
         outcome_val = getattr(res.receipt.outcome, "value", str(res.receipt.outcome))
         confirmed = outcome_val == WrapOutcome.CONFIRMED.value and sig_ok
+        if not confirmed:
+            self._set_reconciliation_lock(
+                plan.encounter_id,
+                plan.patient_id,
+                plan.max_risk_tier.value,
+                f"Unconfirmed outcome: {res.receipt.checked_how}:{outcome_val}",
+            )
         return EncounterWriteResult(
             encounter_id=plan.encounter_id,
             patient_id=plan.patient_id,
