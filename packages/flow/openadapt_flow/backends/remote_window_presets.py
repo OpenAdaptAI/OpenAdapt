@@ -38,6 +38,8 @@ class RemoteWindowPreset:
     name: str
     display_name: str
     owners_by_platform: dict[str, tuple[str, ...]]
+    ignored_titles: tuple[str, ...] = ()
+    min_client_size: tuple[int, int] = (320, 200)
     hover_jitter_tolerance_px: int = 2
     frame_settle_max_wait_s: float = 1.5
     frame_settle_poll_s: float = DEFAULT_FRAME_SETTLE_POLL_S
@@ -51,6 +53,17 @@ class RemoteWindowPreset:
             else ("darwin" if plat == "darwin" else "linux")
         )
         return self.owners_by_platform.get(key, ())
+
+    def accepts_window(self, win: WindowInfo) -> bool:
+        """Return False for launcher/connection dialogs that aren't a VDI session."""
+        norm_title = (win.title or "").strip().lower()
+        if any(norm_title == t.strip().lower() for t in self.ignored_titles):
+            return False
+        _, _, w, h = win.bounds
+        min_w, min_h = self.min_client_size
+        if w < min_w or h < min_h:
+            return False
+        return True
 
 
 #: Declarative registry of supported outside-VDI host-window remote clients.
@@ -76,6 +89,9 @@ REMOTE_WINDOW_PRESETS: dict[str, RemoteWindowPreset] = {
             "darwin": ("Microsoft Remote Desktop", "Windows App"),
             "linux": ("xfreerdp",),
         },
+        # Exclude the bare launcher/connection dialog ("Remote Desktop Connection");
+        # live RDP sessions include the target host ("<host> - Remote Desktop Connection").
+        ignored_titles=("Remote Desktop Connection",),
         hover_jitter_tolerance_px=2,
         frame_settle_max_wait_s=1.5,
     ),
@@ -144,6 +160,8 @@ def list_host_windows(
             except Exception:
                 continue
             for win in matches:
+                if not p.accepts_window(win):
+                    continue
                 key = (int(win.pid), int(win.window_id))
                 if key in seen:
                     continue
@@ -190,6 +208,8 @@ def resolve_preset_owner(
     matched_owners: list[tuple[str, WindowInfo]] = []
     for owner in candidates:
         for win in client.find_windows(owner, window_title):
+            if window_title is None and not preset.accepts_window(win):
+                continue
             matched_owners.append((owner, win))
 
     if len(matched_owners) == 1:

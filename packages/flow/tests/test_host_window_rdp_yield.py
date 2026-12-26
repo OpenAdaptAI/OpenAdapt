@@ -83,7 +83,7 @@ class _FakeWindowClient:
 
     def __init__(self, windows: list[WindowInfo]) -> None:
         self._windows = list(windows)
-        self._png = _solid_png()
+        self._png = _solid_png(640, 360)
         self.clicks: list[tuple[float, float]] = []
 
     def find_windows(self, owner: str, title: Optional[str]) -> list[WindowInfo]:
@@ -112,7 +112,7 @@ class _FakeWindowClient:
         return None
 
     def capture(self, _window_id: int) -> tuple[bytes, int, int]:
-        return (self._png, 120, 80)
+        return (self._png, 640, 360)
 
     def click(self, x: float, y: float, *, double: bool = False) -> None:
         self.clicks.append((x, y))
@@ -151,7 +151,7 @@ def test_windows_app_preset_attaches_and_lists_windows() -> None:
         pid=1001,
         owner="msrdc.exe",
         title="ClientA-AVD",
-        bounds=(0.0, 0.0, 120.0, 80.0),
+        bounds=(0.0, 0.0, 1280.0, 720.0),
         on_screen=True,
     )
     client = _FakeWindowClient([win])
@@ -172,11 +172,35 @@ def test_windows_app_preset_attaches_and_lists_windows() -> None:
     assert frame.startswith(b"\x89PNG")
 
 
+def test_mstsc_preset_ignores_launcher_dialog_and_selects_live_session() -> None:
+    dialog = WindowInfo(
+        window_id=66092,
+        pid=5244,
+        owner="mstsc.exe",
+        title="Remote Desktop Connection",
+        bounds=(207.0, 272.0, 594.0, 144.0),
+        on_screen=True,
+    )
+    session = WindowInfo(
+        window_id=66120,
+        pid=5244,
+        owner="mstsc.exe",
+        title="10.43.1.7 - Remote Desktop Connection",
+        bounds=(0.0, 0.0, 1280.0, 720.0),
+        on_screen=True,
+    )
+    client = _FakeWindowClient([dialog, session])
+    inv = list_host_windows(client, preset="mstsc", platform="win32")
+    assert len(inv) == 1
+    assert inv[0]["title"] == "10.43.1.7 - Remote Desktop Connection"
+    assert inv[0]["window_id"] == 66120
+
+
 def test_windows_app_preset_refuses_ambiguous_multi_vdi_windows() -> None:
     client = _FakeWindowClient(
         [
-            WindowInfo(window_id=1, pid=100, owner="msrdc.exe", title="ClientA-AVD", bounds=(0, 0, 120, 80), on_screen=True),
-            WindowInfo(window_id=2, pid=101, owner="WindowsApp.exe", title="ClientB-W365", bounds=(0, 0, 120, 80), on_screen=True),
+            WindowInfo(window_id=1, pid=100, owner="msrdc.exe", title="ClientA-AVD", bounds=(0, 0, 1280, 720), on_screen=True),
+            WindowInfo(window_id=2, pid=101, owner="WindowsApp.exe", title="ClientB-W365", bounds=(0, 0, 1280, 720), on_screen=True),
         ]
     )
     with pytest.raises(RemoteDisplayError, match="ambiguous"):
@@ -380,7 +404,7 @@ def test_active_call_auto_pause_and_manual_override() -> None:
 
 
 def test_host_window_backend_aborts_click_on_human_yield() -> None:
-    win = WindowInfo(window_id=9, pid=300, owner="msrdc.exe", title="ClientA-AVD", bounds=(0, 0, 120, 80), on_screen=True)
+    win = WindowInfo(window_id=9, pid=300, owner="msrdc.exe", title="ClientA-AVD", bounds=(0, 0, 640, 360), on_screen=True)
     client = _FakeWindowClient([win])
     yield_mon = HumanYieldMonitor()
     backend = HostWindowRemoteBackend(
