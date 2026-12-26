@@ -278,7 +278,7 @@ class HostWindowRemoteBackend(RemoteDisplayBackend):
         return self._preset
 
     @property
-    def session_identity(self) -> SessionIdentity:
+    def workspace_identity(self) -> SessionIdentity:
         return self._session_identity
 
     @property
