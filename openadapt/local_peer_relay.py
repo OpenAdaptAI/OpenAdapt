@@ -115,8 +115,16 @@ def generate_pairing_code() -> str:
     return f"{num}-{w1}-{w2}"
 
 
-def assert_local_lan_only(endpoint_url: str) -> str:
-    """Fail-closed egress guard: allow only loopback, RFC 1918 private IPs, or ``.local`` mDNS hosts."""
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def assert_local_lan_only(endpoint_url: str, *, allow_tailscale: bool = False) -> str:
+    """Fail-closed egress guard: allow only loopback, RFC 1918 private IPs, or ``.local`` mDNS hosts.
+
+    When ``allow_tailscale=True`` is explicitly enabled for an authorized
+    Tailscale tailnet, also permits RFC 6598 CGNAT (``100.64.0.0/10``) and
+    ``*.ts.net`` MagicDNS hostnames while continuing to block public hosts.
+    """
     parsed = urlparse(endpoint_url)
     host = (parsed.hostname or "").strip().lower()
     if not host:
@@ -126,15 +134,23 @@ def assert_local_lan_only(endpoint_url: str) -> str:
         )
     if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
         return host
+    if allow_tailscale and host.endswith(".ts.net"):
+        return host
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local:
+        if allow_tailscale and isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT:
+            return host
+        if (ip.is_private or ip.is_loopback or ip.is_link_local) and not (
+            isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT
+        ):
             return host
     except ValueError:
         pass
     raise WrapBlockedError(
-        f"Zero-egress LAN policy blocked outbound public endpoint {endpoint_url!r}; "
-        "only loopback, RFC 1918 private LAN IPs, or .local hosts are permitted.",
+        f"Zero-egress LAN policy blocked outbound endpoint {endpoint_url!r}; "
+        "only loopback, RFC 1918 private LAN IPs, or .local hosts are permitted"
+        + (" (or authorized Tailscale 100.64.0.0/10 / *.ts.net)" if allow_tailscale else "")
+        + ".",
         code="public_egress_blocked",
     )
 

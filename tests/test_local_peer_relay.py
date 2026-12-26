@@ -102,3 +102,24 @@ def test_end_to_end_wrapped_local_peer_with_ed25519_receipt(tmp_path: Path) -> N
     res = wrapped(endpoint_host=host, payload_sha256=digest)
     assert str(res.receipt.outcome) == "confirmed"
     assert verify_wrap_receipt(res.receipt, trusted_keys=[priv.public_key()]) is True
+
+
+def test_assert_local_lan_only_tailscale_opt_in() -> None:
+    # Tailscale CGNAT and *.ts.net are BLOCKED by default
+    with pytest.raises(WrapBlockedError):
+        assert_local_lan_only("https://100.64.1.20:8443/v1")
+    with pytest.raises(WrapBlockedError):
+        assert_local_lan_only("https://macbook-pro.tail1234.ts.net:8443/v1")
+
+    # Explicitly opting in permits authorized Tailscale tailnet hosts
+    assert assert_local_lan_only("https://100.64.1.20:8443/v1", allow_tailscale=True) == "100.64.1.20"
+    assert (
+        assert_local_lan_only("https://macbook-pro.tail1234.ts.net:8443/v1", allow_tailscale=True)
+        == "macbook-pro.tail1234.ts.net"
+    )
+
+    # Public hosts remain BLOCKED even with allow_tailscale=True
+    with pytest.raises(WrapBlockedError):
+        assert_local_lan_only("https://api.openai.com/v1", allow_tailscale=True)
+    with pytest.raises(WrapBlockedError):
+        assert_local_lan_only("https://8.8.8.8:443/v1", allow_tailscale=True)

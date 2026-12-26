@@ -281,3 +281,37 @@ def create_lan_vlm_app(
         return {"session_id": req.session_id, "envelope": enc_resp.to_dict()}
 
     return app, code, priv_key
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint: ``python -m openadapt.lan_vlm_server --backend ollama --model qwen2.5vl:7b``."""
+    import argparse
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="OpenAdapt Zero-Egress Local-LAN VLM Server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; use LAN IP for multi-device)")
+    parser.add_argument("--port", type=int, default=8443, help="Bind port (default: 8443)")
+    parser.add_argument("--backend", choices=["ollama", "openai-compat", "test"], default="ollama")
+    parser.add_argument("--vlm-url", default="http://127.0.0.1:11434", help="Local upstream VLM URL (must be loopback/LAN)")
+    parser.add_argument("--model", default="qwen2.5vl:7b", help="Local VLM model name")
+    parser.add_argument("--pairing-code", default=None, help="Optional explicit one-time pairing code")
+    args = parser.parse_args(argv)
+
+    backend: LocalVLMBackend
+    if args.backend == "ollama":
+        backend = OllamaLocalVLMBackend(base_url=args.vlm_url, model=args.model)
+    elif args.backend == "openai-compat":
+        backend = OpenAICompatLocalVLMBackend(base_url=args.vlm_url, model=args.model)
+    else:
+        backend = DeterministicTestVLMBackend()
+
+    app, code, priv_key = create_lan_vlm_app(backend=backend, pairing_code=args.pairing_code)
+    pub_b64 = base64.b64encode(priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+    print(f"OpenAdapt Local-LAN VLM Server listening on http://{args.host}:{args.port}")
+    print(f"One-time pairing code : {code}")
+    print(f"Ed25519 public key    : {pub_b64}")
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

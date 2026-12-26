@@ -156,10 +156,12 @@ class LANEncryptedGrounder:
         http_client: httpx.Client | None = None,
         trusted_server_pub_key: Ed25519PublicKey | None = None,
         abort_event: threading.Event | None = None,
+        allow_tailscale: bool = False,
     ) -> None:
         # Fail closed immediately if caller supplies a non-LAN public URL
-        assert_local_lan_only(server_url)
+        assert_local_lan_only(server_url, allow_tailscale=allow_tailscale)
         self.server_url = server_url.rstrip("/")
+        self._allow_tailscale = allow_tailscale
         self._http = http_client or httpx.Client(timeout=30.0)
         self._trusted_pub_key = trusted_server_pub_key
         self._abort_event = abort_event or threading.Event()
@@ -172,7 +174,7 @@ class LANEncryptedGrounder:
 
     def pair(self, pairing_code: str) -> str:
         """Execute forward-secret X25519 handshake authenticated by one-time pairing code."""
-        assert_local_lan_only(self.server_url)
+        assert_local_lan_only(self.server_url, allow_tailscale=self._allow_tailscale)
         client_priv, client_pub_b64 = generate_x25519_keypair()
         salt = os.urandom(16)
         salt_b64 = base64.b64encode(salt).decode("ascii")
@@ -216,7 +218,7 @@ class LANEncryptedGrounder:
         if self._cipher is None or self._trusted_pub_key is None:
             raise WrapBlockedError("LANEncryptedGrounder must call pair() before ground_frame()", code="not_paired")
 
-        assert_local_lan_only(self.server_url)
+        assert_local_lan_only(self.server_url, allow_tailscale=self._allow_tailscale)
         if not use_delta:
             self._encoder.reset()
         packet = self._encoder.encode(image)
