@@ -160,3 +160,53 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
 
             browser.close()
     server.should_exit = True
+
+
+def test_pixel_anchor_teach_zero_vlm_replay_and_drift_heal_for_citrix_surfaces(tmp_path: Path) -> None:
+    """Proves 0-VLM pixel-anchor replay & self-healing on pure-pixel frames (no DOM needed — Citrix/RDP ready)."""
+    from PIL import Image, ImageDraw
+    from openadapt.lan_teach_compile import SelfHealingPixelExecutor
+
+    def _draw_screen(btn_xy: tuple[int, int], color: tuple[int, int, int]) -> Image.Image:
+        img = Image.new("RGB", (640, 360), color=(240, 244, 248))
+        d = ImageDraw.Draw(img)
+        x, y = btn_xy
+        d.rectangle((x - 30, y - 16, x + 30, y + 16), fill=color, outline=(15, 23, 42), width=2)
+        d.line((x - 15, y, x + 15, y), fill=(255, 255, 255), width=3)
+        return img
+
+    vlm = _CountingButtonBackend()
+    vlm.target_xy = (140, 120)
+    vlm_app, code, server_key = create_lan_vlm_app(backend=vlm)
+
+    with TestClient(vlm_app, base_url="http://127.0.0.1:8443") as client:
+        grounder = LANEncryptedGrounder(
+            "http://127.0.0.1:8443",
+            http_client=client,
+            trusted_server_pub_key=server_key.public_key(),
+        )
+        grounder.pair(code)
+        px_exec = SelfHealingPixelExecutor(grounder=grounder, store_path=tmp_path / "pixel_anchors.json")
+
+        # Run 1 (Teach on pixel-only frame): calls LAN VLM once, stores 48x48 anchor crop
+        f1 = _draw_screen((140, 120), (22, 163, 74))
+        r1 = px_exec.locate_on_frame(frame=f1, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
+        assert r1["mode"] == "teach_vlm" and r1["vlm_called"] is True and vlm.calls == 1
+
+        # Run 2 (0-VLM Pixel Replay — button shifted 120px right, same visual style!): found with 0 VLM calls!
+        f2 = _draw_screen((260, 180), (22, 163, 74))
+        r2 = px_exec.locate_on_frame(frame=f2, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
+        assert r2["mode"] == "pixel_anchor_replay" and r2["vlm_called"] is False and vlm.calls == 1
+        assert abs(r2["x"] - 260) <= 4 and abs(r2["y"] - 180) <= 4
+
+        # Run 3 (Citrix/Epic UI restyle — button color/shape changed completely -> Self-Heal via LAN VLM!)
+        vlm.target_xy = (480, 240)
+        f3 = Image.new("RGB", (640, 360), color=(240, 244, 248))
+        d3 = ImageDraw.Draw(f3)
+        d3.ellipse((455, 215, 505, 265), fill=(37, 99, 235))
+        r3 = px_exec.locate_on_frame(frame=f3, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
+        assert r3["mode"] == "self_heal_vlm" and r3["vlm_called"] is True and vlm.calls == 2
+
+        # Run 4 (Post-heal 0-VLM Pixel Replay on new blue circular button!)
+        r4 = px_exec.locate_on_frame(frame=f3, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
+        assert r4["mode"] == "pixel_anchor_replay" and r4["vlm_called"] is False and vlm.calls == 2

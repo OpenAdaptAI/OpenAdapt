@@ -218,3 +218,152 @@ class SelfHealingLANExecutor:
             ed25519_verified=sig_ok,
             receipt_outcome=str(getattr(res.receipt.outcome, "value", res.receipt.outcome)),
         )
+
+
+# --- Pixel-Anchor Self-Healing Executor for Pixel-Only Surfaces (Citrix / RDP / Desktop) ---
+
+
+@dataclass
+class PixelAnchorStep:
+    workflow_name: str
+    step_name: str
+    instruction: str
+    anchor_png_b64: str
+    anchor_w: int
+    anchor_h: int
+    last_xy: list[int]
+    replay_count: int = 0
+    self_heal_count: int = 0
+
+
+def _crop_anchor_b64(img: Image.Image, x: int, y: int, half: int = 24) -> tuple[str, int, int]:
+    import base64
+
+    rgb = img.convert("RGB")
+    x0 = max(0, x - half)
+    y0 = max(0, y - half)
+    x1 = min(rgb.width, x + half)
+    y1 = min(rgb.height, y + half)
+    crop = rgb.crop((x0, y0, x1, y1))
+    buf = io.BytesIO()
+    crop.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii"), crop.width, crop.height
+
+
+def _match_pixel_anchor(frame: Image.Image, anchor_png_b64: str, min_score: float = 0.95) -> tuple[int, int, float] | None:
+    """Zero-VLM CPU pixel-anchor matcher (normalized cross-correlation via NumPy)."""
+    import base64
+    import numpy as np
+
+    anchor = Image.open(io.BytesIO(base64.b64decode(anchor_png_b64))).convert("L")
+    gray = frame.convert("L")
+    f_arr = np.asarray(gray, dtype=np.float32)
+    t_arr = np.asarray(anchor, dtype=np.float32)
+    th, tw = t_arr.shape
+    fh, fw = f_arr.shape
+    if th > fh or tw > fw:
+        return None
+
+    t_zero = t_arr - t_arr.mean()
+    t_norm = float(np.linalg.norm(t_zero))
+    if t_norm < 1e-6:
+        return None
+
+    # Coarse-to-fine stride search on CPU (fast, zero OpenCV dependency)
+    best_score = -1.0
+    best_xy = (0, 0)
+    stride = 8
+    for y in range(0, fh - th + 1, stride):
+        for x in range(0, fw - tw + 1, stride):
+            patch = f_arr[y : y + th, x : x + tw]
+            p_zero = patch - patch.mean()
+            p_norm = float(np.linalg.norm(p_zero))
+            if p_norm < 1e-6:
+                continue
+            score = float(np.sum(p_zero * t_zero) / (p_norm * t_norm))
+            if score > best_score:
+                best_score = score
+                best_xy = (x, y)
+
+    # Local 1px refinement around best coarse peak
+    bx, by = best_xy
+    for y in range(max(0, by - stride), min(fh - th + 1, by + stride + 1)):
+        for x in range(max(0, bx - stride), min(fw - tw + 1, bx + stride + 1)):
+            patch = f_arr[y : y + th, x : x + tw]
+            p_zero = patch - patch.mean()
+            p_norm = float(np.linalg.norm(p_zero))
+            if p_norm < 1e-6:
+                continue
+            score = float(np.sum(p_zero * t_zero) / (p_norm * t_norm))
+            if score > best_score:
+                best_score = score
+                best_xy = (x, y)
+
+    if best_score < min_score:
+        return None
+    return best_xy[0] + tw // 2, best_xy[1] + th // 2, best_score
+
+
+class SelfHealingPixelExecutor:
+    """Teach-Once (LAN VLM) -> 0-VLM Pixel-Anchor Replay -> Self-Heal on UI Drift for Citrix/RDP/Desktop."""
+
+    def __init__(self, *, grounder: LANEncryptedGrounder, store_path: Path, min_match_score: float = 0.95) -> None:
+        self.grounder = grounder
+        self.store_path = store_path
+        self.min_match_score = min_match_score
+        self.store_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if not self.store_path.exists():
+            return {}
+        return json.loads(self.store_path.read_text(encoding="utf-8"))
+
+    def _save(self, step: PixelAnchorStep) -> None:
+        data = self._load()
+        data[f"{step.workflow_name}::{step.step_name}"] = asdict(step)
+        self.store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def locate_on_frame(
+        self,
+        *,
+        frame: Image.Image,
+        workflow_name: str,
+        step_name: str,
+        instruction: str,
+    ) -> dict[str, Any]:
+        """Return ``{x, y, mode, vlm_called, match_score}`` using 0-VLM pixel replay when anchor matches."""
+        raw = self._load().get(f"{workflow_name}::{step_name}")
+        existing = PixelAnchorStep(**raw) if raw else None
+
+        if existing is not None:
+            matched = _match_pixel_anchor(frame, existing.anchor_png_b64, min_score=self.min_match_score)
+            if matched is not None:
+                mx, my, score = matched
+                existing.replay_count += 1
+                existing.last_xy = [mx, my]
+                self._save(existing)
+                return {"x": mx, "y": my, "mode": "pixel_anchor_replay", "vlm_called": False, "match_score": round(score, 4)}
+
+        # Teach (Run 1) or Self-Heal (pixel drift) via Local-LAN VLM
+        grounded = self.grounder.ground_frame(frame, instruction)
+        anchor_b64, aw, ah = _crop_anchor_b64(frame, grounded.x, grounded.y)
+        is_heal = existing is not None
+        step = PixelAnchorStep(
+            workflow_name=workflow_name,
+            step_name=step_name,
+            instruction=instruction,
+            anchor_png_b64=anchor_b64,
+            anchor_w=aw,
+            anchor_h=ah,
+            last_xy=[grounded.x, grounded.y],
+            replay_count=(existing.replay_count if existing else 0),
+            self_heal_count=((existing.self_heal_count + 1) if existing else 0),
+        )
+        self._save(step)
+        return {
+            "x": grounded.x,
+            "y": grounded.y,
+            "mode": "self_heal_vlm" if is_heal else "teach_vlm",
+            "vlm_called": True,
+            "match_score": grounded.confidence,
+        }
