@@ -320,6 +320,7 @@ def create_lan_vlm_app(
     state: dict[str, Any] = {
         "pairing_consumed": False,
         "failed_handshakes": 0,
+        "lockout_until": 0.0,
         "sessions": {},
         "_tmp_dir": _tmp_dir,
     }
@@ -336,14 +337,23 @@ def create_lan_vlm_app(
 
     @app.post("/v1/lan/handshake")
     def handshake(req: HandshakeRequest) -> dict[str, str]:
-        if state["failed_handshakes"] >= MAX_FAILED_HANDSHAKES:
-            raise HTTPException(status_code=429, detail="Pairing locked out after too many failed attempts")
+        import time as _time
+
+        now = _time.monotonic()
+        if state["lockout_until"] > now:
+            raise HTTPException(status_code=429, detail="Pairing temporarily locked out after repeated failed attempts")
+        if state["lockout_until"] > 0.0 and state["lockout_until"] <= now:
+            # Cooldown expired: reset failed attempt counter
+            state["failed_handshakes"] = 0
+            state["lockout_until"] = 0.0
         if state["pairing_consumed"]:
             raise HTTPException(status_code=403, detail="One-time pairing secret already consumed")
 
         salt = base64.b64decode(req.salt_b64)
         if not verify_pairing_mac(code, salt, req.client_pub_b64, "client", req.client_mac_b64):
             state["failed_handshakes"] += 1
+            if state["failed_handshakes"] >= MAX_FAILED_HANDSHAKES:
+                state["lockout_until"] = now + 300.0
             raise HTTPException(status_code=401, detail="Invalid pairing secret authentication")
 
         server_priv, server_pub_b64 = generate_x25519_keypair()

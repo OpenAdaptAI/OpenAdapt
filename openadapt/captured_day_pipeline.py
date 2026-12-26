@@ -137,6 +137,25 @@ class CapturedDayMetrics:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class EMRSelectors:
+    """Configurable DOM selectors so CapturedDayPipeline works on any browser EMR."""
+
+    banner: str = "#patient-banner"
+    patient_id_attr: str = "data-patient-id"
+    encounter_id_attr: str = "data-encounter-id"
+    patient_name_attr: str = "data-patient-name"
+    dob_attr: str = "data-dob"
+    note: str = "#clinical-note"
+    labs_panel: str = "#labs-panel"
+    addendum: str = "#addendum-textarea"
+    icd10: str = "#icd10-input"
+    cpt: str = "#cpt-select"
+    save_button: str = "#btn-save-coding"
+    save_status: str = "#save-status"
+    persisted_selector: str = '#save-status[data-status="persisted"]'
+
+
 class CapturedDayPipeline:
     """End-state OpenAdapt clinical day reader + risk-ordered verified writer."""
 
@@ -146,10 +165,12 @@ class CapturedDayPipeline:
         ledger_path: Path,
         signing_key: Ed25519PrivateKey | None = None,
         source_ehr: str = "synthetic_emr",
+        selectors: EMRSelectors | None = None,
     ) -> None:
         self.ledger = WrapLedger(ledger_path)
         self.signing_key = signing_key or Ed25519PrivateKey.generate()
         self.source_ehr = source_ehr
+        self.selectors = selectors or EMRSelectors()
 
     def capture_encounter_from_page(self, page: Page, *, capture_labs: bool = False) -> CapturedEncounter:
         """Read active encounter DOM into a CapturedEncounter with explicit not_checked provenance."""
@@ -287,7 +308,7 @@ class CapturedDayPipeline:
                 "patient_name": plan.patient_name,
                 "dob": plan.dob,
             },
-            identity_keys=("patient_id", "encounter_id"),
+            identity_keys=("patient_id", "encounter_id", "patient_name", "dob"),
             check=_reopen_verify,
             checked_how="reopened",
             ledger=self.ledger,

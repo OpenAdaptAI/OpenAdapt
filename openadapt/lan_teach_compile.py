@@ -1,18 +1,12 @@
-"""Teach-Once, Replay-Forever, Self-Heal-on-Drift loop for Local-LAN VLM Computer Use.
+"""Teach-Once, Replay-Forever, Self-Heal-on-Drift loop for Local-LAN VLM Computer Use (hardened).
 
-Bridges OpenAdapt's local-LAN VLM grounder (``LANEncryptedGrounder``) with
-deterministic zero-VLM replay:
-
-1. **Run 1 (Teach):** Local LAN VLM (e.g., ``qwen2.5vl:7b``) grounds the target
-   element on screen. The workstation inspects the live element at ``(x, y)``
-   (DOM selector + visible text) and compiles a deterministic ``CompiledStep``
-   to ``workflow.json``.
-2. **Runs 2..N (0-VLM Replay):** Replays directly via the compiled structural
-   locator with **0 VLM calls** (sub-20 ms local execution).
-3. **UI Drift (Self-Heal & Re-Compile):** If an EMR/app update renames or moves
-   the control, deterministic replay fails closed, automatically wakes the
-   encrypted LAN VLM to re-ground, learns the new locator, and re-compiles
-   ``workflow.json`` so subsequent runs are back to 0 VLM calls.
+Safety invariants enforced per security review:
+1. NEVER persists a compiled or healed locator unless ``receipt_outcome == "confirmed"``
+   AND ``ed25519_verified is True``. Raises ``WrapBlockedError`` on ``refuted``.
+2. Replacing an existing compiled locator during self-heal requires explicit
+   human confirmation via ``heal_approval_cb`` (fails closed if absent or False).
+3. ``SelfHealingPixelExecutor`` enforces ``identity_check``, ``post_check``, and
+   ``heal_approval_cb`` before saving or overwriting any pixel anchor.
 """
 
 from __future__ import annotations
@@ -22,20 +16,22 @@ import json
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from PIL import Image
 from playwright.sync_api import Page
 
 from openadapt.lan_thin_client import LANEncryptedGrounder
-from openadapt.wrap_sdk import WrapLedger, verify_wrap_receipt, wrap
+from openadapt.wrap_sdk import WrapBlockedError, WrapLedger, WrapOutcome, verify_wrap_receipt, wrap
 
 __all__ = [
     "CompiledStep",
     "CompiledWorkflowStore",
     "ExecutionStepReport",
+    "PixelAnchorStep",
     "SelfHealingLANExecutor",
+    "SelfHealingPixelExecutor",
 ]
 
 
@@ -107,7 +103,7 @@ def _extract_dom_locator_at_point(page: Page, x: int, y: int) -> tuple[str, str]
 
 
 class SelfHealingLANExecutor:
-    """Executes steps via 0-VLM compiled replay, teaching on Run 1 and self-healing on UI drift."""
+    """Executes steps via 0-VLM compiled replay, teaching on Run 1 and human-gated self-healing on drift."""
 
     def __init__(
         self,
@@ -129,9 +125,14 @@ class SelfHealingLANExecutor:
         workflow_name: str,
         step_name: str,
         instruction: str,
-        post_check: Any,
+        post_check: Callable[[Page], bool],
+        heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
     ) -> ExecutionStepReport:
-        """Click a target: 0-VLM replay if compiled & valid; else teach or self-heal via LAN VLM."""
+        """Click a target: 0-VLM replay if compiled & valid; else teach or human-approved self-heal.
+
+        Raises ``WrapBlockedError`` on refuted post-checks or unapproved heals,
+        and NEVER persists an unconfirmed/refuted locator.
+        """
         t0 = time.perf_counter()
         compiled = self.store.get(workflow_name, step_name)
 
@@ -158,16 +159,22 @@ class SelfHealingLANExecutor:
                         agent_id="openadapt-self-healing-executor",
                     )
                     res = wrapped(step_key=f"{workflow_name}::{step_name}")
+                    outcome = str(getattr(res.receipt.outcome, "value", res.receipt.outcome))
+                    sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
+                    if outcome != WrapOutcome.CONFIRMED.value or not sig_ok:
+                        raise WrapBlockedError(
+                            f"Deterministic replay failed verification (outcome={outcome}, sig_ok={sig_ok})",
+                            code="replay_refuted",
+                        )
                     compiled.deterministic_replay_count += 1
                     self.store.save(compiled)
-                    sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
                     return ExecutionStepReport(
                         mode="deterministic_replay",
                         selector_used=compiled.selector,
                         vlm_called=False,
                         latency_ms=round((time.perf_counter() - t0) * 1000, 1),
                         ed25519_verified=sig_ok,
-                        receipt_outcome=str(getattr(res.receipt.outcome, "value", res.receipt.outcome)),
+                        receipt_outcome=outcome,
                     )
 
         # Path B: Teach (Run 1) or Self-Heal (UI Drift) via Local-LAN VLM
@@ -176,6 +183,23 @@ class SelfHealingLANExecutor:
         img = Image.open(io.BytesIO(png))
         grounded = self.grounder.ground_frame(img, instruction)
         learned_selector, learned_text = _extract_dom_locator_at_point(page, grounded.x, grounded.y)
+
+        # Before clicking or replacing a compiled locator on drift, require explicit human approval!
+        if is_heal:
+            proposal = {
+                "workflow_name": workflow_name,
+                "step_name": step_name,
+                "old_selector": compiled.selector,  # type: ignore[union-attr]
+                "new_selector": learned_selector,
+                "new_text": learned_text,
+                "new_xy": [grounded.x, grounded.y],
+                "confidence": grounded.confidence,
+            }
+            if heal_approval_cb is None or not bool(heal_approval_cb(proposal)):
+                raise WrapBlockedError(
+                    f"Self-heal refused without human approval (proposed {learned_selector!r} / {learned_text!r})",
+                    code="heal_approval_required",
+                )
 
         def _vlm_click(*, step_key: str) -> dict[str, Any]:
             page.mouse.click(grounded.x, grounded.y)
@@ -194,9 +218,17 @@ class SelfHealingLANExecutor:
             agent_id="openadapt-self-healing-executor",
         )
         res = wrapped_vlm(step_key=f"{workflow_name}::{step_name}")
+        outcome = str(getattr(res.receipt.outcome, "value", res.receipt.outcome))
         sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
 
-        # Compile / re-compile the learned structural locator for 0-VLM future runs
+        # CRITICAL: NEVER persist a refuted or unverified locator!
+        if outcome != WrapOutcome.CONFIRMED.value or not sig_ok:
+            raise WrapBlockedError(
+                f"VLM {'self-heal' if is_heal else 'teach'} click was not confirmed "
+                f"(outcome={outcome}, sig_ok={sig_ok}); locator {learned_selector!r} NOT saved.",
+                code="step_refuted",
+            )
+
         new_step = CompiledStep(
             workflow_name=workflow_name,
             step_name=step_name,
@@ -216,7 +248,7 @@ class SelfHealingLANExecutor:
             vlm_called=True,
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
             ed25519_verified=sig_ok,
-            receipt_outcome=str(getattr(res.receipt.outcome, "value", res.receipt.outcome)),
+            receipt_outcome=outcome,
         )
 
 
@@ -269,7 +301,6 @@ def _match_pixel_anchor(frame: Image.Image, anchor_png_b64: str, min_score: floa
     if t_norm < 1e-6:
         return None
 
-    # Coarse-to-fine stride search on CPU (fast, zero OpenCV dependency)
     best_score = -1.0
     best_xy = (0, 0)
     stride = 8
@@ -285,7 +316,6 @@ def _match_pixel_anchor(frame: Image.Image, anchor_png_b64: str, min_score: floa
                 best_score = score
                 best_xy = (x, y)
 
-    # Local 1px refinement around best coarse peak
     bx, by = best_xy
     for y in range(max(0, by - stride), min(fh - th + 1, by + stride + 1)):
         for x in range(max(0, bx - stride), min(fw - tw + 1, bx + stride + 1)):
@@ -305,7 +335,7 @@ def _match_pixel_anchor(frame: Image.Image, anchor_png_b64: str, min_score: floa
 
 
 class SelfHealingPixelExecutor:
-    """Teach-Once (LAN VLM) -> 0-VLM Pixel-Anchor Replay -> Self-Heal on UI Drift for Citrix/RDP/Desktop."""
+    """Identity- & post-check-gated Pixel-Anchor Executor for Citrix/RDP/Desktop surfaces."""
 
     def __init__(self, *, grounder: LANEncryptedGrounder, store_path: Path, min_match_score: float = 0.95) -> None:
         self.grounder = grounder
@@ -330,8 +360,14 @@ class SelfHealingPixelExecutor:
         workflow_name: str,
         step_name: str,
         instruction: str,
+        identity_check: Callable[[Image.Image], bool],
+        post_check: Callable[[int, int], bool],
+        heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
-        """Return ``{x, y, mode, vlm_called, match_score}`` using 0-VLM pixel replay when anchor matches."""
+        """Locate target with mandatory window/patient identity check, post-check, and human heal approval."""
+        if not bool(identity_check(frame)):
+            raise WrapBlockedError("Window/patient identity check failed on pixel surface", code="pixel_identity_failed")
+
         raw = self._load().get(f"{workflow_name}::{step_name}")
         existing = PixelAnchorStep(**raw) if raw else None
 
@@ -339,15 +375,25 @@ class SelfHealingPixelExecutor:
             matched = _match_pixel_anchor(frame, existing.anchor_png_b64, min_score=self.min_match_score)
             if matched is not None:
                 mx, my, score = matched
+                if not bool(post_check(mx, my)):
+                    raise WrapBlockedError("Pixel anchor replay failed post_check", code="pixel_replay_refuted")
                 existing.replay_count += 1
                 existing.last_xy = [mx, my]
                 self._save(existing)
                 return {"x": mx, "y": my, "mode": "pixel_anchor_replay", "vlm_called": False, "match_score": round(score, 4)}
 
         # Teach (Run 1) or Self-Heal (pixel drift) via Local-LAN VLM
-        grounded = self.grounder.ground_frame(frame, instruction)
-        anchor_b64, aw, ah = _crop_anchor_b64(frame, grounded.x, grounded.y)
         is_heal = existing is not None
+        grounded = self.grounder.ground_frame(frame, instruction)
+        if is_heal:
+            proposal = {"workflow_name": workflow_name, "step_name": step_name, "new_xy": [grounded.x, grounded.y]}
+            if heal_approval_cb is None or not bool(heal_approval_cb(proposal)):
+                raise WrapBlockedError("Pixel self-heal refused without human approval", code="pixel_heal_approval_required")
+
+        if not bool(post_check(grounded.x, grounded.y)):
+            raise WrapBlockedError("Pixel VLM grounding failed post_check; anchor NOT saved", code="pixel_step_refuted")
+
+        anchor_b64, aw, ah = _crop_anchor_b64(frame, grounded.x, grounded.y)
         step = PixelAnchorStep(
             workflow_name=workflow_name,
             step_name=step_name,

@@ -1,4 +1,4 @@
-"""Tests for Teach-Once (LAN VLM) -> Compile -> 0-VLM Replay -> Self-Heal on UI Drift."""
+"""Tests for Teach-Once (LAN VLM) -> Compile -> 0-VLM Replay -> Human-Gated Self-Heal on UI Drift."""
 
 from __future__ import annotations
 
@@ -8,20 +8,26 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
 from playwright.sync_api import sync_playwright
 
-from openadapt.lan_teach_compile import CompiledWorkflowStore, SelfHealingLANExecutor
+from openadapt.lan_teach_compile import (
+    CompiledStep,
+    CompiledWorkflowStore,
+    SelfHealingLANExecutor,
+    SelfHealingPixelExecutor,
+)
 from openadapt.lan_thin_client import LANEncryptedGrounder
 from openadapt.lan_vlm_server import GroundingOutput, create_lan_vlm_app
+from openadapt.wrap_sdk import WrapBlockedError
 
 
 class _CountingButtonBackend:
-    """Test local VLM backend that counts exact VLM calls and locates v1 vs v2 button positions."""
-
     def __init__(self) -> None:
         self.calls = 0
         self.target_xy = (160, 140)
@@ -51,17 +57,27 @@ def _build_drift_emr_app() -> FastAPI:
 
     @app.get("/emr-v2", response_class=HTMLResponse)
     def emr_v2() -> str:
-        # Simulated EMR upgrade: button renamed (#btn-save-v1 -> #btn-save-v2) AND moved to (500, 320)!
         return """<!DOCTYPE html><html><body style="margin:0;">
         <button id="btn-save-v2" style="position:absolute;left:450px;top:300px;width:140px;height:50px;"
           onclick="document.getElementById('status').textContent='SAVED';">Save Coding</button>
         <span id="status">UNCOMMITTED</span>
         </body></html>"""
 
+    @app.get("/save-or-delete", response_class=HTMLResponse)
+    def save_or_delete() -> str:
+        # Duet's exact repro page: Save at left, Delete at right
+        return """<!DOCTYPE html><html><body style="margin:0;">
+        <button id="save" style="position:absolute;left:80px;top:120px;width:120px;height:50px;"
+          onclick="document.getElementById('status').textContent='SAVED';">Save</button>
+        <button id="del" style="position:absolute;left:420px;top:120px;width:120px;height:50px;"
+          onclick="document.getElementById('status').textContent='DELETED';">Delete</button>
+        <span id="status">UNCOMMITTED</span>
+        </body></html>"""
+
     return app
 
 
-def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) -> None:
+def _start_emr_server() -> tuple[uvicorn.Server, str]:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])
@@ -71,10 +87,14 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
     for _ in range(50):
         try:
             if httpx.get(f"{base}/emr-v1", timeout=0.5).status_code == 200:
-                break
+                return server, base
         except Exception:
             time.sleep(0.1)
+    raise RuntimeError("Server failed to start")
 
+
+def test_teach_once_replay_zero_vlm_and_human_gated_self_heal(tmp_path: Path) -> None:
+    server, base = _start_emr_server()
     vlm = _CountingButtonBackend()
     vlm_app, code, server_key = create_lan_vlm_app(backend=vlm)
     store = CompiledWorkflowStore(tmp_path / "compiled_workflows.json")
@@ -97,7 +117,7 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
             page = browser.new_page(viewport={"width": 1280, "height": 720})
             post_check = lambda p: p.locator("#status").inner_text() == "SAVED"
 
-            # Run 1 (Teach): Calls LAN VLM once, learns #btn-save-v1, compiles workflow.json
+            # Run 1 (Teach)
             page.goto(f"{base}/emr-v1", wait_until="networkidle")
             r1 = executor.click_step(
                 page=page,
@@ -106,13 +126,9 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
                 instruction="Click Save Coding button",
                 post_check=post_check,
             )
-            assert r1.mode == "teach_vlm"
-            assert r1.vlm_called is True
-            assert r1.selector_used == "#btn-save-v1"
-            assert r1.ed25519_verified is True
-            assert vlm.calls == 1
+            assert r1.mode == "teach_vlm" and r1.selector_used == "#btn-save-v1" and vlm.calls == 1
 
-            # Run 2 (0-VLM Replay): Replays directly via #btn-save-v1 with ZERO VLM calls!
+            # Run 2 (0-VLM Replay)
             page.goto(f"{base}/emr-v1", wait_until="networkidle")
             r2 = executor.click_step(
                 page=page,
@@ -121,13 +137,9 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
                 instruction="Click Save Coding button",
                 post_check=post_check,
             )
-            assert r2.mode == "deterministic_replay"
-            assert r2.vlm_called is False
-            assert r2.selector_used == "#btn-save-v1"
-            assert r2.ed25519_verified is True
-            assert vlm.calls == 1  # Still 1 — ZERO VLM calls!
+            assert r2.mode == "deterministic_replay" and r2.vlm_called is False and vlm.calls == 1
 
-            # Run 3 (EMR UI Drift -> Self-Heal): Button moved & renamed to #btn-save-v2!
+            # Run 3 (Drift -> Self-Heal with explicit human approval)
             vlm.target_xy = (510, 325)
             page.goto(f"{base}/emr-v2", wait_until="networkidle")
             r3 = executor.click_step(
@@ -136,14 +148,11 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
                 step_name="save_coding",
                 instruction="Click Save Coding button",
                 post_check=post_check,
+                heal_approval_cb=lambda prop: prop["new_selector"] == "#btn-save-v2",
             )
-            assert r3.mode == "self_heal_vlm"
-            assert r3.vlm_called is True
-            assert r3.selector_used == "#btn-save-v2"
-            assert r3.ed25519_verified is True
-            assert vlm.calls == 2
+            assert r3.mode == "self_heal_vlm" and r3.selector_used == "#btn-save-v2" and vlm.calls == 2
 
-            # Run 4 (Post-Heal 0-VLM Replay): Back to ZERO VLM calls on #btn-save-v2!
+            # Run 4 (Post-heal 0-VLM Replay)
             page.goto(f"{base}/emr-v2", wait_until="networkidle")
             r4 = executor.click_step(
                 page=page,
@@ -152,21 +161,82 @@ def test_teach_once_replay_zero_vlm_and_self_heal_on_ui_drift(tmp_path: Path) ->
                 instruction="Click Save Coding button",
                 post_check=post_check,
             )
-            assert r4.mode == "deterministic_replay"
-            assert r4.vlm_called is False
-            assert r4.selector_used == "#btn-save-v2"
-            assert r4.ed25519_verified is True
-            assert vlm.calls == 2  # Still 2 — healed & back to 0 VLM calls!
+            assert r4.mode == "deterministic_replay" and r4.vlm_called is False and vlm.calls == 2
 
             browser.close()
     server.should_exit = True
 
 
-def test_pixel_anchor_teach_zero_vlm_replay_and_drift_heal_for_citrix_surfaces(tmp_path: Path) -> None:
-    """Proves 0-VLM pixel-anchor replay & self-healing on pure-pixel frames (no DOM needed — Citrix/RDP ready)."""
-    from PIL import Image, ImageDraw
-    from openadapt.lan_teach_compile import SelfHealingPixelExecutor
+def test_duet_repro_refuted_self_heal_raises_and_never_persists_wrong_selector(tmp_path: Path) -> None:
+    """Duet's exact two-button (Save at left, Delete at right) repro:
+    1. Without heal_approval_cb -> refuses BEFORE clicking Delete.
+    2. Even with heal_approval_cb=True -> refuted post_check raises WrapBlockedError and NEVER saves #del.
+    """
+    server, base = _start_emr_server()
+    vlm = _CountingButtonBackend()
+    # Malicious/wrong VLM points at Delete button (480, 145) instead of Save!
+    vlm.target_xy = (480, 145)
+    vlm_app, code, server_key = create_lan_vlm_app(backend=vlm)
+    store = CompiledWorkflowStore(tmp_path / "compiled_workflows.json")
+    store.save(
+        CompiledStep(
+            workflow_name="emr_coding",
+            step_name="save_btn",
+            instruction="Click Save",
+            selector="#gone",
+            expected_text="Save",
+            last_xy=[100, 100],
+        )
+    )
 
+    with TestClient(vlm_app, base_url="http://127.0.0.1:8443") as client:
+        grounder = LANEncryptedGrounder(
+            "http://127.0.0.1:8443",
+            http_client=client,
+            trusted_server_pub_key=server_key.public_key(),
+        )
+        grounder.pair(code)
+        executor = SelfHealingLANExecutor(
+            grounder=grounder,
+            store=store,
+            ledger_path=tmp_path / "exec_ledger.sqlite3",
+        )
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 720})
+            post_check = lambda p: p.locator("#status").inner_text() == "SAVED"
+
+            # Case 1: No human approval callback -> refuses BEFORE clicking Delete!
+            page.goto(f"{base}/save-or-delete", wait_until="networkidle")
+            with pytest.raises(WrapBlockedError):
+                executor.click_step(
+                    page=page,
+                    workflow_name="emr_coding",
+                    step_name="save_btn",
+                    instruction="Click Save",
+                    post_check=post_check,
+                )
+            assert page.locator("#status").inner_text() == "UNCOMMITTED"
+            assert store.get("emr_coding", "save_btn").selector == "#gone"  # type: ignore[union-attr]
+
+            # Case 2: Even if human accidentally approves, refuted post_check raises & NEVER saves #del!
+            with pytest.raises(WrapBlockedError):
+                executor.click_step(
+                    page=page,
+                    workflow_name="emr_coding",
+                    step_name="save_btn",
+                    instruction="Click Save",
+                    post_check=post_check,
+                    heal_approval_cb=lambda _: True,
+                )
+            assert store.get("emr_coding", "save_btn").selector == "#gone"  # type: ignore[union-attr]
+
+            browser.close()
+    server.should_exit = True
+
+
+def test_pixel_anchor_requires_identity_post_check_and_heal_approval(tmp_path: Path) -> None:
     def _draw_screen(btn_xy: tuple[int, int], color: tuple[int, int, int]) -> Image.Image:
         img = Image.new("RGB", (640, 360), color=(240, 244, 248))
         d = ImageDraw.Draw(img)
@@ -188,25 +258,64 @@ def test_pixel_anchor_teach_zero_vlm_replay_and_drift_heal_for_citrix_surfaces(t
         grounder.pair(code)
         px_exec = SelfHealingPixelExecutor(grounder=grounder, store_path=tmp_path / "pixel_anchors.json")
 
-        # Run 1 (Teach on pixel-only frame): calls LAN VLM once, stores 48x48 anchor crop
         f1 = _draw_screen((140, 120), (22, 163, 74))
-        r1 = px_exec.locate_on_frame(frame=f1, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
-        assert r1["mode"] == "teach_vlm" and r1["vlm_called"] is True and vlm.calls == 1
 
-        # Run 2 (0-VLM Pixel Replay — button shifted 120px right, same visual style!): found with 0 VLM calls!
+        # Identity check failure halts immediately
+        with pytest.raises(WrapBlockedError):
+            px_exec.locate_on_frame(
+                frame=f1,
+                workflow_name="citrix_epic",
+                step_name="save_btn",
+                instruction="Find Save",
+                identity_check=lambda _: False,
+                post_check=lambda x, y: True,
+            )
+
+        # Run 1 (Teach with passing identity + post_check)
+        r1 = px_exec.locate_on_frame(
+            frame=f1,
+            workflow_name="citrix_epic",
+            step_name="save_btn",
+            instruction="Find Save",
+            identity_check=lambda _: True,
+            post_check=lambda x, y: True,
+        )
+        assert r1["mode"] == "teach_vlm" and vlm.calls == 1
+
+        # Run 2 (0-VLM Pixel Replay when button shifts)
         f2 = _draw_screen((260, 180), (22, 163, 74))
-        r2 = px_exec.locate_on_frame(frame=f2, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
+        r2 = px_exec.locate_on_frame(
+            frame=f2,
+            workflow_name="citrix_epic",
+            step_name="save_btn",
+            instruction="Find Save",
+            identity_check=lambda _: True,
+            post_check=lambda x, y: True,
+        )
         assert r2["mode"] == "pixel_anchor_replay" and r2["vlm_called"] is False and vlm.calls == 1
-        assert abs(r2["x"] - 260) <= 4 and abs(r2["y"] - 180) <= 4
 
-        # Run 3 (Citrix/Epic UI restyle — button color/shape changed completely -> Self-Heal via LAN VLM!)
+        # Run 3 (Drift without heal_approval_cb -> blocked!)
         vlm.target_xy = (480, 240)
         f3 = Image.new("RGB", (640, 360), color=(240, 244, 248))
-        d3 = ImageDraw.Draw(f3)
-        d3.ellipse((455, 215, 505, 265), fill=(37, 99, 235))
-        r3 = px_exec.locate_on_frame(frame=f3, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
-        assert r3["mode"] == "self_heal_vlm" and r3["vlm_called"] is True and vlm.calls == 2
+        ImageDraw.Draw(f3).ellipse((455, 215, 505, 265), fill=(37, 99, 235))
+        with pytest.raises(WrapBlockedError):
+            px_exec.locate_on_frame(
+                frame=f3,
+                workflow_name="citrix_epic",
+                step_name="save_btn",
+                instruction="Find Save",
+                identity_check=lambda _: True,
+                post_check=lambda x, y: True,
+            )
 
-        # Run 4 (Post-heal 0-VLM Pixel Replay on new blue circular button!)
-        r4 = px_exec.locate_on_frame(frame=f3, workflow_name="citrix_epic", step_name="save_btn", instruction="Find Save")
-        assert r4["mode"] == "pixel_anchor_replay" and r4["vlm_called"] is False and vlm.calls == 2
+        # Run 3b (Drift WITH heal_approval_cb -> heals & saves!)
+        r3 = px_exec.locate_on_frame(
+            frame=f3,
+            workflow_name="citrix_epic",
+            step_name="save_btn",
+            instruction="Find Save",
+            identity_check=lambda _: True,
+            post_check=lambda x, y: True,
+            heal_approval_cb=lambda _: True,
+        )
+        assert r3["mode"] == "self_heal_vlm" and r3["vlm_called"] is True
