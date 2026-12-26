@@ -355,3 +355,26 @@ def test_pixel_anchor_requires_identity_post_check_and_heal_approval(tmp_path: P
             heal_approval_cb=lambda _: True,
         )
         assert r3["mode"] == "self_heal_vlm" and r3["vlm_called"] is True
+
+
+def test_pixel_anchor_fails_closed_on_ambiguous_lookalike_buttons() -> None:
+    """When 2+ identical buttons appear on screen (e.g. sibling patient rows), _match_pixel_anchor MUST return None."""
+    from openadapt.lan_teach_compile import _crop_anchor_b64, _match_pixel_anchor
+
+    def _draw_btn(d: ImageDraw.ImageDraw, x: int, y: int) -> None:
+        d.rectangle((x - 30, y - 16, x + 30, y + 16), fill=(22, 163, 74), outline=(15, 23, 42), width=2)
+        d.line((x - 15, y, x + 15, y), fill=(255, 255, 255), width=3)
+
+    single = Image.new("RGB", (640, 360), color=(240, 244, 248))
+    _draw_btn(ImageDraw.Draw(single), 140, 120)
+    b64, _w, _h, ox, oy = _crop_anchor_b64(single, 140, 120)
+
+    # Unique button -> matches accurately
+    assert _match_pixel_anchor(single, b64, click_offset_x=ox, click_offset_y=oy) is not None
+
+    # Two identical buttons -> MUST fail closed (return None)
+    ambiguous = Image.new("RGB", (640, 360), color=(240, 244, 248))
+    d2 = ImageDraw.Draw(ambiguous)
+    _draw_btn(d2, 140, 120)
+    _draw_btn(d2, 140, 240)
+    assert _match_pixel_anchor(ambiguous, b64, click_offset_x=ox, click_offset_y=oy) is None

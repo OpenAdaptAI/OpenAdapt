@@ -229,8 +229,23 @@ def test_astra_findings_service_date_corrected_write_and_dirty_tier_block(tmp_pa
             encounter_id="ENC-1", patient_id="PT-1", patient_name="SYNTHETIC, ALICE", dob="1962-05-10",
             max_risk_tier=WriteRiskTier.TIER_1_UNSIGNED_AP, addendum_text="Corrected Draft v2", clinician_approved=True,
         )
-        r2 = pipeline.execute_approved_write(browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p2)
-        assert r2.status == "confirmed"
+        # Default merge_mode="append" preserves existing clinician text (never silently overwrites!)
+        r2_append = pipeline.execute_approved_write(browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p2)
+        assert r2_append.status == "confirmed"
+        page.goto(f"{base}/emr/ENC-1", wait_until="networkidle")
+        assert page.locator("#addendum-textarea").input_value() == "Draft v1\n\nCorrected Draft v2"
+
+        # overwrite_if_empty refuses when clinician text is already present
+        r2_blocked = pipeline.execute_approved_write(
+            browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p2, merge_mode="overwrite_if_empty"
+        )
+        assert r2_blocked.status == "blocked_existing_content"
+
+        # Explicit merge_mode="force_overwrite" replaces when clinician explicitly requests replacement
+        r2_replace = pipeline.execute_approved_write(
+            browser_context=ctx, page=page, encounter_url=f"{base}/emr/ENC-1", plan=p2, merge_mode="force_overwrite"
+        )
+        assert r2_replace.status == "confirmed"
         page.goto(f"{base}/emr/ENC-1", wait_until="networkidle")
         assert page.locator("#addendum-textarea").input_value() == "Corrected Draft v2"
 

@@ -25,6 +25,7 @@ import hashlib
 import json
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -234,13 +235,14 @@ class CapturedDayPipeline:
         page: Page,
         encounter_urls: list[str],
         *,
-        service_date: str = "2026-12-26",
+        service_date: str | None = None,
     ) -> CapturedDayBundle:
+        resolved_date = service_date or datetime.now(timezone.utc).date().isoformat()
         encounters: list[CapturedEncounter] = []
         for url in encounter_urls:
             page.goto(url, wait_until="networkidle")
-            encounters.append(self.capture_encounter_from_page(page, service_date=service_date))
-        return CapturedDayBundle(service_date=service_date, source_ehr=self.source_ehr, encounters=encounters)
+            encounters.append(self.capture_encounter_from_page(page, service_date=resolved_date))
+        return CapturedDayBundle(service_date=resolved_date, source_ehr=self.source_ehr, encounters=encounters)
 
     def execute_approved_write(
         self,
@@ -249,6 +251,7 @@ class CapturedDayPipeline:
         page: Page,
         encounter_url: str,
         plan: ApprovedWritePlan,
+        merge_mode: str = "append",
         on_after_fill_before_save: Callable[[Page], None] | None = None,
     ) -> EncounterWriteResult:
         """Execute risk-ordered write-back with identity pinning, reopen check & Ed25519 receipt.
@@ -300,13 +303,61 @@ class CapturedDayPipeline:
                     code="identity_drift_pre_save",
                 )
 
-        # Include hash of CURRENT on-screen field values so A -> B -> A revert is NOT skipped as a replay!
+        if merge_mode not in {"append", "overwrite_if_empty", "force_overwrite"}:
+            raise ValueError(f"Unsupported merge_mode: {merge_mode!r}")
+
+        # Snapshot current on-screen fields so we NEVER silently overwrite clinician text
+        # AND so A -> B -> A revert is NOT skipped as a ledger replay!
+        existing_addendum = page.locator(s.addendum).input_value()
+        existing_icd10 = page.locator(s.icd10).input_value()
+        existing_cpt = page.locator(s.cpt).input_value()
+
+        # Compute non-destructive target values according to merge_mode
+        target_addendum = plan.addendum_text
+        if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
+            if existing_addendum.strip():
+                if merge_mode == "overwrite_if_empty":
+                    return EncounterWriteResult(
+                        encounter_id=plan.encounter_id,
+                        patient_id=plan.patient_id,
+                        status="blocked_existing_content",
+                        tiers_written=[],
+                        clinician_attestation_preserved=True,
+                        ed25519_verified=False,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                        detail="Existing addendum text present; refusing silent overwrite (merge_mode=overwrite_if_empty).",
+                    )
+                if merge_mode == "append":
+                    if plan.addendum_text.strip() in existing_addendum:
+                        target_addendum = existing_addendum
+                    else:
+                        target_addendum = f"{existing_addendum.rstrip()}\n\n{plan.addendum_text.strip()}"
+
+        target_icd_csv = icd_csv
+        if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and icd_csv:
+            if existing_icd10.strip():
+                if merge_mode == "overwrite_if_empty":
+                    return EncounterWriteResult(
+                        encounter_id=plan.encounter_id,
+                        patient_id=plan.patient_id,
+                        status="blocked_existing_content",
+                        tiers_written=[],
+                        clinician_attestation_preserved=True,
+                        ed25519_verified=False,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                        detail="Existing ICD-10 codes present; refusing silent overwrite (merge_mode=overwrite_if_empty).",
+                    )
+                if merge_mode == "append":
+                    prev_codes = [c.strip() for c in existing_icd10.split(",") if c.strip()]
+                    merged_codes = list(dict.fromkeys([*prev_codes, *plan.icd10_codes]))
+                    target_icd_csv = ", ".join(merged_codes)
+
         prior_state_hash = hashlib.sha256(
             json.dumps(
                 {
-                    "addendum": page.locator(s.addendum).input_value(),
-                    "icd10": page.locator(s.icd10).input_value(),
-                    "cpt": page.locator(s.cpt).input_value(),
+                    "addendum": existing_addendum,
+                    "icd10": existing_icd10,
+                    "cpt": existing_cpt,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -316,8 +367,9 @@ class CapturedDayPipeline:
             json.dumps(
                 {
                     "tier": plan.max_risk_tier.value,
-                    "addendum": plan.addendum_text,
-                    "icd10": plan.icd10_codes,
+                    "merge_mode": merge_mode,
+                    "addendum": target_addendum,
+                    "icd10": target_icd_csv,
                     "cpt": plan.cpt_code,
                     "prior_state": prior_state_hash,
                 },
@@ -346,11 +398,11 @@ class CapturedDayPipeline:
                 )
 
             written: list[str] = []
-            if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
-                page.fill(s.addendum, plan.addendum_text)
+            if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and target_addendum:
+                page.fill(s.addendum, target_addendum)
                 written.append(WriteRiskTier.TIER_1_UNSIGNED_AP.value)
-            if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and icd_csv:
-                page.fill(s.icd10, icd_csv)
+            if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and target_icd_csv:
+                page.fill(s.icd10, target_icd_csv)
                 written.append(WriteRiskTier.TIER_2_DIAGNOSES.value)
             if WriteRiskTier.TIER_3_CHARGES in allowed_tiers and plan.cpt_code:
                 page.select_option(s.cpt, plan.cpt_code)
@@ -381,11 +433,11 @@ class CapturedDayPipeline:
                     return False
                 if vp.locator(s.save_status).get_attribute("data-status") != "persisted":
                     return False
-                if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and plan.addendum_text:
-                    if vp.locator(s.addendum).input_value() != plan.addendum_text:
+                if WriteRiskTier.TIER_1_UNSIGNED_AP in allowed_tiers and target_addendum:
+                    if vp.locator(s.addendum).input_value() != target_addendum:
                         return False
-                if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and icd_csv:
-                    if vp.locator(s.icd10).input_value() != icd_csv:
+                if WriteRiskTier.TIER_2_DIAGNOSES in allowed_tiers and target_icd_csv:
+                    if vp.locator(s.icd10).input_value() != target_icd_csv:
                         return False
                 if WriteRiskTier.TIER_3_CHARGES in allowed_tiers and plan.cpt_code:
                     if vp.locator(s.cpt).input_value() != plan.cpt_code:

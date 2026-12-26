@@ -126,6 +126,7 @@ class SelfHealingLANExecutor:
         step_name: str,
         instruction: str,
         post_check: Callable[[Page], bool],
+        identity_check: Callable[[Page], bool] | None = None,
         heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
         approval_cb: Callable[[dict[str, Any]], bool] | None = None,
         dry_run: bool = False,
@@ -133,13 +134,16 @@ class SelfHealingLANExecutor:
         """Click a target: 0-VLM replay if compiled & valid; else human-approved teach or self-heal.
 
         BOTH Run-1 Teach AND Self-Heal require explicit human confirmation via
-        ``approval_cb`` (or ``heal_approval_cb``) BEFORE clicking. Pass
-        ``dry_run=True`` to inspect the proposed target without clicking.
+        ``approval_cb`` (or ``heal_approval_cb``) BEFORE clicking, and re-verify
+        both ``identity_check`` and the live DOM target at ``(x, y)`` AFTER
+        human approval to eliminate TOCTOU drift.
         """
         t0 = time.perf_counter()
         # CRITICAL: Check emergency abort switch BEFORE compiled replay or VLM grounding!
         if self.grounder.is_aborted:
             raise WrapBlockedError("Human takeover / abort switch active", code="human_takeover_abort")
+        if identity_check is not None and not bool(identity_check(page)):
+            raise WrapBlockedError("Context/patient identity check failed before DOM step", code="dom_identity_failed")
 
         compiled = self.store.get(workflow_name, step_name)
 
@@ -227,6 +231,19 @@ class SelfHealingLANExecutor:
                 f"{'Self-heal' if is_heal else 'Teach'} refused without human approval "
                 f"(proposed {learned_selector!r} / {learned_text!r})",
                 code="heal_approval_required" if is_heal else "teach_approval_required",
+            )
+
+        # TOCTOU defense: re-verify abort switch, identity, and live DOM target AFTER human approval!
+        if self.grounder.is_aborted:
+            raise WrapBlockedError("Human takeover / abort switch activated during approval", code="human_takeover_abort")
+        if identity_check is not None and not bool(identity_check(page)):
+            raise WrapBlockedError("Context/patient identity drifted during human approval", code="dom_identity_failed")
+        live_sel_after, live_txt_after = _extract_dom_locator_at_point(page, grounded.x, grounded.y)
+        if live_sel_after != learned_selector or live_txt_after != learned_text:
+            raise WrapBlockedError(
+                f"Target drifted during human approval: approved ({learned_selector!r}, {learned_text!r}), "
+                f"now ({live_sel_after!r}, {live_txt_after!r})",
+                code="target_drifted_after_approval",
             )
 
         def _vlm_click(*, step_key: str) -> dict[str, Any]:
@@ -416,8 +433,11 @@ class SelfHealingPixelExecutor:
         identity_check: Callable[[Image.Image], bool],
         post_check: Callable[[int, int], bool],
         heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
+        fresh_frame_cb: Callable[[], Image.Image] | None = None,
     ) -> dict[str, Any]:
         """Locate target with mandatory window/patient identity check, post-check, and human heal approval."""
+        if self.grounder.is_aborted:
+            raise WrapBlockedError("Human takeover / abort switch active", code="human_takeover_abort")
         if not bool(identity_check(frame)):
             raise WrapBlockedError("Window/patient identity check failed on pixel surface", code="pixel_identity_failed")
 
@@ -456,6 +476,12 @@ class SelfHealingPixelExecutor:
                 f"Pixel {'self-heal' if is_heal else 'teach'} refused without human approval",
                 code="pixel_heal_approval_required" if is_heal else "pixel_teach_approval_required",
             )
+
+        # TOCTOU defense: re-verify abort switch and fresh screen identity after human approval!
+        if self.grounder.is_aborted:
+            raise WrapBlockedError("Human takeover / abort switch activated during approval", code="human_takeover_abort")
+        if fresh_frame_cb is not None and not bool(identity_check(fresh_frame_cb())):
+            raise WrapBlockedError("Pixel surface identity drifted during human approval", code="pixel_identity_failed")
 
         if not bool(post_check(grounded.x, grounded.y)):
             raise WrapBlockedError("Pixel VLM click+verify failed; anchor NOT saved", code="pixel_step_refuted")
