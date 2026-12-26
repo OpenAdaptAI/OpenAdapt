@@ -296,3 +296,39 @@ behave as before.
 The remote-display evidence for this check is synthetic so far: the tests
 simulate a pixel-only surface, and there is no counted run against a live
 Citrix deployment yet.
+
+## Outside-VDI Host-Window Presets, Human-Yield, and Session Isolation
+
+When nothing can be installed inside a remote desktop (Windows 365 Cloud PC,
+Azure Virtual Desktop via Microsoft Windows App, stock Remote Desktop
+`mstsc.exe`, or Citrix Workspace), use `HostWindowRemoteBackend`
+(`openadapt_flow.backends.remote_window_presets`):
+
+- **Presets**: `windows_app` (`WindowsApp.exe`, `msrdc.exe`), `mstsc`
+  (`mstsc.exe`), `citrix` (`wfica32.exe`, `CDViewer.exe`), and `parallels`
+  (`prl_client_app.exe`). Set `backend.rdp_preset` (or `backend.kind:
+  windows_app`) and an exact `rdp_window_title` when multiple VDI windows are
+  open; zero or multiple matches are refused.
+- **AVC444/H.264 defaults**: enables bounded frame-settle polling
+  (`capture_settled_frame`), 2 px hover jitter bounded inside the target's own
+  box, `anchor_relative` postcondition regions for resolution changes, and
+  `prune_transient_autoselect_checks` for search-row headers superseded by an
+  explicit row click.
+- **Per-VDI session isolation** (`openadapt_flow.runtime.session_workspace`):
+  `SessionWorkspace` partitions `bundles/`, `recordings/`, `checkpoints/`,
+  `ledger/`, and a SHA-256 hash-chained `audit/events.jsonl` under
+  `<root>/sessions/<session_id>/` and refuses cross-session resume.
+- **Instant physical preemption & active-call auto-pause**
+  (`openadapt_flow.runtime.human_yield`): `Win32LowLevelInputMonitor` installs
+  `WH_MOUSE_LL` and `WH_KEYBOARD_LL` hooks that ignore synthetic injected
+  events (`LLMHF_INJECTED` / `LLKHF_INJECTED`) and suspend immediately on
+  physical mouse/keyboard input or emergency-stop hotkeys (`Ctrl+Alt+Pause` /
+  `Ctrl+Shift+F12`). `Win32AudioCaptureMonitor` pauses when a call/mic session
+  is active (with manual override). Resuming from a checkpoint requires
+  explicit signed human authorization (`validate_resume_authorization` /
+  Desktop `stop_queue.card_for_resume`).
+- **Hybrid local/BYO triage + `$0/run` replay**: see
+  [`examples/hybrid_triage_rdp_workflow/`](../../../examples/hybrid_triage_rdp_workflow/README.md)
+  for loopback-enforced Ollama/`llama.cpp` or scrubbed BYO API key triage
+  handing off to deterministic compiled workflows that persist across restarts.
+
