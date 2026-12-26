@@ -1432,24 +1432,47 @@ class NativeWin32Api:
         self._user32.ShowWindow(self._wintypes.HWND(hwnd), SW_RESTORE)
 
     def force_foreground(self, hwnd: int) -> None:
-        """AttachThreadInput dance; best-effort, caller verifies the result."""
+        """AttachThreadInput dance; best-effort, caller verifies the result.
+
+        Windows grants ``SetForegroundWindow`` rights to the *calling* thread
+        only when the calling thread shares input state with the current
+        foreground thread (not merely when foreground and target threads are
+        attached to each other). Attach ``cur_thread`` to both ``fg_thread``
+        and ``target_thread`` before calling ``SetForegroundWindow``.
+        """
         wintypes = self._wintypes
-        target_thread = self._user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+        cur_thread = int(self._kernel32.GetCurrentThreadId())
+        target_thread = int(
+            self._user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+        )
         fg = self._user32.GetForegroundWindow()
         fg_thread = (
-            self._user32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+            int(self._user32.GetWindowThreadProcessId(wintypes.HWND(fg), None))
+            if fg
+            else 0
         )
-        attached = False
+        attached_fg = False
+        attached_target = False
         try:
-            if fg_thread and fg_thread != target_thread:
-                attached = bool(
-                    self._user32.AttachThreadInput(fg_thread, target_thread, True)
+            if fg_thread and fg_thread != cur_thread:
+                attached_fg = bool(
+                    self._user32.AttachThreadInput(cur_thread, fg_thread, True)
+                )
+            if (
+                target_thread
+                and target_thread != cur_thread
+                and target_thread != fg_thread
+            ):
+                attached_target = bool(
+                    self._user32.AttachThreadInput(cur_thread, target_thread, True)
                 )
             self._user32.BringWindowToTop(wintypes.HWND(hwnd))
             self._user32.SetForegroundWindow(wintypes.HWND(hwnd))
         finally:
-            if attached:
-                self._user32.AttachThreadInput(fg_thread, target_thread, False)
+            if attached_target:
+                self._user32.AttachThreadInput(cur_thread, target_thread, False)
+            if attached_fg:
+                self._user32.AttachThreadInput(cur_thread, fg_thread, False)
 
     # -- capture ---------------------------------------------------------------
 
