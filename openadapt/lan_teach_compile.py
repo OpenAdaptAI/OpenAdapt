@@ -506,6 +506,7 @@ class SelfHealingPixelExecutor:
         instruction: str,
         identity_check: Callable[[Image.Image], bool],
         post_check: Callable[[int, int], bool],
+        is_mutating: bool = False,
         heal_approval_cb: Callable[[dict[str, Any]], bool] | None = None,
         fresh_frame_cb: Callable[[], Image.Image] | None = None,
     ) -> dict[str, Any]:
@@ -532,6 +533,16 @@ class SelfHealingPixelExecutor:
             )
             if matched is not None:
                 mx, my, score = matched
+                if is_mutating:
+                    if heal_approval_cb is None or not bool(
+                        heal_approval_cb({"mode": "pixel_anchor_replay_mutating", "workflow_name": workflow_name, "step_name": step_name, "xy": [mx, my], "match_score": round(score, 4)})
+                    ):
+                        raise WrapBlockedError(
+                            "Mutating pixel replay refused without fresh human approval",
+                            code="pixel_mutating_replay_approval_required",
+                        )
+                    if fresh_frame_cb is not None and not bool(identity_check(fresh_frame_cb())):
+                        raise WrapBlockedError("Pixel surface identity drifted during mutating replay approval", code="pixel_identity_failed")
                 if not bool(post_check(mx, my)):
                     raise WrapBlockedError("Pixel anchor replay failed post_check", code="pixel_replay_refuted")
                 existing.replay_count += 1

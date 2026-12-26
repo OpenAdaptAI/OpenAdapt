@@ -28,7 +28,9 @@ import math
 import re
 import secrets
 import tempfile
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -282,6 +284,8 @@ class EncryptedSessionRequest(BaseModel):
 class _SessionState:
     cipher: SessionCipher
     last_full_frame: Image.Image | None = None
+    last_active: float = field(default_factory=time.time)
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _reconstruct_full_frame(session: _SessionState, payload: dict[str, Any]) -> tuple[str, int, int]:

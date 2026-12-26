@@ -20,6 +20,7 @@ Implements the complete end-state architecture unifying:
 
 from __future__ import annotations
 
+import base64
 import enum
 import hashlib
 import json
@@ -30,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from playwright.sync_api import BrowserContext, Page
 
 from openadapt.captured_day import CaptureStatus, CapturedDayBundle, CapturedEncounter, CapturedField
@@ -115,6 +116,58 @@ class ApprovedWritePlan:
     clinician_approved: bool = False
     expected_note_revision_sha256: str = ""
 
+    @classmethod
+    def from_signed_approval(
+        cls,
+        payload: dict[str, Any],
+        *,
+        trusted_public_key: Ed25519PublicKey,
+        now_ts: float | None = None,
+    ) -> "ApprovedWritePlan":
+        """Verify an Ed25519-signed, expiring write-plan approval from an upstream review service."""
+        sig_b64 = str(payload.get("approval_signature_b64") or "")
+        if not sig_b64:
+            raise WrapBlockedError("Missing Ed25519 approval_signature_b64 on write plan", code="unsigned_approval")
+        expires_at = float(payload.get("expires_at") or 0)
+        now = time.time() if now_ts is None else now_ts
+        if expires_at <= now:
+            raise WrapBlockedError("Clinician write-plan approval has expired", code="expired_approval")
+        canonical_fields = {
+            k: payload[k]
+            for k in (
+                "encounter_id",
+                "patient_id",
+                "patient_name",
+                "dob",
+                "max_risk_tier",
+                "addendum_text",
+                "icd10_codes",
+                "cpt_code",
+                "expected_note_revision_sha256",
+                "approved_by",
+                "approved_at",
+                "expires_at",
+            )
+            if k in payload
+        }
+        canonical_bytes = json.dumps(canonical_fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            trusted_public_key.verify(base64.b64decode(sig_b64), canonical_bytes)
+        except Exception as exc:
+            raise WrapBlockedError(f"Invalid Ed25519 approval signature: {exc}", code="invalid_approval_signature") from exc
+        return cls(
+            encounter_id=str(payload["encounter_id"]),
+            patient_id=str(payload["patient_id"]),
+            patient_name=str(payload["patient_name"]),
+            dob=str(payload["dob"]),
+            max_risk_tier=WriteRiskTier(str(payload["max_risk_tier"])),
+            addendum_text=str(payload.get("addendum_text") or ""),
+            icd10_codes=list(payload.get("icd10_codes") or []),
+            cpt_code=str(payload.get("cpt_code") or ""),
+            clinician_approved=bool(payload.get("clinician_approved", False)),
+            expected_note_revision_sha256=str(payload.get("expected_note_revision_sha256") or ""),
+        )
+
 
 @dataclass(frozen=True)
 class EncounterWriteResult:
@@ -193,6 +246,17 @@ class CapturedDayPipeline:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reconciliation_lock_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    encounter_id TEXT NOT NULL,
+                    clinician_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    cleared_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def _get_reconciliation_lock(self, encounter_id: str) -> dict[str, str] | None:
@@ -226,6 +290,11 @@ class CapturedDayPipeline:
                 "DELETE FROM encounter_reconciliation_locks WHERE encounter_id = ?",
                 (encounter_id,),
             )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "INSERT INTO reconciliation_lock_audit (encounter_id, clinician_id, reason, cleared_at) VALUES (?, ?, ?, ?)",
+                    (encounter_id, clinician_id.strip(), reason.strip(), datetime.now(timezone.utc).isoformat()),
+                )
             conn.commit()
             return cur.rowcount > 0
 
@@ -290,12 +359,19 @@ class CapturedDayPipeline:
         encounter_urls: list[str],
         *,
         service_date: str | None = None,
+        capture_labs: bool = False,
     ) -> CapturedDayBundle:
         resolved_date = service_date or datetime.now(timezone.utc).date().isoformat()
         encounters: list[CapturedEncounter] = []
         for url in encounter_urls:
             page.goto(url, wait_until="networkidle")
-            encounters.append(self.capture_encounter_from_page(page, service_date=resolved_date))
+            encounters.append(
+                self.capture_encounter_from_page(
+                    page,
+                    capture_labs=capture_labs,
+                    service_date=resolved_date,
+                )
+            )
         return CapturedDayBundle(service_date=resolved_date, source_ehr=self.source_ehr, encounters=encounters)
 
     def execute_approved_write(
@@ -497,17 +573,20 @@ class CapturedDayPipeline:
             dob: str,
             payload_sha256: str,
         ) -> dict[str, Any]:
+            def _assert_no_unapproved_higher_tier_dirty(stage: str) -> None:
+                if WriteRiskTier.TIER_2_DIAGNOSES not in allowed_tiers and page.locator(s.icd10).input_value().strip():
+                    raise WrapBlockedError(
+                        f"Unapproved ICD-10 field is non-empty at {stage} on a Tier-1-only write; refusing shared Save.",
+                        code="unapproved_higher_tier_dirty",
+                    )
+                if WriteRiskTier.TIER_3_CHARGES not in allowed_tiers and page.locator(s.cpt).input_value().strip():
+                    raise WrapBlockedError(
+                        f"Unapproved CPT charge field is non-empty at {stage} on a lower-tier write; refusing shared Save.",
+                        code="unapproved_higher_tier_dirty",
+                    )
+
             # Block shared-Save submission if unapproved higher-tier fields are already populated/dirty!
-            if WriteRiskTier.TIER_2_DIAGNOSES not in allowed_tiers and page.locator(s.icd10).input_value().strip():
-                raise WrapBlockedError(
-                    "Unapproved ICD-10 field is non-empty on a Tier-1-only write; refusing shared Save.",
-                    code="unapproved_higher_tier_dirty",
-                )
-            if WriteRiskTier.TIER_3_CHARGES not in allowed_tiers and page.locator(s.cpt).input_value().strip():
-                raise WrapBlockedError(
-                    "Unapproved CPT charge field is non-empty on a lower-tier write; refusing shared Save.",
-                    code="unapproved_higher_tier_dirty",
-                )
+            _assert_no_unapproved_higher_tier_dirty("pre_fill")
 
             # CRITICAL: Verify patient identity BEFORE filling ANY field (prevents autosave on wrong chart!)
             _assert_banner_matches(page, "pre_fill")
@@ -525,8 +604,9 @@ class CapturedDayPipeline:
             if on_after_fill_before_save is not None:
                 on_after_fill_before_save(page)
 
-            # Re-verify patient identity IMMEDIATELY before clicking Save!
+            # Re-verify patient identity AND unapproved higher-tier fields IMMEDIATELY before clicking Save!
             _assert_banner_matches(page, "pre_click_save")
+            _assert_no_unapproved_higher_tier_dirty("pre_click_save")
             page.click(s.save_button)
             page.wait_for_selector(s.persisted_selector, timeout=5000)
             return {
@@ -575,7 +655,7 @@ class CapturedDayPipeline:
             check=_reopen_verify,
             checked_how="reopened",
             ledger=self.ledger,
-            idempotent=True,
+            idempotent=False,  # Every fresh clinician-approved write MUST execute (prevents clear->repeat false-confirm!)
             block_uncertain_retries=True,
             return_receipt=True,
             on_block="raise",
@@ -623,7 +703,8 @@ class CapturedDayPipeline:
 
         sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
         outcome_val = getattr(res.receipt.outcome, "value", str(res.receipt.outcome))
-        confirmed = outcome_val == WrapOutcome.CONFIRMED.value and sig_ok
+        replayed = bool(getattr(res.receipt, "replayed", False))
+        confirmed = outcome_val == WrapOutcome.CONFIRMED.value and sig_ok and not replayed
         if not confirmed:
             self._set_reconciliation_lock(
                 plan.encounter_id,

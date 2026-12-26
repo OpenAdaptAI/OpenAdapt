@@ -40,6 +40,7 @@ import json
 import platform
 import queue
 import re
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -114,9 +115,10 @@ class ActionRiskClass(str, enum.Enum):
 
 _RISK_PATTERNS: dict[str, re.Pattern[str]] = {
     "attestation": re.compile(
-        r"\b(?:sign(?:\s+(?:note|orders?|chart|visit|and\s+close|&\s*close))?|cosign|co-sign|"
-        r"attest(?:ation)?|close\s+(?:visit|encounter|chart)|lock\s+note|finalize\s+(?:note|chart)|"
-        r"submit\s+(?:charge|claim|order)s?|bill\s+encounter|release\s+orders?)\b",
+        r"\b(?:sign(?:\s+(?:note|orders?|chart|visit|off|and\s+close|&\s*close))?|cosign|co-sign|"
+        r"attest(?:ation)?|close\s+(?:visit|encounter|chart)|complete\s+(?:visit|encounter|chart)|"
+        r"lock\s+note|finalize\s+(?:note|chart)|approve(?:\s+(?:order|note|charge|plan)s?)?|"
+        r"submit\s+(?:charge|claim|order)s?|bill\s+encounter|release\s+orders?|place\s+orders?|(?<!void\s)\border\b)\b",
         re.IGNORECASE,
     ),
     "destructive": re.compile(
@@ -217,6 +219,8 @@ class RecordedFieldEdit:
     edit_id: str
     window_id: str
     window_title: str
+    record_identity: str
+    identity_matcher: dict[str, Any]
     control_id: str
     control_name: str
     before_text: str
@@ -225,7 +229,7 @@ class RecordedFieldEdit:
 
 
 class VerifiedUndoStack:
-    """Bounded, state-verified undo stack that refuses to undo if state drifted."""
+    """Bounded, state- and patient-verified undo stack that refuses to undo if state drifted."""
 
     def __init__(self, *, max_entries: int = 200) -> None:
         self._max_entries = max(1, max_entries)
@@ -251,6 +255,29 @@ class VerifiedUndoStack:
             raise CannotUndoError(
                 f"Active window drifted: expected {edit.window_id!r} ({edit.window_title!r}), "
                 f"saw {fg.window_id!r} ({fg.title!r}). Refusing unsafe undo."
+            )
+        # CRITICAL: Verify live patient/record identity inside the window (prevents cross-patient undo!)
+        controls = surface.list_controls()
+        id_matches = [
+            c
+            for c in controls
+            if c.visible
+            and not c.is_password
+            and (
+                (edit.identity_matcher.get("automation_id") and c.automation_id == edit.identity_matcher["automation_id"])
+                or (
+                    edit.identity_matcher.get("name_contains")
+                    and edit.identity_matcher["name_contains"].lower() in c.name.lower()
+                )
+            )
+        ]
+        if len(id_matches) != 1:
+            raise CannotUndoError("Cannot uniquely verify live record identity before undo; refusing unsafe undo.")
+        live_identity = (surface.read_control_text(id_matches[0].control_id) or id_matches[0].value or id_matches[0].name).strip()
+        if live_identity != edit.record_identity:
+            raise CannotUndoError(
+                f"Record identity drifted inside window: expected {edit.record_identity!r}, saw {live_identity!r}. "
+                "Refusing cross-patient undo."
             )
         live_text = surface.read_control_text(edit.control_id)
         if live_text != edit.after_text:
@@ -475,7 +502,9 @@ class VerifiedDesktopRecordAdapter:
         undo_stack: VerifiedUndoStack | None = None,
     ) -> None:
         self.surface = surface
-        self.ledger = WrapLedger(ledger_path) if ledger_path else WrapLedger(":memory:")
+        self._tmp_dir = tempfile.TemporaryDirectory() if ledger_path is None else None
+        resolved_ledger = ledger_path if ledger_path is not None else (Path(self._tmp_dir.name) / "desktop_ledger.jsonl")  # type: ignore[union-attr]
+        self.ledger = WrapLedger(resolved_ledger)
         self.signing_key = signing_key or Ed25519PrivateKey.generate()
         self.undo_stack = undo_stack or VerifiedUndoStack()
 
@@ -614,8 +643,9 @@ class VerifiedDesktopRecordAdapter:
                 detail=str(exc),
             )
 
-        # Resolve target controls & check save button semantic risk BEFORE touching anything
-        resolved_fields: list[tuple[str, DesktopControl, str, str]] = []  # (name, ctrl, before, target)
+        # Keep matchers alongside resolved controls so every post-approval / pre-write
+        # step re-resolves the live control from fresh list_controls() (never uses stale UIA cache IDs!)
+        resolved_fields: list[tuple[str, dict[str, Any], DesktopControl, str, str]] = []
         callouts: list[dict[str, Any]] = []
         for fname, matcher, new_text in field_updates:
             ctrl = self._find_unique_control(controls, **matcher)
@@ -639,7 +669,7 @@ class VerifiedDesktopRecordAdapter:
                     target = new_text
             else:
                 target = new_text
-            resolved_fields.append((fname, ctrl, before, target))
+            resolved_fields.append((fname, matcher, ctrl, before, target))
             callouts.append({"role": "field", "name": fname, "label": ctrl.name, "bounds": list(ctrl.bounds)})
 
         save_ctrl: DesktopControl | None = None
@@ -654,7 +684,11 @@ class VerifiedDesktopRecordAdapter:
                     "risk_class": risk.risk_class.value,
                 }
             )
-            if risk.risk_class in {ActionRiskClass.NEVER_AUTO_ATTESTATION, ActionRiskClass.IRREVERSIBLE_DESTRUCTIVE}:
+            if risk.risk_class in {
+                ActionRiskClass.NEVER_AUTO_ATTESTATION,
+                ActionRiskClass.IRREVERSIBLE_DESTRUCTIVE,
+                ActionRiskClass.RISKY_CONFIRM,
+            }:
                 return DesktopWriteReport(
                     status="blocked_risk",
                     window_id=fg.window_id,
@@ -685,7 +719,7 @@ class VerifiedDesktopRecordAdapter:
             "window_title": fg.title,
             "record_identity": live_identity,
             "merge_mode": merge_mode,
-            "fields": [{"name": fn, "control": c.name, "preview": tgt[:120]} for fn, c, _, tgt in resolved_fields],
+            "fields": [{"name": fn, "control": c.name, "preview": tgt[:120]} for fn, _, c, _, tgt in resolved_fields],
             "save_button": save_ctrl.name if save_ctrl else None,
         }
         if approval_cb is None or not bool(approval_cb(proposal)):
@@ -720,42 +754,68 @@ class VerifiedDesktopRecordAdapter:
         payload_sha = hashlib.sha256(
             json.dumps(
                 {
-                    "fields": [(fn, before, tgt) for fn, _, before, tgt in resolved_fields],
+                    "fields": [(fn, before, tgt) for fn, _, _, before, tgt in resolved_fields],
                     "save": save_ctrl.control_id if save_ctrl else None,
                 },
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()[:16]
 
+        written_names_live: list[str] = []
+
         def _do_write(*, window_id: str, record_identity: str, payload_sha256: str) -> dict[str, Any]:
-            written_names: list[str] = []
-            for fname, ctrl, before, target in resolved_fields:
-                _verify_identity_now()
-                self.surface.write_control_text(ctrl.control_id, target)
+            for fname, matcher, _orig_ctrl, before, target in resolved_fields:
+                _fg_now, fresh_ctrls, _id_now = _verify_identity_now()
+                live_ctrl = self._find_unique_control(fresh_ctrls, **matcher)
+                # Compare-before-write: NEVER overwrite concurrent clinician edits made during approval!
+                live_before = self.surface.read_control_text(live_ctrl.control_id)
+                if live_before != before:
+                    raise WrapBlockedError(
+                        f"Field {fname!r} changed during human approval; refusing to overwrite concurrent edits.",
+                        code="concurrent_edit_conflict",
+                    )
+                self.surface.write_control_text(live_ctrl.control_id, target)
                 self.undo_stack.record(
                     RecordedFieldEdit(
                         edit_id=f"{payload_sha256}:{fname}",
                         window_id=window_id,
                         window_title=fg.title,
-                        control_id=ctrl.control_id,
-                        control_name=ctrl.name,
+                        record_identity=record_identity,
+                        identity_matcher=dict(identity_matcher),
+                        control_id=live_ctrl.control_id,
+                        control_name=live_ctrl.name,
                         before_text=before,
                         after_text=target,
                     )
                 )
-                written_names.append(fname)
-            if save_ctrl is not None:
-                _verify_identity_now()
-                self.surface.click_control(save_ctrl.control_id)
-            return {"written_fields": written_names, "save_clicked": save_ctrl.name if save_ctrl else None}
+                written_names_live.append(fname)
+            clicked_label: str | None = None
+            if save_button_matcher is not None:
+                _fg_now, fresh_ctrls, _id_now = _verify_identity_now()
+                live_save = self._find_unique_control(fresh_ctrls, **save_button_matcher)
+                # Re-classify live save control right before clicking (TOCTOU risk guard!)
+                live_risk = ActionRiskClassifier.classify(live_save.name, process_name=_fg_now.process_name)
+                if live_risk.risk_class in {
+                    ActionRiskClass.NEVER_AUTO_ATTESTATION,
+                    ActionRiskClass.IRREVERSIBLE_DESTRUCTIVE,
+                    ActionRiskClass.RISKY_CONFIRM,
+                }:
+                    raise WrapBlockedError(live_risk.reason, code="save_button_risk_drifted")
+                self.surface.click_control(live_save.control_id)
+                clicked_label = live_save.name
+            return {"written_fields": list(written_names_live), "save_clicked": clicked_label}
 
         def _verify_reread(out: dict[str, Any], *a: Any, **kw: Any) -> bool:
             try:
-                _verify_identity_now()
+                _fg_now, fresh_ctrls, _id_now = _verify_identity_now()
             except WrapBlockedError:
                 return False
-            for _fname, ctrl, _before, target in resolved_fields:
-                if self.surface.read_control_text(ctrl.control_id) != target:
+            for _fname, matcher, _orig_ctrl, _before, target in resolved_fields:
+                try:
+                    live_ctrl = self._find_unique_control(fresh_ctrls, **matcher)
+                except WrapBlockedError:
+                    return False
+                if self.surface.read_control_text(live_ctrl.control_id) != target:
                     return False
             return True
 
@@ -771,7 +831,7 @@ class VerifiedDesktopRecordAdapter:
             check=_verify_reread,
             checked_how="same_screen",
             ledger=self.ledger,
-            idempotent=True,
+            idempotent=False,  # Every fresh clinician-approved write MUST execute (prevents write->undo->write false-confirm!)
             block_uncertain_retries=True,
             return_receipt=True,
             on_block="raise",
@@ -784,21 +844,40 @@ class VerifiedDesktopRecordAdapter:
         except WrapBlockedError as exc:
             err_code = str(getattr(exc, "code", "") or "")
             is_uncertain = "uncertain" in err_code.lower() or "ledger" in err_code.lower()
+            is_conflict = "concurrent_edit" in err_code.lower()
+            status = (
+                "needs_reconciliation"
+                if (is_uncertain or written_names_live)
+                else ("blocked_existing_content" if is_conflict else "blocked_identity_drift")
+            )
             return DesktopWriteReport(
-                status="needs_reconciliation" if is_uncertain else "blocked_identity_drift",
+                status=status,
                 window_id=fg.window_id,
                 record_identity=live_identity,
-                written_fields=[],
+                written_fields=list(written_names_live),
                 save_control_clicked=None,
                 guide_callouts=callouts,
                 ed25519_verified=False,
                 latency_ms=round((time.perf_counter() - t0) * 1000, 1),
                 detail=str(exc),
             )
+        except Exception as exc:
+            return DesktopWriteReport(
+                status="needs_reconciliation",
+                window_id=fg.window_id,
+                record_identity=live_identity,
+                written_fields=list(written_names_live),
+                save_control_clicked=None,
+                guide_callouts=callouts,
+                ed25519_verified=False,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                detail=f"Desktop surface error during write: {exc}",
+            )
 
         sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
         outcome_val = getattr(res.receipt.outcome, "value", str(res.receipt.outcome))
-        confirmed = outcome_val == WrapOutcome.CONFIRMED.value and sig_ok
+        replayed = bool(getattr(res.receipt, "replayed", False))
+        confirmed = outcome_val == WrapOutcome.CONFIRMED.value and sig_ok and not replayed
         return DesktopWriteReport(
             status="confirmed" if confirmed else "needs_reconciliation",
             window_id=fg.window_id,
