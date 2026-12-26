@@ -562,3 +562,86 @@ def test_windows_native_hooks_and_mic_probe_smoke() -> None:
         assert not yield_mon.is_yielded()
     procs = Win32AudioCaptureMonitor().active_capture_processes()
     assert isinstance(procs, list)
+
+
+def test_replayer_halts_cleanly_on_human_yield(tmp_path: Path) -> None:
+    """Replayer checks yield_monitor before executing a step and halts without acting."""
+    from openadapt_flow.ir import ActionKind, Point, Step, Workflow
+    from openadapt_flow.runtime.human_yield import HumanYieldMonitor
+    from openadapt_flow.runtime.replayer import Replayer
+
+    clicked: list[Point] = []
+
+    class _DummyBackend:
+        def screenshot(self) -> bytes:
+            return b""
+
+        def click(self, pt: Point) -> None:
+            clicked.append(pt)
+
+    monitor = HumanYieldMonitor()
+    monitor.request_manual_pause("operator took over")
+
+    step = Step(
+        id="step_1",
+        intent="Click Save",
+        action=ActionKind.CLICK,
+        point=(100, 100),
+    )
+    wf = Workflow(
+        name="yield_test",
+        steps=[step],
+    )
+    replayer = Replayer(_DummyBackend(), yield_monitor=monitor)  # type: ignore[arg-type]
+    result = replayer._run_step_timed(
+        step,
+        workflow=wf,
+        step_index=0,
+        params={},
+        bundle_dir=tmp_path,
+        run_dir=tmp_path,
+        new_crops={},
+    )
+    assert result.ok is False
+    assert result.safety_halt is True
+    assert result.failure_category == "continuation_preempted"
+    assert "operator took over" in (result.error or "")
+    assert clicked == []
+
+
+def test_cli_rdp_preset_and_windows_subcommand() -> None:
+    """CLI parses --rdp-preset, --session-id, --human-yield, --pause-on-call, and windows."""
+    from openadapt_flow.__main__ import build_parser
+    from openadapt_flow.deployment import DeploymentConfig
+    from openadapt_flow.surface_selection import resolve_backend_config
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "replay",
+            "dummy_bundle",
+            "--backend",
+            "rdp",
+            "--rdp-preset",
+            "windows_app",
+            "--session-id",
+            "client-a-vdi",
+            "--human-yield",
+            "--pause-on-call",
+        ]
+    )
+    assert args.rdp_preset == "windows_app"
+    assert args.session_id == "client-a-vdi"
+    assert args.human_yield is True
+    assert args.pause_on_call is True
+
+    cfg = DeploymentConfig()
+    resolved = resolve_backend_config(args, cfg)
+    assert resolved.rdp_preset == "windows_app"
+    assert resolved.session_id == "client-a-vdi"
+
+    win_args = parser.parse_args(["windows", "--preset", "mstsc", "--json"])
+    assert win_args.command == "windows"
+    assert win_args.preset == "mstsc"
+    assert win_args.json is True
+

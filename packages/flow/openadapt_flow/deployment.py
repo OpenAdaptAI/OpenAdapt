@@ -1811,6 +1811,7 @@ def build_replayer(
     qualification_environment_observer: Any = None,
     approval_gate: Any = None,
     deployment_surface: Optional[str] = None,
+    yield_monitor: Any = None,
 ) -> Any:
     """Wire one deployment-qualified backend into the governed Replayer.
 
@@ -2066,6 +2067,7 @@ def build_replayer(
         approval_gate=approval_gate,
         deployment_surface=deployment_surface,
         interstitials=interruptions,
+        yield_monitor=yield_monitor,
     )
 
 

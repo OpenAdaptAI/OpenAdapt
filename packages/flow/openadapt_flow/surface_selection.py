@@ -322,6 +322,10 @@ def resolve_backend_config(args: argparse.Namespace, cfg, workflow=None):
         backend = backend.model_copy(update={"rdp_window": args.rdp_window})
     if getattr(args, "rdp_window_title", None):
         backend = backend.model_copy(update={"rdp_window_title": args.rdp_window_title})
+    if getattr(args, "rdp_preset", None):
+        backend = backend.model_copy(update={"rdp_preset": args.rdp_preset})
+    if getattr(args, "session_id", None):
+        backend = backend.model_copy(update={"session_id": args.session_id})
     if getattr(args, "rdp_readiness_text", None):
         backend = backend.model_copy(
             update={"rdp_readiness_text": args.rdp_readiness_text}

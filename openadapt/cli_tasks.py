@@ -130,6 +130,7 @@ FLOW_NAMES = {
     "variants": "compile --variants",
     "verify-run": "verify effect",
     "visualize": "inspect visualize",
+    "windows": "services windows",
     "wrap-dispatch": "run --dispatch",
 }
 

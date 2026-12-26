@@ -646,6 +646,7 @@ def _configured_replayer(
     qualification_fault_driver=None,
     surface_backends=None,
     deployment_surface: Optional[str] = None,
+    yield_monitor=None,
 ):
     """Wire the grounding, verification, and actuation layers into a Replayer.
 
@@ -687,6 +688,7 @@ def _configured_replayer(
         approval_gate=approval_gate,
         qualification_fault_driver=qualification_fault_driver,
         deployment_surface=deployment_surface,
+        yield_monitor=yield_monitor,
     )
     if surface_backends:
         # Backend surfaces of a multi-surface bundle (docs/MULTI_SURFACE.md),
@@ -738,6 +740,7 @@ def _build_and_run_replayer(
     gui_undo_counts: Optional[bool] = None,
     synthetic_app: bool = False,
     idempotency=None,
+    yield_monitor=None,
 ):
     """Build the shared Replayer configuration and execute one workflow.
 
@@ -769,6 +772,7 @@ def _build_and_run_replayer(
         qualification_fault_driver=qualification_fault_driver,
         surface_backends=surface_backends,
         deployment_surface=deployment_surface,
+        yield_monitor=yield_monitor,
     )
     # Worklist workers (cli_worklist_pool): a per-worker read-back pipeline
     # and per-account secret sources. Both default to the serial behavior.
@@ -1238,6 +1242,16 @@ def _replay_desktop(
     except ValueError as e:
         raise SystemExit(str(e))
     surface_backends = _build_surface_backends(surface_cfgs or {}, page=None)
+    yield_monitor = None
+    if getattr(args, "human_yield", False) or getattr(args, "pause_on_call", False):
+        from openadapt_flow.runtime.human_yield import HumanYieldMonitor
+
+        yield_monitor = HumanYieldMonitor(
+            pause_on_active_call=bool(getattr(args, "pause_on_call", False)),
+        )
+        yield_monitor.start()
+        if hasattr(backend, "_yield_monitor"):
+            backend._yield_monitor = yield_monitor
 
     try:
         report = _build_and_run_replayer(
@@ -1284,8 +1298,11 @@ def _replay_desktop(
                 screen_undo_counts(workflow) if rollback_plan is not None else None
             ),
             idempotency=getattr(args, "_local_idempotency", None),
+            yield_monitor=yield_monitor,
         )
     finally:
+        if yield_monitor is not None:
+            yield_monitor.stop()
         for owned in (backend, *surface_backends.values()):
             close = getattr(owned, "close", None)
             if callable(close):
@@ -8830,6 +8847,42 @@ def _add_backend_flags(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--rdp-preset",
+        default=None,
+        choices=("windows_app", "mstsc", "citrix", "parallels"),
+        help=(
+            "Declarative host-window preset for outside-VDI remote-display "
+            "automation (Microsoft Windows App, mstsc, Citrix Workspace, or "
+            "Parallels). Overrides backend.rdp_preset."
+        ),
+    )
+    p.add_argument(
+        "--session-id",
+        default=None,
+        metavar="ID",
+        help=(
+            "Isolated per-VDI session identifier. Separates state, "
+            "checkpoints, and hash-chained local audit logs per remote window."
+        ),
+    )
+    p.add_argument(
+        "--human-yield",
+        action="store_true",
+        help=(
+            "Immediately suspend execution when physical mouse or keyboard "
+            "input is detected (ignoring synthetic SendInput events) or an "
+            "emergency-stop hotkey is pressed."
+        ),
+    )
+    p.add_argument(
+        "--pause-on-call",
+        action="store_true",
+        help=(
+            "Automatically pause execution while an active microphone/call "
+            "session (Teams, Zoom, Meet, etc.) is detected on the host."
+        ),
+    )
+    p.add_argument(
         "--allow-surface-override",
         action="store_true",
         help=(
@@ -9740,6 +9793,7 @@ _STRICT_SAFE_COMMANDS: frozenset[str] = frozenset(
         "openadapt_flow.cli_service:_cmd_pf_render",
         "openadapt_flow.cli_service:_cmd_restart",
         "openadapt_flow.cli_service:_cmd_run",
+        "openadapt_flow.cli.run_on_premises:_cmd_windows",
         "openadapt_flow.cli_no_outbound:_cmd_add",
         "openadapt_flow.cli_no_outbound:_cmd_derive",
         "openadapt_flow.cli_no_outbound:_cmd_list",

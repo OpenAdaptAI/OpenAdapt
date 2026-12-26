@@ -561,8 +561,14 @@ class Replayer(
         readback_pipeline: Optional["ReadbackPipeline"] = None,
         render_scale: Optional[bool] = None,
         clinic_hooks: Optional[Any] = None,
+        yield_monitor: Optional[Any] = None,
     ) -> None:
         self.clinic_hooks = clinic_hooks
+        self._yield_monitor = (
+            yield_monitor
+            if yield_monitor is not None
+            else getattr(backend, "yield_monitor", None)
+        )
         # Per-run secret sources (worklist workers): secret param name -> the
         # NAME of the env var holding its value, so each worker signs in with
         # its own account. Values are never stored here.
@@ -6412,6 +6418,21 @@ class Replayer(
         after the action the pages the step declares are claimed and any other
         new page halts.
         """
+
+        if self._yield_monitor is not None:
+            from openadapt_flow.runtime.human_yield import HumanYieldInterrupt
+
+            try:
+                self._yield_monitor.check_or_raise()
+            except HumanYieldInterrupt as exc:
+                return StepResult(
+                    step_id=step.id,
+                    intent=step.intent,
+                    ok=False,
+                    error=str(exc),
+                    safety_halt=True,
+                    failure_category="continuation_preempted",
+                )
 
         pending_error = self._join_pipelined_readback()
         if pending_error is not None:
