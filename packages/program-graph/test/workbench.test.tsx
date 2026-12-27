@@ -73,7 +73,7 @@ describe("ProgramWorkbench", () => {
   it("folds a long program into sections and unfolds one on request", () => {
     render(<ProgramWorkbench spec={referral.spec} folds={referral.folds} />);
     expect(screen.getByText("31 nodes · 31 exact edges · 7 cards")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Steps 29–30, 2 steps: Create the chart/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Steps 29–30, 2 steps · reads the record back: Create the chart/ }));
     fireEvent.click(screen.getByRole("button", { name: "Show the 2 steps" }));
     const member = screen.getByRole("button", { name: /^step 29, action:/ });
     expect(document.activeElement).toBe(member);

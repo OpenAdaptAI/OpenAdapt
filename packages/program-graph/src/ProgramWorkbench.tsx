@@ -862,6 +862,9 @@ function MapPanel({
               const runWords = run && run.status !== "pending"
                 ? ` This run: ${run.status === "halted" ? "stopped here" : run.status === "active" ? "here now" : "reached"}${run.iterations > 1 ? `, ${run.iterations} iterations` : ""}.`
                 : "";
+              const chip = chipFor(node, nodeFold, numberOf);
+              const subLabel = nodeFold ? (nodeFold.subtitle ?? `${nodeFold.members.length} steps`) : kindLabel(node);
+              const showSubLabel = Boolean(nodeFold) || chip.toLowerCase() !== subLabel.toLowerCase();
               return (
                 <button
                   key={node.id}
@@ -879,7 +882,7 @@ function MapPanel({
                   aria-pressed={isSelected}
                   aria-label={
                     nodeFold
-                      ? `Steps ${chipFor(node, nodeFold, numberOf)}, ${nodeFold.members.length} steps: ${title}.${runWords}`
+                      ? `Steps ${chip}, ${subLabel}: ${title}.${runWords}`
                       : `${nodeDescription(node, title, numberOf)}${runWords}`
                   }
                   tabIndex={isSelected ? 0 : -1}
@@ -896,9 +899,9 @@ function MapPanel({
                   }}
                   onKeyDown={(event) => move(event, node.id)}
                 >
-                  <span className="opg-node-index">{chipFor(node, nodeFold, numberOf)}</span>
+                  <span className="opg-node-index">{chip}</span>
                   <span className="opg-node-copy">
-                    <small>{nodeFold ? (nodeFold.subtitle ?? `${nodeFold.members.length} steps`) : kindLabel(node)}</small>
+                    {showSubLabel && <small>{subLabel}</small>}
                     <strong title={nodeFold ? title : undefined}>{title}</strong>
                   </span>
                   <span className="opg-node-signals" aria-hidden="true">

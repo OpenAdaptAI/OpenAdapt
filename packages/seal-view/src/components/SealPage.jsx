@@ -921,8 +921,8 @@ export default function SealPage({ seal: page, host = {} }) {
                     </span>
                 </header>
 
-                <div className={s.app} ref={appRef}>
-                    <main id="main" tabIndex={-1} className={s.hero} aria-labelledby="seal-h1">
+                <main id="main" tabIndex={-1} className={s.app} ref={appRef} aria-labelledby="seal-h1">
+                    <section className={s.hero} aria-labelledby="seal-h1">
                         <section className={s.stage} ref={stageRef} aria-label="The receipt" tabIndex={-1} onMouseLeave={() => setHovered(null)}>
                             <div className={s.tilt} ref={tiltRef}>
                                 <SealArt
@@ -1040,7 +1040,7 @@ export default function SealPage({ seal: page, host = {} }) {
                                           : ' ')}
                             </p>
                         </div>
-                    </main>
+                    </section>
 
                     <section
                         className={s.mapPane}
@@ -1223,7 +1223,7 @@ export default function SealPage({ seal: page, host = {} }) {
                             ) : null}
                         </section>
                     </div>
-                </div>
+                </main>
             </div>
         </>
     )
