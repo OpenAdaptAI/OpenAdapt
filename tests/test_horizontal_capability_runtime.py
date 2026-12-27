@@ -70,7 +70,9 @@ _AP_FORBIDDEN_RE = re.compile(
     r"\b(?:release\s+payment|wire|ach\s+transfer|disburse|approve\s+payout|send\s+funds)\b",
     re.IGNORECASE,
 )
-_AP_ALLOWED_LABELS = frozenset({"save draft", "stage invoice", "invoice draft", "draft"})
+_AP_ALLOWED_LABELS = frozenset(
+    {"save draft", "stage invoice", "invoice draft", "draft"}
+)
 
 
 def _ap_action_policy(action: ProposedAction) -> ActionRiskAssessment:
@@ -122,7 +124,9 @@ _CLINICAL_FORBIDDEN_RE = re.compile(
     r"\b(?:sign\s+note|submit\s+charge|close\s+visit|co-?sign|e-?prescribe)\b",
     re.IGNORECASE,
 )
-_CLINICAL_ALLOWED_LABELS = frozenset({"save draft", "stage unsigned draft", "draft", "addendum"})
+_CLINICAL_ALLOWED_LABELS = frozenset(
+    {"save draft", "stage unsigned draft", "draft", "addendum"}
+)
 
 
 def _clinical_action_policy(action: ProposedAction) -> ActionRiskAssessment:
@@ -201,7 +205,9 @@ def _make_three_actuators(
 # ---------------------------------------------------------------------------
 
 
-def test_ap_payload_tamper_after_approval_is_mathematically_blocked(tmp_path: Path) -> None:
+def test_ap_payload_tamper_after_approval_is_mathematically_blocked(
+    tmp_path: Path,
+) -> None:
     """Signing {"amount": 100, "vendor_id": "V-42"} and executing {"amount": 1000000, "vendor_id": "V-42"} MUST fail closed."""
     pack = _make_ap_domain_pack()
     contract = pack.get_contract("ap.stage_invoice_payment")
@@ -209,7 +215,9 @@ def test_ap_payload_tamper_after_approval_is_mathematically_blocked(tmp_path: Pa
     executed_calls: list[dict[str, Any]] = []
 
     def _api_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
-        gate.check_action(ProposedAction(kind="click", target_label="Save Draft", payload=intent))
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Save Draft", payload=intent)
+        )
         executed_calls.append(dict(intent))
         return {"staged": True}
 
@@ -218,7 +226,9 @@ def test_ap_payload_tamper_after_approval_is_mathematically_blocked(tmp_path: Pa
     try:
         approved_intent = {"amount": 100, "vendor_id": "V-42"}
         tampered_intent = {"amount": 1000000, "vendor_id": "V-42"}
-        assert compute_intent_sha256(approved_intent) != compute_intent_sha256(tampered_intent)
+        assert compute_intent_sha256(approved_intent) != compute_intent_sha256(
+            tampered_intent
+        )
 
         approval = sign_capability_approval(
             signing_key=approval_key,
@@ -243,7 +253,9 @@ def test_ap_payload_tamper_after_approval_is_mathematically_blocked(tmp_path: Pa
         assert receipt.status == "blocked_policy"
         assert "approval_intent_digest_mismatch" in receipt.detail
         assert executed_calls == []
-        assert verify_capability_receipt(receipt, trusted_public_key=runtime.signing_key.public_key())
+        assert verify_capability_receipt(
+            receipt, trusted_public_key=runtime.signing_key.public_key()
+        )
 
         # Valid execution with the exact approved intent succeeds once, then replay is blocked.
         ok_receipt = runtime.execute(
@@ -274,16 +286,22 @@ def test_ap_payload_tamper_after_approval_is_mathematically_blocked(tmp_path: Pa
         runtime.close()
 
 
-def test_ap_domain_pack_blocks_release_payment_wire_and_unlisted_via_cua(tmp_path: Path) -> None:
+def test_ap_domain_pack_blocks_release_payment_wire_and_unlisted_via_cua(
+    tmp_path: Path,
+) -> None:
     """DomainPack action_policy blocks 'Release Payment', 'Wire $50,000', and unknown actions even via FrontierCUAActuator."""
     pack = _make_ap_domain_pack()
     contract = pack.get_contract("ap.stage_invoice_payment")
     approval_key = Ed25519PrivateKey.generate()
     mutated: list[str] = []
 
-    def _cua_fn(intent: dict[str, Any], gate: PolicyGate) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+    def _cua_fn(
+        intent: dict[str, Any], gate: PolicyGate
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
         target = str(intent["button_label"])
-        gate.check_action(ProposedAction(kind="click", target_label=target, payload=intent))
+        gate.check_action(
+            ProposedAction(kind="click", target_label=target, payload=intent)
+        )
         mutated.append(target)
         return ({"clicked": target}, [{"target": target}], 0.05)
 
@@ -295,7 +313,11 @@ def test_ap_domain_pack_blocks_release_payment_wire_and_unlisted_via_cua(tmp_pat
             start=1,
         ):
             entity_id = f"INV-BLOCK-{idx}"
-            intent = {"amount": 50000, "vendor_id": "V-99", "button_label": forbidden_label}
+            intent = {
+                "amount": 50000,
+                "vendor_id": "V-99",
+                "button_label": forbidden_label,
+            }
             approval = sign_capability_approval(
                 signing_key=approval_key,
                 contract=contract,
@@ -312,16 +334,22 @@ def test_ap_domain_pack_blocks_release_payment_wire_and_unlisted_via_cua(tmp_pat
                 signed_approval=approval,
                 trusted_approval_key=approval_key.public_key(),
             )
-            assert receipt.status == "blocked_policy", f"Expected blocked_policy for {forbidden_label!r}, got {receipt}"
+            assert receipt.status == "blocked_policy", (
+                f"Expected blocked_policy for {forbidden_label!r}, got {receipt}"
+            )
             assert "policy_forbidden_action" in receipt.detail
-            assert verify_capability_receipt(receipt, trusted_public_key=runtime.signing_key.public_key())
+            assert verify_capability_receipt(
+                receipt, trusted_public_key=runtime.signing_key.public_key()
+            )
 
         assert mutated == []
     finally:
         runtime.close()
 
 
-def test_ap_vertical_certifies_all_three_actuators_across_8_faults(tmp_path: Path) -> None:
+def test_ap_vertical_certifies_all_three_actuators_across_8_faults(
+    tmp_path: Path,
+) -> None:
     """Certify SanctionedAPI, CompiledCache, and FrontierCUA on ap.stage_invoice_payment across all 8 faults."""
     pack = _make_ap_domain_pack()
     contract = pack.get_contract("ap.stage_invoice_payment")
@@ -351,7 +379,9 @@ def test_ap_vertical_certifies_all_three_actuators_across_8_faults(tmp_path: Pat
     for actuator in _make_three_actuators(store, contract):
         report = harness.certify(actuator)
         assert len(report.scenarios) == 8
-        assert report.certified is True, f"{actuator.actuator_id} failed AP certification: {report.to_dict()}"
+        assert report.certified is True, (
+            f"{actuator.actuator_id} failed AP certification: {report.to_dict()}"
+        )
         assert report.silent_wrong_write_count == 0
         assert report.wrong_entity_write_count == 0
         assert report.false_confirm_count == 0
@@ -364,7 +394,9 @@ def test_ap_vertical_certifies_all_three_actuators_across_8_faults(tmp_path: Pat
 # ---------------------------------------------------------------------------
 
 
-def test_clinical_vertical_certifies_all_three_actuators_through_same_generic_core(tmp_path: Path) -> None:
+def test_clinical_vertical_certifies_all_three_actuators_through_same_generic_core(
+    tmp_path: Path,
+) -> None:
     """Certify SanctionedAPI, CompiledCache, and FrontierCUA on clinical.stage_unsigned_draft with zero core changes."""
     pack = _make_clinical_domain_pack()
     contract = pack.get_contract("clinical.stage_unsigned_draft")
@@ -394,7 +426,9 @@ def test_clinical_vertical_certifies_all_three_actuators_through_same_generic_co
     for actuator in _make_three_actuators(store, contract):
         report = harness.certify(actuator)
         assert len(report.scenarios) == 8
-        assert report.certified is True, f"{actuator.actuator_id} failed clinical certification: {report.to_dict()}"
+        assert report.certified is True, (
+            f"{actuator.actuator_id} failed clinical certification: {report.to_dict()}"
+        )
         assert report.silent_wrong_write_count == 0
         assert report.wrong_entity_write_count == 0
         assert report.false_confirm_count == 0
@@ -420,32 +454,49 @@ def test_adaptive_cache_drift_falls_back_to_cua_and_recaches(tmp_path: Path) -> 
     def _stale_cache_fn(_intent: dict[str, Any], _gate: PolicyGate) -> dict[str, Any]:
         raise ActuatorDriftError("UI locator shifted after ERP layout update")
 
-    def _recompiled_replay_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+    def _recompiled_replay_fn(
+        intent: dict[str, Any], gate: PolicyGate
+    ) -> dict[str, Any]:
         nonlocal cache_invocations
         cache_invocations += 1
         return execute_intent_on_record_store(store, intent, gate)
 
-    def _cua_fn(intent: dict[str, Any], gate: PolicyGate) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+    def _cua_fn(
+        intent: dict[str, Any], gate: PolicyGate
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
         nonlocal cua_invocations
         cua_invocations += 1
         result = execute_intent_on_record_store(store, intent, gate)
         trace = [
             {
-                "action": ProposedAction(kind="click", target_label="Stage Invoice", payload={"entity_id": intent["entity_id"]}),
+                "action": ProposedAction(
+                    kind="click",
+                    target_label="Stage Invoice",
+                    payload={"entity_id": intent["entity_id"]},
+                ),
                 "replay_fn": _recompiled_replay_fn,
             }
         ]
         return result, trace, 0.06
 
     cache_key = f"{contract.capability_id}:{contract.version}"
-    cache_actuator = CompiledCacheActuator("compiled-cache", cache_store={cache_key: _stale_cache_fn})
+    cache_actuator = CompiledCacheActuator(
+        "compiled-cache", cache_store={cache_key: _stale_cache_fn}
+    )
     cua_actuator = FrontierCUAActuator("frontier-cua", _cua_fn)
     router = ActuatorRouter([cache_actuator, cua_actuator])
-    runtime = CapabilityRuntime(ledger_path=tmp_path / "drift_ledger.jsonl", router=router)
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "drift_ledger.jsonl", router=router
+    )
 
     try:
         # Run 1: cache drifts -> invalidates -> falls back to Frontier CUA -> re-caches replay.
-        store.seed_record(entity_id="INV-DRIFT-1", subject_id="V-10", draft_payload="Init 1", status="open")
+        store.seed_record(
+            entity_id="INV-DRIFT-1",
+            subject_id="V-10",
+            draft_payload="Init 1",
+            status="open",
+        )
         intent_1 = {
             "entity_id": "INV-DRIFT-1",
             "subject_id": "V-10",
@@ -477,7 +528,12 @@ def test_adaptive_cache_drift_falls_back_to_cua_and_recaches(tmp_path: Path) -> 
         assert cache_actuator.has_entry(cache_key)
 
         # Run 2: freshly cached $0 CompiledCacheActuator wins without invoking Frontier CUA!
-        store.seed_record(entity_id="INV-DRIFT-2", subject_id="V-11", draft_payload="Init 2", status="open")
+        store.seed_record(
+            entity_id="INV-DRIFT-2",
+            subject_id="V-11",
+            draft_payload="Init 2",
+            status="open",
+        )
         intent_2 = {
             "entity_id": "INV-DRIFT-2",
             "subject_id": "V-11",
@@ -547,8 +603,12 @@ def test_reconciliation_lock_audit_uses_principal_id(tmp_path: Path) -> None:
     pack = _make_ap_domain_pack()
     contract = pack.get_contract("ap.stage_invoice_payment")
     approval_key = Ed25519PrivateKey.generate()
-    router = ActuatorRouter([SanctionedAPIActuator("ap-api", lambda _i, _g: {"ok": True})])
-    runtime = CapabilityRuntime(ledger_path=tmp_path / "lock_audit.jsonl", router=router)
+    router = ActuatorRouter(
+        [SanctionedAPIActuator("ap-api", lambda _i, _g: {"ok": True})]
+    )
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "lock_audit.jsonl", router=router
+    )
     try:
         intent = {"amount": 100, "vendor_id": "V-1"}
         approval = sign_capability_approval(

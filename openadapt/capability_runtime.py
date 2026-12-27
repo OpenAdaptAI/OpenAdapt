@@ -124,7 +124,9 @@ def _utc_now_iso() -> str:
 
 
 def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
 
 
 def compute_intent_sha256(intent: dict[str, Any]) -> str:
@@ -162,7 +164,9 @@ class CapabilityContract:
     capability_id: str
     version: str
     risk_class: CapabilityRiskClass
-    forbidden_action_classes: tuple[ActionRiskClass, ...] = _DEFAULT_FORBIDDEN_ACTION_CLASSES
+    forbidden_action_classes: tuple[ActionRiskClass, ...] = (
+        _DEFAULT_FORBIDDEN_ACTION_CLASSES
+    )
     require_signed_approval: bool = True
     require_independent_verification: bool = True
     action_policy: Callable[[ProposedAction], ActionRiskAssessment] | None = None
@@ -253,7 +257,8 @@ class PolicyGate:
 
         baseline_assessment = ActionRiskClassifier.classify(action.target_label)
         baseline_allowed = (
-            baseline_assessment.risk_class not in active_contract.forbidden_action_classes
+            baseline_assessment.risk_class
+            not in active_contract.forbidden_action_classes
         )
 
         effective_assessment = baseline_assessment
@@ -262,7 +267,17 @@ class PolicyGate:
         if active_contract.action_policy is not None:
             try:
                 pack_assessment = active_contract.action_policy(action)
-            except (ActuatorDriftError, AttributeError, KeyError, LookupError, OSError, RuntimeError, TimeoutError, TypeError, ValueError) as exc:
+            except (
+                ActuatorDriftError,
+                AttributeError,
+                KeyError,
+                LookupError,
+                OSError,
+                RuntimeError,
+                TimeoutError,
+                TypeError,
+                ValueError,
+            ) as exc:
                 self._checked_actions.append(
                     {
                         "kind": action.kind,
@@ -293,12 +308,15 @@ class PolicyGate:
                 )
 
             pack_allowed = (
-                pack_assessment.risk_class not in active_contract.forbidden_action_classes
+                pack_assessment.risk_class
+                not in active_contract.forbidden_action_classes
                 and pack_assessment.allow_auto_click
             )
             allowed = baseline_allowed and pack_allowed
-            effective_assessment = pack_assessment if not pack_allowed else (
-                baseline_assessment if not baseline_allowed else pack_assessment
+            effective_assessment = (
+                pack_assessment
+                if not pack_allowed
+                else (baseline_assessment if not baseline_allowed else pack_assessment)
             )
 
         self._checked_actions.append(
@@ -381,11 +399,16 @@ class SanctionedAPIActuator:
     ) -> None:
         self.actuator_id = actuator_id
         self._api_fn = api_fn
-        self._supported_contracts = set(supported_contracts) if supported_contracts is not None else None
+        self._supported_contracts = (
+            set(supported_contracts) if supported_contracts is not None else None
+        )
         self._cost_usd = float(cost_usd)
 
     def supports(self, contract_id: str) -> bool:
-        return self._supported_contracts is None or contract_id in self._supported_contracts
+        return (
+            self._supported_contracts is None
+            or contract_id in self._supported_contracts
+        )
 
     def execute(
         self,
@@ -416,16 +439,21 @@ class CompiledCacheActuator:
         self,
         actuator_id: str = "compiled-cache",
         *,
-        cache_store: dict[str, Callable[[dict[str, Any], PolicyGate], dict[str, Any]]] | None = None,
+        cache_store: dict[str, Callable[[dict[str, Any], PolicyGate], dict[str, Any]]]
+        | None = None,
         key_fn: Callable[[CapabilityContract, dict[str, Any]], str] | None = None,
         supported_contracts: Collection[str] | None = None,
     ) -> None:
         self.actuator_id = actuator_id
-        self._store: dict[str, Callable[[dict[str, Any], PolicyGate], dict[str, Any]]] = (
-            dict(cache_store) if cache_store is not None else {}
+        self._store: dict[
+            str, Callable[[dict[str, Any], PolicyGate], dict[str, Any]]
+        ] = dict(cache_store) if cache_store is not None else {}
+        self._key_fn = key_fn or (
+            lambda contract, _intent: f"{contract.capability_id}:{contract.version}"
         )
-        self._key_fn = key_fn or (lambda contract, _intent: f"{contract.capability_id}:{contract.version}")
-        self._supported_contracts = set(supported_contracts) if supported_contracts is not None else None
+        self._supported_contracts = (
+            set(supported_contracts) if supported_contracts is not None else None
+        )
 
     def cache_key(self, contract: CapabilityContract, intent: dict[str, Any]) -> str:
         """Resolve the cache key for ``(contract, intent)``."""
@@ -450,9 +478,14 @@ class CompiledCacheActuator:
         return list(self._store.keys())
 
     def supports(self, contract_id: str) -> bool:
-        if self._supported_contracts is not None and contract_id not in self._supported_contracts:
+        if (
+            self._supported_contracts is not None
+            and contract_id not in self._supported_contracts
+        ):
             return False
-        return any(k == contract_id or k.startswith(f"{contract_id}:") for k in self._store)
+        return any(
+            k == contract_id or k.startswith(f"{contract_id}:") for k in self._store
+        )
 
     def execute(
         self,
@@ -493,16 +526,24 @@ class FrontierCUAActuator:
     def __init__(
         self,
         actuator_id: str,
-        cua_fn: Callable[[dict[str, Any], PolicyGate], tuple[dict[str, Any], list[dict[str, Any]], float]],
+        cua_fn: Callable[
+            [dict[str, Any], PolicyGate],
+            tuple[dict[str, Any], list[dict[str, Any]], float],
+        ],
         *,
         supported_contracts: Collection[str] | None = None,
     ) -> None:
         self.actuator_id = actuator_id
         self._cua_fn = cua_fn
-        self._supported_contracts = set(supported_contracts) if supported_contracts is not None else None
+        self._supported_contracts = (
+            set(supported_contracts) if supported_contracts is not None else None
+        )
 
     def supports(self, contract_id: str) -> bool:
-        return self._supported_contracts is None or contract_id in self._supported_contracts
+        return (
+            self._supported_contracts is None
+            or contract_id in self._supported_contracts
+        )
 
     def execute(
         self,
@@ -670,7 +711,14 @@ class ActuatorRouter:
 
         def _sort_key(actuator: Actuator) -> tuple[int, float, float, float, int, str]:
             m = self._metrics.setdefault(actuator.actuator_id, ActuatorMetrics())
-            pref_rank = 0 if (preferred_actuator_id and actuator.actuator_id == preferred_actuator_id) else 1
+            pref_rank = (
+                0
+                if (
+                    preferred_actuator_id
+                    and actuator.actuator_id == preferred_actuator_id
+                )
+                else 1
+            )
             kind_rank = _ACTUATOR_KIND_PRIORITY.get(actuator.kind.value, 99)
             return (
                 pref_rank,
@@ -764,14 +812,20 @@ def _verify_signed_approval(
 ) -> None:
     """Verify a universal Ed25519 approval envelope, failing closed on any defect."""
     if not isinstance(signed_approval, dict):
-        raise WrapBlockedError("Signed approval is required for this capability.", code="unsigned_approval")
+        raise WrapBlockedError(
+            "Signed approval is required for this capability.", code="unsigned_approval"
+        )
     if trusted_approval_key is None:
         raise WrapBlockedError(
             "trusted_approval_key is required to verify signed approval.",
             code="missing_approval_key",
         )
 
-    missing = [k for k in _REQUIRED_APPROVAL_FIELDS if k not in signed_approval or signed_approval[k] in (None, "")]
+    missing = [
+        k
+        for k in _REQUIRED_APPROVAL_FIELDS
+        if k not in signed_approval or signed_approval[k] in (None, "")
+    ]
     if missing:
         raise WrapBlockedError(
             f"Approval envelope missing required fields: {', '.join(missing)}.",
@@ -806,25 +860,36 @@ def _verify_signed_approval(
         )
 
     if not str(signed_approval["principal_id"]).strip():
-        raise WrapBlockedError("Approval principal_id must be non-empty.", code="invalid_approval_payload")
+        raise WrapBlockedError(
+            "Approval principal_id must be non-empty.", code="invalid_approval_payload"
+        )
 
     if not str(signed_approval["approval_nonce"]).strip():
-        raise WrapBlockedError("Approval approval_nonce must be non-empty.", code="invalid_approval_payload")
+        raise WrapBlockedError(
+            "Approval approval_nonce must be non-empty.",
+            code="invalid_approval_payload",
+        )
 
     try:
         expires_at = float(signed_approval["expires_at"])
     except (TypeError, ValueError) as exc:
-        raise WrapBlockedError(f"Invalid expires_at timestamp: {exc}", code="expired_approval") from exc
+        raise WrapBlockedError(
+            f"Invalid expires_at timestamp: {exc}", code="expired_approval"
+        ) from exc
 
     now = time.time() if now_ts is None else now_ts
     if expires_at <= now:
-        raise WrapBlockedError("Signed capability approval has expired.", code="expired_approval")
+        raise WrapBlockedError(
+            "Signed capability approval has expired.", code="expired_approval"
+        )
 
     sig_b64 = str(signed_approval["approval_signature_b64"])
     body = {k: v for k, v in signed_approval.items() if k != "approval_signature_b64"}
     signing_input = APPROVAL_DOMAIN.encode("utf-8") + _canonical_json_bytes(body)
     try:
-        trusted_approval_key.verify(base64.b64decode(sig_b64, validate=True), signing_input)
+        trusted_approval_key.verify(
+            base64.b64decode(sig_b64, validate=True), signing_input
+        )
     except Exception as exc:
         raise WrapBlockedError(
             f"Invalid Ed25519 approval signature: {exc}",
@@ -863,7 +928,11 @@ class CapabilityReceipt:
 
 
 def _receipt_signing_body(data: dict[str, Any]) -> bytes:
-    body = {k: v for k, v in data.items() if k not in {"receipt_sha256", "receipt_signature_b64"}}
+    body = {
+        k: v
+        for k, v in data.items()
+        if k not in {"receipt_sha256", "receipt_signature_b64"}
+    }
     return _canonical_json_bytes(body)
 
 
@@ -873,7 +942,9 @@ def verify_capability_receipt(
     trusted_public_key: Ed25519PublicKey,
 ) -> bool:
     """Verify SHA-256 digest and Ed25519 signature of a ``CapabilityReceipt``."""
-    data = receipt.to_dict() if isinstance(receipt, CapabilityReceipt) else dict(receipt)
+    data = (
+        receipt.to_dict() if isinstance(receipt, CapabilityReceipt) else dict(receipt)
+    )
     sig_b64 = str(data.get("receipt_signature_b64") or "")
     expected_sha = str(data.get("receipt_sha256") or "")
     if not sig_b64 or not expected_sha:
@@ -882,7 +953,9 @@ def verify_capability_receipt(
     if hashlib.sha256(canonical).hexdigest() != expected_sha:
         return False
     try:
-        trusted_public_key.verify(base64.b64decode(sig_b64), CAPABILITY_RECEIPT_DOMAIN + canonical)
+        trusted_public_key.verify(
+            base64.b64decode(sig_b64), CAPABILITY_RECEIPT_DOMAIN + canonical
+        )
         return True
     except (InvalidSignature, ValueError, TypeError):
         return False
@@ -1007,7 +1080,9 @@ class CapabilityRuntime:
             "reason": row[3],
         }
 
-    def _set_reconciliation_lock(self, entity_id: str, contract_id: str, reason: str) -> None:
+    def _set_reconciliation_lock(
+        self, entity_id: str, contract_id: str, reason: str
+    ) -> None:
         with sqlite3.connect(self._lock_db_path) as conn:
             conn.execute(
                 """
@@ -1028,7 +1103,9 @@ class CapabilityRuntime:
     ) -> bool:
         """Explicitly clear a persistent reconciliation lock and record an audit row."""
         if not principal_id.strip() or not reason.strip():
-            raise ValueError("principal_id and reason are required to clear a reconciliation lock.")
+            raise ValueError(
+                "principal_id and reason are required to clear a reconciliation lock."
+            )
         with sqlite3.connect(self._lock_db_path) as conn:
             cur = conn.execute(
                 "DELETE FROM capability_reconciliation_locks WHERE entity_id = ?",
@@ -1229,7 +1306,15 @@ class CapabilityRuntime:
         # 3. Precondition check BEFORE actuation (identity, unlocked status, compare-before-write)
         try:
             precondition_check()
-        except (WrapBlockedError, AssertionError, KeyError, LookupError, RuntimeError, TypeError, ValueError) as exc:
+        except (
+            WrapBlockedError,
+            AssertionError,
+            KeyError,
+            LookupError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as exc:
             code = getattr(exc, "code", "precondition_failed")
             return self._build_signed_receipt(
                 status="blocked_precondition",
@@ -1278,9 +1363,13 @@ class CapabilityRuntime:
             attempt_t0 = time.perf_counter()
 
             # For disposable compiled caches, handle drift/locator failures cleanly before WrapLedger lock
-            if actuator.kind == ActuatorKind.COMPILED_CACHE and isinstance(actuator, CompiledCacheActuator):
+            if actuator.kind == ActuatorKind.COMPILED_CACHE and isinstance(
+                actuator, CompiledCacheActuator
+            ):
                 cache_key = actuator.cache_key(contract, intent)
-                if not actuator.has_entry(cache_key) and not actuator.has_entry(contract.capability_id):
+                if not actuator.has_entry(cache_key) and not actuator.has_entry(
+                    contract.capability_id
+                ):
                     continue
 
             outcome_holder: list[ActuatorOutcome] = []
@@ -1301,7 +1390,9 @@ class CapabilityRuntime:
                     "output": outcome.output,
                 }
 
-            def _verify_outcome(_out: dict[str, Any], *args: Any, **kwargs: Any) -> bool:
+            def _verify_outcome(
+                _out: dict[str, Any], *args: Any, **kwargs: Any
+            ) -> bool:
                 if not contract.require_independent_verification:
                     return True
                 if not outcome_holder:
@@ -1318,7 +1409,9 @@ class CapabilityRuntime:
                 },
                 identity_keys=("entity_id", "contract_id", "intent_sha256"),
                 check=_verify_outcome,
-                checked_how="separate_session" if contract.require_independent_verification else "unchecked",
+                checked_how="separate_session"
+                if contract.require_independent_verification
+                else "unchecked",
                 ledger=self.ledger,
                 idempotent=False,
                 block_uncertain_retries=True,
@@ -1355,7 +1448,10 @@ class CapabilityRuntime:
                         ed25519_verified=True,
                         detail=f"{err_code}: {exc}",
                     )
-                if err_code == "precondition_failed" or "precondition" in err_code.lower():
+                if (
+                    err_code == "precondition_failed"
+                    or "precondition" in err_code.lower()
+                ):
                     return self._build_signed_receipt(
                         status="blocked_precondition",
                         contract=contract,
@@ -1368,7 +1464,9 @@ class CapabilityRuntime:
                         detail=f"{err_code}: {exc}",
                     )
                 # Uncertain retry / ledger conflict -> persistent reconciliation lock
-                self._set_reconciliation_lock(entity_id, contract.capability_id, f"{err_code}: {exc}")
+                self._set_reconciliation_lock(
+                    entity_id, contract.capability_id, f"{err_code}: {exc}"
+                )
                 return self._build_signed_receipt(
                     status="needs_reconciliation",
                     contract=contract,
@@ -1380,7 +1478,17 @@ class CapabilityRuntime:
                     ed25519_verified=True,
                     detail=f"{err_code}: {exc}",
                 )
-            except (ActuatorDriftError, AttributeError, KeyError, LookupError, OSError, RuntimeError, TimeoutError, TypeError, ValueError) as exc:
+            except (
+                ActuatorDriftError,
+                AttributeError,
+                KeyError,
+                LookupError,
+                OSError,
+                RuntimeError,
+                TimeoutError,
+                TypeError,
+                ValueError,
+            ) as exc:
                 attempt_ms = round((time.perf_counter() - attempt_t0) * 1000.0, 2)
                 self.router.record_attempt(
                     actuator.actuator_id,
@@ -1397,7 +1505,9 @@ class CapabilityRuntime:
                     if isinstance(actuator, CompiledCacheActuator):
                         actuator.invalidate(actuator.cache_key(contract, intent))
                         actuator.invalidate(contract.capability_id)
-                    last_drift_error = f"Compiled cache drift ({exc}); fell back to next actuator."
+                    last_drift_error = (
+                        f"Compiled cache drift ({exc}); fell back to next actuator."
+                    )
                     continue
 
                 # Unexpected actuation failure -> set persistent reconciliation lock
@@ -1420,15 +1530,25 @@ class CapabilityRuntime:
 
             # 5. Independent verification & WrapReceipt signature check
             outcome = outcome_holder[-1]
-            sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
-            outcome_val = getattr(res.receipt.outcome, "value", str(res.receipt.outcome))
+            sig_ok = bool(
+                verify_wrap_receipt(
+                    res.receipt, trusted_keys=[self.signing_key.public_key()]
+                )
+            )
+            outcome_val = getattr(
+                res.receipt.outcome, "value", str(res.receipt.outcome)
+            )
             replayed = bool(getattr(res.receipt, "replayed", False))
             expected_outcome = (
                 WrapOutcome.CONFIRMED.value
                 if contract.require_independent_verification
                 else WrapOutcome.UNCHECKED.value
             )
-            confirmed = (outcome_val in {WrapOutcome.CONFIRMED.value, expected_outcome}) and sig_ok and (not replayed)
+            confirmed = (
+                (outcome_val in {WrapOutcome.CONFIRMED.value, expected_outcome})
+                and sig_ok
+                and (not replayed)
+            )
 
             self.router.record_attempt(
                 actuator.actuator_id,
@@ -1461,7 +1581,9 @@ class CapabilityRuntime:
             # Opportunistically cache a fresh replay entry when Frontier CUA succeeds & verifies
             cached_replay = False
             if actuator.kind == ActuatorKind.FRONTIER_CUA:
-                cached_replay = self.router.maybe_cache_verified_outcome(contract, intent, outcome)
+                cached_replay = self.router.maybe_cache_verified_outcome(
+                    contract, intent, outcome
+                )
 
             detail_parts = [f"{res.receipt.checked_how}:{outcome_val}"]
             if last_drift_error:
@@ -1489,5 +1611,6 @@ class CapabilityRuntime:
             cost_usd=0.0,
             latency_ms=_elapsed_ms(),
             ed25519_verified=True,
-            detail=last_drift_error or f"No runnable actuator available for {contract.capability_id!r}.",
+            detail=last_drift_error
+            or f"No runnable actuator available for {contract.capability_id!r}.",
         )

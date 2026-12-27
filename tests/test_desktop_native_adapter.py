@@ -88,7 +88,9 @@ class _FakeDesktopSurface:
     def get_foreground_window(self) -> DesktopWindowInfo:
         return self.window
 
-    def list_controls(self, *, max_elements: int = 200, time_budget_ms: float = 150.0) -> list[DesktopControl]:
+    def list_controls(
+        self, *, max_elements: int = 200, time_budget_ms: float = 150.0
+    ) -> list[DesktopControl]:
         out: list[DesktopControl] = []
         for cid, c in self.controls.items():
             out.append(
@@ -132,9 +134,13 @@ def test_action_risk_classifier_blocks_attestation_and_destructive_controls() ->
     assert draft.allow_auto_click is True
 
 
-def test_desktop_read_record_zero_vlm_and_explicit_unchecked_fields(tmp_path: Path) -> None:
+def test_desktop_read_record_zero_vlm_and_explicit_unchecked_fields(
+    tmp_path: Path,
+) -> None:
     surface = _FakeDesktopSurface()
-    adapter = VerifiedDesktopRecordAdapter(surface=surface, ledger_path=tmp_path / "desktop.sqlite3")
+    adapter = VerifiedDesktopRecordAdapter(
+        surface=surface, ledger_path=tmp_path / "desktop.sqlite3"
+    )
 
     snap = adapter.read_record(
         identity_matcher={"automation_id": "patient_banner"},
@@ -152,7 +158,9 @@ def test_desktop_read_record_zero_vlm_and_explicit_unchecked_fields(tmp_path: Pa
 
 def test_desktop_write_blocks_sign_note_and_supports_guide_only(tmp_path: Path) -> None:
     surface = _FakeDesktopSurface()
-    adapter = VerifiedDesktopRecordAdapter(surface=surface, ledger_path=tmp_path / "desktop.sqlite3")
+    adapter = VerifiedDesktopRecordAdapter(
+        surface=surface, ledger_path=tmp_path / "desktop.sqlite3"
+    )
     rec_id = surface.values["banner"]
 
     # 1. Attempting to click "Sign Note" is ALWAYS blocked at the executor layer
@@ -160,7 +168,9 @@ def test_desktop_write_blocks_sign_note_and_supports_guide_only(tmp_path: Path) 
         expected_window_id="hwnd_1001",
         expected_record_identity=rec_id,
         identity_matcher={"automation_id": "patient_banner"},
-        field_updates=[("addendum", {"automation_id": "addendum_box"}, "Suggested A/P")],
+        field_updates=[
+            ("addendum", {"automation_id": "addendum_box"}, "Suggested A/P")
+        ],
         save_button_matcher={"automation_id": "btn_sign_note"},
         approval_cb=lambda _: True,
     )
@@ -173,7 +183,9 @@ def test_desktop_write_blocks_sign_note_and_supports_guide_only(tmp_path: Path) 
         expected_window_id="hwnd_1001",
         expected_record_identity=rec_id,
         identity_matcher={"automation_id": "patient_banner"},
-        field_updates=[("addendum", {"automation_id": "addendum_box"}, "Suggested A/P")],
+        field_updates=[
+            ("addendum", {"automation_id": "addendum_box"}, "Suggested A/P")
+        ],
         save_button_matcher={"automation_id": "btn_save_draft"},
         guide_only=True,
     )
@@ -185,7 +197,9 @@ def test_desktop_write_blocks_sign_note_and_supports_guide_only(tmp_path: Path) 
 
 def test_desktop_write_non_destructive_toctou_and_verified_undo(tmp_path: Path) -> None:
     surface = _FakeDesktopSurface()
-    adapter = VerifiedDesktopRecordAdapter(surface=surface, ledger_path=tmp_path / "desktop.sqlite3")
+    adapter = VerifiedDesktopRecordAdapter(
+        surface=surface, ledger_path=tmp_path / "desktop.sqlite3"
+    )
     rec_id = surface.values["banner"]
 
     # 1. overwrite_if_empty refuses when clinician text already exists
@@ -209,7 +223,9 @@ def test_desktop_write_non_destructive_toctou_and_verified_undo(tmp_path: Path) 
         expected_window_id="hwnd_1001",
         expected_record_identity=rec_id,
         identity_matcher={"automation_id": "patient_banner"},
-        field_updates=[("addendum", {"automation_id": "addendum_box"}, "Should not land")],
+        field_updates=[
+            ("addendum", {"automation_id": "addendum_box"}, "Should not land")
+        ],
         save_button_matcher={"automation_id": "btn_save_draft"},
         approval_cb=_approve_while_chart_switches,
     )
@@ -225,13 +241,18 @@ def test_desktop_write_non_destructive_toctou_and_verified_undo(tmp_path: Path) 
         expected_window_id="hwnd_1001",
         expected_record_identity=rec_id,
         identity_matcher={"automation_id": "patient_banner"},
-        field_updates=[("addendum", {"automation_id": "addendum_box"}, "Added MDM justification.")],
+        field_updates=[
+            ("addendum", {"automation_id": "addendum_box"}, "Added MDM justification.")
+        ],
         save_button_matcher={"automation_id": "btn_save_draft"},
         approval_cb=lambda _: True,
     )
     assert ok.status == "confirmed"
     assert ok.ed25519_verified is True
-    assert surface.values["addendum"] == "Clinician initial note.\n\nAdded MDM justification."
+    assert (
+        surface.values["addendum"]
+        == "Clinician initial note.\n\nAdded MDM justification."
+    )
     assert surface.clicked == ["save_draft"]
     assert len(adapter.undo_stack) == 1
 
@@ -258,7 +279,9 @@ def test_ambiguous_desktop_control_fails_closed(tmp_path: Path) -> None:
         bounds=(500, 600, 140, 40),
     )
     surface.values["save_draft_2"] = ""
-    adapter = VerifiedDesktopRecordAdapter(surface=surface, ledger_path=tmp_path / "desktop.sqlite3")
+    adapter = VerifiedDesktopRecordAdapter(
+        surface=surface, ledger_path=tmp_path / "desktop.sqlite3"
+    )
     with pytest.raises(WrapBlockedError):
         adapter.write_record(
             expected_window_id="hwnd_1001",

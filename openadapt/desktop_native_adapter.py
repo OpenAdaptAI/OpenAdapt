@@ -94,7 +94,9 @@ class NativeDesktopSurface(Protocol):
     """Cross-platform abstraction implemented by Windows UIA, macOS AX, or test doubles."""
 
     def get_foreground_window(self) -> DesktopWindowInfo: ...
-    def list_controls(self, *, max_elements: int = 200, time_budget_ms: float = 150.0) -> list[DesktopControl]: ...
+    def list_controls(
+        self, *, max_elements: int = 200, time_budget_ms: float = 150.0
+    ) -> list[DesktopControl]: ...
     def read_control_text(self, control_id: str) -> str: ...
     def write_control_text(self, control_id: str, text: str) -> None: ...
     def click_control(self, control_id: str) -> None: ...
@@ -265,7 +267,10 @@ class VerifiedUndoStack:
             if c.visible
             and not c.is_password
             and (
-                (edit.identity_matcher.get("automation_id") and c.automation_id == edit.identity_matcher["automation_id"])
+                (
+                    edit.identity_matcher.get("automation_id")
+                    and c.automation_id == edit.identity_matcher["automation_id"]
+                )
                 or (
                     edit.identity_matcher.get("name_contains")
                     and edit.identity_matcher["name_contains"].lower() in c.name.lower()
@@ -273,8 +278,14 @@ class VerifiedUndoStack:
             )
         ]
         if len(id_matches) != 1:
-            raise CannotUndoError("Cannot uniquely verify live record identity before undo; refusing unsafe undo.")
-        live_identity = (surface.read_control_text(id_matches[0].control_id) or id_matches[0].value or id_matches[0].name).strip()
+            raise CannotUndoError(
+                "Cannot uniquely verify live record identity before undo; refusing unsafe undo."
+            )
+        live_identity = (
+            surface.read_control_text(id_matches[0].control_id)
+            or id_matches[0].value
+            or id_matches[0].name
+        ).strip()
         if live_identity != edit.record_identity:
             raise CannotUndoError(
                 f"Record identity drifted inside window: expected {edit.record_identity!r}, saw {live_identity!r}. "
@@ -288,7 +299,9 @@ class VerifiedUndoStack:
         surface.write_control_text(edit.control_id, edit.before_text)
         verify_text = surface.read_control_text(edit.control_id)
         if verify_text != edit.before_text:
-            raise CannotUndoError(f"Undo write did not persist cleanly on {edit.control_name!r}.")
+            raise CannotUndoError(
+                f"Undo write did not persist cleanly on {edit.control_name!r}."
+            )
         return self._stack.pop()
 
 
@@ -323,9 +336,13 @@ class WindowsUIAProvider:
     def __init__(self) -> None:
         if platform.system() != "Windows":
             raise RuntimeError("WindowsUIAProvider requires Windows (win32).")
-        self._req_q: queue.Queue[tuple[str, dict[str, Any], queue.Queue]] = queue.Queue(maxsize=8)
+        self._req_q: queue.Queue[tuple[str, dict[str, Any], queue.Queue]] = queue.Queue(
+            maxsize=8
+        )
         self._element_cache: dict[str, Any] = {}
-        self._thread = threading.Thread(target=self._sta_loop, name="openadapt-win-uia-sta", daemon=True)
+        self._thread = threading.Thread(
+            target=self._sta_loop, name="openadapt-win-uia-sta", daemon=True
+        )
         self._thread.start()
 
     def _dispatch(self, op: str, **kwargs: Any) -> Any:
@@ -354,9 +371,26 @@ class WindowsUIAProvider:
                         hwnd = str(getattr(root, "NativeWindowHandle", 0) or 0)
                         title = (getattr(root, "Name", "") or "").strip()
                         proc = (getattr(root, "ClassName", "") or "").strip()
-                        rq.put((True, DesktopWindowInfo(window_id=hwnd, title=title, process_name=proc)))
+                        rq.put(
+                            (
+                                True,
+                                DesktopWindowInfo(
+                                    window_id=hwnd, title=title, process_name=proc
+                                ),
+                            )
+                        )
                     elif op == "list":
-                        rq.put((True, self._scan_controls(auto, or_cond, kw["max_elements"], kw["time_budget_ms"])))
+                        rq.put(
+                            (
+                                True,
+                                self._scan_controls(
+                                    auto,
+                                    or_cond,
+                                    kw["max_elements"],
+                                    kw["time_budget_ms"],
+                                ),
+                            )
+                        )
                     elif op == "read":
                         el = self._element_cache.get(kw["control_id"])
                         if el is None:
@@ -369,7 +403,9 @@ class WindowsUIAProvider:
                             raise KeyError(f"Unknown control_id: {kw['control_id']}")
                         vp = el.GetCurrentPattern(10002)  # UIA_ValuePatternId
                         if vp is None:
-                            raise RuntimeError(f"Control {kw['control_id']} does not support UIA ValuePattern.")
+                            raise RuntimeError(
+                                f"Control {kw['control_id']} does not support UIA ValuePattern."
+                            )
                         vp.SetValue(kw["text"])
                         rq.put((True, None))
                     elif op == "click":
@@ -382,7 +418,14 @@ class WindowsUIAProvider:
                         else:
                             el.SetFocus()
                         rq.put((True, None))
-                except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                except (
+                    AttributeError,
+                    KeyError,
+                    OSError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                ) as exc:
                     rq.put((False, exc))
 
     def _read_el_value(self, el: Any) -> str:
@@ -400,7 +443,9 @@ class WindowsUIAProvider:
             pass
         return str(el.CurrentName or "")
 
-    def _scan_controls(self, auto: Any, or_cond: Any, max_elements: int, time_budget_ms: float) -> list[DesktopControl]:
+    def _scan_controls(
+        self, auto: Any, or_cond: Any, max_elements: int, time_budget_ms: float
+    ) -> list[DesktopControl]:
         root = auto.GetForegroundControl()
         if root is None or root.Element is None:
             return []
@@ -424,8 +469,18 @@ class WindowsUIAProvider:
                 name = (el.CurrentName or "").strip()
                 auto_id = (el.CurrentAutomationId or "").strip()
                 is_pwd = bool(getattr(el, "CurrentIsPassword", False))
-                val = "" if is_pwd else (self._read_el_value(el) if ctype in {"Edit", "Document", "Text"} else "")
-                ctrl_id = auto_id or f"uia_{len(out)}_{ctype}_{int(rc.left)}_{int(rc.top)}"
+                val = (
+                    ""
+                    if is_pwd
+                    else (
+                        self._read_el_value(el)
+                        if ctype in {"Edit", "Document", "Text"}
+                        else ""
+                    )
+                )
+                ctrl_id = (
+                    auto_id or f"uia_{len(out)}_{ctype}_{int(rc.left)}_{int(rc.top)}"
+                )
                 self._element_cache[ctrl_id] = el
                 out.append(
                     DesktopControl(
@@ -447,8 +502,12 @@ class WindowsUIAProvider:
     def get_foreground_window(self) -> DesktopWindowInfo:
         return self._dispatch("fg")
 
-    def list_controls(self, *, max_elements: int = 200, time_budget_ms: float = 150.0) -> list[DesktopControl]:
-        return self._dispatch("list", max_elements=max_elements, time_budget_ms=time_budget_ms)
+    def list_controls(
+        self, *, max_elements: int = 200, time_budget_ms: float = 150.0
+    ) -> list[DesktopControl]:
+        return self._dispatch(
+            "list", max_elements=max_elements, time_budget_ms=time_budget_ms
+        )
 
     def read_control_text(self, control_id: str) -> str:
         return self._dispatch("read", control_id=control_id)
@@ -504,7 +563,11 @@ class VerifiedDesktopRecordAdapter:
     ) -> None:
         self.surface = surface
         self._tmp_dir = tempfile.TemporaryDirectory() if ledger_path is None else None
-        resolved_ledger = ledger_path if ledger_path is not None else (Path(self._tmp_dir.name) / "desktop_ledger.jsonl")  # type: ignore[union-attr]
+        resolved_ledger = (
+            ledger_path
+            if ledger_path is not None
+            else (Path(self._tmp_dir.name) / "desktop_ledger.jsonl")
+        )  # type: ignore[union-attr]
         self.ledger = WrapLedger(resolved_ledger)
         self.signing_key = signing_key or Ed25519PrivateKey.generate()
         self.undo_stack = undo_stack or VerifiedUndoStack()
@@ -555,16 +618,25 @@ class VerifiedDesktopRecordAdapter:
         fg = self.surface.get_foreground_window()
         controls = self.surface.list_controls()
         id_ctrl = self._find_unique_control(controls, **identity_matcher)
-        rec_id = (self.surface.read_control_text(id_ctrl.control_id) or id_ctrl.value or id_ctrl.name).strip()
+        rec_id = (
+            self.surface.read_control_text(id_ctrl.control_id)
+            or id_ctrl.value
+            or id_ctrl.name
+        ).strip()
         if not rec_id:
-            raise WrapBlockedError("Empty record identity banner; refusing capture.", code="empty_record_identity")
+            raise WrapBlockedError(
+                "Empty record identity banner; refusing capture.",
+                code="empty_record_identity",
+            )
 
         fields_out: dict[str, str] = {}
         unchecked: list[str] = []
         for fname, matcher in field_matchers.items():
             try:
                 ctrl = self._find_unique_control(controls, **matcher)
-                text = (self.surface.read_control_text(ctrl.control_id) or ctrl.value).strip()
+                text = (
+                    self.surface.read_control_text(ctrl.control_id) or ctrl.value
+                ).strip()
                 if text:
                     fields_out[fname] = text
                 else:
@@ -574,7 +646,11 @@ class VerifiedDesktopRecordAdapter:
 
         # Re-verify foreground window & record identity after reading (prevent mid-read chart switch)
         fg_after = self.surface.get_foreground_window()
-        rec_id_after = (self.surface.read_control_text(id_ctrl.control_id) or id_ctrl.value or id_ctrl.name).strip()
+        rec_id_after = (
+            self.surface.read_control_text(id_ctrl.control_id)
+            or id_ctrl.value
+            or id_ctrl.name
+        ).strip()
         if fg_after.window_id != fg.window_id or rec_id_after != rec_id:
             raise WrapBlockedError(
                 f"Mid-read record drift: started on {rec_id!r}, ended on {rec_id_after!r}",
@@ -596,7 +672,9 @@ class VerifiedDesktopRecordAdapter:
         expected_window_id: str,
         expected_record_identity: str,
         identity_matcher: dict[str, Any],
-        field_updates: list[tuple[str, dict[str, Any], str]],  # (field_name, matcher, new_text)
+        field_updates: list[
+            tuple[str, dict[str, Any], str]
+        ],  # (field_name, matcher, new_text)
         save_button_matcher: dict[str, Any] | None = None,
         merge_mode: str = "append",
         guide_only: bool = False,
@@ -612,7 +690,9 @@ class VerifiedDesktopRecordAdapter:
         if merge_mode not in {"append", "overwrite_if_empty", "force_overwrite"}:
             raise ValueError(f"Unsupported merge_mode: {merge_mode!r}")
 
-        def _verify_identity_now() -> tuple[DesktopWindowInfo, list[DesktopControl], str]:
+        def _verify_identity_now() -> tuple[
+            DesktopWindowInfo, list[DesktopControl], str
+        ]:
             fg_now = self.surface.get_foreground_window()
             if fg_now.window_id != expected_window_id:
                 raise WrapBlockedError(
@@ -621,7 +701,11 @@ class VerifiedDesktopRecordAdapter:
                 )
             ctrls = self.surface.list_controls()
             id_ctrl = self._find_unique_control(ctrls, **identity_matcher)
-            live_id = (self.surface.read_control_text(id_ctrl.control_id) or id_ctrl.value or id_ctrl.name).strip()
+            live_id = (
+                self.surface.read_control_text(id_ctrl.control_id)
+                or id_ctrl.value
+                or id_ctrl.name
+            ).strip()
             if live_id != expected_record_identity:
                 raise WrapBlockedError(
                     f"Record identity mismatch: expected {expected_record_identity!r}, saw {live_id!r}",
@@ -665,19 +749,34 @@ class VerifiedDesktopRecordAdapter:
                         detail=f"Field {fname!r} already contains text; refusing silent overwrite.",
                     )
                 if merge_mode == "append":
-                    existing_paragraphs = [p.strip() for p in before.split("\n\n") if p.strip()]
-                    target = before if new_text.strip() in existing_paragraphs else f"{before.rstrip()}\n\n{new_text.strip()}"
+                    existing_paragraphs = [
+                        p.strip() for p in before.split("\n\n") if p.strip()
+                    ]
+                    target = (
+                        before
+                        if new_text.strip() in existing_paragraphs
+                        else f"{before.rstrip()}\n\n{new_text.strip()}"
+                    )
                 else:
                     target = new_text
             else:
                 target = new_text
             resolved_fields.append((fname, matcher, ctrl, before, target))
-            callouts.append({"role": "field", "name": fname, "label": ctrl.name, "bounds": list(ctrl.bounds)})
+            callouts.append(
+                {
+                    "role": "field",
+                    "name": fname,
+                    "label": ctrl.name,
+                    "bounds": list(ctrl.bounds),
+                }
+            )
 
         save_ctrl: DesktopControl | None = None
         if save_button_matcher is not None:
             save_ctrl = self._find_unique_control(controls, **save_button_matcher)
-            risk = ActionRiskClassifier.classify(save_ctrl.name, process_name=fg.process_name)
+            risk = ActionRiskClassifier.classify(
+                save_ctrl.name, process_name=fg.process_name
+            )
             callouts.append(
                 {
                     "role": "save_button",
@@ -721,7 +820,10 @@ class VerifiedDesktopRecordAdapter:
             "window_title": fg.title,
             "record_identity": live_identity,
             "merge_mode": merge_mode,
-            "fields": [{"name": fn, "control": c.name, "preview": tgt[:120]} for fn, _, c, _, tgt in resolved_fields],
+            "fields": [
+                {"name": fn, "control": c.name, "preview": tgt[:120]}
+                for fn, _, c, _, tgt in resolved_fields
+            ],
             "save_button": save_ctrl.name if save_ctrl else None,
         }
         if approval_cb is None or not bool(approval_cb(proposal)):
@@ -756,7 +858,9 @@ class VerifiedDesktopRecordAdapter:
         payload_sha = hashlib.sha256(
             json.dumps(
                 {
-                    "fields": [(fn, before, tgt) for fn, _, _, before, tgt in resolved_fields],
+                    "fields": [
+                        (fn, before, tgt) for fn, _, _, before, tgt in resolved_fields
+                    ],
                     "save": save_ctrl.control_id if save_ctrl else None,
                 },
                 sort_keys=True,
@@ -765,7 +869,9 @@ class VerifiedDesktopRecordAdapter:
 
         written_names_live: list[str] = []
 
-        def _do_write(*, window_id: str, record_identity: str, payload_sha256: str) -> dict[str, Any]:
+        def _do_write(
+            *, window_id: str, record_identity: str, payload_sha256: str
+        ) -> dict[str, Any]:
             for fname, matcher, _orig_ctrl, before, target in resolved_fields:
                 _fg_now, fresh_ctrls, _id_now = _verify_identity_now()
                 live_ctrl = self._find_unique_control(fresh_ctrls, **matcher)
@@ -794,18 +900,27 @@ class VerifiedDesktopRecordAdapter:
             clicked_label: str | None = None
             if save_button_matcher is not None:
                 _fg_now, fresh_ctrls, _id_now = _verify_identity_now()
-                live_save = self._find_unique_control(fresh_ctrls, **save_button_matcher)
+                live_save = self._find_unique_control(
+                    fresh_ctrls, **save_button_matcher
+                )
                 # Re-classify live save control right before clicking (TOCTOU risk guard!)
-                live_risk = ActionRiskClassifier.classify(live_save.name, process_name=_fg_now.process_name)
+                live_risk = ActionRiskClassifier.classify(
+                    live_save.name, process_name=_fg_now.process_name
+                )
                 if live_risk.risk_class in {
                     ActionRiskClass.NEVER_AUTO_ATTESTATION,
                     ActionRiskClass.IRREVERSIBLE_DESTRUCTIVE,
                     ActionRiskClass.RISKY_CONFIRM,
                 }:
-                    raise WrapBlockedError(live_risk.reason, code="save_button_risk_drifted")
+                    raise WrapBlockedError(
+                        live_risk.reason, code="save_button_risk_drifted"
+                    )
                 self.surface.click_control(live_save.control_id)
                 clicked_label = live_save.name
-            return {"written_fields": list(written_names_live), "save_clicked": clicked_label}
+            return {
+                "written_fields": list(written_names_live),
+                "save_clicked": clicked_label,
+            }
 
         def _verify_reread(out: dict[str, Any], *a: Any, **kw: Any) -> bool:
             try:
@@ -842,15 +957,25 @@ class VerifiedDesktopRecordAdapter:
         )
 
         try:
-            res = wrapped(window_id=fg.window_id, record_identity=live_identity, payload_sha256=payload_sha)
+            res = wrapped(
+                window_id=fg.window_id,
+                record_identity=live_identity,
+                payload_sha256=payload_sha,
+            )
         except WrapBlockedError as exc:
             err_code = str(getattr(exc, "code", "") or "")
-            is_uncertain = "uncertain" in err_code.lower() or "ledger" in err_code.lower()
+            is_uncertain = (
+                "uncertain" in err_code.lower() or "ledger" in err_code.lower()
+            )
             is_conflict = "concurrent_edit" in err_code.lower()
             status = (
                 "needs_reconciliation"
                 if (is_uncertain or written_names_live)
-                else ("blocked_existing_content" if is_conflict else "blocked_identity_drift")
+                else (
+                    "blocked_existing_content"
+                    if is_conflict
+                    else "blocked_identity_drift"
+                )
             )
             return DesktopWriteReport(
                 status=status,
@@ -863,7 +988,14 @@ class VerifiedDesktopRecordAdapter:
                 latency_ms=round((time.perf_counter() - t0) * 1000, 1),
                 detail=str(exc),
             )
-        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        except (
+            AttributeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as exc:
             return DesktopWriteReport(
                 status="needs_reconciliation",
                 window_id=fg.window_id,
@@ -876,10 +1008,16 @@ class VerifiedDesktopRecordAdapter:
                 detail=f"Desktop surface error during write: {exc}",
             )
 
-        sig_ok = bool(verify_wrap_receipt(res.receipt, trusted_keys=[self.signing_key.public_key()]))
+        sig_ok = bool(
+            verify_wrap_receipt(
+                res.receipt, trusted_keys=[self.signing_key.public_key()]
+            )
+        )
         outcome_val = getattr(res.receipt.outcome, "value", str(res.receipt.outcome))
         replayed = bool(getattr(res.receipt, "replayed", False))
-        confirmed = outcome_val == WrapOutcome.CONFIRMED.value and sig_ok and not replayed
+        confirmed = (
+            outcome_val == WrapOutcome.CONFIRMED.value and sig_ok and not replayed
+        )
         return DesktopWriteReport(
             status="confirmed" if confirmed else "needs_reconciliation",
             window_id=fg.window_id,
