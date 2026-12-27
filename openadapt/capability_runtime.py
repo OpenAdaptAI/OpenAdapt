@@ -649,9 +649,67 @@ def _verify_signed_approval(
             )
         return
 
+    # Domain-separated procedure.Order approval envelope (Agent #925).
+    if "procedure_approval_domain" in signed_approval and "intent_json" in signed_approval:
+        domain = str(signed_approval.get("procedure_approval_domain") or "")
+        if domain != "openadapt.procedure_approval.v1|":
+            raise WrapBlockedError(
+                f"Unsupported procedure approval domain: {domain!r}.",
+                code="invalid_approval_domain",
+            )
+        sig_b64 = str(signed_approval.get("approval_signature_b64") or "")
+        if not sig_b64:
+            raise WrapBlockedError("Missing Ed25519 procedure order signature.", code="unsigned_approval")
+        intent_json = str(signed_approval.get("intent_json") or "")
+        try:
+            parsed = json.loads(intent_json)
+        except Exception as exc:
+            raise WrapBlockedError(f"Malformed procedure intent JSON: {exc}", code="invalid_approval_payload") from exc
+        if not isinstance(parsed, dict):
+            raise WrapBlockedError("Procedure intent JSON must decode to an object.", code="invalid_approval_payload")
+        exp_raw = parsed.get("expires_at")
+        try:
+            if isinstance(exp_raw, (int, float)):
+                exp_ts = float(exp_raw)
+            else:
+                dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                exp_ts = dt.timestamp()
+        except Exception as exc:
+            raise WrapBlockedError(f"Malformed procedure intent expires_at: {exc}", code="expired_approval") from exc
+        now = time.time() if now_ts is None else now_ts
+        if exp_ts <= now:
+            raise WrapBlockedError("Signed procedure order has expired.", code="expired_approval")
+        target = parsed.get("target") or {}
+        if str(target.get("encounter") or "") != entity_id:
+            raise WrapBlockedError(
+                f"Approval entity mismatch: expected {entity_id!r}, got {target.get('encounter')!r}.",
+                code="approval_entity_mismatch",
+            )
+        if str(parsed.get("action") or "") != contract.capability_id:
+            raise WrapBlockedError(
+                f"Approval capability mismatch: expected {contract.capability_id!r}, got {parsed.get('action')!r}.",
+                code="approval_capability_mismatch",
+            )
+        try:
+            trusted_approval_key.verify(
+                base64.b64decode(sig_b64, validate=True),
+                domain.encode("utf-8") + intent_json.encode("utf-8"),
+            )
+        except Exception as exc:
+            raise WrapBlockedError(
+                f"Invalid Ed25519 procedure order signature: {exc}",
+                code="invalid_approval_signature",
+            ) from exc
+        return
+
     sig_b64 = str(signed_approval.get("approval_signature_b64") or "")
     if not sig_b64:
         raise WrapBlockedError("Missing Ed25519 approval_signature_b64.", code="unsigned_approval")
+
+    if "clinician_approved" in signed_approval and signed_approval["clinician_approved"] is not True:
+        raise WrapBlockedError("Approval payload is not marked clinician_approved=True.", code="approval_not_granted")
 
     expires_at = float(signed_approval.get("expires_at") or 0.0)
     now = time.time() if now_ts is None else now_ts
@@ -1049,7 +1107,16 @@ class CapabilityRuntime:
                     entity_id=entity_id,
                 )
                 assert signed_approval is not None
-                for field_key in ("addendum_text", "icd10_codes", "cpt_code", "patient_id"):
+                for field_key in (
+                    "addendum_text",
+                    "icd10_codes",
+                    "cpt_code",
+                    "patient_id",
+                    "operation_id",
+                    "approval_id",
+                    "intent_sha256",
+                    "approved_by",
+                ):
                     if field_key in signed_approval and field_key in intent:
                         if signed_approval[field_key] != intent[field_key]:
                             raise WrapBlockedError(
