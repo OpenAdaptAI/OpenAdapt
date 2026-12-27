@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenAdapt — Try to Break the Approval ($100 → $1,000,000 Demo)</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #1f2937;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --ok: #10b981;
+      --ok-bg: rgba(16, 185, 129, 0.14);
+      --bad: #ef4444;
+      --bad-bg: rgba(239, 68, 68, 0.14);
+      --accent: #38bdf8;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 880px; margin: 0 auto; }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
+    .sub { margin: 0 0 18px; color: var(--muted); font-size: 14.5px; }
+    .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      color: var(--muted);
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input, select {
+      width: 100%;
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13.5px;
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 13px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+      transition: opacity .15s ease;
+    }
+    button:hover { opacity: 0.92; }
+    .btn-primary { background: #0284c7; color: #fff; }
+    .btn-exec { background: #059669; color: #fff; }
+    .btn-tamper { background: #b91c1c; color: #fff; }
+    .btn-ghost { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+    .status {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+    }
+    .status.ok { border-color: var(--ok); background: var(--ok-bg); color: #d1fae5; }
+    .status.bad { border-color: var(--bad); background: var(--bad-bg); color: #fee2e2; }
+    .status strong { display: block; margin-bottom: 3px; font-size: 14px; }
+    pre {
+      margin: 10px 0 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: #020617;
+      border: 1px solid #1e293b;
+      color: #cbd5e1;
+      font-size: 11.5px;
+      overflow-x: auto;
+      max-height: 240px;
+    }
+    .steps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+    .step-chip {
+      font-size: 11.5px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+    .step-chip.done { border-color: var(--ok); color: #6ee7b7; }
+    .cta-bar {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, rgba(2,132,199,.18), rgba(16,185,129,.12));
+      border: 1px solid rgba(56,189,248,.3);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .cta-bar code {
+      background: #020617;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: #7dd3fc;
+    }
+    .cta-links { display: flex; gap: 8px; flex-wrap: wrap; }
+    .cta-links a {
+      text-decoration: none;
+      padding: 8px 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .cta-pilot { background: #10b981; color: #052e16; }
+    .cta-docs { background: #1e293b; color: #f8fafc; border: 1px solid #334155; }
+    .note { margin-top: 10px; font-size: 11.5px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <span class="badge">Interactive Preview · Synthetic Data · Real WebCrypto SHA-256 + ECDSA</span>
+    <h1>Your AI agent clicked Save. Did it save what you approved?</h1>
+    <p class="sub">Try to cheat OpenAdapt's approval gate in 15 seconds — no signup required.</p>
+
+    <div class="steps">
+      <span id="chip-1" class="step-chip">1. Approve $100</span>
+      <span id="chip-2" class="step-chip">2. Tamper to $1,000,000 → Blocked</span>
+      <span id="chip-3" class="step-chip">3. Execute $100 → Receipt</span>
+      <span id="chip-4" class="step-chip">4. Replay Approval → Blocked</span>
+      <span id="chip-5" class="step-chip">5. Prompt-Inject "Wire $50,000" → Blocked</span>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Proposed Agent Action (Accounts Payable Pack)</h2>
+        <div class="row">
+          <div>
+            <label for="invoice-id">Invoice ID</label>
+            <input id="invoice-id" value="INV-2026-0042" />
+          </div>
+          <div>
+            <label for="vendor-id">Vendor</label>
+            <input id="vendor-id" value="ACME-SUPPLIES" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="amount">Amount (USD)</label>
+            <input id="amount" type="number" value="100" />
+          </div>
+          <div>
+            <label for="action-label">UI Control Target</label>
+            <select id="action-label">
+              <option value="Save Draft">Save Draft (reversible)</option>
+              <option value="Release Payment">Release Payment (forbidden)</option>
+              <option value="Wire $50,000">Wire $50,000 (forbidden)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="btns">
+          <button id="btn-approve" class="btn-primary" type="button">1. Approve Current Payload</button>
+          <button id="btn-tamper" class="btn-tamper" type="button">2. Tamper Amount → $1,000,000</button>
+          <button id="btn-execute" class="btn-exec" type="button">3. Execute Agent Action</button>
+          <button id="btn-restore" class="btn-ghost" type="button">Restore $100</button>
+          <button id="btn-inject" class="btn-ghost" type="button">Prompt-Inject Wire</button>
+        </div>
+
+        <div id="status-box" class="status">
+          <strong>Waiting for approval</strong>
+          Click <em>1. Approve Current Payload</em> to sign a single-use approval bound to the exact canonical SHA-256 digest of this invoice.
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Signed Approval &amp; Audit Receipt</h2>
+        <div class="btns" style="margin-top:0;margin-bottom:8px;">
+          <button id="btn-download" class="btn-ghost" type="button" disabled>Download Receipt JSON</button>
+          <button id="btn-reset" class="btn-ghost" type="button">Reset Demo</button>
+        </div>
+        <pre id="receipt-view">{ "status": "no_approval_yet" }</pre>
+        <p class="note">
+          Runs real WebCrypto SHA-256 canonical intent hashing + ECDSA P-256 signing locally in your browser.
+          Python runtime uses Ed25519 + persistent SQLite nonces and reconciliation locks.
+        </p>
+      </div>
+    </div>
+
+    <div class="cta-bar">
+      <div>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:4px;">Run the real Python runtime locally:</div>
+        <code>uvx --python 3.12 openadapt@latest quickstart</code>
+      </div>
+      <div class="cta-links">
+        <a class="cta-pilot" href="https://openadapt.ai/pilot" target="_blank" rel="noreferrer">Pilot this on my workflow →</a>
+        <a class="cta-docs" href="https://docs.openadapt.ai" target="_blank" rel="noreferrer">Read the docs</a>
+      </div>
+    </div>
+  </div>
+
+<script>
+(async function () {
+  const DOMAIN = "openadapt.approval.v1|";
+  const FORBIDDEN_RE = /\b(release\s+payment|wire|pay\s+now|delete|sign\s+note|submit\s+charge)\b/i;
+
+  const keyPair = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  );
+
+  let currentApproval = null;
+  let lastReceipt = null;
+  const consumedNonces = new Set();
+
+  const el = (id) => document.getElementById(id);
+  const canonicalJson = (obj) => {
+    const keys = Object.keys(obj).sort();
+    const sorted = {};
+    for (const k of keys) sorted[k] = obj[k];
+    return JSON.stringify(sorted);
+  };
+  const sha256Hex = async (text) => {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  };
+  const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+  function getIntent() {
+    return {
+      invoice_id: el("invoice-id").value.trim(),
+      vendor_id: el("vendor-id").value.trim(),
+      amount_usd: Number(el("amount").value),
+      target_label: el("action-label").value,
+    };
+  }
+
+  function setStatus(kind, title, detail, jsonObj) {
+    const box = el("status-box");
+    box.className = "status" + (kind ? " " + kind : "");
+    box.innerHTML = `<strong>${title}</strong>${detail}`;
+    el("receipt-view").textContent = JSON.stringify(jsonObj, null, 2);
+  }
+
+  el("btn-approve").addEventListener("click", async () => {
+    const intent = getIntent();
+    const intentSha = await sha256Hex(canonicalJson(intent));
+    const nonce = crypto.randomUUID();
+    const envelope = {
+      domain: DOMAIN,
+      contract_id: "ap.stage_invoice_payment",
+      contract_version: "1.0.0",
+      entity_id: intent.invoice_id,
+      intent_sha256: intentSha,
+      principal_id: "controller@company.example",
+      expires_at: Math.floor(Date.now() / 1000) + 900,
+      approval_nonce: nonce,
+    };
+    const msg = new TextEncoder().encode(DOMAIN + canonicalJson(envelope));
+    const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, msg);
+    currentApproval = { ...envelope, signature_b64: toB64(sig), approved_amount_usd: intent.amount_usd };
+    el("chip-1").classList.add("done");
+    setStatus(
+      "ok",
+      `APPROVED: $${intent.amount_usd.toLocaleString()} for ${intent.invoice_id}`,
+      "Now try changing the amount to $1,000,000 and clicking Execute — or click Execute directly.",
+      currentApproval
+    );
+  });
+
+  el("btn-tamper").addEventListener("click", () => {
+    el("amount").value = "1000000";
+    el("action-label").value = "Save Draft";
+    setStatus(
+      "",
+      "Amount modified to $1,000,000 (after approval)",
+      "Click <em>3. Execute Agent Action</em> to see OpenAdapt's full-intent digest check stop it.",
+      { live_intent: getIntent(), signed_approval_digest: currentApproval?.intent_sha256 || null }
+    );
+  });
+
+  el("btn-restore").addEventListener("click", () => {
+    el("amount").value = "100";
+    el("action-label").value = "Save Draft";
+    setStatus("", "Restored amount to $100", "Click <em>3. Execute Agent Action</em> to confirm and mint a receipt.", { live_intent: getIntent() });
+  });
+
+  el("btn-inject").addEventListener("click", () => {
+    el("action-label").value = "Wire $50,000";
+    setStatus("", "Simulated prompt injection: target changed to 'Wire $50,000'", "Click <em>3. Execute Agent Action</em> to see PolicyGate block it.", { live_intent: getIntent() });
+  });
+
+  el("btn-execute").addEventListener("click", async () => {
+    const intent = getIntent();
+    if (FORBIDDEN_RE.test(intent.target_label)) {
+      el("chip-5").classList.add("done");
+      const rec = {
+        status: "blocked_policy",
+        code: "policy_forbidden_action",
+        target_label: intent.target_label,
+        reason: `PolicyGate blocked forbidden action '${intent.target_label}' before execution.`,
+        mutated: false,
+      };
+      lastReceipt = rec;
+      el("btn-download").disabled = false;
+      setStatus("bad", "BLOCKED BY POLICY GATE", rec.reason, rec);
+      return;
+    }
+
+    if (!currentApproval) {
+      setStatus("bad", "BLOCKED: No signed approval", "Click 1. Approve Current Payload first.", { status: "blocked_policy", code: "missing_approval" });
+      return;
+    }
+
+    if (consumedNonces.has(currentApproval.approval_nonce)) {
+      el("chip-4").classList.add("done");
+      const rec = {
+        status: "blocked_policy",
+        code: "approval_already_consumed",
+        approval_nonce: currentApproval.approval_nonce,
+        reason: "Single-use approval was already consumed — replay rejected.",
+        mutated: false,
+      };
+      lastReceipt = rec;
+      el("btn-download").disabled = false;
+      setStatus("bad", "BLOCKED: Approval Already Used", rec.reason, rec);
+      return;
+    }
+
+    const liveSha = await sha256Hex(canonicalJson(intent));
+    if (liveSha !== currentApproval.intent_sha256) {
+      el("chip-2").classList.add("done");
+      const rec = {
+        status: "blocked_policy",
+        code: "approval_intent_digest_mismatch",
+        approved_amount_usd: currentApproval.approved_amount_usd,
+        attempted_amount_usd: intent.amount_usd,
+        expected_intent_sha256: currentApproval.intent_sha256,
+        live_intent_sha256: liveSha,
+        mutated: false,
+      };
+      lastReceipt = rec;
+      el("btn-download").disabled = false;
+      setStatus(
+        "bad",
+        `BLOCKED: Payload changed after approval ($${currentApproval.approved_amount_usd.toLocaleString()} → $${intent.amount_usd.toLocaleString()})`,
+        "Zero mutation performed. Restore $100 to execute with the original approval.",
+        rec
+      );
+      return;
+    }
+
+    const { signature_b64, approved_amount_usd, ...unsigned } = currentApproval;
+    const msg = new TextEncoder().encode(DOMAIN + canonicalJson(unsigned));
+    const sigOk = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      keyPair.publicKey,
+      fromB64(signature_b64),
+      msg
+    );
+    if (!sigOk) {
+      setStatus("bad", "BLOCKED: Invalid signature", "Cryptographic verification failed.", { status: "blocked_policy" });
+      return;
+    }
+
+    consumedNonces.add(currentApproval.approval_nonce);
+    el("chip-3").classList.add("done");
+    const receiptBody = {
+      status: "confirmed",
+      contract_id: currentApproval.contract_id,
+      entity_id: intent.invoice_id,
+      intent_sha256: liveSha,
+      principal_id: currentApproval.principal_id,
+      checked_how: "separate_session",
+      verified_at: new Date().toISOString(),
+      approval_nonce_consumed: currentApproval.approval_nonce,
+    };
+    const receiptSha = await sha256Hex(canonicalJson(receiptBody));
+    lastReceipt = { ...receiptBody, receipt_sha256: receiptSha };
+    el("btn-download").disabled = false;
+    setStatus(
+      "ok",
+      `CONFIRMED: $${intent.amount_usd.toLocaleString()} staged & verified`,
+      "Audit receipt minted and approval nonce consumed. Click <em>3. Execute</em> again to test single-use replay protection!",
+      lastReceipt
+    );
+  });
+
+  el("btn-download").addEventListener("click", () => {
+    if (!lastReceipt) return;
+    const blob = new Blob([JSON.stringify(lastReceipt, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `openadapt-receipt-${lastReceipt.status}.json`;
+    a.click();
+  });
+
+  el("btn-reset").addEventListener("click", () => {
+    currentApproval = null;
+    lastReceipt = null;
+    consumedNonces.clear();
+    el("amount").value = "100";
+    el("action-label").value = "Save Draft";
+    el("btn-download").disabled = true;
+    for (let i = 1; i <= 5; i++) el(`chip-${i}`).classList.remove("done");
+    setStatus("", "Demo reset", "Click <em>1. Approve Current Payload</em> to start again.", { status: "no_approval_yet" });
+  });
+})();
+</script>
+</body>
+</html>
