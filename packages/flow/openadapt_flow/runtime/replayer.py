@@ -565,7 +565,7 @@ class Replayer(
         yield_monitor: Optional[Any] = None,
     ) -> None:
         self.clinic_hooks = clinic_hooks
-        self._yield_monitor = yield_monitor or getattr(backend, "yield_monitor", None)
+        self._yield_monitor = yield_monitor
         # Per-run secret sources (worklist workers): secret param name -> the
         # NAME of the env var holding its value, so each worker signs in with
         # its own account. Values are never stored here.

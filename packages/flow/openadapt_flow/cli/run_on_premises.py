@@ -174,6 +174,7 @@ def register_windows(
     p = sub.add_parser(
         "windows",
         help="List local remote-display host windows (Windows App, mstsc, Citrix, Parallels).",
+        allow_abbrev=False,
     )
     p.add_argument(
         "--preset",
