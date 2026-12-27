@@ -431,6 +431,100 @@ def card_for_approval(state: dict) -> dict[str, Any] | None:
     return _seal(card)
 
 
+def card_for_resume(state: dict) -> dict[str, Any] | None:
+    """A paused run waiting for explicit human authorization to resume.
+
+    Surfaces why execution paused (physical human-yield, active call/mic
+    capture, manual pause, or emergency stop), the isolated VDI session ID,
+    the last validated checkpoint ID, and any prompt-injection flags from
+    ``ApprovalProvenance`` so the operator explicitly authorizes resume.
+    """
+    checkpoint = state.get("checkpoint") if isinstance(state, dict) else None
+    if not state.get("paused") or not isinstance(checkpoint, dict):
+        return None
+    reason = str(state.get("pause_reason") or "human_yield")
+    checkpoint_id = str(checkpoint.get("checkpoint_id") or "")
+    session_id = str(checkpoint.get("session_id") or state.get("session_id") or "")
+    bundle_version = str(checkpoint.get("bundle_version") or "")
+    if not checkpoint_id:
+        return None
+
+    provenance = state.get("provenance") if isinstance(state.get("provenance"), dict) else {}
+    flagged = list(provenance.get("flagged_instructions") or [])
+    hard_stop = bool(state.get("hard_stop") or reason == "emergency_stop")
+
+    choices = [
+        Choice(
+            id="resume_from_checkpoint",
+            label="Authorize & resume from checkpoint"
+            if not flagged
+            else "Acknowledge flagged text & resume",
+            consequence=(
+                "Re-verify the live window and continue from the last validated checkpoint."
+            ),
+            action="resume",
+        ),
+        Choice(
+            id="abort_run",
+            label="Abort run (keep checkpoint)",
+            consequence=(
+                "Stop this run without injecting further input; the checkpoint stays on disk."
+            ),
+            action="abort",
+        ),
+        _LEAVE,
+    ]
+    summary_parts = [
+        f"Paused ({reason}) at validated checkpoint {checkpoint_id}.",
+    ]
+    if session_id:
+        summary_parts.append(f"Session: {session_id}.")
+    if hard_stop:
+        summary_parts.append("Emergency stop triggered; verify the screen before resuming.")
+    if flagged:
+        summary_parts.append(
+            f"Warning: {len(flagged)} line(s) of screen/ticket text read like "
+            "instructions to an agent."
+        )
+
+    card = {
+        "schema": CARD_SCHEMA,
+        "kind": "resume_checkpoint",
+        "source": {
+            "type": "resume",
+            "id": checkpoint_id,
+            "session_id": session_id,
+            "bundle_version": bundle_version,
+            "workflow_id": state.get("workflow_id"),
+            "pause_reason": reason,
+            "hard_stop": hard_stop,
+        },
+        "workflow_id": state.get("workflow_id") or "",
+        "task_name": state.get("task_name") or "",
+        "label": "Emergency stop" if hard_stop else "Paused",
+        "question": "Resume this workflow from the last validated checkpoint?",
+        "summary": " ".join(summary_parts),
+        "evidence": {
+            "source": [],
+            "record": [],
+            "differences": [],
+            "candidates": [],
+            "reason": reason,
+            "step": str(checkpoint.get("step_id") or "")[:300],
+            "expected": str(checkpoint.get("expected_summary") or ""),
+            "observed": str(state.get("detail") or ""),
+            "flagged_instructions": flagged,
+            "screenshot": None,
+        },
+        "choices": [c.public() for c in choices],
+        "expires_at": state.get("expires_at"),
+        "created_at": state.get("paused_at"),
+        "batch_key": None,
+        "status": "waiting",
+    }
+    return _seal(card)
+
+
 def card_for_rearm(switch: dict) -> dict[str, Any] | None:
     """A task whose problems-only switch went off, when Flow offers a re-arm.
 
@@ -679,6 +773,12 @@ def choice_for(card: dict, choice_id: str) -> Choice | None:
         return next((c for c in _APPROVAL_CHOICES if c.id == choice_id), None)
     if card["kind"] == "rearm_problems_only":
         return Choice("rearm", "", "", "rearm") if choice_id == "rearm" else None
+    if card["kind"] == "resume_checkpoint":
+        if choice_id == "resume_from_checkpoint":
+            return Choice("resume_from_checkpoint", "", "", "resume")
+        if choice_id == "abort_run":
+            return Choice("abort_run", "", "", "abort")
+        return None
     if card["kind"] == EXCEPTION_KIND:
         table = _EXCEPTION_CHOICES.get(str(card.get("exception_kind")), ())
         return next((c for c in table if c.id == choice_id), None)
