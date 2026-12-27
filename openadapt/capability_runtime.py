@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
@@ -261,7 +262,7 @@ class PolicyGate:
         if active_contract.action_policy is not None:
             try:
                 pack_assessment = active_contract.action_policy(action)
-            except Exception as exc:
+            except (ActuatorDriftError, AttributeError, KeyError, LookupError, OSError, RuntimeError, TimeoutError, TypeError, ValueError) as exc:
                 self._checked_actions.append(
                     {
                         "kind": action.kind,
@@ -883,7 +884,7 @@ def verify_capability_receipt(
     try:
         trusted_public_key.verify(base64.b64decode(sig_b64), CAPABILITY_RECEIPT_DOMAIN + canonical)
         return True
-    except Exception:
+    except (InvalidSignature, ValueError, TypeError):
         return False
 
 
@@ -1228,7 +1229,7 @@ class CapabilityRuntime:
         # 3. Precondition check BEFORE actuation (identity, unlocked status, compare-before-write)
         try:
             precondition_check()
-        except Exception as exc:
+        except (WrapBlockedError, AssertionError, KeyError, LookupError, RuntimeError, TypeError, ValueError) as exc:
             code = getattr(exc, "code", "precondition_failed")
             return self._build_signed_receipt(
                 status="blocked_precondition",
@@ -1379,7 +1380,7 @@ class CapabilityRuntime:
                     ed25519_verified=True,
                     detail=f"{err_code}: {exc}",
                 )
-            except Exception as exc:
+            except (ActuatorDriftError, AttributeError, KeyError, LookupError, OSError, RuntimeError, TimeoutError, TypeError, ValueError) as exc:
                 attempt_ms = round((time.perf_counter() - attempt_t0) * 1000.0, 2)
                 self.router.record_attempt(
                     actuator.actuator_id,

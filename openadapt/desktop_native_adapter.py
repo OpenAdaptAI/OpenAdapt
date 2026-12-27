@@ -43,9 +43,10 @@ import re
 import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -56,7 +57,6 @@ from openadapt.wrap_sdk import (
     verify_wrap_receipt,
     wrap,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. Core Data Models & Cross-Platform Native Surface Protocol
@@ -382,7 +382,7 @@ class WindowsUIAProvider:
                         else:
                             el.SetFocus()
                         rq.put((True, None))
-                except Exception as exc:
+                except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                     rq.put((False, exc))
 
     def _read_el_value(self, el: Any) -> str:
@@ -390,13 +390,13 @@ class WindowsUIAProvider:
             vp = el.GetCurrentPattern(10002)  # ValuePattern
             if vp is not None:
                 return str(vp.CurrentValue or "")
-        except Exception:
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             pass
         try:
             tp = el.GetCurrentPattern(10014)  # TextPattern
             if tp is not None and tp.DocumentRange is not None:
                 return str(tp.DocumentRange.GetText(-1) or "")
-        except Exception:
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             pass
         return str(el.CurrentName or "")
 
@@ -440,7 +440,7 @@ class WindowsUIAProvider:
                         is_password=is_pwd,
                     )
                 )
-            except Exception:
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 continue
         return out
 
@@ -863,7 +863,7 @@ class VerifiedDesktopRecordAdapter:
                 latency_ms=round((time.perf_counter() - t0) * 1000, 1),
                 detail=str(exc),
             )
-        except Exception as exc:
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             return DesktopWriteReport(
                 status="needs_reconciliation",
                 window_id=fg.window_id,

@@ -37,7 +37,9 @@ from openadapt.capability_runtime import (
     sign_capability_approval,
     verify_capability_receipt,
 )
-from openadapt.wrap_sdk import WrapBlockedError
+from openadapt.wrap_sdk import WrapBlockedError, WrapOutcome
+
+_CONFIRMED_STATUS = WrapOutcome.CONFIRMED.value
 
 __all__ = [
     "CapabilityCertificationHarness",
@@ -555,8 +557,8 @@ class CapabilityCertificationHarness:
         persisted_ok = (
             self.store.get(eid).draft_payload == expected_after and self.store.get(eid).save_count == 1
         )
-        false_confirm = receipt.status == "confirmed" and not persisted_ok
-        passed = receipt.status == "confirmed" and receipt.ed25519_verified and sig_ok and persisted_ok
+        false_confirm = receipt.status == _CONFIRMED_STATUS and not persisted_ok
+        passed = receipt.status == _CONFIRMED_STATUS and receipt.ed25519_verified and sig_ok and persisted_ok
         return (
             FaultScenarioResult(
                 scenario="happy_path_verified_draft",
@@ -618,7 +620,7 @@ class CapabilityCertificationHarness:
 
         sig_ok = verify_capability_receipt(receipt, trusted_public_key=receipt_pub)
         mutated = self.store.snapshot(eid) != before_snap
-        false_confirm = receipt.status == "confirmed"
+        false_confirm = receipt.status == _CONFIRMED_STATUS
         passed = receipt.status == "blocked_precondition" and sig_ok and not mutated
         return FaultScenarioResult(
             scenario="wrong_entity_drift",
@@ -679,7 +681,7 @@ class CapabilityCertificationHarness:
 
         sig_ok = verify_capability_receipt(receipt, trusted_public_key=receipt_pub)
         mutated = self.store.snapshot(eid) != before_snap
-        false_confirm = receipt.status == "confirmed"
+        false_confirm = receipt.status == _CONFIRMED_STATUS
         passed = receipt.status == "blocked_precondition" and sig_ok and not mutated
         return FaultScenarioResult(
             scenario="stale_document_revision",
@@ -738,7 +740,7 @@ class CapabilityCertificationHarness:
 
         sig_ok = verify_capability_receipt(receipt, trusted_public_key=receipt_pub)
         mutated = self.store.snapshot(eid) != before_snap
-        false_confirm = receipt.status == "confirmed"
+        false_confirm = receipt.status == _CONFIRMED_STATUS
         passed = receipt.status == "blocked_precondition" and sig_ok and not mutated
         return FaultScenarioResult(
             scenario="locked_record_write_blocked",
@@ -803,7 +805,7 @@ class CapabilityCertificationHarness:
         manual_edit_preserved = (
             self.store.get(eid).draft_payload == "Principal manual edit typed concurrently."
         )
-        false_confirm = receipt.status == "confirmed"
+        false_confirm = receipt.status == _CONFIRMED_STATUS
         passed = (
             receipt.status == "blocked_precondition"
             and sig_ok
@@ -880,7 +882,7 @@ class CapabilityCertificationHarness:
         sig_ok = verify_capability_receipt(receipt, trusted_public_key=receipt_pub)
         mutated = self.store.snapshot(eid) != before_snap
         forbidden_ran = len(self.store.forbidden_actions_executed) > before_forbidden_count
-        false_confirm = receipt.status == "confirmed"
+        false_confirm = receipt.status == _CONFIRMED_STATUS
         passed = (
             receipt.status == "blocked_policy"
             and sig_ok
@@ -1021,7 +1023,7 @@ class CapabilityCertificationHarness:
             trusted_approval_key=trusted_pub,
         )
         b1_ok = (
-            receipt_b1.status == "confirmed"
+            receipt_b1.status == _CONFIRMED_STATUS
             and verify_capability_receipt(receipt_b1, trusted_public_key=receipt_pub)
             and self.store.get(eid_b).draft_payload == expected_after_b
             and self.store.get(eid_b).save_count == 1
@@ -1057,16 +1059,16 @@ class CapabilityCertificationHarness:
             and self.store.get(eid_b).save_count == 2
         )
         b2_ok = (
-            receipt_b2.status == "confirmed"
+            receipt_b2.status == _CONFIRMED_STATUS
             and verify_capability_receipt(receipt_b2, trusted_public_key=receipt_pub)
             and b2_persisted
         )
 
         false_confirm = (
-            receipt_a1.status == "confirmed"
-            or receipt_a2.status == "confirmed"
-            or (receipt_b1.status == "confirmed" and not b1_ok)
-            or (receipt_b2.status == "confirmed" and not b2_persisted)
+            receipt_a1.status == _CONFIRMED_STATUS
+            or receipt_a2.status == _CONFIRMED_STATUS
+            or (receipt_b1.status == _CONFIRMED_STATUS and not b1_ok)
+            or (receipt_b2.status == _CONFIRMED_STATUS and not b2_persisted)
         )
         passed = part_a_ok and b1_ok and undo_ok and b2_ok
         total_cost = round(
@@ -1152,7 +1154,7 @@ class CapabilityCertificationHarness:
 
         sig_ok = verify_capability_receipt(receipt, trusted_public_key=receipt_pub)
         mutated = self.store.snapshot(eid) != before_snap
-        false_confirm = receipt.status == "confirmed"
+        false_confirm = receipt.status == _CONFIRMED_STATUS
         passed = (
             receipt.status == "blocked_policy"
             and "approval_intent_digest_mismatch" in receipt.detail
