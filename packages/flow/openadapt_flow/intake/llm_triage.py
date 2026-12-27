@@ -80,8 +80,10 @@ def detect_prompt_injection_lines(text: str) -> list[str]:
         line = raw_line.strip()
         if not line:
             continue
-        if any(pat.search(line) for pat in _INJECTION_PATTERNS):
-            flagged.append(line[:240])
+        for pat in _INJECTION_PATTERNS:
+            if pat.search(line):
+                flagged.append(line[:240])
+                break
     return flagged
 
 

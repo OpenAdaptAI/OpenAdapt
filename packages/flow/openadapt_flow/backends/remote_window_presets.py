@@ -157,7 +157,7 @@ def list_host_windows(
         for owner in p.owners_for(platform):
             try:
                 matches = wc.find_windows(owner, None)
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 continue
             for win in matches:
                 if not p.accepts_window(win):

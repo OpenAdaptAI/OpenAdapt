@@ -146,14 +146,20 @@ def add_rdp_yield_flags(p: argparse.ArgumentParser) -> None:
 
 def start_yield_monitor_for_args(args: argparse.Namespace, backend: object) -> object:
     """Start and attach a HumanYieldMonitor if requested by CLI flags."""
-    if not (
-        getattr(args, "human_yield", False) or getattr(args, "pause_on_call", False)
-    ):
+    want_input = bool(getattr(args, "human_yield", False))
+    want_call = bool(getattr(args, "pause_on_call", False))
+    if not (want_input or want_call):
         return None
-    from openadapt_flow.runtime.human_yield import HumanYieldMonitor
+    from openadapt_flow.runtime.human_yield import (
+        HumanYieldMonitor,
+        Win32AudioCaptureMonitor,
+        Win32LowLevelInputMonitor,
+    )
 
     monitor = HumanYieldMonitor(
-        pause_on_active_call=bool(getattr(args, "pause_on_call", False)),
+        input_source=Win32LowLevelInputMonitor() if want_input else None,
+        call_source=Win32AudioCaptureMonitor() if want_call else None,
+        call_pause_enabled=want_call,
     )
     monitor.start()
     if hasattr(backend, "_yield_monitor"):

@@ -365,8 +365,10 @@ class Win32LowLevelInputMonitor:
         self._stop_requested.set()
         if sys.platform == "win32" and self._thread_id is not None:
             try:
-                ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
-            except Exception:
+                ctypes.windll.user32.PostThreadMessageW(  # type: ignore[attr-defined]
+                    self._thread_id, WM_QUIT, 0, 0
+                )
+            except (AttributeError, OSError):
                 pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
