@@ -54,7 +54,6 @@ REGISTRATION_ORDER: tuple[
     run_on_premises.register_no_outbound,
     run_on_premises.register_at_rest,
     run_on_premises.register_service,
-    run_on_premises.register_windows,
     judge_any_executor.register_verify_run,
     run_and_answer.register_resume,
     run_and_answer.register_approve,

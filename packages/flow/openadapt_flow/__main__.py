@@ -9709,7 +9709,6 @@ _STRICT_SAFE_COMMANDS: frozenset[str] = frozenset(
         "openadapt_flow.cli_service:_cmd_pf_render",
         "openadapt_flow.cli_service:_cmd_restart",
         "openadapt_flow.cli_service:_cmd_run",
-        "openadapt_flow.cli.run_on_premises:_cmd_windows",
         "openadapt_flow.cli_no_outbound:_cmd_add",
         "openadapt_flow.cli_no_outbound:_cmd_derive",
         "openadapt_flow.cli_no_outbound:_cmd_list",

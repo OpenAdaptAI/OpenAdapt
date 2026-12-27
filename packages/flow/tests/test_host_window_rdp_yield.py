@@ -711,8 +711,3 @@ def test_cli_rdp_preset_and_windows_subcommand() -> None:
     resolved = resolve_backend_config(args, cfg)
     assert resolved.rdp_preset == "windows_app"
     assert resolved.session_id == "client-a-vdi"
-
-    win_args = parser.parse_args(["windows", "--preset", "mstsc", "--json"])
-    assert win_args.command == "windows"
-    assert win_args.preset == "mstsc"
-    assert win_args.json is True
