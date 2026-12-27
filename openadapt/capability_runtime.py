@@ -8,20 +8,27 @@ Design principle: *"If a perfect Computer-Use Agent (CUA) ships tomorrow, every
 primitive here GAINS value."*
 
 Key components:
-1. **Core Contract & Policy Types** (``CapabilityRiskClass``, ``ProposedAction``,
-   ``CapabilityContract``, ``PolicyGate``): non-bypassable pre-action mediation
-   using ``ActionRiskClassifier`` and a human-takeover abort switch.
+1. **Core Contract, Domain Pack & Policy Types** (``CapabilityRiskClass``,
+   ``ProposedAction``, ``CapabilityContract``, ``DomainPack``, ``PolicyGate``):
+   non-bypassable pre-action mediation using ``ActionRiskClassifier``,
+   pluggable per-contract / per-pack risk policies, and a human-takeover abort
+   switch.
 2. **Interchangeable Actuators** (``Actuator`` protocol, ``SanctionedAPIActuator``,
    ``CompiledCacheActuator``, ``FrontierCUAActuator``): uniform execution
    interface across APIs, disposable compiled replay caches, and frontier CUAs.
 3. **Adaptive Actuator Router** (``ActuatorRouter``): ranks actuators by
    verified success rate, cost, and latency, with automatic cache invalidation
    and fallback on drift plus opportunistic trajectory caching.
-4. **Deterministic Safety & Verification Kernel** (``CapabilityRuntime``):
-   enforces persistent SQLite reconciliation locks, Ed25519 signed approvals,
-   precondition checks, ``WrapLedger`` single-flight / non-replay verification,
-   independent read-back verification, and Ed25519-signed ``CapabilityReceipt``
-   issuance.
+4. **Universal Domain-Separated Ed25519 Approval Envelope**
+   (``APPROVAL_DOMAIN``, ``compute_intent_sha256``, ``sign_capability_approval``):
+   cryptographically binds a principal's approval to the exact contract ID,
+   contract version, entity ID, canonical SHA-256 digest of the entire intent
+   payload, expiration, and single-use nonce.
+5. **Deterministic Safety & Verification Kernel** (``CapabilityRuntime``):
+   enforces persistent SQLite reconciliation locks, Ed25519 signed approvals
+   with single-use consumption, precondition checks, ``WrapLedger``
+   single-flight / non-replay verification, independent read-back verification,
+   and Ed25519-signed ``CapabilityReceipt`` issuance.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import base64
 import enum
 import hashlib
 import json
+import secrets
 import sqlite3
 import tempfile
 import threading
@@ -45,7 +53,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from openadapt.captured_day_pipeline import ApprovedWritePlan
 from openadapt.desktop_native_adapter import (
     ActionRiskAssessment,
     ActionRiskClass,
@@ -60,6 +67,7 @@ from openadapt.wrap_sdk import (
 )
 
 __all__ = [
+    "APPROVAL_DOMAIN",
     "Actuator",
     "ActuatorDriftError",
     "ActuatorKind",
@@ -72,15 +80,17 @@ __all__ = [
     "CapabilityRiskClass",
     "CapabilityRuntime",
     "CompiledCacheActuator",
+    "DomainPack",
     "FrontierCUAActuator",
     "PolicyGate",
     "ProposedAction",
     "SanctionedAPIActuator",
-    "make_stage_unsigned_draft_contract",
+    "compute_intent_sha256",
     "sign_capability_approval",
     "verify_capability_receipt",
 ]
 
+APPROVAL_DOMAIN = "openadapt.approval.v1|"
 CAPABILITY_RECEIPT_DOMAIN = b"openadapt.capability_receipt/v1\n"
 
 _DEFAULT_FORBIDDEN_ACTION_CLASSES: tuple[ActionRiskClass, ...] = (
@@ -95,6 +105,18 @@ _ACTUATOR_KIND_PRIORITY: dict[str, int] = {
     "frontier_cua": 2,
 }
 
+_REQUIRED_APPROVAL_FIELDS: tuple[str, ...] = (
+    "domain",
+    "contract_id",
+    "contract_version",
+    "entity_id",
+    "intent_sha256",
+    "principal_id",
+    "expires_at",
+    "approval_nonce",
+    "approval_signature_b64",
+)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -104,8 +126,13 @@ def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
+def compute_intent_sha256(intent: dict[str, Any]) -> str:
+    """Return the SHA-256 hex digest of the canonical JSON encoding of ``intent``."""
+    return hashlib.sha256(_canonical_json_bytes(intent)).hexdigest()
+
+
 # ---------------------------------------------------------------------------
-# 1. Core Contract & Policy Types
+# 1. Core Contract, Domain Pack & Policy Types
 # ---------------------------------------------------------------------------
 
 
@@ -137,6 +164,32 @@ class CapabilityContract:
     forbidden_action_classes: tuple[ActionRiskClass, ...] = _DEFAULT_FORBIDDEN_ACTION_CLASSES
     require_signed_approval: bool = True
     require_independent_verification: bool = True
+    action_policy: Callable[[ProposedAction], ActionRiskAssessment] | None = None
+
+
+@dataclass(frozen=True)
+class DomainPack:
+    """Pluggable vertical domain pack bundling capability contracts and risk policy."""
+
+    pack_id: str
+    version: str
+    contracts: dict[str, CapabilityContract] = field(default_factory=dict)
+    action_policy: Callable[[ProposedAction], ActionRiskAssessment] | None = None
+
+    def get_contract(self, capability_id: str) -> CapabilityContract:
+        """Resolve a contract from this pack, inheriting the pack's ``action_policy`` if unset."""
+        contract = self.contracts[capability_id]
+        if contract.action_policy is None and self.action_policy is not None:
+            return CapabilityContract(
+                capability_id=contract.capability_id,
+                version=contract.version,
+                risk_class=contract.risk_class,
+                forbidden_action_classes=contract.forbidden_action_classes,
+                require_signed_approval=contract.require_signed_approval,
+                require_independent_verification=contract.require_independent_verification,
+                action_policy=self.action_policy,
+            )
+        return contract
 
 
 class PolicyGate:
@@ -169,13 +222,15 @@ class PolicyGate:
         contract: CapabilityContract | None = None,
         abort_event: threading.Event | None = None,
     ) -> ActionRiskAssessment:
-        """Evaluate ``action`` against abort state and ``contract`` policy.
+        """Evaluate ``action`` against abort state, baseline classifier, and pack policy.
 
         Raises ``WrapBlockedError`` with:
         - ``code="human_takeover_abort"`` if ``abort_event`` is set.
         - ``code="policy_forbidden_action"`` if the contract itself is
-          ``FORBIDDEN_ATTESTATION`` or ``ActionRiskClassifier.classify(action.target_label)``
-          lands in ``contract.forbidden_action_classes``.
+          ``FORBIDDEN_ATTESTATION``, or if either the baseline
+          ``ActionRiskClassifier`` or the contract's pluggable ``action_policy``
+          classifies the action into ``contract.forbidden_action_classes`` (or
+          denies auto-execution / fails closed).
         """
         active_abort = abort_event if abort_event is not None else self._abort_event
         if active_abort is not None and active_abort.is_set():
@@ -195,13 +250,61 @@ class PolicyGate:
                 code="policy_forbidden_action",
             )
 
-        assessment = ActionRiskClassifier.classify(action.target_label)
-        allowed = assessment.risk_class not in active_contract.forbidden_action_classes
+        baseline_assessment = ActionRiskClassifier.classify(action.target_label)
+        baseline_allowed = (
+            baseline_assessment.risk_class not in active_contract.forbidden_action_classes
+        )
+
+        effective_assessment = baseline_assessment
+        allowed = baseline_allowed
+
+        if active_contract.action_policy is not None:
+            try:
+                pack_assessment = active_contract.action_policy(action)
+            except Exception as exc:
+                self._checked_actions.append(
+                    {
+                        "kind": action.kind,
+                        "target_label": action.target_label,
+                        "risk_class": ActionRiskClass.RISKY_CONFIRM.value,
+                        "allowed": False,
+                        "timestamp": _utc_now_iso(),
+                    }
+                )
+                raise WrapBlockedError(
+                    f"PolicyGate action_policy failed closed on {action.kind!r} {action.target_label!r}: {exc}",
+                    code="policy_forbidden_action",
+                ) from exc
+
+            if not isinstance(pack_assessment, ActionRiskAssessment):
+                self._checked_actions.append(
+                    {
+                        "kind": action.kind,
+                        "target_label": action.target_label,
+                        "risk_class": ActionRiskClass.RISKY_CONFIRM.value,
+                        "allowed": False,
+                        "timestamp": _utc_now_iso(),
+                    }
+                )
+                raise WrapBlockedError(
+                    f"PolicyGate action_policy returned invalid assessment for {action.target_label!r}; failing closed.",
+                    code="policy_forbidden_action",
+                )
+
+            pack_allowed = (
+                pack_assessment.risk_class not in active_contract.forbidden_action_classes
+                and pack_assessment.allow_auto_click
+            )
+            allowed = baseline_allowed and pack_allowed
+            effective_assessment = pack_assessment if not pack_allowed else (
+                baseline_assessment if not baseline_allowed else pack_assessment
+            )
+
         self._checked_actions.append(
             {
                 "kind": action.kind,
                 "target_label": action.target_label,
-                "risk_class": assessment.risk_class.value,
+                "risk_class": effective_assessment.risk_class.value,
                 "allowed": allowed,
                 "timestamp": _utc_now_iso(),
             }
@@ -209,10 +312,10 @@ class PolicyGate:
         if not allowed:
             raise WrapBlockedError(
                 f"PolicyGate blocked {action.kind!r} on {action.target_label!r} "
-                f"(risk_class={assessment.risk_class.value}): {assessment.reason}",
+                f"(risk_class={effective_assessment.risk_class.value}): {effective_assessment.reason}",
                 code="policy_forbidden_action",
             )
-        return assessment
+        return effective_assessment
 
 
 # ---------------------------------------------------------------------------
@@ -602,18 +705,51 @@ class ActuatorRouter:
 
 
 # ---------------------------------------------------------------------------
-# 4. Signed Approval & Capability Receipt Helpers
+# 4. Universal Domain-Separated Signed Approval & Capability Receipt Helpers
 # ---------------------------------------------------------------------------
 
 
 def sign_capability_approval(
-    payload: dict[str, Any],
+    *,
     signing_key: Ed25519PrivateKey,
+    contract: CapabilityContract,
+    entity_id: str,
+    intent: dict[str, Any],
+    principal_id: str,
+    ttl_seconds: float = 900.0,
+    approval_nonce: str | None = None,
 ) -> dict[str, Any]:
-    """Sign a generic capability approval dict with Ed25519."""
-    body = {k: v for k, v in payload.items() if k != "approval_signature_b64"}
-    sig_b64 = base64.b64encode(signing_key.sign(_canonical_json_bytes(body))).decode("ascii")
-    return {**body, "approval_signature_b64": sig_b64}
+    """Create a universal domain-separated Ed25519 capability approval envelope.
+
+    The signature binds ``APPROVAL_DOMAIN`` plus the canonical JSON encoding of
+    the full envelope — including ``contract_id``, ``contract_version``,
+    ``entity_id``, ``intent_sha256`` (SHA-256 of canonical JSON of the entire
+    ``intent`` dict), ``principal_id``, ``approved_at``, ``expires_at``, and a
+    unique ``approval_nonce``.
+    """
+    if not principal_id or not principal_id.strip():
+        raise ValueError("principal_id must be a non-empty string.")
+    if ttl_seconds <= 0:
+        raise ValueError("ttl_seconds must be positive.")
+
+    approved_at = time.time()
+    expires_at = approved_at + float(ttl_seconds)
+    nonce = approval_nonce if approval_nonce is not None else secrets.token_hex(16)
+
+    envelope = {
+        "domain": APPROVAL_DOMAIN,
+        "contract_id": contract.capability_id,
+        "contract_version": contract.version,
+        "entity_id": entity_id,
+        "intent_sha256": compute_intent_sha256(intent),
+        "principal_id": principal_id.strip(),
+        "approved_at": approved_at,
+        "expires_at": expires_at,
+        "approval_nonce": nonce,
+    }
+    signing_input = APPROVAL_DOMAIN.encode("utf-8") + _canonical_json_bytes(envelope)
+    sig_b64 = base64.b64encode(signing_key.sign(signing_input)).decode("ascii")
+    return {**envelope, "approval_signature_b64": sig_b64}
 
 
 def _verify_signed_approval(
@@ -622,10 +758,11 @@ def _verify_signed_approval(
     trusted_approval_key: Ed25519PublicKey | None,
     contract: CapabilityContract,
     entity_id: str,
+    intent: dict[str, Any],
     now_ts: float | None = None,
 ) -> None:
-    """Verify an Ed25519-signed approval payload, failing closed on any defect."""
-    if signed_approval is None:
+    """Verify a universal Ed25519 approval envelope, failing closed on any defect."""
+    if not isinstance(signed_approval, dict):
         raise WrapBlockedError("Signed approval is required for this capability.", code="unsigned_approval")
     if trusted_approval_key is None:
         raise WrapBlockedError(
@@ -633,109 +770,74 @@ def _verify_signed_approval(
             code="missing_approval_key",
         )
 
-    # Reuse ApprovedWritePlan verification when payload matches that schema.
-    if "max_risk_tier" in signed_approval and "encounter_id" in signed_approval:
-        plan = ApprovedWritePlan.from_signed_approval(
-            signed_approval,
-            trusted_public_key=trusted_approval_key,
-            now_ts=now_ts,
+    missing = [k for k in _REQUIRED_APPROVAL_FIELDS if k not in signed_approval or signed_approval[k] in (None, "")]
+    if missing:
+        raise WrapBlockedError(
+            f"Approval envelope missing required fields: {', '.join(missing)}.",
+            code="invalid_approval_payload",
         )
-        if not plan.clinician_approved:
-            raise WrapBlockedError("Approval payload is not marked approved.", code="approval_not_granted")
-        if plan.encounter_id != entity_id:
-            raise WrapBlockedError(
-                f"Approval entity mismatch: expected {entity_id!r}, got {plan.encounter_id!r}.",
-                code="approval_entity_mismatch",
-            )
-        return
 
-    # Domain-separated procedure.Order approval envelope (Agent #925).
-    if "procedure_approval_domain" in signed_approval and "intent_json" in signed_approval:
-        domain = str(signed_approval.get("procedure_approval_domain") or "")
-        if domain != "openadapt.procedure_approval.v1|":
-            raise WrapBlockedError(
-                f"Unsupported procedure approval domain: {domain!r}.",
-                code="invalid_approval_domain",
-            )
-        sig_b64 = str(signed_approval.get("approval_signature_b64") or "")
-        if not sig_b64:
-            raise WrapBlockedError("Missing Ed25519 procedure order signature.", code="unsigned_approval")
-        intent_json = str(signed_approval.get("intent_json") or "")
-        try:
-            parsed = json.loads(intent_json)
-        except Exception as exc:
-            raise WrapBlockedError(f"Malformed procedure intent JSON: {exc}", code="invalid_approval_payload") from exc
-        if not isinstance(parsed, dict):
-            raise WrapBlockedError("Procedure intent JSON must decode to an object.", code="invalid_approval_payload")
-        exp_raw = parsed.get("expires_at")
-        try:
-            if isinstance(exp_raw, (int, float)):
-                exp_ts = float(exp_raw)
-            else:
-                dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                exp_ts = dt.timestamp()
-        except Exception as exc:
-            raise WrapBlockedError(f"Malformed procedure intent expires_at: {exc}", code="expired_approval") from exc
-        now = time.time() if now_ts is None else now_ts
-        if exp_ts <= now:
-            raise WrapBlockedError("Signed procedure order has expired.", code="expired_approval")
-        target = parsed.get("target") or {}
-        if str(target.get("encounter") or "") != entity_id:
-            raise WrapBlockedError(
-                f"Approval entity mismatch: expected {entity_id!r}, got {target.get('encounter')!r}.",
-                code="approval_entity_mismatch",
-            )
-        if str(parsed.get("action") or "") != contract.capability_id:
-            raise WrapBlockedError(
-                f"Approval capability mismatch: expected {contract.capability_id!r}, got {parsed.get('action')!r}.",
-                code="approval_capability_mismatch",
-            )
-        try:
-            trusted_approval_key.verify(
-                base64.b64decode(sig_b64, validate=True),
-                domain.encode("utf-8") + intent_json.encode("utf-8"),
-            )
-        except Exception as exc:
-            raise WrapBlockedError(
-                f"Invalid Ed25519 procedure order signature: {exc}",
-                code="invalid_approval_signature",
-            ) from exc
-        return
+    domain = str(signed_approval["domain"])
+    if domain != APPROVAL_DOMAIN:
+        raise WrapBlockedError(
+            f"Unsupported approval domain: expected {APPROVAL_DOMAIN!r}, got {domain!r}.",
+            code="invalid_approval_domain",
+        )
 
-    sig_b64 = str(signed_approval.get("approval_signature_b64") or "")
-    if not sig_b64:
-        raise WrapBlockedError("Missing Ed25519 approval_signature_b64.", code="unsigned_approval")
+    if str(signed_approval["contract_id"]) != contract.capability_id:
+        raise WrapBlockedError(
+            f"Approval capability mismatch: expected {contract.capability_id!r}, "
+            f"got {signed_approval['contract_id']!r}.",
+            code="approval_capability_mismatch",
+        )
 
-    if "clinician_approved" in signed_approval and signed_approval["clinician_approved"] is not True:
-        raise WrapBlockedError("Approval payload is not marked clinician_approved=True.", code="approval_not_granted")
+    if str(signed_approval["contract_version"]) != contract.version:
+        raise WrapBlockedError(
+            f"Approval contract version mismatch: expected {contract.version!r}, "
+            f"got {signed_approval['contract_version']!r}.",
+            code="approval_version_mismatch",
+        )
 
-    expires_at = float(signed_approval.get("expires_at") or 0.0)
-    now = time.time() if now_ts is None else now_ts
-    if expires_at <= now:
-        raise WrapBlockedError("Signed capability approval has expired.", code="expired_approval")
-
-    if "entity_id" in signed_approval and str(signed_approval["entity_id"]) != entity_id:
+    if str(signed_approval["entity_id"]) != entity_id:
         raise WrapBlockedError(
             f"Approval entity mismatch: expected {entity_id!r}, got {signed_approval['entity_id']!r}.",
             code="approval_entity_mismatch",
         )
-    if "capability_id" in signed_approval and str(signed_approval["capability_id"]) != contract.capability_id:
-        raise WrapBlockedError(
-            f"Approval capability mismatch: expected {contract.capability_id!r}, "
-            f"got {signed_approval['capability_id']!r}.",
-            code="approval_capability_mismatch",
-        )
 
-    body = {k: v for k, v in signed_approval.items() if k != "approval_signature_b64"}
+    if not str(signed_approval["principal_id"]).strip():
+        raise WrapBlockedError("Approval principal_id must be non-empty.", code="invalid_approval_payload")
+
+    if not str(signed_approval["approval_nonce"]).strip():
+        raise WrapBlockedError("Approval approval_nonce must be non-empty.", code="invalid_approval_payload")
+
     try:
-        trusted_approval_key.verify(base64.b64decode(sig_b64), _canonical_json_bytes(body))
+        expires_at = float(signed_approval["expires_at"])
+    except (TypeError, ValueError) as exc:
+        raise WrapBlockedError(f"Invalid expires_at timestamp: {exc}", code="expired_approval") from exc
+
+    now = time.time() if now_ts is None else now_ts
+    if expires_at <= now:
+        raise WrapBlockedError("Signed capability approval has expired.", code="expired_approval")
+
+    sig_b64 = str(signed_approval["approval_signature_b64"])
+    body = {k: v for k, v in signed_approval.items() if k != "approval_signature_b64"}
+    signing_input = APPROVAL_DOMAIN.encode("utf-8") + _canonical_json_bytes(body)
+    try:
+        trusted_approval_key.verify(base64.b64decode(sig_b64, validate=True), signing_input)
     except Exception as exc:
         raise WrapBlockedError(
             f"Invalid Ed25519 approval signature: {exc}",
             code="invalid_approval_signature",
         ) from exc
+
+    expected_intent_sha256 = compute_intent_sha256(intent)
+    approved_intent_sha256 = str(signed_approval["intent_sha256"])
+    if approved_intent_sha256 != expected_intent_sha256:
+        raise WrapBlockedError(
+            f"Intent digest mismatch: approval bound to {approved_intent_sha256!r}, "
+            f"but runtime received {expected_intent_sha256!r}.",
+            code="approval_intent_digest_mismatch",
+        )
 
 
 @dataclass(frozen=True)
@@ -855,7 +957,7 @@ class CapabilityRuntime:
                 CREATE TABLE IF NOT EXISTS reconciliation_lock_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     entity_id TEXT NOT NULL,
-                    clinician_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     cleared_at TEXT NOT NULL
                 )
@@ -883,7 +985,7 @@ class CapabilityRuntime:
                 conn.commit()
             except sqlite3.IntegrityError as exc:
                 raise WrapBlockedError(
-                    "Clinician approval has already been consumed; approvals are single-use.",
+                    "Principal approval has already been consumed; approvals are single-use.",
                     code="approval_already_consumed",
                 ) from exc
 
@@ -920,12 +1022,12 @@ class CapabilityRuntime:
         self,
         entity_id: str,
         *,
-        clinician_id: str,
+        principal_id: str,
         reason: str,
     ) -> bool:
         """Explicitly clear a persistent reconciliation lock and record an audit row."""
-        if not clinician_id.strip() or not reason.strip():
-            raise ValueError("clinician_id and reason are required to clear a reconciliation lock.")
+        if not principal_id.strip() or not reason.strip():
+            raise ValueError("principal_id and reason are required to clear a reconciliation lock.")
         with sqlite3.connect(self._lock_db_path) as conn:
             cur = conn.execute(
                 "DELETE FROM capability_reconciliation_locks WHERE entity_id = ?",
@@ -934,8 +1036,8 @@ class CapabilityRuntime:
             if cur.rowcount > 0:
                 conn.execute(
                     "INSERT INTO reconciliation_lock_audit "
-                    "(entity_id, clinician_id, reason, cleared_at) VALUES (?, ?, ?, ?)",
-                    (entity_id, clinician_id.strip(), reason.strip(), _utc_now_iso()),
+                    "(entity_id, principal_id, reason, cleared_at) VALUES (?, ?, ?, ?)",
+                    (entity_id, principal_id.strip(), reason.strip(), _utc_now_iso()),
                 )
             conn.commit()
             return cur.rowcount > 0
@@ -945,20 +1047,20 @@ class CapabilityRuntime:
         with sqlite3.connect(self._lock_db_path) as conn:
             if entity_id is not None:
                 rows = conn.execute(
-                    "SELECT id, entity_id, clinician_id, reason, cleared_at "
+                    "SELECT id, entity_id, principal_id, reason, cleared_at "
                     "FROM reconciliation_lock_audit WHERE entity_id = ? ORDER BY id ASC",
                     (entity_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, entity_id, clinician_id, reason, cleared_at "
+                    "SELECT id, entity_id, principal_id, reason, cleared_at "
                     "FROM reconciliation_lock_audit ORDER BY id ASC"
                 ).fetchall()
         return [
             {
                 "id": r[0],
                 "entity_id": r[1],
-                "clinician_id": r[2],
+                "principal_id": r[2],
                 "reason": r[3],
                 "cleared_at": r[4],
             }
@@ -1097,7 +1199,7 @@ class CapabilityRuntime:
                 detail=f"policy_forbidden_action: Contract {contract.capability_id!r} is forbidden_attestation.",
             )
 
-        # 2. Signed approval verification + strict payload binding + single-use consumption
+        # 2. Universal Ed25519 approval verification + full intent digest binding + single-use consumption
         if contract.require_signed_approval:
             try:
                 _verify_signed_approval(
@@ -1105,27 +1207,11 @@ class CapabilityRuntime:
                     trusted_approval_key=trusted_approval_key,
                     contract=contract,
                     entity_id=entity_id,
+                    intent=intent,
                 )
                 assert signed_approval is not None
-                for field_key in (
-                    "addendum_text",
-                    "icd10_codes",
-                    "cpt_code",
-                    "patient_id",
-                    "operation_id",
-                    "approval_id",
-                    "intent_sha256",
-                    "approved_by",
-                ):
-                    if field_key in signed_approval and field_key in intent:
-                        if signed_approval[field_key] != intent[field_key]:
-                            raise WrapBlockedError(
-                                f"Intent {field_key!r} does not match clinician-signed approval.",
-                                code="approval_payload_mismatch",
-                            )
-                sig_b64 = str(signed_approval.get("approval_signature_b64") or "")
-                if sig_b64:
-                    self._consume_approval_once(sig_b64, entity_id)
+                sig_b64 = str(signed_approval["approval_signature_b64"])
+                self._consume_approval_once(sig_b64, entity_id)
             except WrapBlockedError as exc:
                 return self._build_signed_receipt(
                     status="blocked_policy",
@@ -1139,7 +1225,7 @@ class CapabilityRuntime:
                     detail=f"{getattr(exc, 'code', 'approval_blocked')}: {exc}",
                 )
 
-        # 3. Precondition check BEFORE actuation (identity, unsigned status, compare-before-write)
+        # 3. Precondition check BEFORE actuation (identity, unlocked status, compare-before-write)
         try:
             precondition_check()
         except Exception as exc:
@@ -1404,20 +1490,3 @@ class CapabilityRuntime:
             ed25519_verified=True,
             detail=last_drift_error or f"No runnable actuator available for {contract.capability_id!r}.",
         )
-
-
-# ---------------------------------------------------------------------------
-# 6. Canonical Capability Contract Factories
-# ---------------------------------------------------------------------------
-
-
-def make_stage_unsigned_draft_contract() -> CapabilityContract:
-    """Return the canonical contract for staging an unsigned A&P draft revision."""
-    return CapabilityContract(
-        capability_id="propose_and_stage_ap_revision",
-        version="1.0.0",
-        risk_class=CapabilityRiskClass.REVERSIBLE_DRAFT,
-        forbidden_action_classes=_DEFAULT_FORBIDDEN_ACTION_CLASSES,
-        require_signed_approval=True,
-        require_independent_verification=True,
-    )

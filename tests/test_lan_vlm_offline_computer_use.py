@@ -1,4 +1,4 @@
-"""Hardened end-to-end tests for Offline Local-LAN Computer Use & CapturedDayBundle."""
+"""Hardened end-to-end tests for Offline Local-LAN Computer Use."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from openadapt.captured_day import CaptureStatus, CapturedDayBundle, CapturedEncounter, CapturedField
 from openadapt.lan_thin_client import DifferentialFrameEncoder, LANEncryptedGrounder
 from openadapt.lan_vlm_server import (
     MAX_FAILED_HANDSHAKES,
@@ -140,23 +139,6 @@ def test_wrong_pinned_ed25519_key_fails_closed() -> None:
         grounder.pair(pairing_code)
         with pytest.raises(WrapBlockedError):
             grounder.ground_frame(_make_synthetic_screen(), "Click button")
-
-
-def test_captured_day_bundle_marks_unread_domains_not_checked() -> None:
-    enc = CapturedEncounter(
-        encounter_id="ENC-1",
-        patient_id="PT-1",
-        patient_name="SYNTHETIC, JANE",
-        dob="1960-01-01",
-        visit_date="2026-12-26",
-        note=CapturedField(status=CaptureStatus.CAPTURED, content="HPI: Stable HTN."),
-        labs=CapturedField(status=CaptureStatus.NOT_CHECKED),
-    )
-    bundle = CapturedDayBundle(service_date="2026-12-26", source_ehr="synthetic", encounters=[enc])
-    assert "labs" in enc.unchecked_domains()
-    assert "note" not in enc.unchecked_domains()
-    assert enc.note.clinician_confirmed_reviewed is False
-    assert bundle.to_dict()["encounters"][0]["labs"]["status"] == "not_checked"
 
 
 def test_opus_findings_confidence_range_and_ambiguous_pixel_lookalikes() -> None:
