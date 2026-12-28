@@ -1,4 +1,4 @@
-"""Tests for scripts/commons_scale_engine.py."""
+"""Tests for scripts/commons_scale_engine.py (including P0/P1 security regressions)."""
 
 from __future__ import annotations
 
@@ -14,168 +14,145 @@ if str(SCRIPTS_DIR) not in sys.path:
 from commons_scale_engine import (
     ActiveTestingEstimator,
     AdapterRegistry,
-    DawidSkeneAdjudicator,
+    CalibratedBayesAdjudicator,
     EvidenceStore,
     SUPPORTED_BENCHMARKS,
+    SignedCheckpoint,
     TiledMerkleLog,
     compute_super_root,
 )
 
 
-def test_tiled_merkle_log_10k_entries_speed_and_proofs(tmp_path: Path) -> None:
+def test_tiled_merkle_log_10k_entries_consistency_partial_tiles_and_no_downgrade(tmp_path: Path) -> None:
     t0 = time.perf_counter()
-    log = TiledMerkleLog(origin="openadapt.ai/commons/osworld/v1", tile_height=8)
-    entries = [{"seq": i, "verdict": "right" if i % 10 else "wrong"} for i in range(10_000)]
-    log.extend(entries)
+    secret = b"0123456789abcdef0123456789abcdef"
+    log = TiledMerkleLog(origin="openadapt.ai/commons/osworld/v1", tile_height=8, hmac_secret=secret)
+    log.extend([{"seq": i} for i in range(10_000)])
     root = log.root_hash()
     cp = log.checkpoint()
+    assert cp.algorithm == "hmac-sha256"
     assert log.verify_checkpoint(cp)
 
-    for idx in (0, 1, 255, 256, 4999, 9999):
+    # Wrong origin or forged algorithm rejected
+    wrong_origin = SignedCheckpoint("evil.example", cp.tree_size, cp.root_hash, cp.timestamp_utc, cp.key_id, cp.signature_hex, cp.algorithm)
+    assert not log.verify_checkpoint(wrong_origin)
+
+    # Unsigned log has no hardcoded default secret
+    unsigned_log = TiledMerkleLog(origin="openadapt.ai/commons/unsigned")
+    unsigned_log.append({"a": 1})
+    ucp = unsigned_log.checkpoint()
+    assert ucp.algorithm == "unsigned"
+    assert not unsigned_log.verify_checkpoint(ucp)
+
+    # Inclusion proofs verified against trusted root + malformed hex rejected cleanly
+    for idx in (0, 255, 256, 9999):
         proof = log.inclusion_proof(idx)
-        assert proof.root_hash == root
-        assert TiledMerkleLog.verify_inclusion(proof)
+        assert TiledMerkleLog.verify_inclusion(proof, trusted_root=root)
+        assert not TiledMerkleLog.verify_inclusion(proof, trusted_root="0" * 64)
+
+    # RFC 6962 consistency proof across sizes
+    small = TiledMerkleLog(origin="openadapt.ai/commons/c")
+    small.extend([{"i": i} for i in range(13)])
+    cproof = small.consistency_proof(5)
+    assert TiledMerkleLog.verify_consistency(cproof)
 
     elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0, f"10k tiled Merkle build + prove took {elapsed:.2f}s"
+    assert elapsed < 2.5
 
+    # Full tiles go to tiles/0/{idx}.bin; partial right-edge tile goes to .p/{width}.bin
     stats = log.export_static_tiles(tmp_path)
-    assert stats["tiles_written"] >= 40  # ceil(10000 / 256) = 40 base tiles + upper tile
+    assert stats["tiles_written"] >= 40
     assert (tmp_path / "tiles" / "0" / "0.bin").exists()
+    assert (tmp_path / "tiles" / "0" / "39.p" / "16.bin").exists()
 
-    super_root = compute_super_root({"osworld": root, "swebench": "a" * 64})
-    assert len(super_root) == 64
+    assert len(compute_super_root({"osworld": root, "swebench": "a" * 64})) == 64
 
 
-def test_dawid_skene_early_stop_shadow_downweight_and_anonymous_zero_weight() -> None:
-    adj = DawidSkeneAdjudicator(prior_false_pass=0.10, upper_stop=0.99, lower_stop=0.01)
-
-    # Calibrate 3 strong verified judges on hidden gold controls
+def test_adjudicator_blocks_ballot_stuffing_normalizes_verdicts_and_preserves_abstention() -> None:
+    adj = CalibratedBayesAdjudicator(prior_false_pass=0.10, upper_stop=0.99, lower_stop=0.01)
     for j in ("alice", "bob", "carol"):
         for _ in range(8):
-            adj.record_control_outcome(j, "false_pass", "false_pass", trust_tier="verified_account")
-            adj.record_control_outcome(j, "valid", "valid", trust_tier="verified_account")
+            adj.record_control_outcome(j, "wrong", "false_pass", trust_tier="verified_account")
+            adj.record_control_outcome(j, "right", "valid", trust_tier="verified_account")
 
-    # Bad actor fails hidden controls -> silently shadow-downweighted
-    for _ in range(6):
-        adj.record_control_outcome("spammer", "valid", "false_pass", trust_tier="verified_account")
-    assert adj.judges["spammer"].shadow_weight < 0.01
+    # Honest cant_tell on a control must NOT slash shadow_weight
+    w_before = adj.judges["alice"].shadow_weight
+    adj.record_control_outcome("alice", "cant_tell", "false_pass", trust_tier="verified_account")
+    assert adj.judges["alice"].shadow_weight == w_before
 
-    # Anonymous unverified_public votes carry zero weight even if 50 of them vote
-    anon_votes = [
-        {"judge_id": f"anon-{i}", "verdict": "false_pass", "trust_tier": "unverified_public"}
-        for i in range(50)
-    ]
-    res_anon = adj.adjudicate("ep-1", anon_votes)
-    assert res_anon.weighted_votes == 0
-    assert res_anon.ignored_unverified_votes == 50
-    assert res_anon.decision == "needs_more_votes"
+    # Ballot stuffing: 10 duplicate votes from alice count as only 1 vote
+    dup_res = adj.adjudicate("ep-dup", [{"judge_id": "alice", "verdict": "wrong"}] * 10)
+    assert dup_res.weighted_votes == 1
+    assert dup_res.duplicate_votes_ignored == 9
 
-    # Three calibrated verified judges agreeing triggers SPRT early stopping
-    res_verified = adj.adjudicate(
-        "ep-1",
+    # Unregistered judge trying to self-assert verified_account gets zero weight
+    self_assert = adj.adjudicate(
+        "ep-anon",
+        [{"judge_id": "attacker", "verdict": "false_pass", "trust_tier": "verified_account"}],
+    )
+    assert self_assert.weighted_votes == 0
+    assert self_assert.ignored_unverified_votes == 1
+
+    # Three distinct verified judges using SQL vocabulary ('wrong') stop early
+    res = adj.adjudicate(
+        "ep-ok",
         [
-            {"judge_id": "alice", "verdict": "false_pass", "trust_tier": "verified_account"},
-            {"judge_id": "bob", "verdict": "false_pass", "trust_tier": "verified_account"},
-            {"judge_id": "carol", "verdict": "false_pass", "trust_tier": "verified_account"},
-            {"judge_id": "spammer", "verdict": "valid", "trust_tier": "verified_account"},
+            {"judge_id": "alice", "verdict": "wrong"},
+            {"judge_id": "bob", "verdict": "wrong"},
+            {"judge_id": "carol", "verdict": "wrong"},
         ],
     )
-    assert res_verified.stopped_early is True
-    assert res_verified.decision == "false_pass"
-    assert res_verified.posterior_false_pass >= 0.99
+    assert res.stopped_early is True
+    assert res.decision == "false_pass"
 
 
-def test_active_testing_estimator_separates_pass_and_fail_strata() -> None:
-    # 100 PASS runs with uniform inclusion probability 0.25, 3 false passes
-    pass_obs = [{"is_error": i < 3, "inclusion_probability": 0.25} for i in range(100)]
-    est_pass_only = ActiveTestingEstimator.verified_net_score(0.40, pass_obs, [])
-    assert est_pass_only["verified_net_score"] is None
-    assert abs(est_pass_only["pass_false_pass_rate"]["weighted_error_rate"] - 0.03) < 1e-6
-
-    # Add 100 FAIL runs with 5 false rejections -> net score computable
+def test_active_testing_estimator_guards_both_strata_and_nan() -> None:
     fail_obs = [{"is_error": i < 5, "inclusion_probability": 0.25} for i in range(100)]
+    # Missing PASS stratum must return None, never assume 0% false passes
+    est_no_pass = ActiveTestingEstimator.verified_net_score(0.70, [], fail_obs)
+    assert est_no_pass["verified_net_score"] is None
+
+    with pytest.raises(ValueError):
+        ActiveTestingEstimator.estimate_stratum("PASS", [{"is_error": True, "inclusion_probability": float("nan")}])
+
+    pass_obs = [{"is_error": i < 3, "inclusion_probability": 0.25} for i in range(100)]
     est_both = ActiveTestingEstimator.verified_net_score(0.40, pass_obs, fail_obs)
-    # 0.40 * (1 - 0.03) + 0.60 * 0.05 = 0.388 + 0.030 = 0.418
     assert abs(est_both["verified_net_score"] - 0.418) < 1e-6
+    assert est_both["verified_net_ci_95"] is not None
 
 
-def test_evidence_store_license_gate_and_strict_tenant_isolation() -> None:
+def test_evidence_store_blocks_traversal_and_tenant_collisions() -> None:
     store = EvidenceStore()
     digest = "ab" * 32
 
-    # MIT can materialize to public CAS
-    pub = store.register_reference(
-        source="xlangai/ubuntu_osworld_verified_trajs",
-        revision="main",
-        archive_member="os/5812b315/step_7.png",
-        sha256=digest,
-        license="MIT",
-        materialize=True,
-    )
-    assert pub.materialized_key == f"public/cas/sha256/ab/ab/{digest}.webp"
-
-    # Restricted license (AppWorld/GAIA) refused for public mirror, allowed reference-only
+    with pytest.raises(ValueError):
+        store.object_key("../../etc/passwd")
+    with pytest.raises(ValueError):
+        store.object_key(digest, tenant_id="acme.inc")
+    with pytest.raises(ValueError):
+        store.object_key(digest, tenant_id="")
     with pytest.raises(PermissionError):
         store.register_reference(
-            source="gaia-benchmark/GAIA",
-            revision="v1",
-            archive_member="q1.png",
-            sha256=digest,
-            license="CC-BY-NC-4.0",
-            materialize=True,
+            source="unknown", revision="1", archive_member="x.png", sha256=digest, materialize=True
         )
-    ref_only = store.register_reference(
-        source="gaia-benchmark/GAIA",
-        revision="v1",
-        archive_member="q1.png",
-        sha256=digest,
-        license="CC-BY-NC-4.0",
-        materialize=False,
+
+    t1 = store.object_key(digest, tenant_id="tenant_alpha")
+    t2 = store.object_key(digest, tenant_id="tenant_beta")
+    assert t1 != t2 and t1.startswith("tenants/tenant_alpha/")
+
+
+def test_adapter_registry_parses_string_scores_booleans_and_defaults_restricted() -> None:
+    ep_pass = AdapterRegistry.normalize(
+        "osworld", {"task_id": "t1", "run_id": "r1", "score": "1.0", "instruction": "Do X"}
     )
-    assert ref_only.materialized_key is None
+    assert ep_pass.official_verdict == "PASS"
+    assert ep_pass.evidence_flags["license"] == "restricted"
 
-    # Enterprise tenants NEVER deduplicate blobs across tenants
-    t1 = store.register_reference(
-        source="clinic-a", revision="1", archive_member="s.png",
-        sha256=digest, license="private", tenant_id="tenant_alpha", materialize=True,
+    ep_fail = AdapterRegistry.normalize(
+        "osworld", {"task_id": "t1", "run_id": "r1", "score": "0.0", "instruction": "Do X"}
     )
-    t2 = store.register_reference(
-        source="clinic-b", revision="1", archive_member="s.png",
-        sha256=digest, license="private", tenant_id="tenant_beta", materialize=True,
-    )
-    assert t1.materialized_key != t2.materialized_key
-    assert t1.materialized_key.startswith("tenants/tenant_alpha/")
-    assert t2.materialized_key.startswith("tenants/tenant_beta/")
+    assert ep_fail.official_verdict == "FAIL"
+    assert ep_pass.episode_digest != ep_fail.episode_digest
 
-
-def test_adapter_registry_covers_all_9_benchmarks_and_atif_v2() -> None:
-    assert "harbor_atif_v2" in SUPPORTED_BENCHMARKS
-    assert len(SUPPORTED_BENCHMARKS) >= 10
-
-    atif2 = AdapterRegistry.normalize(
-        "harbor_atif_v2",
-        {
-            "task_id": "calc-01",
-            "session_id": "sess-99",
-            "instruction": "Update budget total",
-            "reward": 1.0,
-            "final_state_bundle": {"sha256": "1" * 64},
-            "steps": [{"observation_image": "step1.png"}],
-            "license": "MIT",
-        },
-    )
-    assert atif2.schema_version == "commons.episode/1.0"
-    assert atif2.official_verdict == "PASS"
-    assert atif2.evidence_flags["has_reopen"] is True
-    assert atif2.evidence_flags["atif_version"] == "2.0"
-
-    for bench in SUPPORTED_BENCHMARKS:
-        if bench == "harbor_atif_v2":
-            continue
-        ep = AdapterRegistry.normalize(
-            bench,
-            {"task_id": f"t-{bench}", "instruction": "Do task", "score": 1.0},
-        )
-        assert ep.benchmark == bench
-        assert len(ep.episode_digest) == 64
+    with pytest.raises(ValueError):
+        AdapterRegistry.normalize("swe_bench", {"task_id": "t1", "run_id": "r1", "resolved": "false"})

@@ -1,40 +1,55 @@
 #!/usr/bin/env python3
 """Galactic-scale verification primitives for OpenAdapt Commons.
 
-Provides five production building blocks with zero required third-party
+Provides five hardened production building blocks with zero required third-party
 dependencies beyond Python stdlib (and optional Ed25519 via cryptography):
 
-1. TiledMerkleLog: immutable static-tile transparency log (Trillian/Tessera
-   layout, height 8 / 256 leaves per tile) with O(log N) inclusion proofs,
-   consistency checks, Ed25519 signed checkpoints, and sharded benchmark roots.
-2. DawidSkeneAdjudicator: online per-judge confusion matrices, log-odds vote
-   weighting, silent shadow-downweighting on failed hidden controls, SPRT early
-   stopping, and zero-weight enforcement for anonymous unverified_public votes.
-3. ActiveTestingEstimator: Horvitz-Thompson / Active Testing estimator with
-   95% Wilson intervals separating discovery from unbiased PASS and FAIL rates.
-4. EvidenceStore: zero-copy reference manifests, per-source license gates,
-   content-addressed R2/S3 keys, and strict Model C tenant isolation (never
+1. TiledMerkleLog: immutable static-tile transparency log (tile height 8 / 256
+   leaves per full tile, partial tiles suffixed .p/{width}.bin), RFC 6962-style
+   inclusion and consistency proofs, strict checkpoint verification (no default
+   secret, no algorithm downgrade), and sharded benchmark super-roots.
+2. CalibratedBayesAdjudicator (alias DawidSkeneAdjudicator): control-calibrated
+   log-odds adjudicator with per-episode judge deduplication, strict trust_tier
+   allowlist, canonical verdict normalization, and non-punitive abstention.
+3. ActiveTestingEstimator: self-normalized Hajek estimator with linearization
+   variance and 95% CIs requiring observations in both PASS and FAIL strata
+   before emitting a net verified score.
+4. EvidenceStore: zero-copy reference manifests, default-restricted licenses,
+   strict regex-validated R2/S3 CAS keys, and Model C tenant isolation (never
    deduplicating blobs across tenants).
-5. AdapterRegistry: canonical commons.episode/1.0 normalizer for OSWorld,
-   Harbor/ATIF v1 & v2 JSONL, SWE-bench, WebArena, WorkArena, AppWorld,
-   AndroidWorld, GAIA, and TAU-bench.
+5. AdapterRegistry: canonical commons.episode/1.0 normalizer for 9+ benchmarks
+   and Harbor/ATIF v1 & v2 JSONL with strict score/boolean/license parsing.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 
 LEAF_PREFIX = b"\x00"
 NODE_PREFIX = b"\x01"
 DEFAULT_TILE_HEIGHT = 8  # 256 leaves per static CDN tile
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TENANT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
+EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
+
+TRUSTED_TIERS = frozenset({"verified_account", "expert_auditor", "maintainer"})
+VERDICT_MAP = {
+    "valid": "valid",
+    "right": "valid",
+    "false_pass": "false_pass",
+    "wrong": "false_pass",
+    "cant_tell": "cant_tell",
+}
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -58,8 +73,19 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _mth(leaves: list[bytes]) -> bytes:
+    """RFC 6962 Merkle Tree Hash over a non-empty slice of leaf hashes."""
+    n = len(leaves)
+    if n == 0:
+        return hashlib.sha256(b"").digest()
+    if n == 1:
+        return leaves[0]
+    k = 1 << ((n - 1).bit_length() - 1)
+    return _node_hash(_mth(leaves[:k]), _mth(leaves[k:]))
+
+
 # ---------------------------------------------------------------------------
-# 1. Tiled Static Merkle Transparency Log (Trillian / Tessera layout)
+# 1. Tiled Static Merkle Transparency Log (RFC 6962 / C2SP tlog-tiles)
 # ---------------------------------------------------------------------------
 
 
@@ -75,7 +101,8 @@ class SignedCheckpoint:
 
     def body_bytes(self) -> bytes:
         return (
-            f"{self.origin}\n{self.tree_size}\n{self.root_hash}\n{self.timestamp_utc}\n"
+            f"{self.origin}\n{self.tree_size}\n{self.root_hash}\n"
+            f"{self.timestamp_utc}\n{self.algorithm}\n{self.key_id}\n"
         ).encode("utf-8")
 
 
@@ -86,6 +113,15 @@ class InclusionProof:
     leaf_hash: str
     audit_path: tuple[str, ...]
     root_hash: str
+
+
+@dataclass(frozen=True)
+class ConsistencyProof:
+    old_size: int
+    new_size: int
+    old_root: str
+    new_root: str
+    path: tuple[str, ...]
 
 
 class TiledMerkleLog:
@@ -100,13 +136,15 @@ class TiledMerkleLog:
     ) -> None:
         if tile_height < 1 or tile_height > 16:
             raise ValueError("tile_height must be between 1 and 16")
+        if hmac_secret is not None and len(hmac_secret) < 16:
+            raise ValueError("hmac_secret must be at least 16 bytes")
         self.origin = origin
         self.tile_height = tile_height
         self.tile_width = 1 << tile_height
         self._leaves: list[bytes] = []
         self._levels: list[list[bytes]] = []
         self._dirty = True
-        self._hmac_secret = hmac_secret or b"openadapt-commons-dev-checkpoint-key"
+        self._hmac_secret = hmac_secret
         self._ed25519_key = ed25519_private_key
 
     @property
@@ -172,10 +210,18 @@ class TiledMerkleLog:
         )
 
     @staticmethod
-    def verify_inclusion(proof: InclusionProof) -> bool:
+    def verify_inclusion(proof: InclusionProof, trusted_root: str | None = None) -> bool:
+        expected_root = trusted_root if trusted_root is not None else proof.root_hash
+        if not SHA256_RE.match(expected_root) or not SHA256_RE.match(proof.leaf_hash):
+            return False
         if proof.leaf_index < 0 or proof.leaf_index >= proof.tree_size:
             return False
-        cur = bytes.fromhex(proof.leaf_hash)
+        try:
+            cur = bytes.fromhex(proof.leaf_hash)
+        except ValueError:
+            return False
+        if len(cur) != 32:
+            return False
         idx = proof.leaf_index
         level_size = proof.tree_size
         path_iter = iter(proof.audit_path)
@@ -183,24 +229,96 @@ class TiledMerkleLog:
             sibling = idx ^ 1
             if sibling < level_size:
                 try:
-                    sib_bytes = bytes.fromhex(next(path_iter))
+                    sib_hex = next(path_iter)
                 except StopIteration:
                     return False
-                if idx % 2 == 0:
-                    cur = _node_hash(cur, sib_bytes)
-                else:
-                    cur = _node_hash(sib_bytes, cur)
+                if not SHA256_RE.match(sib_hex):
+                    return False
+                sib_bytes = bytes.fromhex(sib_hex)
+                cur = _node_hash(cur, sib_bytes) if idx % 2 == 0 else _node_hash(sib_bytes, cur)
             idx //= 2
             level_size = (level_size + 1) // 2
-        # Ensure no unused audit path elements remain
         try:
             next(path_iter)
             return False
         except StopIteration:
-            return cur.hex() == proof.root_hash
+            return cur.hex() == expected_root
+
+    def consistency_proof(self, old_size: int) -> ConsistencyProof:
+        """RFC 6962 consistency proof showing the current tree extends old_size."""
+        n = len(self._leaves)
+        if old_size < 0 or old_size > n:
+            raise ValueError(f"old_size {old_size} out of range for size {n}")
+        old_root = _mth(self._leaves[:old_size]).hex()
+        new_root = _mth(self._leaves[:n]).hex()
+        if old_size == 0 or old_size == n:
+            return ConsistencyProof(old_size, n, old_root, new_root, ())
+
+        def _subproof(m: int, leaves: list[bytes], b: bool) -> list[bytes]:
+            size = len(leaves)
+            if m == size:
+                return [] if b else [_mth(leaves)]
+            k = 1 << ((size - 1).bit_length() - 1)
+            if m <= k:
+                return _subproof(m, leaves[:k], b) + [_mth(leaves[k:])]
+            return _subproof(m - k, leaves[k:], False) + [_mth(leaves[:k])]
+
+        nodes = _subproof(old_size, self._leaves[:n], True)
+        return ConsistencyProof(
+            old_size=old_size,
+            new_size=n,
+            old_root=old_root,
+            new_root=new_root,
+            path=tuple(h.hex() for h in nodes),
+        )
+
+    @staticmethod
+    def verify_consistency(proof: ConsistencyProof) -> bool:
+        """Verify an RFC 6962 consistency proof between old_root and new_root."""
+        if proof.old_size < 0 or proof.old_size > proof.new_size:
+            return False
+        if not SHA256_RE.match(proof.old_root) or not SHA256_RE.match(proof.new_root):
+            return False
+        if proof.old_size == 0:
+            return len(proof.path) == 0
+        if proof.old_size == proof.new_size:
+            return len(proof.path) == 0 and proof.old_root == proof.new_root
+        if not proof.path:
+            return False
+        for h in proof.path:
+            if not SHA256_RE.match(h):
+                return False
+
+        nodes = [bytes.fromhex(h) for h in proof.path]
+        fn = proof.old_size - 1
+        sn = proof.new_size - 1
+        if (proof.old_size & (proof.old_size - 1)) == 0:
+            nodes = [bytes.fromhex(proof.old_root)] + nodes
+
+        while fn & 1:
+            fn >>= 1
+            sn >>= 1
+
+        fr = nodes[0]
+        sr = nodes[0]
+        for c in nodes[1:]:
+            if sn == 0:
+                return False
+            if (fn & 1) or fn == sn:
+                fr = _node_hash(c, fr)
+                sr = _node_hash(c, sr)
+                while fn != 0 and (fn & 1) == 0:
+                    fn >>= 1
+                    sn >>= 1
+            else:
+                sr = _node_hash(sr, c)
+            fn >>= 1
+            sn >>= 1
+
+        return sn == 0 and fr.hex() == proof.old_root and sr.hex() == proof.new_root
 
     def export_static_tiles(self, out_dir: Path) -> dict[str, int]:
-        """Write immutable CDN-ready tile binaries: tiles/{level}/{index}.bin."""
+        """Write immutable full tiles to tiles/{level}/{index}.bin and partial tiles to .p/{width}.bin."""
         self._rebuild()
         tiles_written = 0
         bytes_written = 0
@@ -211,8 +329,14 @@ class TiledMerkleLog:
             level_dir.mkdir(parents=True, exist_ok=True)
             for start in range(0, len(nodes), self.tile_width):
                 tile_idx = start // self.tile_width
-                chunk = b"".join(nodes[start : start + self.tile_width])
-                tile_path = level_dir / f"{tile_idx}.bin"
+                chunk_nodes = nodes[start : start + self.tile_width]
+                chunk = b"".join(chunk_nodes)
+                if len(chunk_nodes) == self.tile_width:
+                    tile_path = level_dir / f"{tile_idx}.bin"
+                else:
+                    partial_dir = level_dir / f"{tile_idx}.p"
+                    partial_dir.mkdir(parents=True, exist_ok=True)
+                    tile_path = partial_dir / f"{len(chunk_nodes)}.bin"
                 tile_path.write_bytes(chunk)
                 tiles_written += 1
                 bytes_written += len(chunk)
@@ -221,39 +345,41 @@ class TiledMerkleLog:
     def checkpoint(self) -> SignedCheckpoint:
         root = self.root_hash()
         ts = _utc_now_iso()
-        body = f"{self.origin}\n{self.size}\n{root}\n{ts}\n".encode("utf-8")
         if self._ed25519_key is not None:
-            sig = self._ed25519_key.sign(body).hex()
             pub_raw = self._ed25519_key.public_key().public_bytes_raw()
-            return SignedCheckpoint(
-                origin=self.origin,
-                tree_size=self.size,
-                root_hash=root,
-                timestamp_utc=ts,
-                key_id=sha256_hex(pub_raw)[:16],
-                signature_hex=sig,
-                algorithm="ed25519",
-            )
-        sig = hmac.new(self._hmac_secret, body, hashlib.sha256).hexdigest()
-        return SignedCheckpoint(
-            origin=self.origin,
-            tree_size=self.size,
-            root_hash=root,
-            timestamp_utc=ts,
-            key_id=sha256_hex(self._hmac_secret)[:16],
-            signature_hex=sig,
-            algorithm="hmac-sha256",
-        )
+            key_id = sha256_hex(pub_raw)[:16]
+            cp = SignedCheckpoint(self.origin, self.size, root, ts, key_id, "", "ed25519")
+            sig = self._ed25519_key.sign(cp.body_bytes()).hex()
+            return SignedCheckpoint(self.origin, self.size, root, ts, key_id, sig, "ed25519")
+        if self._hmac_secret is not None:
+            key_id = sha256_hex(self._hmac_secret)[:16]
+            cp = SignedCheckpoint(self.origin, self.size, root, ts, key_id, "", "hmac-sha256")
+            sig = hmac.new(self._hmac_secret, cp.body_bytes(), hashlib.sha256).hexdigest()
+            return SignedCheckpoint(self.origin, self.size, root, ts, key_id, sig, "hmac-sha256")
+        return SignedCheckpoint(self.origin, self.size, root, ts, "unsigned", "", "unsigned")
 
     def verify_checkpoint(self, cp: SignedCheckpoint) -> bool:
+        if cp.origin != self.origin or not SHA256_RE.match(cp.root_hash):
+            return False
         body = cp.body_bytes()
-        if cp.algorithm == "ed25519" and self._ed25519_key is not None:
+        # Pin algorithm strictly: never allow HMAC downgrade when Ed25519 is configured.
+        if self._ed25519_key is not None:
+            if cp.algorithm != "ed25519":
+                return False
+            expected_kid = sha256_hex(self._ed25519_key.public_key().public_bytes_raw())[:16]
+            if cp.key_id != expected_kid:
+                return False
             try:
                 self._ed25519_key.public_key().verify(bytes.fromhex(cp.signature_hex), body)
                 return True
             except Exception:
                 return False
-        if cp.algorithm == "hmac-sha256":
+        if self._hmac_secret is not None:
+            if cp.algorithm != "hmac-sha256":
+                return False
+            expected_kid = sha256_hex(self._hmac_secret)[:16]
+            if cp.key_id != expected_kid:
+                return False
             expected = hmac.new(self._hmac_secret, body, hashlib.sha256).hexdigest()
             return hmac.compare_digest(expected, cp.signature_hex)
         return False
@@ -269,7 +395,7 @@ def compute_super_root(shard_roots: dict[str, str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 2. Online Dawid-Skene + SPRT Adjudicator with Silent Shadow-Downweighting
+# 2. Control-Calibrated Bayesian Adjudicator (Hardened Anti-Gaming)
 # ---------------------------------------------------------------------------
 
 
@@ -277,7 +403,7 @@ def compute_super_root(shard_roots: dict[str, str]) -> str:
 class JudgeSkill:
     judge_id: str
     trust_tier: str = "unverified_public"
-    tp_false_pass: float = 2.0  # Beta(2, 1) smoothed prior on catching false passes
+    tp_false_pass: float = 2.0
     fn_false_pass: float = 1.0
     tn_valid: float = 2.0
     fp_valid: float = 1.0
@@ -296,8 +422,8 @@ class JudgeSkill:
 
     @property
     def effective_weight(self) -> float:
-        # Anonymous unverified_public accounts carry zero weight in official scores
-        if self.trust_tier == "unverified_public":
+        # Strict allowlist: anything outside TRUSTED_TIERS carries zero weight.
+        if self.trust_tier not in TRUSTED_TIERS:
             return 0.0
         return max(0.0, min(1.0, self.shadow_weight))
 
@@ -306,14 +432,22 @@ class JudgeSkill:
 class AdjudicationResult:
     episode_id: str
     posterior_false_pass: float
-    decision: str  # "false_pass", "valid", "needs_more_votes"
+    decision: str
     stopped_early: bool
     weighted_votes: int
     ignored_unverified_votes: int
+    duplicate_votes_ignored: int = 0
 
 
-class DawidSkeneAdjudicator:
-    """Skill-weighted online adjudicator with SPRT early stopping and anti-gaming."""
+def normalize_verdict(raw: str) -> str:
+    key = str(raw).strip().lower()
+    if key not in VERDICT_MAP:
+        raise ValueError(f"Unknown verdict label: {raw!r}")
+    return VERDICT_MAP[key]
+
+
+class CalibratedBayesAdjudicator:
+    """Control-calibrated log-odds adjudicator with deduplication and allowlist trust."""
 
     def __init__(
         self,
@@ -326,15 +460,15 @@ class DawidSkeneAdjudicator:
         self.lower_stop = lower_stop
         self.judges: dict[str, JudgeSkill] = {}
 
-    def get_or_create_judge(
-        self, judge_id: str, trust_tier: str = "unverified_public"
-    ) -> JudgeSkill:
+    def register_judge(self, judge_id: str, trust_tier: str) -> JudgeSkill:
+        """Server-side trust registration (votes cannot self-upgrade trust_tier)."""
+        tier = trust_tier if trust_tier in TRUSTED_TIERS else "unverified_public"
         skill = self.judges.get(judge_id)
         if skill is None:
-            skill = JudgeSkill(judge_id=judge_id, trust_tier=trust_tier)
+            skill = JudgeSkill(judge_id=judge_id, trust_tier=tier)
             self.judges[judge_id] = skill
-        elif trust_tier != "unverified_public" and skill.trust_tier == "unverified_public":
-            skill.trust_tier = trust_tier
+        else:
+            skill.trust_tier = tier
         return skill
 
     def record_control_outcome(
@@ -344,26 +478,31 @@ class DawidSkeneAdjudicator:
         true_verdict: str,
         trust_tier: str = "verified_account",
     ) -> JudgeSkill:
-        """Update confusion counts on a hidden gold control; silently downweight failures."""
-        skill = self.get_or_create_judge(judge_id, trust_tier=trust_tier)
+        obs = normalize_verdict(observed_verdict)
+        truth = normalize_verdict(true_verdict)
+        if truth not in ("valid", "false_pass"):
+            raise ValueError("Gold control true_verdict must be 'valid' or 'false_pass'")
+        skill = self.register_judge(judge_id, trust_tier=trust_tier)
         skill.controls_seen += 1
-        correct = observed_verdict == true_verdict
-        if correct:
+
+        # Honest abstention is tracked separately and never slashed like a wrong answer.
+        if obs == "cant_tell":
+            skill.cant_tell_count += 1
+            return skill
+
+        if obs == truth:
             skill.controls_correct += 1
             skill.shadow_weight = min(1.0, skill.shadow_weight * 1.10 + 0.05)
         else:
-            # Silent shadow-downweighting: never reveal control failure to bad actors
             skill.shadow_weight *= 0.35
 
-        if observed_verdict == "cant_tell":
-            skill.cant_tell_count += 1
-        elif true_verdict == "false_pass":
-            if observed_verdict == "false_pass":
+        if truth == "false_pass":
+            if obs == "false_pass":
                 skill.tp_false_pass += 1.0
             else:
                 skill.fn_false_pass += 1.0
-        elif true_verdict == "valid":
-            if observed_verdict == "valid":
+        else:
+            if obs == "valid":
                 skill.tn_valid += 1.0
             else:
                 skill.fp_valid += 1.0
@@ -372,16 +511,25 @@ class DawidSkeneAdjudicator:
     def adjudicate(
         self, episode_id: str, votes: list[dict[str, Any]]
     ) -> AdjudicationResult:
-        """Compute log-odds posterior and check SPRT early stopping thresholds."""
         log_odds = math.log(self.prior_false_pass / (1.0 - self.prior_false_pass))
         weighted_votes = 0
         ignored_unverified = 0
+        duplicate_votes = 0
+        seen_judges: set[str] = set()
 
         for vote in votes:
             jid = str(vote["judge_id"])
-            verdict = str(vote["verdict"])
-            tier = str(vote.get("trust_tier", "unverified_public"))
-            skill = self.get_or_create_judge(jid, trust_tier=tier)
+            if jid in seen_judges:
+                duplicate_votes += 1
+                continue
+            seen_judges.add(jid)
+
+            verdict = normalize_verdict(vote["verdict"])
+            skill = self.judges.get(jid)
+            if skill is None:
+                # Unregistered voters cannot self-assert a trusted tier.
+                ignored_unverified += 1
+                continue
             w = skill.effective_weight
             if w <= 0.0:
                 ignored_unverified += 1
@@ -391,25 +539,17 @@ class DawidSkeneAdjudicator:
 
             sens = min(0.98, max(0.02, skill.sensitivity))
             spec = min(0.98, max(0.02, skill.specificity))
-            if verdict == "false_pass":
-                lr = sens / (1.0 - spec)
-            elif verdict == "valid":
-                lr = (1.0 - sens) / spec
-            else:
-                continue
+            lr = (sens / (1.0 - spec)) if verdict == "false_pass" else ((1.0 - sens) / spec)
             log_odds += w * math.log(lr)
             weighted_votes += 1
 
         posterior = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, log_odds))))
         if posterior >= self.upper_stop:
-            decision = "false_pass"
-            stopped = True
+            decision, stopped = "false_pass", True
         elif posterior <= self.lower_stop:
-            decision = "valid"
-            stopped = True
+            decision, stopped = "valid", True
         else:
-            decision = "needs_more_votes"
-            stopped = False
+            decision, stopped = "needs_more_votes", False
 
         return AdjudicationResult(
             episode_id=episode_id,
@@ -418,76 +558,62 @@ class DawidSkeneAdjudicator:
             stopped_early=stopped,
             weighted_votes=weighted_votes,
             ignored_unverified_votes=ignored_unverified,
+            duplicate_votes_ignored=duplicate_votes,
         )
 
 
+DawidSkeneAdjudicator = CalibratedBayesAdjudicator
+
+
 # ---------------------------------------------------------------------------
-# 3. Active Testing Estimator (Unbiased PASS & FAIL Population Rates)
+# 3. Active Testing Estimator (Hajek Ratio + Linearization Variance)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class StratumEstimate:
-    stratum: str  # "PASS" or "FAIL"
+    stratum: str
     n_audited: int
     weighted_error_rate: float
     ci_low: float
     ci_high: float
-    effective_sample_size: float
-
-
-def wilson_interval(k: float, n: float, z: float = 1.959964) -> tuple[float, float]:
-    """95% Wilson score interval for proportion k/n (handles fractional n_eff)."""
-    if n <= 0:
-        return (0.0, 1.0)
-    p = max(0.0, min(1.0, k / n))
-    denom = 1.0 + (z * z) / n
-    center = (p + (z * z) / (2.0 * n)) / denom
-    half = (z / denom) * math.sqrt((p * (1.0 - p)) / n + (z * z) / (4.0 * n * n))
-    return (round(max(0.0, center - half), 6), round(min(1.0, center + half), 6))
+    std_error: float
 
 
 class ActiveTestingEstimator:
-    """Horvitz-Thompson weighted estimator separating discovery from measurement."""
+    """Self-normalized Hajek estimator with linearization variance and strict guards."""
 
     @staticmethod
     def estimate_stratum(
         stratum: str, observations: list[dict[str, Any]]
     ) -> StratumEstimate:
-        """Each observation: {'is_error': bool, 'inclusion_probability': float}."""
         if not observations:
-            return StratumEstimate(
-                stratum=stratum,
-                n_audited=0,
-                weighted_error_rate=0.0,
-                ci_low=0.0,
-                ci_high=1.0,
-                effective_sample_size=0.0,
-            )
+            return StratumEstimate(stratum, 0, 0.0, 0.0, 1.0, 0.0)
         weights: list[float] = []
-        weighted_errors = 0.0
+        ys: list[float] = []
         for obs in observations:
+            is_err = obs.get("is_error")
+            if not isinstance(is_err, bool):
+                raise ValueError("is_error must be a boolean")
             pi = float(obs["inclusion_probability"])
-            if pi <= 0.0 or pi > 1.0:
-                raise ValueError(f"inclusion_probability must be in (0, 1], got {pi}")
-            w = 1.0 / pi
-            weights.append(w)
-            if obs["is_error"]:
-                weighted_errors += w
+            if not math.isfinite(pi) or pi <= 0.0 or pi > 1.0:
+                raise ValueError(f"inclusion_probability must be finite in (0, 1], got {pi}")
+            weights.append(1.0 / pi)
+            ys.append(1.0 if is_err else 0.0)
 
         w_sum = sum(weights)
-        w_sq_sum = sum(w * w for w in weights)
-        rate = weighted_errors / w_sum
-        # Kish effective sample size for weighted variance adjustment
-        n_eff = (w_sum * w_sum) / w_sq_sum if w_sq_sum > 0 else 0.0
-        ci_low, ci_high = wilson_interval(rate * n_eff, n_eff)
+        p_hat = sum(w * y for w, y in zip(weights, ys)) / w_sum
+        # Hajek linearization variance
+        var = sum((w * (y - p_hat)) ** 2 for w, y in zip(weights, ys)) / (w_sum * w_sum)
+        se = math.sqrt(max(0.0, var))
+        half = 1.959964 * se
         return StratumEstimate(
             stratum=stratum,
             n_audited=len(observations),
-            weighted_error_rate=round(rate, 6),
-            ci_low=ci_low,
-            ci_high=ci_high,
-            effective_sample_size=round(n_eff, 2),
+            weighted_error_rate=round(p_hat, 6),
+            ci_low=round(max(0.0, p_hat - half), 6),
+            ci_high=round(min(1.0, p_hat + half), 6),
+            std_error=round(se, 6),
         )
 
     @classmethod
@@ -497,24 +623,34 @@ class ActiveTestingEstimator:
         pass_observations: list[dict[str, Any]],
         fail_observations: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Compute net verified score when BOTH PASS and FAIL strata are audited."""
+        if not math.isfinite(claimed_pass_rate) or claimed_pass_rate < 0.0 or claimed_pass_rate > 1.0:
+            raise ValueError(f"claimed_pass_rate must be finite in [0, 1], got {claimed_pass_rate}")
         pass_est = cls.estimate_stratum("PASS", pass_observations)
         fail_est = cls.estimate_stratum("FAIL", fail_observations)
-        if fail_est.n_audited == 0:
+        if pass_est.n_audited == 0 or fail_est.n_audited == 0:
+            missing = "PASS" if pass_est.n_audited == 0 else "FAIL"
             return {
                 "claimed_pass_rate": round(claimed_pass_rate, 6),
                 "verified_net_score": None,
+                "verified_net_ci_95": None,
                 "pass_false_pass_rate": asdict(pass_est),
                 "fail_false_rejection_rate": asdict(fail_est),
-                "note": "FAIL stratum unaudited; report PASS false-pass floor only.",
+                "note": f"{missing} stratum unaudited; net verified score requires both PASS and FAIL audits.",
             }
         net = (
             claimed_pass_rate * (1.0 - pass_est.weighted_error_rate)
             + (1.0 - claimed_pass_rate) * fail_est.weighted_error_rate
         )
+        net_se = math.sqrt(
+            (claimed_pass_rate * pass_est.std_error) ** 2
+            + ((1.0 - claimed_pass_rate) * fail_est.std_error) ** 2
+        )
+        ci_low = round(max(0.0, net - 1.959964 * net_se), 6)
+        ci_high = round(min(1.0, net + 1.959964 * net_se), 6)
         return {
             "claimed_pass_rate": round(claimed_pass_rate, 6),
             "verified_net_score": round(max(0.0, min(1.0, net)), 6),
+            "verified_net_ci_95": [ci_low, ci_high],
             "pass_false_pass_rate": asdict(pass_est),
             "fail_false_rejection_rate": asdict(fail_est),
             "note": "Both PASS and FAIL strata audited via recorded inclusion probabilities.",
@@ -522,7 +658,7 @@ class ActiveTestingEstimator:
 
 
 # ---------------------------------------------------------------------------
-# 4. Zero-Copy Multi-Tenant EvidenceStore (Model C Strict Tenant Isolation)
+# 4. Zero-Copy Multi-Tenant EvidenceStore (Strict Model C Isolation)
 # ---------------------------------------------------------------------------
 
 
@@ -544,7 +680,7 @@ class EvidenceReference:
 
 
 class EvidenceStore:
-    """Zero-copy manifest + tenant-isolated content-addressed object key layout."""
+    """Zero-copy manifest + strict regex-validated tenant-isolated CAS keys."""
 
     def __init__(self) -> None:
         self._refs: dict[tuple[str | None, str], EvidenceReference] = {}
@@ -555,14 +691,16 @@ class EvidenceStore:
 
     @staticmethod
     def object_key(sha256: str, ext: str = "webp", tenant_id: str | None = None) -> str:
-        """Compute R2/S3 key. Private tenants NEVER share keys or dedup across tenants."""
         digest = sha256.lower()
-        clean_ext = ext.lstrip(".").lower() or "bin"
-        if tenant_id:
-            safe_tenant = "".join(c for c in tenant_id if c.isalnum() or c in "-_")
-            if not safe_tenant:
-                raise ValueError("Invalid tenant_id")
-            return f"tenants/{safe_tenant}/cas/sha256/{digest[:2]}/{digest[2:4]}/{digest}.{clean_ext}"
+        if not SHA256_RE.match(digest):
+            raise ValueError(f"Invalid sha256 digest: {sha256!r}")
+        clean_ext = ext.lstrip(".").lower()
+        if not EXT_RE.match(clean_ext):
+            raise ValueError(f"Invalid file extension: {ext!r}")
+        if tenant_id is not None:
+            if not TENANT_ID_RE.match(tenant_id):
+                raise ValueError(f"Invalid tenant_id (must match {TENANT_ID_RE.pattern}): {tenant_id!r}")
+            return f"tenants/{tenant_id}/cas/sha256/{digest[:2]}/{digest[2:4]}/{digest}.{clean_ext}"
         return f"public/cas/sha256/{digest[:2]}/{digest[2:4]}/{digest}.{clean_ext}"
 
     def register_reference(
@@ -572,11 +710,13 @@ class EvidenceStore:
         revision: str,
         archive_member: str,
         sha256: str,
-        license: str,
+        license: str = "restricted",
         ext: str = "webp",
         tenant_id: str | None = None,
         materialize: bool = False,
     ) -> EvidenceReference:
+        if tenant_id is not None and not TENANT_ID_RE.match(tenant_id):
+            raise ValueError(f"Invalid tenant_id: {tenant_id!r}")
         if materialize and tenant_id is None and not self.can_redistribute(license):
             raise PermissionError(
                 f"License '{license}' is reference-only and cannot be mirrored into public R2."
@@ -588,7 +728,7 @@ class EvidenceStore:
             archive_member=archive_member,
             sha256=sha256.lower(),
             license=license,
-            ext=ext,
+            ext=ext.lstrip(".").lower(),
             tenant_id=tenant_id,
             materialized_key=mat_key,
         )
@@ -631,8 +771,26 @@ class CanonicalEpisode:
         return asdict(self)
 
 
+def _parse_verdict(score: Any, resolved: Any = None) -> str | None:
+    if score is None and resolved is not None:
+        if not isinstance(resolved, bool):
+            raise ValueError(f"resolved must be a boolean, got {resolved!r}")
+        return "PASS" if resolved else "FAIL"
+    if score is None:
+        return None
+    if isinstance(score, bool):
+        return "PASS" if score else "FAIL"
+    try:
+        val = float(score)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric score: {score!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite score: {score!r}")
+    return "PASS" if val >= 1.0 else "FAIL"
+
+
 class AdapterRegistry:
-    """Normalizes 9+ benchmarks and Harbor/ATIF v1 & v2 into commons.episode/1.0."""
+    """Normalizes 9+ benchmarks and Harbor/ATIF v1 & v2 into canonical episode records."""
 
     @staticmethod
     def normalize(benchmark: str, raw: dict[str, Any]) -> CanonicalEpisode:
@@ -640,57 +798,50 @@ class AdapterRegistry:
         if key not in SUPPORTED_BENCHMARKS:
             raise ValueError(f"Unsupported benchmark adapter: {benchmark}")
 
+        task_id = str(raw.get("task_id") or raw.get("instance_id") or raw.get("trial_id") or raw.get("id") or "").strip()
+        if not task_id:
+            raise ValueError("Missing required task_id")
+        run_id = str(raw.get("session_id") or raw.get("run_id") or raw.get("trajectory_id") or "").strip()
+        if not run_id:
+            raise ValueError("Missing required run_id / session_id / trajectory_id")
+
+        instruction = str(raw.get("instruction") or raw.get("problem_statement") or raw.get("question") or raw.get("prompt") or "")
+        # Default unknown license strictly to "restricted" (never invent MIT).
+        license_id = str(raw.get("license") or "restricted")
+
         if key == "harbor_atif_v2":
-            task_id = str(raw.get("task_id") or raw.get("trial_id") or "unknown")
-            run_id = str(raw.get("session_id") or raw.get("run_id") or task_id)
-            instruction = str(raw.get("instruction") or raw.get("prompt") or "")
-            reward = raw.get("reward")
-            official = (
-                "PASS"
-                if (isinstance(reward, (int, float)) and reward >= 1.0)
-                else ("FAIL" if reward is not None else None)
-            )
+            official = _parse_verdict(raw.get("reward"))
             steps = raw.get("steps") or []
             flags = {
                 "has_reopen": bool(raw.get("final_state_bundle")),
-                "has_screenshots": any(
-                    isinstance(s, dict) and s.get("observation_image") for s in steps
-                ),
+                "has_screenshots": any(isinstance(s, dict) and s.get("observation_image") for s in steps),
                 "has_action_log": bool(steps),
-                "license": str(raw.get("license") or "MIT"),
+                "license": license_id,
                 "atif_version": "2.0",
             }
         else:
-            task_id = str(raw.get("task_id") or raw.get("instance_id") or raw.get("id") or "unknown")
-            run_id = str(raw.get("run_id") or raw.get("trajectory_id") or f"{key}:{task_id}")
-            instruction = str(raw.get("instruction") or raw.get("problem_statement") or raw.get("question") or "")
-            score = raw.get("score")
-            if score is None and "resolved" in raw:
-                score = 1.0 if raw["resolved"] else 0.0
-            official = (
-                "PASS"
-                if (isinstance(score, (int, float)) and score >= 1.0)
-                else ("FAIL" if score is not None else None)
-            )
+            official = _parse_verdict(raw.get("score"), raw.get("resolved"))
             flags = {
                 "has_reopen": bool(raw.get("reopen_evidence") or raw.get("final_state_bundle")),
                 "has_screenshots": bool(raw.get("screenshots") or raw.get("end_screenshot_sha256")),
                 "has_action_log": bool(raw.get("traj") or raw.get("actions") or raw.get("patch")),
-                "license": str(raw.get("license") or ("restricted" if key in ("appworld", "gaia") else "MIT")),
+                "license": license_id,
             }
 
-        core = {
-            "benchmark": key,
-            "task_id": task_id,
-            "run_id": run_id,
-            "instruction": instruction,
-        }
-        digest = sha256_hex(canonical_json_bytes(core))
         manifest = {
             "source": str(raw.get("source") or key),
             "revision": str(raw.get("revision") or "unpinned"),
             "archive_member": str(raw.get("archive_member") or ""),
         }
+        core = {
+            "benchmark": key,
+            "task_id": task_id,
+            "run_id": run_id,
+            "instruction": instruction,
+            "official_verdict": official,
+            "source_manifest": manifest,
+        }
+        digest = sha256_hex(canonical_json_bytes(core))
         return CanonicalEpisode(
             schema_version="commons.episode/1.0",
             benchmark=key,

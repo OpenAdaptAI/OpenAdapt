@@ -2,11 +2,12 @@
 """Grade-the-Grader CI rescan engine for benchmark maintainer repositories.
 
 Runs on every evaluator pull request to:
-1. Audit all benchmark evaluator definitions via commons_evaluator_audit.py.
-2. Compute a deterministic signed Merkle checkpoint over the audit report via
-   TiledMerkleLog in commons_scale_engine.py.
-3. Emit a crisp Markdown PR summary + JSON artifact showing newly flagged or
-   resolved evaluator coverage gaps before a benchmark change ships.
+1. Audit all benchmark evaluator definitions via commons_evaluator_audit.py
+   (failing fast on missing/empty directories or malformed JSON).
+2. Compute a Merkle checkpoint over the audit report via TiledMerkleLog
+   (explicitly labeled 'unsigned' unless an Ed25519 or HMAC key is supplied).
+3. Diff (domain, task_id, gap_code) tuples against a required baseline when
+   --fail-on-new is set, and emit a safely escaped Markdown PR summary.
 """
 
 from __future__ import annotations
@@ -26,35 +27,56 @@ from commons_evaluator_audit import load_evaluator_dir, rank_evaluators
 from commons_scale_engine import TiledMerkleLog
 
 
+def _escape_md_cell(value: Any) -> str:
+    """Escape Markdown table characters and strip newlines/@mentions to block injection."""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    text = text.replace("|", "\\|").replace("`", "'").replace("@", "(at)")
+    return text.strip()
+
+
 def run_ci_rescan(
     eval_dir: Path,
     *,
     baseline_json: Path | None = None,
     origin: str = "openadapt.ai/commons/ci-rescan/v1",
     tile_out_dir: Path | None = None,
+    ed25519_private_key: Any | None = None,
+    hmac_secret: bytes | None = None,
 ) -> dict[str, Any]:
-    """Audit eval_dir, diff against optional baseline, and emit signed Merkle checkpoint."""
+    """Audit eval_dir, diff (domain, task_id, gap_code) tuples, and emit checkpoint."""
     tasks = load_evaluator_dir(eval_dir)
     ranked = rank_evaluators(tasks)
     flagged = [r for r in ranked if r.risk_score > 0]
 
-    log = TiledMerkleLog(origin=origin)
+    log = TiledMerkleLog(
+        origin=origin,
+        ed25519_private_key=ed25519_private_key,
+        hmac_secret=hmac_secret,
+    )
     for rep in ranked:
         log.append(rep.to_dict())
     cp = log.checkpoint()
 
     tile_stats = log.export_static_tiles(tile_out_dir) if tile_out_dir else None
 
-    baseline_ids: set[str] = set()
-    if baseline_json and baseline_json.exists():
+    current_tuples = {
+        (r.domain, r.task_id, gap) for r in flagged for gap in r.gap_codes
+    }
+    newly_flagged: list[str] = []
+    resolved: list[str] = []
+    if baseline_json is not None:
+        if not baseline_json.exists():
+            raise FileNotFoundError(f"Baseline JSON does not exist: {baseline_json}")
         raw_base = json.loads(baseline_json.read_text(encoding="utf-8"))
+        base_tuples: set[tuple[str, str, str]] = set()
         for item in raw_base.get("flagged_evaluators", []):
             if isinstance(item, dict) and item.get("task_id"):
-                baseline_ids.add(str(item["task_id"]))
-
-    current_ids = {r.task_id for r in flagged}
-    newly_flagged = sorted(current_ids - baseline_ids) if baseline_json else []
-    resolved = sorted(baseline_ids - current_ids) if baseline_json else []
+                dom = str(item.get("domain") or "unknown")
+                tid = str(item["task_id"])
+                for gap in item.get("gap_codes") or []:
+                    base_tuples.add((dom, tid, str(gap)))
+        newly_flagged = sorted(f"{d}/{t}:{g}" for d, t, g in (current_tuples - base_tuples))
+        resolved = sorted(f"{d}/{t}:{g}" for d, t, g in (base_tuples - current_tuples))
 
     return {
         "schema_version": "commons.ci_rescan/1.0",
@@ -69,19 +91,22 @@ def run_ci_rescan(
 
 
 def render_markdown_summary(report: dict[str, Any]) -> str:
-    """Format a concise, plain-English GitHub PR comment."""
+    """Format a concise, escaped plain-English GitHub PR comment."""
     cp = report["checkpoint"]
+    root_label = "Signed Merkle root" if cp["algorithm"] != "unsigned" else "Unsigned Merkle root"
     lines = [
         "## OpenAdapt Commons: Grade-the-Grader CI Rescan",
         "",
         f"- **Evaluators audited:** `{report['tasks_audited']}`",
         f"- **Evaluators with structural coverage gaps:** `{report['flagged_count']}`",
-        f"- **Signed Merkle root:** `{cp['root_hash'][:16]}...` (tree size `{cp['tree_size']}`, `{cp['algorithm']}`)",
+        f"- **{root_label}:** `{cp['root_hash'][:16]}...` (tree size `{cp['tree_size']}`, `{cp['algorithm']}`)",
     ]
     if report["newly_flagged"]:
-        lines.append(f"- **Newly flagged in this PR:** {', '.join(f'`{t}`' for t in report['newly_flagged'])}")
+        items = ", ".join(f"`{_escape_md_cell(t)}`" for t in report["newly_flagged"])
+        lines.append(f"- **Newly flagged in this PR:** {items}")
     if report["resolved"]:
-        lines.append(f"- **Resolved in this PR:** {', '.join(f'`{t}`' for t in report['resolved'])}")
+        items = ", ".join(f"`{_escape_md_cell(t)}`" for t in report["resolved"])
+        lines.append(f"- **Resolved in this PR:** {items}")
 
     top = report["flagged_evaluators"][:10]
     if top:
@@ -93,17 +118,18 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
             ]
         )
         for i, item in enumerate(top, 1):
-            gaps = ", ".join(item["gap_codes"])
+            dom_task = _escape_md_cell(f"{item['domain']}/{item['task_id']}")
+            ev_fn = _escape_md_cell(item["evaluator_func"])
+            gaps = _escape_md_cell(", ".join(item["gap_codes"]))
             lines.append(
-                f"| {i} | `{item['domain']}/{item['task_id']}` | `{item['evaluator_func']}` | "
-                f"`{item['risk_score']:.2f}` | `{gaps}` |"
+                f"| {i} | `{dom_task}` | `{ev_fn}` | `{item['risk_score']:.2f}` | `{gaps}` |"
             )
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run Grade-the-Grader CI rescan with signed Merkle checkpoint."
+        description="Run Grade-the-Grader CI rescan with Merkle checkpoint."
     )
     parser.add_argument("--eval-dir", type=Path, required=True)
     parser.add_argument("--baseline-json", type=Path, default=None)
@@ -112,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tiles-dir", type=Path, default=None)
     parser.add_argument("--fail-on-new", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.fail_on_new and args.baseline_json is None:
+        raise SystemExit("--fail-on-new requires --baseline-json")
 
     report = run_ci_rescan(
         args.eval_dir,
