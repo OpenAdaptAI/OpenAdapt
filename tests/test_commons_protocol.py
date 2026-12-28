@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -188,14 +189,17 @@ def test_disagreement_opens_a_challenge_automatically_and_agreement_does_not():
 
     wrong = judge(ep, "wrong", judge_digest=HUMAN, judge_kind="human")
     opened = book.add(wrong)
-    # It disagrees with both earlier judgments.
-    assert len(opened) == len(book.challenges) == 2
+    # It disagrees with both earlier judgments. That is still one challenge.
+    assert len(opened) == len(book.challenges) == 1
     data = opened[0].to_dict()
-    assert data["schema_version"] == "commons.challenge/1.0"
+    assert data["schema_version"] == "commons.challenge/1.1"
     assert (data["status"], data["resolution"]) == ("open", None)
     assert data["disagreement_kind"] == "right_vs_wrong"
-    recorded = {data["judgment_a"]["verdict"], data["judgment_b"]["verdict"]}
-    assert recorded == {"right", "wrong"}
+    assert sorted(j["verdict"] for j in data["judgments"]) == [
+        "right",
+        "right",
+        "wrong",
+    ]
 
 
 def test_challenge_kinds_and_order_independent_digest():
@@ -207,11 +211,15 @@ def test_challenge_kinds_and_order_independent_digest():
     flipped = judge(ep, "wrong")
     assert cp.disagreement_kind(right, flipped) == "same_judge_changed_verdict"
     assert cp.disagreement_kind(right, judge(ep, score=0.9)) is None
-    assert cp.Challenge(right, wrong) == cp.Challenge(wrong, right)
+    assert cp.Challenge([right, wrong]) == cp.Challenge([wrong, right])
+    for pair in ((right, wrong), (right, unsure), (right, flipped)):
+        kind = cp.Challenge(list(pair)).disagreement_kind
+        assert kind == cp.disagreement_kind(*pair)
+    assert cp.Challenge([right, unsure, wrong]).disagreement_kind == "right_vs_wrong"
     with pytest.raises(cp.ProtocolError, match="agree"):
-        cp.Challenge(right, right)
+        cp.Challenge([right, right])
     with pytest.raises(cp.ProtocolError, match="different episodes"):
-        cp.Challenge(right, judge(episode(1), "wrong"))
+        cp.Challenge([right, judge(episode(1), "wrong")])
 
 
 def test_only_a_third_judge_with_a_decision_can_resolve_a_challenge():
@@ -456,3 +464,308 @@ def test_loaded_log_can_be_extended_only_with_its_key():
     with pytest.raises(cp.ProtocolError):
         log.append(broken)
     assert len(log) == 4
+
+
+# --- One challenge per episode ---------------------------------------------
+
+
+def test_ten_thousand_judges_make_one_challenge_at_a_fixed_cost(monkeypatch):
+    ep = episode()
+    votes = [
+        judge(ep, "wrong" if n % 3 else "right", judge_digest=f"{n:064x}")
+        for n in range(10_000)
+    ]
+    calls = {"digest": 0, "build": 0}
+    real_digest, real_build = cp.content_digest, cp.Challenge.__post_init__
+
+    def digest(value):
+        calls["digest"] += 1
+        return real_digest(value)
+
+    def build(self):
+        calls["build"] += 1
+        real_build(self)
+
+    monkeypatch.setattr(cp, "content_digest", digest)
+    monkeypatch.setattr(cp.Challenge, "__post_init__", build)
+    book = cp.JudgmentBook()
+    opened = [challenge for vote in votes for challenge in book.add(vote)]
+    (challenge,) = book.challenges.values()
+    assert opened == [challenge]
+    assert len(challenge.judgments) == 10_000
+    # Counted instead of timed. Building the challenge again per vote would be
+    # 10,000 builds, and one digest per pair would be 50 million.
+    assert calls["build"] == 1
+    assert calls["digest"] < 5 * len(votes)
+
+
+def test_challenge_id_is_stable_and_vote_order_does_not_change_the_digest():
+    ep = episode()
+    votes = [judge(ep), judge(ep, "wrong", judge_digest=JUDGE_V2)]
+    votes.append(judge(ep, "cant_tell", judge_digest=HUMAN, score=None))
+    (one,) = cp.JudgmentBook(votes).challenges.values()
+    (two,) = cp.JudgmentBook(reversed(votes)).challenges.values()
+    assert one == two and one.challenge_digest == two.challenge_digest
+    assert one.challenge_id == cp.Challenge(votes[:2]).challenge_id
+    assert one.challenge_digest != cp.Challenge(votes[:2]).challenge_digest
+
+
+def test_a_vote_against_the_ruling_reopens_the_challenge_and_agreement_does_not():
+    ep = episode()
+    book = cp.JudgmentBook([judge(ep), judge(ep, "wrong", judge_digest=JUDGE_V2)])
+    ((challenge_id, _),) = book.challenges.items()
+    ruling = judge(ep, judge_digest=HUMAN, judge_kind="human")
+    resolved = book.resolve(challenge_id, ruling)
+    assert book.add(ruling) == []
+    assert book.add(judge(ep, judge_digest="1" * 64)) == []
+    assert book.challenges[challenge_id] is resolved
+
+    (reopened,) = book.add(judge(ep, "wrong", judge_digest="2" * 64))
+    assert reopened.status == "open" and reopened.challenge_id == challenge_id
+    assert ruling in reopened.judgments and len(reopened.judgments) == 5
+    data = json.loads(json.dumps(reopened.to_dict()))
+    assert cp.Challenge.from_dict(data) == reopened
+
+
+# --- Episodes with no recorded end state -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "empty", [None, "", "  ", {}, [], {"screenshot": None}, {"files": [{}, ""]}]
+)
+def test_an_empty_end_state_is_never_cached(empty):
+    # The importer writes {"screenshot": None} for a Harbor run without images.
+    for cache in (cp.VerdictCache(), cp.VerdictCache(match_full_episode=True)):
+        first = episode(end_state=empty)
+        second = episode(end_state=empty, trajectory=[{"step_id": 9}])
+        cache.put(first, judge(first))
+        cache.put(second, judge(second, "wrong"))
+        assert len(cache) == 0
+        assert cache.get(first, JUDGE_V1) is cache.get(second, JUDGE_V1) is None
+
+    calls = []
+
+    def new_judge(ep):
+        calls.append(ep.episode_digest)
+        return judge(ep)
+
+    cp.recompute_judgments(
+        [first, second], new_judge, [], cache=cp.VerdictCache(), judge_digest=JUDGE_V1
+    )
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("real", [0, False, {"rows": 0}, "x"])
+def test_zero_and_false_are_real_end_states(real):
+    ep, cache = episode(end_state=real), cp.VerdictCache()
+    cache.put(ep, judge(ep))
+    assert cache.get(ep, JUDGE_V1) == judge(ep)
+
+
+# --- Second Opinion web export ---------------------------------------------
+
+
+def web_row(**changes) -> dict:
+    row = {
+        "case_id": "osworld-calc-01",
+        "q1": "yes",
+        "q2": "no",
+        "derived_verdict": "false_pass",
+        "verdict": "wrong",
+        "timestamp_utc": "2026-12-28T15:04:05.678Z",
+        "judge_id_hash": "c" * 64,
+        "trust_tier": "anonymous",
+        "episode_digest": episode().episode_digest,
+        "judge_digest": HUMAN,
+        "judge_kind": "human",
+        "schema": "commons.judgment/1.0",
+    }
+    return {**row, **changes}
+
+
+def test_web_export_row_becomes_a_canonical_judgment():
+    row = json.loads(json.dumps(web_row()))
+    judgment = cp.Judgment.from_web_export(row)
+    assert (judgment.verdict, judgment.judge_kind) == ("wrong", "human")
+    assert judgment.episode_digest == episode().episode_digest
+    assert judgment.judge_digest == HUMAN
+    assert judgment.timestamp_utc == "2026-12-28T15:04:05Z"
+    assert judgment.evidence == {
+        "source": "second_opinion_web",
+        "case_id": "osworld-calc-01",
+        "q1": "yes",
+        "q2": "no",
+        "derived_verdict": "false_pass",
+        "judge_id_hash": "c" * 64,
+        "trust_tier": "anonymous",
+        "web_timestamp_utc": "2026-12-28T15:04:05.678Z",
+    }
+    assert cp.Judgment.from_dict(judgment.to_dict()) == judgment
+    # The same row always gives the same record.
+    again = cp.Judgment.from_web_export(row)
+    assert again.judgment_digest == judgment.judgment_digest
+    book = cp.JudgmentBook([judge(episode())])
+    assert len(book.add(judgment)) == 1
+
+
+@pytest.mark.parametrize(
+    ("q1", "q2", "web", "verdict"),
+    [
+        ("yes", "yes", "valid", "right"),
+        ("no", "cant_tell", "false_pass", "wrong"),
+        ("yes", "cant_tell", "cant_tell", "cant_tell"),
+    ],
+)
+def test_web_answers_map_to_protocol_verdicts(q1, q2, web, verdict):
+    for stated in (web, verdict, None):
+        row = web_row(q1=q1, q2=q2, derived_verdict=web, verdict=stated)
+        assert cp.Judgment.from_web_export(row).verdict == verdict
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"derived_verdict": "valid"},
+        {"verdict": "right"},
+        {"verdict": ["wrong"]},
+        {"q1": "maybe"},
+        {"episode_digest": None},
+        {"judge_digest": "abc"},
+        {"timestamp_utc": None},
+        {"timestamp_utc": "yesterday"},
+        {"judge_kind": "robot"},
+        {"schema": "commons.judgment/9.0"},
+        {"signature": "0" * 128},
+    ],
+)
+def test_bad_web_rows_are_refused(change):
+    with pytest.raises(cp.ProtocolError):
+        cp.Judgment.from_web_export(web_row(**change))
+
+
+# --- SQLiteTransparencyLog -------------------------------------------------
+
+
+def votes(size: int, start: int = 0) -> list[cp.Judgment]:
+    return list(make_log(start + size).judgments[start:])
+
+
+def test_sqlite_log_matches_the_in_memory_log_at_every_size(tmp_path):
+    memory = cp.TransparencyLog(KEY)
+    path = tmp_path / "log.db"
+    for size, judgment in enumerate(votes(13), 1):
+        # Open the file again each time, so nothing is kept in memory.
+        with cp.SQLiteTransparencyLog(path, KEY) as log:
+            assert log.append(judgment) == memory.append(judgment)
+        with cp.SQLiteTransparencyLog(path, log_public_key=PUB) as log:
+            assert len(log) == size and log.head == memory.head
+            for index in range(size):
+                proof = log.prove_inclusion(index)
+                assert proof == memory.prove_inclusion(index)
+                cp.verify_inclusion(log.get(index + 1), proof, PUB)
+            log.verify()
+            assert b"".join(log.lines()) == memory.dumps()
+
+
+def test_sqlite_lookups_use_an_index_and_page_through_results(tmp_path):
+    ep = episode()
+    many = [judge(ep, judge_digest=f"{n:064x}") for n in range(1201)]
+    with cp.SQLiteTransparencyLog(tmp_path / "log.db", KEY) as log:
+        log.extend([*many, judge(episode(1), "wrong")])
+        assert list(log.for_episode(ep.episode_digest)) == many
+        assert list(log.for_judge(f"{7:064x}")) == [many[7]]
+        assert log.get(1202).verdict == "wrong"
+        for bad in (0, 1203):
+            with pytest.raises(cp.ProtocolError, match="No such"):
+                log.get(bad)
+        for column in ("seq", "episode_digest", "judge_digest"):
+            plan = log._db.execute(
+                f"EXPLAIN QUERY PLAN SELECT * FROM entries WHERE {column} = ?", ("a",)
+            ).fetchall()
+            assert "SEARCH" in plan[0][3], plan
+
+
+def test_sqlite_verify_tail_reads_only_what_is_new(tmp_path):
+    with cp.SQLiteTransparencyLog(tmp_path / "log.db", KEY) as log:
+        saved = log.extend(votes(100))
+        assert log.verify_tail(saved) == 0
+        log.extend(votes(5, start=100))
+        reads = []
+        log._db.set_trace_callback(reads.append)
+        assert log.verify_tail(saved) == 5
+        log._db.set_trace_callback(None)
+        assert len(reads) < 60  # 105 entries, but only the last 5 are replayed.
+        log._db.execute("UPDATE entries SET judgment = x'7b7d' WHERE seq = 103")
+        with pytest.raises(cp.ProtocolError):
+            log.verify_tail(saved)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE entries SET episode_digest = judge_digest WHERE seq = 3",
+        "UPDATE entries SET judgment = (SELECT judgment FROM entries WHERE seq = 2) WHERE seq = 3",
+        "UPDATE entries SET head = (SELECT head FROM entries WHERE seq = 2) WHERE seq = 3",
+        "DELETE FROM entries WHERE seq = 3",
+        "DELETE FROM entries WHERE seq = 1",
+        "UPDATE nodes SET hash = (SELECT hash FROM nodes WHERE level = 2) WHERE level = 0 AND idx = 1",
+        "DELETE FROM nodes WHERE level = 1 AND idx = 0",
+    ],
+)
+def test_sqlite_verify_detects_damage(tmp_path, damage):
+    with cp.SQLiteTransparencyLog(tmp_path / "log.db", KEY) as log:
+        log.extend(votes(6))
+        log.verify()
+        log._db.execute(damage)
+        with pytest.raises(cp.ProtocolError):
+            log.verify()
+
+
+def test_sqlite_removed_entries_show_against_a_saved_head(tmp_path):
+    with cp.SQLiteTransparencyLog(tmp_path / "log.db", KEY) as log:
+        saved = log.extend(votes(6))
+        log._db.execute("DELETE FROM entries WHERE seq > 4")
+        log.verify()  # A shorter log is valid by itself.
+        for check in (log.verify_tail, lambda h: log.verify(earlier_head=h)):
+            with pytest.raises(cp.ProtocolError, match="extend"):
+                check(saved)
+
+
+def test_sqlite_never_signs_on_top_of_damaged_nodes(tmp_path):
+    with cp.SQLiteTransparencyLog(tmp_path / "log.db", KEY) as log:
+        log.extend(votes(4))
+        log._db.execute(f"UPDATE nodes SET hash = '{'0' * 64}' WHERE level = 2")
+        with pytest.raises(cp.ProtocolError, match="Merkle nodes"):
+            log.append(judge(episode()))
+        assert len(log) == 4
+
+
+def test_sqlite_extend_is_all_or_nothing_and_checks_keys(tmp_path):
+    path = tmp_path / "log.db"
+    with pytest.raises(cp.ProtocolError):
+        cp.SQLiteTransparencyLog(path, log_public_key=PUB)
+    assert not path.exists()
+    with cp.SQLiteTransparencyLog(path, KEY) as log:
+        assert log.head is None and log.extend([]) is None
+        log.extend(votes(3))
+        broken = replace(judge(episode()).sign(OTHER_KEY), score=0.25)
+        with pytest.raises(cp.ProtocolError):
+            log.extend([judge(episode()), broken])
+        assert len(log) == 3
+        # Two writers on one file take turns and both extend the same chain.
+        with cp.SQLiteTransparencyLog(path, KEY) as other:
+            other.append(judge(episode(50)))
+            log.append(judge(episode(51)))
+        log.verify()
+        assert len(log) == 5
+    with cp.SQLiteTransparencyLog(path, log_public_key=PUB) as reader:
+        with pytest.raises(cp.ProtocolError, match="private key"):
+            reader.append(judge(episode()))
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader._db.execute("DELETE FROM entries")
+    for kwargs in ({"private_key": OTHER_KEY}, {"log_public_key": "0" * 64}, {}):
+        with pytest.raises(cp.ProtocolError):
+            cp.SQLiteTransparencyLog(path, **kwargs)
+    (tmp_path / "junk").write_bytes(b"not a database" * 100)
+    with pytest.raises(cp.ProtocolError, match="Cannot open"):
+        cp.SQLiteTransparencyLog(tmp_path / "junk", KEY)

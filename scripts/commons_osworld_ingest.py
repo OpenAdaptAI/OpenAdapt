@@ -2,14 +2,22 @@
 """Import OSWorld-Verified and Harbor trials into OpenAdapt Commons (Python 3.10+).
 
     python scripts/commons_osworld_ingest.py --zip-url URL --domains gimp chrome \
-        --only-pass --limit 10 --out-dir export
+        --only-pass --limit 10 --random-seed 7 --out-dir export
     python scripts/commons_osworld_ingest.py --local-dir jobs --out-dir export
 
 Read a ZIP by HTTP ranges or from disk, or scan an unpacked directory. The
 output is a new or empty directory with episodes.jsonl and judgments.jsonl
 in the format of scripts/commons_protocol.py. index.jsonl maps each trial
 to its episode and judgment digests and the raw files under artifacts/.
-Paths are relative to the export. Each digest is SHA-256, lowercase hex.
+Screenshots are stored once each as blobs/<sha256>.png (or .jpg, .webp, .gif),
+and an episode names them by that path and digest. Paths are relative to the
+export. Each digest is SHA-256, lowercase hex.
+
+--limit draws a stratified random sample. It takes one matching trial from each
+domain in turn, in an order fixed by --random-seed (default 0). The same seed
+with a higher limit gives the same trials and more. Domains come from the
+folder names, because reading them from every trace would mean downloading it.
+Without --limit, all matching trials are written in path order.
 
 OSWorld uses <model>/<domain>/<task>/{traj.jsonl,result.txt,step_*.png}.
 Harbor uses agent/trajectory.json (ATIF v1) and verifier/reward.txt,
@@ -24,13 +32,13 @@ as the Unix epoch with timestamp_source set to "unavailable".
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import io
 import json
 import math
 import operator
 import os
+import random
 import re
 import tempfile
 import time
@@ -39,14 +47,15 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.client import IncompleteRead
+from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from commons_protocol import Episode, Judgment, canonical_json, content_digest
+
 OSWORLD_DATASET = "xlangai/ubuntu_osworld_verified_trajs"
-EPISODE_SCHEMA = "commons.episode/1.0"
-JUDGMENT_SCHEMA = "commons.judgment/1.0"
 MAX_MEMBER = 64 * 1024 * 1024
 STEP = re.compile(r"step_(\d+)(?:_.*)?\.(?:png|jpe?g|webp)", re.I)
 
@@ -300,72 +309,59 @@ class _Source:
         return [path for _, path in sorted(self.images.get(folder, []))]
 
 
-def _canonical(record: Any) -> bytes:
-    return json.dumps(
-        record,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-
-
-def _artifact(out: Path, source: PurePosixPath, name: str, data: bytes) -> dict:
-    digest = hashlib.sha256(data).hexdigest()
-    relative = Path("artifacts", digest, name)
+def _store(out: Path, source: PurePosixPath, relative: Path, data: bytes) -> dict:
     dest = out / relative
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not dest.exists():
         dest.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
     return {"source": str(source), "path": relative.as_posix(), "sha256": digest}
+
+
+def _artifact(out: Path, source: PurePosixPath, name: str, data: bytes) -> dict:
+    digest = hashlib.sha256(data).hexdigest()
+    return _store(out, source, Path("artifacts", digest, name), data)
 
 
 def _screenshot(
     out: Path, artifacts: dict, label: str, path: PurePosixPath, data: bytes
 ) -> dict:
+    """Store the image once by digest. Return the reference for the episode."""
     suffix = path.suffix.lower()
-    artifacts[label] = _artifact(out, path, label + suffix, data)
+    blob = Path("blobs", hashlib.sha256(data).hexdigest() + suffix)
+    artifacts[label] = _store(out, path, blob, data)
     return {
         "media_type": "image/" + ("jpeg" if suffix == ".jpg" else suffix[1:]),
         "sha256": artifacts[label]["sha256"],
-        "base64": base64.b64encode(data).decode("ascii"),
+        "path": artifacts[label]["path"],
     }
-
-
-# Match commons_protocol.Episode.to_dict and Judgment.to_dict without
-# importing the signing library. The protocol rejects additional fields.
-def _digest(value: Any) -> str:
-    return hashlib.sha256(_canonical(value)).hexdigest()
 
 
 def _episode(
     meta: dict, steps: list[dict], start: dict | None, end: dict | None
-) -> dict:
+) -> Episode:
     instruction = meta["instruction"]
     if not isinstance(instruction, str) or not instruction.strip():
         instruction = (
             f"[Instruction unavailable for {meta['benchmark']} task {meta['task_id']}]"
         )
-    fields = {
-        "instruction": instruction,
-        "start_state": {
+    return Episode(
+        instruction=instruction,
+        start_state={
             "domain": meta["domain"],
             "task_id": meta["task_id"],
             "screenshot": start,
         },
-        "end_state": {"screenshot": end},
-        "environment_image": {"benchmark": meta["benchmark"], "image_digest": None},
-        "trajectory": steps,
-        "reopen_evidence": None,
-    }
-    identity = {"schema_version": EPISODE_SCHEMA}
-    identity.update({f"{key}_digest": _digest(value) for key, value in fields.items()})
-    return {**identity, **fields, "episode_digest": _digest(identity)}
+        end_state={"screenshot": end},
+        environment_image={"benchmark": meta["benchmark"], "image_digest": None},
+        trajectory=steps,
+        reopen_evidence=None,
+    )
 
 
 def _judgment(
     meta: dict, score: float, result_sha256: str, finished_at: str | None
-) -> tuple[dict, str]:
+) -> Judgment:
     # Identify the imported scoring rule. The evaluator code is not in the export.
     judge = {
         "source": "official_benchmark",
@@ -383,22 +379,19 @@ def _judgment(
         if finished.tzinfo is not None:
             timestamp = finished.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             origin = "result.json:finished_at"
-    body = {
-        "schema_version": JUDGMENT_SCHEMA,
-        "episode_digest": meta["episode_digest"],
-        "judge_digest": _digest(judge),
-        "judge_kind": "code",
-        "verdict": "right" if score >= judge["pass_threshold"] else "wrong",
-        "score": score,
-        "evidence": {
+    return Judgment(
+        episode_digest=meta["episode_digest"],
+        judge_digest=content_digest(judge),
+        judge_kind="code",
+        verdict="right" if score >= judge["pass_threshold"] else "wrong",
+        score=score,
+        evidence={
             **judge,
             "result_sha256": result_sha256,
             "timestamp_source": origin,
         },
-        "uncertainty": None,
-        "timestamp_utc": timestamp,
-    }
-    return {**body, "signature": None, "public_key_hex": None}, _digest(body)
+        timestamp_utc=timestamp,
+    )
 
 
 def _object(data: bytes, path: PurePosixPath) -> dict:
@@ -594,7 +587,7 @@ def _harbor(
 
 def _import_trial(
     src: _Source, trace: PurePosixPath, out: Path, domains: set[str], only_pass: bool
-) -> tuple[dict, dict | None, dict] | None:
+) -> tuple[Episode, Judgment | None, dict] | None:
     load = _osworld if trace.name == "traj.jsonl" else _harbor
     try:
         trial = load(src, trace, domains, only_pass)
@@ -619,7 +612,7 @@ def _import_trial(
     metadata.update(
         step_count=len(trial.steps),
         artifacts=artifacts,
-        episode_digest=episode["episode_digest"],
+        episode_digest=episode.episode_digest,
         judgment_digest=None,
     )
     judgment = None
@@ -627,10 +620,47 @@ def _import_trial(
         artifacts["result"] = _artifact(
             out, trial.result, trial.result.name, trial.raw_result
         )
-        judgment, metadata["judgment_digest"] = _judgment(
+        judgment = _judgment(
             metadata, trial.score, artifacts["result"]["sha256"], trial.finished_at
         )
+        metadata["judgment_digest"] = judgment.judgment_digest
     return episode, judgment, metadata
+
+
+def _path_domain(trace: PurePosixPath) -> str:
+    """The domain folder: <domain>/<trial>/traj.jsonl or .../agent/trajectory.json."""
+    trial = trace.parent
+    if trace.name != "traj.jsonl" and trial.name == "agent":
+        trial = trial.parent
+    return trial.parent.name
+
+
+def _stratified(
+    traces: Iterable[PurePosixPath], load: Callable[[PurePosixPath], Any], seed: int
+) -> Iterator[Any]:
+    """Yield one loaded trial per domain in turn. Skip those that load as None.
+
+    Each domain has its own random order, so adding a domain does not change
+    which trials another one gives.
+    """
+    groups: dict[str, list[PurePosixPath]] = {}
+    for trace in sorted(traces):
+        groups.setdefault(_path_domain(trace), []).append(trace)
+    # Shuffle the domains too, or a low limit would favor the start of the alphabet.
+    names = sorted(groups)
+    random.Random(seed).shuffle(names)
+    for name in names:
+        random.Random(f"{seed}/{name}").shuffle(groups[name])
+    pending = [
+        (item for item in map(load, groups[name]) if item is not None) for name in names
+    ]
+    while pending:
+        remaining = []
+        for source in pending:
+            if (item := next(source, None)) is not None:
+                yield item
+                remaining.append(source)
+        pending = remaining
 
 
 def ingest(
@@ -641,12 +671,18 @@ def ingest(
     domains: Iterable[str] = (),
     limit: int | None = None,
     only_pass: bool = False,
+    random_seed: int = 0,
 ) -> int:
-    """Write a complete export or leave the destination untouched. Return episode count."""
+    """Write a complete export or leave the destination untouched. Return episode count.
+
+    random_seed picks the sample when there is a limit. It has no other effect.
+    """
     if (zip_url is None) == (local_dir is None):
         raise ValueError("provide exactly one of zip_url and local_dir")
     if limit is not None and (type(limit) is not int or limit < 0):
         raise ValueError("limit must be a nonnegative integer")
+    if type(random_seed) is not int:
+        raise ValueError("random_seed must be an integer")
     out_dir = Path(out_dir)
     if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
         raise FileExistsError(f"output must be a new or empty directory: {out_dir}")
@@ -680,17 +716,20 @@ def ingest(
             (stage / "judgments.jsonl").open("wb") as judgments,
             (stage / "index.jsonl").open("wb") as index,
         ):
-            for trace in traces:
-                if count == limit:
-                    break
-                imported = _import_trial(src, trace, stage, wanted, only_pass)
-                if imported is None:
-                    continue
-                episode, judgment, metadata = imported
-                episodes.write(_canonical(episode) + b"\n")
+
+            def load(trace: PurePosixPath):
+                return _import_trial(src, trace, stage, wanted, only_pass)
+
+            trials = (
+                (item for item in map(load, traces) if item is not None)
+                if limit is None
+                else islice(_stratified(traces, load, random_seed), limit)
+            )
+            for episode, judgment, metadata in trials:
+                episodes.write(canonical_json(episode.to_dict()) + b"\n")
                 if judgment is not None:
-                    judgments.write(_canonical(judgment) + b"\n")
-                index.write(_canonical(metadata) + b"\n")
+                    judgments.write(canonical_json(judgment.to_dict()) + b"\n")
+                index.write(canonical_json(metadata) + b"\n")
                 count += 1
         stage.replace(out_dir)
     return count
@@ -709,7 +748,12 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="space- or comma-separated domain names",
     )
-    parser.add_argument("--limit", type=int, help="maximum episodes after filtering")
+    parser.add_argument(
+        "--limit", type=int, help="sample at most this many, spread across domains"
+    )
+    parser.add_argument(
+        "--random-seed", type=int, default=0, help="seed for --limit (default 0)"
+    )
     parser.add_argument(
         "--only-pass", action="store_true", help="keep only scores of at least 1"
     )

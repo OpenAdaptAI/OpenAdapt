@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
@@ -20,6 +19,7 @@ SCRIPTS = (
 )
 sys.path.insert(0, str(SCRIPTS))
 import commons_osworld_ingest as ingest  # noqa: E402
+import commons_protocol as protocol  # noqa: E402
 
 sys.path.pop(0)
 
@@ -120,6 +120,8 @@ def assert_protocol(episode, judgment, index):
     assert unsigned.pop("signature") is None
     assert unsigned.pop("public_key_hex") is None
     assert digest(unsigned) == index["judgment_digest"]
+    assert protocol.Episode.from_dict(episode).to_dict() == episode
+    assert protocol.Judgment.from_dict(judgment).to_dict() == judgment
 
 
 def evidence(out, artifact):
@@ -164,12 +166,16 @@ def test_numeric_sort_evidence_and_stable_ids(tmp_path):
     for label in ("start", "end"):
         image = episode[label + "_state"]["screenshot"]
         assert image["sha256"] == artifacts[label]["sha256"]
-        assert base64.b64decode(image["base64"]) == evidence(zip_out, artifacts[label])
+        assert image["path"] == f"blobs/{image['sha256']}.png"
+        assert image.keys() == {"media_type", "sha256", "path"}
+        assert evidence(zip_out, image) == evidence(zip_out, artifacts[label])
     assert evidence(zip_out, artifacts["start"]) == b"frame 1"
     assert evidence(zip_out, artifacts["end"]) == b"frame 13"
     assert evidence(zip_out, artifacts["trajectory"]) == files["traj.jsonl"]
     assert evidence(zip_out, artifacts["result"]) == files["result.txt"]
-    assert sorted(p.name for p in zip_out.rglob("*.png")) == ["end.png", "start.png"]
+    # One copy of each image, outside the JSONL.
+    blobs = {episode[s]["screenshot"]["path"] for s in ("start_state", "end_state")}
+    assert {str(p.relative_to(zip_out)) for p in zip_out.rglob("*.png")} == blobs
 
 
 def test_changing_verdict_preserves_episode_changing_evidence_does_not(tmp_path):
@@ -193,7 +199,7 @@ def test_changing_verdict_preserves_episode_changing_evidence_does_not(tmp_path)
     assert changed[1] != corrected[1]
 
 
-def test_cli_filters_before_limit_and_sorts_inputs(tmp_path, capsys):
+def test_cli_filters_before_limit(tmp_path, capsys):
     root, out = tmp_path / "input", tmp_path / "out"
     write_trial(root, osworld(), "chrome/z")
     write_trial(root, osworld(), "chrome/b")
@@ -217,7 +223,7 @@ def test_cli_filters_before_limit_and_sorts_inputs(tmp_path, capsys):
         == 0
     )
     assert "1 episode" in capsys.readouterr().out
-    assert [r["task_id"] for r in rows(out, "index")] == ["b"]
+    assert rows(out, "index")[0]["task_id"] in {"b", "z"}
     assert len(rows(out, "judgments")) == 1
 
 
@@ -675,3 +681,96 @@ def test_unusable_rewards_do_not_become_verdicts(tmp_path, reward):
     with pytest.raises(ValueError, match="reward.json"):
         ingest.ingest(out, local_dir=root)
     assert not out.exists()
+
+
+def many_domains(root):
+    for domain, size in (("calc", 40), ("chrome", 5), ("gimp", 5), ("vlc", 1)):
+        for n in range(size):
+            write_trial(root, osworld(b"1" if n % 2 else b"0"), f"{domain}/t{n:02}")
+    return root
+
+
+def sampled(root, out, **kwargs):
+    ingest.ingest(out, local_dir=root, **kwargs)
+    return [(r["domain"], r["task_id"]) for r in rows(out, "index")]
+
+
+def test_limit_draws_a_seeded_sample_from_every_domain(tmp_path):
+    root = many_domains(tmp_path / "input")
+    one = sampled(root, tmp_path / "one", limit=10, random_seed=1)
+    counts = {d: sum(x == d for x, _ in one) for d, _ in one}
+    assert counts == {"calc": 3, "chrome": 3, "gimp": 3, "vlc": 1}
+    assert one == sampled(root, tmp_path / "again", limit=10, random_seed=1)
+    assert one[:4] == sampled(root, tmp_path / "less", limit=4, random_seed=1)
+    archive = make_zip(root, tmp_path / "runs.zip")
+    ingest.ingest(tmp_path / "zip", zip_url=str(archive), limit=10, random_seed=1)
+    assert snapshot(tmp_path / "zip") == snapshot(tmp_path / "one")
+
+    others = [
+        sampled(root, tmp_path / f"seed{n}", limit=1, random_seed=n) for n in range(12)
+    ]
+    # A single draw must not always come from the first domain or the first task.
+    assert len({domain for ((domain, _),) in others}) > 1
+    assert len({task for ((_, task),) in others}) > 1
+
+
+def test_sample_fills_each_domain_with_matching_trials_only(tmp_path):
+    root = many_domains(tmp_path / "input")
+    passed = sampled(root, tmp_path / "out", limit=6, only_pass=True, random_seed=3)
+    # chrome and gimp have two passing trials each, and vlc has none.
+    assert sorted(domain for domain, _ in passed) == ["calc", "calc"] + [
+        "chrome",
+        "chrome",
+        "gimp",
+        "gimp",
+    ]
+    assert all(int(task[1:]) % 2 for _, task in passed)
+
+
+def test_cli_random_seed(tmp_path):
+    root = many_domains(tmp_path / "input")
+    args = ["--local-dir", str(root), "--limit", "5", "--random-seed", "9"]
+    assert ingest.main([*args, "--out-dir", str(tmp_path / "cli")]) == 0
+    ingest.ingest(tmp_path / "api", local_dir=root, limit=5, random_seed=9)
+    assert snapshot(tmp_path / "cli") == snapshot(tmp_path / "api")
+
+
+def test_harbor_sample_uses_the_job_folder_as_its_domain():
+    path = ingest.PurePosixPath
+    assert ingest._path_domain(path("web/t1/agent/trajectory.json")) == "web"
+    assert ingest._path_domain(path("web/t1/trajectory.json")) == "web"
+    assert ingest._path_domain(path("run/model/gimp/t1/traj.jsonl")) == "gimp"
+
+
+def test_same_screenshot_is_stored_once_and_jsonl_stays_small(tmp_path):
+    root, out = tmp_path / "input", tmp_path / "out"
+    files = {k: v for k, v in osworld().items() if not k.startswith("step_")}
+    files["step_1.JPG"] = b"\xff" * 500_000
+    write_trial(root, files, "gimp/a")
+    write_trial(root, files, "gimp/b")
+    ingest.ingest(out, local_dir=root)
+    (blob,) = (out / "blobs").iterdir()
+    assert blob.name == hashlib.sha256(files["step_1.JPG"]).hexdigest() + ".jpg"
+    assert (out / "episodes.jsonl").stat().st_size < 10_000
+    shot = rows(out, "episodes")[0]["end_state"]["screenshot"]
+    assert shot["media_type"] == "image/jpeg"
+
+
+def test_harbor_runs_without_screenshots_do_not_share_a_cached_verdict(tmp_path):
+    root, out = tmp_path / "input", tmp_path / "out"
+    for name, message in (("a", "made it"), ("b", "gave up")):
+        step = {"step_id": 2, "source": "agent", "message": message}
+        user = {"step_id": 1, "source": "user", "message": "Fix the build"}
+        trace = {"agent/trajectory.json": atif(user, step)}
+        reward = b"1" if name == "a" else b"0"
+        result = {"verifier/reward.txt": reward, "result.json": b'{"task_name":"t"}'}
+        write_trial(root, {**trace, **result}, f"jobs/{name}")
+    ingest.ingest(out, local_dir=root)
+    first, second = map(protocol.Episode.from_dict, rows(out, "episodes"))
+    passed, failed = map(protocol.Judgment.from_dict, rows(out, "judgments"))
+    assert first.end_state_digest == second.end_state_digest
+    assert first.start_state == second.start_state
+    cache = protocol.VerdictCache()
+    cache.put(first, passed)
+    assert cache.get(second, passed.judge_digest) is None
+    cache.put(second, failed)

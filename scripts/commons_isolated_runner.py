@@ -14,7 +14,10 @@ Wrap library verifiers in a script that reads data and writes this result.
 Never execute agent data in a verifier. Only workspace contents persist.
 
 Docker requires a local Unix socket and a preloaded, trusted Python image
-without task secrets. It runs separate containers with no external network.
+without task secrets. It runs separate containers with no external network,
+512 MiB of memory, one CPU and 256 processes. The image is looked up once, run
+by its ID and named in the report. Each stage keeps its first 1 MiB of stdout
+and of stderr.
 Local mode simulates the layout for trusted Python fixtures. Its audit hook
 catches ordinary file and network mistakes. It cannot contain hostile code.
 Use Docker for untrusted agents and enterprise qualification.
@@ -33,18 +36,19 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import IO, Any
 
 DEFAULT_IMAGE = "python:3.12-slim-bookworm"
 MAX_FILES = 10_000
 MAX_BYTES = 256 * 1024 * 1024
-TRACE_BYTES = 64 * 1024
+MAX_OUTPUT = 1024 * 1024  # Per stream. The rest is read and thrown away.
 Tree = Mapping[str, bytes | None]  # None represents an empty or nonempty directory.
 
 
@@ -201,6 +205,7 @@ class Trace:
     returncode: int
     stdout: str
     stderr: str
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +228,10 @@ class Result:
     snapshot: Snapshot | None
     traces: tuple[Trace, ...]
     error: str | None = None
+    # "agent" if the agent crashed or hung, "tampering" if it wrote to a
+    # reserved path, "infrastructure" for the verifier, Docker or anything else.
+    error_kind: str | None = None
+    image: Mapping[str, Any] | None = None
 
     def report(self) -> dict[str, Any]:
         return {
@@ -230,6 +239,8 @@ class Result:
             "snapshot_id": self.snapshot.digest if self.snapshot else None,
             "traces": [asdict(trace) for trace in self.traces],
             "error": self.error,
+            "error_kind": self.error_kind,
+            "image": self.image,
         }
 
 
@@ -298,36 +309,62 @@ def _reward(path: Path) -> float:
 def _docker_host() -> str:
     host = os.environ.get("DOCKER_HOST")
     if not host:
-        host = subprocess.check_output(
-            ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-            text=True,
-            timeout=10,
-            stderr=subprocess.PIPE,
-        ).strip()
+        host = _docker_output(
+            ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]
+        )
     if not host.startswith("unix:///"):
         raise ValueError("offline execution needs a local Docker Unix socket")
     return host
 
 
+def _docker_output(command: list[str]) -> str:
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=30, check=True
+        ).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Docker failed: {exc.stderr.strip()[:500]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        # Not a TimeoutExpired, which means that a stage ran too long.
+        raise ValueError("Docker did not answer") from exc
+
+
+def _drain(stream: IO[bytes], kept: bytearray) -> None:
+    """Keep the first MAX_OUTPUT + 1 bytes. Read the rest so the child can go on."""
+    with stream:
+        while chunk := stream.read1(65536):
+            kept += chunk[: MAX_OUTPUT + 1 - len(kept)]
+
+
 def _invoke(command: list[str], stage: str, timeout: float, **kwargs: Any) -> Trace:
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        proc = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=stdout,
-            stderr=stderr,
-            timeout=timeout,
-            check=False,
-            **kwargs,
-        )
-        stdout.seek(0)
-        stderr.seek(0)
-        return Trace(
-            stage,
-            proc.returncode,
-            stdout.read(TRACE_BYTES).decode(errors="replace"),
-            stderr.read(TRACE_BYTES).decode(errors="replace"),
-        )
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **kwargs,
+    )
+    kept = (bytearray(), bytearray())
+    readers = [
+        threading.Thread(target=_drain, args=pair, daemon=True)
+        for pair in zip((proc.stdout, proc.stderr), kept)
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        returncode = proc.wait(timeout)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for reader in readers:
+            reader.join(5)
+    stdout, stderr = (
+        bytes(data[:MAX_OUTPUT]).decode(errors="replace") for data in kept
+    )
+    truncated = any(len(data) > MAX_OUTPUT for data in kept)
+    return Trace(stage, returncode, stdout, stderr, truncated)
 
 
 def _reserved(name: str) -> bool:
@@ -354,6 +391,20 @@ class IsolatedRunner:
     @cached_property
     def _docker(self) -> list[str]:
         return ["docker", "--host", _docker_host()]
+
+    @cached_property
+    def image(self) -> dict[str, Any] | None:
+        """The Docker image in use. Containers run by ID, so a moved tag is safe."""
+        if self.backend != "docker":
+            return None
+        found = json.loads(
+            _docker_output([*self._docker, "image", "inspect", self.docker_image])
+        )[0]
+        return {
+            "ref": self.docker_image,
+            "id": found["Id"],
+            "repo_digests": found.get("RepoDigests") or [],
+        }
 
     @property
     def _temp_parent(self) -> Path | None:
@@ -398,6 +449,7 @@ class IsolatedRunner:
                 env=env,
             )
 
+        assert self.image is not None
         name = "commons-" + uuid.uuid4().hex
         command = [
             *self._docker,
@@ -410,7 +462,12 @@ class IsolatedRunner:
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            "--pids-limit=128",
+            "--memory=512m",
+            "--memory-swap=512m",  # Same as --memory, so no swap.
+            "--cpus=1",
+            "--pids-limit=256",
+            # Docker would otherwise also write all output to a file on the host.
+            "--log-driver=none",
             "--tmpfs=/tmp:rw,nosuid,nodev,size=64m",
             "--workdir=/app",
             f"--user={os.getuid()}:{os.getgid()}",
@@ -431,7 +488,7 @@ class IsolatedRunner:
             command += ["--env", f"{key}={value}"]
         command += [
             "--entrypoint=python3",
-            self.docker_image,
+            self.image["id"],
             "-I",
             "-B",
             f"/{program}",
@@ -489,11 +546,24 @@ class IsolatedRunner:
 
     def run(self, task: Path, agent: Path, trial: int = 0) -> Result:
         solution = None
+        image = None
         traces = []
+        kind = "infrastructure"
         try:
-            solution = self.solve(task, agent, trial)
+            image = self.image
+            try:
+                solution = self.solve(task, agent, trial)
+            except subprocess.TimeoutExpired:
+                kind = "agent"
+                raise
             traces.append(solution.trace)
-            if solution.trace.returncode:
+            code = solution.trace.returncode
+            if code:
+                # Docker uses 125 to 127 when it could not start the container.
+                if solution.tampered:
+                    kind = "tampering"
+                elif self.backend != "docker" or code not in (125, 126, 127):
+                    kind = "agent"
                 raise ValueError("agent failed")
             with self.pool(solution.snapshot) as pool:
                 verdict = self.verify(
@@ -503,11 +573,17 @@ class IsolatedRunner:
                 if verdict.error:
                     raise ValueError(verdict.error)
                 if solution.tampered:
+                    kind = "tampering"
                     raise ValueError("agent wrote to a reserved path")
-            return Result(verdict.score, solution.snapshot, tuple(traces))
+            return Result(verdict.score, solution.snapshot, tuple(traces), image=image)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return Result(
-                0.0, solution.snapshot if solution else None, tuple(traces), str(exc)
+                0.0,
+                solution.snapshot if solution else None,
+                tuple(traces),
+                str(exc),
+                kind,
+                image,
             )
 
 
@@ -570,6 +646,58 @@ def _metrics(scores: Sequence[float]) -> dict[str, float]:
     return {"pass@1": sum(scores) / len(scores), "pass^k": float(all(scores))}
 
 
+def _gate_records(
+    report: dict[str, Any], trials: list[dict], tasks: list[Path], timeout: float
+) -> dict[str, Any]:
+    """The decision as a protocol Episode and Judgment, for the Commons log."""
+    # Imported here because this file also runs as the local worker, which has
+    # neither the scripts folder nor installed packages.
+    import commons_protocol as protocol
+
+    judge = {
+        "gate_sha256": _digest(Path(__file__).read_bytes()),
+        "verifiers": {t.name: _digest((t / "verify.py").read_bytes()) for t in tasks},
+        "k": report["k"],
+        "timeout": timeout,
+        "backend": report["backend"],
+        "image": report["image"],
+    }
+    outcome = {
+        key: report[key] for key in ("decision", "regressions", "errors", "image")
+    }
+    episode = protocol.Episode(
+        instruction="Can the candidate agent replace the baseline agent?",
+        start_state={"baseline": report["baseline"]["sha256"]},
+        end_state={
+            label: {key: report[label][key] for key in ("sha256", "tasks")}
+            for label in ("baseline", "candidate")
+        },
+        environment_image=report["image"]
+        or {"backend": "local", "python": sys.version.split()[0]},
+        trajectory=trials,
+        reopen_evidence=None,
+    )
+    if report["decision"] == "GO":
+        verdict = "right"
+    elif any(e["kind"] == "infrastructure" for e in report["errors"]):
+        verdict = "cant_tell"  # Some trials say nothing about either agent.
+    else:
+        verdict = "wrong"
+    judgment = protocol.Judgment(
+        episode_digest=episode.episode_digest,
+        judge_digest=protocol.content_digest(judge),
+        judge_kind="code",
+        verdict=verdict,
+        score=report["candidate"]["pass@1"],
+        evidence={**outcome, "judge": judge},
+    )
+    return {
+        "episode": episode.to_dict(),
+        "judgment": judgment.to_dict(),
+        "decision_digest": judgment.judgment_digest,
+    }
+
+
 def openadapt_gate(
     suite: Path,
     baseline: Path,
@@ -578,7 +706,15 @@ def openadapt_gate(
     k: int = 3,
     runner: IsolatedRunner | None = None,
 ) -> dict[str, Any]:
-    """Fail on any per-task loss, execution error or zero candidate successes.
+    """Fail on any per-task loss, blocking error or zero candidate successes.
+
+    A baseline crash does not block a candidate that fixes it. The candidate
+    must then have a higher pass@1, and may crash only in trials where the
+    baseline crashed too. Tampering, verifier failures and Docker failures
+    block whichever agent was running, because their scores mean nothing.
+
+    The report includes the decision as a protocol Episode and Judgment.
+    decision_digest is the digest of that Judgment, which includes its time.
 
     pass@1 estimates single-attempt success over k fresh trials. pass^k is
     the fraction of tasks that passed all k trials. Each task has equal weight.
@@ -591,7 +727,9 @@ def openadapt_gate(
     )
     if not tasks or not all((task / "verify.py").is_file() for task in tasks):
         raise ValueError("expected a nonempty suite with verify.py in each task")
+    image = runner.image  # Stop here if Docker or the image is missing.
     errors = []
+    trials = []
     versions = {}
     for label, agent in (("baseline", baseline), ("candidate", candidate)):
         rows = {}
@@ -600,6 +738,17 @@ def openadapt_gate(
             for trial in range(k):
                 result = runner.run(task, agent, trial)
                 scores.append(result.score)
+                trials.append(
+                    {
+                        "version": label,
+                        "task_id": task.name,
+                        "trial": trial,
+                        "score": result.score,
+                        "snapshot_id": (
+                            result.snapshot.digest if result.snapshot else None
+                        ),
+                    }
+                )
                 if result.error:
                     errors.append(
                         {
@@ -607,6 +756,7 @@ def openadapt_gate(
                             "task_id": task.name,
                             "trial": trial,
                             "error": result.error,
+                            "kind": result.error_kind,
                         }
                     )
             rows[task.name] = {"scores": scores, **_metrics(scores)}
@@ -626,15 +776,33 @@ def openadapt_gate(
         delta = {key: new[key] - old[key] for key in ("pass@1", "pass^k")}
         if min(delta.values()) < 0:
             regressions.append({"task_id": task.name, "delta": delta})
-    approved = not errors and not regressions and versions["candidate"]["pass@1"] > 0
-    return {
+    baseline_crashes = {
+        (e["task_id"], e["trial"])
+        for e in errors
+        if e["version"] == "baseline" and e["kind"] == "agent"
+    }
+    for error in errors:
+        error["blocking"] = (
+            error["kind"] != "agent"
+            or (error["task_id"], error["trial"]) not in baseline_crashes
+        )
+    old_rate, new_rate = (versions[v]["pass@1"] for v in ("baseline", "candidate"))
+    approved = (
+        new_rate > 0
+        and not regressions
+        and not any(error["blocking"] for error in errors)
+        and (not errors or new_rate > old_rate)
+    )
+    report = {
         "backend": runner.backend,
+        "image": image,
         "k": k,
         **versions,
         "regressions": regressions,
         "errors": errors,
         "decision": "GO" if approved else "NO_GO",
     }
+    return {**report, **_gate_records(report, trials, tasks, runner.timeout)}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

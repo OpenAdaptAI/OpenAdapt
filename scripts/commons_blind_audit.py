@@ -786,7 +786,9 @@ def audit_harbor(
 
     Run in a fresh, disposable environment with the task's dependencies.
     The scripts run from workspace. Tests may use /logs/verifier or the
-    VERIFIER_LOG_DIR environment variable. Restore the solved file afterward.
+    VERIFIER_LOG_DIR environment variable. Of the caller's own variables they
+    get only PATH, HOME and TMPDIR, so no API keys. They can still read files
+    under HOME. Restore the solved file afterward.
     seed picks the sample of a large output. It is not passed to the task.
     """
     root = Path(directory).resolve()
@@ -802,11 +804,14 @@ def audit_harbor(
     if path in (scores, score):
         raise ValueError("The audit output must be separate from the reward files")
 
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
+    env["VERIFIER_LOG_DIR"] = str(logs)
+
     def run(script: str) -> None:
         subprocess.run(
             ["bash", str(root / script)],
             cwd=work,
-            env=dict(os.environ, VERIFIER_LOG_DIR=str(logs)),
+            env=env,
             check=True,
             timeout=timeout,
             stdout=subprocess.DEVNULL,

@@ -20,6 +20,7 @@ SCRIPTS = (
 )
 sys.path.insert(0, str(SCRIPTS))
 import commons_isolated_runner as runner  # noqa: E402
+import commons_protocol as protocol  # noqa: E402
 
 BACKENDS = (
     ["local", "docker"] if os.getenv("OPENADAPT_TEST_DOCKER") == "1" else ["local"]
@@ -404,9 +405,17 @@ def test_gate_go_and_execution_failure(task, tmp_path):
     report = runner.openadapt_gate(task.parent, agent, agent, k=1, runner=local)
     assert report["decision"] == "GO"
     assert report["regressions"] == []
+    # A candidate that fixes a crashing baseline may ship.
     report = runner.openadapt_gate(task.parent, bad, agent, k=1, runner=local)
-    assert report["decision"] == "NO_GO"
-    assert report["errors"][0]["version"] == "baseline"
+    assert report["decision"] == "GO"
+    (error,) = report["errors"]
+    assert (error["version"], error["kind"]) == ("baseline", "agent")
+    assert error["blocking"] is False
+    # The other way round, or with no improvement, it may not.
+    for old, new in ((agent, bad), (bad, bad)):
+        report = runner.openadapt_gate(task.parent, old, new, k=1, runner=local)
+        assert report["decision"] == "NO_GO"
+        assert report["judgment"]["verdict"] == "wrong"
 
 
 def test_gate_refuses_empty_or_incomplete_suite_and_invalid_k(tmp_path):
@@ -427,3 +436,143 @@ def test_docker_refuses_remote_daemon_without_fallback(task, tmp_path, monkeypat
     )
     assert result.score == 0.0
     assert "Unix socket" in result.error
+
+
+ALPHA = 'os.environ["TASK_ID"] == "alpha"'
+
+
+@pytest.mark.parametrize(
+    ("baseline", "candidate", "decision"),
+    [
+        # Both crash on beta, and the candidate fixes alpha.
+        ("raise SystemExit(1)", f"assert {ALPHA}\n{CORRECT}", "GO"),
+        # The candidate fixes beta but crashes on alpha, where the baseline
+        # only gave a wrong answer.
+        (f"assert {ALPHA}", f"assert not {ALPHA}\n{CORRECT}", "NO_GO"),
+        # Tampering is never excused, even next to a crash.
+        (
+            "raise SystemExit(1)",
+            f"""{CORRECT}
+if not {ALPHA}:
+    (root / "logs/verifier/reward.txt").write_text("1.0")
+    raise SystemExit(1)""",
+            "NO_GO",
+        ),
+    ],
+)
+def test_gate_excuses_only_crashes_the_baseline_also_had(
+    task, tmp_path, baseline, candidate, decision
+):
+    make_task(task.parent / "beta")
+    report = runner.openadapt_gate(
+        task.parent,
+        script(tmp_path / "old.py", baseline),
+        script(tmp_path / "new.py", candidate),
+        k=1,
+        runner=runner.IsolatedRunner(),
+    )
+    assert report["candidate"]["pass@1"] > report["baseline"]["pass@1"]
+    assert report["regressions"] == []
+    assert report["decision"] == decision, report["errors"]
+
+
+def test_gate_does_not_excuse_a_verifier_failure_in_the_baseline_run(task, tmp_path):
+    # The verifier breaks on the old answer, so the old score means nothing.
+    script(
+        task / "verify.py",
+        'assert answer.read_text() != "41"',
+        EXACT,
+    )
+    report = runner.openadapt_gate(
+        task.parent,
+        script(tmp_path / "old.py", 'answer.write_text("41")'),
+        script(tmp_path / "new.py", CORRECT),
+        k=1,
+        runner=runner.IsolatedRunner(),
+    )
+    assert report["decision"] == "NO_GO"
+    assert report["errors"][0]["kind"] == "infrastructure"
+    assert report["judgment"]["verdict"] == "cant_tell"
+
+
+def test_gate_report_holds_a_canonical_judgment(task, tmp_path):
+    agent = script(tmp_path / "good.py", CORRECT)
+    report = json.loads(
+        json.dumps(
+            runner.openadapt_gate(
+                task.parent, agent, agent, k=1, runner=runner.IsolatedRunner()
+            )
+        )
+    )
+    episode = protocol.Episode.from_dict(report["episode"])
+    judgment = protocol.Judgment.from_dict(report["judgment"])
+    assert judgment.episode_digest == episode.episode_digest
+    assert judgment.judgment_digest == report["decision_digest"]
+    assert (judgment.verdict, judgment.score) == ("right", 1.0)
+    assert judgment.evidence["decision"] == "GO"
+    # Another verifier is another judge.
+    script(task / "verify.py", EXACT, "# stricter")
+    other = runner.openadapt_gate(
+        task.parent, agent, agent, k=1, runner=runner.IsolatedRunner()
+    )
+    assert other["judgment"]["judge_digest"] != judgment.judge_digest
+
+
+def test_output_is_capped_and_the_agent_is_not_blocked(task, tmp_path):
+    agent = script(
+        tmp_path / "loud.py",
+        """
+        import sys
+        for _ in range(48):
+            sys.stdout.write("x" * 65536)
+        sys.stderr.write("short")
+    """,
+        CORRECT,
+    )
+    result = runner.IsolatedRunner().run(task, agent)
+    assert result.score == 1, result.error
+    loud, quiet = result.traces
+    assert len(loud.stdout) == runner.MAX_OUTPUT == 1024 * 1024
+    assert loud.truncated and loud.stderr == "short"
+    assert not quiet.truncated
+
+
+def test_docker_command_has_limits_and_runs_the_inspected_image(
+    task, tmp_path, monkeypatch
+):
+    image_id = "sha256:" + "a" * 64
+    commands = []
+
+    def output(command):
+        commands.append(command)
+        return json.dumps([{"Id": image_id, "RepoDigests": ["python@" + image_id]}])
+
+    def invoke(command, stage, timeout, **kwargs):
+        commands.append(command)
+        return runner.Trace(stage, 125, "", "")
+
+    monkeypatch.setenv("DOCKER_HOST", "unix:///test.sock")
+    monkeypatch.setattr(runner, "_docker_output", output)
+    monkeypatch.setattr(runner, "_invoke", invoke)
+    engine = runner.IsolatedRunner("docker", "python:test")
+    result = engine.run(task, script(tmp_path / "agent.py", CORRECT))
+    inspect, run = commands
+    assert inspect[-3:] == ["image", "inspect", "python:test"]
+    limits = {"--memory=512m", "--memory-swap=512m", "--cpus=1", "--pids-limit=256"}
+    assert limits < set(run) and "--log-driver=none" in run
+    assert image_id in run and "python:test" not in run
+    assert result.report()["image"] == {
+        "ref": "python:test",
+        "id": image_id,
+        "repo_digests": ["python@" + image_id],
+    }
+    # 125 means that Docker failed, so it is not the agent's crash.
+    assert result.error_kind == "infrastructure"
+
+
+@pytest.mark.skipif("docker" not in BACKENDS, reason="needs Docker")
+def test_docker_enforces_the_memory_limit(task, tmp_path):
+    agent = script(tmp_path / "hog.py", "data = bytearray(700 * 1024 * 1024)", CORRECT)
+    result = runner.IsolatedRunner("docker").run(task, agent)
+    assert result.score == 0 and result.error_kind == "agent"
+    assert result.image["id"].startswith("sha256:")

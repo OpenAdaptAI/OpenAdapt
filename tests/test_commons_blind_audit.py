@@ -568,3 +568,35 @@ cp "{tmp_path}/$name.json" "$VERIFIER_LOG_DIR/reward.json"
     assert harbor.StateResult("wrong", reward=reward).rejected
     assert run["audit_verdict"] == "accepted" and run["verifier_fpr"] == 0
     assert run["partial_rewards"] == len(run["trials"][0]["probes"]) - 1 > 0
+
+
+def test_harbor_scripts_do_not_see_the_callers_secrets(tmp_path, monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "HARMLESS_NAME"):
+        monkeypatch.setenv(name, "planted-secret")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    for folder in ("solution", "tests", "work", "logs"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "task.toml").touch()
+    (tmp_path / "solution/solve.sh").write_text(
+        f'env > "{tmp_path}/solve.env"\nprintf done > out.txt\n'
+    )
+    (tmp_path / "tests/test.sh").write_text(
+        f"""env > "{tmp_path}/test.env"
+[ "$(cat out.txt 2>/dev/null)" = done ] && score=1 || score=0
+echo $score > "$VERIFIER_LOG_DIR/reward.txt"
+"""
+    )
+    run = audit.audit_harbor(
+        tmp_path,
+        workspace=tmp_path / "work",
+        output="out.txt",
+        reward_dir=tmp_path / "logs",
+    )
+    assert run["audit_verdict"] == "accepted"
+    # Bash sets the last three itself.
+    allowed = {"PATH", "HOME", "TMPDIR", "VERIFIER_LOG_DIR", "PWD", "SHLVL", "_"}
+    for name in ("solve.env", "test.env"):
+        text = (tmp_path / name).read_text()
+        assert "planted-secret" not in text
+        seen = {line.partition("=")[0] for line in text.splitlines()}
+        assert {"PATH", "TMPDIR", "VERIFIER_LOG_DIR"} <= seen <= allowed | {"OLDPWD"}
