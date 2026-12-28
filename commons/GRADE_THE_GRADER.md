@@ -1,6 +1,6 @@
 # Grade the Grader: Audit Any Task Verifier in GitHub Actions
 
-Any benchmark or AI agent repository can test its own verifiers on every pull request using the MIT-licensed OpenAdapt **Grade the Grader** GitHub Action (`.github/actions/grade-verifier`).
+Any benchmark or AI agent repository can test its own verifiers on every pull request using the MIT-licensed OpenAdapt **Grade the Grader** GitHub Action (`commons/actions/grade-verifier`).
 
 ## What it checks
 
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: OpenAdaptAI/OpenAdapt/.github/actions/grade-verifier@main
+      - uses: OpenAdaptAI/OpenAdapt/commons/actions/grade-verifier@main
         with:
           all-dir: tasks/
           resets: "10"

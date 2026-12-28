@@ -1737,9 +1737,31 @@ def discover_changed_submissions(
 
 
 def is_commons_doc(rel: str) -> bool:
-    """True for a guide directly under commons/, such as commons/README.md."""
+    """True for Commons docs or reusable actions under commons/."""
     path = Path(rel)
-    return len(path.parts) == 2 and path.parts[0] == "commons" and path.suffix == ".md"
+    if path.parts[0] != "commons":
+        return False
+    if len(path.parts) == 2 and path.suffix == ".md":
+        return True
+    if len(path.parts) >= 2 and path.parts[1] == "actions":
+        return True
+    return False
+
+
+def is_commons_receipts_only(changed: list[str]) -> bool:
+    """True when changed commons files include signed receipt files (never KEYS.json alone)."""
+    if not changed:
+        return False
+    has_receipt_json = any(
+        Path(rel).parts[:2] == ("commons", "receipts")
+        and Path(rel).suffix == ".json"
+        and Path(rel).name != "KEYS.json"
+        for rel in changed
+    )
+    return has_receipt_json and all(
+        is_commons_doc(rel) or Path(rel).parts[:2] == ("commons", "receipts")
+        for rel in changed
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1870,8 +1892,9 @@ def main(argv: list[str] | None = None) -> int:
     # Handle --changed-from when no valid submissions were discovered.
     if args.changed_from and not targets:
         # A change to the guides directly under commons/ needs no submission.
-        docs_only = bool(commons_changed) and all(
-            is_commons_doc(rel) for rel in commons_changed
+        docs_only = bool(commons_changed) and (
+            all(is_commons_doc(rel) for rel in commons_changed)
+            or is_commons_receipts_only(commons_changed)
         )
         if (commons_changed and not docs_only) or declared_commons_pr:
             err_msg = (
