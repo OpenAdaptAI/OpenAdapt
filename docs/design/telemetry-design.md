@@ -23,16 +23,19 @@ names it.
 | 1 | The computer's policy file has `usage_stats = "off"` under `[privacy]`, or can't be read | Off | `mdm_policy` |
 | 2 | `DO_NOT_TRACK=1`, `OPENADAPT_TELEMETRY=0` or `OPENADAPT_TELEMETRY_ENABLED=false` | Off | `env:` and the variable |
 | 3 | `OPENADAPT_TELEMETRY=1` or `OPENADAPT_TELEMETRY_ENABLED=true` | On | `env:` and the variable |
-| 4 | `OPENADAPT_WORKSTATION_MODE` is `workstation-runner` or `headless-daemon` | Off | `workstation_mode` |
-| 5 | The nearest `pyproject.toml` has `telemetry = false` under `[tool.openadapt]` | Off | `pyproject.toml` |
-| 6 | `~/.openadapt/config.toml` has `usage_stats = "off"` under `[privacy]` | Off | `config.toml` |
-| 6 | `~/.config/openadapt/telemetry.json` has `"enabled": false` | Off | `telemetry.json` |
-| 7 | A CI machine, unless `OPENADAPT_TELEMETRY_IN_CI=1` | Off | `ci` |
-| 8 | Nothing above decides | On | `default` |
+| 4 | The nearest `pyproject.toml` has `telemetry = false` under `[tool.openadapt]` | Off | `pyproject.toml` |
+| 5 | `~/.openadapt/config.toml` has `usage_stats = "off"` under `[privacy]` | Off | `config.toml` |
+| 5 | `~/.config/openadapt/telemetry.json` has `"enabled": false` | Off | `telemetry.json` |
+| 6 | Nothing above decides | On | `default` |
 
 The variables also accept `true`, `yes` and `on`, or `false`, `no` and `off`. A
 settings file or `pyproject.toml` that exists but can't be read counts as off,
 because it may hold a no.
+
+CI machines and managed runners follow the same rules. Events from CI carry
+`is_ci` and `is_internal`, so they can be counted apart from people. To turn
+usage stats off for one repository's CI, put `telemetry = false` under
+`[tool.openadapt]` in its `pyproject.toml`, or set `DO_NOT_TRACK=1`.
 
 The rules are checked again for every event, and once more just before it is
 sent, so a change takes effect without a restart. One answer covers the CLI,
@@ -58,7 +61,8 @@ answered.
   decided, the install ID or `none`, the settings file and the address events
   go to.
 - `openadapt telemetry off` saves `usage_stats = "off"`, updates
-  `telemetry.json` if that file exists, and deletes the install ID.
+  `telemetry.json` if that file exists, and deletes the install ID and the kept
+  requests.
 - `openadapt telemetry on` saves `usage_stats = "share"`, and warns when another
   rule still turns usage stats off.
 - `openadapt telemetry inspect` prints the latest requests. `--limit` takes 1
@@ -81,13 +85,29 @@ usage_stats = "off"
 | Linux | `/etc/openadapt/policy.toml` |
 | Windows | `%ProgramData%\OpenAdapt\policy.toml` |
 
-No setting or variable overrides it. `OPENADAPT_POLICY_TOML` names another path,
-so also control the environment where that matters. Desktop shows the switch as
-locked.
+No setting or variable overrides this file. `OPENADAPT_POLICY_TOML` can name a
+second policy file, which can turn usage stats off but can't undo a no in the
+first. Desktop shows the switch as locked.
 
-Managed runners (`OPENADAPT_WORKSTATION_MODE`) send no usage stats unless
-`OPENADAPT_TELEMETRY=1` is set, so they contact only the addresses their
-operator pinned.
+### Managed runners
+
+A computer is a managed runner when `OPENADAPT_WORKSTATION_MODE` is
+`workstation-runner` or `headless-daemon`, or Desktop was started with
+`--mode workstation-runner`. Usage stats are on there by default, and they go
+to one of two places:
+
+- **A pinned control plane.** If any setting below holds an address outside
+  `openadapt.ai`, events go to `/api/telemetry/ingest` on that address and
+  nowhere else. The first such address is used: `OPENADAPT_CONTROL_PLANE_ORIGIN`,
+  `OPENADAPT_CLOUD_URL`, `OPENADAPT_HOSTED_HOST`, then `host` under `[hosted]`
+  in `~/.openadapt/config.toml`.
+- **OpenAdapt.** With no such address, events go to
+  `https://app.openadapt.ai/api/telemetry/ingest`.
+
+A pinned address must be HTTPS. If it isn't valid, nothing is sent. A managed
+runner ignores `OPENADAPT_TELEMETRY_ENDPOINT` and the PostHog variables, so
+they can't send its events to another host. A runner shows no notice, so its
+operator decides with `policy.toml` or a variable.
 
 ## What is never sent
 
@@ -135,8 +155,8 @@ stats on again makes a new ID. `is_first_run` and `days_since_install` count
 from the first event, not from when the software was installed.
 
 Every event sets `$process_person_profile: false` and `$geoip_disable: true`,
-which ask PostHog not to build a person profile or look up a location. Like any
-web request, the connection itself shows PostHog the sender's IP address.
+which ask PostHog not to build a person profile or look up a location. Each
+request also carries `timestamp`, the time of the event in UTC.
 
 ## Events
 
@@ -259,22 +279,45 @@ Some events are narrower than their names:
 
 ## Sending
 
-Each event is one HTTPS request to PostHog's capture API, made on a background
-thread with a 3-second timeout. A failure is silent and isn't retried. A
+Each event is one HTTPS request, made on a background thread with a 3-second
+timeout. A failure is silent and isn't retried, and a redirect isn't followed. A
 command that sent something waits at most 1.5 seconds for it at exit. At most
 32 requests are open at once, and further events are dropped.
 
-The project key in the source is public and write-only. The openadapt.ai website
-sends the same key to every browser, and it can't read data.
-`OPENADAPT_POSTHOG_PROJECT_API_KEY` (or `OPENADAPT_POSTHOG_KEY`) and
-`OPENADAPT_POSTHOG_HOST` send events to another project, over HTTPS only.
+### Where events go
+
+Except on a managed runner, the first row that applies decides:
+
+| Set | Address |
+|---|---|
+| `OPENADAPT_TELEMETRY_ENDPOINT` | That address |
+| `OPENADAPT_POSTHOG_HOST`, `OPENADAPT_POSTHOG_KEY` or `OPENADAPT_POSTHOG_PROJECT_API_KEY` | `/capture/` on that PostHog host, or on `https://us.i.posthog.com` if only a key is set |
+| None of these | `https://app.openadapt.ai/api/telemetry/ingest` |
+
+Only HTTPS addresses are accepted. With any other, nothing is sent.
+`openadapt telemetry status` prints the address in use.
+
+The body is a JSON object with `event`, `distinct_id`, `properties` and
+`timestamp`. A request to PostHog also has `api_key`. The project key in the
+source is public and write-only. The openadapt.ai website sends the same key to
+every browser, and it can't read data.
+
+### IP addresses
+
+No event contains an IP address, but any web request shows the sender's address
+to the server that receives it. The service at `app.openadapt.ai` must drop the
+address before it stores or forwards an event: it must not log it with the
+event, and must not pass it on in a header or property. That code is in the
+Cloud service, not in this repository. Events sent straight to PostHog show
+PostHog the sender's address.
 
 The last 20 requests stay on this computer in
 `~/.openadapt/telemetry_recent.jsonl`, readable by its owner only, with the
 project key replaced by `[redacted]`. `openadapt telemetry inspect` and Desktop
-read that file. A request is listed even if the network then failed. Turning
-usage stats off leaves the file, install ID included, so the person can still
-check it; delete it to clear the history.
+read that file. A request is listed even if the network then failed.
+`openadapt telemetry off` and the switch in Desktop delete the file, because
+each request holds the install ID. To keep a copy, run
+`openadapt telemetry inspect --limit 20 --json` first.
 
 The core uses only Python's standard library. Capture, Desktop and the tray are
 installed without the launcher, so each carries a byte-identical copy named
@@ -291,8 +334,7 @@ over the three. A test fails when a copy differs.
 
 When a computer runs workflows for Cloud, Flow's connector adds a short failure
 summary of fixed words to the result it returns to Cloud, never to PostHog.
-Rules 1 to 6 above turn it off too (`openadapt_flow/telemetry_policy.py`). Rule
-7 doesn't, because the summary goes to the service that asked for the run.
+The rules above turn it off too (`openadapt_flow/telemetry_policy.py`).
 
 ## Update check
 

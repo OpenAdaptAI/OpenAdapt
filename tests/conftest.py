@@ -148,7 +148,7 @@ def usage(monkeypatch, tmp_path_factory, real_start):
     """Usage stats with no answer saved yet, collected instead of sent.
 
     Nothing on the computer running the tests decides: not its environment
-    (CI turns usage stats off), its policy file or its saved answers.
+    (CI is tagged), its policy file or its saved answers.
     """
     from openadapt import telemetry
 
@@ -156,7 +156,10 @@ def usage(monkeypatch, tmp_path_factory, real_start):
         "DO_NOT_TRACK",
         "OPENADAPT_TELEMETRY",
         "OPENADAPT_TELEMETRY_ENABLED",
-        "OPENADAPT_TELEMETRY_IN_CI",
+        "OPENADAPT_TELEMETRY_ENDPOINT",
+        "OPENADAPT_CONTROL_PLANE_ORIGIN",
+        "OPENADAPT_CLOUD_URL",
+        "OPENADAPT_HOSTED_HOST",
         "OPENADAPT_WORKSTATION_MODE",
         "OPENADAPT_POSTHOG_PROJECT_API_KEY",
         "OPENADAPT_POSTHOG_KEY",
@@ -165,7 +168,8 @@ def usage(monkeypatch, tmp_path_factory, real_start):
     ):
         monkeypatch.delenv(name, raising=False)
     home = tmp_path_factory.mktemp("home")
-    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(home / "policy.toml"))
+    monkeypatch.delenv("OPENADAPT_POLICY_TOML", raising=False)
+    monkeypatch.setattr(telemetry, "system_policy_path", lambda: home / "policy.toml")
     monkeypatch.setattr(
         telemetry, "legacy_config_path", lambda: home / "telemetry.json"
     )

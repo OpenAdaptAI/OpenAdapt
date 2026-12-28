@@ -4,21 +4,21 @@ The first-launch notice says so and offers **Turn off**; Settings has the same
 switch. The answer is stored in ``[privacy].usage_stats`` of
 ``~/.openadapt/config.toml`` (see :mod:`openadapt_desktop.privacy_settings`).
 A ``policy.toml`` from IT, ``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` or
-``OPENADAPT_TELEMETRY_ENABLED=false`` turns it off whatever was saved, and a
-managed workstation runner sends nothing.
+``OPENADAPT_TELEMETRY_ENABLED=false`` turns it off whatever was saved. A managed
+workstation runner reports only to the control plane its operator pinned, or to
+OpenAdapt when none is pinned.
 
 What an event carries is closed: an event name from :data:`ALLOWED_EVENTS`,
 the install facts in :func:`base_properties` (versions, operating system,
 random ids made on this computer, and yes/no flags), and the few properties
 :mod:`openadapt_desktop._telemetry_core` lists for that event, each limited to
 fixed words, whole numbers, or yes/no. Screen content, keystrokes, file paths,
-task text, workflow names, and errors' text are never sent. PostHog is asked
-not to build a person profile or look up a location from the IP.
+task text, workflow names, and errors' text are never sent.
 
-The PostHog project key is a public, write-only ingestion key (the same one
-the openadapt.ai website ships to every browser). It can send events but
-cannot read any data. ``OPENADAPT_POSTHOG_KEY`` and ``OPENADAPT_POSTHOG_HOST``
-override it for self-hosted or test projects.
+Events go to OpenAdapt's own ingest address (:func:`core.endpoint`).
+``OPENADAPT_TELEMETRY_ENDPOINT`` names another one, and ``OPENADAPT_POSTHOG_KEY``
+or ``OPENADAPT_POSTHOG_HOST`` sends them to a PostHog project instead. The
+embedded PostHog key is public and write-only: it can't read any data.
 
 Which command sends which event is in :mod:`openadapt_desktop.telemetry_hooks`.
 Like the shared module, both use only the standard library, and neither may
@@ -106,21 +106,10 @@ def sanitize(properties: dict[str, Any] | None, event: str | None = None) -> dic
 
 
 def build_payload(event: str, properties: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    resolved = endpoint()
-    if resolved is None:
+    to = endpoint()
+    if to is None:
         return None
-    key, _host = resolved
-    return {
-        "api_key": key,
-        "event": event,
-        "distinct_id": install_id(),
-        "properties": {
-            **sanitize(properties, event),
-            "$lib": "openadapt-desktop",
-            "$process_person_profile": False,
-            "$geoip_disable": True,
-        },
-    }
+    return core.request_body(to, event, sanitize(properties, event), "openadapt-desktop")
 
 
 def _post(url: str, payload: dict[str, Any]) -> None:
@@ -141,11 +130,10 @@ def capture(event: str, properties: dict[str, Any] | None = None) -> bool:
         if event not in ALLOWED_EVENTS or not telemetry_enabled():
             return False
         payload = build_payload(event, properties)
-        resolved = endpoint()
-        if payload is None or resolved is None:
+        to = endpoint()
+        if payload is None or to is None:
             return False
-        url = f"{resolved[1]}/capture/"
-        _start(lambda: core.deliver(url, payload, _post))
+        _start(lambda: core.deliver(to.url, payload, _post))
         return True
     except Exception:
         logger.debug("Usage stats event %s skipped", event)

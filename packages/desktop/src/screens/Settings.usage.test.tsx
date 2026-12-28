@@ -66,9 +66,7 @@ it.each([
   ["mdm_policy", false, /off by your organization's policy file \(policy\.toml\)/],
   ["env:DO_NOT_TRACK", false, /off by the environment variable DO_NOT_TRACK/],
   ["env:OPENADAPT_TELEMETRY", true, /on by the environment variable OPENADAPT_TELEMETRY/],
-  ["workstation_mode", false, /OPENADAPT_WORKSTATION_MODE makes this computer a managed runner/],
   ["pyproject.toml", false, /off by the pyproject\.toml/],
-  ["ci", false, /this is a CI machine/],
 ])("locks the switch and says why: %s", async (rule, enabled, hint) => {
   show({ ...ON, usage_stats: "share", usage_stats_enabled: enabled, usage_stats_managed_by: rule });
   expect(await screen.findByText(hint)).toBeTruthy();

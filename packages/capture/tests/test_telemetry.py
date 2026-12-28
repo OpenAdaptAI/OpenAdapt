@@ -21,12 +21,14 @@ PATIENT = "Jane Roe"
 def usage(monkeypatch, tmp_path_factory):
     for name in (
         *("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"),
-        *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_TELEMETRY_IN_CI"),
+        *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_POLICY_TOML"),
+        *("OPENADAPT_TELEMETRY_ENDPOINT", "OPENADAPT_POSTHOG_HOST"),
+        *("OPENADAPT_POSTHOG_KEY", "OPENADAPT_POSTHOG_PROJECT_API_KEY"),
         *core._CI_VARIABLES,
     ):
         monkeypatch.delenv(name, raising=False)
     home = tmp_path_factory.mktemp("home")
-    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(home / "policy.toml"))
+    monkeypatch.setattr(core, "system_policy_path", lambda: home / "policy.toml")
     monkeypatch.setattr(core, "legacy_config_path", lambda: home / "telemetry.json")
     config = tmp_path_factory.mktemp("usage") / "config.toml"
     monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(config))
@@ -161,7 +163,7 @@ def test_a_recording_is_reported_without_an_answer(usage, tmp_path) -> None:
     assert [payload["event"] for payload in usage.sent] == ["recording_stopped"]
 
 
-@pytest.mark.parametrize("answer", ["off", "dnt", "runner"])
+@pytest.mark.parametrize("answer", ["off", "dnt", "env"])
 def test_nothing_is_read_or_sent_after_an_opt_out(usage, tmp_path, monkeypatch, answer) -> None:
     if answer == "off":
         usage.config.write_text('[privacy]\nusage_stats = "off"\n')
@@ -169,7 +171,7 @@ def test_nothing_is_read_or_sent_after_an_opt_out(usage, tmp_path, monkeypatch, 
         usage.share()
         monkeypatch.setenv("DO_NOT_TRACK", "1")
     else:
-        monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
+        monkeypatch.setenv("OPENADAPT_TELEMETRY", "0")
 
     def unread(*_args):
         raise AssertionError("the capture was read after an opt-out")

@@ -30,12 +30,14 @@ PRIVATE = {
 def usage(monkeypatch, tmp_path: Path, tmp_path_factory):
     for name in (
         *("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"),
-        *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_TELEMETRY_IN_CI"),
+        *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_POLICY_TOML"),
+        *("OPENADAPT_TELEMETRY_ENDPOINT", "OPENADAPT_POSTHOG_HOST"),
+        *("OPENADAPT_POSTHOG_KEY", "OPENADAPT_POSTHOG_PROJECT_API_KEY"),
         *core._CI_VARIABLES,
     ):
         monkeypatch.delenv(name, raising=False)
     home = tmp_path_factory.mktemp("home")
-    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(home / "policy.toml"))
+    monkeypatch.setattr(core, "system_policy_path", lambda: home / "policy.toml")
     monkeypatch.setattr(core, "legacy_config_path", lambda: home / "telemetry.json")
     folder = tmp_path / "usage"
     folder.mkdir()
@@ -256,15 +258,13 @@ def test_a_flow_recording_that_fails_to_stop(usage) -> None:
     _assert_private(usage)
 
 
-@pytest.mark.parametrize("answer", ["off", "dnt", "env", "runner"])
+@pytest.mark.parametrize("answer", ["off", "dnt", "env"])
 def test_after_an_opt_out_a_command_only_runs(usage, monkeypatch, answer) -> None:
     privacy_settings.set_usage_stats(answer != "off")
     if answer == "dnt":
         monkeypatch.setenv("DO_NOT_TRACK", "1")
     elif answer == "env":
         monkeypatch.setenv("OPENADAPT_TELEMETRY_ENABLED", "false")
-    elif answer == "runner":
-        monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
 
     def unread(*_args: Any) -> None:
         raise AssertionError("a command was inspected after an opt-out")

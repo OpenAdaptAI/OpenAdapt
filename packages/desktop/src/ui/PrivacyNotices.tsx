@@ -48,7 +48,7 @@ export function RecentUsageEvents({ label }: { label: string }) {
       <summary>{label}</summary>
       <div className="technical-body">
         {failed && <p className="hint">Desktop can't read the events right now.</p>}
-        {events?.length === 0 && <p className="hint">Nothing has been sent yet.</p>}
+        {events?.length === 0 && <p className="hint">No recent events are kept on this computer.</p>}
         {events && events.length > 0 && (
           <pre
             className="mono"

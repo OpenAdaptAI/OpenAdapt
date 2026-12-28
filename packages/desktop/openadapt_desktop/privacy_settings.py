@@ -13,9 +13,8 @@ config file (``~/.openadapt/config.toml``, overridable with
 Usage stats are on unless something turns them off. The order is the one in
 :mod:`openadapt_desktop._telemetry_core`, shared by every OpenAdapt package:
 this computer's ``policy.toml``, then ``DO_NOT_TRACK``, ``OPENADAPT_TELEMETRY``
-and ``OPENADAPT_TELEMETRY_ENABLED``, then ``OPENADAPT_WORKSTATION_MODE``, the
-nearest ``pyproject.toml``, the saved answer (here or in ``telemetry.json``),
-and CI. Settings can change only the saved answer, so
+and ``OPENADAPT_TELEMETRY_ENABLED``, then the nearest ``pyproject.toml`` and
+the saved answer (here or in ``telemetry.json``). Settings can change only the saved answer, so
 :func:`usage_stats_managed_by` names any other rule that decides.
 
 ``OPENADAPT_UPDATE_CHECK=false`` turns the update check off.

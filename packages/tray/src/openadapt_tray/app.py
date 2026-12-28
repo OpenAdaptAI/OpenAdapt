@@ -110,7 +110,7 @@ class TrayApplication:
         # without stopping it, it would keep recording with no cue.
         atexit.register(self.local_recorder.interrupt_if_running)
 
-        # Usage stats: sends nothing unless the person chose to share.
+        # Anonymous usage stats: on by default. `openadapt telemetry off` stops them.
         self.usage_session = telemetry.new_session()
 
         # Create tray icon

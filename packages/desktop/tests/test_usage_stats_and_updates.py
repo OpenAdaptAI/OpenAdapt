@@ -24,14 +24,18 @@ def clean_env(monkeypatch, tmp_path: Path) -> Path:
         "OPENADAPT_TELEMETRY_ENABLED",
         "OPENADAPT_UPDATE_CHECK",
         "OPENADAPT_WORKSTATION_MODE",
-        "OPENADAPT_TELEMETRY_IN_CI",
+        "OPENADAPT_POLICY_TOML",
+        "OPENADAPT_TELEMETRY_ENDPOINT",
+        "OPENADAPT_CONTROL_PLANE_ORIGIN",
+        "OPENADAPT_CLOUD_URL",
+        "OPENADAPT_HOSTED_HOST",
         "OPENADAPT_POSTHOG_PROJECT_API_KEY",
         "OPENADAPT_POSTHOG_KEY",
         "OPENADAPT_POSTHOG_HOST",
         *core._CI_VARIABLES,
     ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(tmp_path / "policy.toml"))
+    monkeypatch.setattr(core, "system_policy_path", lambda: tmp_path / "policy.toml")
     monkeypatch.setattr(core, "legacy_config_path", lambda: tmp_path / "telemetry.json")
     config = tmp_path / "config.toml"
     monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(config))
@@ -40,7 +44,7 @@ def clean_env(monkeypatch, tmp_path: Path) -> Path:
 
 @pytest.fixture
 def sent(monkeypatch) -> list[tuple[str, dict[str, Any]]]:
-    """Capture what would go to PostHog, sending inline instead of on a thread."""
+    """Capture what would go out, sending inline instead of on a thread."""
     calls: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(telemetry, "_post", lambda url, payload: calls.append((url, payload)))
     monkeypatch.setattr(telemetry, "_start", lambda target: target())
@@ -85,8 +89,6 @@ def test_turning_off_sends_nothing_and_deletes_the_install_id(clean_env, sent) -
     [
         ("DO_NOT_TRACK", "1", "env:DO_NOT_TRACK"),
         ("OPENADAPT_TELEMETRY", "0", "env:OPENADAPT_TELEMETRY"),
-        ("OPENADAPT_WORKSTATION_MODE", "workstation-runner", "workstation_mode"),
-        ("GITHUB_ACTIONS", "true", "ci"),
         (None, None, "mdm_policy"),
     ],
 )
@@ -178,7 +180,23 @@ def test_dnt_also_beats_an_env_opt_in(clean_env, sent, monkeypatch) -> None:
 # ------------------------------------------------------------ payload
 
 
-def test_embedded_public_key_and_host_are_used(clean_env, sent) -> None:
+def test_events_go_to_openadapt_without_a_key(clean_env, sent) -> None:
+    telemetry.capture("recording_started", {"surface": "controller"})
+    url, payload = sent[0]
+    assert url == "https://app.openadapt.ai/api/telemetry/ingest"
+    assert set(payload) == {"event", "distinct_id", "properties", "timestamp"}
+
+
+def test_a_runner_reports_to_the_host_its_operator_set(clean_env, sent, monkeypatch) -> None:
+    clean_env.write_text('[hosted]\nhost = "https://cp.customer.example"\n')
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", core.POSTHOG_HOST)
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
+    telemetry.capture("app_opened")
+    assert [url for url, _ in sent] == ["https://cp.customer.example/api/telemetry/ingest"]
+
+
+def test_a_posthog_host_uses_the_embedded_public_key(clean_env, sent, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", core.POSTHOG_HOST)
     privacy_settings.set_usage_stats(True)
     telemetry.capture("recording_started", {"surface": "controller"})
     url, payload = sent[0]
@@ -223,7 +241,7 @@ def test_events_carry_only_closed_properties(clean_env, sent) -> None:
         | {"$lib", "$process_person_profile", "$geoip_disable"}
     )
     assert set(props) <= allowed
-    assert set(payload) == {"api_key", "event", "distinct_id", "properties"}
+    assert set(payload) == {"event", "distinct_id", "properties", "timestamp"}
 
 
 def test_install_id_is_random_and_stable(clean_env, sent) -> None:
@@ -411,7 +429,7 @@ def test_engine_commands_round_trip(clean_env, sent, tmp_path: Path) -> None:
     # "Got it" doesn't count the launch a second time.
     assert [payload["event"] for _url, payload in sent] == ["app_opened"]
     recent = disp.dispatch("get_recent_telemetry_events", {})["events"]
-    assert recent == [{**sent[0][1], "api_key": "[redacted]"}]
+    assert recent == [sent[0][1]]
 
     # A launch skipped while usage stats were off is counted when they go on.
     disp.dispatch("set_usage_stats", {"share": False})

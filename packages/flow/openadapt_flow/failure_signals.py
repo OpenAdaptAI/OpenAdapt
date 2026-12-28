@@ -24,8 +24,8 @@ def failure_signal_sharing_enabled() -> bool:
     """Whether optional categorical failure sharing is enabled.
 
     Any usage-stats opt-out on the connector's computer turns it off: IT's
-    ``policy.toml``, ``DO_NOT_TRACK``, ``OPENADAPT_TELEMETRY=0``, a managed
-    workstation runner, ``pyproject.toml`` or a saved choice
+    ``policy.toml``, ``DO_NOT_TRACK``, ``OPENADAPT_TELEMETRY=0``,
+    ``pyproject.toml`` or a saved choice
     (:mod:`openadapt_flow.telemetry_policy`). The governed run callback itself
     remains operationally required; only this optional envelope is omitted.
     """

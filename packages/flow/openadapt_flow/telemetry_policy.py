@@ -4,9 +4,7 @@ These are the opt-out rules of ``openadapt/telemetry.py`` in the launcher,
 which Flow installs without. ``tests/test_telemetry.py`` at the repository root
 fails when the two disagree. Flow reads the settings and never writes them.
 
-One rule is left out on purpose: a CI machine doesn't turn this off, because
-Flow's failure summary goes to the control plane that asked for the run, not to
-a usage-stats service.
+Flow's failure summary goes only to the control plane that asked for the run.
 """
 
 from __future__ import annotations
@@ -21,19 +19,13 @@ from typing import Any
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
-_QUIET_WORKSTATION_MODES = frozenset(
-    {"workstation-runner", "workstation_runner", "headless-daemon", "headless_daemon"}
-)
 
 
 def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip().lower()
 
 
-def _policy_path() -> Path:
-    override = (os.environ.get("OPENADAPT_POLICY_TOML") or "").strip()
-    if override:
-        return Path(override)
+def _system_policy_path() -> Path:
     if sys.platform == "darwin":
         return Path("/Library/Application Support/OpenAdapt/policy.toml")
     if sys.platform == "win32":
@@ -89,16 +81,21 @@ def _repository_opts_out() -> bool:
     return False
 
 
+def _policy_opts_out() -> bool:
+    """The variable adds a policy file. It can't hide the computer's own."""
+    extra = (os.environ.get("OPENADAPT_POLICY_TOML") or "").strip()
+    paths = [_system_policy_path(), *([Path(extra)] if extra else [])]
+    return any(_opts_out(path, _toml_says_off) for path in paths)
+
+
 def _allowed() -> bool:
-    if _opts_out(_policy_path(), _toml_says_off):
+    if _policy_opts_out():
         return False
     answers = [_env("OPENADAPT_TELEMETRY"), _env("OPENADAPT_TELEMETRY_ENABLED")]
     if _env("DO_NOT_TRACK") in _TRUTHY or _FALSY.intersection(answers):
         return False
     if _TRUTHY.intersection(answers):
         return True
-    if _env("OPENADAPT_WORKSTATION_MODE") in _QUIET_WORKSTATION_MODES:
-        return False
     legacy = Path.home() / ".config" / "openadapt" / "telemetry.json"
     return not (
         _repository_opts_out()

@@ -9,20 +9,19 @@ packages that can't import the launcher (``openadapt_capture``,
 
 On or off. :func:`telemetry_status` takes the first rule that decides:
 
-1. The computer's ``policy.toml`` (:func:`policy_path`), written by IT, with
-   ``[privacy].usage_stats = "off"``. A policy file that can't be read counts
-   as off.
+1. The computer's ``policy.toml`` (:func:`system_policy_path`), written by IT,
+   with ``[privacy].usage_stats = "off"``. ``OPENADAPT_POLICY_TOML`` can name a
+   second policy file, never replace the first. A policy file that can't be
+   read counts as off.
 2. ``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` or
    ``OPENADAPT_TELEMETRY_ENABLED=false``: off.
 3. ``OPENADAPT_TELEMETRY=1`` or ``OPENADAPT_TELEMETRY_ENABLED=true``: on.
-4. ``OPENADAPT_WORKSTATION_MODE`` names a managed runner: off.
-5. The nearest ``pyproject.toml`` has ``[tool.openadapt] telemetry = false``.
-6. ``~/.openadapt/config.toml`` has ``[privacy].usage_stats = "off"``, or
+4. The nearest ``pyproject.toml`` has ``[tool.openadapt] telemetry = false``.
+5. ``~/.openadapt/config.toml`` has ``[privacy].usage_stats = "off"``, or
    ``~/.config/openadapt/telemetry.json`` has ``"enabled": false``.
-7. A CI machine, unless ``OPENADAPT_TELEMETRY_IN_CI=1``: off.
-8. Otherwise: on.
+6. Otherwise: on, also in CI (every event says ``is_ci``) and on managed runners.
 
-``openadapt telemetry off`` and Desktop's Settings write rule 6. The last 20
+``openadapt telemetry off`` and Desktop's Settings write rule 5. The last 20
 requests stay in ``~/.openadapt/telemetry_recent.jsonl`` for
 ``openadapt telemetry inspect``.
 
@@ -34,11 +33,14 @@ paths, addresses, window titles, typed text and flag values have nowhere to go.
 A value that doesn't fit is dropped, or becomes ``"other"`` where the set has
 that member.
 
-Sending. Each event goes to PostHog's capture API on a daemon thread with a
-3-second timeout. Failures are silent. The project key is public and
-write-only: it can't read any data. ``OPENADAPT_POSTHOG_PROJECT_API_KEY`` (or
-``OPENADAPT_POSTHOG_KEY``) and ``OPENADAPT_POSTHOG_HOST`` point events at
-another project.
+Sending. Each event is one HTTPS request on a daemon thread with a 3-second
+timeout. Failures are silent and redirects aren't followed. :func:`endpoint`
+picks the address: OpenAdapt's own ingest address, unless
+``OPENADAPT_TELEMETRY_ENDPOINT`` names another or a PostHog variable
+(``OPENADAPT_POSTHOG_PROJECT_API_KEY``, ``OPENADAPT_POSTHOG_KEY``,
+``OPENADAPT_POSTHOG_HOST``) asks for PostHog. A managed runner ignores those
+variables and uses only the control plane its operator pinned, or OpenAdapt's
+address when none is pinned.
 
 The full list is in docs/design/telemetry-design.md.
 """
@@ -60,11 +62,16 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from datetime import UTC, datetime
 from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, NamedTuple
 
-#: Public, write-only PostHog project key, the one the website ships.
+#: Where events go unless :func:`endpoint` finds a reason to send them elsewhere.
+INGEST_PATH = "/api/telemetry/ingest"
+DEFAULT_ENDPOINT = f"https://app.openadapt.ai{INGEST_PATH}"
+#: Public, write-only PostHog project key, the one the website ships. Used only
+#: when a PostHog variable is set.
 POSTHOG_PROJECT_KEY = "phc_935iWKc6O7u6DCp2eFAmK5WmCwv35QXMa6LulTJ3uqh"
 POSTHOG_HOST = "https://us.i.posthog.com"
 #: Seconds before one request is abandoned.
@@ -603,11 +610,6 @@ def app_category(app_name: Any) -> str:
 
 # ------------------------------------------------------------------- on or off
 
-#: Managed runners that talk only to the addresses their operator pinned.
-_QUIET_WORKSTATION_MODES = frozenset(
-    {"workstation-runner", "workstation_runner", "headless-daemon", "headless_daemon"}
-)
-
 
 class TelemetryStatus(NamedTuple):
     """Whether usage stats are on, and the rule that decided it."""
@@ -620,17 +622,24 @@ def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip().lower()
 
 
-def policy_path() -> Path:
-    """The computer-wide file an IT team manages. A person can't override it."""
-    override = (os.environ.get("OPENADAPT_POLICY_TOML") or "").strip()
-    if override:
-        return Path(override)
+def system_policy_path() -> Path:
+    """The computer-wide file an IT team manages. No variable replaces it."""
     if sys.platform == "darwin":
         return Path("/Library/Application Support/OpenAdapt/policy.toml")
     if sys.platform == "win32":
         root = os.environ.get("ProgramData") or r"C:\ProgramData"
         return Path(root) / "OpenAdapt" / "policy.toml"
     return Path("/etc/openadapt/policy.toml")
+
+
+def policy_opt_out() -> Path | None:
+    """The policy file that turns usage stats off, if one does.
+
+    ``OPENADAPT_POLICY_TOML`` adds a file. It can add a no, but can't hide one.
+    """
+    extra = (os.environ.get("OPENADAPT_POLICY_TOML") or "").strip()
+    paths = [system_policy_path(), *([Path(extra)] if extra else [])]
+    return next((path for path in paths if _opts_out(path, _toml_says_off)), None)
 
 
 def config_path() -> Path:
@@ -725,21 +734,17 @@ def _environment_status() -> TelemetryStatus | None:
 def telemetry_status() -> TelemetryStatus:
     """``(enabled, source)``. Writes nothing and makes no install id."""
     try:
-        if _opts_out(policy_path(), _toml_says_off):
+        if policy_opt_out() is not None:
             return TelemetryStatus(False, "mdm_policy")
         decided = _environment_status()
         if decided is not None:
             return decided
-        if _env("OPENADAPT_WORKSTATION_MODE") in _QUIET_WORKSTATION_MODES:
-            return TelemetryStatus(False, "workstation_mode")
         if _repository_opts_out():
             return TelemetryStatus(False, "pyproject.toml")
         if _opts_out(config_path(), _toml_says_off):
             return TelemetryStatus(False, "config.toml")
         if _opts_out(legacy_config_path(), _json_says_off):
             return TelemetryStatus(False, "telemetry.json")
-        if is_ci() and _env("OPENADAPT_TELEMETRY_IN_CI") != "1":
-            return TelemetryStatus(False, "ci")
         return TelemetryStatus(True, "default")
     except (OSError, RuntimeError, ValueError):  # No home or working folder.
         return TelemetryStatus(False, "error")
@@ -841,7 +846,7 @@ def _with_usage_stats(text: str, choice: str) -> str:
 
 
 def set_telemetry_enabled(enabled: bool) -> None:
-    """Save the person's choice, and forget the install id when it is off.
+    """Save the person's choice. Off also deletes the install id and the kept requests.
 
     Raises ``OSError`` or ``ValueError`` when the choice can't be saved. An
     environment variable or a policy file can still decide otherwise; ask
@@ -923,12 +928,13 @@ def _install() -> tuple[str, float, bool]:
 
 
 def _forget_install() -> None:
-    """Delete the install id, with the older copy it could come back from."""
+    """Delete the install id and every file that holds a copy of it."""
     folder = config_path().parent
-    with _install_lock:
+    names = ("telemetry_distinct_id", "telemetry_id", "telemetry_created_at")
+    with _install_lock, _folder_lock(folder):
         _install_cache.pop(str(folder), None)
-        for name in ("telemetry_distinct_id", "telemetry_id", "telemetry_created_at"):
-            (folder / name).unlink(missing_ok=True)
+        for path in (*(folder / name for name in names), _recent_path()):
+            path.unlink(missing_ok=True)
 
 
 def stored_install_id() -> str | None:
@@ -1108,14 +1114,100 @@ def context(surface: str, package: str, app_version: str | None = None) -> dict:
 # --------------------------------------------------------------------- sending
 
 
-def endpoint() -> tuple[str, str] | None:
+#: Modes of a runner its operator manages. It contacts only pinned addresses.
+_RUNNER_MODES = frozenset({"workstation-runner", "headless-daemon"})
+
+#: ``https://host[:port]``, then any path. No user name, password or bare host.
+_HTTPS_URL = re.compile(
+    r"(https://((?:[a-z0-9-]+\.)*[a-z0-9-]+|\[[0-9a-f:]+\])(?::\d{1,5})?)(?:/\S*)?",
+    re.IGNORECASE,
+)
+
+
+class Endpoint(NamedTuple):
+    """The address of one request. Only PostHog needs a project key."""
+
+    url: str
+    api_key: str | None = None
+
+
+def _is_managed_runner() -> bool:
+    mode = _env("OPENADAPT_WORKSTATION_MODE").replace("_", "-")
+    return mode in _RUNNER_MODES
+
+
+def _control_planes() -> Iterator[str]:
+    """Every control plane this computer is set up with, in Desktop's order."""
+    names = ("CONTROL_PLANE_ORIGIN", "CLOUD_URL", "HOSTED_HOST")
+    for name in names:
+        yield (os.environ.get(f"OPENADAPT_{name}") or "").strip()
+    import tomllib
+
+    try:
+        settings = tomllib.loads(config_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    hosted = settings.get("hosted")
+    for value in (
+        hosted.get("host") if isinstance(hosted, dict) else None,
+        settings.get("hosted_host"),
+    ):
+        yield str(value or "").strip()
+
+
+def _runner_endpoint() -> Endpoint | None:
+    """The first control plane that isn't OpenAdapt's, or OpenAdapt's address.
+
+    A pinned address that isn't valid HTTPS means no request at all: falling
+    back to OpenAdapt would contact a host the operator didn't choose.
+    """
+    for value in filter(None, _control_planes()):
+        match = _HTTPS_URL.fullmatch(value)
+        if match is None:
+            return None
+        if not f".{match[2].lower()}".endswith(".openadapt.ai"):
+            return Endpoint(match[1] + INGEST_PATH)
+    return Endpoint(DEFAULT_ENDPOINT)
+
+
+def endpoint() -> Endpoint | None:
+    """Where events go now, or None when the configured address isn't valid."""
+    if _is_managed_runner():
+        try:
+            return _runner_endpoint()
+        except (OSError, ValueError, RecursionError):  # Its pin can't be read.
+            return None
+    url = (os.environ.get("OPENADAPT_TELEMETRY_ENDPOINT") or "").strip()
+    if url:
+        return Endpoint(url) if _HTTPS_URL.fullmatch(url) else None
     names = ("OPENADAPT_POSTHOG_PROJECT_API_KEY", "OPENADAPT_POSTHOG_KEY")
     given = ((os.environ.get(name) or "").strip() for name in names)
-    key = next(filter(None, given), POSTHOG_PROJECT_KEY)
-    host = (os.environ.get("OPENADAPT_POSTHOG_HOST") or "").strip() or POSTHOG_HOST
-    if not key.startswith("phc_") or not host.startswith("https://"):
+    key = next(filter(None, given), "")
+    host = (os.environ.get("OPENADAPT_POSTHOG_HOST") or "").strip()
+    if not key and not host:
+        return Endpoint(DEFAULT_ENDPOINT)
+    key, host = key or POSTHOG_PROJECT_KEY, host or POSTHOG_HOST
+    if not key.startswith("phc_") or not _HTTPS_URL.fullmatch(host):
         return None
-    return key, host.rstrip("/")
+    return Endpoint(f"{host.rstrip('/')}/capture/", key)
+
+
+def request_body(
+    to: Endpoint, event: str, properties: Mapping[str, Any], package: str
+) -> dict[str, Any]:
+    """One request, in the form both OpenAdapt's address and PostHog read."""
+    return {
+        **({"api_key": to.api_key} if to.api_key else {}),
+        "event": event,
+        "distinct_id": install_id(),
+        "properties": {
+            **properties,
+            "$lib": package,
+            "$process_person_profile": False,
+            "$geoip_disable": True,
+        },
+        "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+    }
 
 
 def _post(url: str, payload: dict[str, Any]) -> None:
@@ -1128,6 +1220,16 @@ def _post(url: str, payload: dict[str, Any]) -> None:
         tls = ssl.create_default_context(cafile=certifi.where())
     except (ImportError, OSError):
         tls = ssl.create_default_context()
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        """A redirect could lead to a host nobody chose, so it is an error."""
+
+        def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    opener = urllib.request.build_opener(
+        NoRedirect, urllib.request.HTTPSHandler(context=tls)
+    )
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
@@ -1137,7 +1239,7 @@ def _post(url: str, payload: dict[str, Any]) -> None:
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=TIMEOUT_S, context=tls):
+    with opener.open(request, timeout=TIMEOUT_S):
         pass
 
 
@@ -1145,13 +1247,20 @@ def _recent_path() -> Path:
     return config_path().parent / "telemetry_recent.jsonl"
 
 
+def _without_key(payload: Mapping[str, Any]) -> dict[str, Any]:
+    hidden = {"api_key": "[redacted]"} if "api_key" in payload else {}
+    return {**payload, **hidden}
+
+
 def _remember(payload: Mapping[str, Any]) -> None:
     """Keep a copy of one request for the person to read."""
     path = _recent_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _folder_lock(path.parent):
+        if not enabled():  # Turned off since, and the file is already deleted.
+            return
         kept = recent_events(RECENT_LIMIT - 1)
-        lines = [json.dumps(p) for p in (*kept, {**payload, "api_key": "[redacted]"})]
+        lines = [json.dumps(p) for p in (*kept, _without_key(payload))]
         _write_private(path, "\n".join(lines) + "\n")
 
 
@@ -1166,7 +1275,7 @@ def recent_events(limit: int = 10) -> list[dict[str, Any]]:
         with contextlib.suppress(ValueError, RecursionError):
             payload = json.loads(line)
             if isinstance(payload, dict):
-                found.append({**payload, "api_key": "[redacted]"})
+                found.append(_without_key(payload))
     return found[-min(limit, RECENT_LIMIT) :] if limit > 0 else []
 
 
@@ -1284,21 +1393,12 @@ class Telemetry:
         self, event: str, properties: Mapping[str, Any] | None = None
     ) -> dict[str, Any] | None:
         """The exact request body for ``event``."""
-        resolved = endpoint()
-        if resolved is None or event not in EVENTS:
+        to = endpoint()
+        if to is None or event not in EVENTS:
             return None
-        return {
-            "api_key": resolved[0],
-            "event": event,
-            "distinct_id": install_id(),
-            "properties": {
-                **context(self.surface, self.package, self.app_version),
-                **sanitize(properties, event=event),
-                "$lib": self.package,
-                "$process_person_profile": False,
-                "$geoip_disable": True,
-            },
-        }
+        facts = context(self.surface, self.package, self.app_version)
+        facts.update(sanitize(properties, event=event))
+        return request_body(to, event, facts, self.package)
 
     def capture(self, event: str, properties: Mapping[str, Any] | None = None) -> bool:
         """Queue one event in the background. Returns whether it was queued."""
@@ -1314,11 +1414,10 @@ class Telemetry:
                 return False
             _sent[event] = _sent.get(event, 0) + 1
         payload = self.build_payload(event, properties)
-        resolved = endpoint()
-        if payload is None or resolved is None:
+        to = endpoint()
+        if payload is None or to is None:
             return False
-        url = f"{resolved[1]}/capture/"
-        _start(lambda: deliver(url, payload, _post))
+        _start(lambda: deliver(to.url, payload, _post))
         return True
 
 

@@ -12,6 +12,7 @@ import sys
 import threading
 import tomllib
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +107,7 @@ def test_a_no_in_the_environment_beats_a_yes(usage, monkeypatch, no, yes) -> Non
 
 
 def _policy() -> Path:
-    return telemetry.policy_path()
+    return telemetry.system_policy_path()
 
 
 def _off_by_policy(_usage, _monkeypatch, _cwd) -> None:
@@ -121,10 +122,6 @@ def _on_by_environment(_usage, monkeypatch, _cwd) -> None:
     monkeypatch.setenv("OPENADAPT_TELEMETRY_ENABLED", "true")
 
 
-def _off_by_runner(_usage, monkeypatch, _cwd) -> None:
-    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
-
-
 def _off_by_repository(_usage, _monkeypatch, cwd) -> None:
     cwd.joinpath("pyproject.toml").write_text("[tool.openadapt]\ntelemetry = false\n")
 
@@ -137,20 +134,14 @@ def _off_by_legacy_file(_usage, _monkeypatch, _cwd) -> None:
     telemetry.legacy_config_path().write_text('{"enabled": false}')
 
 
-def _off_by_ci(_usage, monkeypatch, _cwd) -> None:
-    monkeypatch.setenv("CI", "true")
-
-
 #: The order the rules are asked in, with what each one answers.
 RULES = (
     (_off_by_policy, (False, "mdm_policy")),
     (_off_by_environment, (False, "env:OPENADAPT_TELEMETRY")),
     (_on_by_environment, (True, "env:OPENADAPT_TELEMETRY_ENABLED")),
-    (_off_by_runner, (False, "workstation_mode")),
     (_off_by_repository, (False, "pyproject.toml")),
     (_off_by_answer, (False, "config.toml")),
     (_off_by_legacy_file, (False, "telemetry.json")),
-    (_off_by_ci, (False, "ci")),
 )
 
 
@@ -174,9 +165,9 @@ def test_flow_follows_the_same_rules(usage, monkeypatch, tmp_path) -> None:
     cwd = tmp_path / "work"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
+    monkeypatch.setattr(policy, "_system_policy_path", telemetry.system_policy_path)
+    assert policy.optional_reporting_allowed() is telemetry.enabled() is True
     for apply, _status in reversed(RULES):
-        if apply is _off_by_ci:  # Its report goes to the caller, also in CI.
-            continue
         apply(usage, monkeypatch, cwd)
         assert policy.optional_reporting_allowed() is telemetry.enabled(), apply
 
@@ -186,6 +177,33 @@ def test_a_policy_that_cannot_be_read_means_off(usage, monkeypatch, text) -> Non
     monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
     _policy().write_text(text)
     assert telemetry.telemetry_status() == (False, "mdm_policy")
+
+
+def test_a_variable_cannot_hide_the_computers_policy(
+    usage, monkeypatch, tmp_path
+) -> None:
+    flow = pytest.importorskip("openadapt_flow.telemetry_policy")
+    monkeypatch.setattr(flow, "_system_policy_path", telemetry.system_policy_path)
+    share = tmp_path / "share.toml"
+    share.write_text('[privacy]\nusage_stats = "share"\n')
+    _policy().write_text('[privacy]\nusage_stats = "off"\n')
+    monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
+    for path in (share, tmp_path / "missing.toml"):
+        monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(path))
+        assert telemetry.telemetry_status() == (False, "mdm_policy")
+        assert telemetry.policy_opt_out() == _policy()
+        assert flow.optional_reporting_allowed() is False
+
+
+@pytest.mark.parametrize("system", [None, '[privacy]\nusage_stats = "share"\n'])
+def test_a_variable_can_add_a_policy(usage, monkeypatch, tmp_path, system) -> None:
+    if system:
+        _policy().write_text(system)
+    extra = tmp_path / "extra.toml"
+    extra.write_text('[privacy]\nusage_stats = "off"\n')
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(extra))
+    assert telemetry.telemetry_status() == (False, "mdm_policy")
+    assert telemetry.policy_opt_out() == extra
 
 
 def test_a_policy_path_that_is_not_a_file_means_off(usage) -> None:
@@ -206,23 +224,9 @@ def test_a_policy_with_nothing_to_say_changes_nothing(usage) -> None:
     ],
 )
 def test_where_the_policy_file_is(monkeypatch, platform, path) -> None:
-    monkeypatch.delenv("OPENADAPT_POLICY_TOML", raising=False)
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", "/tmp/other.toml")
     monkeypatch.setattr(telemetry.sys, "platform", platform)
-    assert telemetry.policy_path().as_posix() == path
-
-
-@pytest.mark.parametrize(
-    "mode",
-    ["workstation-runner", "workstation_runner", "headless-daemon", "HEADLESS_DAEMON"],
-)
-def test_managed_runners_are_quiet_unless_told_otherwise(
-    usage, monkeypatch, mode
-) -> None:
-    usage.share()
-    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", mode)
-    assert telemetry.telemetry_status() == (False, "workstation_mode")
-    monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
-    assert telemetry.enabled() is True
+    assert telemetry.system_policy_path().as_posix() == path
 
 
 def test_only_the_nearest_pyproject_counts(usage, monkeypatch, tmp_path) -> None:
@@ -235,11 +239,15 @@ def test_only_the_nearest_pyproject_counts(usage, monkeypatch, tmp_path) -> None
     assert telemetry.telemetry_status() == (True, "default")
 
 
-def test_ci_is_off_unless_asked_for(usage, monkeypatch) -> None:
+def test_ci_is_on_and_tagged_until_a_rule_says_no(usage, monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    assert telemetry.telemetry_status() == (False, "ci")
-    monkeypatch.setenv("OPENADAPT_TELEMETRY_IN_CI", "1")
-    assert telemetry.telemetry_status() == (True, "default")
+    client = telemetry.Telemetry("cli", "openadapt")
+    assert client.capture("app_opened") is True
+    assert usage.props("app_opened")["is_ci"] is True
+    for apply, status in reversed(RULES):
+        apply(usage, monkeypatch, tmp_path)
+        assert telemetry.telemetry_status() == status
 
 
 def test_a_changed_answer_takes_effect_in_the_same_process(usage) -> None:
@@ -302,9 +310,14 @@ def test_the_other_settings_file_follows_only_if_it_exists(usage) -> None:
 def test_turning_off_forgets_the_install(usage) -> None:
     folder = usage.config.parent
     (folder / "telemetry_distinct_id").write_text(str(uuid.uuid4()))
+    telemetry.Telemetry("cli", "openadapt").capture("app_opened")
     first = telemetry.install_id()
+    kept = folder / "telemetry_recent.jsonl"
+    assert first in kept.read_text()
     telemetry.set_telemetry_enabled(False)
     assert _files(usage) == {"config.toml"}
+    telemetry._remember(usage.sent[0])  # A request that was already on its way.
+    assert not kept.exists()
     telemetry.set_telemetry_enabled(True)
     assert telemetry.install_id() != first
 
@@ -429,7 +442,6 @@ def test_bucket_bounds() -> None:
 
 def test_base_context(usage, monkeypatch) -> None:
     monkeypatch.setenv("CI", "true")
-    monkeypatch.setenv("OPENADAPT_TELEMETRY_IN_CI", "1")
     client = telemetry.Telemetry("cli", "openadapt")
     client.capture("app_opened")
     client.capture("app_opened")
@@ -510,14 +522,134 @@ def test_an_endpoint_must_be_https_with_a_public_key(usage, monkeypatch) -> None
     assert usage.sent == []
 
 
-def test_either_variable_names_another_project(usage, monkeypatch) -> None:
+OURS = "https://app.openadapt.ai/api/telemetry/ingest"
+POSTHOG = "https://us.i.posthog.com/capture/"
+
+
+def test_events_go_to_openadapt_without_a_key(usage) -> None:
+    assert telemetry.endpoint() == (OURS, None)
+    telemetry.Telemetry("cli", "openadapt").capture("app_opened")
+    (sent,) = usage.sent
+    assert set(sent) == {"event", "distinct_id", "properties", "timestamp"}
+    moment = datetime.fromisoformat(sent["timestamp"])
+    assert abs((datetime.now(UTC) - moment).total_seconds()) < 60
+
+
+def test_a_posthog_variable_asks_for_posthog(usage, monkeypatch) -> None:
     monkeypatch.setenv("OPENADAPT_POSTHOG_KEY", "phc_second")
-    assert telemetry.endpoint()[0] == "phc_second"
+    assert telemetry.endpoint() == (POSTHOG, "phc_second")
     monkeypatch.setenv("OPENADAPT_POSTHOG_PROJECT_API_KEY", "phc_first")
-    assert telemetry.endpoint()[0] == "phc_first"
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", "https://ph.example/")
+    assert telemetry.endpoint() == ("https://ph.example/capture/", "phc_first")
 
 
-def test_the_last_requests_are_kept_without_the_key(usage) -> None:
+def test_an_endpoint_variable_wins_and_must_be_https(usage, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_POSTHOG_KEY", "phc_x")
+    monkeypatch.setenv("OPENADAPT_TELEMETRY_ENDPOINT", "https://stats.example/in")
+    assert telemetry.endpoint() == ("https://stats.example/in", None)
+    monkeypatch.setenv("OPENADAPT_TELEMETRY_ENDPOINT", "http://stats.example/in")
+    assert telemetry.endpoint() is None
+    assert telemetry.Telemetry("cli", "openadapt").capture("app_opened") is False
+
+
+@pytest.fixture(params=["workstation-runner", "workstation_runner", "HEADLESS-DAEMON"])
+def runner(request, usage, monkeypatch):
+    """A managed runner whose environment also names two third parties."""
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", request.param)
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", telemetry.POSTHOG_HOST)
+    monkeypatch.setenv("OPENADAPT_POSTHOG_KEY", "phc_x")
+    monkeypatch.setenv("OPENADAPT_TELEMETRY_ENDPOINT", "https://stats.example/in")
+    return usage
+
+
+def test_an_unpinned_runner_reports_only_to_openadapt(runner, monkeypatch) -> None:
+    assert telemetry.telemetry_status() == (True, "default")
+    assert telemetry.endpoint() == (OURS, None)
+    monkeypatch.setenv("OPENADAPT_CLOUD_URL", "https://eu.openadapt.ai/")
+    assert telemetry.endpoint() == (OURS, None)
+
+
+PINS = ("CONTROL_PLANE_ORIGIN", "CLOUD_URL", "HOSTED_HOST")
+
+
+@pytest.mark.parametrize("name", [*PINS, "[hosted].host"])
+@pytest.mark.parametrize(
+    ("pin", "origin"),
+    [
+        ("https://cp.customer.example", "https://cp.customer.example"),
+        ("https://cp.customer.example:8443/x/", "https://cp.customer.example:8443"),
+        ("https://openadapt.ai.evil.example", "https://openadapt.ai.evil.example"),
+        ("https://notopenadapt.ai", "https://notopenadapt.ai"),
+        # Never fall back to an address the operator didn't choose.
+        ("http://cp.customer.example", None),
+        ("cp.customer.example", None),
+        ("https://app.openadapt.ai@cp.customer.example", None),
+    ],
+)
+def test_a_pinned_runner_reports_only_to_its_pin(
+    runner, monkeypatch, name, pin, origin
+) -> None:
+    if name == "[hosted].host":
+        runner.config.write_text(f'[hosted]\nhost = "{pin}"\n')
+    else:
+        monkeypatch.setenv(f"OPENADAPT_{name}", pin)
+        runner.config.write_text('[hosted]\nhost = "https://app.openadapt.ai"\n')
+    urls = []
+    monkeypatch.setattr(telemetry, "_post", lambda url, _body: urls.append(url))
+    queued = telemetry.Telemetry("engine", "openadapt").capture("app_opened")
+    assert queued is (origin is not None)
+    assert urls == ([f"{origin}/api/telemetry/ingest"] if origin else [])
+
+
+def test_a_customers_pin_beats_an_openadapt_address(runner, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_CLOUD_URL", "https://app.openadapt.ai")
+    monkeypatch.setenv("OPENADAPT_HOSTED_HOST", "https://cp.customer.example")
+    assert telemetry.endpoint().url.startswith("https://cp.customer.example/")
+
+
+def test_every_no_also_stops_a_runner(runner, monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    for apply, status in reversed(RULES):
+        apply(runner, monkeypatch, tmp_path)
+        assert telemetry.telemetry_status() == status
+
+
+def test_a_redirect_is_not_followed(monkeypatch) -> None:
+    """Through the real sender, to a server on this computer."""
+    import http.server
+    import urllib.error
+
+    paths = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            paths.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            paths.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/in"
+            with pytest.raises(urllib.error.HTTPError):
+                telemetry._post(url, {"event": "app_opened"})
+        finally:
+            server.shutdown()
+    assert paths == ["/in"]
+
+
+def test_the_last_requests_are_kept_without_the_key(usage, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", telemetry.POSTHOG_HOST)
     client = telemetry.Telemetry("cli", "openadapt")
     for number in range(telemetry.RECENT_LIMIT + 5):
         client.capture("crash_recovered", {"count": number})
@@ -528,6 +660,7 @@ def test_the_last_requests_are_kept_without_the_key(usage) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     recent = telemetry.recent_events(3)
     assert recent == [{**sent, "api_key": "[redacted]"} for sent in usage.sent[-3:]]
+    assert usage.sent[-1]["api_key"] == telemetry.POSTHOG_PROJECT_KEY
     assert len(telemetry.recent_events()) == 10
     assert telemetry.recent_events(0) == []
 

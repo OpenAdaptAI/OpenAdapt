@@ -297,7 +297,8 @@ reviewers are in
 **Anonymous usage stats are on by default.** On first launch Desktop shows a
 notice with **Got it**, **Turn off** and **Inspect what's sent**. Change it any
 time in **Settings → Usage stats**, which also lists the last 10 events, or run
-`openadapt telemetry off`. Turning them off deletes the install ID.
+`openadapt telemetry off`. Turning them off deletes the install ID and the
+listed events.
 
 The answer also covers the `openadapt` command, the recorder, the tray and
 `openadapt.wrap` on this computer.
@@ -315,8 +316,8 @@ or ended. Each event carries only:
   error
 
 It never sends screen content, keystrokes, window titles, file paths, task
-text, workflow names, item values, setting values, or error messages. PostHog
-is asked not to create a person profile or look up a location.
+text, workflow names, item values, setting values, or error messages.
+Events go to `https://app.openadapt.ai/api/telemetry/ingest`.
 [Usage stats](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/docs/design/telemetry-design.md)
 lists every event and every allowed value.
 
@@ -343,10 +344,11 @@ the saved choice:
 | `OPENADAPT_TELEMETRY=0` | Same as above |
 | `OPENADAPT_TELEMETRY_ENABLED=false` | Same as above |
 | `OPENADAPT_TELEMETRY=1`, `OPENADAPT_TELEMETRY_ENABLED=true` | Usage stats on, without the notice |
-| `OPENADAPT_WORKSTATION_MODE=workstation-runner` | Usage stats off unless a variable above turns them on |
+| `OPENADAPT_WORKSTATION_MODE=workstation-runner` | Usage stats go only to the control plane set for the runner, or to OpenAdapt if none is set. The last two rows don't apply |
 | `OPENADAPT_UPDATE_CHECK=false` | Update check off |
 | `OPENADAPT_EMAIL_SIGNUP=false` | The release-notes signup sends nothing |
-| `OPENADAPT_POSTHOG_KEY`, `OPENADAPT_POSTHOG_HOST` | Send usage stats to another PostHog project |
+| `OPENADAPT_TELEMETRY_ENDPOINT` | Send usage stats to another HTTPS address |
+| `OPENADAPT_POSTHOG_KEY`, `OPENADAPT_POSTHOG_HOST` | Send usage stats to a PostHog project |
 
 For zero egress on managed computers, IT can deploy `policy.toml` with
 `usage_stats = "off"` under `[privacy]`. Desktop then shows the switch as

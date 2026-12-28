@@ -15,11 +15,9 @@ from openadapt import telemetry as core
 #: Why a rule decided, in words. The key is ``telemetry_status().source``.
 _REASONS = {
     "mdm_policy": "this computer's policy file, which your IT team manages",
-    "workstation_mode": "OPENADAPT_WORKSTATION_MODE names a managed runner",
     "pyproject.toml": "the nearest pyproject.toml, under [tool.openadapt]",
     "config.toml": "your settings file",
     "telemetry.json": "the settings file of the openadapt-telemetry package",
-    "ci": "this is a CI machine",
     "default": "nothing turns it off",
     "error": "the settings couldn't be read",
 }
@@ -33,7 +31,7 @@ def _reason(source: str) -> str:
 
 def _path(source: str) -> str:
     paths = {
-        "mdm_policy": core.policy_path,
+        "mdm_policy": core.policy_opt_out,
         "config.toml": core.config_path,
         "telemetry.json": core.legacy_config_path,
     }
@@ -50,7 +48,7 @@ def status() -> None:
     """Show whether usage stats are on, and what decided it."""
     enabled, source = core.telemetry_status()
     endpoint = core.endpoint()
-    address = f"{endpoint[1]}/capture/" if endpoint else "none (not a valid address)"
+    address = endpoint.url if endpoint else "none (not a valid address)"
     click.echo(f"Usage stats: {'on' if enabled else 'off'}")
     click.echo(f"Source:      {source}: {_reason(source)}{_path(source)}")
     click.echo(f"Install ID:  {core.stored_install_id() or 'none'}")
@@ -77,7 +75,7 @@ def _save(enabled: bool) -> None:
 
 @telemetry.command("off")
 def off() -> None:
-    """Stop usage stats and delete this computer's install ID."""
+    """Stop usage stats. Deletes the install ID and the kept requests."""
     _save(False)
     enabled, source = core.telemetry_status()
     if enabled:
@@ -85,7 +83,10 @@ def off() -> None:
             f"Your choice is saved, but usage stats are still on because of "
             f"{_reason(source)}. Unset it, or set DO_NOT_TRACK=1."
         )
-    click.echo("Usage stats are off. The install ID on this computer is deleted.")
+    click.echo(
+        "Usage stats are off. The install ID and the kept requests on this "
+        "computer are deleted."
+    )
     click.echo(f"Saved in {core.config_path()}")
 
 
@@ -121,7 +122,7 @@ def inspect(limit: int, as_json: bool) -> None:
         click.echo(json.dumps(events, indent=2))
         return
     if not events:
-        click.echo("No usage stats have been sent from this computer.")
+        click.echo("This computer has no kept requests.")
         return
     for event in events:
         click.echo(json.dumps(event, indent=2))

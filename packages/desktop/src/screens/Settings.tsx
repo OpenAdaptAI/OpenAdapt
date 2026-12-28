@@ -52,13 +52,9 @@ function usageStatsLock(settings: PrivacySettings): string | null {
   if (rule.startsWith("env:")) {
     return `Turned ${state} by the environment variable ${rule.slice(4)} on this computer.`;
   }
-  if (rule === "workstation_mode") {
-    return `Turned ${state} because OPENADAPT_WORKSTATION_MODE makes this computer a managed runner.`;
-  }
   if (rule === "pyproject.toml") {
     return `Turned ${state} by the pyproject.toml in the folder OpenAdapt was started from.`;
   }
-  if (rule === "ci") return `Turned ${state} because this is a CI machine.`;
   return `Turned ${state} because OpenAdapt couldn't read this computer's settings.`;
 }
 
@@ -367,7 +363,7 @@ export function Settings({
             Share anonymous usage stats
             <span className="hint" style={{ display: "block" }}>
               {(privacy && usageStatsLock(privacy)) ??
-                "Each event carries a random install ID, the app version, and the operating system. Turning this off deletes the ID, and nothing is sent while it's off."}
+                "Each event carries a random install ID, the app version, and the operating system. Turning this off deletes the ID and the recent events, and nothing is sent while it's off."}
             </span>
           </span>
         </label>

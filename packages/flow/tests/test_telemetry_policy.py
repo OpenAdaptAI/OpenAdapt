@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from openadapt_flow import telemetry_policy
 from openadapt_flow.failure_signals import failure_signal_sharing_enabled
 
 
@@ -18,11 +19,13 @@ def computer(monkeypatch, tmp_path: Path) -> Path:
         "OPENADAPT_TELEMETRY_ENABLED",
         "OPENADAPT_WORKSTATION_MODE",
         "OPENADAPT_CONFIG_TOML",
+        "OPENADAPT_POLICY_TOML",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(tmp_path / "policy.toml"))
+    policy = tmp_path / "policy.toml"
+    monkeypatch.setattr(telemetry_policy, "_system_policy_path", lambda: policy)
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
@@ -36,8 +39,9 @@ def _write(path: Path, text: str) -> None:
 
 def test_sharing_is_on_when_nothing_turns_it_off(computer, monkeypatch) -> None:
     assert failure_signal_sharing_enabled() is True
-    # The summary goes to the control plane that asked for the run, in CI too.
+    # It goes to the control plane that asked for the run, whatever ran it.
     monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
     assert failure_signal_sharing_enabled() is True
 
 
@@ -48,8 +52,6 @@ def test_sharing_is_on_when_nothing_turns_it_off(computer, monkeypatch) -> None:
         ("DO_NOT_TRACK", "on"),
         ("OPENADAPT_TELEMETRY", "0"),
         ("OPENADAPT_TELEMETRY_ENABLED", "false"),
-        ("OPENADAPT_WORKSTATION_MODE", "workstation-runner"),
-        ("OPENADAPT_WORKSTATION_MODE", "headless_daemon"),
     ],
 )
 def test_the_environment_turns_it_off(computer, monkeypatch, name, value) -> None:
@@ -76,7 +78,6 @@ def test_a_file_turns_it_off(computer, path, text) -> None:
 def test_an_explicit_yes_beats_everything_but_a_no_and_the_policy(
     computer, monkeypatch
 ) -> None:
-    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
     _write(computer / ".openadapt/config.toml", '[privacy]\nusage_stats = "off"\n')
     monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
     assert failure_signal_sharing_enabled() is True

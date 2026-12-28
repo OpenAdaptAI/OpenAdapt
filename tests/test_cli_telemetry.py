@@ -210,7 +210,7 @@ def test_status_names_the_rule_and_makes_no_id(usage, monkeypatch) -> None:
     assert "default" in result.output
     assert "Install ID:  none" in result.output
     assert str(usage.config) in result.output
-    assert "https://us.i.posthog.com/capture/" in result.output
+    assert "https://app.openadapt.ai/api/telemetry/ingest" in result.output
     assert _written(usage) == set()
 
     made = telemetry.install_id()
@@ -231,11 +231,20 @@ def test_off_then_on(usage) -> None:
 
 
 def test_on_says_what_still_turns_it_off(usage, monkeypatch) -> None:
-    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "headless-daemon")
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
     result = _run("telemetry", "on")
     assert result.exit_code == 0
     assert "Usage stats are on." not in result.output
-    assert "OPENADAPT_WORKSTATION_MODE" in result.stderr
+    assert "DO_NOT_TRACK" in result.stderr
+
+
+def test_status_names_the_policy_file_that_decides(
+    usage, monkeypatch, tmp_path
+) -> None:
+    extra = tmp_path / "extra.toml"
+    extra.write_text('[privacy]\nusage_stats = "off"\n')
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(extra))
+    assert str(extra) in _run("telemetry", "status").output
 
 
 def test_off_says_so_when_a_variable_keeps_it_on(usage, monkeypatch) -> None:
@@ -255,9 +264,9 @@ def test_a_choice_that_cannot_be_saved_is_an_error(usage) -> None:
 
 
 def test_inspect_shows_what_was_sent(usage, probe) -> None:
-    assert "No usage stats have been sent" in _run("telemetry", "inspect").output
+    assert "no kept requests" in _run("telemetry", "inspect").output
     _run("doctor", SECRET)
-    expected = [{**payload, "api_key": "[redacted]"} for payload in usage.sent]
+    expected = usage.sent
     assert json.loads(_run("telemetry", "inspect", "--json").output) == expected
     last = _run("telemetry", "inspect", "--limit", "1").stdout
     assert json.loads(last) == expected[-1]
