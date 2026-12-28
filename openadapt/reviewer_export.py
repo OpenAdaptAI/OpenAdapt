@@ -479,8 +479,10 @@ def _from_run_dir(run_dir: Path, keys: Path | None, card: Any) -> dict[str, Any]
         # A summary's digest alone is unsigned. Cross-check its display fields
         # against the report covered by the Seal or the receipt below.
         facts = _report_facts(report)
-        if checked.bundle_digest != report.get("bundle_content_digest") or any(
-            getattr(checked, name) != value for name, value in facts.items()
+        shown = {name: getattr(checked, name) for name in facts}
+        if (
+            checked.bundle_digest != report.get("bundle_content_digest")
+            or shown != facts
         ):
             raise ReviewerExportError(
                 "Not verified: the run summary differs from report.json."
