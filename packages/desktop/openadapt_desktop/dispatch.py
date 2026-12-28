@@ -44,7 +44,7 @@ from urllib.parse import urlsplit
 
 from loguru import logger
 
-from openadapt_desktop import pairing_confirm
+from openadapt_desktop import pairing_confirm, telemetry_hooks
 from openadapt_desktop.chrome_profile import dispatch_handlers as chrome_profile_handlers
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.macos_permissions import control_permission_guidance
@@ -391,7 +391,7 @@ class EngineDispatcher:
             # usage stats and the update check (window wire only)
             "get_privacy_settings": self.get_privacy_settings,
             "set_usage_stats": self.set_usage_stats,
-            "get_recent_telemetry_events": self.get_recent_telemetry_events,
+            "get_recent_telemetry_events": telemetry_hooks.recent_events,
             "set_update_check": self.set_update_check,
             "get_update_status": self.get_update_status,
             "subscribe_release_notes": self.subscribe_release_notes,
@@ -527,8 +527,7 @@ class EngineDispatcher:
         handler = self._handlers.get(cmd)
         if handler is None:
             raise KeyError(f"Unknown command: {cmd}")
-        from openadapt_desktop.telemetry_hooks import observe
-        return observe(self, cmd, params or {}, handler)
+        return telemetry_hooks.observe(self, cmd, params or {}, handler)
 
     # ------------------------------------------------------- recording
 
@@ -6078,12 +6077,6 @@ class EngineDispatcher:
         from openadapt_desktop import telemetry
 
         return telemetry.set_sharing(params.get("share"))
-
-    def get_recent_telemetry_events(self, **params: Any) -> dict:
-        """The last usage-stats requests from this computer, as sent."""
-        from openadapt_desktop import _telemetry_core as core
-
-        return {"events": core.recent_events(limit=10)}
 
     def subscribe_release_notes(self, **params: Any) -> dict:
         """Send the optional release-notes signup (release_notes_signup.py).

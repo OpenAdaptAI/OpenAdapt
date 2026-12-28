@@ -224,6 +224,11 @@ def observe(
                 telemetry.logger.debug("Usage stats for %s skipped", cmd)
 
 
+def recent_events(**_params: Any) -> dict:
+    """Show the last ten local requests with project keys redacted."""
+    return {"events": core.recent_events(limit=10)}
+
+
 def window_event(**params: Any) -> dict:
     """A screen the window showed, by its fixed name only."""
     event = params.get("event")

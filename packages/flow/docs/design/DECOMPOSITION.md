@@ -617,7 +617,7 @@ The `build_parser` split lowered `__main__.py`: each top-level command's registr
 | `packages/flow/openadapt_flow/__main__.py` | 10341 |
 | `packages/flow/openadapt_flow/qualification/__init__.py` | 4891 |
 | `packages/flow/openadapt_flow/ir.py` | 6809 |
-| `packages/desktop/openadapt_desktop/dispatch.py` | 6497 |
+| `packages/desktop/openadapt_desktop/dispatch.py` | 6491 |
 | `packages/capture/openadapt_capture/recorder.py` | 4835 |
 | `packages/flow/openadapt_flow/interactive_recorder.py` | 4808 |
 | `packages/flow/openadapt_flow/runtime/durable/attended.py` | 4368 |
