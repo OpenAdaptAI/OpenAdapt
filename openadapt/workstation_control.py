@@ -18,11 +18,14 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
+import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -35,6 +38,22 @@ CONTROL_MAC_DOMAIN = b"openadapt.control.v1|"
 # macOS/BSD sockaddr_un.sun_path is 104 bytes including the trailing NUL byte.
 MAX_UNIX_SOCKET_PATH_BYTES = 103
 MAX_MESSAGE_BYTES = 65_536
+DEFAULT_MAX_WORKERS = 8
+
+MAC_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}\Z")
+
+_MUTATION_ALLOWED_STATES: frozenset[str] = frozenset({"idle", "writing"})
+
+_CONTAINED_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    ArithmeticError,
+    AttributeError,
+    AssertionError,
+)
 
 CONTROL_COMMANDS_V1: frozenset[str] = frozenset(
     {
@@ -71,6 +90,10 @@ class MutationStatus(str, Enum):
 
 class ControlChannelError(RuntimeError):
     """Raised when the local control channel encounters a transport or protocol error."""
+
+    def __init__(self, message: str, *, error_code: str = "control_error") -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 def validate_secret_key(secret_key: bytes) -> bytes:
@@ -120,10 +143,13 @@ class WorkstationControlRuntime:
         profile_id: str = "unassigned",
         profile_revision: int = 0,
         on_panic_stop: Callable[[], None] | None = None,
+        on_panic_abort: Callable[[], None] | None = None,
         on_enroll: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         on_rotate: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         abort_timeout_seconds: float = 2.0,
     ) -> None:
+        if on_panic_stop is not None and on_panic_abort is not None:
+            raise ValueError("specify at most one of on_panic_stop or on_panic_abort")
         self._lock = threading.Lock()
         self._mode = mode
         self._state = "idle"
@@ -133,7 +159,9 @@ class WorkstationControlRuntime:
         self._last_error_code: str | None = None
         self._panic_stop_event = threading.Event()
         self._in_flight_mutations: dict[str, MutationStatus] = {}
-        self._on_panic_stop = on_panic_stop
+        self._on_panic_stop = (
+            on_panic_abort if on_panic_abort is not None else on_panic_stop
+        )
         self._on_enroll = on_enroll
         self._on_rotate = on_rotate
         self._abort_timeout_seconds = abort_timeout_seconds
@@ -144,17 +172,64 @@ class WorkstationControlRuntime:
         return self._panic_stop_event.is_set()
 
     def begin_mutation(self, operation_id: str) -> None:
-        """Register an in-flight mutating operation."""
+        """Register an in-flight mutating operation if runtime state permits writes."""
         with self._lock:
+            if (
+                self._panic_stop_event.is_set()
+                or self._state not in _MUTATION_ALLOWED_STATES
+            ):
+                raise ControlChannelError(
+                    f"cannot begin mutation while runtime state is {self._state!r}",
+                    error_code="mutation_refused",
+                )
+            if (
+                self._in_flight_mutations.get(operation_id)
+                is MutationStatus.RECONCILIATION_REQUIRED
+            ):
+                raise ControlChannelError(
+                    f"operation {operation_id!r} requires reconciliation before reuse",
+                    error_code="reconciliation_required",
+                )
             self._in_flight_mutations[operation_id] = MutationStatus.IN_FLIGHT
             self._state = "writing"
 
     def complete_mutation(self, operation_id: str) -> None:
-        """Mark a mutating operation cleanly completed."""
+        """Mark an in-flight mutating operation cleanly completed.
+
+        Operations already marked ``reconciliation_required`` are sticky and
+        cannot be cleared by ``complete_mutation``; call ``reconcile_operation``.
+        """
         with self._lock:
-            self._in_flight_mutations.pop(operation_id, None)
+            status = self._in_flight_mutations.get(operation_id)
+            if status is MutationStatus.RECONCILIATION_REQUIRED:
+                return
+            if status is MutationStatus.IN_FLIGHT:
+                self._in_flight_mutations.pop(operation_id, None)
             if not self._in_flight_mutations and self._state == "writing":
                 self._state = "idle"
+
+    def reconcile_operation(self, operation_id: str) -> bool:
+        """Explicitly clear a ``reconciliation_required`` operation after review."""
+        with self._lock:
+            status = self._in_flight_mutations.get(operation_id)
+            if status is not MutationStatus.RECONCILIATION_REQUIRED:
+                return False
+            self._in_flight_mutations.pop(operation_id, None)
+            has_unresolved = any(
+                s is MutationStatus.RECONCILIATION_REQUIRED
+                for s in self._in_flight_mutations.values()
+            )
+            if (
+                not has_unresolved
+                and self._state == MutationStatus.RECONCILIATION_REQUIRED.value
+            ):
+                if self._panic_stop_event.is_set():
+                    self._state = "panic_stopped"
+                elif self._in_flight_mutations:
+                    self._state = "writing"
+                else:
+                    self._state = "idle"
+            return True
 
     def mutation_status(self, operation_id: str) -> str | None:
         """Return the tracked status for an operation ID, or None if not tracked."""
@@ -247,7 +322,14 @@ class WorkstationControlRuntime:
 
         if command == "enroll":
             if self._on_enroll is not None:
-                return dict(self._on_enroll(args))
+                try:
+                    return dict(self._on_enroll(args))
+                except _CONTAINED_ERRORS as exc:
+                    self.set_last_error_code("enroll_callback_error")
+                    raise ControlChannelError(
+                        "enroll handler failed",
+                        error_code="enroll_callback_error",
+                    ) from exc
             with self._lock:
                 if isinstance(args.get("profile_id"), str):
                     self._profile_id = args["profile_id"]
@@ -259,11 +341,24 @@ class WorkstationControlRuntime:
                 }
 
         if command == "rotate":
-            if self._on_rotate is not None:
+            if self._on_rotate is None:
+                raise ControlChannelError(
+                    "rotate handler is not configured",
+                    error_code="rotate_not_configured",
+                )
+            try:
                 return dict(self._on_rotate(args))
-            return {"rotated": True}
+            except _CONTAINED_ERRORS as exc:
+                self.set_last_error_code("rotate_callback_error")
+                raise ControlChannelError(
+                    "rotate handler failed",
+                    error_code="rotate_callback_error",
+                ) from exc
 
-        raise ControlChannelError(f"unsupported command: {command}")
+        raise ControlChannelError(
+            f"unsupported command: {command}",
+            error_code="unknown_command",
+        )
 
     def _execute_panic_stop(self) -> dict[str, Any]:
         self._panic_stop_event.set()
@@ -278,20 +373,26 @@ class WorkstationControlRuntime:
                 elif status is MutationStatus.RECONCILIATION_REQUIRED:
                     marked.append(op_id)
             self._state = (
-                MutationStatus.RECONCILIATION_REQUIRED.value if marked else "stopped"
+                MutationStatus.RECONCILIATION_REQUIRED.value
+                if marked
+                else "panic_stopped"
             )
             self._last_error_code = "panic_stop"
             new_state = self._state
 
         abort_completed = True
         if self._on_panic_stop is not None:
+            callback_succeeded = threading.Event()
             abort_thread = threading.Thread(
                 target=self._invoke_abort_callback,
+                args=(callback_succeeded,),
                 daemon=True,
             )
             abort_thread.start()
             abort_thread.join(timeout=self._abort_timeout_seconds)
-            abort_completed = not abort_thread.is_alive()
+            abort_completed = (
+                not abort_thread.is_alive() and callback_succeeded.is_set()
+            )
 
         return {
             "state": new_state,
@@ -300,18 +401,37 @@ class WorkstationControlRuntime:
             "reconciliation_required_ops": marked,
         }
 
-    def _invoke_abort_callback(self) -> None:
+    def _invoke_abort_callback(self, callback_succeeded: threading.Event) -> None:
         if self._on_panic_stop is None:
             return
         try:
             self._on_panic_stop()
-        except (OSError, RuntimeError, ValueError):
+        except _CONTAINED_ERRORS:
             self.set_last_error_code("panic_abort_callback_error")
+            return
+        callback_succeeded.set()
 
 
-def _read_json_line(conn: socket.socket) -> dict[str, Any]:
+def _apply_deadline(conn: socket.socket, deadline: float | None) -> None:
+    if deadline is None:
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ControlChannelError(
+            "request deadline exceeded",
+            error_code="request_timeout",
+        )
+    conn.settimeout(remaining)
+
+
+def _read_json_line(
+    conn: socket.socket,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     buf = bytearray()
     while len(buf) < MAX_MESSAGE_BYTES:
+        _apply_deadline(conn, deadline)
         chunk = conn.recv(4096)
         if not chunk:
             break
@@ -330,7 +450,13 @@ def _read_json_line(conn: socket.socket) -> dict[str, Any]:
     return decoded
 
 
-def _write_json_line(conn: socket.socket, payload: Mapping[str, Any]) -> None:
+def _write_json_line(
+    conn: socket.socket,
+    payload: Mapping[str, Any],
+    *,
+    deadline: float | None = None,
+) -> None:
+    _apply_deadline(conn, deadline)
     encoded = (
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         + b"\n"
@@ -348,14 +474,42 @@ class LocalControlServer:
         runtime: WorkstationControlRuntime,
         *,
         client_timeout_seconds: float = 5.0,
+        max_workers: int = DEFAULT_MAX_WORKERS,
     ) -> None:
+        if client_timeout_seconds <= 0:
+            raise ValueError("client_timeout_seconds must be positive")
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
         self.socket_path = validate_unix_socket_path(Path(socket_path))
         self._secret_key = validate_secret_key(secret_key)
         self.runtime = runtime
         self._client_timeout_seconds = client_timeout_seconds
+        self._max_workers = max_workers
         self._sock: socket.socket | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._conns_lock = threading.Lock()
+        self._active_conns: set[socket.socket] = set()
+
+    @staticmethod
+    def _safe_close(sock: socket.socket) -> None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _unlink_existing_socket_only(self) -> None:
+        try:
+            st = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(st.st_mode):
+            raise ControlChannelError(
+                f"refusing to unlink non-socket path: {self.socket_path}",
+                error_code="unsafe_socket_path",
+            )
+        self.socket_path.unlink()
 
     def start(self) -> None:
         """Create 0o700 directory, bind 0o600 AF_UNIX socket, and start accept loop."""
@@ -363,8 +517,7 @@ class LocalControlServer:
         parent.mkdir(parents=True, exist_ok=True)
         os.chmod(parent, 0o700)
 
-        if self.socket_path.exists() or self.socket_path.is_symlink():
-            self.socket_path.unlink()
+        self._unlink_existing_socket_only()
 
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.bind(str(self.socket_path))
@@ -373,6 +526,10 @@ class LocalControlServer:
         sock.settimeout(0.2)
         self._sock = sock
         self._stop_event.clear()
+        self._executor = ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="openadapt-control-worker",
+        )
 
         self._thread = threading.Thread(
             target=self._accept_loop,
@@ -382,18 +539,26 @@ class LocalControlServer:
         self._thread.start()
 
     def stop(self) -> None:
-        """Stop the accept loop, close the socket, and unlink the socket file."""
+        """Stop the accept loop, close sockets, shut down workers, and unlink socket."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
         if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+            self._safe_close(self._sock)
             self._sock = None
-        if self.socket_path.exists():
+        with self._conns_lock:
+            active_conns = list(self._active_conns)
+        for conn in active_conns:
+            self._safe_close(conn)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+        try:
+            st = os.lstat(self.socket_path)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISSOCK(st.st_mode):
             try:
                 self.socket_path.unlink()
             except OSError:
@@ -414,30 +579,53 @@ class LocalControlServer:
                 continue
             except OSError:
                 break
-            self._handle_connection(conn)
+            executor = self._executor
+            if executor is None or self._stop_event.is_set():
+                self._safe_close(conn)
+                continue
+            try:
+                executor.submit(self._handle_connection, conn)
+            except _CONTAINED_ERRORS:
+                self._safe_close(conn)
 
     def _handle_connection(self, conn: socket.socket) -> None:
-        with conn:
-            conn.settimeout(self._client_timeout_seconds)
-            nonce = secrets.token_hex(32)
-            try:
-                _write_json_line(
-                    conn,
-                    {
-                        "type": "challenge",
-                        "protocol": CONTROL_PROTOCOL_VERSION,
-                        "nonce": nonce,
-                    },
-                )
-                request = _read_json_line(conn)
-            except (OSError, ValueError, ControlChannelError):
-                return
+        with self._conns_lock:
+            self._active_conns.add(conn)
+        try:
+            with conn:
+                deadline = time.monotonic() + self._client_timeout_seconds
+                nonce = secrets.token_hex(32)
+                try:
+                    _write_json_line(
+                        conn,
+                        {
+                            "type": "challenge",
+                            "protocol": CONTROL_PROTOCOL_VERSION,
+                            "nonce": nonce,
+                        },
+                        deadline=deadline,
+                    )
+                    request = _read_json_line(conn, deadline=deadline)
+                except _CONTAINED_ERRORS:
+                    return
 
-            response = self._process_request(nonce, request)
-            try:
-                _write_json_line(conn, response)
-            except OSError:
-                return
+                try:
+                    response = self._process_request(nonce, request)
+                except _CONTAINED_ERRORS:
+                    response = {
+                        "ok": False,
+                        "error_code": "internal_error",
+                        "detail": "request processing failed",
+                    }
+                try:
+                    _write_json_line(conn, response, deadline=deadline)
+                except _CONTAINED_ERRORS:
+                    return
+        except _CONTAINED_ERRORS:
+            return
+        finally:
+            with self._conns_lock:
+                self._active_conns.discard(conn)
 
     def _process_request(
         self,
@@ -473,16 +661,38 @@ class LocalControlServer:
                 "error_code": "unauthorized",
                 "detail": "missing authentication MAC",
             }
+        if MAC_HEX_PATTERN.fullmatch(provided_mac) is None:
+            return {
+                "ok": False,
+                "error_code": "unauthorized",
+                "detail": "invalid authentication MAC format",
+            }
 
         expected_mac = compute_command_mac(self._secret_key, nonce, command, args)
-        if not hmac.compare_digest(provided_mac, expected_mac):
+        if not hmac.compare_digest(
+            provided_mac.encode("ascii"),
+            expected_mac.encode("ascii"),
+        ):
             return {
                 "ok": False,
                 "error_code": "unauthorized",
                 "detail": "HMAC challenge-response authentication failed",
             }
 
-        data = self.runtime.handle_command(command, args)
+        try:
+            data = self.runtime.handle_command(command, args)
+        except ControlChannelError as exc:
+            return {
+                "ok": False,
+                "error_code": exc.error_code,
+                "detail": str(exc),
+            }
+        except _CONTAINED_ERRORS:
+            return {
+                "ok": False,
+                "error_code": "internal_error",
+                "detail": "command handler failed",
+            }
         return {
             "ok": True,
             "command": command,
@@ -511,10 +721,11 @@ class LocalControlClient:
     ) -> dict[str, Any]:
         """Execute a single authenticated challenge-response command roundtrip."""
         payload_args: dict[str, Any] = dict(args) if args is not None else {}
+        deadline = time.monotonic() + self._timeout_seconds
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(self._timeout_seconds)
             conn.connect(str(self.socket_path))
-            challenge = _read_json_line(conn)
+            challenge = _read_json_line(conn, deadline=deadline)
             nonce = challenge.get("nonce")
             if (
                 challenge.get("type") != "challenge"
@@ -533,8 +744,9 @@ class LocalControlClient:
                     "args": payload_args,
                     "mac": mac,
                 },
+                deadline=deadline,
             )
-            return _read_json_line(conn)
+            return _read_json_line(conn, deadline=deadline)
 
     def status(self) -> dict[str, Any]:
         return self.send_command("status")

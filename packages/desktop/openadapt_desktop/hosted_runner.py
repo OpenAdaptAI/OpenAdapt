@@ -693,7 +693,9 @@ class RunnerService:
         self._attempt = 0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._paused = threading.Event()
         self._lifecycle_lock = threading.Lock()
+        self._pause_cond = threading.Condition(self._lifecycle_lock)
         self._lifecycle_generation = 0
         self._tick_lock = threading.Lock()
         self._contract: Any = None
@@ -938,15 +940,40 @@ class RunnerService:
             self._set_state("disabled")
         return self.status()
 
+    def pause(self) -> dict[str, Any]:
+        """Hold the runner cleanly at the poll boundary."""
+        with self._pause_cond:
+            if self._stop.is_set() or not self.config.runner_enabled:
+                return self.status()
+            self._paused.set()
+            self._lifecycle_generation += 1
+        self._set_state("paused")
+        return self.status()
+
+    def resume(self) -> dict[str, Any]:
+        """Resume a paused runner loop."""
+        resumed = False
+        with self._pause_cond:
+            if self._stop.is_set() or not self.config.runner_enabled:
+                return self.status()
+            if self._paused.is_set():
+                self._paused.clear()
+                self._pause_cond.notify_all()
+                resumed = True
+        if resumed:
+            self._set_state("running")
+        return self.status()
+
     def deregister(self) -> None:
         clear_runner_credential(self.config.hosted_host)
         self._registration = None
 
     def start(self) -> None:
-        with self._lifecycle_lock:
+        with self._pause_cond:
             if self._thread and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._paused.clear()
             self._lifecycle_generation += 1
             self._set_state("offline")
             self._thread = threading.Thread(
@@ -969,9 +996,11 @@ class RunnerService:
     def stop(self) -> bool:
         """Request a boundary-safe stop and report whether the loop has exited."""
 
-        with self._lifecycle_lock:
+        with self._pause_cond:
             self._stop.set()
+            self._paused.clear()
             self._lifecycle_generation += 1
+            self._pause_cond.notify_all()
             thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=STOP_JOIN_TIMEOUT_S)
@@ -984,6 +1013,11 @@ class RunnerService:
     def _thread_main(self) -> None:
         try:
             while not self._stop.is_set():
+                with self._pause_cond:
+                    while self._paused.is_set() and not self._stop.is_set():
+                        self._pause_cond.wait(timeout=0.25)
+                if self._stop.is_set():
+                    break
                 delay = self.tick()
                 if delay is None:
                     return
@@ -1001,6 +1035,8 @@ class RunnerService:
         """Poll and handle at most one dispatch. Tests call this directly."""
 
         with self._tick_lock:
+            if self._paused.is_set():
+                return 0.0
             try:
                 contract, adapter = self._runtime()
                 self._prepare_interrupted_callbacks(contract, adapter)
@@ -1008,7 +1044,7 @@ class RunnerService:
                     self._last_seen_at = datetime.now(timezone.utc).isoformat()
                     self._attempt = 0
                     self._last_error = None
-                    self._set_state("polling")
+                    self._set_state("paused" if self._paused.is_set() else "polling")
                     return 0.0
                 contract, adapter, registration = self._connect()
                 transport = self._transport
@@ -1024,9 +1060,11 @@ class RunnerService:
                 if dispatch is None:
                     return 0.0
                 with self._lifecycle_lock:
+                    paused = self._paused.is_set()
                     accept_dispatch = (
                         poll_generation == self._lifecycle_generation
                         and not self._stop.is_set()
+                        and not paused
                         and self.config.runner_enabled
                     )
                 if not accept_dispatch:
@@ -1035,6 +1073,8 @@ class RunnerService:
                         dispatch_id=str(dispatch.dispatch_id),
                         run_id=str(dispatch.run_id),
                     )
+                    if paused and not self._stop.is_set() and self.config.runner_enabled:
+                        return 0.0
                     return None
                 self._handle_dispatch(contract, adapter, transport, dispatch)
                 return 0.0
@@ -1121,7 +1161,7 @@ class RunnerService:
         )
         response = self._send_exact_callback(transport, run_id, target, callback)
         self._finish_callback(dispatch_id, response)
-        self._set_state("polling")
+        self._set_state("paused" if self._paused.is_set() else "polling")
 
     @staticmethod
     def _exact_callback_target(transport: Any, run_id: str) -> str:

@@ -35,9 +35,9 @@ _WINDOWS_TOAST_SCRIPT = (
     "'</text></binding></visual></toast>'\n"
     "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
     "$xml.LoadXml($template)\n"
-    "$toast = [Windows.UI.Notifications.ToastNotificationManager]::"
-    'CreateToastNotifier("OpenAdapt")\n'
-    "$toast.Show($xml)"
+    "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)\n"
+    "[Windows.UI.Notifications.ToastNotificationManager]::"
+    'CreateToastNotifier("OpenAdapt").Show($toast)'
 )
 
 try:

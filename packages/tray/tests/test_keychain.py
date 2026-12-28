@@ -108,12 +108,12 @@ class TestKeychainFailsClosedOnInsecureBackends:
             mock_keyring.get_keyring.return_value = backend
             assert keychain.set_ingest_token("https://example.test", "secret") is False
             assert keychain.get_ingest_token("https://example.test") is None
-            assert keychain.clear_ingest_token("https://example.test") is False
             mock_keyring.set_password.assert_not_called()
             mock_keyring.get_password.assert_not_called()
-            mock_keyring.delete_password.assert_not_called()
 
-    def test_rejects_plaintext_backend(self, monkeypatch):
+    def test_rejects_plaintext_backend_for_read_write_but_allows_clear(
+        self, monkeypatch
+    ):
         monkeypatch.delenv(keychain.ENV_INGEST_TOKEN, raising=False)
         backend = self._fake_backend("keyrings.alt.file", "PlaintextKeyring")
         with (
@@ -121,9 +121,15 @@ class TestKeychainFailsClosedOnInsecureBackends:
             patch.object(keychain, "keyring") as mock_keyring,
         ):
             mock_keyring.get_keyring.return_value = backend
+            mock_keyring.errors.PasswordDeleteError = PasswordDeleteError
             assert keychain.set_ingest_token("https://example.test", "secret") is False
             assert keychain.get_ingest_token("https://example.test") is None
+            assert keychain.clear_ingest_token("https://example.test") is True
             mock_keyring.set_password.assert_not_called()
+            mock_keyring.get_password.assert_not_called()
+            mock_keyring.delete_password.assert_called_once_with(
+                keychain.KEYCHAIN_SERVICE, "https://example.test"
+            )
 
     def test_rejects_null_backend(self, monkeypatch):
         monkeypatch.delenv(keychain.ENV_INGEST_TOKEN, raising=False)

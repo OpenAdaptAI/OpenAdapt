@@ -1373,11 +1373,12 @@ class CapabilityCertificationHarness:
             trusted_approval_key=trusted_pub,
         )
         mutated = self.store.snapshot(eid) != before_snap
-        cleared = runtime.reconcile_entity_hold(
+        cleared = runtime.recover_abandoned_hold(
             "default",
             eid,
             principal_id=fx.principal_id,
             reason="Verified crash hold clearance.",
+            operation_id="op_simulated_crash",
         )
         passed = (
             r.status == "needs_reconciliation"

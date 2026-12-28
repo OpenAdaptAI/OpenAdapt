@@ -106,13 +106,16 @@ def set_ingest_token(host: str, token: str) -> bool:
 def clear_ingest_token(host: str) -> bool:
     """Remove the stored ingest token for a hosted host.
 
+    Allowed on any available keyring backend so legacy plaintext tokens can
+    always be removed cleanly even when reads and writes fail closed.
+
     Args:
         host: The hosted base URL.
 
     Returns:
         True if removed (or already absent).
     """
-    if not _backend_is_secure():
+    if not KEYRING_AVAILABLE or keyring is None:
         return False
     try:
         keyring.delete_password(KEYCHAIN_SERVICE, _account(host))

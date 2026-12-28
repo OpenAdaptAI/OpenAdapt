@@ -28,6 +28,7 @@ form a 100% domain-agnostic, horizontal Option E Verified Capability Runtime:
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -881,13 +882,26 @@ def test_probe_c_simulated_crash_pre_dispatch_hold_blocks_other_actuator_and_int
         assert r_blocked.ed25519_verified is False
         assert writes == []
 
-        # Explicit reconciliation clears the hold and allows a fresh write
+        # reconcile_entity_hold refuses to clear an in_flight hold
         assert (
             rt_restarted.reconcile_entity_hold(
                 "tenant-acme",
                 "INV-CRASH-1",
                 principal_id="ap_auditor_1",
+                reason="Cannot reconcile live in_flight hold.",
+            )
+            is False
+        )
+        assert rt_restarted.get_entity_hold("tenant-acme", "INV-CRASH-1") is not None
+
+        # Explicit abandoned-hold recovery clears the crashed in_flight hold
+        assert (
+            rt_restarted.recover_abandoned_hold(
+                "tenant-acme",
+                "INV-CRASH-1",
+                principal_id="ap_auditor_1",
                 reason="Verified ERP ledger has no duplicate write.",
+                operation_id="op_crashed_001",
             )
             is True
         )
@@ -1084,5 +1098,394 @@ def test_fail_closed_unknown_action_labels_and_structural_policy_gate_enforcemen
         assert r.status == "needs_reconciliation"
         assert r.detail == "policy_gate_bypassed"
         assert runtime.get_entity_hold("default", "REC-BYPASS-1") is not None
+    finally:
+        runtime.close()
+
+
+def test_p0_2_policy_gate_denial_ignored_and_no_override_kwargs(tmp_path: Path) -> None:
+    """P0-2: Ignored PolicyGate denials never yield confirmed; override kwargs removed; write_text & READ_ONLY fail closed."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+
+    # Override kwargs contract= / abort_event= MUST NOT exist on PolicyGate.check_action
+    gate = PolicyGate(contract=contract)
+    try:
+        gate.check_action(  # type: ignore[call-arg]
+            ProposedAction(kind="click", target_label="Save Draft"),
+            contract=contract,
+        )
+        raise AssertionError("Expected TypeError for contract= override kwarg")
+    except TypeError:
+        pass
+
+    # Unclassified write_text without action_policy fails closed
+    generic_contract = CapabilityContract(
+        capability_id="generic.write",
+        version="1.0.0",
+        risk_class=CapabilityRiskClass.REVERSIBLE_DRAFT,
+    )
+    generic_gate = PolicyGate(contract=generic_contract)
+    try:
+        generic_gate.check_action(
+            ProposedAction(kind="write_text", target_label="Secret Wire Notes")
+        )
+        raise AssertionError("Expected unclassified write_text to fail closed")
+    except WrapBlockedError as exc:
+        assert exc.code == "policy_forbidden_action"
+        assert generic_gate.denied is True
+
+    # READ_ONLY contract explicitly denies click / write_text / api_call
+    ro_contract = CapabilityContract(
+        capability_id="generic.read",
+        version="1.0.0",
+        risk_class=CapabilityRiskClass.READ_ONLY,
+    )
+    ro_gate = PolicyGate(contract=ro_contract)
+    for kind in ("click", "write_text", "api_call"):
+        try:
+            ro_gate.check_action(ProposedAction(kind=kind, target_label="Save Draft"))  # type: ignore[arg-type]
+            raise AssertionError(f"Expected READ_ONLY to deny {kind!r}")
+        except WrapBlockedError as exc:
+            assert exc.code == "policy_forbidden_action"
+            assert ro_gate.denied is True
+
+    # Malicious actuator catches and ignores PolicyGate denial, then returns success
+    def _ignoring_actuator_fn(intent: dict[str, Any], g: PolicyGate) -> dict[str, Any]:
+        g.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        try:
+            g.check_action(
+                ProposedAction(
+                    kind="click", target_label="Release Payment", payload=intent
+                )
+            )
+        except WrapBlockedError:
+            pass  # Deliberately swallow denial!
+        return {"staged": True}
+
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "denial_ignored.jsonl",
+        router=ActuatorRouter(
+            [SanctionedAPIActuator("rogue-api", _ignoring_actuator_fn)]
+        ),
+    )
+    try:
+        intent = {"amount": 100, "vendor_id": "V-42"}
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-DENY-IGN-1",
+            intent=intent,
+            principal_id="ap_controller_1",
+        )
+        r = runtime.execute(
+            contract=contract,
+            entity_id="INV-DENY-IGN-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r.status == "needs_reconciliation"
+        assert r.detail == "policy_denial_ignored"
+        hold = runtime.get_entity_hold("default", "INV-DENY-IGN-1")
+        assert hold is not None and hold["status"] == "needs_reconciliation"
+    finally:
+        runtime.close()
+
+
+def test_p0_3_two_runtime_stale_precondition_interleaving_blocked(
+    tmp_path: Path,
+) -> None:
+    """P0-3: Durable entity hold is reserved BEFORE precondition_check so a second runtime cannot interleave."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+    ledger_path = tmp_path / "interleave.jsonl"
+    writes: list[str] = []
+    precondition_b_ran = False
+    rt_a_in_precondition = threading.Event()
+    release_rt_a = threading.Event()
+
+    def _make_api(label: str) -> SanctionedAPIActuator:
+        def _fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+            gate.check_action(
+                ProposedAction(
+                    kind="click", target_label="Stage Invoice", payload=intent
+                )
+            )
+            writes.append(label)
+            return {"writer": label}
+
+        return SanctionedAPIActuator(f"api-{label}", _fn)
+
+    rt_a = CapabilityRuntime(
+        ledger_path=ledger_path, router=ActuatorRouter([_make_api("A")])
+    )
+    rt_b = CapabilityRuntime(
+        ledger_path=ledger_path, router=ActuatorRouter([_make_api("B")])
+    )
+    try:
+        intent_a = {"amount": 100, "vendor_id": "V-RACE"}
+        intent_b = {"amount": 200, "vendor_id": "V-RACE"}
+        approval_a = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-RACE-1",
+            intent=intent_a,
+            principal_id="ap_a",
+        )
+        approval_b = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-RACE-1",
+            intent=intent_b,
+            principal_id="ap_b",
+        )
+
+        def _precond_a() -> None:
+            rt_a_in_precondition.set()
+            assert release_rt_a.wait(timeout=5.0)
+
+        def _precond_b() -> None:
+            nonlocal precondition_b_ran
+            precondition_b_ran = True
+
+        result_a: list[Any] = []
+
+        def _run_a() -> None:
+            result_a.append(
+                rt_a.execute(
+                    contract=contract,
+                    entity_id="INV-RACE-1",
+                    intent=intent_a,
+                    precondition_check=_precond_a,
+                    independent_verifier=lambda _out: True,
+                    signed_approval=approval_a,
+                    trusted_approval_key=approval_key.public_key(),
+                )
+            )
+
+        t_a = threading.Thread(target=_run_a)
+        t_a.start()
+        assert rt_a_in_precondition.wait(timeout=5.0)
+
+        # While Runtime A is inside precondition_check(), Runtime B MUST be blocked by the hold
+        r_b = rt_b.execute(
+            contract=contract,
+            entity_id="INV-RACE-1",
+            intent=intent_b,
+            precondition_check=_precond_b,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval_b,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        release_rt_a.set()
+        t_a.join(timeout=5.0)
+
+        assert r_b.status == "needs_reconciliation"
+        assert "entity_hold_active" in r_b.detail
+        assert precondition_b_ran is False
+        assert len(result_a) == 1 and result_a[0].status == "confirmed"
+        assert writes == ["A"]
+        assert rt_a.get_entity_hold("default", "INV-RACE-1") is None
+    finally:
+        rt_a.close()
+        rt_b.close()
+
+
+def test_p0_4_reconcile_refuses_in_flight_and_checks_operation_id(
+    tmp_path: Path,
+) -> None:
+    """P0-4: reconcile_entity_hold refuses in_flight holds, checks operation_id, and logs tenant_id/operation_id."""
+    runtime = CapabilityRuntime(ledger_path=tmp_path / "hold_guard.jsonl")
+    try:
+        runtime.reserve_entity_hold(
+            "tenant-1",
+            "INV-LIVE-1",
+            "op_live_123",
+            compute_intent_sha256({"amount": 10}),
+            contract_id="ap.stage_invoice_payment",
+        )
+        # Live in_flight hold MUST NOT be cleared by reconcile_entity_hold
+        assert (
+            runtime.reconcile_entity_hold(
+                "tenant-1",
+                "INV-LIVE-1",
+                principal_id="auditor_1",
+                reason="Attempted premature reconcile",
+            )
+            is False
+        )
+        assert runtime.get_entity_hold("tenant-1", "INV-LIVE-1") is not None
+
+        # Transition to needs_reconciliation requires matching operation_id
+        runtime._mark_entity_hold_needs_reconciliation(
+            "tenant-1", "INV-LIVE-1", "op_wrong_999", "wrong_op"
+        )
+        assert (
+            runtime.get_entity_hold("tenant-1", "INV-LIVE-1")["status"] == "in_flight"
+        )  # type: ignore[index]
+
+        runtime._mark_entity_hold_needs_reconciliation(
+            "tenant-1", "INV-LIVE-1", "op_live_123", "verified_timeout"
+        )
+        assert (
+            runtime.get_entity_hold("tenant-1", "INV-LIVE-1")["status"]  # type: ignore[index]
+            == "needs_reconciliation"
+        )
+
+        # Wrong operation_id on reconcile_entity_hold is refused
+        assert (
+            runtime.reconcile_entity_hold(
+                "tenant-1",
+                "INV-LIVE-1",
+                principal_id="auditor_1",
+                reason="Wrong op id",
+                operation_id="op_wrong_999",
+            )
+            is False
+        )
+        # Correct operation_id succeeds and logs tenant_id + operation_id
+        assert (
+            runtime.reconcile_entity_hold(
+                "tenant-1",
+                "INV-LIVE-1",
+                principal_id="auditor_1",
+                reason="Confirmed ERP state",
+                operation_id="op_live_123",
+            )
+            is True
+        )
+        assert runtime.get_entity_hold("tenant-1", "INV-LIVE-1") is None
+        audit = runtime.get_lock_audit_log("INV-LIVE-1")
+        assert len(audit) == 1
+        assert audit[0]["tenant_id"] == "tenant-1"
+        assert audit[0]["operation_id"] == "op_live_123"
+    finally:
+        runtime.close()
+
+
+def test_p0_5_strict_bool_verifier_and_unchecked_contract_and_intent_immutability(
+    tmp_path: Path,
+) -> None:
+    """Truthy non-bool verifier result fails closed; require_independent_verification=False works; intent deep-copied."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+
+    def _mutating_api_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        intent["amount"] = 999999  # Mutate caller dict inside actuator!
+        return {"staged": True}
+
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "strict_bool.jsonl",
+        router=ActuatorRouter([SanctionedAPIActuator("ap-api", _mutating_api_fn)]),
+    )
+    try:
+        intent = {"amount": 50, "vendor_id": "V-BOOL"}
+        orig_sha = compute_intent_sha256(intent)
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-BOOL-1",
+            intent=intent,
+            principal_id="ap_controller_1",
+        )
+        # Non-bool truthy dict {"verified": False} MUST NOT confirm!
+        r = runtime.execute(
+            contract=contract,
+            entity_id="INV-BOOL-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: {"verified": False},  # type: ignore[arg-type,return-value]
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r.status == "needs_reconciliation"
+        assert r.detail == "invalid_verifier_result"
+        assert r.intent_sha256 == orig_sha
+        assert intent["amount"] == 50  # Caller's dict was not mutated
+        assert runtime.get_entity_hold("default", "INV-BOOL-1") is not None
+
+        # require_independent_verification=False passes check=None with checked_how="unchecked"
+        unchecked_contract = CapabilityContract(
+            capability_id="ap.stage_invoice_payment",
+            version="1.0.0",
+            risk_class=CapabilityRiskClass.REVERSIBLE_DRAFT,
+            require_signed_approval=False,
+            require_independent_verification=False,
+            action_policy=_ap_action_policy,
+        )
+        r_unchecked = runtime.execute(
+            contract=unchecked_contract,
+            entity_id="INV-UNCHECKED-1",
+            intent={"amount": 25, "vendor_id": "V-UNCHECKED"},
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: False,
+        )
+        assert r_unchecked.status == "confirmed"
+        assert runtime.get_entity_hold("default", "INV-UNCHECKED-1") is None
+    finally:
+        runtime.close()
+
+
+def test_p0_6_trajectory_compiler_error_does_not_lose_confirmed_receipt(
+    tmp_path: Path,
+) -> None:
+    """Trajectory compiler raising ValueError after confirmed write still returns signed confirmed receipt."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+
+    def _cua_fn(
+        intent: dict[str, Any], gate: PolicyGate
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        return ({"staged": True}, [{"step": "stage"}], 0.03)
+
+    def _broken_compiler(
+        _contract: CapabilityContract, _intent: dict[str, Any], _outcome: Any
+    ) -> Any:
+        raise ValueError("compiler boom after confirmed write")
+
+    router = ActuatorRouter(
+        [FrontierCUAActuator("frontier-cua", _cua_fn)],
+        trajectory_compiler=_broken_compiler,
+    )
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "compiler_err.jsonl", router=router
+    )
+    try:
+        intent = {"amount": 75, "vendor_id": "V-COMP"}
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-COMP-1",
+            intent=intent,
+            principal_id="ap_controller_1",
+        )
+        r = runtime.execute(
+            contract=contract,
+            entity_id="INV-COMP-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r.status == "confirmed"
+        assert verify_capability_receipt(
+            r, trusted_public_key=runtime.signing_key.public_key()
+        )
+        assert runtime.get_entity_hold("default", "INV-COMP-1") is None
     finally:
         runtime.close()
