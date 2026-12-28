@@ -550,6 +550,10 @@ def outbound_opt_out(purpose: str, reason: Optional[str] = None) -> Optional[str
     chosen = (chosen or "").strip()
     if not chosen:
         return None
+    from openadapt_flow._regulated_policy import is_regulated_mode
+
+    if is_regulated_mode(()):
+        return None
     ledger = opt_out_ledger_path()
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with ledger.open("a", encoding="utf-8") as handle:

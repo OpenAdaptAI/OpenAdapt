@@ -1985,6 +1985,9 @@ class AutoCompiler:
             from openadapt.wrap_sdk import _default_signing_key
 
             self._key.append(_default_signing_key())
+        from openadapt.wrap_sdk import _require_signed_receipt
+
+        _require_signed_receipt(self._key[0])
         return self._key[0]
 
     def capabilities(self) -> Any:

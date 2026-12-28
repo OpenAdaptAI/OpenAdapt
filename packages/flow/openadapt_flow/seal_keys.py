@@ -170,6 +170,58 @@ def resolve_signer(
     return signer
 
 
+def _trust_signer(
+    spec: Optional[str],
+    home: Path,
+    env: Mapping[str, str],
+    stack: contextlib.ExitStack,
+) -> tuple[SealSigner, tuple[tuple[Path, str], ...], Optional["PinnedKeyDir"]]:
+    """Use the initialized trust identity, never a newly generated Seal key."""
+    import json
+
+    from openadapt_flow.local_trust import (
+        TRUST_DIR_ENV,
+        TRUST_METADATA_FILENAME,
+        TRUST_PRIVATE_KEY_FILENAME,
+        load_local_trust_root,
+    )
+
+    directory = Path(env.get(TRUST_DIR_ENV) or Path.home() / ".openadapt" / "trust")
+    root, _ = load_local_trust_root(directory)
+    message = (
+        "Regulated mode needs a matching Ed25519 key. Run 'openadapt trust init' "
+        "or configure OPENADAPT_SEAL_KEY."
+    )
+    if spec == "generated" or root is None:
+        raise KeyUnavailable("key_unavailable", message)
+    try:
+        meta = json.loads(
+            (root.key_dir / TRUST_METADATA_FILENAME).read_text(encoding="utf-8")
+        )
+        if meta.get("storage_backend", "file") == "file":
+            # Reuse the pinned file and role checks for standalone Flow.
+            result = _open_signer(
+                f"file:{root.key_dir / TRUST_PRIVATE_KEY_FILENAME}",
+                home=home,
+                env=env,
+                stack=stack,
+            )
+        else:
+            # Only the optional launcher knows how to open its OS keystore.
+            from openadapt.trust_init import load_private_key
+
+            result = (
+                SoftwareSigner(load_private_key(root.key_dir), "keychain"),
+                (),
+                None,
+            )
+        if result[0].public_raw() != root.public_key.public_bytes_raw():
+            raise ValueError
+        return result
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        raise KeyUnavailable("key_unavailable", message) from exc
+
+
 def _open_signer(
     spec: Optional[str],
     *,
@@ -181,6 +233,10 @@ def _open_signer(
     key file's name there, whose own role record is read too, and, for a
     key file, its directory held open until ``stack`` closes."""
     if spec is None or spec == "generated":
+        from openadapt_flow._regulated_policy import is_regulated_mode
+
+        if is_regulated_mode((), env):
+            return _trust_signer(spec, home, env, stack)
         from openadapt_flow.execute.keys import (
             _KEY_NAME,
             key_dir,

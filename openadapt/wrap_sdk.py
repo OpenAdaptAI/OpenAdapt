@@ -239,6 +239,11 @@ def _load_signing_key(signing_key: Any) -> Any:
             )
         return key
 
+    if hasattr(signing_key, "public_raw"):
+        from openadapt_flow.seal_keys import SealSigner
+
+        if isinstance(signing_key, SealSigner):
+            return signing_key
     if isinstance(signing_key, Ed25519PrivateKey):
         return signing_key
     if isinstance(signing_key, (bytes, bytearray)):
@@ -467,11 +472,16 @@ def _build_receipt(
     integrity = DIGEST_ONLY
     key_id: str | None = None
     fingerprint: str | None = None
+    _require_signed_receipt(signing_key)
     if signing_key is not None:
         priv = _load_signing_key(signing_key)
         sig_bytes = priv.sign(SIGNING_DOMAIN + canonical)
         signature_b64 = base64.b64encode(sig_bytes).decode("ascii")
-        pub_bytes = _raw_public_bytes(priv.public_key())
+        pub_bytes = (
+            priv.public_raw()
+            if hasattr(priv, "public_raw")
+            else _raw_public_bytes(priv.public_key())
+        )
         public_hex = pub_bytes.hex()
         integrity = SIGNED_ED25519
         key_id, fingerprint = _key_id_and_fingerprint(pub_bytes)
@@ -535,12 +545,28 @@ def _warn_unsigned_once(why: str) -> None:
     )
 
 
+def _require_signed_receipt(key: Any) -> None:
+    """Also guard unsigned wrappers created before a machine was locked."""
+    if key is None:
+        from openadapt.regulated import RegulatedModeError, is_regulated_mode
+
+        if is_regulated_mode(()):
+            raise RegulatedModeError(
+                "Regulated mode requires Ed25519 receipts. Run 'openadapt trust init' "
+                "or configure OPENADAPT_SEAL_KEY and wrap again without signing_key=False."
+            )
+
+
 def _default_signing_key() -> Any:
     """This computer's ``openadapt trust init`` key, or None (with a one-time warning).
 
     Never creates a key: a missing or unreadable key means digest-only
     receipts, said once in the log.
     """
+    from openadapt.regulated import is_regulated_mode, required_signing_key
+
+    if is_regulated_mode(()):
+        return required_signing_key()
     try:
         from openadapt.trust_init import (
             METADATA_FILENAME,
@@ -1726,6 +1752,7 @@ class _CallableGuard:
     def _prepare_call(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> _InvocationPlan:
+        _require_signed_receipt(self.signing_key)
         working_kwargs = dict(kwargs)
         explicit_request_id: str | None = None
         if "request_id" in working_kwargs:
@@ -2708,11 +2735,13 @@ def wrap(
 
     def _receipt_key() -> Any:
         if signing_key is False:
+            _require_signed_receipt(None)
             return None
         if explicit_key is not None:
             return explicit_key
         if not resolved_key:
             resolved_key.append(_default_signing_key())
+        _require_signed_receipt(resolved_key[0])
         return resolved_key[0]
 
     def _check_path(obj: Any) -> bool:

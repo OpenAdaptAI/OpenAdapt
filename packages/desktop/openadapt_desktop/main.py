@@ -24,6 +24,7 @@ from pathlib import Path
 from loguru import logger
 
 from openadapt_desktop import __version__
+from openadapt_desktop._regulated_policy import LOCKS, is_regulated_mode
 from openadapt_desktop.config import EngineConfig
 
 ENGINE_VERSION = __version__
@@ -99,12 +100,23 @@ def _normalize_flow_auto_scrub_capability() -> None:
     ``SCRUB=on`` is never changed and therefore still fails closed.
     """
 
+    if is_regulated_mode(()):
+        os.environ.update(LOCKS)
+        return
     mode = os.environ.get("OPENADAPT_FLOW_SCRUB", "auto").strip().lower()
     if mode not in {"", "auto"}:
         return
     required = ("presidio_analyzer", "presidio_anonymizer", "spacy")
     if any(find_spec(module) is None for module in required):
         os.environ["OPENADAPT_FLOW_SCRUB"] = "off"
+
+
+def _require_regulated_engine() -> None:
+    """A frozen sidecar may bundle a Flow version predating these controls."""
+    if find_spec("openadapt_flow.cli_regulated") is None:
+        raise SystemExit(
+            "Regulated mode needs a compatible Flow runtime. Ask IT to update Desktop."
+        )
 
 
 def _run_embedded_flow() -> None:
@@ -119,6 +131,8 @@ def _run_embedded_flow() -> None:
     if flow_args[0] in {"-V", "--version"}:
         print(f"openadapt-flow {_embedded_flow_version()}")
         return
+    if is_regulated_mode(flow_args) and flow_args[0] not in {"local-seal", "receipt"}:
+        _require_regulated_engine()
     if getattr(sys, "frozen", False):
         from openadapt_desktop.managed_vision import ensure_managed_vision_runtime
 
@@ -126,7 +140,9 @@ def _run_embedded_flow() -> None:
     from openadapt_flow.__main__ import main as flow_main
 
     sys.argv = [sys.argv[0], *sys.argv[2:]]
-    flow_main()
+    code = flow_main()
+    if code:
+        raise SystemExit(code)
 
 
 def _run_embedded_flow_record() -> None:
@@ -134,6 +150,8 @@ def _run_embedded_flow_record() -> None:
 
     _configure_frozen_browser_cache()
     _normalize_flow_auto_scrub_capability()
+    if is_regulated_mode(()):
+        _require_regulated_engine()
     if getattr(sys, "frozen", False):
         from openadapt_desktop.managed_vision import ensure_managed_vision_runtime
 
@@ -186,6 +204,8 @@ def main() -> None:
     # or Linux has no certificate bundle of its own.
     from openadapt_desktop.tls_trust import ensure_tls_trust_store
 
+    # Validate storage before telemetry, embedded Flow or a CLI operation.
+    regulated_config = EngineConfig() if is_regulated_mode(()) else None
     ensure_tls_trust_store()
     _configure_frozen_browser_cache()
     if sys.argv[1:2] == [EMBEDDED_FLOW_MODE]:
@@ -206,7 +226,7 @@ def main() -> None:
         return
 
     # IPC mode: piped stdin from Tauri shell
-    config = EngineConfig()
+    config = regulated_config or EngineConfig()
 
     configure_engine_logging(config.log_level)
 

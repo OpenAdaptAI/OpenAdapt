@@ -19,8 +19,10 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
+
+from openadapt_desktop._regulated_policy import LOCKS, is_regulated_mode
 
 # Non-secret on-disk config lives here (spec section 3e). Secrets (ingest token,
 # Supabase refresh token) NEVER land in this file -- they go to the OS keychain
@@ -89,7 +91,46 @@ class EngineConfig(BaseSettings):
     ``[hosted]`` table; environment variables take precedence over the file.
     """
 
-    model_config = {"env_prefix": "OPENADAPT_"}
+    model_config = {
+        "env_prefix": "OPENADAPT_",
+        "validate_assignment": True,
+        "hide_input_in_errors": True,
+    }
+
+    @model_validator(mode="before")
+    @classmethod
+    def _local_defaults(cls, values: dict[str, Any]) -> dict[str, Any]:
+        if is_regulated_mode(()):
+            values = {**values, "deployment_lane": "byoc", "runner_enabled": False}
+        return values
+
+    @field_validator(
+        "storage_mode",
+        "s3_bucket",
+        "s3_endpoint",
+        "s3_access_key_id",
+        "s3_secret_access_key",
+        "runner_enabled",
+        "deployment_lane",
+    )
+    @classmethod
+    def _require_local(cls, value: Any, info: Any) -> Any:
+        if is_regulated_mode(()) and value != {
+            "storage_mode": "air-gapped",
+            "deployment_lane": "byoc",
+            "runner_enabled": False,
+        }.get(info.field_name, ""):
+            raise ValueError(
+                "Regulated mode requires air-gapped storage, BYOC and a disabled runner. "
+                "Remove cloud and S3 settings."
+            )
+        return value
+
+    def model_post_init(self, context: Any, /) -> None:
+        # Check explicit storage settings before locking the process environment.
+        super().model_post_init(context)
+        if is_regulated_mode(()):
+            os.environ.update(LOCKS)
 
     @classmethod
     def settings_customise_sources(

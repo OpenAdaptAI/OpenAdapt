@@ -110,6 +110,17 @@ class EgressRecorder:
     def admit(self, kind: str, component: Any, *frames: bytes) -> bool:
         """Record a frame about to leave the box. False means: don't send."""
 
+        from openadapt_flow._regulated_policy import is_regulated_mode
+        from openadapt_flow.model_transport import (
+            built_endpoint,
+            regulated_transport_refusal,
+        )
+
+        # Components can be replaced after the deployment was built.
+        if is_regulated_mode(()) and regulated_transport_refusal(
+            built_endpoint(component)
+        ):
+            return False
         entry = {
             "at": datetime.now(timezone.utc).isoformat(),
             "run": self.run_ref,
