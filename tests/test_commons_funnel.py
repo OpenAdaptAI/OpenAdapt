@@ -380,6 +380,7 @@ def test_gate_allows_verifier_that_only_mentions_mocks(tmp_path: Path) -> None:
     ("changed", "expected_rc"),
     [
         (["commons/CHARTER.md", "README.md"], 0),
+        (["commons/raw/README.md"], 0),
         (["commons/CHARTER.md", "commons/submissions/x/README.md"], 1),
         (["commons/submissions/README.md"], 1),
         (["commons/receipts/KEYS.json"], 1),
