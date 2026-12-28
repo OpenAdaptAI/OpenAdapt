@@ -330,6 +330,7 @@ class ShadowModeService:
                 self._bg_worker = BackgroundObservationWorker(
                     self._on_background_event,
                     config=self._bg_config,
+                    data_dir=self.data_dir,
                     clock=self._clock,
                     use_os_hooks=use_os_hooks,
                 )

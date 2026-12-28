@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_EXCLUDED_APPS: tuple[str, ...] = (
@@ -94,16 +95,48 @@ def _default_active_window() -> tuple[str, str]:
     return "", ""
 
 
-def _default_call_active_fn() -> CallActiveFn:
-    """Return a callable that reports whether a host microphone/call is active."""
+def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
+    """Return a callable that reports whether a call or meeting is active.
+
+    Combines configured multi-signal call detection (Microsoft Graph presence,
+    Zoom presence, host mic/camera) when ``data_dir`` is provided, with a
+    5-second cache so background polling does not spam presence endpoints.
+    """
+    win_monitor: Any = None
     if sys.platform == "win32":
         try:
             mod = importlib.import_module(".".join(("openadapt_flow", "runtime", "human_yield")))
-            monitor = mod.Win32AudioCaptureMonitor()
-            return lambda: bool(monitor.active_capture_processes())
+            win_monitor = mod.Win32AudioCaptureMonitor()
         except (ImportError, AttributeError):
-            return lambda: False
-    return lambda: False
+            win_monitor = None
+
+    call_svc: Any = None
+    if data_dir is not None:
+        try:
+            from openadapt_desktop.call_detection_service import CallDetectionService
+
+            call_svc = CallDetectionService(data_dir)
+        except (ImportError, OSError):
+            call_svc = None
+
+    cache: dict[str, Any] = {"ts": 0.0, "paused": False}
+
+    def _check() -> bool:
+        if win_monitor is not None and bool(win_monitor.active_capture_processes()):
+            return True
+        if call_svc is None:
+            return False
+        now = time.monotonic()
+        if now - float(cache["ts"]) >= 5.0:
+            try:
+                res = call_svc.test_signals()
+                cache["paused"] = bool(res.get("paused"))
+            except (OSError, ValueError, RuntimeError):
+                cache["paused"] = False
+            cache["ts"] = now
+        return bool(cache["paused"])
+
+    return _check
 
 
 class BackgroundObservationWorker:
@@ -114,6 +147,7 @@ class BackgroundObservationWorker:
         on_event: EventSinkFn,
         *,
         config: BackgroundObservationConfig | None = None,
+        data_dir: Path | None = None,
         active_window_fn: ActiveWindowFn | None = None,
         call_active_fn: CallActiveFn | None = None,
         clock: Callable[[], float] = time.time,
@@ -122,7 +156,7 @@ class BackgroundObservationWorker:
         self._on_event = on_event
         self._config = config or BackgroundObservationConfig()
         self._active_window_fn: ActiveWindowFn = active_window_fn or _default_active_window
-        self._call_active_fn: CallActiveFn = call_active_fn or _default_call_active_fn()
+        self._call_active_fn: CallActiveFn = call_active_fn or _default_call_active_fn(data_dir)
         self._clock = clock
         self._use_os_hooks = use_os_hooks
 

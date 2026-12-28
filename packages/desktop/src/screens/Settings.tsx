@@ -28,6 +28,7 @@ import {
 } from "../ui/primitives";
 import { ApproverKeyCard } from "../ui/ApproverKey";
 import { OsWarning } from "../ui/OsWarning";
+import { CallDetectionSettingsCard } from "../ui/CallDetectionSettingsCard";
 import { ShadowModeCard } from "../ui/ShadowMode";
 import { TriageSettingsCard } from "../ui/TriageSettingsCard";
 import {
@@ -287,6 +288,7 @@ export function Settings({
 
       <ShadowModeCard />
       <TriageSettingsCard />
+      <CallDetectionSettingsCard />
 
       <ApproverKeyCard />
 

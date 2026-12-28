@@ -1,6 +1,6 @@
 # Outside-VDI Automation, Local Models, and Background Discovery
 
-OpenAdapt Desktop (`0.37.0+`) supports running desktop workflows strictly outside remote desktops (Microsoft Windows App for Windows 365 / Azure Virtual Desktop, `mstsc.exe`, Citrix Workspace, and Parallels Desktop) with nothing installed inside the remote VDI.
+OpenAdapt Desktop (`0.38.0+`) supports running desktop workflows strictly outside remote desktops (Microsoft Windows App for Windows 365 / Azure Virtual Desktop, `mstsc.exe`, Citrix Workspace, and Parallels Desktop) with nothing installed inside the remote VDI.
 
 ## 1. Outside-VDI target and human-takeover controls
 In OpenAdapt Desktop's target form (`RDP -> Local client window` or `Citrix`):
@@ -8,7 +8,13 @@ In OpenAdapt Desktop's target form (`RDP -> Local client window` or `Citrix`):
 - **Detect open VDI windows:** Lists currently running local remote-desktop client windows and fills the exact owner and window title.
 - **Isolated VDI session ID:** Partitions workflow state, checkpoints, and hash-chained local audit logs per client VDI.
 - **Instant human takeover (`human_yield`):** Suspends execution immediately when physical mouse or keyboard input is detected (ignoring synthetic injected events) or when `Ctrl+Alt+Pause` is pressed.
-- **Auto-pause on active calls (`pause_on_call`):** Automatically pauses execution while a Windows microphone/call session (Teams, Zoom, Meet) is active on the host.
+- **Auto-pause on active calls (`pause_on_call`):** Automatically pauses execution and background observation using configurable host and cloud signals:
+  - **Host microphone and webcam:** Detects active local audio/video capture sessions (works with Teams, Zoom, Meet, and redirected VDI calls).
+  - **Microsoft Graph presence (optional):** Checks signed-in Microsoft 365 / Teams presence (`InACall`, `InAMeeting`, `Presenting`) via an environment-variable token reference. Works even when Teams runs inside a remote desktop without host audio redirection.
+  - **Zoom presence (optional):** Checks Zoom presence (`In_Meeting`, `On_A_Phone_Call`, `Presenting`) via an environment-variable token reference.
+  - **Local visual call controls:** In-memory check for active call/hang-up UI cues inside the remote desktop window without storing screenshots or reading audio.
+  - **Clear-hold window:** Keeps automation paused for a configurable hold period (default 15s) after a call ends before allowing resumption.
+  Configure these signals in **Settings -> Call and meeting pause** (or via CLI `--call-presence-graph-env` / `--call-presence-zoom-env` in `openadapt-flow`).
 
 ## 2. Hardware-aware local model setup (Ollama / llama.cpp / BYO API)
 In **Settings -> Local model and BYO API (triage)** (or via CLI `openadapt-desktop local-models --json`):

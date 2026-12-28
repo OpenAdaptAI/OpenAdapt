@@ -721,6 +721,8 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
             return {"ok": False, "error": "catalog must be a JSON object."}
         return _model_manager().import_catalog(catalog)
 
+    from openadapt_desktop.call_detection_service import call_detection_handlers
+
     return {
         "shadow_set_background": shadow_set_background,
         "list_host_windows": list_host_windows,
@@ -733,4 +735,5 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         "get_model_download_status": get_model_download_status,
         "cancel_model_download": cancel_model_download,
         "import_model_catalog": import_model_catalog,
+        **call_detection_handlers(dispatcher),
     }

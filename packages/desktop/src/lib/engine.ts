@@ -195,6 +195,10 @@ export const CMD = {
   GET_MODEL_DOWNLOAD_STATUS: "get_model_download_status",
   CANCEL_MODEL_DOWNLOAD: "cancel_model_download",
   IMPORT_MODEL_CATALOG: "import_model_catalog",
+  // Multi-signal enterprise call and meeting pause detection
+  GET_CALL_DETECTION_CONFIG: "get_call_detection_config",
+  SET_CALL_DETECTION_CONFIG: "set_call_detection_config",
+  TEST_CALL_DETECTION: "test_call_detection",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */
