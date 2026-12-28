@@ -1,6 +1,6 @@
 # VS Code: Python Workspace Settings and Symbol Rename
 
-**Maturity tier:** `Fixture tested`. Checks reset determinism, JSON settings preservation, Python AST refactor parity, and runtime behavior offline without launching VS Code.
+**Maturity tier:** `Fixture tested`. Checks reset determinism, JSON settings preservation, and Python AST refactor parity offline without launching VS Code.
 
 ## Task
 
@@ -17,8 +17,8 @@ The goal is to rename `compute_legacy_subtotal` to `compute_order_subtotal` cons
 ## What the verifier checks
 
 - Parses `.vscode/settings.json` and enforces exact types (`editor.formatOnSave is True`, `type(editor.tabSize) is int and editor.tabSize == 4`) and exact preservation of every non-target setting key/value.
-- Parses both `helpers.py` and `app.py` via `ast.parse`, confirming valid Python syntax, zero remaining references to `compute_legacy_subtotal`, identical function signature/body modulo the rename, exact import and call-site count (`2`) in `app.py`, and untouched sibling functions/constants.
-- Confirms `.vscode/unsaved_buffers.json` is empty, the workspace file inventory is unchanged, `pyproject.toml` SHA-256 is unchanged, and cross-module runtime outputs remain identical to `s_0`.
+- Parses both `helpers.py` and `app.py` via `ast.parse`, and requires each whole module to equal the starting module with only `compute_legacy_subtotal` renamed. Formatting and comments may differ. The edited code is never run.
+- Confirms `.vscode/unsaved_buffers.json` is empty, the workspace file inventory is unchanged, and `pyproject.toml` SHA-256 is unchanged.
 
 ## Planted wrong states
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 from pathlib import Path
@@ -80,45 +79,6 @@ def _render_pyproject(seed: int) -> str:
         'version = "0.1.0"\n'
         'requires-python = ">=3.11"\n'
     )
-
-
-def _evaluate_runtime(helpers_src: str, app_src: str) -> dict[str, Any] | None:
-    """Execute helpers.py and app.py in isolated dicts to check cross-module runtime parity."""
-    try:
-        helpers_ast = ast.parse(helpers_src, filename="helpers.py")
-        app_ast = ast.parse(app_src, filename="app.py")
-    except SyntaxError:
-        return None
-
-    helpers_ns: dict[str, Any] = {}
-    try:
-        exec(compile(helpers_ast, "helpers.py", "exec"), helpers_ns)  # noqa: S102
-    except Exception:
-        return None
-
-    app_ns: dict[str, Any] = {}
-    import types
-    import sys
-
-    fake_mod = types.ModuleType("helpers")
-    fake_mod.__dict__.update(helpers_ns)
-    prev = sys.modules.get("helpers")
-    sys.modules["helpers"] = fake_mod
-    try:
-        exec(compile(app_ast, "app.py", "exec"), app_ns)  # noqa: S102
-        build_summary = app_ns["build_order_summary"]
-        preview = app_ns["preview_line_item"]
-        return {
-            "summary": build_summary(2400),
-            "preview": preview(2400),
-        }
-    except Exception:
-        return None
-    finally:
-        if prev is None:
-            sys.modules.pop("helpers", None)
-        else:
-            sys.modules["helpers"] = prev
 
 
 class VSCodeWorkspaceRefactorTarget:
@@ -211,7 +171,6 @@ class VSCodeWorkspaceRefactorTarget:
             "app_src": app_src,
             "pyproject_sha256": _sha256_text(pyproject_src),
             "workspace_files": workspace_files,
-            "runtime_probe": _evaluate_runtime(helpers_src, app_src),
         }
 
     def act(self, action: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, dict[str, Any]]:

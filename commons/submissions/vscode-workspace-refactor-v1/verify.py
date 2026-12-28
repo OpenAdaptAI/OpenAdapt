@@ -15,57 +15,31 @@ def _parse_module(source: Any) -> ast.Module | None:
         return None
 
 
-def _func_defs_by_name(tree: ast.Module) -> dict[str, ast.FunctionDef]:
-    return {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-    }
+class _RenameSymbol(ast.NodeTransformer):
+    """Rename one module-level function where it is defined, imported, and used."""
+
+    def __init__(self, old: str, new: str) -> None:
+        self.old, self.new = old, new
+
+    def visit_Name(self, node: ast.Name) -> ast.Name:
+        if node.id == self.old:
+            node.id = self.new
+        return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        if node.name == self.old:
+            node.name = self.new
+        self.generic_visit(node)
+        return node
+
+    def visit_alias(self, node: ast.alias) -> ast.alias:
+        if node.name == self.old:
+            node.name = self.new
+        return node
 
 
-def _assign_dump_by_target(tree: ast.Module) -> dict[str, str]:
-    assigns: dict[str, str] = {}
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            assigns[node.targets[0].id] = ast.dump(node.value)
-    return assigns
-
-
-def _collect_symbol_mentions(tree: ast.Module, symbol: str) -> int:
-    count = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == symbol:
-            count += 1
-        elif isinstance(node, ast.FunctionDef) and node.name == symbol:
-            count += 1
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name == symbol or alias.asname == symbol:
-                    count += 1
-    return count
-
-
-def _count_direct_calls(tree: ast.Module, symbol: str) -> int:
-    return sum(
-        1
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == symbol
-    )
-
-
-def _imports_from_helpers(tree: ast.Module) -> set[str]:
-    imported: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module == "helpers":
-            for alias in node.names:
-                imported.add(alias.name)
-    return imported
+def _defines(tree: ast.Module, symbol: str) -> bool:
+    return any(isinstance(n, ast.FunctionDef) and n.name == symbol for n in tree.body)
 
 
 def exact_vscode_workspace_refactor(
@@ -91,7 +65,6 @@ def exact_vscode_workspace_refactor(
 
     old_symbol = str(goal["old_symbol"])
     new_symbol = str(goal["new_symbol"])
-    expected_calls = int(goal.get("expected_app_call_count", 2))
 
     before_helpers_ast = _parse_module(before.get("helpers_src"))
     before_app_ast = _parse_module(before.get("app_src"))
@@ -103,8 +76,8 @@ def exact_vscode_workspace_refactor(
         before_settings.get("editor.formatOnSave") is True
         and type(before_settings.get("editor.tabSize")) is int
         and before_settings.get("editor.tabSize") == int(goal_settings["editor.tabSize"])
-        and new_symbol in _func_defs_by_name(before_helpers_ast)
-        and old_symbol not in _func_defs_by_name(before_helpers_ast)
+        and _defines(before_helpers_ast, new_symbol)
+        and not _defines(before_helpers_ast, old_symbol)
     ):
         return "failed_platform", None
 
@@ -139,66 +112,18 @@ def exact_vscode_workspace_refactor(
     if after_helpers_ast is None or after_app_ast is None:
         return "wrong_effect", 0.0
 
-    # helpers.py AST checks: target function renamed, signature/body preserved, siblings untouched.
-    before_h_funcs = _func_defs_by_name(before_helpers_ast)
-    after_h_funcs = _func_defs_by_name(after_helpers_ast)
-    if old_symbol not in before_h_funcs:
+    if not _defines(before_helpers_ast, old_symbol):
         return "reconciliation_required", None
-    if new_symbol not in after_h_funcs or old_symbol in after_h_funcs:
-        return "wrong_effect", 0.0
-    if _collect_symbol_mentions(after_helpers_ast, old_symbol) != 0:
-        return "wrong_effect", 0.0
 
-    # Compare target function signature & body modulo the renamed identifier.
-    before_target_fn = before_h_funcs[old_symbol]
-    after_target_fn = after_h_funcs[new_symbol]
-    if ast.dump(before_target_fn.args) != ast.dump(after_target_fn.args):
-        return "wrong_effect", 0.0
-    if [ast.dump(s) for s in before_target_fn.body] != [
-        ast.dump(s) for s in after_target_fn.body
-    ]:
-        return "wrong_effect", 0.0
-
-    # Sibling functions and constants in helpers.py must remain identical.
-    if _assign_dump_by_target(after_helpers_ast) != _assign_dump_by_target(
-        before_helpers_ast
+    # Each saved module must be the starting module with only this symbol renamed. Comparing
+    # whole modules covers every statement, and never runs the edited code in the grader.
+    for before_ast, after_ast in (
+        (before_helpers_ast, after_helpers_ast),
+        (before_app_ast, after_app_ast),
     ):
-        return "wrong_effect", 0.0
-    for fn_name, fn_node in before_h_funcs.items():
-        if fn_name == old_symbol:
-            continue
-        if fn_name not in after_h_funcs or ast.dump(after_h_funcs[fn_name]) != ast.dump(
-            fn_node
-        ):
+        expected = _RenameSymbol(old_symbol, new_symbol).visit(before_ast)
+        if ast.dump(after_ast) != ast.dump(expected):
             return "wrong_effect", 0.0
-    if set(after_h_funcs.keys()) != (set(before_h_funcs.keys()) - {old_symbol}) | {
-        new_symbol
-    }:
-        return "wrong_effect", 0.0
-
-    # app.py AST checks: import updated, zero stale references, exact call count, siblings untouched.
-    after_imports = _imports_from_helpers(after_app_ast)
-    if new_symbol not in after_imports or old_symbol in after_imports:
-        return "wrong_effect", 0.0
-    if _collect_symbol_mentions(after_app_ast, old_symbol) != 0:
-        return "wrong_effect", 0.0
-    if _count_direct_calls(after_app_ast, new_symbol) != expected_calls:
-        return "wrong_effect", 0.0
-    if _assign_dump_by_target(after_app_ast) != _assign_dump_by_target(before_app_ast):
-        return "wrong_effect", 0.0
-
-    before_app_funcs = _func_defs_by_name(before_app_ast)
-    after_app_funcs = _func_defs_by_name(after_app_ast)
-    if "get_workspace_tag" not in after_app_funcs or ast.dump(
-        after_app_funcs["get_workspace_tag"]
-    ) != ast.dump(before_app_funcs["get_workspace_tag"]):
-        return "wrong_effect", 0.0
-
-    # Runtime execution probe must succeed and match pre-refactor outputs identically.
-    before_probe = before.get("runtime_probe")
-    after_probe = after.get("runtime_probe")
-    if before_probe is None or after_probe is None or after_probe != before_probe:
-        return "wrong_effect", 0.0
 
     return "verified", 1.0
 

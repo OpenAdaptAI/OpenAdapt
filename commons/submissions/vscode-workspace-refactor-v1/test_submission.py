@@ -92,3 +92,25 @@ def test_boolean_tab_size_rejected() -> None:
         assert reward == 0.0
     finally:
         target.close()
+
+
+@pytest.mark.parametrize(
+    ("find_text", "replace_text"),
+    [
+        # Extra code that runs on import.
+        ("BASE_QTY = ", "import os\nBASE_QTY = "),
+        # A changed calculation that small orders would not show.
+        ("    grand_total = ", "    subtotal = 0 if quantity > 50 else subtotal\n    grand_total = "),
+    ],
+)
+def test_edit_beyond_the_rename_rejected(find_text: str, replace_text: str) -> None:
+    target = VSCodeWorkspaceRefactorTarget()
+    try:
+        obs, info = target.reset(seed=1)
+        before = target.read()
+        after, _, _ = target.act(policy(obs, info))
+        assert after is not None and after["app_src"].count(find_text) == 1
+        after["app_src"] = after["app_src"].replace(find_text, replace_text)
+        assert exact_vscode_workspace_refactor(before, after, GOAL) == ("wrong_effect", 0.0)
+    finally:
+        target.close()
