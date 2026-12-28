@@ -29,7 +29,7 @@ it("masks the Cloud access token input by default with an accessible show/hide t
   const input = screen.getByPlaceholderText("oai_ingest_…") as HTMLInputElement;
   expect(input.type).toBe("password");
   expect(input.autocomplete).toBe("off");
-  expect(input.spellcheck).toBe(false);
+  expect(input.getAttribute("spellcheck")).toBe("false");
 
   const toggle = screen.getByRole("button", {
     name: "Show Cloud access token",
