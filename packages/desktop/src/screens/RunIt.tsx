@@ -23,6 +23,7 @@ import type {
   TaskInputs,
   Workflow,
 } from "../lib/types";
+import { AutoSelectWorkflowPanel } from "../ui/AutoSelectWorkflowPanel";
 import { ExecutionTargetForm, TARGETS } from "../ui/ExecutionTargetForm";
 import { Button, Callout, Field, SegControl } from "../ui/primitives";
 import {
@@ -79,6 +80,7 @@ export function RunIt({
 }) {
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
+  const [allWorkflows, setAllWorkflows] = useState<Workflow[]>([]);
   const [inputs, setInputs] = useState<QualificationParameter[] | null>(null);
   // Values Check it said are the same on every item. The engine fills them
   // in; Run it doesn't ask for them.
@@ -115,7 +117,9 @@ export function RunIt({
         ),
       ]);
       setMode(approval && approval.ok ? approval : null);
-      setWorkflow((Array.isArray(list) ? list : []).find((item) => item.id === workflowId) ?? null);
+      const wfList = Array.isArray(list) ? list : [];
+      setAllWorkflows(wfList);
+      setWorkflow(wfList.find((item) => item.id === workflowId) ?? null);
       if (!details.ok) {
         setLoadError(details.error || "Desktop couldn't read this workflow's inputs.");
         setInputs([]);
@@ -355,6 +359,17 @@ export function RunIt({
       )}
 
       <section className="run-panel" aria-labelledby={`${idPrefix}-items`}>
+        <AutoSelectWorkflowPanel
+          workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
+          currentWorkflowId={workflowId}
+          title="Auto-select workflow or extract fields from a ticket"
+          onSelect={(_matchedId, extracted) => {
+            if (Object.keys(extracted).length > 0) {
+              setSource("one");
+              setSingle((prev) => ({ ...prev, ...extracted }));
+            }
+          }}
+        />
         <div className="run-panel-head">
           <h2 id={`${idPrefix}-items`}>Items</h2>
           <SegControl options={sources} value={source} onChange={setSource} />

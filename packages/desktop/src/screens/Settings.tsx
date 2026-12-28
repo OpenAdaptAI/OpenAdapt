@@ -29,6 +29,7 @@ import {
 import { ApproverKeyCard } from "../ui/ApproverKey";
 import { OsWarning } from "../ui/OsWarning";
 import { ShadowModeCard } from "../ui/ShadowMode";
+import { TriageSettingsCard } from "../ui/TriageSettingsCard";
 import {
   overlayPresentationEnabled,
   saveOverlayPresentation,
@@ -285,6 +286,7 @@ export function Settings({
       />
 
       <ShadowModeCard />
+      <TriageSettingsCard />
 
       <ApproverKeyCard />
 

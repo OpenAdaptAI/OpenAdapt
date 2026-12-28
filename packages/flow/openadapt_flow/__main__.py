@@ -1244,7 +1244,7 @@ def _replay_desktop(
     surface_backends = _build_surface_backends(surface_cfgs or {}, page=None)
     from openadapt_flow.cli.run_on_premises import start_yield_monitor_for_args
 
-    yield_monitor = start_yield_monitor_for_args(args, backend)
+    yield_monitor = start_yield_monitor_for_args(args, backend, backend_cfg=backend_cfg)
 
     try:
         report = _build_and_run_replayer(

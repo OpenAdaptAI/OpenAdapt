@@ -164,6 +164,37 @@ describe("ShadowModeCard", () => {
     );
   });
 
+  it("starts opt-in background observation scoped to a VDI window", async () => {
+    status = ON;
+    vi.mocked(engineInvoke).mockResolvedValueOnce({
+      ...ON,
+      watches: "background",
+      background_active: true,
+      background_target_window: "WindowsApp",
+      background_pause_on_call: true,
+      background_events_observed: 3,
+    });
+    render(<ShadowModeCard />);
+    const scope = await screen.findByLabelText("Scope to one window (optional)");
+    fireEvent.change(scope, { target: { value: "WindowsApp" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start background observation" }),
+    );
+    await waitFor(() =>
+      expect(engineInvoke).toHaveBeenCalledWith(
+        CMD.SHADOW_SET_BACKGROUND,
+        expect.objectContaining({
+          enabled: true,
+          target_window_owner: "WindowsApp",
+          pause_on_call: true,
+        }),
+      ),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Stop background observation" }),
+    ).toBeTruthy();
+  });
+
   it("says it's checking until the engine answers, never off", async () => {
     status = null;
     render(<ShadowModeCard />);

@@ -434,8 +434,14 @@ class EngineDispatcher:
             "shadow_unpause": self.shadow_unpause,
             "shadow_purge_and_disable": self.shadow_purge_and_disable,
             "shadow_set_work_domains": self.shadow_set_work_domains,
+            "shadow_set_background": self.shadow_set_background,
             "shadow_decide": self.shadow_decide,
             "shadow_scan": self.shadow_scan,
+            "list_host_windows": self.list_host_windows,
+            "get_triage_config": self.get_triage_config,
+            "set_triage_config": self.set_triage_config,
+            "test_triage_connection": self.test_triage_connection,
+            "auto_select_workflow": self.auto_select_workflow,
             "at_rest_status": self.at_rest_status,  # Unencrypted patient data (Flow ledger)
             **chrome_profile_handlers(self.config.data_dir),  # window wire only
         }
@@ -495,6 +501,94 @@ class EngineDispatcher:
     def shadow_set_work_domains(self, **params: Any) -> dict:
         """Replace the local work-domain allowlist."""
         return self.shadow.set_work_domains(list(params.get("domains") or []))
+
+    def shadow_set_background(self, **params: Any) -> dict:
+        """Start or stop opt-in standalone background observation in shadow mode."""
+        raw_excluded = params.get("excluded_apps")
+        excluded = (
+            [str(x) for x in raw_excluded if str(x).strip()]
+            if isinstance(raw_excluded, list)
+            else None
+        )
+        return self.shadow.set_background(
+            bool(params.get("enabled", False)),
+            target_window_owner=(
+                str(params["target_window_owner"]) if params.get("target_window_owner") else None
+            ),
+            excluded_apps=excluded,
+            pause_on_call=bool(params.get("pause_on_call", True)),
+        )
+
+    def list_host_windows(self, **params: Any) -> dict:
+        """List discoverable outside-VDI host windows (Windows App, mstsc, Citrix, Parallels)."""
+        preset = params.get("preset")
+        preset_str = str(preset).strip() if isinstance(preset, str) and preset.strip() else None
+        try:
+            from openadapt_flow.backends.remote_window_presets import (
+                list_host_windows as _list_host_windows,
+            )
+
+            windows = list(_list_host_windows(preset=preset_str))
+            return {"ok": True, "windows": windows}
+        except ImportError:
+            return {"ok": True, "windows": []}
+
+    @property
+    def _triage(self) -> Any:
+        svc = getattr(self, "_triage_service", None)
+        if svc is None:
+            from openadapt_desktop.triage_service import TriageService
+
+            svc = TriageService(self.config.data_dir)
+            self._triage_service = svc
+        return svc
+
+    def get_triage_config(self, **params: Any) -> dict:
+        """Return non-secret local Ollama / BYO triage model settings."""
+        return self._triage.get_config()
+
+    def set_triage_config(self, **params: Any) -> dict:
+        """Update local Ollama / BYO triage model settings."""
+        return self._triage.set_config(
+            base_url=params.get("base_url"),
+            model=params.get("model"),
+            strict_local=params.get("strict_local"),
+            scrub_remote=params.get("scrub_remote"),
+            api_key=params.get("api_key"),
+            clear_api_key=bool(params.get("clear_api_key", False)),
+        )
+
+    def test_triage_connection(self, **params: Any) -> dict:
+        """Probe the configured local Ollama or BYO endpoint for available models."""
+        return self._triage.test_connection()
+
+    def auto_select_workflow(self, **params: Any) -> dict:
+        """Match an incoming ticket or request to a saved workflow and extract parameters."""
+        text = str(params.get("text") or "")
+        workflows = self.get_workflows()
+        if not isinstance(workflows, list):
+            workflows = []
+        allowed_ids = params.get("workflow_ids")
+        if isinstance(allowed_ids, list) and allowed_ids:
+            allowed_set = {str(x) for x in allowed_ids}
+            workflows = [w for w in workflows if str(w.get("id")) in allowed_set]
+        workflow_inputs: dict[str, list[str]] = {}
+        for wf in workflows:
+            wf_id = str(wf.get("id") or "")
+            if not wf_id:
+                continue
+            try:
+                details = self.get_task_inputs(workflow_id=wf_id)
+                raw_inputs = details.get("inputs") if isinstance(details, dict) else None
+                if isinstance(raw_inputs, list):
+                    workflow_inputs[wf_id] = [
+                        str(inp["name"])
+                        for inp in raw_inputs
+                        if isinstance(inp, dict) and inp.get("name") and not inp.get("secret")
+                    ]
+            except (KeyError, ValueError, OSError):
+                workflow_inputs[wf_id] = []
+        return self._triage.auto_select_workflow(text, workflows, workflow_inputs=workflow_inputs)
 
     def shadow_decide(self, **params: Any) -> dict:
         """Answer a prompt with ``review_draft`` or ``ignore``. Runs nothing."""

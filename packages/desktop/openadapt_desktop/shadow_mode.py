@@ -50,6 +50,11 @@ from typing import Any, Callable
 from loguru import logger
 
 from openadapt_desktop.private_fs import ensure_private_dir, make_private_file
+from openadapt_desktop.shadow_background import (
+    DEFAULT_EXCLUDED_APPS,
+    BackgroundObservationConfig,
+    BackgroundObservationWorker,
+)
 
 EmitFn = Callable[[str, dict], None]
 
@@ -166,6 +171,8 @@ class ShadowModeService:
         self._stop = threading.Event()
         self._scanner: threading.Thread | None = None
         self._atexit_registered = False
+        self._bg_worker: BackgroundObservationWorker | None = None
+        self._bg_config = BackgroundObservationConfig()
 
     # ------------------------------------------------------------- paths
 
@@ -185,6 +192,10 @@ class ShadowModeService:
     @property
     def _domains_path(self) -> Path:
         return self.dir / "work_domains.json"
+
+    @property
+    def _background_path(self) -> Path:
+        return self.dir / "background.json"
 
     @property
     def _drafts_dir(self) -> Path:
@@ -216,6 +227,92 @@ class ShadowModeService:
         domains = self._read_json(self._domains_path, [])
         return sorted(d for d in domains if isinstance(d, str)) if isinstance(domains, list) else []
 
+    def _load_background_config(self) -> BackgroundObservationConfig:
+        raw = self._read_json(self._background_path, {})
+        if not isinstance(raw, dict):
+            return BackgroundObservationConfig()
+        raw_excluded = raw.get("excluded_apps")
+        excluded = (
+            tuple(str(x).strip() for x in raw_excluded if str(x).strip())
+            if isinstance(raw_excluded, list)
+            else DEFAULT_EXCLUDED_APPS
+        )
+        target = raw.get("target_window_owner")
+        target_str = str(target).strip() if isinstance(target, str) and target.strip() else None
+        return BackgroundObservationConfig(
+            enabled=bool(raw.get("enabled", False)),
+            target_window_owner=target_str,
+            excluded_apps=excluded,
+            pause_on_call=bool(raw.get("pause_on_call", True)),
+        )
+
+    def _on_background_event(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            observer = self._observer
+            if observer is not None and observer.enabled and not observer.paused:
+                try:
+                    observer.observe(payload)
+                except (TypeError, ValueError):
+                    pass
+
+    def _stop_background_worker(self) -> None:
+        worker = self._bg_worker
+        self._bg_worker = None
+        if worker is not None:
+            worker.stop()
+
+    def set_background(
+        self,
+        enabled: bool,
+        *,
+        target_window_owner: str | None = None,
+        excluded_apps: list[str] | None = None,
+        pause_on_call: bool = True,
+        use_os_hooks: bool = True,
+    ) -> dict[str, Any]:
+        """Start or stop opt-in standalone background observation."""
+        with self._lock:
+            if self._observer is None or not self._observer.enabled:
+                raise PermissionError(
+                    "shadow mode must be turned on before enabling background observation"
+                )
+            target_clean = (
+                target_window_owner.strip()
+                if isinstance(target_window_owner, str) and target_window_owner.strip()
+                else None
+            )
+            excluded_tuple = (
+                tuple(str(x).strip() for x in excluded_apps if str(x).strip())
+                if excluded_apps is not None
+                else self._bg_config.excluded_apps
+            )
+            self._bg_config = BackgroundObservationConfig(
+                enabled=bool(enabled),
+                target_window_owner=target_clean,
+                excluded_apps=excluded_tuple,
+                pause_on_call=bool(pause_on_call),
+            )
+            self._write_json(
+                self._background_path,
+                {
+                    "enabled": self._bg_config.enabled,
+                    "target_window_owner": self._bg_config.target_window_owner,
+                    "excluded_apps": list(self._bg_config.excluded_apps),
+                    "pause_on_call": self._bg_config.pause_on_call,
+                },
+            )
+            self._stop_background_worker()
+            if self._bg_config.enabled and not self._observer.paused:
+                self._bg_worker = BackgroundObservationWorker(
+                    self._on_background_event,
+                    config=self._bg_config,
+                    clock=self._clock,
+                    use_os_hooks=use_os_hooks,
+                )
+                self._bg_worker.start()
+        self._emit_state()
+        return self.status()
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             active = self._observer is not None and self._observer.enabled
@@ -223,6 +320,15 @@ class ShadowModeService:
             if self.available():
                 current = self._ledger().current()
                 ack = current.acknowledged_at if current is not None else None
+            bg_running = bool(active and self._bg_worker is not None and self._bg_worker.running)
+            bg_cfg = (
+                self._bg_config if self._bg_worker is not None else self._load_background_config()
+            )
+            watches: str | None = None
+            if bg_running:
+                watches = "background"
+            elif active:
+                watches = "recordings"
             return {
                 "available": self.available(),
                 "active": active,
@@ -233,7 +339,17 @@ class ShadowModeService:
                 "work_domains": self.work_domains(),
                 "keys_in_keychain": bool(active and self._observer.keys_persisted),
                 "epoch_ends_at": self._observer.epoch_ends_at if active else None,
-                "watches": "recordings" if active else None,
+                "watches": watches,
+                "background_active": bg_running,
+                "background_target_window": bg_cfg.target_window_owner,
+                "background_pause_on_call": bg_cfg.pause_on_call,
+                "background_excluded_apps": list(bg_cfg.excluded_apps),
+                "background_paused_for_call": bool(
+                    self._bg_worker is not None and self._bg_worker.paused_for_call
+                ),
+                "background_events_observed": (
+                    self._bg_worker.events_observed if self._bg_worker is not None else 0
+                ),
                 "pending": list(self._pending.values()),
             }
 
@@ -343,6 +459,7 @@ class ShadowModeService:
         """
 
         self._stop_scanner()
+        self._stop_background_worker()
         with self._lock:
             observer, self._observer = self._observer, None
             key_deleted = True
@@ -367,6 +484,7 @@ class ShadowModeService:
         with self._lock:
             if self._observer is None or not self._observer.enabled:
                 raise RuntimeError("shadow mode is off")
+            self._stop_background_worker()
             self._observer.pause()
             self._write_json(self._state_path, {"active": True, "paused": True})
         self._emit_state()
@@ -385,6 +503,7 @@ class ShadowModeService:
         """Delete everything shadow mode kept, record the revocation, turn off."""
 
         self._stop_scanner()
+        self._stop_background_worker()
         with self._lock:
             observer, self._observer = self._observer, None
             if observer is not None:
@@ -530,6 +649,7 @@ class ShadowModeService:
         """
 
         self._stop_scanner()
+        self._stop_background_worker()
         with self._lock:
             observer, self._observer = self._observer, None
             if observer is not None:

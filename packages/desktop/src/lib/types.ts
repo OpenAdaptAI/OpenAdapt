@@ -12,6 +12,55 @@ export type TargetBackend =
   | "rdp"
   | "citrix";
 
+export type RdpPreset = "windows_app" | "mstsc" | "citrix" | "parallels";
+
+export interface HostWindowInfo {
+  preset: string;
+  window_id: string | number;
+  pid?: number;
+  owner: string;
+  title: string;
+  width?: number;
+  height?: number;
+}
+
+export interface TriageConfigState {
+  base_url: string;
+  model: string;
+  strict_local: boolean;
+  scrub_remote: boolean;
+  has_api_key: boolean;
+  preset_urls?: Record<string, string>;
+}
+
+export interface TriageConnectionTestResult {
+  ok: boolean;
+  reachable: boolean;
+  base_url: string;
+  models: string[];
+  error?: string | null;
+}
+
+export interface AutoSelectWorkflowCandidate {
+  workflow_id: string;
+  workflow_name: string;
+  score: number;
+  reason: string;
+}
+
+export interface AutoSelectWorkflowResult {
+  ok: boolean;
+  matched_workflow_id: string | null;
+  matched_workflow_name: string | null;
+  confidence: number;
+  reason: string;
+  extracted_params: Record<string, string>;
+  flagged_instructions: string[];
+  mode: "llm" | "heuristic";
+  candidates: AutoSelectWorkflowCandidate[];
+  error?: string | null;
+}
+
 /**
  * PHI-capable execution target staged in a private Flow deployment config.
  * Backend credentials and policy stay in the operator-owned deployment config
@@ -38,6 +87,10 @@ export interface ExecutionTarget {
   rdp_window?: string;
   rdp_window_title?: string;
   rdp_readiness_text?: string;
+  rdp_preset?: RdpPreset;
+  session_id?: string;
+  human_yield?: boolean;
+  pause_on_call?: boolean;
 }
 
 /**

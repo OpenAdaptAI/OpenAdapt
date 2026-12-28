@@ -177,8 +177,16 @@ export const CMD = {
   SHADOW_UNPAUSE: "shadow_unpause",
   SHADOW_PURGE_AND_DISABLE: "shadow_purge_and_disable",
   SHADOW_SET_WORK_DOMAINS: "shadow_set_work_domains",
+  SHADOW_SET_BACKGROUND: "shadow_set_background",
   SHADOW_DECIDE: "shadow_decide",
   SHADOW_SCAN: "shadow_scan",
+  // Outside-VDI host window discovery (Microsoft Windows App, mstsc, Citrix, Parallels)
+  LIST_HOST_WINDOWS: "list_host_windows",
+  // Local Ollama / BYO LLM triage settings & workflow auto-selection
+  GET_TRIAGE_CONFIG: "get_triage_config",
+  SET_TRIAGE_CONFIG: "set_triage_config",
+  TEST_TRIAGE_CONNECTION: "test_triage_connection",
+  AUTO_SELECT_WORKFLOW: "auto_select_workflow",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */
