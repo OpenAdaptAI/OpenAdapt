@@ -98,6 +98,7 @@ __all__ = [
     "SanctionedAPIActuator",
     "compute_intent_sha256",
     "sign_capability_approval",
+    "verify_capability_approval",
     "verify_capability_receipt",
 ]
 
@@ -109,12 +110,6 @@ _DEFAULT_FORBIDDEN_ACTION_CLASSES: tuple[ActionRiskClass, ...] = (
     ActionRiskClass.IRREVERSIBLE_DESTRUCTIVE,
     ActionRiskClass.RISKY_CONFIRM,
 )
-
-_ACTUATOR_KIND_PRIORITY: dict[str, int] = {
-    "sanctioned_api": 0,
-    "compiled_cache": 1,
-    "frontier_cua": 2,
-}
 
 _REQUIRED_APPROVAL_FIELDS: tuple[str, ...] = (
     "domain",
@@ -224,11 +219,21 @@ class PolicyGate:
         self._contract = contract
         self._abort_event = abort_event
         self._checked_actions: list[dict[str, Any]] = []
+        self._mutation_dispatched: bool = False
 
     @property
     def checked_actions(self) -> list[dict[str, Any]]:
         """Copy of the actions evaluated by this gate."""
         return list(self._checked_actions)
+
+    @property
+    def mutation_dispatched(self) -> bool:
+        """Return True once any mutating action has been permitted or marked dispatched."""
+        return self._mutation_dispatched
+
+    def mark_mutation_dispatched(self) -> None:
+        """Explicitly mark that a mutating side effect has started."""
+        self._mutation_dispatched = True
 
     def check_action(
         self,
@@ -266,9 +271,27 @@ class PolicyGate:
             )
 
         baseline_assessment = ActionRiskClassifier.classify(action.target_label)
+        # Fail closed on unclassified mutating click/api_call labels when no
+        # domain pack action_policy explicitly classifies them as safe.
+        if (
+            active_contract.action_policy is None
+            and action.kind in {"click", "api_call"}
+            and baseline_assessment.risk_class == ActionRiskClass.SAFE_READ
+            and not baseline_assessment.matched_categories
+        ):
+            baseline_assessment = ActionRiskAssessment(
+                risk_class=ActionRiskClass.RISKY_CONFIRM,
+                matched_categories=("unclassified_mutating_action",),
+                allow_auto_click=False,
+                reason=(
+                    f"Unclassified mutating {action.kind!r} label "
+                    f"{action.target_label!r} fails closed."
+                ),
+            )
         baseline_allowed = (
             baseline_assessment.risk_class
             not in active_contract.forbidden_action_classes
+            and baseline_assessment.allow_auto_click
         )
 
         effective_assessment = baseline_assessment
@@ -344,6 +367,8 @@ class PolicyGate:
                 f"(risk_class={effective_assessment.risk_class.value}): {effective_assessment.reason}",
                 code="policy_forbidden_action",
             )
+        if action.kind in {"click", "write_text", "api_call"}:
+            self._mutation_dispatched = True
         return effective_assessment
 
 
@@ -395,7 +420,7 @@ def sign_capability_approval(
     return {**envelope, "approval_signature_b64": sig_b64}
 
 
-def _verify_signed_approval(
+def verify_capability_approval(
     signed_approval: dict[str, Any] | None,
     *,
     trusted_approval_key: Ed25519PublicKey | None,
@@ -403,8 +428,14 @@ def _verify_signed_approval(
     entity_id: str,
     intent: dict[str, Any],
     now_ts: float | None = None,
-) -> None:
-    """Verify a universal Ed25519 approval envelope, failing closed on any defect."""
+) -> dict[str, Any]:
+    """Verify a universal Ed25519 capability approval envelope, failing closed on any defect.
+
+    Validates required fields, domain separation, contract/version/entity binding,
+    expiration, canonical base64 Ed25519 signature (rejecting mutated padding bits),
+    and full canonical SHA-256 intent digest binding.
+    Returns canonical verified approval metadata on success.
+    """
     if not isinstance(signed_approval, dict):
         raise WrapBlockedError(
             "Signed approval is required for this capability.", code="unsigned_approval"
@@ -453,12 +484,14 @@ def _verify_signed_approval(
             code="approval_entity_mismatch",
         )
 
-    if not str(signed_approval["principal_id"]).strip():
+    principal_id = str(signed_approval["principal_id"]).strip()
+    if not principal_id:
         raise WrapBlockedError(
             "Approval principal_id must be non-empty.", code="invalid_approval_payload"
         )
 
-    if not str(signed_approval["approval_nonce"]).strip():
+    approval_nonce = str(signed_approval["approval_nonce"]).strip()
+    if not approval_nonce:
         raise WrapBlockedError(
             "Approval approval_nonce must be non-empty.",
             code="invalid_approval_payload",
@@ -468,7 +501,7 @@ def _verify_signed_approval(
         expires_at = float(signed_approval["expires_at"])
     except (TypeError, ValueError) as exc:
         raise WrapBlockedError(
-            f"Invalid expires_at timestamp: {exc}", code="expired_approval"
+            "Invalid expires_at timestamp.", code="expired_approval"
         ) from exc
 
     now = time.time() if now_ts is None else now_ts
@@ -481,12 +514,22 @@ def _verify_signed_approval(
     body = {k: v for k, v in signed_approval.items() if k != "approval_signature_b64"}
     signing_input = APPROVAL_DOMAIN.encode("utf-8") + _canonical_json_bytes(body)
     try:
-        trusted_approval_key.verify(
-            base64.b64decode(sig_b64, validate=True), signing_input
-        )
+        sig_bytes = base64.b64decode(sig_b64, validate=True)
     except Exception as exc:
         raise WrapBlockedError(
-            f"Invalid Ed25519 approval signature: {exc}",
+            "Invalid Ed25519 approval signature encoding.",
+            code="invalid_approval_signature",
+        ) from exc
+    if len(sig_bytes) != 64 or base64.b64encode(sig_bytes).decode("ascii") != sig_b64:
+        raise WrapBlockedError(
+            "Non-canonical base64 Ed25519 approval signature rejected.",
+            code="invalid_approval_signature",
+        )
+    try:
+        trusted_approval_key.verify(sig_bytes, signing_input)
+    except Exception as exc:
+        raise WrapBlockedError(
+            "Invalid Ed25519 approval signature.",
             code="invalid_approval_signature",
         ) from exc
 
@@ -498,6 +541,34 @@ def _verify_signed_approval(
             f"but runtime received {expected_intent_sha256!r}.",
             code="approval_intent_digest_mismatch",
         )
+
+    return {
+        "principal_id": principal_id,
+        "approval_nonce": approval_nonce,
+        "intent_sha256": expected_intent_sha256,
+        "approved_at": signed_approval.get("approved_at"),
+        "expires_at": expires_at,
+    }
+
+
+def _verify_signed_approval(
+    signed_approval: dict[str, Any] | None,
+    *,
+    trusted_approval_key: Ed25519PublicKey | None,
+    contract: CapabilityContract,
+    entity_id: str,
+    intent: dict[str, Any],
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible internal alias for ``verify_capability_approval``."""
+    return verify_capability_approval(
+        signed_approval,
+        trusted_approval_key=trusted_approval_key,
+        contract=contract,
+        entity_id=entity_id,
+        intent=intent,
+        now_ts=now_ts,
+    )
 
 
 @dataclass(frozen=True)
@@ -516,6 +587,12 @@ class CapabilityReceipt:
     receipt_sha256: str
     receipt_signature_b64: str
     detail: str = ""
+    operation_id: str = ""
+    intent_sha256: str = ""
+    principal_id: str = ""
+    approval_nonce: str = ""
+    issued_at: str = ""
+    verified_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -547,9 +624,13 @@ def verify_capability_receipt(
     if hashlib.sha256(canonical).hexdigest() != expected_sha:
         return False
     try:
-        trusted_public_key.verify(
-            base64.b64decode(sig_b64), CAPABILITY_RECEIPT_DOMAIN + canonical
-        )
+        sig_bytes = base64.b64decode(sig_b64, validate=True)
+        if (
+            len(sig_bytes) != 64
+            or base64.b64encode(sig_bytes).decode("ascii") != sig_b64
+        ):
+            return False
+        trusted_public_key.verify(sig_bytes, CAPABILITY_RECEIPT_DOMAIN + canonical)
         return True
     except (InvalidSignature, ValueError, TypeError):
         return False
@@ -558,11 +639,6 @@ def verify_capability_receipt(
 # ---------------------------------------------------------------------------
 # 5. CapabilityRuntime (Deterministic Safety & Verification Kernel)
 # ---------------------------------------------------------------------------
-
-
-def _is_cache_drift_error(exc: Exception) -> bool:
-    """Return True ONLY on explicit pre-write ActuatorDriftError (never on TimeoutError/KeyError after a possible write)."""
-    return isinstance(exc, ActuatorDriftError)
 
 
 class CapabilityRuntime:
@@ -612,6 +688,21 @@ class CapabilityRuntime:
         with sqlite3.connect(self._lock_db_path) as conn:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS capability_entity_holds (
+                    tenant_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    intent_sha256 TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    reserved_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'in_flight',
+                    reason TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (tenant_id, entity_id)
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS capability_reconciliation_locks (
                     entity_id TEXT PRIMARY KEY,
                     contract_id TEXT NOT NULL,
@@ -633,32 +724,183 @@ class CapabilityRuntime:
             )
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS consumed_approvals (
-                    approval_sha256 TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS consumed_approval_nonces (
+                    principal_id TEXT NOT NULL,
+                    approval_nonce TEXT NOT NULL,
                     entity_id TEXT NOT NULL,
-                    consumed_at TEXT NOT NULL
+                    consumed_at TEXT NOT NULL,
+                    PRIMARY KEY (principal_id, approval_nonce)
                 )
                 """
             )
             conn.commit()
 
-    def _consume_approval_once(self, sig_b64: str, entity_id: str) -> None:
-        digest = hashlib.sha256(sig_b64.encode("utf-8")).hexdigest()
+    def _consume_approval_once(
+        self, principal_id: str, approval_nonce: str, entity_id: str
+    ) -> None:
+        canonical_principal = principal_id.strip()
+        canonical_nonce = approval_nonce.strip()
         with sqlite3.connect(self._lock_db_path) as conn:
             try:
                 conn.execute(
-                    "INSERT INTO consumed_approvals (approval_sha256, entity_id, consumed_at) VALUES (?, ?, ?)",
-                    (digest, entity_id, _utc_now_iso()),
+                    "INSERT INTO consumed_approval_nonces "
+                    "(principal_id, approval_nonce, entity_id, consumed_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (canonical_principal, canonical_nonce, entity_id, _utc_now_iso()),
                 )
                 conn.commit()
             except sqlite3.IntegrityError as exc:
                 raise WrapBlockedError(
-                    "Principal approval has already been consumed; approvals are single-use.",
+                    "Principal approval nonce has already been consumed; approvals are single-use.",
                     code="approval_already_consumed",
                 ) from exc
 
-    def get_reconciliation_lock(self, entity_id: str) -> dict[str, str] | None:
-        """Return active reconciliation lock metadata for ``entity_id``, if any."""
+    def reserve_entity_hold(
+        self,
+        tenant_id: str,
+        entity_id: str,
+        operation_id: str,
+        intent_sha256: str,
+        *,
+        contract_id: str = "",
+        reason: str = "pre_dispatch_write_hold",
+    ) -> None:
+        """Persist a durable pre-dispatch entity hold independent of actuator_id."""
+        with sqlite3.connect(self._lock_db_path) as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO capability_entity_holds
+                    (tenant_id, entity_id, operation_id, intent_sha256, contract_id, reserved_at, status, reason)
+                    VALUES (?, ?, ?, ?, ?, ?, 'in_flight', ?)
+                    """,
+                    (
+                        tenant_id,
+                        entity_id,
+                        operation_id,
+                        intent_sha256,
+                        contract_id,
+                        _utc_now_iso(),
+                        reason,
+                    ),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                raise WrapBlockedError(
+                    "Entity hold already active; reconciliation required.",
+                    code="entity_hold_active",
+                ) from exc
+
+    def get_entity_hold(self, tenant_id: str, entity_id: str) -> dict[str, str] | None:
+        """Return active durable entity hold metadata for ``(tenant_id, entity_id)``."""
+        with sqlite3.connect(self._lock_db_path) as conn:
+            row = conn.execute(
+                "SELECT tenant_id, entity_id, operation_id, intent_sha256, "
+                "contract_id, reserved_at, status, reason "
+                "FROM capability_entity_holds WHERE tenant_id = ? AND entity_id = ?",
+                (tenant_id, entity_id),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "tenant_id": row[0],
+            "entity_id": row[1],
+            "operation_id": row[2],
+            "intent_sha256": row[3],
+            "contract_id": row[4],
+            "locked_at": row[5],
+            "reserved_at": row[5],
+            "status": row[6],
+            "reason": row[7],
+        }
+
+    def _release_entity_hold(
+        self, tenant_id: str, entity_id: str, operation_id: str
+    ) -> bool:
+        with sqlite3.connect(self._lock_db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM capability_entity_holds "
+                "WHERE tenant_id = ? AND entity_id = ? AND operation_id = ?",
+                (tenant_id, entity_id, operation_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def _mark_entity_hold_needs_reconciliation(
+        self,
+        tenant_id: str,
+        entity_id: str,
+        *,
+        operation_id: str,
+        intent_sha256: str,
+        contract_id: str,
+        reason: str,
+    ) -> None:
+        with sqlite3.connect(self._lock_db_path) as conn:
+            cur = conn.execute(
+                "UPDATE capability_entity_holds "
+                "SET status = 'needs_reconciliation', reason = ? "
+                "WHERE tenant_id = ? AND entity_id = ?",
+                (reason, tenant_id, entity_id),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO capability_entity_holds
+                    (tenant_id, entity_id, operation_id, intent_sha256, contract_id, reserved_at, status, reason)
+                    VALUES (?, ?, ?, ?, ?, ?, 'needs_reconciliation', ?)
+                    """,
+                    (
+                        tenant_id,
+                        entity_id,
+                        operation_id,
+                        intent_sha256,
+                        contract_id,
+                        _utc_now_iso(),
+                        reason,
+                    ),
+                )
+            conn.commit()
+
+    def reconcile_entity_hold(
+        self,
+        tenant_id: str,
+        entity_id: str,
+        *,
+        principal_id: str,
+        reason: str,
+    ) -> bool:
+        """Explicitly clear a durable entity hold / reconciliation lock with audit logging."""
+        if not principal_id.strip() or not reason.strip():
+            raise ValueError(
+                "principal_id and reason are required to reconcile an entity hold."
+            )
+        with sqlite3.connect(self._lock_db_path) as conn:
+            cur_hold = conn.execute(
+                "DELETE FROM capability_entity_holds WHERE tenant_id = ? AND entity_id = ?",
+                (tenant_id, entity_id),
+            )
+            cur_legacy = conn.execute(
+                "DELETE FROM capability_reconciliation_locks WHERE entity_id = ?",
+                (entity_id,),
+            )
+            cleared = (cur_hold.rowcount + cur_legacy.rowcount) > 0
+            if cleared:
+                conn.execute(
+                    "INSERT INTO reconciliation_lock_audit "
+                    "(entity_id, principal_id, reason, cleared_at) VALUES (?, ?, ?, ?)",
+                    (entity_id, principal_id.strip(), reason.strip(), _utc_now_iso()),
+                )
+            conn.commit()
+            return cleared
+
+    def get_reconciliation_lock(
+        self, entity_id: str, *, tenant_id: str = "default"
+    ) -> dict[str, str] | None:
+        """Return active entity hold or legacy reconciliation lock metadata."""
+        hold = self.get_entity_hold(tenant_id, entity_id)
+        if hold is not None:
+            return hold
         with sqlite3.connect(self._lock_db_path) as conn:
             row = conn.execute(
                 "SELECT entity_id, contract_id, locked_at, reason "
@@ -674,45 +916,18 @@ class CapabilityRuntime:
             "reason": row[3],
         }
 
-    def _set_reconciliation_lock(
-        self, entity_id: str, contract_id: str, reason: str
-    ) -> None:
-        with sqlite3.connect(self._lock_db_path) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO capability_reconciliation_locks
-                (entity_id, contract_id, locked_at, reason)
-                VALUES (?, ?, ?, ?)
-                """,
-                (entity_id, contract_id, _utc_now_iso(), reason),
-            )
-            conn.commit()
-
     def clear_reconciliation_lock(
         self,
         entity_id: str,
         *,
         principal_id: str,
         reason: str,
+        tenant_id: str = "default",
     ) -> bool:
-        """Explicitly clear a persistent reconciliation lock and record an audit row."""
-        if not principal_id.strip() or not reason.strip():
-            raise ValueError(
-                "principal_id and reason are required to clear a reconciliation lock."
-            )
-        with sqlite3.connect(self._lock_db_path) as conn:
-            cur = conn.execute(
-                "DELETE FROM capability_reconciliation_locks WHERE entity_id = ?",
-                (entity_id,),
-            )
-            if cur.rowcount > 0:
-                conn.execute(
-                    "INSERT INTO reconciliation_lock_audit "
-                    "(entity_id, principal_id, reason, cleared_at) VALUES (?, ?, ?, ?)",
-                    (entity_id, principal_id.strip(), reason.strip(), _utc_now_iso()),
-                )
-            conn.commit()
-            return cur.rowcount > 0
+        """Explicitly clear a persistent reconciliation lock / entity hold and record an audit row."""
+        return self.reconcile_entity_hold(
+            tenant_id, entity_id, principal_id=principal_id, reason=reason
+        )
 
     def get_lock_audit_log(self, entity_id: str | None = None) -> list[dict[str, Any]]:
         """Return reconciliation lock clearance audit entries."""
@@ -751,7 +966,13 @@ class CapabilityRuntime:
         latency_ms: float,
         ed25519_verified: bool,
         detail: str,
+        operation_id: str = "",
+        intent_sha256: str = "",
+        principal_id: str = "",
+        approval_nonce: str = "",
+        verified_at: str = "",
     ) -> CapabilityReceipt:
+        issued_at = _utc_now_iso()
         unsigned = {
             "status": status,
             "contract_id": contract.capability_id,
@@ -763,6 +984,12 @@ class CapabilityRuntime:
             "latency_ms": round(float(latency_ms), 2),
             "ed25519_verified": bool(ed25519_verified),
             "detail": detail,
+            "operation_id": operation_id,
+            "intent_sha256": intent_sha256,
+            "principal_id": principal_id,
+            "approval_nonce": approval_nonce,
+            "issued_at": issued_at,
+            "verified_at": verified_at,
         }
         canonical = _receipt_signing_body(unsigned)
         receipt_sha256 = hashlib.sha256(canonical).hexdigest()
@@ -781,6 +1008,12 @@ class CapabilityRuntime:
             receipt_sha256=receipt_sha256,
             receipt_signature_b64=receipt_signature_b64,
             detail=detail,
+            operation_id=operation_id,
+            intent_sha256=intent_sha256,
+            principal_id=principal_id,
+            approval_nonce=approval_nonce,
+            issued_at=issued_at,
+            verified_at=verified_at,
         )
 
     def execute(
@@ -794,13 +1027,15 @@ class CapabilityRuntime:
         signed_approval: dict[str, Any] | None = None,
         trusted_approval_key: Ed25519PublicKey | None = None,
         preferred_actuator_id: str | None = None,
+        tenant_id: str = "default",
     ) -> CapabilityReceipt:
         """Execute a governed capability with deterministic safety and verification."""
         t0 = time.perf_counter()
 
-        with self._entity_lock(entity_id):
+        with self._entity_lock(f"{tenant_id}:{entity_id}"):
             return self._execute_locked(
                 contract=contract,
+                tenant_id=tenant_id,
                 entity_id=entity_id,
                 intent=intent,
                 precondition_check=precondition_check,
@@ -815,6 +1050,7 @@ class CapabilityRuntime:
         self,
         *,
         contract: CapabilityContract,
+        tenant_id: str,
         entity_id: str,
         intent: dict[str, Any],
         precondition_check: Callable[[], None],
@@ -824,78 +1060,84 @@ class CapabilityRuntime:
         preferred_actuator_id: str | None,
         t0: float,
     ) -> CapabilityReceipt:
+        operation_id = f"op_{secrets.token_hex(12)}"
+        full_intent_sha256 = compute_intent_sha256(intent)
+        approval_verified = False
+        principal_id = ""
+        approval_nonce = ""
+
         def _elapsed_ms() -> float:
             return round((time.perf_counter() - t0) * 1000.0, 2)
 
-        # 1. Persistent reconciliation lock check (blocks retries even if payload mutated)
-        active_lock = self.get_reconciliation_lock(entity_id)
-        if active_lock is not None:
+        def _receipt(
+            status: str,
+            detail: str,
+            *,
+            actuator_id: str = "none",
+            actuator_kind: str = "none",
+            cost_usd: float = 0.0,
+            ed25519_verified: bool | None = None,
+            verified_at: str = "",
+        ) -> CapabilityReceipt:
             return self._build_signed_receipt(
-                status="needs_reconciliation",
+                status=status,
                 contract=contract,
                 entity_id=entity_id,
-                actuator_id="none",
-                actuator_kind="none",
-                cost_usd=0.0,
+                actuator_id=actuator_id,
+                actuator_kind=actuator_kind,
+                cost_usd=cost_usd,
                 latency_ms=_elapsed_ms(),
-                ed25519_verified=True,
-                detail=(
-                    f"Persistent reconciliation lock active since {active_lock['locked_at']}: "
-                    f"{active_lock['reason']}"
+                ed25519_verified=(
+                    approval_verified if ed25519_verified is None else ed25519_verified
                 ),
+                detail=detail,
+                operation_id=operation_id,
+                intent_sha256=full_intent_sha256,
+                principal_id=principal_id,
+                approval_nonce=approval_nonce,
+                verified_at=verified_at,
             )
 
-        # Fail closed on human takeover / abort switch or forbidden contract before approval/actuation
+        # 1. Durable entity hold / reconciliation lock check (blocks any actuator or intent)
+        active_lock = self.get_reconciliation_lock(entity_id, tenant_id=tenant_id)
+        if active_lock is not None:
+            lock_status = active_lock.get("status", "needs_reconciliation")
+            lock_reason = active_lock.get("reason", "entity_hold_active")
+            return _receipt(
+                "needs_reconciliation",
+                f"entity_hold_active:{lock_status}:{lock_reason}",
+                ed25519_verified=False,
+            )
+
+        # Fail closed on human takeover / abort switch or forbidden contract
         if self.abort_event.is_set():
-            return self._build_signed_receipt(
-                status="blocked_policy",
-                contract=contract,
-                entity_id=entity_id,
-                actuator_id="none",
-                actuator_kind="none",
-                cost_usd=0.0,
-                latency_ms=_elapsed_ms(),
-                ed25519_verified=True,
-                detail="human_takeover_abort: Human takeover / abort switch active.",
+            return _receipt(
+                "blocked_policy", "human_takeover_abort", ed25519_verified=False
             )
         if contract.risk_class == CapabilityRiskClass.FORBIDDEN_ATTESTATION:
-            return self._build_signed_receipt(
-                status="blocked_policy",
-                contract=contract,
-                entity_id=entity_id,
-                actuator_id="none",
-                actuator_kind="none",
-                cost_usd=0.0,
-                latency_ms=_elapsed_ms(),
-                ed25519_verified=True,
-                detail=f"policy_forbidden_action: Contract {contract.capability_id!r} is forbidden_attestation.",
+            return _receipt(
+                "blocked_policy", "policy_forbidden_action", ed25519_verified=False
             )
 
-        # 2. Universal Ed25519 approval verification + full intent digest binding + single-use consumption
+        # 2. Universal Ed25519 approval verification + canonical (principal_id, nonce) consumption
         if contract.require_signed_approval:
             try:
-                _verify_signed_approval(
+                verified = verify_capability_approval(
                     signed_approval,
                     trusted_approval_key=trusted_approval_key,
                     contract=contract,
                     entity_id=entity_id,
                     intent=intent,
                 )
-                assert signed_approval is not None
-                sig_b64 = str(signed_approval["approval_signature_b64"])
-                self._consume_approval_once(sig_b64, entity_id)
-            except WrapBlockedError as exc:
-                return self._build_signed_receipt(
-                    status="blocked_policy",
-                    contract=contract,
-                    entity_id=entity_id,
-                    actuator_id="none",
-                    actuator_kind="none",
-                    cost_usd=0.0,
-                    latency_ms=_elapsed_ms(),
-                    ed25519_verified=True,
-                    detail=f"{getattr(exc, 'code', 'approval_blocked')}: {exc}",
+                self._consume_approval_once(
+                    verified["principal_id"], verified["approval_nonce"], entity_id
                 )
+                approval_verified = True
+                principal_id = verified["principal_id"]
+                approval_nonce = verified["approval_nonce"]
+            except WrapBlockedError as exc:
+                err_code = str(getattr(exc, "code", "") or "approval_blocked")
+                return _receipt("blocked_policy", err_code, ed25519_verified=False)
 
         # 3. Precondition check BEFORE actuation (identity, unlocked status, compare-before-write)
         try:
@@ -909,18 +1151,10 @@ class CapabilityRuntime:
             TypeError,
             ValueError,
         ) as exc:
-            code = getattr(exc, "code", "precondition_failed")
-            return self._build_signed_receipt(
-                status="blocked_precondition",
-                contract=contract,
-                entity_id=entity_id,
-                actuator_id="none",
-                actuator_kind="none",
-                cost_usd=0.0,
-                latency_ms=_elapsed_ms(),
-                ed25519_verified=True,
-                detail=f"{code}: {exc}",
+            code = str(
+                getattr(exc, "code", "") or f"precondition_failed:{type(exc).__name__}"
             )
+            return _receipt("blocked_precondition", code)
 
         # 4. Select supporting actuators in adaptive order
         candidates = self.router.select_order(
@@ -928,19 +1162,24 @@ class CapabilityRuntime:
             preferred_actuator_id=preferred_actuator_id,
         )
         if not candidates:
-            return self._build_signed_receipt(
-                status="blocked_precondition",
-                contract=contract,
-                entity_id=entity_id,
-                actuator_id="none",
-                actuator_kind="none",
-                cost_usd=0.0,
-                latency_ms=_elapsed_ms(),
-                ed25519_verified=True,
-                detail=f"No registered actuator supports capability {contract.capability_id!r}.",
-            )
+            return _receipt("blocked_precondition", "no_supporting_actuator")
 
-        intent_sha256 = hashlib.sha256(
+        # 4b. Reserve durable pre-dispatch entity hold BEFORE any mutating actuator runs
+        hold_reserved = contract.risk_class != CapabilityRiskClass.READ_ONLY
+        if hold_reserved:
+            try:
+                self.reserve_entity_hold(
+                    tenant_id,
+                    entity_id,
+                    operation_id,
+                    full_intent_sha256,
+                    contract_id=contract.capability_id,
+                )
+            except WrapBlockedError as exc:
+                err_code = str(getattr(exc, "code", "") or "entity_hold_active")
+                return _receipt("needs_reconciliation", err_code)
+
+        pin_digest = hashlib.sha256(
             _canonical_json_bytes(
                 {
                     "contract_id": contract.capability_id,
@@ -951,12 +1190,12 @@ class CapabilityRuntime:
             )
         ).hexdigest()[:16]
 
-        last_drift_error: str = ""
+        last_drift_code = ""
         for idx, actuator in enumerate(candidates):
             policy_gate = PolicyGate(contract=contract, abort_event=self.abort_event)
             attempt_t0 = time.perf_counter()
 
-            # For disposable compiled caches, handle drift/locator failures cleanly before WrapLedger lock
+            # Skip empty compiled cache entries before invoking wrap
             if actuator.kind == ActuatorKind.COMPILED_CACHE and isinstance(
                 actuator, CompiledCacheActuator
             ):
@@ -987,6 +1226,11 @@ class CapabilityRuntime:
             def _verify_outcome(
                 _out: dict[str, Any], *args: Any, **kwargs: Any
             ) -> bool:
+                if (
+                    contract.risk_class != CapabilityRiskClass.READ_ONLY
+                    and len(policy_gate.checked_actions) == 0
+                ):
+                    return False
                 if not contract.require_independent_verification:
                     return True
                 if not outcome_holder:
@@ -999,7 +1243,7 @@ class CapabilityRuntime:
                 pinned={
                     "entity_id": entity_id,
                     "contract_id": contract.capability_id,
-                    "intent_sha256": intent_sha256,
+                    "intent_sha256": pin_digest,
                 },
                 identity_keys=("entity_id", "contract_id", "intent_sha256"),
                 check=_verify_outcome,
@@ -1019,58 +1263,56 @@ class CapabilityRuntime:
                 res = wrapped(
                     entity_id=entity_id,
                     contract_id=contract.capability_id,
-                    intent_sha256=intent_sha256,
+                    intent_sha256=pin_digest,
                 )
             except WrapBlockedError as exc:
                 attempt_ms = round((time.perf_counter() - attempt_t0) * 1000.0, 2)
-                err_code = str(getattr(exc, "code", "") or "")
+                err_code = str(getattr(exc, "code", "") or "wrap_blocked")
                 self.router.record_attempt(
                     actuator.actuator_id,
                     verified_success=False,
                     cost_usd=0.0,
                     latency_ms=attempt_ms,
                 )
-                if err_code in {"policy_forbidden_action", "human_takeover_abort"}:
-                    return self._build_signed_receipt(
-                        status="blocked_policy",
-                        contract=contract,
-                        entity_id=entity_id,
+                dispatched = policy_gate.mutation_dispatched
+                if not dispatched and err_code in {
+                    "policy_forbidden_action",
+                    "human_takeover_abort",
+                }:
+                    if hold_reserved:
+                        self._release_entity_hold(tenant_id, entity_id, operation_id)
+                    return _receipt(
+                        "blocked_policy",
+                        err_code,
                         actuator_id=actuator.actuator_id,
                         actuator_kind=actuator.kind.value,
-                        cost_usd=0.0,
-                        latency_ms=_elapsed_ms(),
-                        ed25519_verified=True,
-                        detail=f"{err_code}: {exc}",
                     )
-                if (
+                if not dispatched and (
                     err_code == "precondition_failed"
                     or "precondition" in err_code.lower()
                 ):
-                    return self._build_signed_receipt(
-                        status="blocked_precondition",
-                        contract=contract,
-                        entity_id=entity_id,
+                    if hold_reserved:
+                        self._release_entity_hold(tenant_id, entity_id, operation_id)
+                    return _receipt(
+                        "blocked_precondition",
+                        err_code,
                         actuator_id=actuator.actuator_id,
                         actuator_kind=actuator.kind.value,
-                        cost_usd=0.0,
-                        latency_ms=_elapsed_ms(),
-                        ed25519_verified=True,
-                        detail=f"{err_code}: {exc}",
                     )
-                # Uncertain retry / ledger conflict -> persistent reconciliation lock
-                self._set_reconciliation_lock(
-                    entity_id, contract.capability_id, f"{err_code}: {exc}"
+                # Mutation already dispatched or ledger conflict -> keep durable hold active
+                self._mark_entity_hold_needs_reconciliation(
+                    tenant_id,
+                    entity_id,
+                    operation_id=operation_id,
+                    intent_sha256=full_intent_sha256,
+                    contract_id=contract.capability_id,
+                    reason=err_code,
                 )
-                return self._build_signed_receipt(
-                    status="needs_reconciliation",
-                    contract=contract,
-                    entity_id=entity_id,
+                return _receipt(
+                    "needs_reconciliation",
+                    err_code,
                     actuator_id=actuator.actuator_id,
                     actuator_kind=actuator.kind.value,
-                    cost_usd=0.0,
-                    latency_ms=_elapsed_ms(),
-                    ed25519_verified=True,
-                    detail=f"{err_code}: {exc}",
                 )
             except (
                 ActuatorDriftError,
@@ -1090,40 +1332,48 @@ class CapabilityRuntime:
                     cost_usd=0.0,
                     latency_ms=attempt_ms,
                 )
-                # Automatic fallback: invalidate disposable COMPILED_CACHE on drift/locator error
-                if (
-                    actuator.kind == ActuatorKind.COMPILED_CACHE
-                    and _is_cache_drift_error(exc)
-                    and idx + 1 < len(candidates)
+                dispatched = policy_gate.mutation_dispatched or bool(
+                    getattr(exc, "mutation_dispatched", False)
+                )
+                # Fallback is ONLY allowed on explicit pre-write drift before any mutation starts
+                if self.router.can_fallback_after_error(
+                    actuator,
+                    exc,
+                    mutation_dispatched=dispatched,
+                    has_next_candidate=(idx + 1 < len(candidates)),
                 ):
                     if isinstance(actuator, CompiledCacheActuator):
                         actuator.invalidate(actuator.cache_key(contract, intent))
                         actuator.invalidate(contract.capability_id)
-                    last_drift_error = (
-                        f"Compiled cache drift ({exc}); fell back to next actuator."
-                    )
+                    last_drift_code = "compiled_cache_drift_fallback"
                     continue
 
-                # Unexpected actuation failure -> set persistent reconciliation lock
-                self._set_reconciliation_lock(
-                    entity_id,
-                    contract.capability_id,
-                    f"Actuation exception on {actuator.actuator_id}: {exc}",
+                reason = (
+                    f"post_write_drift:{type(exc).__name__}"
+                    if dispatched
+                    else f"actuation_error:{type(exc).__name__}"
                 )
-                return self._build_signed_receipt(
-                    status="needs_reconciliation",
-                    contract=contract,
-                    entity_id=entity_id,
+                self._mark_entity_hold_needs_reconciliation(
+                    tenant_id,
+                    entity_id,
+                    operation_id=operation_id,
+                    intent_sha256=full_intent_sha256,
+                    contract_id=contract.capability_id,
+                    reason=reason,
+                )
+                return _receipt(
+                    "needs_reconciliation",
+                    reason,
                     actuator_id=actuator.actuator_id,
                     actuator_kind=actuator.kind.value,
-                    cost_usd=0.0,
-                    latency_ms=_elapsed_ms(),
-                    ed25519_verified=True,
-                    detail=f"Actuation error — persistently locked until reconciled: {exc}",
                 )
 
-            # 5. Independent verification & WrapReceipt signature check
+            # 5. Structural PolicyGate enforcement + independent verification + WrapReceipt signature
             outcome = outcome_holder[-1]
+            policy_gate_enforced = (
+                contract.risk_class == CapabilityRiskClass.READ_ONLY
+                or len(policy_gate.checked_actions) > 0
+            )
             sig_ok = bool(
                 verify_wrap_receipt(
                     res.receipt, trusted_keys=[self.signing_key.public_key()]
@@ -1139,7 +1389,8 @@ class CapabilityRuntime:
                 else WrapOutcome.UNCHECKED.value
             )
             confirmed = (
-                (outcome_val in {WrapOutcome.CONFIRMED.value, expected_outcome})
+                policy_gate_enforced
+                and (outcome_val in {WrapOutcome.CONFIRMED.value, expected_outcome})
                 and sig_ok
                 and (not replayed)
             )
@@ -1152,27 +1403,36 @@ class CapabilityRuntime:
             )
 
             if not confirmed:
-                self._set_reconciliation_lock(
-                    entity_id,
-                    contract.capability_id,
-                    f"Independent verification failed ({res.receipt.checked_how}:{outcome_val}, replayed={replayed})",
+                reason = (
+                    "policy_gate_bypassed"
+                    if not policy_gate_enforced
+                    else f"verification_failed:{res.receipt.checked_how}:{outcome_val}"
                 )
-                return self._build_signed_receipt(
-                    status="needs_reconciliation",
-                    contract=contract,
-                    entity_id=entity_id,
+                self._mark_entity_hold_needs_reconciliation(
+                    tenant_id,
+                    entity_id,
+                    operation_id=operation_id,
+                    intent_sha256=full_intent_sha256,
+                    contract_id=contract.capability_id,
+                    reason=reason,
+                )
+                return _receipt(
+                    "needs_reconciliation",
+                    reason,
                     actuator_id=actuator.actuator_id,
                     actuator_kind=actuator.kind.value,
                     cost_usd=outcome.cost_usd,
-                    latency_ms=_elapsed_ms(),
-                    ed25519_verified=sig_ok,
-                    detail=(
-                        f"Verification failed ({res.receipt.checked_how}:{outcome_val}, "
-                        f"sig_ok={sig_ok}, replayed={replayed})"
+                    ed25519_verified=(
+                        (approval_verified and sig_ok)
+                        if contract.require_signed_approval
+                        else sig_ok
                     ),
                 )
 
-            # Opportunistically cache a fresh replay entry when Frontier CUA succeeds & verifies
+            # Independent verification succeeded -> release pre-dispatch entity hold
+            if hold_reserved:
+                self._release_entity_hold(tenant_id, entity_id, operation_id)
+
             cached_replay = False
             if actuator.kind == ActuatorKind.FRONTIER_CUA:
                 cached_replay = self.router.maybe_cache_verified_outcome(
@@ -1180,31 +1440,27 @@ class CapabilityRuntime:
                 )
 
             detail_parts = [f"{res.receipt.checked_how}:{outcome_val}"]
-            if last_drift_error:
-                detail_parts.append(last_drift_error)
+            if last_drift_code:
+                detail_parts.append(last_drift_code)
             if cached_replay:
                 detail_parts.append("opportunistically_cached_replay")
-            return self._build_signed_receipt(
-                status="confirmed",
-                contract=contract,
-                entity_id=entity_id,
+            return _receipt(
+                "confirmed",
+                "; ".join(detail_parts),
                 actuator_id=actuator.actuator_id,
                 actuator_kind=actuator.kind.value,
                 cost_usd=outcome.cost_usd,
-                latency_ms=_elapsed_ms(),
-                ed25519_verified=sig_ok,
-                detail="; ".join(detail_parts),
+                ed25519_verified=(
+                    (approval_verified and sig_ok)
+                    if contract.require_signed_approval
+                    else sig_ok
+                ),
+                verified_at=_utc_now_iso(),
             )
 
-        return self._build_signed_receipt(
-            status="blocked_precondition",
-            contract=contract,
-            entity_id=entity_id,
-            actuator_id="none",
-            actuator_kind="none",
-            cost_usd=0.0,
-            latency_ms=_elapsed_ms(),
-            ed25519_verified=True,
-            detail=last_drift_error
-            or f"No runnable actuator available for {contract.capability_id!r}.",
+        if hold_reserved:
+            self._release_entity_hold(tenant_id, entity_id, operation_id)
+        return _receipt(
+            "blocked_precondition",
+            last_drift_code or "no_runnable_actuator",
         )

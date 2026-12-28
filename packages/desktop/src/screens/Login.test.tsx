@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import { Login } from "./Login";
 
 vi.mock("../lib/engine", () => ({
@@ -7,6 +7,10 @@ vi.mock("../lib/engine", () => ({
   engineInvoke: vi.fn(),
   openExternal: vi.fn(),
 }));
+
+afterEach(() => {
+  cleanup();
+});
 
 it("opens the local cockpit without requiring Cloud authentication", () => {
   const onLocal = vi.fn();
@@ -17,4 +21,31 @@ it("opens the local cockpit without requiring Cloud authentication", () => {
   );
 
   expect(onLocal).toHaveBeenCalledOnce();
+});
+
+it("masks the Cloud access token input by default with an accessible show/hide toggle", () => {
+  render(<Login onAuthed={() => {}} onLocal={() => {}} />);
+
+  const input = screen.getByPlaceholderText("oai_ingest_…") as HTMLInputElement;
+  expect(input.type).toBe("password");
+  expect(input.autocomplete).toBe("off");
+  expect(input.spellcheck).toBe(false);
+
+  const toggle = screen.getByRole("button", {
+    name: "Show Cloud access token",
+  });
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+  fireEvent.click(toggle);
+  expect(input.type).toBe("text");
+  expect(
+    screen
+      .getByRole("button", { name: "Hide Cloud access token" })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Hide Cloud access token" }),
+  );
+  expect(input.type).toBe("password");
 });

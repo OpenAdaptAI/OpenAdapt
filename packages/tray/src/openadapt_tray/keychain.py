@@ -15,6 +15,7 @@ import os
 # account keyed by hosted host.
 KEYCHAIN_SERVICE = "ai.openadapt.desktop"
 ENV_INGEST_TOKEN = "OPENADAPT_INGEST_TOKEN"
+_INSECURE_BACKEND_MARKERS = ("fail", "null", "plaintext")
 
 try:
     import keyring
@@ -30,6 +31,36 @@ def _account(host: str) -> str:
     return (host or "").rstrip("/")
 
 
+def _backend_is_secure() -> bool:
+    """Return True only when keyring resolves to a real secure backend.
+
+    Fails closed when keyring falls back to ``fail.Keyring``, ``null.Keyring``,
+    or any ``plaintext`` backend so credentials are never silently stored in
+    plaintext.
+    """
+    if not KEYRING_AVAILABLE or keyring is None:
+        return False
+    get_keyring = getattr(keyring, "get_keyring", None)
+    if not callable(get_keyring):
+        return True
+    try:
+        backend = get_keyring()
+    except Exception as e:
+        print(f"Keychain backend check failed: {e}")
+        return False
+    if backend is None:
+        return False
+    backend_type = type(backend)
+    full_name = f"{backend_type.__module__}.{backend_type.__qualname__}".lower()
+    if any(marker in full_name for marker in _INSECURE_BACKEND_MARKERS):
+        print(
+            "Refusing insecure keyring backend: "
+            f"{backend_type.__module__}.{backend_type.__qualname__}"
+        )
+        return False
+    return True
+
+
 def get_ingest_token(host: str) -> str | None:
     """Resolve the ingest token for a hosted host.
 
@@ -43,7 +74,7 @@ def get_ingest_token(host: str) -> str | None:
     if env:
         return env
 
-    if not KEYRING_AVAILABLE:
+    if not _backend_is_secure():
         return None
     try:
         return keyring.get_password(KEYCHAIN_SERVICE, _account(host))
@@ -62,7 +93,7 @@ def set_ingest_token(host: str, token: str) -> bool:
     Returns:
         True if stored successfully.
     """
-    if not KEYRING_AVAILABLE:
+    if not _backend_is_secure():
         return False
     try:
         keyring.set_password(KEYCHAIN_SERVICE, _account(host), token)
@@ -81,7 +112,7 @@ def clear_ingest_token(host: str) -> bool:
     Returns:
         True if removed (or already absent).
     """
-    if not KEYRING_AVAILABLE:
+    if not _backend_is_secure():
         return False
     try:
         keyring.delete_password(KEYCHAIN_SERVICE, _account(host))

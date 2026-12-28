@@ -190,12 +190,21 @@ class DesktopSocketServer:
             "token": self.token,
         }
         tmp = self.discovery_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload))
-        os.replace(tmp, self.discovery_path)
-        try:  # tighten perms -- the token is a local secret
-            os.chmod(self.discovery_path, 0o600)
+        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload))
+                handle.flush()
         except OSError:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, self.discovery_path)
 
     # ------------------------------------------------------------- accept/recv
 

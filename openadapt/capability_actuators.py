@@ -31,7 +31,15 @@ class ActuatorKind(str, enum.Enum):
 
 
 class ActuatorDriftError(RuntimeError):
-    """Raised when a disposable compiled cache misses or detects UI/locator drift."""
+    """Raised when a disposable compiled cache misses or detects UI/locator drift.
+
+    Set ``mutation_dispatched=True`` if side effects may already have started before
+    drift was observed; fallback is strictly forbidden once any mutation starts.
+    """
+
+    def __init__(self, message: str = "", *, mutation_dispatched: bool = False) -> None:
+        super().__init__(message)
+        self.mutation_dispatched = bool(mutation_dispatched)
 
 
 @dataclass
@@ -412,6 +420,29 @@ class ActuatorRouter:
             )
 
         return sorted(candidates, key=_sort_key)
+
+    def can_fallback_after_error(
+        self,
+        actuator: Actuator,
+        exc: Exception,
+        *,
+        mutation_dispatched: bool,
+        has_next_candidate: bool,
+    ) -> bool:
+        """Return True ONLY on explicit pre-write drift before any mutation started.
+
+        Once ``mutation_dispatched`` is True (either tracked by ``PolicyGate`` or
+        signaled on ``ActuatorDriftError``), fallback to another actuator is
+        strictly forbidden; the runtime MUST halt and transition to
+        ``needs_reconciliation``.
+        """
+        if mutation_dispatched or getattr(exc, "mutation_dispatched", False):
+            return False
+        return (
+            isinstance(exc, ActuatorDriftError)
+            and actuator.kind == ActuatorKind.COMPILED_CACHE
+            and has_next_candidate
+        )
 
     def maybe_cache_verified_outcome(
         self,

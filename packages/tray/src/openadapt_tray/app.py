@@ -81,7 +81,9 @@ class TrayApplication:
         self.icons = IconManager()
         self.notifications = NotificationManager()
         self.menu_builder = MenuBuilder(self)
-        self.hotkeys = HotkeyManager(self.config.hotkeys)
+        self.hotkeys: HotkeyManager | None = (
+            HotkeyManager(self.config.hotkeys) if self.config.enable_hotkeys else None
+        )
 
         # IPC client — configured from the desktop discovery file when present.
         self.ipc = IPCClient.from_discovery() or IPCClient(
@@ -127,11 +129,14 @@ class TrayApplication:
         # Register IPC handlers
         self._setup_ipc_handlers()
 
-        # Register hotkey handlers
-        self._setup_hotkeys()
+        # Register hotkey handlers only when explicitly opted in
+        if self.hotkeys is not None:
+            self._setup_hotkeys()
 
     def _setup_hotkeys(self) -> None:
         """Configure global hotkeys."""
+        if self.hotkeys is None:
+            return
         self.hotkeys.register(
             self.config.hotkeys.toggle_recording,
             self._toggle_recording,
@@ -340,18 +345,14 @@ class TrayApplication:
                     "Enter a name for this capture:",
                 )
             except DialogUnavailableError as e:
-                # The user asked to record and the prompt never appeared. This
-                # used to look identical to "the user cancelled", so the click
-                # did nothing and said nothing. Honour the click with a default
-                # name and say why there was no prompt.
                 print(f"Could not show the capture-name dialog: {e}")
                 self.notifications.show(
-                    "No naming dialog available",
-                    "Recording started with a default name.",
+                    "Could not start recording",
+                    "No naming dialog was available; recording was not started.",
                 )
-            else:
-                if not name:
-                    return  # User cancelled
+                return
+            if not name or not name.strip():
+                return  # User cancelled or left blank
 
         # Use default name if still not set
         if not name:
@@ -902,8 +903,9 @@ class TrayApplication:
         # Say it out loud before anything relies on the settings.
         self._report_config_error()
 
-        # Start hotkey listener
-        self.hotkeys.start()
+        # Start hotkey listener only when explicitly enabled
+        if self.hotkeys is not None:
+            self.hotkeys.start()
 
         # Platform-specific setup
         self.platform.setup()
@@ -946,7 +948,8 @@ class TrayApplication:
         # Cleanup components
         self.hosted.stop()
         self.capture_watch.stop()
-        self.hotkeys.stop()
+        if self.hotkeys is not None:
+            self.hotkeys.stop()
         self.ipc.close()
         self.notifications.cleanup()
         self.platform.cleanup()

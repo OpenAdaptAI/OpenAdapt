@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   engineInvoke,
@@ -183,4 +183,66 @@ it("draws a click-through ring only when the rect is bound to an observation", a
   await waitFor(() =>
     expect(setControlOverlayInteractive).toHaveBeenCalledWith(false),
   );
+});
+
+it("exposes and wires pause, resume, and stop controls during managed execution", async () => {
+  vi.mocked(engineTry).mockResolvedValue({
+    recording: false,
+    paused: false,
+  });
+  vi.mocked(engineInvoke).mockImplementation(async (cmd) => {
+    if (cmd === "runner_pause") {
+      return { enabled: true, state: "paused", last_runs: [] };
+    }
+    if (cmd === "runner_resume") {
+      return { enabled: true, state: "running", last_runs: [] };
+    }
+    if (cmd === "runner_disable") {
+      return {
+        enabled: false,
+        state: "disabled",
+        last_runs: [{ run_id: "run-1", outcome: "CANCELED" }],
+      };
+    }
+    return {};
+  });
+
+  render(<ControlOverlay />);
+  await waitFor(() => expect(onEngineEvent).toHaveBeenCalled());
+
+  engineHandlers.runner_state?.({
+    enabled: true,
+    state: "running",
+    last_runs: [],
+  });
+
+  const pauseButton = await screen.findByRole("button", {
+    name: "Pause OpenAdapt",
+  });
+  const stopButton = screen.getByRole("button", { name: "Stop OpenAdapt" });
+  expect((pauseButton as HTMLButtonElement).disabled).toBe(false);
+  expect((stopButton as HTMLButtonElement).disabled).toBe(false);
+  await waitFor(() =>
+    expect(setControlOverlayInteractive).toHaveBeenCalledWith(true),
+  );
+
+  fireEvent.click(pauseButton);
+  await waitFor(() => expect(engineInvoke).toHaveBeenCalledWith("runner_pause", {}));
+
+  const resumeButton = await screen.findByRole("button", {
+    name: "Resume OpenAdapt",
+  });
+  expect((resumeButton as HTMLButtonElement).disabled).toBe(false);
+
+  fireEvent.click(resumeButton);
+  await waitFor(() => expect(engineInvoke).toHaveBeenCalledWith("runner_resume", {}));
+
+  const stopButtonAfterResume = await screen.findByRole("button", {
+    name: "Stop OpenAdapt",
+  });
+  fireEvent.click(stopButtonAfterResume);
+  await waitFor(() =>
+    expect(engineInvoke).toHaveBeenCalledWith("runner_disable", {}),
+  );
+  expect(await screen.findByText("Stopped before saving")).toBeTruthy();
 });
