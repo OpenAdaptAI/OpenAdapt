@@ -106,7 +106,12 @@ export function nodeDescription(
   numberOf: StepNumberer = indexNumber,
 ): string {
   const chip = stepChip(node, numberOf);
-  const lead = /^\d+$/.test(chip) ? `step ${chip}, ${kindLabel(node)}` : chip === "END" || chip === "STOP" ? `${chip.toLowerCase()}, ${kindLabel(node)}` : kindLabel(node);
+  const kind = kindLabel(node);
+  const lead = /^\d+$/.test(chip)
+    ? `step ${chip}, ${kind}`
+    : chip.toLowerCase() === kind.toLowerCase()
+      ? kind
+      : `${chip.toLowerCase()}, ${kind}`;
   const parts = [`${lead}: ${title}.`];
   if (node.identity?.armed) parts.push("Checks the right record.");
   if (nodeEffects(node).length) parts.push("Reads the saved record back.");

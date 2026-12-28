@@ -50,12 +50,15 @@ class PlatformHandler(ABC):
         """
 
     @abstractmethod
-    def prompt_input(self, title: str, message: str) -> str | None:
+    def prompt_input(
+        self, title: str, message: str, hidden: bool = False
+    ) -> str | None:
         """Show input dialog and return user input.
 
         Args:
             title: Dialog title.
             message: Prompt message.
+            hidden: When True, mask the entered text (for secrets/passwords).
 
         Returns:
             User input string, or None if the user cancelled. ``None`` means

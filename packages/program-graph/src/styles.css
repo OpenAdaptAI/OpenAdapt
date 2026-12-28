@@ -668,6 +668,9 @@
   font-size: 6px;
   font-style: normal;
 }
+.opg-node-signals i::before {
+  content: attr(data-badge);
+}
 .opg-node-signals b {
   color: var(--opg-ok);
   font-family: var(--opg-font-mono);

@@ -1,6 +1,22 @@
 # CHANGELOG
 
 
+## v0.37.0 (2026-12-28)
+
+### Features
+
+- enterprise workstation platform, write-integrity hardening, and tray/desktop security fixes
+
+
+
+## v0.36.0 (2026-12-26)
+
+### Features
+
+- **flow,desktop**: host-window RDP/AVD presets, human-yield, session isolation, and hybrid local/BYO triage
+
+
+
 ## v0.35.6 (2026-12-09)
 
 ### Bug Fixes

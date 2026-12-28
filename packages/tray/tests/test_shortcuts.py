@@ -175,7 +175,7 @@ class TestHotkeyManager:
         assert manager._ctrl_count == 0
 
     def test_missing_pynput_handles_gracefully(self):
-        """Test graceful handling when pynput is not available."""
+        """Test graceful handling when pynput fails to start a listener."""
         with patch("pynput.keyboard") as mock_keyboard:
             manager = HotkeyManager()
             handler = MagicMock()
@@ -183,8 +183,16 @@ class TestHotkeyManager:
             mock_keyboard.GlobalHotKeys.side_effect = Exception("Mock error")
 
             manager.start()  # Should not raise
-            # Should still mark as running since the attempt was made
-            assert manager.is_running() is True
+            # Listener failed to initialize, so is_running() must remain False.
+            assert manager.is_running() is False
+
+    def test_import_error_keeps_is_running_false(self):
+        """When pynput cannot be imported, is_running() stays False."""
+        with patch.dict(sys.modules, {"pynput": None, "pynput.keyboard": None}):
+            manager = HotkeyManager()
+            manager.register("<ctrl>+a", MagicMock())
+            manager.start()
+            assert manager.is_running() is False
 
     def test_stop_without_start(self):
         """Test that stop without start doesn't raise."""
@@ -322,16 +330,18 @@ class TestMacOSKeyboardLayoutPinning:
 
     def test_macos_start_pins_the_layout_before_any_listener(self):
         order = []
-        with patch("pynput.keyboard") as keyboard, patch(
-            "openadapt_tray.shortcuts.sys.platform", "darwin"
-        ), patch.object(
-            shortcuts,
-            "_pin_macos_keyboard_layout",
-            side_effect=lambda: order.append("pin") or True,
+        with (
+            patch("pynput.keyboard") as keyboard,
+            patch("openadapt_tray.shortcuts.sys.platform", "darwin"),
+            patch.object(
+                shortcuts,
+                "_pin_macos_keyboard_layout",
+                side_effect=lambda: order.append("pin") or True,
+            ),
         ):
-            keyboard.GlobalHotKeys.side_effect = lambda *a: order.append(
-                "listener"
-            ) or MagicMock()
+            keyboard.GlobalHotKeys.side_effect = lambda *a: (
+                order.append("listener") or MagicMock()
+            )
             manager = HotkeyManager()
             manager.register("<ctrl>+a", MagicMock())
             manager.start()
@@ -339,12 +349,15 @@ class TestMacOSKeyboardLayoutPinning:
         assert order == ["pin", "listener"]
 
     def test_macos_start_without_a_pinned_layout_starts_no_listener(self):
-        with patch("pynput.keyboard") as keyboard, patch(
-            "openadapt_tray.shortcuts.sys.platform", "darwin"
-        ), patch.object(shortcuts, "_pin_macos_keyboard_layout", return_value=False):
+        with (
+            patch("pynput.keyboard") as keyboard,
+            patch("openadapt_tray.shortcuts.sys.platform", "darwin"),
+            patch.object(shortcuts, "_pin_macos_keyboard_layout", return_value=False),
+        ):
             manager = HotkeyManager()
             manager.register("<ctrl>+a", MagicMock())
             manager.register("<ctrl>+<ctrl>+<ctrl>", MagicMock())
             manager.start()
         keyboard.GlobalHotKeys.assert_not_called()
         keyboard.Listener.assert_not_called()
+        assert manager.is_running() is False

@@ -18,6 +18,7 @@ export function Login({
 }) {
   const [busy, setBusy] = useState<"browser" | "paste" | null>(null);
   const [token, setToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [host, setHost] = useState(DEFAULT_HOST);
   const [error, setError] = useState<string | null>(null);
 
@@ -82,13 +83,31 @@ export function Login({
           label="Cloud access token"
           hint="Create one in Cloud settings. You'll only see it once."
         >
-          <input
-            className="input mono"
-            placeholder="oai_ingest_…"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            spellCheck={false}
-          />
+          <div className="row">
+            <input
+              className="input mono"
+              style={{ flex: 1 }}
+              type={showToken ? "text" : "password"}
+              placeholder="oai_ingest_…"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              aria-pressed={showToken}
+              aria-label={
+                showToken
+                  ? "Hide Cloud access token"
+                  : "Show Cloud access token"
+              }
+              onClick={() => setShowToken((visible) => !visible)}
+            >
+              {showToken ? "Hide" : "Show"}
+            </Button>
+          </div>
         </Field>
 
         <div className="row">

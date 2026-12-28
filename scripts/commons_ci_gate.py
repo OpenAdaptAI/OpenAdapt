@@ -665,6 +665,7 @@ class Track1AEnvironment:
         self._policy = policy
         self._remaining = 0
         self._before: Any = None
+        self._after: Any = None
 
     def __enter__(self) -> Track1AEnvironment:
         return self
@@ -678,6 +679,7 @@ class Track1AEnvironment:
 
     def reset(self, seed: int | None = None) -> tuple[Any, dict[str, Any]]:
         self.close()
+        self._after = None
         seed = self.seeds[0] if seed is None else seed
         if type(seed) is not int or seed not in self.seeds:
             raise GateError(f"Unsupported seed {seed}, choose from {self.seeds}")
@@ -699,7 +701,7 @@ class Track1AEnvironment:
         try:
             observation, complete, info = self._target.act(action)
             if complete:
-                after = self._target.read()
+                after = self._after = self._target.read()
                 if after is None:
                     outcome, reward = "reconciliation_required", None
                 else:
@@ -918,6 +920,7 @@ def _check_track1a_wrong_states(
 
         last_outcome = ""
         checked_count = 0
+        planted_count = 0
 
         if wrong_actions:
             for idx, wrong_action in enumerate(wrong_actions, start=1):
@@ -933,6 +936,15 @@ def _check_track1a_wrong_states(
                     )
                 last_outcome = wrong_outcome
                 checked_count += 1
+                if env._after is not None and env._after != env._before:
+                    planted_count += 1
+            # Rejecting an unchanged, unfinished or unreadable state shows nothing
+            # about verify.py, so at least one action must save a wrong state.
+            if not planted_count:
+                raise GateError(
+                    "WRONG_ACTION planted no wrong state: the saved state was "
+                    "unchanged or could not be read"
+                )
         elif callable(getattr(fixture_mod, "plant_wrong_state", None)):
             env.reset(seed=seed0)
             before_wrong = env._before
@@ -1142,7 +1154,9 @@ def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, An
                     f"outcome={outcome!r}, reward={reward!r}"
                 )
 
-    # 2. Verify planted wrong output is rejected.
+    # 2. Verify planted wrong output is rejected. A copy of s_0 would show nothing.
+    if sha256_file(wrong_path) == s0_digest:
+        raise GateError("wrong_output_file is the same file as starting_file")
     with tempfile.TemporaryDirectory(prefix="oa_byol_wrong_") as tmp:
         work_s0 = Path(tmp) / s0_path.name
         work_wrong = Path(tmp) / f"wrong_{wrong_path.name}"
@@ -1794,11 +1808,33 @@ def discover_changed_submissions(
 
 
 def is_commons_doc(rel: str) -> bool:
-    """True for a guide directly under commons/, or the one for no-code packs."""
+    """True for Commons docs, including the no-code pack guide, or reusable actions."""
     path = Path(rel)
+    if path.parts[0] != "commons":
+        return False
+    if len(path.parts) == 2 and path.suffix == ".md":
+        return True
     if path.parts == ("commons", "raw", "README.md"):
         return True
-    return len(path.parts) == 2 and path.parts[0] == "commons" and path.suffix == ".md"
+    if len(path.parts) >= 2 and path.parts[1] == "actions":
+        return True
+    return False
+
+
+def is_commons_receipts_only(changed: list[str]) -> bool:
+    """True when changed commons files include signed receipt files (never KEYS.json alone)."""
+    if not changed:
+        return False
+    has_receipt_json = any(
+        Path(rel).parts[:2] == ("commons", "receipts")
+        and Path(rel).suffix == ".json"
+        and Path(rel).name != "KEYS.json"
+        for rel in changed
+    )
+    return has_receipt_json and all(
+        is_commons_doc(rel) or Path(rel).parts[:2] == ("commons", "receipts")
+        for rel in changed
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1949,9 +1985,13 @@ def main(argv: list[str] | None = None) -> int:
         in_packs = tuple(
             pack.relative_to(REPO_ROOT).as_posix() + "/" for pack in raw_packs
         )
-        docs_only = bool(commons_changed) and not others
+        docs_only = bool(commons_changed) and (
+            not others or is_commons_receipts_only(commons_changed)
+        )
         raw_only = bool(others) and all(rel.startswith(in_packs) for rel in others)
-        if not raw_only and (others or declared_commons_pr):
+        if not raw_only and (
+            (commons_changed and not docs_only) or declared_commons_pr
+        ):
             err_msg = (
                 "PR touches commons/ (or declares a Commons PR) but contains zero valid "
                 "submissions (expected env.yaml, byol_task.yaml, or redteam.yaml under "

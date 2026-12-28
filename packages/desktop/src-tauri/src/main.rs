@@ -21,7 +21,55 @@ use std::sync::Arc;
 use sidecar::{SidecarHandle, SidecarInner};
 use tauri::Manager;
 
+/// Runtime mode for the Tauri desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkstationMode {
+    /// Default authoring studio: shows the main window and provisions FFmpeg.
+    AuthoringStudio,
+    /// Enterprise workstation-runner: tray-only, no main authoring window,
+    /// no automatic FFmpeg/recording dependency provisioning.
+    WorkstationRunner,
+}
+
+impl WorkstationMode {
+    pub fn is_runner(self) -> bool {
+        matches!(self, Self::WorkstationRunner)
+    }
+}
+
+fn parse_workstation_mode<I, S>(args: I, env_val: Option<&str>) -> WorkstationMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if let Some(val) = s.strip_prefix("--mode=") {
+            if val.trim().eq_ignore_ascii_case("workstation-runner") {
+                return WorkstationMode::WorkstationRunner;
+            }
+        } else if s == "--mode" {
+            if let Some(next) = iter.next() {
+                if next.as_ref().trim().eq_ignore_ascii_case("workstation-runner") {
+                    return WorkstationMode::WorkstationRunner;
+                }
+            }
+        }
+    }
+    if env_val.is_some_and(|v| v.trim().eq_ignore_ascii_case("workstation-runner")) {
+        return WorkstationMode::WorkstationRunner;
+    }
+    WorkstationMode::AuthoringStudio
+}
+
+fn detect_workstation_mode() -> WorkstationMode {
+    let env_val = std::env::var("OPENADAPT_WORKSTATION_MODE").ok();
+    parse_workstation_mode(std::env::args(), env_val.as_deref())
+}
+
 fn main() {
+    let workstation_mode = detect_workstation_mode();
     let engine = Arc::new(SidecarInner::default());
     let engine_for_exit = engine.clone();
     let pairing_links = Arc::new(pairing::PairingLinkState::default());
@@ -49,9 +97,12 @@ fn main() {
     let mut builder = tauri::Builder::default()
         // Must be first: on Windows/Linux it forwards a second process's
         // statically configured deep link into the deep-link plugin event.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            // A second launch brings the running app's window to the front.
-            window::show_main(app);
+        .plugin(tauri_plugin_single_instance::init(move |app, _argv, _cwd| {
+            // A second launch brings the running app's window to the front
+            // in authoring-studio mode (runner mode stays tray-only).
+            if !workstation_mode.is_runner() {
+                window::show_main(app);
+            }
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_shell::init())
@@ -65,17 +116,20 @@ fn main() {
         .manage(SidecarHandle(engine.clone()))
         .manage(commands::UpdaterAvailable(updater_configured))
         .setup(move |app| {
-            tray::setup_tray(app)?;
+            tray::setup_tray_for_mode(app, workstation_mode.is_runner())?;
             let ffmpeg = Arc::new(
                 ffmpeg::FfmpegManager::from_app(&app.handle().clone())
                     .map_err(std::io::Error::other)?,
             );
             app.manage(ffmpeg::FfmpegHandle(ffmpeg.clone()));
 
-            // Show the main window (config keeps it hidden until the frontend is
-            // ready so there is no white flash).
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
+            // Show the main window only in authoring-studio mode (config keeps
+            // it hidden until the frontend is ready so there is no white flash).
+            // Workstation-runner mode runs tray-only without the authoring UI.
+            if !workstation_mode.is_runner() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                }
             }
             // Anchor at the bottom-left of the monitor containing Desktop.
             // Exact presentation-frame renderers can switch to bottom-right
@@ -87,13 +141,16 @@ fn main() {
             // Spawn the frozen Python engine sidecar. Guarded: if the binary is
             // absent (frontend-only dev) the app still runs; the UI shows an
             // "engine offline" state.
-            sidecar::spawn(
-                &app.handle().clone(),
-                engine.clone(),
-                ffmpeg.effective_paths(),
-            );
+            let runtime_paths = if workstation_mode.is_runner() {
+                None
+            } else {
+                ffmpeg.effective_paths()
+            };
+            sidecar::spawn(&app.handle().clone(), engine.clone(), runtime_paths);
             pairing::setup(app, engine.clone(), pairing_links.clone())?;
-            ffmpeg::start_provisioning(app.handle().clone(), ffmpeg);
+            if !workstation_mode.is_runner() {
+                ffmpeg::start_provisioning(app.handle().clone(), ffmpeg);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -135,4 +192,37 @@ fn main() {
                 let _ = app;
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_workstation_mode, WorkstationMode};
+
+    #[test]
+    fn defaults_to_authoring_studio_mode() {
+        assert_eq!(
+            parse_workstation_mode(["openadapt-desktop"], None),
+            WorkstationMode::AuthoringStudio
+        );
+        assert_eq!(
+            parse_workstation_mode(["openadapt-desktop"], Some("authoring-studio")),
+            WorkstationMode::AuthoringStudio
+        );
+    }
+
+    #[test]
+    fn detects_workstation_runner_from_env_or_cli() {
+        assert_eq!(
+            parse_workstation_mode(["openadapt-desktop"], Some("workstation-runner")),
+            WorkstationMode::WorkstationRunner
+        );
+        assert_eq!(
+            parse_workstation_mode(["openadapt-desktop", "--mode", "workstation-runner"], None),
+            WorkstationMode::WorkstationRunner
+        );
+        assert_eq!(
+            parse_workstation_mode(["openadapt-desktop", "--mode=workstation-runner"], None),
+            WorkstationMode::WorkstationRunner
+        );
+    }
 }
