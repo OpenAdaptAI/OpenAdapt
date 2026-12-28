@@ -635,6 +635,45 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
                 workflow_inputs[wf_id] = []
         return _service().auto_select_workflow(text, workflows, workflow_inputs=workflow_inputs)
 
+    def _model_manager() -> Any:
+        mgr = getattr(dispatcher, "_local_model_manager", None)
+        if mgr is None:
+            from openadapt_desktop.local_models import LocalModelManager
+
+            mgr = LocalModelManager(dispatcher.config.data_dir, _service())
+            dispatcher._local_model_manager = mgr
+        return mgr
+
+    def detect_local_models(**params: Any) -> dict[str, Any]:
+        raw_allowed = params.get("allowed_model_ids")
+        allowed = (
+            [str(x) for x in raw_allowed if str(x).strip()]
+            if isinstance(raw_allowed, list)
+            else None
+        )
+        return _model_manager().detect_and_recommend(allowed_model_ids=allowed)
+
+    def start_model_download(**params: Any) -> dict[str, Any]:
+        return _model_manager().start_download(
+            str(params.get("model_id") or ""),
+            acknowledged_download=bool(params.get("acknowledged_download", False)),
+            allow_registry_in_strict_local=bool(
+                params.get("allow_registry_in_strict_local", False)
+            ),
+        )
+
+    def get_model_download_status(**params: Any) -> dict[str, Any]:
+        return _model_manager().get_download_status()
+
+    def cancel_model_download(**params: Any) -> dict[str, Any]:
+        return _model_manager().cancel_download()
+
+    def import_model_catalog(**params: Any) -> dict[str, Any]:
+        catalog = params.get("catalog")
+        if not isinstance(catalog, Mapping):
+            return {"ok": False, "error": "catalog must be a JSON object."}
+        return _model_manager().import_catalog(catalog)
+
     return {
         "shadow_set_background": shadow_set_background,
         "list_host_windows": list_host_windows,
@@ -642,4 +681,9 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         "set_triage_config": set_triage_config,
         "test_triage_connection": test_triage_connection,
         "auto_select_workflow": auto_select_workflow,
+        "detect_local_models": detect_local_models,
+        "start_model_download": start_model_download,
+        "get_model_download_status": get_model_download_status,
+        "cancel_model_download": cancel_model_download,
+        "import_model_catalog": import_model_catalog,
     }

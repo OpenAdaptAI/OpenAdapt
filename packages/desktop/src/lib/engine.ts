@@ -187,6 +187,12 @@ export const CMD = {
   SET_TRIAGE_CONFIG: "set_triage_config",
   TEST_TRIAGE_CONNECTION: "test_triage_connection",
   AUTO_SELECT_WORKFLOW: "auto_select_workflow",
+  // Hardware-aware local model recommendation & consented Ollama download
+  DETECT_LOCAL_MODELS: "detect_local_models",
+  START_MODEL_DOWNLOAD: "start_model_download",
+  GET_MODEL_DOWNLOAD_STATUS: "get_model_download_status",
+  CANCEL_MODEL_DOWNLOAD: "cancel_model_download",
+  IMPORT_MODEL_CATALOG: "import_model_catalog",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */

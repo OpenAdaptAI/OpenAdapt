@@ -4,6 +4,9 @@
 import { useEffect, useState } from "react";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import type {
+  LocalModelRecommendation,
+  LocalModelsDetectResult,
+  ModelDownloadJobState,
   TriageConfigState,
   TriageConnectionTestResult,
 } from "../lib/types";
@@ -25,6 +28,13 @@ export function TriageSettingsCard() {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [probe, setProbe] = useState<TriageConnectionTestResult | null>(null);
+  const [detecting, setDetecting] = useState(false);
+  const [detected, setDetected] = useState<LocalModelsDetectResult | null>(null);
+  const [downloadJob, setDownloadJob] = useState<ModelDownloadJobState | null>(
+    null,
+  );
+  const [confirmModel, setConfirmModel] =
+    useState<LocalModelRecommendation | null>(null);
 
   useEffect(() => {
     void engineTry<TriageConfigState>(
@@ -64,6 +74,89 @@ export function TriageSettingsCard() {
       setError(`Could not save model settings: ${String(err)}`);
     } finally {
       setSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!downloadJob?.active) return;
+    const timer = window.setInterval(() => {
+      void engineTry<ModelDownloadJobState | null>(
+        CMD.GET_MODEL_DOWNLOAD_STATUS,
+        {},
+        null,
+      ).then((next) => {
+        if (!next) return;
+        setDownloadJob(next);
+        if (!next.active) {
+          if (next.configured && next.ollama_tag) {
+            setCfg((c) => ({ ...c, model: next.ollama_tag ?? c.model }));
+            setMessage(
+              `Downloaded and configured ${next.ollama_tag} for local triage.`,
+            );
+          } else if (next.error) {
+            setError(next.error);
+          }
+        }
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [downloadJob?.active]);
+
+  async function detectHardware() {
+    setDetecting(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await engineInvoke<LocalModelsDetectResult>(
+        CMD.DETECT_LOCAL_MODELS,
+        {},
+      );
+      setDetected(res);
+      if (res.download_job?.active) {
+        setDownloadJob(res.download_job);
+      }
+    } catch (err) {
+      setError(`Could not detect local hardware: ${String(err)}`);
+    } finally {
+      setDetecting(false);
+    }
+  }
+
+  async function startDownload(model: LocalModelRecommendation) {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await engineInvoke<{
+        ok: boolean;
+        job?: ModelDownloadJobState;
+        error?: string;
+      }>(CMD.START_MODEL_DOWNLOAD, {
+        model_id: model.id,
+        acknowledged_download: true,
+        allow_registry_in_strict_local: true,
+      });
+      setConfirmModel(null);
+      if (!res.ok) {
+        setError(res.error || "Could not start model download.");
+        return;
+      }
+      if (res.job) {
+        setDownloadJob(res.job);
+      }
+    } catch (err) {
+      setError(`Could not start model download: ${String(err)}`);
+    }
+  }
+
+  async function cancelDownload() {
+    try {
+      const res = await engineInvoke<{
+        ok: boolean;
+        job?: ModelDownloadJobState;
+      }>(CMD.CANCEL_MODEL_DOWNLOAD, {});
+      if (res.job) setDownloadJob(res.job);
+    } catch (err) {
+      setError(`Could not cancel download: ${String(err)}`);
     }
   }
 
@@ -241,6 +334,17 @@ export function TriageSettingsCard() {
         >
           {testing ? "Testing..." : "Test connection"}
         </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          type="button"
+          disabled={detecting}
+          onClick={() => void detectHardware()}
+        >
+          {detecting
+            ? "Detecting hardware..."
+            : "Detect hardware and recommend models"}
+        </Button>
         {cfg.has_api_key && (
           <Button
             size="sm"
@@ -254,6 +358,105 @@ export function TriageSettingsCard() {
         )}
       </div>
 
+      {detected && (
+        <Callout
+          tone="info"
+          title={`Hardware detected (${detected.hardware.os_name} ${detected.hardware.arch})`}
+        >
+          <p className="page-sub">
+            {detected.hardware.gpu_name
+              ? `${detected.hardware.gpu_name} (${detected.hardware.gpu_vram_gb ?? "unknown"} GB)`
+              : "Dedicated GPU not detected"}
+            {` | RAM: ${detected.hardware.ram_total_gb ?? "unknown"} GB | Free disk: ${detected.hardware.disk_free_gb ?? "unknown"} GB | Ollama: ${detected.ollama_reachable ? "running" : "not detected on loopback"}`}
+          </p>
+          {confirmModel && (
+            <Callout
+              tone="warn"
+              title={`Confirm download: ${confirmModel.name} (${confirmModel.download_gb} GB)`}
+            >
+              <p>
+                This asks your local Ollama server to pull{" "}
+                <code>{confirmModel.ollama_tag}</code> ({confirmModel.download_gb}{" "}
+                GB, license: {confirmModel.license}) from the Ollama model
+                registry and then selects it for local triage.
+              </p>
+              <div className="row">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  type="button"
+                  onClick={() => void startDownload(confirmModel)}
+                >
+                  Confirm download and configure
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  type="button"
+                  onClick={() => setConfirmModel(null)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </Callout>
+          )}
+          {downloadJob && downloadJob.status !== "idle" && (
+            <div className="row">
+              <span>
+                {downloadJob.ollama_tag}: {downloadJob.status} (
+                {downloadJob.percent}%)
+              </span>
+              {downloadJob.active && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  type="button"
+                  onClick={() => void cancelDownload()}
+                >
+                  Cancel download
+                </Button>
+              )}
+            </div>
+          )}
+          <ul>
+            {detected.recommendations.map((rec) => (
+              <li key={rec.id}>
+                <strong>{rec.name}</strong> (<code>{rec.ollama_tag}</code>,{" "}
+                {rec.download_gb} GB, {rec.license}){" "}
+                {rec.recommended && <Pill tone="ok">Recommended</Pill>}{" "}
+                {rec.installed && <Pill tone="neutral">Installed</Pill>}{" "}
+                <span className="page-sub">{rec.fit_reason}</span>{" "}
+                {rec.installed ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    type="button"
+                    onClick={() =>
+                      setCfg((c) => ({ ...c, model: rec.ollama_tag }))
+                    }
+                  >
+                    Use installed model
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    type="button"
+                    disabled={
+                      !detected.ollama_reachable ||
+                      Boolean(downloadJob?.active) ||
+                      rec.fit === "insufficient_disk"
+                    }
+                    onClick={() => setConfirmModel(rec)}
+                  >
+                    Download and configure
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Callout>
+      )}
       {probe && probe.reachable && (
         <Callout tone="info" title={`Connected to ${probe.base_url}`}>
           {probe.models.length > 0 ? (

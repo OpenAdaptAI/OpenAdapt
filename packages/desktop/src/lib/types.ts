@@ -41,6 +41,64 @@ export interface TriageConnectionTestResult {
   error?: string | null;
 }
 
+export interface HostHardwareProfile {
+  os_name: string;
+  arch: string;
+  ram_total_gb: number | null;
+  ram_available_gb: number | null;
+  ram_source: string;
+  unified_memory: boolean;
+  gpu_name: string | null;
+  gpu_vram_gb: number | null;
+  gpu_source: string;
+  effective_accelerator_gb: number | null;
+  disk_free_gb: number | null;
+  disk_path: string;
+  disk_source: string;
+}
+
+export interface LocalModelRecommendation {
+  id: string;
+  name: string;
+  family: string;
+  license: string;
+  ollama_tag: string;
+  download_gb: number;
+  min_vram_gb: number;
+  min_unified_ram_gb: number;
+  min_cpu_ram_gb: number;
+  context_tokens: number;
+  capabilities: string[];
+  summary: string;
+  fit: "fits" | "tight" | "insufficient_memory" | "insufficient_disk";
+  fit_reason: string;
+  installed: boolean;
+  recommended: boolean;
+}
+
+export interface ModelDownloadJobState {
+  active: boolean;
+  job_id: string | null;
+  model_id: string | null;
+  ollama_tag: string | null;
+  status: string;
+  completed_bytes: number;
+  total_bytes: number;
+  percent: number;
+  configured: boolean;
+  error?: string | null;
+}
+
+export interface LocalModelsDetectResult {
+  ok: boolean;
+  hardware: HostHardwareProfile;
+  catalog_version: number;
+  ollama_reachable: boolean;
+  installed_models: string[];
+  recommendations: LocalModelRecommendation[];
+  download_job: ModelDownloadJobState;
+}
+
 export interface AutoSelectWorkflowCandidate {
   workflow_id: string;
   workflow_name: string;
