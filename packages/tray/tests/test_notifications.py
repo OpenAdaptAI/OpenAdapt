@@ -54,6 +54,45 @@ class TestShowWindows:
         with patch("subprocess.run", side_effect=FileNotFoundError("powershell")):
             assert manager._show_windows("t", "b", None, 5000) is False
 
+    def test_powershell_injection_payload_passed_via_env_not_interpolated(self):
+        manager = _manager()
+        payload_title = '$(calc) "quoted" <tag>&'
+        payload_body = '$(Start-Process calc) "@\n$env:USERNAME'
+        with patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            assert (
+                manager._show_windows(payload_title, payload_body, None, 5000) is True
+            )
+
+        cmd = run.call_args.args[0]
+        script = cmd[-1]
+        env = run.call_args.kwargs["env"]
+        assert payload_title not in script
+        assert payload_body not in script
+        assert "$(calc)" not in script
+        assert "$env:OA_NOTIFY_TITLE" in script
+        assert "$env:OA_NOTIFY_BODY" in script
+        assert env["OA_NOTIFY_TITLE"] == payload_title
+        assert env["OA_NOTIFY_BODY"] == payload_body
+
+
+class TestShowMacOS:
+    def test_applescript_injection_payload_passed_via_argv_not_interpolated(self):
+        manager = _manager()
+        payload_title = 'hi" & (do shell script "id") & "'
+        payload_body = 'line1\n\\quoted\\" — 日本語'
+        with patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            assert manager._show_macos(payload_title, payload_body) is True
+
+        cmd = run.call_args.args[0]
+        assert cmd[0:2] == ["osascript", "-e"]
+        script = cmd[2]
+        assert "on run argv" in script
+        assert payload_title not in script
+        assert payload_body not in script
+        assert cmd[3:] == ["--", payload_body, payload_title]
+
 
 class TestShowLinux:
     def test_returncode_drives_result(self):

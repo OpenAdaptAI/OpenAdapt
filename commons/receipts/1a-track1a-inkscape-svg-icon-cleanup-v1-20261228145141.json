@@ -1,0 +1,22 @@
+{
+  "schema_version": "commons.receipt/0.2",
+  "receipt_id": "1a-track1a-inkscape-svg-icon-cleanup-v1-20261228145141",
+  "handle": "yisuanwang",
+  "track": "1A",
+  "task_id": "track1a-inkscape-svg-icon-cleanup-v1",
+  "app": "inkscape",
+  "maturity_tier": "Fixture tested",
+  "pass": true,
+  "outcome_kind": "pass",
+  "reset_count": 10,
+  "wrong_state_rejected": true,
+  "baseline_fixture": false,
+  "source_pr_url": "https://github.com/OpenAdaptAI/OpenAdapt/pull/3046",
+  "commit_sha": "9e469744f9806b9973de2f32d393973a74e93cb8",
+  "timestamp_utc": "2026-12-28T14:51:41Z",
+  "independent_reproductions": 0,
+  "stock_vlm_pass_rate": null,
+  "frontier_gap": null,
+  "public_key_hex": "2e39e1fee48cfdab8ca1640e151a8e34b3b2a4bec314581b5a239e80d46b98be",
+  "signature_hex": "2d0fb12368651424adb3d63e6787ef6651e8ec4e8b0141882d8c9e65c222622a4278a89047dacfb255878e6fa2e2793e85b5a2960597a247309dd7a9ce7a5e0b"
+}

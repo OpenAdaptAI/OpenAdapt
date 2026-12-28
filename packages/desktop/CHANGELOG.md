@@ -5,7 +5,7 @@
 
 ### Features
 
-- **desktop**: outside-VDI GUI picker, Ollama triage & auto-select, opt-in background Shadow Mode
+- enterprise workstation platform, write-integrity hardening, and tray/desktop security fixes
 
 
 

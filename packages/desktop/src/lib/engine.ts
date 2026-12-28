@@ -151,6 +151,8 @@ export const CMD = {
   RUNNER_STATUS: "runner_status",
   RUNNER_ENABLE: "runner_enable",
   RUNNER_DISABLE: "runner_disable",
+  RUNNER_PAUSE: "runner_pause",
+  RUNNER_RESUME: "runner_resume",
   // mobile attended-decision portal (openadapt_desktop/portal). Desktop owns lifecycle,
   // ingress posture, QR pairing, and generic notifications — never a decision.
   PORTAL_STATUS: "portal_status",
