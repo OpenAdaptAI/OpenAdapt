@@ -245,7 +245,11 @@ def test_ci_gate_cli_runs_end_to_end_on_fixtures_and_starters(tmp_path: Path) ->
     assert report["passed"] is True
     assert report["checked"] == 5
     assert report["failed"] == 0
-    assert len(report["receipts_verified"]) == 3
+    expected_receipts = len(
+        [p for p in (REPO_ROOT / "commons" / "receipts").glob("*.json") if p.name != "KEYS.json"]
+    )
+    assert len(report["receipts_verified"]) == expected_receipts
+    assert expected_receipts >= 3
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +380,10 @@ def test_preview_comment_reports_a_real_gate_run(tmp_path: Path) -> None:
     assert body.startswith(commons_pr_preview.MARKER)
     assert "**Pass.**" in body
     assert "| `commons/fixtures/track1a_calc_app_tested` | Pass | 1A | `App tested` |" in body
-    assert "3 Ed25519 signatures" in body
+    expected_receipts = len(
+        [p for p in receipts.glob("*.json") if p.name != "KEYS.json"]
+    )
+    assert f"{expected_receipts} Ed25519 signatures" in body
     assert "https://openadapt.ai/commons/results" in body
 
     # A receipt changed after signing must show as a failure.

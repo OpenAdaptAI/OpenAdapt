@@ -1,0 +1,22 @@
+{
+  "schema_version": "commons.receipt/0.2",
+  "receipt_id": "1a-track1a-gimp-batch-thumbnail-export-v1-20261228145136",
+  "handle": "darkaimzzz",
+  "track": "1A",
+  "task_id": "track1a-gimp-batch-thumbnail-export-v1",
+  "app": "gimp",
+  "maturity_tier": "Fixture tested",
+  "pass": true,
+  "outcome_kind": "pass",
+  "reset_count": 10,
+  "wrong_state_rejected": true,
+  "baseline_fixture": false,
+  "source_pr_url": "https://github.com/OpenAdaptAI/OpenAdapt/pull/3018",
+  "commit_sha": "9e469744f9806b9973de2f32d393973a74e93cb8",
+  "timestamp_utc": "2026-12-28T14:51:36Z",
+  "independent_reproductions": 0,
+  "stock_vlm_pass_rate": null,
+  "frontier_gap": null,
+  "public_key_hex": "2e39e1fee48cfdab8ca1640e151a8e34b3b2a4bec314581b5a239e80d46b98be",
+  "signature_hex": "0ed5f399de11806bba2558b9432043e07ca726e5efe8e32f4fdd5d3bb64b1c506bb15506f9c4780099a40fd5eab3d19aaf33af23c8428506b1b279bcb03b9d05"
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": "commons.receipt/0.2",
+  "receipt_id": "1a-track1a-writer-quarterly-memo-v1-20261228145141",
+  "handle": "tr3npa1",
+  "track": "1A",
+  "task_id": "track1a-writer-quarterly-memo-v1",
+  "app": "libreoffice-writer",
+  "maturity_tier": "App tested",
+  "pass": true,
+  "outcome_kind": "pass",
+  "reset_count": 10,
+  "wrong_state_rejected": true,
+  "baseline_fixture": false,
+  "source_pr_url": "https://github.com/OpenAdaptAI/OpenAdapt/pull/3036",
+  "commit_sha": "9e469744f9806b9973de2f32d393973a74e93cb8",
+  "timestamp_utc": "2026-12-28T14:51:41Z",
+  "independent_reproductions": 0,
+  "stock_vlm_pass_rate": null,
+  "frontier_gap": null,
+  "public_key_hex": "2e39e1fee48cfdab8ca1640e151a8e34b3b2a4bec314581b5a239e80d46b98be",
+  "signature_hex": "9ff15cf738abc5aecf93024ff4552f2738f4fc2faa68154d8a1854e86fe6ad961c8a0752eeeea79f615f913993cc336c27a11774e24c78b35e090d9bc8fb3100"
+}
