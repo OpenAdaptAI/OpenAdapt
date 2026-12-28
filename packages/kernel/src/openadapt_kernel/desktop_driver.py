@@ -43,6 +43,50 @@ class DesktopActionResult:
     target_node_id: str = ""
     readback_value: str = ""
     detail: str = ""
+    # True only when readback_value was read from the screen or the control after
+    # the action. When False, readback_value is "" and says nothing about the screen.
+    readback_observed: bool = False
+    readback_provenance: str = "unobserved"
+
+
+UNOBSERVED = "unobserved"
+
+
+@dataclass(frozen=True)
+class ScreenReadback:
+    """What a driver read for one control, and how it read it.
+
+    ``observed`` is True only when ``value`` came from looking at the screen or
+    the control itself. A driver that has no way to look returns
+    ``observed=False``: that is "unknown", never "matches". An unobserved
+    result is falsy, is not equal to any string (including ""), and
+    ``matches`` is False for every expected value.
+    """
+
+    node_id: str
+    observed: bool
+    value: str = ""
+    provenance: str = UNOBSERVED
+    detail: str = ""
+
+    def matches(self, expected: str) -> bool:
+        return self.observed and self.value == expected
+
+    def __bool__(self) -> bool:
+        return self.observed
+
+    def __str__(self) -> str:
+        return self.value if self.observed else f"<unobserved:{self.detail or self.provenance}>"
+
+
+def unobserved_readback(node_id: str, detail: str) -> ScreenReadback:
+    return ScreenReadback(node_id=node_id, observed=False, detail=detail)
+
+
+# Reads one control's current value off the screen (pixel OCR, a frame-region
+# reader, a remote accessibility query). Receives the node id and its bounding
+# box only, never a value the driver wrote. Returns None when it could not read.
+ScreenReader = Callable[[str, Tuple[int, int, int, int]], Optional[str]]
 
 
 class DesktopDriver(Protocol):
@@ -54,7 +98,7 @@ class DesktopDriver(Protocol):
 
     def hover_probe(self, x: float, y: float, *, box_size: int = 120, wait_ms: int = 80) -> float: ...
 
-    def read_back(self, node_id: str) -> str: ...
+    def read_back(self, node_id: str) -> ScreenReadback: ...
 
 
 class WindowsUIADriver:
@@ -104,16 +148,16 @@ class WindowsUIADriver:
             ctrl.invoke()
         else:
             ctrl.click_input()
-        return DesktopActionResult(True, self.backend_name, action.target_node_id, str(ctrl.window_text() or ""), "uia_semantic_pattern")
+        return DesktopActionResult(True, self.backend_name, action.target_node_id, str(ctrl.window_text() or ""), "uia_semantic_pattern", True, "uia_window_text")
 
     def hover_probe(self, x: float, y: float, *, box_size: int = 120, wait_ms: int = 80) -> float:
         self._ensure_uia()
         return 0.0
 
-    def read_back(self, node_id: str) -> str:
+    def read_back(self, node_id: str) -> ScreenReadback:
         desk = self._ensure_uia()
         win = desk.window(title_re=self.window_title) if self.window_title else desk.top_window()
-        return str(win.child_window(auto_id=node_id).window_text() or "")
+        return ScreenReadback(node_id, True, str(win.child_window(auto_id=node_id).window_text() or ""), "uia_window_text")
 
 
 class MacOSAXDriver:
@@ -140,25 +184,37 @@ class MacOSAXDriver:
     def invoke_control(self, action: DesktopControlAction) -> DesktopActionResult:
         self._ensure_macos()
         sem = "AXSetValue" if action.action == "fill" else "AXPress"
-        return DesktopActionResult(True, self.backend_name, action.target_node_id, action.value, f"macos_ax_{sem}")
+        # No value is read from the control here, so none is reported.
+        return DesktopActionResult(True, self.backend_name, action.target_node_id, "", f"macos_ax_{sem}")
 
     def hover_probe(self, x: float, y: float, *, box_size: int = 120, wait_ms: int = 80) -> float:
         self._ensure_macos()
         return 0.0
 
-    def read_back(self, node_id: str) -> str:
-        return self._run_osascript('tell application "System Events" to get name of first process whose frontmost is true')
+    def read_back(self, node_id: str) -> ScreenReadback:
+        # This driver has no per-control value read. The frontmost process name is not a field value.
+        self._ensure_macos()
+        return unobserved_readback(node_id, "macos_ax_value_read_unavailable")
 
 
 @dataclass
 class CitrixBoxGraphDriver:
-    """Cross-platform pixel/box-graph driver bridging hover probes, ControlSignature, and Zero-PHI twins."""
+    """Cross-platform pixel/box-graph driver bridging hover probes, ControlSignature, and Zero-PHI twins.
+
+    ``_values`` holds what this driver was told to write. It is intent, not an
+    observation: a remote session can drop a keystroke, reject a value or show
+    another screen. ``read_back`` therefore never answers from ``_values``. It
+    asks ``screen_reader`` to read the control off the screen, and without one
+    it returns an unobserved result. ``capture_a11y_tree`` is the box-graph
+    model with intended values, for twin projection; it is not a read-back.
+    """
 
     nodes: List[A11yNodeSpec] = field(default_factory=list)
     transitions: Tuple[TwinRouteSpec, ...] = ()
     store_collection: str = "records"
     page: Any = None
     frame_capture_fn: Optional[Callable[[Tuple[int, int, int, int]], bytes]] = None
+    screen_reader: Optional[ScreenReader] = None
     backend_name: str = field(default="citrix_box", init=False)
     _values: Dict[str, str] = field(default_factory=dict, init=False)
 
@@ -201,7 +257,9 @@ class CitrixBoxGraphDriver:
             self._values[node.node_id] = action.value
         elif action.action == "toggle":
             self._values[node.node_id] = str(self._values.get(node.node_id, "").lower() not in ("true", "1", "yes")).lower()
-        return DesktopActionResult(True, self.backend_name, node.node_id, self._values.get(node.node_id, ""), f"{action.action}_ok")
+        seen = self.read_back(node.node_id)
+        detail = f"{action.action}_ok" if seen.observed else f"{action.action}_ok;readback_{seen.detail}"
+        return DesktopActionResult(True, self.backend_name, node.node_id, seen.value if seen.observed else "", detail, seen.observed, seen.provenance)
 
     def hover_probe(self, x: float, y: float, *, box_size: int = 120, wait_ms: int = 80) -> float:
         if self.page is not None:
@@ -211,8 +269,24 @@ class CitrixBoxGraphDriver:
             return compute_pixel_delta_ratio(self.frame_capture_fn(clip), self.frame_capture_fn(clip), threshold=1)
         return 0.0
 
-    def read_back(self, node_id: str) -> str:
+    def intended_value(self, node_id: str) -> str:
+        """The value this driver was last told to write. Not an observation of the screen."""
         return self._values.get(node_id, "")
+
+    def read_back(self, node_id: str) -> ScreenReadback:
+        """Read one control off the screen through ``screen_reader``; never from what was written."""
+        node = next((n for n in self.nodes if n.node_id == node_id), None)
+        if node is None:
+            return unobserved_readback(node_id, "node_not_found")
+        if self.screen_reader is None:
+            return unobserved_readback(node_id, "no_screen_reader")
+        try:
+            seen = self.screen_reader(node.node_id, tuple(node.bbox))
+        except Exception as exc:
+            return unobserved_readback(node_id, f"screen_reader_error:{type(exc).__name__}")
+        if not isinstance(seen, str):
+            return unobserved_readback(node_id, "screen_reader_no_value")
+        return ScreenReadback(node_id, True, seen, "screen_reader")
 
 
 def get_desktop_driver(backend: DesktopBackend = "auto", **kwargs: Any) -> DesktopDriver:

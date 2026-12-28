@@ -2307,8 +2307,14 @@ def _build_run_summary_payload(
     workflow_id: Optional[str],
     backend: Optional[str],
     client_run_id: str,
+    include_approval: bool = False,
 ) -> dict[str, Any]:
     """Assemble the schema-minimal SUCCESS payload.
+
+    With ``include_approval`` the report's per-item ``approval`` block
+    (``openadapt.approval-mode-item/v1``: closed codes, counts, opaque ids and
+    digests) is added to a v3 summary. It is validated again here, so only a
+    block Flow's own model accepts can leave. Off by default.
 
     PHI posture (mirrors ``_build_break_payload``, one-way evidence rules):
     every field is validated locally before the request is created. Screenshots,
@@ -2405,6 +2411,18 @@ def _build_run_summary_payload(
         payload["backend"] = backend
     if normalized_workflow_id:
         payload["workflow_id"] = normalized_workflow_id
+    approval = getattr(report, "approval", None)
+    if include_approval and approval is not None and explicit_outcome is not None:
+        # Only the v3 envelope carries the block; a legacy summary leaves it out.
+        from openadapt_flow.approval_mode.model import ApprovalModeItemEvidence
+
+        try:
+            block = ApprovalModeItemEvidence.model_validate(
+                approval.model_dump(mode="json")
+            )
+        except ValueError as exc:
+            raise HostedError("report approval block is not valid evidence") from exc
+        payload["approval"] = block.model_dump(mode="json")
     return payload
 
 
@@ -2426,10 +2444,16 @@ def report_run(
     allow_local_fallback: bool = True,
     destination_kind: Optional[str] = None,
     trusted_hosts: Optional[list[str]] = None,
+    include_approval: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Emit a PHI-free SUCCESS summary of a completed run to
     ``POST /api/runs/ingest-report`` (the local visibility rail; L0 in the
     multi-substrate design).
+
+    ``include_approval`` adds the run's per-item ``approval`` block (closed
+    codes, counts, opaque ids and digests; see ``ApprovalModeItemEvidence``)
+    to a v3 summary. ``None`` reads ``OPENADAPT_FLOW_REPORT_APPROVAL``
+    (``1``/``true``/``yes``); unset means the block stays local, as before.
 
     Reads ``run_dir/report.json`` and, when the run SUCCEEDED, posts the
     schema-minimal summary so the control plane can show a locally reported
@@ -2513,11 +2537,16 @@ def report_run(
     # Build and validate the complete outbound payload before resolving a
     # credential or creating a request. Server-side 4xx handling is defense in
     # depth, not the client privacy boundary.
+    if include_approval is None:
+        include_approval = os.environ.get(
+            "OPENADAPT_FLOW_REPORT_APPROVAL", ""
+        ).strip().lower() in ("1", "true", "yes")
     payload = _build_run_summary_payload(
         report,
         workflow_id=workflow_id,
         backend=backend,
         client_run_id=_client_run_id(run_path),
+        include_approval=include_approval,
     )
     if (
         len(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))

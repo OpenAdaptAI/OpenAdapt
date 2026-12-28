@@ -17,7 +17,8 @@ ignore, so a protection the caller asked for is never silently dropped.
 Every wrapped object has ``.capabilities()``, which returns a
 ``WrapCapabilities``: where the record of uncertain saves is kept, whether
 workers share one queue, how saves are checked, what happens to a save whose
-outcome is unknown, and whether receipts are signed.
+outcome is unknown, whether receipts are signed, and whether a pre-egress
+privacy boundary masks what leaves this computer.
 """
 
 from __future__ import annotations
@@ -30,7 +31,11 @@ __all__ = [
     "WrapCapabilities",
     "WrapOptionError",
     "auto_compile_capabilities",
+    "check_pre_egress_boundary",
+    "enforce_executor_data_policy",
+    "executor_capabilities",
     "guard_capabilities",
+    "pre_egress_kind",
     "reject_unenforced",
     "transducer_capabilities",
 ]
@@ -42,6 +47,7 @@ SharedCoordination = Literal[
 ]
 UncertainSubmission = Literal["hold_and_reconcile", "hold_only", "caller_handled"]
 EvidenceSigning = Literal["ed25519_local_key", "unsigned"]
+PreEgress = Literal["none", "tokenized", "tokenized_window_allowlist"]
 
 
 class WrapOptionError(ValueError, TypeError):
@@ -80,6 +86,13 @@ _SIGNING = {
     "ed25519_local_key": "Receipts are signed with an Ed25519 key.",
     "unsigned": "Receipts are not signed.",
 }
+_PRE_EGRESS = {
+    "tokenized": "Sensitive values are replaced with session tokens before "
+    "anything leaves this computer, and restored only for local input.",
+    "tokenized_window_allowlist": "Sensitive values are replaced with session "
+    "tokens before anything leaves this computer, restored only for local "
+    "input, and nothing is captured while an unapproved window is showing.",
+}
 
 
 @dataclass(frozen=True)
@@ -93,9 +106,16 @@ class WrapCapabilities:
     post_save_check: str
     uncertain_submission: UncertainSubmission
     evidence_signing: EvidenceSigning
+    #: Set only when ``wrap(..., pre_egress_boundary=...)`` was given.
+    pre_egress_boundary: PreEgress = "none"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        if self.pre_egress_boundary == "none":
+            # Left out when unused, so reports written before the option
+            # existed keep their shape.
+            del out["pre_egress_boundary"]
+        return out
 
     def format_report(self) -> str:
         check = (
@@ -115,6 +135,8 @@ class WrapCapabilities:
             _UNCERTAIN[self.uncertain_submission],
             _SIGNING[self.evidence_signing],
         ]
+        if self.pre_egress_boundary != "none":
+            lines.append(_PRE_EGRESS[self.pre_egress_boundary])
         return "\n".join(lines)
 
     def __str__(self) -> str:
@@ -122,6 +144,30 @@ class WrapCapabilities:
 
 
 # -- capability reports ------------------------------------------------------
+
+
+def pre_egress_kind(boundary: Any) -> PreEgress:
+    """The capability code for a ``pre_egress_boundary`` (``none`` without one)."""
+    if boundary is None:
+        return "none"
+    kind = boundary.describe()
+    if kind not in _PRE_EGRESS:
+        raise WrapOptionError(
+            "pre_egress_boundary.describe() must return 'tokenized' or "
+            "'tokenized_window_allowlist'"
+        )
+    return kind  # type: ignore[no-any-return]
+
+
+def check_pre_egress_boundary(boundary: Any) -> None:
+    """Refuse an object that can't act as a pre-egress boundary."""
+    for method in ("describe", "wrap_tool", "wrap_act_agent"):
+        if not callable(getattr(boundary, method, None)):
+            raise WrapOptionError(
+                f"pre_egress_boundary must provide .{method}(); pass a "
+                "PreEgressBoundary"
+            )
+    pre_egress_kind(boundary)
 
 
 def _lease_kind(lease: Any) -> SharedCoordination:
@@ -154,6 +200,9 @@ def guard_capabilities(guard: Any, dispatch_path: DispatchPath) -> WrapCapabilit
         evidence_signing=(
             "unsigned" if guard.signing_key is None else "ed25519_local_key"
         ),
+        pre_egress_boundary=pre_egress_kind(
+            getattr(guard, "pre_egress_boundary", None)
+        ),
     )
 
 
@@ -183,6 +232,9 @@ def transducer_capabilities(transducer: Any) -> WrapCapabilities:
         # can reopen it.
         uncertain_submission="hold_and_reconcile" if checks else "hold_only",
         evidence_signing="unsigned",
+        pre_egress_boundary=pre_egress_kind(
+            getattr(transducer, "pre_egress_boundary", None)
+        ),
     )
 
 
@@ -218,6 +270,41 @@ def proxy_capabilities(first_method: Any) -> WrapCapabilities:
     )
 
 
+# -- the model behind the agent ---------------------------------------------
+
+
+def executor_capabilities(provider: str) -> Any:
+    """The ``ExecutorCapabilities`` record of a computer-use provider.
+
+    What the model sees (``sees_pixels``), whether its output becomes input
+    (``controls_input``), whether this process stands between it and the
+    application (``supports_action_interception``, ``allows_masked_feed``),
+    whether it runs on this computer (``local_only``) and whether it may be
+    used on live regulated data (``live_sensitive_allowed``). The records
+    live in ``openadapt_flow.integrations.agents.executor_contract``.
+    """
+    from openadapt_flow.integrations.agents.executor_contract import (
+        executor_capabilities as _capabilities,
+    )
+
+    return _capabilities(provider)
+
+
+def enforce_executor_data_policy(provider: str, **options: Any) -> Any:
+    """Refuse *provider* on data it may not see; returns its capabilities.
+
+    Data is live unless ``data_scope="synthetic_rehearsal"`` and
+    ``synthetic_rehearsal=True`` are both given. A provider whose record says
+    ``live_sensitive_allowed=False`` raises ``LiveSensitivePolicyError``
+    (``SkydiveLivePolicyError`` for ``openai_skydive``) on live data.
+    """
+    from openadapt_flow.integrations.agents.executor_contract import (
+        enforce_data_policy,
+    )
+
+    return enforce_data_policy(provider, **options)
+
+
 # -- options each path enforces ---------------------------------------------
 
 _GUARD_HINT = (
@@ -234,6 +321,14 @@ _TRANSDUCER_HINT = (
     "it applies to agents exposing .act(observation, task, history); for a "
     "function, check the save with check= and record it with ledger="
 )
+_PRE_EGRESS_HINT = (
+    "it applies to a function a model calls as a tool and to agents exposing "
+    ".act; for a .run/.step agent, put the boundary around the model call "
+    "inside the agent"
+)
+#: Options a ``.run``/``.step`` proxy can't enforce.
+PROXY_UNENFORCED: Mapping[str, str] = {"pre_egress_boundary": _PRE_EGRESS_HINT}
+
 _LEASE_HINT = (
     "it applies to agents exposing .act; for a function use "
     "BoundedSettleAndReconcile(...).run(submit, lease=...)"

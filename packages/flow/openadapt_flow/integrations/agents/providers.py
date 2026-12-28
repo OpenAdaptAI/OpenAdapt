@@ -9,6 +9,14 @@ repair decisions to compile-agent's existing pipeline.
 No provider call is made by :func:`provider_status`. It reports local SDK and
 opaque-key configuration only; it cannot establish account, network or model
 availability. Cost caps are required explicitly for every constructed agent.
+
+Every provider, these two and the ones whose client the caller supplies
+(``openai_cua``, ``gemini_cua``, ``local_vlm``, ``openai_skydive``), has one
+:class:`ExecutorCapabilities` record in :mod:`.executor_contract`:
+:func:`executor_capabilities` returns it, :func:`enforce_data_policy` refuses
+a provider that may not see live sensitive data, and :func:`build_executor`
+builds the client-mediated loops. A built agent carries its record as
+``executor_capabilities``.
 """
 
 from __future__ import annotations
@@ -35,11 +43,47 @@ from openadapt_flow.compile_agent.agents import (
     _exact_ledger_cost,
     _task_text,
 )
+from openadapt_flow.integrations.agents.executor_contract import (
+    PROVIDER_NAMES,
+    ClientActionLoop,
+    ExecutorCapabilities,
+    LiveSensitivePolicyError,
+    LocalOnlyViolation,
+    ProviderDescriptor,
+    RehearsalOnlyExecutor,
+    SkydiveLivePolicyError,
+    build_executor,
+    enforce_data_policy,
+    executor_capabilities,
+    provider_descriptor,
+    provider_descriptors,
+    register_provider,
+)
 from openadapt_flow.integrations.agents.skills import BrowserTools
 from openadapt_flow.privacy import PLACEHOLDER_HELP
 
-__all__ = ["agent_usage", "build_agent", "provider_status"]
+__all__ = [
+    "PROVIDER_NAMES",
+    "ClientActionLoop",
+    "ExecutorCapabilities",
+    "LiveSensitivePolicyError",
+    "LocalOnlyViolation",
+    "ProviderDescriptor",
+    "RehearsalOnlyExecutor",
+    "SkydiveLivePolicyError",
+    "agent_usage",
+    "build_agent",
+    "build_executor",
+    "enforce_data_policy",
+    "executor_capabilities",
+    "provider_descriptor",
+    "provider_descriptors",
+    "provider_status",
+    "register_provider",
+]
 
+#: The providers :func:`build_agent` builds. The others in
+#: :data:`PROVIDER_NAMES` are built by :func:`build_executor`.
 Provider = Literal["claude", "openai"]
 _PRICE_FIELDS = ("input", "output", "cache_write", "cache_read")
 OPENAI_PRICING_URL = "https://developers.openai.com/api/docs/pricing"
@@ -221,7 +265,7 @@ def build_agent(
             kwargs["prices"] = _validated_prices(prices)
         if client is not None:
             kwargs["client"] = client
-        return ClaudeAgent(**kwargs)
+        return _with_executor_capabilities(ClaudeAgent(**kwargs), "claude")
     if provider == "openai":
         if not model:
             raise ValueError("OpenAI provider requires an explicit model id")
@@ -239,7 +283,21 @@ def build_agent(
             request_timeout_seconds=request_timeout_seconds,
             client_factory=client,
         )
+    if provider in PROVIDER_NAMES:
+        raise ValueError(
+            f"{provider} takes a client the caller supplies; build it with "
+            "build_executor"
+        )
     raise ValueError(f"unsupported provider: {provider!r}")
+
+
+def _with_executor_capabilities(agent: Any, provider: str) -> Any:
+    """Attach *provider*'s capability record to a built agent."""
+    try:
+        agent.executor_capabilities = executor_capabilities(provider)
+    except AttributeError:  # an agent type that refuses new attributes
+        pass
+    return agent
 
 
 def agent_usage(agent: Any) -> dict[str, Any]:
@@ -274,12 +332,16 @@ def agent_usage(agent: Any) -> dict[str, Any]:
     }
 
 
+_OPENAI_BROWSER_CAPABILITIES = executor_capabilities("openai")
+
+
 class OpenAIBrowserAgent:
     """OpenAI Agents SDK agent using the guarded browser tools from Flow."""
 
     dialect = "generic"
     requires_model_key = True
     model_key_provider = "openai"
+    executor_capabilities = _OPENAI_BROWSER_CAPABILITIES
 
     def __init__(
         self,

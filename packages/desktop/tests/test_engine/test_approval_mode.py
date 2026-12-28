@@ -1103,3 +1103,102 @@ def test_attack_a_cloud_run_that_may_have_saved_blocks_the_tasks_lists(
     if blocks:
         assert "OpenAdapt Cloud" in result["error"]
         assert disp.services._flow_bridge.calls == 0
+
+
+# ------------------------------------------- opt-in E2 field-delta at run_item
+
+
+def _run_with(disp, member: str, **extra) -> dict:
+    return disp.dispatch(
+        "run_item",
+        {
+            "workflow_id": "wf-note",
+            "inputs": {"member_id": member, "note": "Reviewed"},
+            "target": {"backend": "web", "url": "https://emr.example.test"},
+            "batch_id": "batch-1",
+            **extra,
+        },
+    )
+
+
+def _no_person_bridge(config, digest: str) -> "_Bridge":
+    return _Bridge(
+        [
+            _report(
+                transaction="VERIFIED",
+                execution="VERIFIED",
+                approval=_no_person_for_this_switch(config, digest),
+            )
+        ]
+    )
+
+
+def test_a_passing_field_delta_keeps_the_item_closed_and_adds_evidence(
+    switch_in_use,
+) -> None:
+    disp, _db, config, digest = switch_in_use
+    disp.services._flow_bridge = _no_person_bridge(config, digest)
+
+    out = _run_with(
+        disp,
+        "M-5001",
+        field_delta={
+            "before": {"note": "", "status": "open"},
+            "after": {"note": "Reviewed", "status": "open"},
+            "intended": {"note": "Reviewed"},
+        },
+    )
+
+    assert out["item"]["status"] == "done"
+    assert out["item"]["saved_without_person"] is True
+
+
+@pytest.mark.parametrize(
+    "reads, detail",
+    [
+        (
+            {
+                "before": {"note": "Reviewed", "status": "open"},
+                "after": {"note": "Reviewed", "status": "open"},
+            },
+            "value_already_present",
+        ),
+        (
+            {
+                "before": {"note": "", "status": "open"},
+                "after": {"note": "Reviewed", "status": "closed"},
+            },
+            "other_field_changed",
+        ),
+        ({"before": {"note": "", "status": "open"}}, "after_not_observed"),
+        ({}, "before_not_observed"),
+    ],
+)
+def test_attack_a_failing_field_delta_sends_a_no_person_item_to_a_person(
+    switch_in_use, reads: dict, detail: str
+) -> None:
+    disp, _db, config, digest = switch_in_use
+    disp.services._flow_bridge = _no_person_bridge(config, digest)
+
+    out = _run_with(
+        disp, "M-5002", field_delta={**reads, "intended": {"note": "Reviewed"}}
+    )
+
+    item = out["item"]
+    assert item["status"] == "open"
+    assert item["saved_without_person"] is False
+    assert item["approval"]["unconfirmed"] == "field_delta_failed"
+    assert item["approval"]["needs_person"] is True
+
+
+def test_a_run_without_the_field_delta_option_reports_what_it_always_did(
+    switch_in_use,
+) -> None:
+    disp, _db, config, digest = switch_in_use
+    disp.services._flow_bridge = _no_person_bridge(config, digest)
+
+    out = _run_with(disp, "M-5003")
+
+    assert out["item"]["status"] == "done"
+    assert out["item"]["saved_without_person"] is True
+    assert "approval_evidence" not in json.dumps(out)

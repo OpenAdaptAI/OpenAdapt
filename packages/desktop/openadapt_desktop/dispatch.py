@@ -5254,7 +5254,11 @@ class EngineDispatcher:
                 finished_at=finished,
             )
         else:
-            from openadapt_desktop.approval_mode import confirm_no_person
+            from openadapt_desktop.approval_mode import (
+                approval_evidence,
+                confirm_no_person,
+                field_delta_check,
+            )
             from openadapt_desktop.outcomes import consistent_transaction_outcome
 
             result = result_for_run(report)
@@ -5262,6 +5266,18 @@ class EngineDispatcher:
                 report.get("outcome"), report.get("transaction_outcome")
             )
             approval = report.get("approval") if isinstance(report.get("approval"), dict) else None
+            # Opt-in E2 field-delta check: the caller passes two reads of the
+            # record and the values it meant to change. Only the result (codes
+            # and counts) is kept; the reads are not stored or reported.
+            field_delta = None
+            if params.get("field_delta") is not None:
+                observed = params["field_delta"]
+                observed = observed if isinstance(observed, dict) else {}
+                field_delta = field_delta_check(
+                    before=observed.get("before"),
+                    after=observed.get("after"),
+                    intended=observed.get("intended"),
+                )
             if approval is not None and approval.get("decision") == "no_person":
                 # Flow decided this item needs no person. Accept that only when
                 # this computer's own records agree; otherwise a person looks.
@@ -5276,8 +5292,14 @@ class EngineDispatcher:
                     local_switch=local_switch,
                     retry_or_repeat=bool(retry_of) or bool(params.get("allow_repeat")),
                     caller_configuration=params.get("deployment_config") is not None,
+                    field_delta=field_delta,
                 )
                 report["approval"] = approval
+            if field_delta is not None or params.get("approval_evidence") is True:
+                # Opt-in: without either request the report is what it always was.
+                report["approval_evidence"] = approval_evidence(
+                    approval, consistent_tx=consistent_tx, field_delta=field_delta
+                )
             halt = report.get("halt") if isinstance(report.get("halt"), dict) else {}
             self.services.db.update_work_item(
                 item_id,
