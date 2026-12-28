@@ -28,7 +28,7 @@ from openadapt_desktop.private_fs import ensure_private_dir, make_private_file
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_LLAMA_CPP_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MODEL = "qwen2.5:14b"
+DEFAULT_MODEL = "muse-glimmer-1.5:30b"
 
 PRESET_URLS: dict[str, str] = {
     "ollama": DEFAULT_OLLAMA_BASE_URL,

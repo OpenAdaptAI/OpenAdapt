@@ -16,7 +16,7 @@ import { TriageSettingsCard } from "./TriageSettingsCard";
 beforeEach(() => {
   vi.mocked(engineTry).mockResolvedValue({
     base_url: "http://127.0.0.1:11434/v1",
-    model: "qwen2.5:14b",
+    model: "muse-glimmer-1.5:30b",
     strict_local: true,
     scrub_remote: true,
     has_api_key: false,
@@ -32,7 +32,7 @@ describe("TriageSettingsCard", () => {
       ok: true,
       reachable: true,
       base_url: "http://127.0.0.1:11434/v1",
-      models: ["qwen2.5:14b", "llama3.2:latest"],
+      models: ["muse-glimmer-1.5:30b", "qwen4:35b-a3b", "gemma4:12b"],
       error: null,
     });
 
@@ -41,8 +41,8 @@ describe("TriageSettingsCard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     expect(await screen.findByText(/Connected to http:\/\/127\.0\.0\.1:11434\/v1/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "llama3.2:latest" }));
-    expect(screen.getByDisplayValue("llama3.2:latest")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "gemma4:12b" }));
+    expect(screen.getByDisplayValue("gemma4:12b")).toBeTruthy();
   });
 
   it("saves updated settings via SET_TRIAGE_CONFIG", async () => {

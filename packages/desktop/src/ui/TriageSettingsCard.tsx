@@ -11,7 +11,7 @@ import { Button, Callout, Card, CardHead, Field, Pill } from "./primitives";
 
 const DEFAULT_CONFIG: TriageConfigState = {
   base_url: "http://127.0.0.1:11434/v1",
-  model: "qwen2.5:14b",
+  model: "muse-glimmer-1.5:30b",
   strict_local: true,
   scrub_remote: true,
   has_api_key: false,
@@ -106,7 +106,7 @@ export function TriageSettingsCard() {
             setCfg((c) => ({
               ...c,
               base_url: "http://127.0.0.1:11434/v1",
-              model: c.model || "qwen2.5:14b",
+              model: c.model || "muse-glimmer-1.5:30b",
               strict_local: true,
             }))
           }
@@ -159,7 +159,7 @@ export function TriageSettingsCard() {
 
       <Field
         label="Model name"
-        hint="For local Ollama, 14B-32B models (such as qwen2.5:14b or llama3.2) work well for ticket triage."
+        hint="Recommended local Ollama models: muse-glimmer-1.5:30b (24 GB VRAM), qwen4:35b-a3b (48 GB RAM/unified memory or quantized GGUF), or gemma4:12b (16 GB VRAM)."
         htmlFor="triage-model"
       >
         <input
