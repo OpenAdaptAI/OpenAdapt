@@ -468,3 +468,77 @@ it("enables authoritative pause, resume, and stop controls during managed execut
     pausePrompt: "Stopped before saving",
   });
 });
+
+it("preserves managed phase and stop control when a managed control request fails", () => {
+  const running = reduceControlOverlay(EMPTY_OVERLAY_STATE, {
+    kind: "runner-state",
+    status: { enabled: true, state: "running", last_runs: [] },
+  });
+  const pausing = reduceControlOverlay(running, {
+    kind: "control-requested",
+    action: "pause",
+  });
+  const afterFailedPause = reduceControlOverlay(pausing, {
+    kind: "control-failed",
+  });
+  expect(afterFailedPause).toMatchObject({
+    visible: true,
+    mode: "managed",
+    phase: "executing",
+    controls: { pause: true, resume: false, stop: true },
+  });
+
+  const paused = reduceControlOverlay(running, {
+    kind: "runner-state",
+    status: { enabled: true, state: "paused", last_runs: [] },
+  });
+  const resuming = reduceControlOverlay(paused, {
+    kind: "control-requested",
+    action: "resume",
+  });
+  const afterFailedResume = reduceControlOverlay(resuming, {
+    kind: "control-failed",
+  });
+  expect(afterFailedResume).toMatchObject({
+    visible: true,
+    mode: "managed",
+    phase: "paused",
+    controls: { pause: false, resume: true, stop: true },
+  });
+
+  const stoppingFromPaused = reduceControlOverlay(paused, {
+    kind: "control-requested",
+    action: "stop",
+  });
+  const afterFailedStop = reduceControlOverlay(stoppingFromPaused, {
+    kind: "control-failed",
+  });
+  expect(afterFailedStop).toMatchObject({
+    visible: true,
+    mode: "managed",
+    phase: "paused",
+    controls: { pause: false, resume: true, stop: true },
+  });
+});
+
+it("ignores unrelated inactive recording-status updates when managed execution is paused or stopping", () => {
+  const paused = reduceControlOverlay(EMPTY_OVERLAY_STATE, {
+    kind: "runner-state",
+    status: { enabled: true, state: "paused", last_runs: [] },
+  });
+  const afterPollWhilePaused = reduceControlOverlay(paused, {
+    kind: "recording-status",
+    status: { recording: false, paused: false },
+  });
+  expect(afterPollWhilePaused).toEqual(paused);
+
+  const stopping = reduceControlOverlay(paused, {
+    kind: "control-requested",
+    action: "stop",
+  });
+  const afterPollWhileStopping = reduceControlOverlay(stopping, {
+    kind: "recording-status",
+    status: { recording: false, paused: false },
+  });
+  expect(afterPollWhileStopping).toEqual(stopping);
+});

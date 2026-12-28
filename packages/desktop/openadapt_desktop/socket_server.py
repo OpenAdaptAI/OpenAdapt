@@ -30,6 +30,7 @@ import json
 import os
 import secrets
 import socket
+import tempfile
 import threading
 from pathlib import Path
 
@@ -189,22 +190,29 @@ class DesktopSocketServer:
             "port": self.port,
             "token": self.token,
         }
-        tmp = self.discovery_path.with_suffix(".json.tmp")
-        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(tmp), flags, 0o600)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.discovery_path.parent),
+            prefix=".discovery-",
+            suffix=".tmp",
+        )
+        tmp = Path(tmp_name)
         try:
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            fd = -1
+            with handle:
                 handle.write(json.dumps(payload))
                 handle.flush()
-        except OSError:
+            os.replace(tmp, self.discovery_path)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
-        os.replace(tmp, self.discovery_path)
 
     # ------------------------------------------------------------- accept/recv
 

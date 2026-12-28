@@ -414,6 +414,8 @@ class EngineDispatcher:
             "runner_status": self.runner_status,
             "runner_enable": self.runner_enable,
             "runner_disable": self.runner_disable,
+            "runner_pause": self.runner_pause,
+            "runner_resume": self.runner_resume,
             # mobile attended-decision portal (Desktop owns lifecycle, ingress,
             # QR pairing, and generic notifications -- never a decision)
             "portal_status": self.portal_status,
@@ -6313,15 +6315,12 @@ class EngineDispatcher:
         return {"ok": True}
 
     def get_pending_reviews(self, **params: Any) -> dict:
-        """Return captures pending review."""
         from openadapt_desktop.review import get_pending_reviews
 
         return {"pending": get_pending_reviews(self.services.db)}
 
     # ------------------------------------------------------- runner lane
-
     def _runner_service(self) -> Any:
-        """Lazily build the shared hosted-runner service."""
         if self.services.runner is None:
             from openadapt_desktop.hosted_runner import RunnerService
 
@@ -6329,26 +6328,28 @@ class EngineDispatcher:
         return self.services.runner
 
     def at_rest_status(self, **params: Any) -> dict:
-        """How many writes Flow recorded as unencrypted, for the notice."""
         from openadapt_desktop.at_rest_notice import status
 
         return status()
 
     def runner_status(self, **params: Any) -> dict:
-        """Return the ``RunnerStatus``-shaped dict for the Runner screen."""
         return self._runner_service().status()
 
     def runner_enable(self, **params: Any) -> dict:
-        """Enable the runner lane, start its loop, and persist the flag."""
         status = self._runner_service().enable()
         self._persist_config_key("runner_enabled", bool(status.get("enabled")))
         return status
 
     def runner_disable(self, **params: Any) -> dict:
-        """Disable the runner lane, stop its loop, and persist the flag."""
         status = self._runner_service().disable()
         self._persist_config_key("runner_enabled", False)
         return status
+
+    def runner_pause(self, **params: Any) -> dict:
+        return self._runner_service().pause()
+
+    def runner_resume(self, **params: Any) -> dict:
+        return self._runner_service().resume()
 
     # ------------------------------------------- mobile decision portal
 

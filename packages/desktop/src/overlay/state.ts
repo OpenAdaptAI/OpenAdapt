@@ -50,6 +50,8 @@ export interface ControlOverlayState {
   pausePrompt: string | null;
   /** Local-only. Never projected into overlay://frame. */
   coach: ControlOverlayCoachV1 | null;
+  /** Local-only authoritative managed phase before a transient control request. */
+  previousManagedPhase?: "executing" | "paused" | null;
 }
 
 export type ControlOverlayInput =
@@ -240,6 +242,9 @@ export function reduceControlOverlay(
 ): ControlOverlayState {
   switch (input.kind) {
     case "recording-status":
+      if (!input.status.recording && state.mode === "managed") {
+        return state;
+      }
       if (
         (state.phase === "pausing" && !input.status.paused) ||
         (state.phase === "resuming" && input.status.paused) ||
@@ -344,6 +349,7 @@ export function reduceControlOverlay(
           localWorkflowLabel: "Managed workflow",
           controls: { pause: true, resume: false, stop: true },
           pausePrompt: null,
+          previousManagedPhase: null,
         };
       }
       if (input.status.state === "paused") {
@@ -356,6 +362,7 @@ export function reduceControlOverlay(
           localWorkflowLabel: "Managed workflow",
           controls: { pause: false, resume: true, stop: true },
           pausePrompt: null,
+          previousManagedPhase: null,
         };
       }
       if (input.status.state === "stopping" && state.mode === "managed") {
@@ -387,6 +394,7 @@ export function reduceControlOverlay(
           phase: result.phase,
           controls: { pause: false, resume: false, stop: false },
           pausePrompt: result.prompt,
+          previousManagedPhase: null,
         };
       }
     case "workflow-metadata":
@@ -409,6 +417,11 @@ export function reduceControlOverlay(
       return {
         ...state,
         visible: true,
+        previousManagedPhase:
+          state.mode === "managed" &&
+          (state.phase === "executing" || state.phase === "paused")
+            ? state.phase
+            : state.previousManagedPhase,
         phase:
           input.action === "stop"
             ? "stopping"
@@ -418,6 +431,28 @@ export function reduceControlOverlay(
         controls: { pause: false, resume: false, stop: false },
       };
     case "control-failed":
+      if (state.mode === "managed") {
+        const restoredPhase: OverlayPhase =
+          state.phase === "resuming"
+            ? "paused"
+            : state.phase === "pausing"
+              ? "executing"
+              : state.phase === "stopping"
+                ? (state.previousManagedPhase ?? "executing")
+                : state.phase === "paused" || state.phase === "executing"
+                  ? state.phase
+                  : (state.previousManagedPhase ?? "executing");
+        return {
+          ...state,
+          visible: true,
+          phase: restoredPhase,
+          previousManagedPhase: null,
+          controls:
+            restoredPhase === "paused"
+              ? { pause: false, resume: true, stop: true }
+              : { pause: true, resume: false, stop: true },
+        };
+      }
       return {
         ...state,
         visible: true,

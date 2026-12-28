@@ -193,7 +193,11 @@ fn main() {
             tauri::RunEvent::Exit => sidecar::shutdown(&engine_for_exit),
             // A click on the Dock icon while the app is running.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => window::show_main(app),
+            tauri::RunEvent::Reopen { .. } => {
+                if !workstation_mode.is_runner() {
+                    window::show_main(app);
+                }
+            }
             _ => {
                 let _ = app;
             }
