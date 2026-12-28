@@ -1,6 +1,6 @@
 # Contributing to OpenAdapt & OpenAdapt Commons
 
-Thank you for contributing to OpenAdapt! Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). OpenAdapt collects zero local CLI telemetry.
+Thank you for contributing to OpenAdapt! Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). OpenAdapt sends no usage stats unless you choose to share them; [the usage stats page](docs/design/telemetry-design.md) lists everything it can send.
 
 ## Quick start (OpenAdapt Commons)
 

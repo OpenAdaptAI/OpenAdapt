@@ -105,3 +105,57 @@ def _isolated_trust_key(tmp_path_factory, monkeypatch):
     monkeypatch.setenv(
         "OPENADAPT_TRUST_DIR", str(tmp_path_factory.mktemp("trust-home"))
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_usage_stats(monkeypatch):
+    """Keep tests from sending usage stats, whatever this computer's settings say."""
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
+
+
+class _Usage:
+    """What would have been sent, and the settings file that decides."""
+
+    def __init__(self, config) -> None:
+        self.config = config
+        self.sent: list[dict] = []
+
+    def share(self) -> None:
+        self.config.write_text('[privacy]\nusage_stats = "share"\n')
+
+    def names(self) -> list[str]:
+        return [payload["event"] for payload in self.sent]
+
+    def props(self, event: str) -> dict:
+        """The one ``event`` that was sent."""
+        (found,) = [p["properties"] for p in self.sent if p["event"] == event]
+        return found
+
+
+@pytest.fixture
+def real_start():
+    """The threaded sender, for tests of the sender itself."""
+    from openadapt import telemetry
+
+    return telemetry._start
+
+
+@pytest.fixture
+def usage(monkeypatch, tmp_path_factory, real_start):
+    """Usage stats with no answer saved yet, collected instead of sent."""
+    from openadapt import telemetry
+
+    for name in (
+        "DO_NOT_TRACK",
+        "OPENADAPT_TELEMETRY",
+        "OPENADAPT_TELEMETRY_ENABLED",
+        "OPENADAPT_POSTHOG_KEY",
+        "OPENADAPT_POSTHOG_HOST",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    found = _Usage(tmp_path_factory.mktemp("usage") / "config.toml")
+    monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(found.config))
+    monkeypatch.setattr(telemetry, "_post", lambda _url, body: found.sent.append(body))
+    monkeypatch.setattr(telemetry, "_start", lambda target: target())
+    monkeypatch.setattr(telemetry, "_sent", {})
+    return found
