@@ -28,12 +28,16 @@ class LinuxHandler(PlatformHandler):
         """Linux-specific setup."""
         # No special setup needed on most Linux systems
 
-    def prompt_input(self, title: str, message: str) -> str | None:
+    def prompt_input(
+        self, title: str, message: str, hidden: bool = False
+    ) -> str | None:
         """Show input dialog using zenity or kdialog.
 
         Args:
             title: Dialog title.
             message: Prompt message.
+            hidden: When True, mask the entered text (``zenity --password``,
+                ``kdialog --password``, or tkinter ``show="*"``).
 
         Returns:
             User input string, or None if the user cancelled.
@@ -43,14 +47,14 @@ class LinuxHandler(PlatformHandler):
                 show a dialog.
         """
         # Try zenity first (GNOME)
+        zenity_cmd = (
+            ["zenity", "--password", f"--title={title}"]
+            if hidden
+            else ["zenity", "--entry", f"--title={title}", f"--text={message}"]
+        )
         try:
             result = subprocess.run(
-                [
-                    "zenity",
-                    "--entry",
-                    f"--title={title}",
-                    f"--text={message}",
-                ],
+                zenity_cmd,
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -70,15 +74,14 @@ class LinuxHandler(PlatformHandler):
             print(f"Error with zenity: {e}")
 
         # Try kdialog (KDE)
+        kdialog_cmd = (
+            ["kdialog", "--password", message, "--title", title]
+            if hidden
+            else ["kdialog", "--inputbox", message, "--title", title]
+        )
         try:
             result = subprocess.run(
-                [
-                    "kdialog",
-                    "--inputbox",
-                    message,
-                    "--title",
-                    title,
-                ],
+                kdialog_cmd,
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -101,7 +104,10 @@ class LinuxHandler(PlatformHandler):
 
             root = tk.Tk()
             root.withdraw()
-            result = simpledialog.askstring(title, message, parent=root)
+            kwargs: dict[str, object] = {"parent": root}
+            if hidden:
+                kwargs["show"] = "*"
+            result = simpledialog.askstring(title, message, **kwargs)
             root.destroy()
             return result
         except Exception as e:
@@ -207,9 +213,10 @@ class LinuxHandler(PlatformHandler):
         Returns:
             True if successful.
         """
-        autostart_dir = Path(
-            os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")
-        ) / "autostart"
+        autostart_dir = (
+            Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+            / "autostart"
+        )
         desktop_file = autostart_dir / "openadapt-tray.desktop"
 
         try:

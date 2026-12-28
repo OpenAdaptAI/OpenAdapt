@@ -13,6 +13,33 @@ from pathlib import Path
 
 _DELIVERY_CONFIRMATION_TIMEOUT_SECONDS = 5
 
+# Static AppleScript template invoked via ``osascript -e <script> -- <body> <title>``.
+# Zero string interpolation prevents AppleScript command injection.
+_MACOS_NOTIFICATION_SCRIPT = (
+    "on run argv\n"
+    "    display notification (item 1 of argv) with title (item 2 of argv)\n"
+    "end run"
+)
+
+# Static PowerShell script reading title/body from subprocess environment
+# variables so ``$(...)``, quotes, and XML characters can never be injected.
+_WINDOWS_TOAST_SCRIPT = (
+    "[Windows.UI.Notifications.ToastNotificationManager, "
+    "Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, "
+    "ContentType = WindowsRuntime] | Out-Null\n"
+    "$title = [System.Security.SecurityElement]::Escape($env:OA_NOTIFY_TITLE)\n"
+    "$body = [System.Security.SecurityElement]::Escape($env:OA_NOTIFY_BODY)\n"
+    '$template = \'<toast><visual><binding template="ToastText02">'
+    '<text id="1">\' + $title + \'</text><text id="2">\' + $body + '
+    "'</text></binding></visual></toast>'\n"
+    "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+    "$xml.LoadXml($template)\n"
+    "$toast = [Windows.UI.Notifications.ToastNotificationManager]::"
+    'CreateToastNotifier("OpenAdapt")\n'
+    "$toast.Show($xml)"
+)
+
 try:
     from desktop_notifier import Button, DesktopNotifier, ReplyField, Urgency
 
@@ -245,13 +272,8 @@ class NotificationManager:
         Returns:
             True if successful.
         """
-        # Escape special characters for AppleScript
-        title = title.replace('"', '\\"').replace("\\", "\\\\")
-        body = body.replace('"', '\\"').replace("\\", "\\\\")
-
-        script = f'display notification "{body}" with title "{title}"'
         result = subprocess.run(
-            ["osascript", "-e", script],
+            ["osascript", "-e", _MACOS_NOTIFICATION_SCRIPT, "--", body, title],
             capture_output=True,
             timeout=5,
             check=False,  # returncode is the success signal we return below
@@ -288,29 +310,21 @@ class NotificationManager:
 
         # Fallback to Windows toast notification via PowerShell
         try:
-            script = f"""
-            [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-            [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-            $template = @"
-            <toast>
-                <visual>
-                    <binding template="ToastText02">
-                        <text id="1">{title}</text>
-                        <text id="2">{body}</text>
-                    </binding>
-                </visual>
-            </toast>
-"@
-            $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-            $xml.LoadXml($template)
-            $toast = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("OpenAdapt")
-            $toast.Show($xml)
-            """
+            env = os.environ.copy()
+            env["OA_NOTIFY_TITLE"] = title
+            env["OA_NOTIFY_BODY"] = body
             result = subprocess.run(
-                ["powershell", "-Command", script],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    _WINDOWS_TOAST_SCRIPT,
+                ],
                 capture_output=True,
                 timeout=10,
                 check=False,  # returncode is the success signal we return below
+                env=env,
             )
             # Previously this returned True unconditionally, so a PowerShell
             # failure (WinRT unavailable, execution policy, missing toast

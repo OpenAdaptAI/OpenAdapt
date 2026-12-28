@@ -266,6 +266,9 @@ _FLOW_X11_SONAME_CASE = {
 }
 
 
+_LIBS_NOT_IN_INSTALL_DEPS = {"atomic": "libatomic1", "GL": "libgl1"}
+
+
 def _correct_released_flow_x11_sonames() -> None:
     """Correct the four case-sensitive X11 probes in released Flow builds."""
     if sys.platform != "linux":
@@ -5118,6 +5121,18 @@ def doctor(backend: str | None, install_browser: bool, recording: bool):
                             "  [MISSING] Browser: Chromium needs these system "
                             f"libraries: {', '.join(missing_system_libs)}"
                         )
+                        # Playwright's own command installs neither of these, and
+                        # it cannot start without libatomic.
+                        packages = [
+                            package
+                            for soname, package in _LIBS_NOT_IN_INSTALL_DEPS.items()
+                            if soname in missing_system_libs
+                        ]
+                        if packages:
+                            click.echo(
+                                "  On Debian/Ubuntu, run this first: "
+                                f"sudo apt-get install -y {' '.join(packages)}"
+                            )
                         click.echo(
                             "  Install them once: "
                             + _doctor_python_command(

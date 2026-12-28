@@ -18,7 +18,11 @@ _SHARED_BROWSER: dict[bool, tuple[Any, Any]] = {}
 
 def _start_browser(headless: bool) -> tuple[Any, Any]:
     """Start Playwright and the selected Chromium (see _browser_setup)."""
-    from openadapt_flow._browser_setup import launch_chromium, require_browser_support
+    from openadapt_flow._browser_setup import (
+        _require_linux_system_libs,
+        launch_chromium,
+        require_browser_support,
+    )
 
     require_browser_support()
     from playwright.sync_api import sync_playwright
@@ -33,6 +37,13 @@ def _start_browser(headless: bool) -> tuple[Any, Any]:
             manager.__exit__(type(primary), primary, primary.__traceback__)
 
         close_owned((close_manager,), primary=primary)
+        if isinstance(error, Exception):
+            # On a minimal Linux the driver dies before any library check, with
+            # only "Connection closed" to show for it. Name the cause instead.
+            try:
+                _require_linux_system_libs()
+            except RuntimeError as missing:
+                raise missing from error
         raise
     try:
         browser = launch_chromium(pw.chromium, headless=headless)

@@ -43,6 +43,10 @@ python -m playwright install-deps chromium
 openadapt doctor --backend web
 ```
 
+If `doctor` lists `atomic` or `GL`, run
+`sudo apt-get install -y libatomic1 libgl1` first on Debian or Ubuntu.
+Playwright's command installs neither, and it cannot start without `libatomic`.
+
 Playwright asks for administrator access when the package manager needs it.
 Use the interpreter-specific command from `doctor` if an isolated tool runner
 installed OpenAdapt.

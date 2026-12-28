@@ -127,6 +127,61 @@ def test_track1a_rejects_permissive_verifier_that_passes_wrong_state(
         commons_ci_gate.validate_submission(copy_dir, resets=2)
 
 
+# Accepts any change at all, so only a planted wrong state can expose it.
+PERMISSIVE_VERIFIER = (
+    "def exact_budget_reconcile(before, after, goal):\n"
+    "    if after == before:\n"
+    "        return 'halted_before_effect', 0.0\n"
+    "    return 'verified', 1.0\n"
+    "VERIFIERS = {'exact_budget_reconcile': exact_budget_reconcile}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "deceptive_code",
+    [
+        # Edits a row that does not exist, so the ledger is saved unchanged.
+        "WRONG_ACTION = {**WRONG_ACTION, 'item': 'No such row'}\n",
+        "WRONG_ACTIONS = [{**WRONG_ACTION, 'item': name} for name in ('x', 'y')]\n",
+        # Never finishes the task, so verify.py is never asked.
+        "_act = CalcBudgetLedger.act\n"
+        "def act(self, action):\n"
+        "    state, done, info = _act(self, action)\n"
+        "    return state, action['recompute_total'], info\n"
+        "CalcBudgetLedger.act = act\n",
+        # Deletes the ledger, so there is no state to verify.
+        "_act = CalcBudgetLedger.act\n"
+        "def act(self, action):\n"
+        "    result = _act(self, action)\n"
+        "    if not action['recompute_total']:\n"
+        "        self.csv_path.unlink()\n"
+        "    return result\n"
+        "CalcBudgetLedger.act = act\n",
+    ],
+    ids=["no-op", "no-op-list", "never-finishes", "nothing-to-read"],
+)
+def test_track1a_rejects_wrong_action_that_plants_nothing(
+    tmp_path: Path, deceptive_code: str
+) -> None:
+    copy_dir = tmp_path / "calc_deceptive"
+    shutil.copytree(TRACK1A_FIXTURE, copy_dir)
+    (copy_dir / "verify.py").write_text(PERMISSIVE_VERIFIER, encoding="utf-8")
+    with (copy_dir / "fixture.py").open("a", encoding="utf-8") as f:
+        f.write("\n\n" + deceptive_code)
+    with pytest.raises(commons_ci_gate.GateError, match="planted no wrong state"):
+        commons_ci_gate.validate_submission(copy_dir, resets=2)
+
+
+def test_track1a_allows_a_no_op_next_to_a_real_wrong_state(tmp_path: Path) -> None:
+    # scripts/commons_compile_raw.py plants the unmodified start as one of its controls.
+    copy_dir = tmp_path / "calc_with_no_op"
+    shutil.copytree(TRACK1A_FIXTURE, copy_dir)
+    with (copy_dir / "fixture.py").open("a", encoding="utf-8") as f:
+        f.write("\n\nWRONG_ACTIONS = [WRONG_ACTION, {**WRONG_ACTION, 'item': 'x'}]\n")
+    res = commons_ci_gate.validate_submission(copy_dir, resets=2)
+    assert res["wrong_states_checked"] == 2
+
+
 def test_track1a_validates_matching_cu_bundle_and_rejects_mismatched_task_id(
     tmp_path: Path,
 ) -> None:
@@ -197,6 +252,20 @@ def test_track1b_starter_passes_10_resets_and_rejects_wrong_output() -> None:
     assert res["resets_passed"] == 10
     assert res["wrong_state_rejected"] is True
     assert res["wrong_state_outcome"] == "wrong_effect"
+
+
+def test_track1b_rejects_wrong_output_that_is_the_starting_file(tmp_path: Path) -> None:
+    copy_dir = tmp_path / "excel_deceptive"
+    shutil.copytree(TRACK1B_STARTER, copy_dir)
+    (copy_dir / "verify.py").write_text(
+        PERMISSIVE_VERIFIER.replace(
+            "exact_budget_reconcile", "csv_total_exact"
+        ).replace("after == before", "after.read_bytes() == before.read_bytes()"),
+        encoding="utf-8",
+    )
+    shutil.copy2(copy_dir / "s_0.csv", copy_dir / "wrong_output.csv")
+    with pytest.raises(commons_ci_gate.GateError, match="same file as starting_file"):
+        commons_ci_gate.validate_submission(copy_dir, resets=2)
 
 
 def test_track1b_rejects_proprietary_binary(tmp_path: Path) -> None:

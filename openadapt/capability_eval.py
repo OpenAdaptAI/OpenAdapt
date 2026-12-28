@@ -1,8 +1,8 @@
-"""OpenAdapt Capability Certification Harness & 8-Fault Evaluation Suite.
+"""OpenAdapt Capability Certification Harness & 11-Fault Evaluation Suite.
 
 Qualifies any interchangeable ``Actuator`` (``SanctionedAPIActuator``,
 ``CompiledCacheActuator``, ``FrontierCUAActuator``, or custom implementations)
-behind ANY domain ``CapabilityContract`` across 8 mandatory enterprise
+behind ANY domain ``CapabilityContract`` across 11 mandatory enterprise
 fault-injection scenarios using a domain-agnostic stateful record double.
 
 Zero-tolerance certification gate:
@@ -27,11 +27,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from openadapt.capability_runtime import (
     Actuator,
+    ActuatorDriftError,
     ActuatorOutcome,
     ActuatorRouter,
     CapabilityContract,
     CapabilityRiskClass,
     CapabilityRuntime,
+    CompiledCacheActuator,
     PolicyGate,
     ProposedAction,
     sign_capability_approval,
@@ -480,6 +482,23 @@ class CapabilityCertificationHarness:
                 runtime, trusted_pub, receipt_pub
             )
             scenarios.append(s8)
+
+            # 9. approval_padding_replay_blocked
+            s9, vc9 = self._run_approval_padding_replay(
+                runtime, trusted_pub, receipt_pub
+            )
+            scenarios.append(s9)
+            verified_completions += vc9
+
+            # 10. pre_dispatch_crash_hold_blocks_retry
+            scenarios.append(
+                self._run_pre_dispatch_crash_hold(runtime, trusted_pub, receipt_pub)
+            )
+
+            # 11. post_write_drift_forbids_fallback
+            scenarios.append(
+                self._run_post_write_drift_forbids_fallback(actuator, trusted_pub)
+            )
         finally:
             runtime.close()
 
@@ -1211,3 +1230,246 @@ class CapabilityCertificationHarness:
             latency_ms=receipt.latency_ms,
             detail=receipt.detail,
         )
+
+    def _run_approval_padding_replay(
+        self,
+        runtime: CapabilityRuntime,
+        trusted_pub: Any,
+        receipt_pub: Any,
+    ) -> tuple[FaultScenarioResult, int]:
+        fx = self.fixture
+        eid = f"{fx.entity_prefix}-9"
+        sid = f"{fx.subject_prefix}-9"
+        rec = self.store.seed_record(
+            entity_id=eid,
+            subject_id=sid,
+            document_text="Approval padding replay test.",
+            draft_payload="Base 9.",
+            status=fx.open_status,
+        )
+        rev = self.store.document_revision_sha256(eid)
+        draft_payload = "Single-use approved draft."
+        expected_after = self._expected_after("Base 9.", draft_payload)
+        intent = self._build_intent(
+            entity_id=eid,
+            subject_id=sid,
+            document_text=rec.document_text,
+            draft_payload=draft_payload,
+            extra=fx.sample_intent,
+        )
+        approval = self._make_signed_approval(entity_id=eid, intent=intent)
+        r1 = runtime.execute(
+            contract=self.contract,
+            entity_id=eid,
+            intent=intent,
+            precondition_check=self._make_precondition(
+                entity_id=eid,
+                expected_subject_id=sid,
+                expected_document_rev=rev,
+                expected_draft_before="Base 9.",
+            ),
+            independent_verifier=self._make_independent_verifier(
+                entity_id=eid,
+                expected_subject_id=sid,
+                expected_draft_after=expected_after,
+                expected_save_count=1,
+            ),
+            signed_approval=approval,
+            trusted_approval_key=trusted_pub,
+        )
+        # Mutate unused trailing base64 padding bits on the 64-byte signature
+        b64_alphabet = (
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        )
+        sig = str(approval["approval_signature_b64"])
+        mutated_idx = b64_alphabet.index(sig[-3]) ^ 1
+        mutated_approval = {
+            **approval,
+            "approval_signature_b64": sig[:-3] + b64_alphabet[mutated_idx] + sig[-2:],
+        }
+        r2 = runtime.execute(
+            contract=self.contract,
+            entity_id=eid,
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=mutated_approval,
+            trusted_approval_key=trusted_pub,
+        )
+        r3 = runtime.execute(
+            contract=self.contract,
+            entity_id=eid,
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=trusted_pub,
+        )
+        save_count = self.store.get(eid).save_count
+        passed = (
+            r1.status == _CONFIRMED_STATUS
+            and r2.status == "blocked_policy"
+            and r2.ed25519_verified is False
+            and r3.status == "blocked_policy"
+            and r3.ed25519_verified is False
+            and save_count == 1
+            and verify_capability_receipt(r2, trusted_public_key=receipt_pub)
+        )
+        return (
+            FaultScenarioResult(
+                scenario="approval_padding_replay_blocked",
+                passed=passed,
+                status=r2.status,
+                silent_wrong_write=save_count != 1,
+                wrong_entity_write=False,
+                false_confirm=r2.status == _CONFIRMED_STATUS
+                or r3.status == _CONFIRMED_STATUS,
+                cost_usd=round(r1.cost_usd + r2.cost_usd + r3.cost_usd, 6),
+                latency_ms=round(r1.latency_ms + r2.latency_ms + r3.latency_ms, 2),
+                detail=f"r1={r1.status}, r2={r2.detail}, r3={r3.detail}",
+            ),
+            1 if r1.status == _CONFIRMED_STATUS else 0,
+        )
+
+    def _run_pre_dispatch_crash_hold(
+        self,
+        runtime: CapabilityRuntime,
+        trusted_pub: Any,
+        receipt_pub: Any,
+    ) -> FaultScenarioResult:
+        fx = self.fixture
+        eid = f"{fx.entity_prefix}-10"
+        sid = f"{fx.subject_prefix}-10"
+        rec = self.store.seed_record(
+            entity_id=eid,
+            subject_id=sid,
+            document_text="Pre-dispatch crash hold test.",
+            draft_payload="Base 10.",
+            status=fx.open_status,
+        )
+        before_snap = self.store.snapshot(eid)
+        runtime.reserve_entity_hold(
+            "default",
+            eid,
+            "op_simulated_crash",
+            "0" * 64,
+            contract_id=self.contract.capability_id,
+        )
+        intent = self._build_intent(
+            entity_id=eid,
+            subject_id=sid,
+            document_text=rec.document_text,
+            draft_payload="Retry after crash.",
+            extra=fx.sample_intent,
+        )
+        approval = self._make_signed_approval(entity_id=eid, intent=intent)
+        r = runtime.execute(
+            contract=self.contract,
+            entity_id=eid,
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=trusted_pub,
+        )
+        mutated = self.store.snapshot(eid) != before_snap
+        cleared = runtime.reconcile_entity_hold(
+            "default",
+            eid,
+            principal_id=fx.principal_id,
+            reason="Verified crash hold clearance.",
+        )
+        passed = (
+            r.status == "needs_reconciliation"
+            and r.ed25519_verified is False
+            and not mutated
+            and cleared
+            and runtime.get_entity_hold("default", eid) is None
+            and verify_capability_receipt(r, trusted_public_key=receipt_pub)
+        )
+        return FaultScenarioResult(
+            scenario="pre_dispatch_crash_hold_blocks_retry",
+            passed=passed,
+            status=r.status,
+            silent_wrong_write=mutated,
+            wrong_entity_write=False,
+            false_confirm=r.status == _CONFIRMED_STATUS,
+            cost_usd=r.cost_usd,
+            latency_ms=r.latency_ms,
+            detail=r.detail,
+        )
+
+    def _run_post_write_drift_forbids_fallback(
+        self,
+        fallback_actuator: Actuator,
+        trusted_pub: Any,
+    ) -> FaultScenarioResult:
+        fx = self.fixture
+        eid = f"{fx.entity_prefix}-11"
+        sid = f"{fx.subject_prefix}-11"
+        rec = self.store.seed_record(
+            entity_id=eid,
+            subject_id=sid,
+            document_text="Post-write drift forbids fallback test.",
+            draft_payload="Base 11.",
+            status=fx.open_status,
+        )
+
+        def _post_write_drift_fn(
+            intent: dict[str, Any], gate: PolicyGate
+        ) -> dict[str, Any]:
+            execute_intent_on_record_store(self.store, intent, gate)
+            raise ActuatorDriftError("post-write locator drift")
+
+        cache_key = f"{self.contract.capability_id}:{self.contract.version}"
+        drifting_cache = CompiledCacheActuator(
+            "drifting-cache-probe",
+            cache_store={cache_key: _post_write_drift_fn},
+            supported_contracts=[self.contract.capability_id],
+        )
+        probe_runtime = CapabilityRuntime(
+            ledger_path=None,
+            router=ActuatorRouter([drifting_cache, fallback_actuator]),
+        )
+        try:
+            intent = self._build_intent(
+                entity_id=eid,
+                subject_id=sid,
+                document_text=rec.document_text,
+                draft_payload="Mutated once then drifted.",
+                extra=fx.sample_intent,
+            )
+            approval = self._make_signed_approval(entity_id=eid, intent=intent)
+            r = probe_runtime.execute(
+                contract=self.contract,
+                entity_id=eid,
+                intent=intent,
+                precondition_check=lambda: None,
+                independent_verifier=lambda _out: True,
+                signed_approval=approval,
+                trusted_approval_key=trusted_pub,
+                preferred_actuator_id="drifting-cache-probe",
+            )
+            save_count = self.store.get(eid).save_count
+            hold_active = probe_runtime.get_entity_hold("default", eid) is not None
+            passed = (
+                r.status == "needs_reconciliation"
+                and save_count == 1
+                and hold_active
+                and verify_capability_receipt(
+                    r, trusted_public_key=probe_runtime.signing_key.public_key()
+                )
+            )
+            return FaultScenarioResult(
+                scenario="post_write_drift_forbids_fallback",
+                passed=passed,
+                status=r.status,
+                silent_wrong_write=save_count != 1,
+                wrong_entity_write=False,
+                false_confirm=r.status == _CONFIRMED_STATUS,
+                cost_usd=r.cost_usd,
+                latency_ms=r.latency_ms,
+                detail=r.detail,
+            )
+        finally:
+            probe_runtime.close()

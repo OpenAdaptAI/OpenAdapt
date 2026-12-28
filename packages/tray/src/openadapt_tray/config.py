@@ -48,7 +48,9 @@ class TrayConfig:
     OS keychain (see :mod:`openadapt_tray.keychain`).
     """
 
-    # Hotkeys
+    # Hotkeys (strictly opt-in so enterprise/clinical endpoints never install
+    # global keyboard hooks unless explicitly enabled)
+    enable_hotkeys: bool = False
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
 
     # Paths
@@ -75,7 +77,7 @@ class TrayConfig:
     # Recording
     default_record_audio: bool = True
     default_transcribe: bool = True
-    stop_on_triple_ctrl: bool = True
+    stop_on_triple_ctrl: bool = False
     # Show recordings that `openadapt-flow record` or `capture record` start
     # without OpenAdapt Desktop (needs openadapt-capture in the tray's env).
     watch_local_recorders: bool = True
@@ -193,6 +195,7 @@ class TrayConfig:
     def to_dict(self) -> dict[str, Any]:
         """Convert configuration to a dictionary (non-secret prefs only)."""
         return {
+            "enable_hotkeys": self.enable_hotkeys,
             "hotkeys": {
                 "toggle_recording": self.hotkeys.toggle_recording,
                 "open_dashboard": self.hotkeys.open_dashboard,

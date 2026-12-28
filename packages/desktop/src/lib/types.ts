@@ -1153,6 +1153,7 @@ export type RunnerState =
   | "offline"
   | "polling"
   | "running"
+  | "paused"
   | "reauth_required"
   | "incompatible"
   | "error";

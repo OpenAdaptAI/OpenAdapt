@@ -109,7 +109,7 @@ Requirements checked by CI:
 - `fixture.py` exposes `TARGETS`, baseline `policy(obs, info)`, and `WRONG_ACTION` (or `WRONG_ACTIONS` / `plant_wrong_state(target)`).
 - `verify.py` exposes `VERIFIERS` and checks persisted state independently of agent output.
 - `verify.py` uses no mocks. The gate rejects `unittest.mock`, `MagicMock`, and `monkeypatch` in every track's verifier, including `hardened_verify.py`.
-- Passes **repeated-seed determinism** (resets the same seed twice after policy mutation and compares starting state hashes) plus **10 consecutive clean resets** and **rejects planted wrong states** (plus unmodified `s_0`).
+- Passes **repeated-seed determinism** (resets the same seed twice after policy mutation and compares starting state hashes) plus **10 consecutive clean resets** and **rejects planted wrong states** (plus unmodified `s_0`). At least one planted action must save a state that differs from `s_0`.
 - Any optional `bundle/` directory passes canonical manifest, SHA-256 inventory, Ed25519 signature, and `manifest.json` `task_id` checks matching `env.yaml` `id` or folder slug.
 
 ### Track 1B: Bring-Your-Own-License (BYOL) task kit
@@ -142,7 +142,7 @@ goal:
 Requirements checked by CI:
 - **Synthetic files only:** `s_0`, outputs, and scrubbed Layer T recording (`cu.layer_t/1.0` JSON or signed `cu/1.0` bundle) contain zero PII and zero employer or customer data.
 - **Zero proprietary binaries:** `.exe`, `.msi`, `.dmg`, `.pkg`, `.app`, `.dll`, `.so`, `.dylib`, and installers are rejected automatically.
-- Passes **10 consecutive clean sandbox resets** of `s_0` and **rejects 1 planted wrong output** (plus unmodified `s_0`).
+- Passes **10 consecutive clean sandbox resets** of `s_0` and **rejects 1 planted wrong output** (plus unmodified `s_0`). The wrong output cannot be a copy of `s_0`.
 
 ### Red-Team (`red-team`): Verifier-Break Track (Builders vs. Breakers)
 
