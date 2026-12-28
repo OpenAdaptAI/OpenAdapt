@@ -388,10 +388,10 @@ export function ShadowModeCard() {
                 </Button>
               </div>
               <div className="field">
-                <h4>Background observation (opt-in)</h4>
+                <h4>Background observation</h4>
                 <p className="page-sub">
-                  Observe repeated tasks while you work without starting a manual recording.
-                  Captures structural interactions only, never raw typed passwords.
+                  Off by default. Tracks app switches, clicks, and key categories to suggest
+                  workflows. Does not save typed characters or window titles.
                   {status.background_active
                     ? ` Active (${status.background_events_observed} events observed).`
                     : ""}

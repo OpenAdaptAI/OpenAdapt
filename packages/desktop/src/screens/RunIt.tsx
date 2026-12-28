@@ -377,7 +377,7 @@ export function RunIt({
         <AutoSelectWorkflowPanel
           workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
           currentWorkflowId={workflowId}
-          title="Auto-select workflow or extract fields from a ticket"
+          title="Find a workflow for a ticket"
           onSelect={(matchedId, extracted) => {
             setAutoSelectNotice("");
             if (matchedId !== workflowId) {

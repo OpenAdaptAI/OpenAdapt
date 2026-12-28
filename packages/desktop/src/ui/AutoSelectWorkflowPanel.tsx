@@ -9,7 +9,7 @@ export function AutoSelectWorkflowPanel({
   workflows,
   onSelect,
   currentWorkflowId,
-  title = "Auto-select workflow from a ticket or request",
+  title = "Find a workflow for a ticket",
 }: {
   workflows: Workflow[];
   onSelect: (
@@ -55,10 +55,10 @@ export function AutoSelectWorkflowPanel({
     <Card>
       <CardHead
         title={title}
-        sub="Paste incoming ticket text to pick a matching workflow and pre-fill its inputs. Nothing runs until you confirm."
+        sub="Paste the ticket text. OpenAdapt suggests a workflow and fills in its inputs. Nothing runs until you confirm."
       />
       <Field
-        label="Incoming ticket or request"
+        label="Ticket text"
         htmlFor="auto-select-input"
       >
         <textarea
@@ -78,7 +78,7 @@ export function AutoSelectWorkflowPanel({
           disabled={busy || !text.trim()}
           onClick={() => void analyze()}
         >
-          {busy ? "Analyzing..." : "Auto-select workflow"}
+          {busy ? "Checking..." : "Find workflow"}
         </Button>
       </div>
 

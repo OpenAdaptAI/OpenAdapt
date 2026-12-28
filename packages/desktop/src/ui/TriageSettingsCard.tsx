@@ -183,8 +183,8 @@ export function TriageSettingsCard() {
   return (
     <Card>
       <CardHead
-        title="Local model and BYO API (triage)"
-        sub="Optional model for reading incoming tickets and choosing a workflow. Compiled GUI replay still runs at 0 model calls."
+        title="Ticket triage model"
+        sub="Optional. Reads tickets and suggests a workflow. Use a local model or your own API key. Saved workflows run without calling an AI model."
       />
 
       <div className="row">
@@ -315,6 +315,11 @@ export function TriageSettingsCard() {
         />
       </Field>
 
+      {!cfg.strict_local && (
+        <Callout tone="warn" title="Remote provider enabled">
+          Ticket text may be sent to your AI provider.
+        </Callout>
+      )}
       <div className="row">
         <Button
           size="sm"
@@ -341,9 +346,7 @@ export function TriageSettingsCard() {
           disabled={detecting}
           onClick={() => void detectHardware()}
         >
-          {detecting
-            ? "Detecting hardware..."
-            : "Detect hardware and recommend models"}
+          {detecting ? "Checking this PC..." : "Find a model for this PC"}
         </Button>
         {cfg.has_api_key && (
           <Button
@@ -372,13 +375,12 @@ export function TriageSettingsCard() {
           {confirmModel && (
             <Callout
               tone="warn"
-              title={`Confirm download: ${confirmModel.name} (${confirmModel.download_gb} GB)`}
+              title={`Download ${confirmModel.ollama_tag}?`}
             >
               <p>
-                This asks your local Ollama server to pull{" "}
-                <code>{confirmModel.ollama_tag}</code> ({confirmModel.download_gb}{" "}
-                GB, license: {confirmModel.license}) from the Ollama model
-                registry and then selects it for local triage.
+                Size: {confirmModel.download_gb} GB. License:{" "}
+                {confirmModel.license}. Ollama will download this model, and
+                OpenAdapt will use it for ticket triage.
               </p>
               <div className="row">
                 <Button
@@ -387,7 +389,7 @@ export function TriageSettingsCard() {
                   type="button"
                   onClick={() => void startDownload(confirmModel)}
                 >
-                  Confirm download and configure
+                  Download
                 </Button>
                 <Button
                   size="sm"

@@ -147,7 +147,7 @@ describe("TriageSettingsCard", () => {
     render(<TriageSettingsCard />);
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Detect hardware and recommend models",
+        name: "Find a model for this PC",
       }),
     );
     expect(await screen.findByText(/Muse Glimmer 1.5 \(30B\)/)).toBeTruthy();
@@ -156,16 +156,14 @@ describe("TriageSettingsCard", () => {
       screen.getByRole("button", { name: "Download and configure" }),
     );
     expect(
-      await screen.findByText(/Confirm download: Muse Glimmer 1.5/),
+      await screen.findByText(/Download muse-glimmer-1\.5:30b\?/),
     ).toBeTruthy();
     expect(engineInvoke).not.toHaveBeenCalledWith(
       CMD.START_MODEL_DOWNLOAD,
       expect.anything(),
     );
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Confirm download and configure" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
     await waitFor(() =>
       expect(engineInvoke).toHaveBeenCalledWith(CMD.START_MODEL_DOWNLOAD, {
         model_id: "muse-glimmer-1.5-30b",
