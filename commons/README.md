@@ -35,6 +35,6 @@ In a 103-case `.ods` stress audit (`62` wrong edits and `41` valid solutions, in
 
 Read the full breakdown, root causes, and limitations in [`CALC_VERIFIER_AUDIT.md`](CALC_VERIFIER_AUDIT.md).
 
-Guides: [Attribution Charter](CHARTER.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
+Guides: [Attribution Charter](CHARTER.md), [Grade the Grader GitHub Action](GRADE_THE_GRADER.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
 
 See the root [CONTRIBUTING.md](../CONTRIBUTING.md) for the 3-second local check command, track rules, and runners.
