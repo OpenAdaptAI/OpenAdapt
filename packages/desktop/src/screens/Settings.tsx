@@ -10,6 +10,7 @@ import {
   openExternal,
   updaterAvailable,
 } from "../lib/engine";
+import { recordWindowEvent } from "../lib/usage";
 import type {
   AuthStatus,
   DeploymentLane,
@@ -28,6 +29,7 @@ import {
 } from "../ui/primitives";
 import { ApproverKeyCard } from "../ui/ApproverKey";
 import { OsWarning } from "../ui/OsWarning";
+import { RecentUsageEvents } from "../ui/PrivacyNotices";
 import { CallDetectionSettingsCard } from "../ui/CallDetectionSettingsCard";
 import { ShadowModeCard } from "../ui/ShadowMode";
 import { TriageSettingsCard } from "../ui/TriageSettingsCard";
@@ -38,6 +40,25 @@ import {
 
 // Desktop releases are `openadapt-desktop-vX.Y.Z` in the monorepo (RELEASES.md).
 const RELEASES_URL = "https://github.com/OpenAdaptAI/OpenAdapt/releases";
+
+const TELEMETRY_URL = "https://openadapt.ai/telemetry";
+
+// Why the usage-stats switch can't be changed here, by the rule the engine names.
+function usageStatsLock(settings: PrivacySettings): string | null {
+  const rule = settings.usage_stats_managed_by;
+  if (!rule) return null;
+  const state = settings.usage_stats_enabled ? "on" : "off";
+  if (rule === "mdm_policy") {
+    return `Turned ${state} by your organization's policy file (policy.toml) on this computer.`;
+  }
+  if (rule.startsWith("env:")) {
+    return `Turned ${state} by the environment variable ${rule.slice(4)} on this computer.`;
+  }
+  if (rule === "pyproject.toml") {
+    return `Turned ${state} by the pyproject.toml in the folder OpenAdapt was started from.`;
+  }
+  return `Turned ${state} because OpenAdapt couldn't read this computer's settings.`;
+}
 
 interface Cfg {
   host: string;
@@ -160,6 +181,7 @@ export function Settings({
           : "You're on the latest version.",
       );
       if (update) {
+        recordWindowEvent({ event: "update_clicked" });
         await update.downloadAndInstall();
         setUpdateMsg(`Installed ${update.version}. Restart to apply.`);
       }
@@ -277,6 +299,12 @@ export function Settings({
             computer can still copy its files.
           </Callout>
         )}
+        {cfg.deployment_lane === "byoc" && (
+          <p className="hint">
+            Anonymous usage stats are separate. For strict zero egress, set
+            OPENADAPT_TELEMETRY=0 or have IT turn them off in policy.toml.
+          </p>
+        )}
       </Card>
 
       <GroundingModelCard
@@ -324,13 +352,13 @@ export function Settings({
       <Card>
         <CardHead
           title="Usage stats"
-          sub="Anonymous counts of which features are used and whether they work. No screen content, keystrokes, file paths, or task text."
+          sub="Anonymous counts of which features are used and whether they work. Never recordings, screenshots, keystrokes, window titles, file paths, or task text."
         />
         <label className="check-row">
           <input
             type="checkbox"
-            checked={privacy?.usage_stats === "share"}
-            disabled={!privacy || privacy.usage_stats_managed_by_env}
+            checked={privacy?.usage_stats_enabled ?? false}
+            disabled={!privacy || privacy.usage_stats_managed_by !== null}
             onChange={(event) =>
               void savePrivacy(CMD.SET_USAGE_STATS, { share: event.target.checked })
             }
@@ -338,12 +366,17 @@ export function Settings({
           <span>
             Share anonymous usage stats
             <span className="hint" style={{ display: "block" }}>
-              {privacy?.usage_stats_managed_by_env
-                ? "Set on this computer by DO_NOT_TRACK, OPENADAPT_TELEMETRY=0, or OPENADAPT_TELEMETRY_ENABLED."
-                : "Each event carries a random install id, the app version, and the operating system. Nothing is sent while this is off."}
+              {(privacy && usageStatsLock(privacy)) ??
+                "Each event carries a random install ID, the app version, and the operating system. Turning this off deletes the ID and the recent events, and nothing is sent while it's off."}
             </span>
           </span>
         </label>
+        <RecentUsageEvents label="Inspect recent events (last 10)" />
+        <div className="row">
+          <Button variant="ghost" size="sm" onClick={() => void openExternal(TELEMETRY_URL)}>
+            What usage stats include
+          </Button>
+        </div>
         {privacyError && (
           <Callout tone="warn" title="That setting didn't change">
             {privacyError}
@@ -401,7 +434,14 @@ export function Settings({
                   : `You have ${release.current_version}.`}
             </span>
             {release.available ? (
-              <Button variant="primary" size="sm" onClick={() => void openExternal(release.url)}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  recordWindowEvent({ event: "update_clicked" });
+                  void openExternal(release.url);
+                }}
+              >
                 Download {release.latest_version}
               </Button>
             ) : (
