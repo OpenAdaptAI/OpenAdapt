@@ -25,6 +25,7 @@ import type {
 } from "../lib/types";
 import { AutoSelectWorkflowPanel } from "../ui/AutoSelectWorkflowPanel";
 import { ExecutionTargetForm, TARGETS } from "../ui/ExecutionTargetForm";
+import { TicketWorkbenchPanel } from "../ui/TicketWorkbenchPanel";
 import { Button, Callout, Field, SegControl } from "../ui/primitives";
 import {
   Icon,
@@ -374,6 +375,7 @@ export function RunIt({
       )}
 
       <section className="run-panel" aria-labelledby={`${idPrefix}-items`}>
+        <TicketWorkbenchPanel />
         <AutoSelectWorkflowPanel
           workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
           currentWorkflowId={workflowId}

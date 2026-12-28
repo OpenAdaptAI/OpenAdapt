@@ -8,9 +8,11 @@ export interface CallDetectionConfigState {
   graph_presence_enabled: boolean;
   graph_token_env: string;
   graph_token_present?: boolean;
+  graph_token_source?: string;
   zoom_presence_enabled: boolean;
   zoom_token_env: string;
   zoom_token_present?: boolean;
+  zoom_token_source?: string;
   visual_call_controls: boolean;
   pause_on_stale_required: boolean;
   clear_hold_s: number;
@@ -43,6 +45,8 @@ const DEFAULT_CFG: CallDetectionConfigState = {
 
 export function CallDetectionSettingsCard() {
   const [cfg, setCfg] = useState<CallDetectionConfigState>(DEFAULT_CFG);
+  const [graphTokenInput, setGraphTokenInput] = useState("");
+  const [zoomTokenInput, setZoomTokenInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<CallTestResult | null>(null);
@@ -82,6 +86,52 @@ export function CallDetectionSettingsCard() {
       setMessage("Saved call-detection settings.");
     } catch (err) {
       setError(`Could not save call-detection settings: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveVaultToken(provider: "graph" | "zoom", token: string) {
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await engineInvoke<
+        CallDetectionConfigState & { ok: boolean; error?: string }
+      >(CMD.SET_PRESENCE_TOKEN, { provider, token });
+      if (!res.ok) {
+        setError(res.error || "Could not store token in local vault.");
+        return;
+      }
+      setCfg(res);
+      if (provider === "graph") setGraphTokenInput("");
+      if (provider === "zoom") setZoomTokenInput("");
+      setMessage(
+        `Saved ${provider === "graph" ? "Microsoft Graph" : "Zoom"} token in local 0600 vault.`,
+      );
+    } catch (err) {
+      setError(`Could not store token: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function clearVaultToken(provider: "graph" | "zoom") {
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await engineInvoke<
+        CallDetectionConfigState & { ok: boolean; error?: string }
+      >(CMD.CLEAR_PRESENCE_TOKEN, { provider });
+      if (res.ok) {
+        setCfg(res);
+        setMessage(
+          `Cleared ${provider === "graph" ? "Microsoft Graph" : "Zoom"} token from local vault.`,
+        );
+      }
+    } catch (err) {
+      setError(`Could not clear token: ${String(err)}`);
     } finally {
       setSaving(false);
     }
@@ -139,21 +189,61 @@ export function CallDetectionSettingsCard() {
           </span>
         </label>
         {cfg.graph_presence_enabled && (
-          <Field
-            label="Microsoft Graph token environment variable"
-            hint="Enter the environment variable name on this PC, not the token value."
-            htmlFor="call-graph-env"
-          >
-            <input
-              id="call-graph-env"
-              className="input"
-              value={cfg.graph_token_env}
-              onChange={(e) =>
-                setCfg({ ...cfg, graph_token_env: e.target.value })
+          <div className="field">
+            <Field
+              label="Microsoft Graph token (local vault)"
+              hint={
+                cfg.graph_token_present
+                  ? `Connected via ${cfg.graph_token_source === "in_app" ? "local 0600 vault" : `env ${cfg.graph_token_env}`}.`
+                  : "Paste a Graph Presence.Read token here to store locally (0600), or use an environment variable below."
               }
-              spellCheck={false}
-            />
-          </Field>
+              htmlFor="call-graph-vault"
+            >
+              <div className="row" style={{ gap: 6 }}>
+                <input
+                  id="call-graph-vault"
+                  type="password"
+                  className="input"
+                  value={graphTokenInput}
+                  onChange={(e) => setGraphTokenInput(e.target.value)}
+                  placeholder="Optional in-app Graph token"
+                  autoComplete="off"
+                />
+                <Button
+                  size="sm"
+                  disabled={saving || graphTokenInput.trim().length < 8}
+                  onClick={() => saveVaultToken("graph", graphTokenInput)}
+                >
+                  Save token
+                </Button>
+                {cfg.graph_token_source === "in_app" && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={saving}
+                    onClick={() => clearVaultToken("graph")}
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+            </Field>
+            <Field
+              label="Or environment variable name"
+              hint="Enter the environment variable name on this PC, not the token value."
+              htmlFor="call-graph-env"
+            >
+              <input
+                id="call-graph-env"
+                className="input"
+                value={cfg.graph_token_env}
+                onChange={(e) =>
+                  setCfg({ ...cfg, graph_token_env: e.target.value })
+                }
+                spellCheck={false}
+              />
+            </Field>
+          </div>
         )}
         <label className="check" htmlFor="call-zoom-presence">
           <input
@@ -167,21 +257,61 @@ export function CallDetectionSettingsCard() {
           <span>Zoom presence status (catches Zoom meetings and phone calls)</span>
         </label>
         {cfg.zoom_presence_enabled && (
-          <Field
-            label="Zoom token environment variable"
-            hint="Enter the environment variable name on this PC, not the token value."
-            htmlFor="call-zoom-env"
-          >
-            <input
-              id="call-zoom-env"
-              className="input"
-              value={cfg.zoom_token_env}
-              onChange={(e) =>
-                setCfg({ ...cfg, zoom_token_env: e.target.value })
+          <div className="field">
+            <Field
+              label="Zoom token (local vault)"
+              hint={
+                cfg.zoom_token_present
+                  ? `Connected via ${cfg.zoom_token_source === "in_app" ? "local 0600 vault" : `env ${cfg.zoom_token_env}`}.`
+                  : "Paste a Zoom presence token here to store locally (0600), or use an environment variable below."
               }
-              spellCheck={false}
-            />
-          </Field>
+              htmlFor="call-zoom-vault"
+            >
+              <div className="row" style={{ gap: 6 }}>
+                <input
+                  id="call-zoom-vault"
+                  type="password"
+                  className="input"
+                  value={zoomTokenInput}
+                  onChange={(e) => setZoomTokenInput(e.target.value)}
+                  placeholder="Optional in-app Zoom token"
+                  autoComplete="off"
+                />
+                <Button
+                  size="sm"
+                  disabled={saving || zoomTokenInput.trim().length < 8}
+                  onClick={() => saveVaultToken("zoom", zoomTokenInput)}
+                >
+                  Save token
+                </Button>
+                {cfg.zoom_token_source === "in_app" && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={saving}
+                    onClick={() => clearVaultToken("zoom")}
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+            </Field>
+            <Field
+              label="Or environment variable name"
+              hint="Enter the environment variable name on this PC, not the token value."
+              htmlFor="call-zoom-env"
+            >
+              <input
+                id="call-zoom-env"
+                className="input"
+                value={cfg.zoom_token_env}
+                onChange={(e) =>
+                  setCfg({ ...cfg, zoom_token_env: e.target.value })
+                }
+                spellCheck={false}
+              />
+            </Field>
+          </div>
         )}
         <label className="check" htmlFor="call-visual-controls">
           <input
