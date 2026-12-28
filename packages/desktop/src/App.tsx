@@ -6,6 +6,7 @@
 // engine capability is removed; it is one click deeper.
 import { useCallback, useEffect, useRef, useState } from "react";
 import brandMark from "../src-tauri/icons/brand/openadapt-mark.svg";
+import { I18nProvider, useT } from "./i18n/context";
 import {
   CMD,
   EVT,
@@ -109,12 +110,12 @@ type PairingState =
 
 const NAV: {
   route: "tasks" | "needs" | "results";
-  label: string;
+  labelKey: string;
   shortcut: string;
 }[] = [
-  { route: "tasks", label: "Workflows", shortcut: "⌘1" },
-  { route: "needs", label: "Needs you", shortcut: "⌘2" },
-  { route: "results", label: "Results", shortcut: "⌘3" },
+  { route: "tasks", labelKey: "app.nav.workflows", shortcut: "⌘1" },
+  { route: "needs", labelKey: "app.nav.needs_you", shortcut: "⌘2" },
+  { route: "results", labelKey: "app.nav.results", shortcut: "⌘3" },
 ];
 
 function NavIcon({ route }: { route: "tasks" | "needs" | "results" }) {
@@ -160,43 +161,8 @@ function BrandMark() {
   return <img className="brand-mark" src={brandMark} alt="" />;
 }
 
-function routeBreadcrumb(route: Route): string {
-  switch (route.name) {
-    case "tasks":
-      return "Workflows";
-    case "needs":
-      return "Needs you";
-    case "stops":
-      return "Needs you / Review stops";
-    case "results":
-      return "Results";
-    case "sample":
-      return "Sample run";
-    case "check":
-      return "Check workflow";
-    case "run":
-      return "Run workflow";
-    case "advanced":
-      return "Advanced";
-    case "setup":
-      return "Setup & permissions";
-    case "library":
-      return "All versions";
-    case "record":
-      return "Record & compile";
-    case "qualify":
-      return "Qualification";
-    case "watch":
-      return "Run inspection";
-    case "teach":
-      return "Teach a fix";
-    case "runner":
-      return "Local runner";
-    case "portal":
-      return "Phone portal";
-    case "settings":
-      return "Settings";
-  }
+function routeBreadcrumbKey(route: Route): string {
+  return `app.crumb.${route.name}`;
 }
 
 /** Screens that belong under one of the three tabs, for the active marker. */
@@ -264,6 +230,7 @@ export function routeForFirstWorkflow(
 }
 
 function DesktopBrand({ onOpen }: { onOpen?: () => void }) {
+  const { t } = useT();
   const content = (
     <>
       <BrandMark />
@@ -279,7 +246,7 @@ function DesktopBrand({ onOpen }: { onOpen?: () => void }) {
   }
   return (
     <button
-      aria-label="Open OpenAdapt Desktop workflows"
+      aria-label={t("app.brand_open_aria")}
       className="product-brand"
       onClick={onOpen}
       type="button"
@@ -293,15 +260,16 @@ function DesktopBrand({ onOpen }: { onOpen?: () => void }) {
 // engine that didn't answer is not an empty library, so Desktop must not send
 // someone with tasks back to first run, or claim anything about their setup.
 function EngineOffline({ onRetry, busy }: { onRetry: () => void; busy: boolean }) {
+  const { t } = useT();
   return (
     <div className="content simple">
       <PageHead
-        title="Waiting for the local engine"
-        sub="Desktop can't reach the OpenAdapt engine on this computer, so it can't show your workflows yet. It tries again when the engine starts. If this doesn't clear, quit and reopen OpenAdapt."
+        title={t("app.engine_offline.title")}
+        sub={t("app.engine_offline.sub")}
       />
       <div className="row">
         <Button variant="primary" disabled={busy} onClick={onRetry}>
-          {busy ? "Trying…" : "Try again"}
+          {busy ? t("common.trying") : t("common.try_again")}
         </Button>
       </div>
     </div>
@@ -329,6 +297,15 @@ type AtRestStatus = {
 };
 
 export default function App() {
+  return (
+    <I18nProvider>
+      <AppShell />
+    </I18nProvider>
+  );
+}
+
+function AppShell() {
+  const { t, tp } = useT();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [checkedAuth, setCheckedAuth] = useState(false);
   // null while the engine hasn't answered whether any task exists yet.
@@ -402,9 +379,7 @@ export default function App() {
       if ("state" in result) setFirstWorkflowState(result.state ?? null);
       return true;
     }
-    setFirstWorkflowStageError(
-      "Desktop couldn't save your place in setup. Check the local engine, then try again.",
-    );
+    setFirstWorkflowStageError(t("app.setup.save_error"));
     return false;
   }
 
@@ -646,17 +621,14 @@ export default function App() {
       role={pairing.status === "error" ? "alert" : "status"}
     >
       <span>
-        {pairing.status === "connecting" &&
-          "Connecting this computer to your OpenAdapt Cloud workspace…"}
-        {pairing.status === "connected" &&
-          "Connected securely. The access credential is saved in this computer’s protected password storage."}
-        {pairing.status === "error" &&
-          (pairing.error || "The secure connection could not be completed.")}
+        {pairing.status === "connecting" && t("app.pairing.connecting")}
+        {pairing.status === "connected" && t("app.pairing.connected")}
+        {pairing.status === "error" && (pairing.error || t("app.pairing.error"))}
       </span>
       {pairing.status !== "connecting" && (
         <button
           type="button"
-          aria-label="Dismiss connection notice"
+          aria-label={t("app.pairing.dismiss_aria")}
           onClick={() => setPairing(null)}
         >
           ×
@@ -670,11 +642,11 @@ export default function App() {
     atRest && atRest.unencrypted_writes > 0 ? (
       <div className="pairing-notice" role="status">
         <span>
-          {`OpenAdapt stored ${atRest.unencrypted_writes === 1 ? "1 recording or run record" : `${atRest.unencrypted_writes} recordings or run records`} on this computer without encryption. Keep full-disk encryption on. The list is in ${atRest.ledger}.`}
+          {tp("app.at_rest.notice", atRest.unencrypted_writes, { ledger: atRest.ledger })}
         </span>
         <button
           type="button"
-          aria-label="Dismiss unencrypted data notice"
+          aria-label={t("app.at_rest.dismiss_aria")}
           onClick={() => setAtRest(null)}
         >
           ×
@@ -693,17 +665,25 @@ export default function App() {
       >
         <span>
           {authoring.status === "error"
-            ? authoring.error || "The authoring bind could not be completed."
+            ? authoring.error || t("app.authoring.error")
             : authoring.status === "bound"
               ? authoring.coach_only
-                ? `This job is coach-only on this window. ${authoring.client_display || "Your assistant"} can suggest; you click.`
+                ? t("app.authoring.coach_only", {
+                    client: authoring.client_display || t("app.authoring.default_client_cap"),
+                  })
                 : authoring.allowed
-                  ? "Pin the browser URL or use this window. OpenAdapt doesn't send window titles to your assistant."
-                  : `This computer is bound. Pin the window, then Allow ${authoring.client_display || "your assistant"} to drive this job.`
+                  ? t("app.authoring.allowed")
+                  : t("app.authoring.bound", {
+                      client: authoring.client_display || t("app.authoring.default_client"),
+                    })
               : authoring.prompt ||
                 (authoring.status === "replace_allow"
-                  ? `A different ${authoring.client_display || "assistant"} account is asking. Allow it to replace the current one?`
-                  : `Allow ${authoring.client_display || "your assistant"} to drive this job`)}
+                  ? t("app.authoring.replace_prompt", {
+                      client: authoring.client_display || t("app.authoring.default_client_short"),
+                    })
+                  : t("app.authoring.allow_prompt", {
+                      client: authoring.client_display || t("app.authoring.default_client"),
+                    }))}
         </span>
         {(authoring.status === "pending_allow" ||
           authoring.status === "replace_allow") && (
@@ -724,7 +704,7 @@ export default function App() {
                 );
               }}
             >
-              Allow
+              {t("common.allow")}
             </button>
             <button
               type="button"
@@ -738,14 +718,14 @@ export default function App() {
                 );
               }}
             >
-              Not now
+              {t("common.not_now")}
             </button>
           </span>
         )}
         {authoring.status === "bound" && (
           <span className="allow-actions">
             <input
-              aria-label="Playwright URL"
+              aria-label={t("app.authoring.url_aria")}
               onChange={(event) => setAuthoringUrl(event.target.value)}
               placeholder="https://"
               type="url"
@@ -777,7 +757,7 @@ export default function App() {
                 );
               }}
             >
-              Pin browser
+              {t("app.authoring.pin_browser")}
             </button>
             <button
               type="button"
@@ -805,14 +785,14 @@ export default function App() {
                 );
               }}
             >
-              Use this window
+              {t("app.authoring.use_this_window")}
             </button>
           </span>
         )}
         {authoring.status === "error" && (
           <button
             type="button"
-            aria-label="Dismiss authoring notice"
+            aria-label={t("app.authoring.dismiss_aria")}
             onClick={() => setAuthoring(null)}
           >
             ×
@@ -825,7 +805,7 @@ export default function App() {
       <span>{firstWorkflowStageError}</span>
       <button
         type="button"
-        aria-label="Dismiss setup notice"
+        aria-label={t("app.setup.dismiss_aria")}
         onClick={() => setFirstWorkflowStageError("")}
       >
         ×
@@ -888,9 +868,7 @@ export default function App() {
       // An uncertain run keeps its lock: check its target first.
       const resumed = routeForFirstWorkflow(current);
       if (resumed) setRoute(resumed);
-      setFirstWorkflowStageError(
-        "Check the target of your last run before you record another workflow.",
-      );
+      setFirstWorkflowStageError(t("app.setup.check_last_run"));
       return;
     }
     if (!(await saveFirstWorkflowStage("record"))) return;
@@ -949,7 +927,7 @@ export default function App() {
         {atRestNotice}
         {firstWorkflowStageNotice}
         <DesktopEntryShell>
-          <div className="center-stage"><span className="page-sub">Loading…</span></div>
+          <div className="center-stage"><span className="page-sub">{t("common.loading")}</span></div>
         </DesktopEntryShell>
       </>
     );
@@ -1013,15 +991,15 @@ export default function App() {
   }
 
   const navigationLockTitle = recording
-    ? "Stop and save this recording before you leave."
+    ? t("app.lock.recording")
     : workflowCompiling
-      ? "Keep this screen open while OpenAdapt builds the workflow from your recording."
+      ? t("app.lock.compiling")
       : firstWorkflowRunning
-        ? "Keep the run open until it stops."
+        ? t("app.lock.running")
         : firstRunPersistencePending
-          ? "Save this first run before you leave the result."
+          ? t("app.lock.persistence")
           : screenBusy
-            ? "Keep this screen open until OpenAdapt finishes."
+            ? t("app.lock.busy")
             : undefined;
   const activeTab = tabFor(route);
   const cloudConnected = Boolean(auth?.authenticated);
@@ -1033,7 +1011,7 @@ export default function App() {
         : sync?.state === "paused"
           ? "warn"
           : "off";
-  const syncLabel = sync?.state === "local" ? "Local only" : sync?.state;
+  const syncLabel = sync?.state === "local" ? t("app.status.local_only") : sync?.state;
 
   return (
     <>
@@ -1056,7 +1034,7 @@ export default function App() {
               />
             </div>
 
-            <nav className="desktop-nav" aria-label="Desktop navigation">
+            <nav className="desktop-nav" aria-label={t("app.nav.aria")}>
               {NAV.map((n) => (
                 <button
                   aria-current={activeTab === n.route ? "page" : undefined}
@@ -1071,7 +1049,7 @@ export default function App() {
                   <span className="nav-icon">
                     <NavIcon route={n.route} />
                   </span>
-                  <span className="nav-label">{n.label}</span>
+                  <span className="nav-label">{t(n.labelKey)}</span>
                   {n.route === "needs" && breaks > 0 ? (
                     <Pill tone="warn">{breaks}</Pill>
                   ) : null}
@@ -1082,17 +1060,17 @@ export default function App() {
             <div className="desktop-shell-spacer" />
 
             <div className="sidebar-footer">
-              <div className="desktop-status" aria-label="Desktop status">
+              <div className="desktop-status" aria-label={t("app.status.aria")}>
                 {!engineUp && (
-                  <span title="The local OpenAdapt engine isn't running">
+                  <span title={t("app.status.engine_stopped_title")}>
                     <StatusDot tone="off" />
-                    <strong>Engine stopped</strong>
+                    <strong>{t("app.status.engine_stopped")}</strong>
                   </span>
                 )}
                 {recording ? (
-                  <span className="recording" title="OpenAdapt is recording your workflow">
+                  <span className="recording" title={t("app.status.recording_title")}>
                     <StatusDot tone="warn" />
-                    <strong>Recording</strong>
+                    <strong>{t("app.status.recording")}</strong>
                   </span>
                 ) : null}
                 <ShadowModeIndicator
@@ -1100,7 +1078,7 @@ export default function App() {
                   onTogglePause={() => void toggleShadowPause()}
                 />
                 {cloudConnected && sync && sync.state !== "synced" && (
-                  <span title={`Cloud: ${syncLabel}`}>
+                  <span title={t("app.status.cloud_title", { state: syncLabel ?? "" })}>
                     <StatusDot tone={syncTone} />
                     <strong>{syncLabel}</strong>
                     {sync.queued ? <small>{sync.queued}</small> : null}
@@ -1113,13 +1091,13 @@ export default function App() {
                 title={navigationLockTitle}
                 items={[
                   {
-                    label: "Settings",
-                    sub: "Account, privacy, updates",
+                    label: t("app.gear.settings"),
+                    sub: t("app.gear.settings_sub"),
                     onSelect: () => setRoute({ name: "settings" }),
                   },
                   {
-                    label: "Advanced",
-                    sub: "Exact checks, every version, runner, phone",
+                    label: t("app.gear.advanced"),
+                    sub: t("app.gear.advanced_sub"),
                     onSelect: () => setRoute({ name: "advanced" }),
                   },
                 ]}
@@ -1131,7 +1109,7 @@ export default function App() {
         <div className="desktop-workspace">
           <div className="workspace-topbar">
             <div className="workspace-crumb">
-              <span className="workspace-crumb-current">{routeBreadcrumb(route)}</span>
+              <span className="workspace-crumb-current">{t(routeBreadcrumbKey(route))}</span>
             </div>
           </div>
 
@@ -1194,7 +1172,7 @@ export default function App() {
         )}
         {route.name === "check" && route.firstWorkflow && (
           <div className="content simple">
-            <p className="simple-sub">Opening Check it…</p>
+            <p className="simple-sub">{t("app.opening_check")}</p>
           </div>
         )}
         {route.name === "run" && (

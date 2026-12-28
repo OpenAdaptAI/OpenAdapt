@@ -1,6 +1,7 @@
 // Advanced: every expert tool, one click behind the gear. Nothing here was
 // removed from the engine; the operator screens use the same commands.
 import { useEffect, useId, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineTry } from "../lib/engine";
 import { groupTasks } from "../lib/tasks";
 import type { Workflow } from "../lib/types";
@@ -22,6 +23,7 @@ export function Advanced({
   onPhone: () => void;
   onSetup: () => void;
 }) {
+  const { t } = useT();
   const id = useId();
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [chosen, setChosen] = useState("");
@@ -35,55 +37,51 @@ export function Advanced({
 
   const tools = [
     {
-      title: "All workflow versions",
-      body: "Every version of every workflow with replay, governed run, run detail, and teach controls.",
+      title: t("advanced.tool.library.title"),
+      body: t("advanced.tool.library.body"),
       action: onLibrary,
-      label: "Open all versions",
+      label: t("advanced.tool.library.label"),
     },
     {
-      title: "Record with all options",
-      body: "Every app type and target field, the recording review, privacy scrubbing, and the presentation export.",
+      title: t("advanced.tool.record.title"),
+      body: t("advanced.tool.record.body"),
       action: onRecord,
-      label: "Open recording",
+      label: t("advanced.tool.record.label"),
     },
     {
-      title: "Runner",
-      body: "Let OpenAdapt Cloud send approved runs to this computer. Needs a Cloud sign-in.",
+      title: t("advanced.tool.runner.title"),
+      body: t("advanced.tool.runner.body"),
       action: onRunner,
-      label: "Open runner",
+      label: t("advanced.tool.runner.label"),
     },
     {
-      title: "Phone",
-      body: "Pair a phone and answer stopped runs from it, including ingress settings for IT.",
+      title: t("advanced.tool.phone.title"),
+      body: t("advanced.tool.phone.body"),
       action: onPhone,
-      label: "Open phone pairing",
+      label: t("advanced.tool.phone.label"),
     },
     {
-      title: "Recording setup",
-      body: "Operating-system permissions and the local video engine for desktop-app recordings.",
+      title: t("advanced.tool.setup.title"),
+      body: t("advanced.tool.setup.body"),
       action: onSetup,
-      label: "Open setup",
+      label: t("advanced.tool.setup.label"),
     },
   ];
 
   return (
     <div className="content simple">
       <PageHead
-        title="Advanced"
-        sub="For automation engineers and IT. These tools work on the same workflows as the main screens."
+        title={t("advanced.title")}
+        sub={t("advanced.sub")}
       />
       <section className="advanced-tool">
         <div>
-          <h2>Exact checks</h2>
-          <p>
-            The full readiness test for one workflow: the program map, each step's
-            risk, right-record and record-check settings, test cases, approval,
-            locking, export, and deploy.
-          </p>
+          <h2>{t("advanced.exact_checks.title")}</h2>
+          <p>{t("advanced.exact_checks.body")}</p>
         </div>
         {tasks.length > 0 ? (
           <div className="advanced-picker">
-            <Field label="Workflow" htmlFor={`${id}-task`}>
+            <Field label={t("advanced.exact_checks.workflow")} htmlFor={`${id}-task`}>
               <select
                 id={`${id}-task`}
                 className="input"
@@ -98,11 +96,11 @@ export function Advanced({
               </select>
             </Field>
             <Button disabled={!selected} onClick={() => onExactChecks(selected)}>
-              Open exact checks
+              {t("advanced.exact_checks.open")}
             </Button>
           </div>
         ) : (
-          <p className="simple-sub">Record a workflow first.</p>
+          <p className="simple-sub">{t("advanced.exact_checks.record_first")}</p>
         )}
       </section>
       {tools.map((tool) => (

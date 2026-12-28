@@ -54,7 +54,13 @@ export type CapabilityState =
 export interface SurfaceCapability {
   state: CapabilityState;
   detail: string;
+  detail_key?: string | null;
+  detail_params?: Record<string, string | number | boolean | null> | null;
+  reason_key?: string | null;
+  reason_params?: Record<string, string | number | boolean | null> | null;
   remediation: string | null;
+  remediation_key?: string | null;
+  remediation_params?: Record<string, string | number | boolean | null> | null;
   driver: { name: string; version: string | null } | null;
 }
 

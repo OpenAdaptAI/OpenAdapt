@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useT } from "../i18n/context";
 import type {
   JudgmentFactFieldV1,
   JudgmentCaseCaptureContextV1,
@@ -52,6 +53,7 @@ export function JudgmentCaseCapture({
   context: JudgmentCaseCaptureContextV1;
   onCapture: (caseItems: JudgmentCaseV1[]) => Promise<void>;
 }) {
+  const { t, tp } = useT();
   const [source, setSource] = useState<JudgmentSource>("demonstration");
   const [sourceRefSha256, setSourceRefSha256] = useState("");
   const [facts, setFacts] = useState<Record<string, FactValue>>(() => initialFacts(context));
@@ -89,10 +91,10 @@ export function JudgmentCaseCapture({
 
   function validateReference(reference: LocalEvidenceRefV1, label: string): string | null {
     if (!reference.relative_path.trim() || !reference.sha256.trim() || !reference.kind.trim()) {
-      return `${label} needs a local path, SHA-256, and kind.`;
+      return t("ui.judgment.err_ref_fields", { label });
     }
     if (!/^[a-f0-9]{64}$/i.test(reference.sha256.trim())) {
-      return `${label} SHA-256 must contain 64 hexadecimal characters.`;
+      return t("ui.judgment.err_ref_sha", { label });
     }
     return null;
   }
@@ -101,43 +103,43 @@ export function JudgmentCaseCapture({
     setError("");
     const pairedRule = disposition === "automatic_rule" && addContrast;
     if (!/^[a-f0-9]{64}$/i.test(sourceRefSha256.trim())) {
-      setError("The local source reference needs a SHA-256 digest.");
+      setError(t("ui.judgment.err_source_sha"));
       return;
     }
     if (!reviewerRole || !context.authorized_roles.includes(reviewerRole)) {
-      setError("Select a reviewer role that the qualified decision permits.");
+      setError(t("ui.judgment.err_reviewer_role"));
       return;
     }
     if (!/^[a-f0-9]{64}$/i.test(reviewerPrincipalRef.trim())) {
-      setError("The local reviewer reference needs a SHA-256 digest.");
+      setError(t("ui.judgment.err_reviewer_sha"));
       return;
     }
     if (disposition === "automatic_rule" && (!optionId || !reviewedRuleId.trim())) {
-      setError("A rule candidate needs a reviewed rule id and a qualified branch.");
+      setError(t("ui.judgment.err_rule_fields"));
       return;
     }
     if (!evidence.length) {
-      setError("Add at least one local evidence reference for this reviewed case.");
+      setError(t("ui.judgment.err_no_evidence"));
       return;
     }
     for (const [index, reference] of evidence.entries()) {
-      const invalid = validateReference(reference, `Evidence reference ${index + 1}`);
+      const invalid = validateReference(reference, t("ui.judgment.evidence_ref_n", { n: index + 1 }));
       if (invalid) return setError(invalid);
     }
     if (note) {
-      const invalid = validateReference(note, "The local review note");
+      const invalid = validateReference(note, t("ui.judgment.local_review_note"));
       if (invalid) return setError(invalid);
     }
     if (missingContrast.length) {
-      setError("A contrast case must refer to a saved local case.");
+      setError(t("ui.judgment.err_contrast_saved"));
       return;
     }
     if (pairedRule && factFingerprint(facts) === factFingerprint(contrastFacts)) {
-      setError("A contrasting case must change at least one reviewed fact.");
+      setError(t("ui.judgment.err_contrast_same"));
       return;
     }
     if (pairedRule && !contrastOptionId) {
-      setError("Select the qualified branch for the contrasting case.");
+      setError(t("ui.judgment.err_contrast_branch"));
       return;
     }
     setBusy(true);
@@ -201,64 +203,62 @@ export function JudgmentCaseCapture({
   return (
     <Card id="qualification-judgment-cases-section">
       <CardHead
-        title="Capture reviewed examples before you automate a choice"
-        sub="Use this optional path when the choice depends on institutional policy, precedence, or local context."
+        title={t("ui.judgment.title")}
+        sub={t("ui.judgment.sub")}
       />
-      <Callout tone="info" title="An example is not a new policy.">
-        A saved case can support a reviewed rule candidate. It cannot change a production
-        branch. A qualified reviewer must approve the exact rule after coverage and fault
-        checks pass. Otherwise, Flow keeps the human decision node.
+      <Callout tone="info" title={t("ui.judgment.callout_title")}>
+        {t("ui.judgment.callout_body")}
       </Callout>
 
       <div className="grid grid-2" style={{ marginTop: "var(--space-4)" }}>
         <div className="field">
-          <label>Case source</label>
+          <label>{t("ui.judgment.case_source")}</label>
           <SegControl
             value={source}
             onChange={setSource}
             options={[
-              { value: "demonstration", label: "demonstration" },
-              { value: "counterfactual", label: "counterfactual" },
-              { value: "policy_review", label: "policy review" },
-              { value: "fault", label: "fault" },
+              { value: "demonstration", label: t("ui.judgment.src.demonstration") },
+              { value: "counterfactual", label: t("ui.judgment.src.counterfactual") },
+              { value: "policy_review", label: t("ui.judgment.src.policy_review") },
+              { value: "fault", label: t("ui.judgment.src.fault") },
             ]}
           />
         </div>
         <div className="field">
-          <label htmlFor="judgment-reviewer-role">Reviewer role</label>
+          <label htmlFor="judgment-reviewer-role">{t("ui.judgment.reviewer_role")}</label>
           <select
             id="judgment-reviewer-role"
             className="input"
             value={reviewerRole}
             onChange={(event) => setReviewerRole(event.target.value)}
           >
-            <option value="">Select an authorized role</option>
+            <option value="">{t("ui.judgment.select_role")}</option>
             {context.authorized_roles.map((role) => <option key={role} value={role}>{role}</option>)}
           </select>
         </div>
         <div className="field">
-          <label htmlFor="judgment-reviewer-digest">Local reviewer reference SHA-256</label>
+          <label htmlFor="judgment-reviewer-digest">{t("ui.judgment.reviewer_digest")}</label>
           <input
             id="judgment-reviewer-digest"
             className="input mono"
             value={reviewerPrincipalRef}
             onChange={(event) => setReviewerPrincipalRef(event.target.value)}
-            placeholder="Digest of the authenticated local reviewer reference"
+            placeholder={t("ui.judgment.reviewer_digest_ph")}
           />
         </div>
         <div className="field">
-          <label htmlFor="judgment-source-digest">Local source SHA-256</label>
+          <label htmlFor="judgment-source-digest">{t("ui.judgment.source_digest")}</label>
           <input
             id="judgment-source-digest"
             className="input mono"
             value={sourceRefSha256}
             onChange={(event) => setSourceRefSha256(event.target.value)}
-            placeholder="Digest of the local demo, shadow run, or counterfactual source"
+            placeholder={t("ui.judgment.source_digest_ph")}
           />
-          <span className="page-sub">Flow records only this digest, not the source.</span>
+          <span className="page-sub">{t("ui.judgment.source_digest_hint")}</span>
         </div>
         <div className="field">
-          <label htmlFor="judgment-option">Qualified branch for a rule candidate</label>
+          <label htmlFor="judgment-option">{t("ui.judgment.branch_label")}</label>
           <select
             id="judgment-option"
             className="input"
@@ -266,7 +266,7 @@ export function JudgmentCaseCapture({
             onChange={(event) => setOptionId(event.target.value)}
             disabled={disposition !== "automatic_rule"}
           >
-            <option value="">Select a qualified branch</option>
+            <option value="">{t("ui.judgment.select_branch")}</option>
             {context.options.map((option) => (
               <option key={option.id} value={option.id}>
                 {option.label}
@@ -277,7 +277,7 @@ export function JudgmentCaseCapture({
       </div>
 
       <details open>
-        <summary>Reviewed typed facts</summary>
+        <summary>{t("ui.judgment.facts_summary")}</summary>
         <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
           {Object.entries(context.fact_schema.fields).map(([name, field]) => (
             <div className="field" key={name}>
@@ -291,8 +291,8 @@ export function JudgmentCaseCapture({
                     setFacts((current) => ({ ...current, [name]: event.target.value === "true" }))
                   }
                 >
-                  <option value="false">No</option>
-                  <option value="true">Yes</option>
+                  <option value="false">{t("ui.judgment.no")}</option>
+                  <option value="true">{t("ui.judgment.yes")}</option>
                 </select>
               ) : field.type === "enum" ? (
                 <select
@@ -301,7 +301,7 @@ export function JudgmentCaseCapture({
                   value={String(facts[name])}
                   onChange={(event) => setFacts((current) => ({ ...current, [name]: event.target.value }))}
                 >
-                  <option value="">Select a value</option>
+                  <option value="">{t("ui.judgment.select_value")}</option>
                   {(field.allowed_values || []).map((value) => (
                     <option key={value} value={value}>{value}</option>
                   ))}
@@ -329,37 +329,34 @@ export function JudgmentCaseCapture({
       </details>
 
       <details>
-        <summary>Local evidence and optional review note</summary>
-        <p className="page-sub">
-          Store raw screenshots, record values, and free text on this device. This form only
-          sends local content references to Flow. It does not send the content to Cloud.
-        </p>
+        <summary>{t("ui.judgment.evidence_summary")}</summary>
+        <p className="page-sub">{t("ui.judgment.evidence_hint")}</p>
         {evidence.map((reference, index) => (
           <EvidenceReference
             key={`evidence-${index}`}
-            label={`Evidence reference ${index + 1}`}
+            label={t("ui.judgment.evidence_ref_n", { n: index + 1 })}
             value={reference}
             onChange={(next) => setEvidence((current) => current.map((item, itemIndex) => itemIndex === index ? next : item))}
             onRemove={() => setEvidence((current) => current.filter((_, itemIndex) => itemIndex !== index))}
           />
         ))}
-        <Button onClick={() => setEvidence((current) => [...current, newRef()])}>Add local evidence</Button>
+        <Button onClick={() => setEvidence((current) => [...current, newRef()])}>{t("ui.judgment.add_evidence")}</Button>
         <div style={{ marginTop: "var(--space-3)" }}>
           {note ? (
             <EvidenceReference
-              label="Optional local review note"
+              label={t("ui.judgment.optional_note")}
               value={note}
               onChange={setNote}
               onRemove={() => setNote(null)}
             />
           ) : (
-            <Button onClick={() => setNote(newRef())}>Add local review note</Button>
+            <Button onClick={() => setNote(newRef())}>{t("ui.judgment.add_note")}</Button>
           )}
         </div>
       </details>
 
       <details open>
-        <summary>What should qualification do with this case?</summary>
+        <summary>{t("ui.judgment.disposition_summary")}</summary>
         <div style={{ marginTop: "var(--space-3)" }}>
           <SegControl
             value={disposition}
@@ -367,23 +364,26 @@ export function JudgmentCaseCapture({
               setDisposition(next);
               if (next !== "automatic_rule") setAddContrast(false);
             }}
-            options={dispositionOptions}
+            options={dispositionOptions.map((opt) => ({
+              value: opt.value,
+              label: t(`ui.judgment.disp.${opt.value}`),
+            }))}
           />
           <p className="page-sub">
-            {disposition === "automatic_rule" && "This requests a rule candidate for review. It does not enable automatic execution."}
-            {disposition === "human_node" && "This preserves a permanent human decision node for this case."}
-            {disposition === "more_evidence_required" && "This records that the current facts do not justify a branch. Add a contrast case."}
+            {disposition === "automatic_rule" && t("ui.judgment.disp_hint.automatic_rule")}
+            {disposition === "human_node" && t("ui.judgment.disp_hint.human_node")}
+            {disposition === "more_evidence_required" && t("ui.judgment.disp_hint.more_evidence_required")}
           </p>
           {disposition === "automatic_rule" && (
             <>
               <div className="field">
-              <label htmlFor="judgment-reviewed-rule">Reviewed rule id</label>
+              <label htmlFor="judgment-reviewed-rule">{t("ui.judgment.reviewed_rule_label")}</label>
               <input
                 id="judgment-reviewed-rule"
                 className="input mono"
                 value={reviewedRuleId}
                 onChange={(event) => setReviewedRuleId(event.target.value)}
-                placeholder="A reviewed policy identifier, not a natural-language rule"
+                placeholder={t("ui.judgment.reviewed_rule_ph")}
               />
               </div>
               <label className="checkbox-row" style={{ marginTop: "var(--space-3)" }}>
@@ -392,14 +392,12 @@ export function JudgmentCaseCapture({
                   checked={addContrast}
                   onChange={(event) => setAddContrast(event.target.checked)}
                 />
-                Add a contrasting reviewed case now
+                {t("ui.judgment.add_contrast_now")}
               </label>
-              <span className="page-sub">
-                Flow requires reciprocal contrasting cases before a rule candidate can pass coverage.
-              </span>
+              <span className="page-sub">{t("ui.judgment.contrast_hint")}</span>
               {addContrast && (
                 <div className="card-inset" style={{ marginTop: "var(--space-3)" }}>
-                  <strong>Contrasting case</strong>
+                  <strong>{t("ui.judgment.contrasting_case")}</strong>
                   <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
                     {Object.entries(context.fact_schema.fields).map(([name, field]) => (
                       <FactInput
@@ -413,14 +411,14 @@ export function JudgmentCaseCapture({
                     ))}
                   </div>
                   <div className="field">
-                    <label htmlFor="judgment-contrast-option">Qualified branch for contrasting case</label>
+                    <label htmlFor="judgment-contrast-option">{t("ui.judgment.contrast_branch_label")}</label>
                     <select
                       id="judgment-contrast-option"
                       className="input"
                       value={contrastOptionId}
                       onChange={(event) => setContrastOptionId(event.target.value)}
                     >
-                      <option value="">Select a qualified branch</option>
+                      <option value="">{t("ui.judgment.select_branch")}</option>
                       {context.options.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
                     </select>
                   </div>
@@ -431,7 +429,7 @@ export function JudgmentCaseCapture({
         </div>
         {context.cases.length > 0 && (
           <div className="field" style={{ marginTop: "var(--space-3)" }}>
-            <label>Contrast cases</label>
+            <label>{t("ui.judgment.contrast_cases_label")}</label>
             {context.cases.map((item) => (
               <label className="checkbox-row" key={item.id}>
                 <input
@@ -448,21 +446,23 @@ export function JudgmentCaseCapture({
 
       <div className="card-inset" style={{ marginTop: "var(--space-4)" }}>
         <div className="row">
-          <strong>Coverage and conflicts</strong>
+          <strong>{t("ui.judgment.coverage_title")}</strong>
           <span className="spacer" />
-          <Pill tone={conflicts ? "warn" : "ok"}>{conflicts ? `${conflicts} conflict${conflicts === 1 ? "" : "s"}` : "No conflicts"}</Pill>
+          <Pill tone={conflicts ? "warn" : "ok"}>
+            {conflicts ? tp("ui.judgment.conflicts", conflicts) : t("ui.judgment.no_conflicts")}
+          </Pill>
         </div>
         <p className="page-sub">
-          {context.cases.length} saved local case{context.cases.length === 1 ? "" : "s"}. A conflict means identical reviewed facts support different branches. Qualification must keep the decision human or request a missing fact.
+          {tp("ui.judgment.saved_cases", context.cases.length)} {t("ui.judgment.conflict_note")}
         </p>
       </div>
 
-      {error && <Callout tone="crit" title="Case not saved">{error}</Callout>}
+      {error && <Callout tone="crit" title={t("ui.judgment.error_title")}>{error}</Callout>}
       <div className="row" style={{ marginTop: "var(--space-4)" }}>
         <Button variant="primary" disabled={busy} onClick={() => void capture()} data-testid="capture-judgment-case">
-          {busy ? "Saving…" : "Save reviewed case locally"}
+          {busy ? t("teach.saving") : t("ui.judgment.save_button")}
         </Button>
-        <span className="page-sub">Flow seals the case into the next qualification revision. This does not start a run.</span>
+        <span className="page-sub">{t("ui.judgment.save_note")}</span>
       </div>
     </Card>
   );
@@ -481,18 +481,19 @@ function FactInput({
   onChange: (value: FactValue) => void;
   prefix: string;
 }) {
+  const { t } = useT();
   const inputId = `judgment-${prefix}-fact-${name}`;
   return (
     <div className="field">
       <label htmlFor={inputId}>{name.replace(/_/g, " ")}</label>
       {field.type === "boolean" ? (
         <select id={inputId} className="input" value={String(facts[name])} onChange={(event) => onChange(event.target.value === "true")}>
-          <option value="false">No</option>
-          <option value="true">Yes</option>
+          <option value="false">{t("ui.judgment.no")}</option>
+          <option value="true">{t("ui.judgment.yes")}</option>
         </select>
       ) : field.type === "enum" ? (
         <select id={inputId} className="input" value={String(facts[name])} onChange={(event) => onChange(event.target.value)}>
-          <option value="">Select a value</option>
+          <option value="">{t("ui.judgment.select_value")}</option>
           {(field.allowed_values || []).map((value) => <option key={value} value={value}>{value}</option>)}
         </select>
       ) : (
@@ -520,22 +521,23 @@ function EvidenceReference({
   onChange: (value: LocalEvidenceRefV1) => void;
   onRemove: () => void;
 }) {
+  const { t } = useT();
   return (
     <div className="card-inset" style={{ marginBottom: "var(--space-3)" }}>
       <div className="grid grid-3">
         <div className="field">
-          <label>Local path</label>
-          <input className="input mono" aria-label={`${label} local path`} value={value.relative_path} onChange={(event) => onChange({ ...value, relative_path: event.target.value })} />
+          <label>{t("ui.judgment.ref.local_path")}</label>
+          <input className="input mono" aria-label={t("ui.judgment.ref.local_path_aria", { label })} value={value.relative_path} onChange={(event) => onChange({ ...value, relative_path: event.target.value })} />
         </div>
         <div className="field">
           <label>SHA-256</label>
           <input className="input mono" aria-label={`${label} SHA-256`} value={value.sha256} onChange={(event) => onChange({ ...value, sha256: event.target.value })} />
         </div>
         <div className="field">
-          <label>Kind</label>
+          <label>{t("ui.judgment.ref.kind")}</label>
           <select
             className="input"
-            aria-label={`${label} kind`}
+            aria-label={t("ui.judgment.ref.kind_aria", { label })}
             value={value.kind}
             onChange={(event) =>
               onChange({
@@ -544,15 +546,15 @@ function EvidenceReference({
               })
             }
           >
-            <option value="frame">frame</option>
-            <option value="recording">recording</option>
-            <option value="report">report</option>
-            <option value="document">document</option>
-            <option value="system_read">system read</option>
+            <option value="frame">{t("ui.judgment.ref.kind_frame")}</option>
+            <option value="recording">{t("ui.judgment.ref.kind_recording")}</option>
+            <option value="report">{t("ui.judgment.ref.kind_report")}</option>
+            <option value="document">{t("ui.judgment.ref.kind_document")}</option>
+            <option value="system_read">{t("ui.judgment.ref.kind_system_read")}</option>
           </select>
         </div>
       </div>
-      <Button onClick={onRemove}>Remove</Button>
+      <Button onClick={onRemove}>{t("portal_screen.devices.remove")}</Button>
     </div>
   );
 }

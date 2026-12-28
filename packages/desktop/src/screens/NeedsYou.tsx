@@ -5,6 +5,7 @@
 // retry is offered only when the run proved nothing was written; a possible
 // save first needs a person to look at the record.
 import { useEffect, useLayoutEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { attentionCopy } from "../lib/attention";
 import {
@@ -79,6 +80,7 @@ function ItemRow({
   selected: boolean;
   onSelect: () => void;
 }) {
+  const { t } = useT();
   const uncertain = !item.nothing_written;
   const looked = confirmedButNeedsLook(item);
   return (
@@ -92,14 +94,14 @@ function ItemRow({
         <Icon name={uncertain ? "search" : "attention"} />
       </span>
       <span className="inbox-row-text">
-        <strong>{item.task_name || "A task"}</strong>
+        <strong>{item.task_name || t("needs_you.task_fallback")}</strong>
         <span>
           {item.label ? `${item.label}. ` : ""}
           {looked
-            ? "Done and checked. Look at the record"
+            ? t("needs_you.row_looked")
             : uncertain
-              ? "Check the record"
-              : "Stopped before saving"}
+              ? t("needs_you.row_check")
+              : t("needs_you.row_stopped_before")}
         </span>
       </span>
       <span className="inbox-row-age">{relativeTime(item.created_at)}</span>
@@ -116,6 +118,7 @@ function AttentionCard({
   busy: AttentionAction | null;
   onResolve: (action: AttentionAction, recordChecked: boolean) => void;
 }) {
+  const { t } = useT();
   const copy = attentionCopy(item);
   const why = whyItCameToYou(item);
   const [screen, setScreen] = useState<AttentionScreenshot | null>(null);
@@ -142,10 +145,12 @@ function AttentionCard({
   return (
     <article className="attention-card" aria-labelledby={`q-${item.item_id}`}>
       <p className="attention-context">
-        {item.task_name || "A task"}
+        {item.task_name || t("needs_you.task_fallback")}
         {item.label ? <span className="attention-label">{item.label}</span> : null}
         {item.approval?.mode === "problems_only" && (
-          <span className="mode-tag">From a list with “{SWITCH_LABEL}” on</span>
+          <span className="mode-tag">
+            {t("needs_you.mode_tag", { switchLabel: SWITCH_LABEL })}
+          </span>
         )}
       </p>
       <h2 id={`q-${item.item_id}`}>{copy.question}</h2>
@@ -159,33 +164,35 @@ function AttentionCard({
       {item.halt_kind === "wrong_record" && (item.expected || item.observed) && (
         <div className="compare">
           <div>
-            <span>OpenAdapt was given</span>
-            <strong className="mono">{item.expected || "Not recorded"}</strong>
+            <span>{t("needs_you.compare_given")}</span>
+            <strong className="mono">{item.expected || t("common.not_recorded")}</strong>
           </div>
           <div className="compare-diff">
-            <span>The screen showed</span>
-            <strong className="mono">{item.observed || "Not recorded"}</strong>
+            <span>{t("needs_you.compare_screen")}</span>
+            <strong className="mono">{item.observed || t("common.not_recorded")}</strong>
           </div>
         </div>
       )}
 
       {item.halt_kind === "save_not_confirmed" && (item.field_diffs?.length ?? 0) > 0 && (
-        <div className="field-diffs" aria-label="What the record check found">
-          <p className="field-diffs-head">What the record check found</p>
+        <div className="field-diffs" aria-label={t("needs_you.diffs_head")}>
+          <p className="field-diffs-head">{t("needs_you.diffs_head")}</p>
           <ul>
             {item.field_diffs!.map((diff) => (
               <li key={diff.field}>
                 <strong>{fieldLabel(diff.field)}.</strong>{" "}
                 <span>
-                  Typed: <span className="mono">{diff.typed || "(blank)"}</span>.
+                  {t("needs_you.diffs_typed")}{" "}
+                  <span className="mono">{diff.typed || t("needs_you.diffs_blank")}</span>.
                 </span>{" "}
                 <span className="field-diff-on-file">
-                  Record on file: <span className="mono">{diff.on_file || "(blank)"}</span>
+                  {t("needs_you.diffs_on_file")}{" "}
+                  <span className="mono">{diff.on_file || t("needs_you.diffs_blank")}</span>
                 </span>
               </li>
             ))}
           </ul>
-          <p className="field-diffs-note">Shown only in this window. OpenAdapt doesn't send it anywhere.</p>
+          <p className="field-diffs-note">{t("needs_you.diffs_note")}</p>
         </div>
       )}
 
@@ -195,8 +202,8 @@ function AttentionCard({
           width={screen.width ?? 0}
           height={screen.height ?? 0}
           focus={screen.focus}
-          caption="The screen when OpenAdapt stopped"
-          provenance="Saved on this computer. OpenAdapt doesn't upload it."
+          caption={t("needs_you.screen_caption")}
+          provenance={t("needs_you.screen_provenance")}
         />
       )}
 
@@ -207,16 +214,16 @@ function AttentionCard({
             checked={recordChecked}
             onChange={(event) => setRecordChecked(event.target.checked)}
           />
-          <span>I looked at the record in the app.</span>
+          <span>{t("needs_you.record_checked_label")}</span>
         </label>
       )}
 
-      <div className="choices" role="group" aria-label="What should OpenAdapt do?">
+      <div className="choices" role="group" aria-label={t("needs_you.choices_aria")}>
         {copy.choices.map((choice) => (
           <ChoiceButton
             key={choice.action}
             tone={choice.primary ? "primary" : "default"}
-            title={busy === choice.action ? "Working…" : choice.title}
+            title={busy === choice.action ? t("common.working") : choice.title}
             sub={choice.sub}
             disabled={busy !== null || (choice.needsRecordCheck === true && !recordChecked)}
             onClick={() => onResolve(choice.action, recordChecked)}
@@ -226,15 +233,15 @@ function AttentionCard({
 
       <TechnicalDetails>
         <dl className="technical-list">
-          <dt>Result</dt>
-          <dd>{plain ? resultCopy(plain).label : "Not recorded"}</dd>
-          <dt>Execution outcome</dt>
+          <dt>{t("needs_you.tech.result")}</dt>
+          <dd>{plain ? resultCopy(plain).label : t("common.not_recorded")}</dd>
+          <dt>{t("needs_you.tech.execution_outcome")}</dt>
           <dd className="mono">{item.execution_outcome || "none"}</dd>
-          <dt>Transaction outcome</dt>
+          <dt>{t("needs_you.tech.transaction_outcome")}</dt>
           <dd className="mono">{item.transaction_outcome || "none"}</dd>
           {item.approval && (
             <>
-              <dt>Approval mode</dt>
+              <dt>{t("needs_you.tech.approval_mode")}</dt>
               <dd className="mono">
                 {[
                   item.approval.mode ?? "unknown",
@@ -252,7 +259,7 @@ function AttentionCard({
               </dd>
               {(item.approval.approvers ?? []).length > 0 && (
                 <>
-                  <dt>Decided by</dt>
+                  <dt>{t("needs_you.tech.decided_by")}</dt>
                   <dd>
                     <ul style={{ margin: 0, paddingLeft: 18 }} data-testid="item-approvers">
                       {(item.approval.approvers ?? []).map((approver, index) => (
@@ -266,19 +273,19 @@ function AttentionCard({
           )}
           {item.halt_step && (
             <>
-              <dt>Stopped at</dt>
+              <dt>{t("needs_you.tech.stopped_at")}</dt>
               <dd className="mono">{item.halt_step}</dd>
             </>
           )}
           {item.halt_reason && (
             <>
-              <dt>Engine reason</dt>
+              <dt>{t("needs_you.tech.engine_reason")}</dt>
               <dd>{item.halt_reason}</dd>
             </>
           )}
           {item.run_id && (
             <>
-              <dt>Run</dt>
+              <dt>{t("needs_you.tech.run")}</dt>
               <dd className="mono">{item.run_id}</dd>
             </>
           )}
@@ -298,6 +305,7 @@ export function NeedsYou({
   /** Open the one-card-at-a-time queue (Review stops). */
   onReviewStops?: () => void;
 }) {
+  const { t } = useT();
   const [items, setItems] = useState<AttentionItem[] | null>(null);
   const [switches, setSwitches] = useState<SwitchSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -352,7 +360,7 @@ export function NeedsYou({
       if (!response.ok) {
         setNotice({
           tone: "warn",
-          text: response.error || "OpenAdapt couldn't do that. Nothing changed.",
+          text: response.error || t("needs_you.error_resolve"),
         });
         return;
       }
@@ -368,11 +376,11 @@ export function NeedsYou({
         );
         setNotice({
           tone: copy.tone === "ok" ? "ok" : "warn",
-          text: `Ran it again: ${copy.label}. ${copy.sentence}`,
+          text: t("needs_you.ran_again", { label: copy.label, sentence: copy.sentence }),
         });
       } else {
         // A person closed the item; nothing was checked, so no green.
-        setNotice({ tone: "neutral", text: "Done. This item is closed." });
+        setNotice({ tone: "neutral", text: t("needs_you.closed_notice") });
       }
       await refresh();
       onChanged();
@@ -391,16 +399,16 @@ export function NeedsYou({
   return (
     <div className="content simple wide">
       <PageHead
-        title="Needs you"
+        title={t("needs_you.title")}
         sub={
           onlyProblems
-            ? `With “${SWITCH_LABEL}” on, only problems come here. Items that passed every check were saved and read back from the record without you.`
-            : "OpenAdapt stopped on these items and is waiting for a person. None of them runs again until you decide."
+            ? t("needs_you.sub_only_problems", { switchLabel: SWITCH_LABEL })
+            : t("needs_you.sub_default")
         }
         action={
           onReviewStops && items && items.length > 0 ? (
             <button type="button" className="btn btn-primary" onClick={onReviewStops}>
-              Review one by one
+              {t("needs_you.review_one_by_one")}
             </button>
           ) : undefined
         }
@@ -410,10 +418,15 @@ export function NeedsYou({
           <Icon name="attention" />
           <span>
             <strong>
-              {SWITCH_LABEL} turned off{entry.task_name ? ` for ${entry.task_name}` : ""}.
+              {t("needs_you.switch_off_banner", {
+                switchLabel: SWITCH_LABEL,
+                forTask: entry.task_name
+                  ? t("needs_you.switch_off_for_task", { task: entry.task_name })
+                  : "",
+              })}
             </strong>{" "}
-            {offReasonSentence(entry.off_reason, { step: entry.off_step })} An admin
-            can turn it on again in OpenAdapt Cloud once the requirements are met.
+            {offReasonSentence(entry.off_reason, { step: entry.off_step })}{" "}
+            {t("needs_you.switch_off_admin")}
           </span>
         </div>
       ))}
@@ -424,20 +437,17 @@ export function NeedsYou({
         </div>
       )}
       {items === null ? (
-        <p className="simple-sub">Loading…</p>
+        <p className="simple-sub">{t("common.loading")}</p>
       ) : items.length === 0 ? (
         <div className="calm-empty">
           <Status tone="neutral" icon="check">
-            Nothing needs you right now
+            {t("needs_you.empty_status")}
           </Status>
-          <p>
-            When OpenAdapt stops on an item, it shows up here with the screen it
-            saw and one question to answer.
-          </p>
+          <p>{t("needs_you.empty_body")}</p>
         </div>
       ) : (
         <div className="inbox">
-          <nav className="inbox-list" aria-label="Items waiting for you">
+          <nav className="inbox-list" aria-label={t("needs_you.inbox_aria")}>
             {items.map((item) => (
               <ItemRow
                 key={item.item_id}
@@ -456,7 +466,7 @@ export function NeedsYou({
                 onResolve={(action, checked) => void resolve(selected, action, checked)}
               />
             ) : (
-              <Callout title="Choose an item">Pick an item on the left.</Callout>
+              <Callout title={t("needs_you.choose_title")}>{t("needs_you.choose_body")}</Callout>
             )}
           </div>
         </div>

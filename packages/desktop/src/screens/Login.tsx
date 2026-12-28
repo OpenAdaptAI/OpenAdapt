@@ -2,6 +2,7 @@
 // on this computer without an account; Cloud connection stays optional through
 // browser sign-in or a one-time token stored in the OS keychain.
 import { useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, openExternal } from "../lib/engine";
 import type { AuthStatus } from "../lib/types";
 import { Button, Card, CardHead, Field, Callout } from "../ui/primitives";
@@ -16,6 +17,7 @@ export function Login({
   onAuthed: (s: AuthStatus) => void;
   onLocal: () => void;
 }) {
+  const { t } = useT();
   const [busy, setBusy] = useState<"browser" | "paste" | null>(null);
   const [token, setToken] = useState("");
   const [host, setHost] = useState(DEFAULT_HOST);
@@ -28,9 +30,7 @@ export function Login({
       const s = await engineInvoke<AuthStatus>(CMD.LOGIN_BROWSER, { host });
       onAuthed(s);
     } catch (e) {
-      setError(
-        `${String(e)}. The engine opens your browser to sign in. If it isn't running, paste a Cloud access token instead.`,
-      );
+      setError(t("login.error_browser_fallback", { error: String(e) }));
     } finally {
       setBusy(null);
     }
@@ -38,7 +38,7 @@ export function Login({
 
   async function loginPaste() {
     if (!token.trim()) {
-      setError("Paste a Cloud access token first.");
+      setError(t("login.error_paste_first"));
       return;
     }
     setBusy("paste");
@@ -60,8 +60,8 @@ export function Login({
     <div className="center-stage">
       <Card className="auth-card">
         <CardHead
-          title="Connect to OpenAdapt Cloud"
-          sub="Sign in to share workflows and run history with your team. You can keep using OpenAdapt on this computer without an account."
+          title={t("login.title")}
+          sub={t("login.sub")}
         />
 
         <Button
@@ -70,17 +70,17 @@ export function Login({
           disabled={busy !== null}
           onClick={loginBrowser}
         >
-          {busy === "browser" ? "Waiting for browser…" : "Sign in with browser"}
+          {busy === "browser" ? t("login.browser_waiting") : t("login.browser_button")}
         </Button>
         <p className="hint" style={{ marginTop: "var(--space-2)" }}>
-          Opens your browser to sign in with Google or an email link.
+          {t("login.browser_hint")}
         </p>
 
-        <div className="divider">or paste a Cloud access token</div>
+        <div className="divider">{t("login.divider_paste")}</div>
 
         <Field
-          label="Cloud access token"
-          hint="Create one in Cloud settings. You'll only see it once."
+          label={t("login.token_label")}
+          hint={t("login.token_hint")}
         >
           <input
             className="input mono"
@@ -97,17 +97,17 @@ export function Login({
             disabled={busy !== null}
             onClick={loginPaste}
           >
-            {busy === "paste" ? "Validating…" : "Use token"}
+            {busy === "paste" ? t("login.validating") : t("login.use_token")}
           </Button>
           <Button variant="ghost" onClick={() => openExternal(INGEST_SETTINGS_URL)}>
-            Open Cloud settings
+            {t("login.open_cloud_settings")}
           </Button>
         </div>
 
         <details className="technical">
-          <summary>Cloud address (for IT)</summary>
+          <summary>{t("settings.account.cloud_address")}</summary>
           <div className="technical-body">
-            <Field label="Host">
+            <Field label={t("settings.account.host")}>
               <input
                 className="input"
                 value={host}
@@ -118,15 +118,15 @@ export function Login({
           </div>
         </details>
 
-        <div className="divider">or</div>
+        <div className="divider">{t("login.divider_or")}</div>
 
         <Button variant="ghost" block disabled={busy !== null} onClick={onLocal}>
-          Continue without an account
+          {t("login.continue_local")}
         </Button>
 
         {error && (
           <div style={{ marginTop: "var(--space-4)" }}>
-            <Callout tone="warn" title="Couldn't sign in">
+            <Callout tone="warn" title={t("login.error_title")}>
               {error}
             </Callout>
           </div>

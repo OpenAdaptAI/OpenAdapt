@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useT } from "../i18n/context";
+import { getActiveLocale, t as coreT } from "../i18n/core";
 import { CMD, engineInvoke } from "../lib/engine";
 import {
   serializeQualificationParameters,
@@ -60,14 +62,15 @@ function secretEnvironmentReference(name: string): string {
 // engine, because an operator token in the environment can authorize a deploy
 // that this screen cannot see.
 function deployBlocker(project: QualificationProject): string {
+  const locale = getActiveLocale();
   if (!project.graph.bundle.encrypted) {
-    return "Encrypt this version before you deploy it.";
+    return coreT("qual_life.blocker.encrypt", undefined, { locale });
   }
   if (!project.capability_coverage?.satisfied) {
-    return "Run cases that cover every required runner capability before you deploy.";
+    return coreT("qual_life.blocker.coverage", undefined, { locale });
   }
   if (!project.certification_current) {
-    return "Certify this exact version before you deploy it.";
+    return coreT("qual_life.blocker.certify", undefined, { locale });
   }
   return "";
 }
@@ -88,6 +91,7 @@ export function QualificationLifecycle({
   onProject: (project: QualificationProject) => void;
   onOpenWorkflow: (workflowId: string) => void;
 }) {
+  const { t } = useT();
   const [busy, setBusy] = useState("");
   const [issue, setIssue] = useState("");
   const [notice, setNotice] = useState("");
@@ -224,8 +228,8 @@ export function QualificationLifecycle({
       onProject(response);
       setNotice(
         operation === "run"
-          ? `${String(params.case_id)} retained as signed evidence.`
-          : "Qualification project updated.",
+          ? t("qual_life.notice.retained", { id: String(params.case_id) })
+          : t("qual_life.notice.updated"),
       );
     } catch (error) {
       setIssue(String(error));
@@ -255,7 +259,7 @@ export function QualificationLifecycle({
     const existing = cases.find((item) => item.kind === faultCase.kind);
     if (existing) {
       setSelectedCaseId(existing.id);
-      setNotice(`${existing.id} selected for its exact fault target.`);
+      setNotice(t("qual_life.notice.fault_selected", { id: existing.id }));
       return;
     }
     setCaseId(faultCase.id);
@@ -308,7 +312,7 @@ export function QualificationLifecycle({
         return;
       }
       onProject(response);
-      setNotice("Signed results and their local evidence hashes were verified.");
+      setNotice(t("qual_life.notice.imported"));
     } catch (error) {
       setIssue(String(error));
     } finally {
@@ -332,7 +336,7 @@ export function QualificationLifecycle({
         dashboard_url?: string;
       }>(command, { workflow_id: workflowId });
       if (!response.ok) {
-        setIssue(response.error || "The artifact operation was refused.");
+        setIssue(response.error || t("qual_life.error.artifact_refused"));
         return;
       }
       if (
@@ -343,13 +347,11 @@ export function QualificationLifecycle({
         return;
       }
       if (operation === "export") {
-        setNotice(`Exported ${response.path} · SHA-256 ${response.sha256}`);
+        setNotice(t("qual_life.notice.exported", { path: response.path ?? "", sha: response.sha256 ?? "" }));
       } else if (response.pending_review) {
-        setNotice(
-          "A sanitized derivative is ready for local review; no artifact was uploaded yet.",
-        );
+        setNotice(t("qual_life.notice.pending_review"));
       } else if (response.deployed) {
-        setNotice(`Deployed successfully. ${response.dashboard_url || ""}`);
+        setNotice(t("qual_life.notice.deployed", { url: response.dashboard_url || "" }));
       }
     } catch (error) {
       setIssue(String(error));
@@ -361,33 +363,33 @@ export function QualificationLifecycle({
   return (
     <>
       {issue && (
-        <Callout tone="crit" title="Qualification action stopped">
+        <Callout tone="crit" title={t("qual_life.callout.stopped")}>
           {issue}
         </Callout>
       )}
       {notice && (
-        <Callout tone="info" title="Qualification lifecycle updated">
+        <Callout tone="info" title={t("qual_life.callout.updated")}>
           {notice}
         </Callout>
       )}
 
       <Card id="qualification-cases-section">
         <CardHead
-          eyebrow={`Revision ${project.project?.revision || 0}`}
-          title="Qualification cases"
-          sub="Run representative work to VERIFIED and fault campaigns to HALTED. Desktop retains the report locally, hashes it, and signs the exact project, workflow, environment, and runner contract."
+          eyebrow={t("qual_life.revision", { n: project.project?.revision || 0 })}
+          title={t("qual_life.cases.title")}
+          sub={t("qual_life.cases.sub")}
         />
         <div className="metrics">
           <div className="metric">
-            <span className="label">Required cases</span>
+            <span className="label">{t("qual_life.metrics.required")}</span>
             <span className="metric-value">{project.report.case_count}</span>
           </div>
           <div className="metric">
-            <span className="label">Passed this revision</span>
+            <span className="label">{t("qual_life.metrics.passed")}</span>
             <span className="metric-value">{project.report.passed_case_count}</span>
           </div>
           <div className="metric">
-            <span className="label">Environment</span>
+            <span className="label">{t("qual_life.metrics.env")}</span>
             <span className="metric-value mono">
               {project.project?.environment.environment_digest.slice(0, 10)}…
             </span>
@@ -396,19 +398,15 @@ export function QualificationLifecycle({
 
         {(project.capability_coverage?.required.length || 0) > 0 && (
           <div style={{ marginBottom: "var(--space-5)" }}>
-            <h3>Required versus observed runner capabilities</h3>
-            <p className="page-sub">
-              A capability counts only when the current run reports it and Desktop
-              signs that exact observation. Requirements entered during setup never
-              count as observations.
-            </p>
+            <h3>{t("qual_life.cap.title")}</h3>
+            <p className="page-sub">{t("qual_life.cap.sub")}</p>
             <div className="row" data-testid="qualification-capability-coverage">
               {project.capability_coverage.required.map((capability) => {
                 const observed =
                   project.capability_coverage.observed.includes(capability);
                 return (
                   <Pill key={capability} tone={observed ? "ok" : "warn"}>
-                    {capability.replaceAll("_", " ")} · {observed ? "observed" : "missing"}
+                    {capability.replaceAll("_", " ")} · {observed ? t("qual_life.cap.observed") : t("qual_life.cap.missing")}
                   </Pill>
                 );
               })}
@@ -419,9 +417,9 @@ export function QualificationLifecycle({
         <table>
           <thead>
             <tr>
-              <th>Case</th>
-              <th>Expected</th>
-              <th>Evidence</th>
+              <th>{t("qual_life.col.case")}</th>
+              <th>{t("qual_life.col.expected")}</th>
+              <th>{t("qual_life.col.evidence")}</th>
               <th />
             </tr>
           </thead>
@@ -441,14 +439,14 @@ export function QualificationLifecycle({
                 <td>
                   <Pill tone={item.results.length ? "ok" : "warn"}>
                     {item.results.length
-                      ? `${item.results.length} signed`
-                      : "run required"}
+                      ? t("qual_life.signed_count", { count: item.results.length })
+                      : t("qual_life.run_required")}
                   </Pill>
                   {capabilityCoverage?.has_current_receipt && (
                     <div className="page-sub">
-                      Observed: {capabilityCoverage.observed.join(", ") || "none"}
+                      {t("qual_life.observed_prefix")} {capabilityCoverage.observed.join(", ") || "none"}
                       {capabilityCoverage.missing.length > 0 && (
-                        <> · Missing: {capabilityCoverage.missing.join(", ")}</>
+                        <> · {t("qual_life.missing_prefix")} {capabilityCoverage.missing.join(", ")}</>
                       )}
                     </div>
                   )}
@@ -458,7 +456,7 @@ export function QualificationLifecycle({
                     size="sm"
                     onClick={() => setSelectedCaseId(item.id)}
                   >
-                    {selectedCase?.id === item.id ? "Selected" : "Select"}
+                    {selectedCase?.id === item.id ? t("qual_life.selected") : t("qual_life.select")}
                   </Button>
                 </td>
                 </tr>
@@ -469,7 +467,7 @@ export function QualificationLifecycle({
 
         <div className="grid grid-2" style={{ marginTop: "var(--space-5)" }}>
           <div>
-            <h3>Run {selectedCase?.id || "a case"}</h3>
+            <h3>{t("qual_life.run_heading", { name: selectedCase?.id || t("qual_life.a_case") })}</h3>
             <ExecutionTargetForm
               target={target}
               onChange={setTarget}
@@ -479,8 +477,8 @@ export function QualificationLifecycle({
             {selectedCaseNeedsFaultTarget && (
               <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
                 <Field
-                  label="Fault action"
-                  hint="The exact workflow action where the deterministic fault is injected."
+                  label={t("qual_life.fault_action")}
+                  hint={t("qual_life.fault_action_hint")}
                   htmlFor="qualification-fault-action"
                 >
                   <select
@@ -492,7 +490,7 @@ export function QualificationLifecycle({
                       setFaultActuationPath("");
                     }}
                   >
-                    <option value="">Select an action</option>
+                    <option value="">{t("qual_life.select_action")}</option>
                     {actionControls.map((action) => (
                       <option key={action.step_id} value={action.step_id}>
                         {action.step_id}
@@ -501,8 +499,8 @@ export function QualificationLifecycle({
                   </select>
                 </Field>
                 <Field
-                  label="Actuation path"
-                  hint="The exact executable path for the selected action."
+                  label={t("qual_life.actuation_path")}
+                  hint={t("qual_life.actuation_path_hint")}
                   htmlFor="qualification-fault-actuation-path"
                 >
                   <select
@@ -514,7 +512,7 @@ export function QualificationLifecycle({
                       setFaultActuationPath(event.target.value as "gui" | "api" | "")
                     }
                   >
-                    <option value="">Select a path</option>
+                    <option value="">{t("qual_life.select_path")}</option>
                     {(selectedFaultAction?.execution_paths || []).map((path) => (
                       <option key={path} value={path}>
                         {path}
@@ -525,8 +523,8 @@ export function QualificationLifecycle({
               </div>
             )}
             <Field
-              label="Deployment config"
-              hint="Optional local YAML/JSON with policy, verifier, and secret references."
+              label={t("watch.drawer.deployment_label")}
+              hint={t("qual_life.deployment_hint")}
               htmlFor="qualification-case-config"
             >
               <input
@@ -539,11 +537,8 @@ export function QualificationLifecycle({
             </Field>
           </div>
           <div>
-            <h3>Case inputs</h3>
-            <p className="page-sub">
-              Desktop creates the runner input object. Values stay local and secret
-              parameters remain credential references.
-            </p>
+            <h3>{t("qual_life.inputs.title")}</h3>
+            <p className="page-sub">{t("qual_life.inputs.sub")}</p>
             {editableParameters.length > 0 ? (
               <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
                 {editableParameters.map((parameter) => (
@@ -552,9 +547,9 @@ export function QualificationLifecycle({
                     label={parameter.name.replaceAll("_", " ")}
                     hint={[
                       parameter.type.replaceAll("_", " "),
-                      parameter.required ? "required" : "optional",
+                      parameter.required ? t("qual_life.param.required") : t("qual_life.param.optional"),
                       parameter.example !== null
-                        ? `recorded value: ${parameter.example}`
+                        ? t("qual_life.param.recorded", { example: String(parameter.example) })
                         : null,
                     ]
                       .filter(Boolean)
@@ -575,7 +570,7 @@ export function QualificationLifecycle({
                         }
                       >
                         <option value="" disabled={parameter.required}>
-                          {parameter.required ? "Select a value" : "Not set"}
+                          {parameter.required ? t("ui.judgment.select_value") : t("run_it.target_not_set")}
                         </option>
                         {parameter.choices.map((choice) => (
                           <option key={choice} value={choice}>
@@ -608,10 +603,10 @@ export function QualificationLifecycle({
                 ))}
               </div>
             ) : (
-              <p className="page-sub">This workflow has no public case inputs.</p>
+              <p className="page-sub">{t("qual_life.inputs.none")}</p>
             )}
             <details className="advanced-target">
-              <summary>Advanced: exact input JSON</summary>
+              <summary>{t("qual_life.json.summary")}</summary>
               <div className="advanced-target-body">
                 <label className="check-row">
                   <input
@@ -619,12 +614,12 @@ export function QualificationLifecycle({
                     checked={advancedParameters}
                     onChange={(event) => setAdvancedParameters(event.target.checked)}
                   />
-                  <span>Use exact JSON instead of the input form</span>
+                  <span>{t("qual_life.json.checkbox")}</span>
                 </label>
                 {advancedParameters && (
                   <Field
-                    label="Exact input JSON"
-                    hint="For expert use. Desktop still rejects named secret parameters."
+                    label={t("qual_life.json.label")}
+                    hint={t("qual_life.json.hint")}
                     htmlFor="qualification-case-parameters"
                   >
                     <textarea
@@ -639,7 +634,7 @@ export function QualificationLifecycle({
               </div>
             </details>
             {project.controls.parameters.some((parameter) => parameter.secret) && (
-              <Callout tone="info" title="Runner secret references">
+              <Callout tone="info" title={t("qual_life.secrets.title")}>
                 {project.controls.parameters
                   .filter((parameter) => parameter.secret)
                   .map((parameter) => (
@@ -647,10 +642,7 @@ export function QualificationLifecycle({
                       {parameter.name} → {secretEnvironmentReference(parameter.name)}
                     </div>
                   ))}
-                <span className="page-sub">
-                  Supply these through the runner credential boundary. Secret values are
-                  refused in case JSON.
-                </span>
+                <span className="page-sub">{t("qual_life.secrets.note")}</span>
               </Callout>
             )}
             <div className="row">
@@ -664,13 +656,13 @@ export function QualificationLifecycle({
                 }
                 onClick={() => void runCase()}
               >
-                {busy === "run" ? "Running case…" : "Run and sign case"}
+                {busy === "run" ? t("qual_life.running_case") : t("qual_life.run_and_sign")}
               </Button>
               <Button
                 disabled={Boolean(busy)}
                 onClick={() => importInput.current?.click()}
               >
-                {busy === "import" ? "Importing…" : "Import signed results"}
+                {busy === "import" ? t("qual_life.importing") : t("qual_life.import_results")}
               </Button>
               <input
                 ref={importInput}
@@ -688,19 +680,16 @@ export function QualificationLifecycle({
         </div>
 
         <details style={{ marginTop: "var(--space-5)" }}>
-          <summary>Add another qualification case</summary>
+          <summary>{t("qual_life.add_case.summary")}</summary>
           <div className="advanced-target-body">
-            <strong>Guided fault cases</strong>
-            <p className="page-sub">
-              Select a fault condition to use its typed Flow case kind, neutral case
-              identifier, and expected HALTED outcome. The current runner still has
-              to produce and sign the evidence.
-            </p>
+            <strong>{t("qual_life.guided.title")}</strong>
+            <p className="page-sub">{t("qual_life.guided.sub")}</p>
             <div className="row">
               {GUIDED_FAULT_CASES.map((faultCase) => {
                 const existing = cases.find(
                   (item) => item.kind === faultCase.kind,
                 );
+                const faultLabel = t(`qual_life.fault.${faultCase.kind}`);
                 return (
                   <Button
                     key={faultCase.id}
@@ -708,15 +697,15 @@ export function QualificationLifecycle({
                     onClick={() => selectGuidedFaultCase(faultCase)}
                   >
                     {existing
-                      ? `Select ${faultCase.label}`
-                      : `Use ${faultCase.label}`}
+                      ? t("qual_life.guided.select", { label: faultLabel })
+                      : t("qual_life.guided.use", { label: faultLabel })}
                   </Button>
                 );
               })}
             </div>
           </div>
           <div className="grid grid-2" style={{ marginTop: "var(--space-3)" }}>
-            <Field label="Case id" htmlFor="qualification-new-case-id">
+            <Field label={t("qual_life.add_case.id")} htmlFor="qualification-new-case-id">
               <input
                 id="qualification-new-case-id"
                 className="input mono"
@@ -724,7 +713,7 @@ export function QualificationLifecycle({
                 onChange={(event) => setCaseId(event.target.value)}
               />
             </Field>
-            <Field label="Case type" htmlFor="qualification-new-case-kind">
+            <Field label={t("qual_life.add_case.type")} htmlFor="qualification-new-case-kind">
               <select
                 id="qualification-new-case-kind"
                 className="input"
@@ -733,16 +722,16 @@ export function QualificationLifecycle({
                   setCaseKind(event.target.value as QualificationCaseKind)
                 }
               >
-                <option value="representative">Representative</option>
-                <option value="ambiguity">Ambiguity</option>
-                <option value="wrong_identity">Wrong identity</option>
-                <option value="stale_identity">Stale identity</option>
-                <option value="weak_effect">Weak effect</option>
-                <option value="missing_effect">Missing effect</option>
+                <option value="representative">{t("qual_life.kind.representative")}</option>
+                <option value="ambiguity">{t("qual_life.kind.ambiguity")}</option>
+                <option value="wrong_identity">{t("qual_life.kind.wrong_identity")}</option>
+                <option value="stale_identity">{t("qual_life.kind.stale_identity")}</option>
+                <option value="weak_effect">{t("qual_life.kind.weak_effect")}</option>
+                <option value="missing_effect">{t("qual_life.kind.missing_effect")}</option>
               </select>
             </Field>
           </div>
-          <Field label="Description" htmlFor="qualification-new-case-description">
+          <Field label={t("qual_life.add_case.desc")} htmlFor="qualification-new-case-description">
             <input
               id="qualification-new-case-description"
               className="input"
@@ -751,22 +740,22 @@ export function QualificationLifecycle({
             />
           </Field>
           <Button disabled={Boolean(busy)} onClick={() => void addCase()}>
-            {busy === "add" ? "Adding…" : "Add case"}
+            {busy === "add" ? t("qual_life.add_case.adding") : t("qual_life.add_case.button")}
           </Button>
         </details>
       </Card>
 
       <Card id="qualification-artifact-section">
         <CardHead
-          title="Version, seal, export, or deploy"
-          sub="Prior versions remain intact. Sealing creates an encrypted version and stores only its key reference in the operating system credential store. Run cases and certify the exact sealed version before export or deployment."
+          title={t("qual_life.artifact.title")}
+          sub={t("qual_life.artifact.sub")}
         />
         <div className="row">
           <Pill tone={project.graph.bundle.encrypted ? "ok" : "warn"}>
-            {project.graph.bundle.encrypted ? "encrypted" : "not yet encrypted"}
+            {project.graph.bundle.encrypted ? t("qual_life.artifact.encrypted") : t("qual_life.artifact.not_encrypted")}
           </Pill>
           <Pill tone={project.certification_current ? "ok" : "warn"}>
-            {project.certification_current ? "certified" : "certification required"}
+            {project.certification_current ? t("qual_life.artifact.certified") : t("qual_life.artifact.cert_required")}
           </Pill>
         </div>
         <div className="row" style={{ marginTop: "var(--space-4)" }}>
@@ -776,7 +765,7 @@ export function QualificationLifecycle({
               void artifactAction(CMD.VERSION_QUALIFICATION_WORKFLOW, "version")
             }
           >
-            Create working version
+            {t("qual_life.artifact.version_button")}
           </Button>
           <Button
             disabled={Boolean(busy)}
@@ -784,7 +773,7 @@ export function QualificationLifecycle({
               void artifactAction(CMD.SEAL_QUALIFICATION_WORKFLOW, "seal")
             }
           >
-            Encrypt version
+            {t("qual_life.artifact.encrypt_button")}
           </Button>
           <Button
             disabled={Boolean(busy)}
@@ -792,7 +781,7 @@ export function QualificationLifecycle({
               void artifactAction(CMD.EXPORT_QUALIFICATION_WORKFLOW, "export")
             }
           >
-            Export qualified artifact
+            {t("qual_life.artifact.export_button")}
           </Button>
           <Button
             variant={blockedDeploy ? "ghost" : "primary"}
@@ -802,7 +791,7 @@ export function QualificationLifecycle({
               void artifactAction(CMD.DEPLOY_QUALIFICATION_WORKFLOW, "deploy")
             }
           >
-            Deploy qualified artifact
+            {t("qual_life.artifact.deploy_button")}
           </Button>
         </div>
         {blockedDeploy && (

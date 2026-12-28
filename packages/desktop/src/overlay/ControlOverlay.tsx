@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
+import { useT } from "../i18n/context";
 import {
   CMD,
   EVT,
@@ -39,24 +40,8 @@ import {
 } from "./state";
 import "./overlay.css";
 
-function modeLabel(
-  mode: "demonstration" | "replay" | "governed" | "managed",
-  profile: "demo" | "standard" | "regulated" | null,
-): string {
-  if (profile) return `${profile} profile`;
-  switch (mode) {
-    case "demonstration":
-      return "demonstration";
-    case "governed":
-      return "governed run";
-    case "managed":
-      return "managed run";
-    default:
-      return "local replay";
-  }
-}
-
 export function ControlOverlay() {
+  const { t } = useT();
   const [state, setState] = useState(EMPTY_OVERLAY_STATE);
   const [busy, setBusy] = useState(false);
   const [controlError, setControlError] = useState(false);
@@ -222,12 +207,12 @@ export function ControlOverlay() {
 
   const stepLabel = useMemo(() => {
     if (state.currentStep !== null && state.totalSteps !== null) {
-      return `Step ${state.currentStep} of ${state.totalSteps}`;
+      return t("overlay.step_of", { current: state.currentStep, total: state.totalSteps });
     }
-    if (state.currentStep !== null) return `Step ${state.currentStep}`;
-    if (state.totalSteps !== null) return `${state.totalSteps} steps`;
-    return "Step pending";
-  }, [state.currentStep, state.totalSteps]);
+    if (state.currentStep !== null) return t("overlay.step_n", { current: state.currentStep });
+    if (state.totalSteps !== null) return t("overlay.steps_total", { total: state.totalSteps });
+    return t("overlay.step_pending");
+  }, [state.currentStep, state.totalSteps, t]);
   const secondaryItems = useMemo(
     () => overlaySecondaryItems(state, nowUnixMs),
     [nowUnixMs, state],
@@ -289,7 +274,7 @@ export function ControlOverlay() {
     : state.controls.pause;
   const controlHelp = pauseAvailable
     ? undefined
-    : "This operation does not currently advertise lossless pause or resume support.";
+    : t("overlay.pause_help_disabled");
   const authPause =
     coachPaused &&
     (coach?.turn === "auth" ||
@@ -304,12 +289,16 @@ export function ControlOverlay() {
   const target = stage ? coach?.target : null;
   const safetyLabel = overlaySafetyLabel(state.phase);
   const continueLabel = coachPaused
-    ? "Continue"
+    ? t("common.continue")
     : showResume
       ? state.pausePrompt
-        ? "Continue"
-        : "Resume"
-      : "Pause";
+        ? t("common.continue")
+        : t("common.resume")
+      : t("common.pause");
+
+  const resolvedModeLabel = state.profile
+    ? t("overlay.mode.profile", { profile: state.profile })
+    : t(`overlay.mode.${state.mode === "demonstration" ? "demonstration" : state.mode === "governed" ? "governed" : state.mode === "managed" ? "managed" : "replay"}`);
 
   return (
     <div data-theme="phosphor" className={`control-overlay-host${stage ? " stage" : ""}`}>
@@ -327,7 +316,7 @@ export function ControlOverlay() {
       )}
       <section
         className={`control-overlay phase-${state.phase} ${expanded ? "expanded" : "compact"}`}
-        aria-label="OpenAdapt automation controls"
+        aria-label={t("overlay.controls_aria")}
       >
         <div className="overlay-main" data-tauri-drag-region>
           <div className="overlay-copy" data-tauri-drag-region>
@@ -338,7 +327,7 @@ export function ControlOverlay() {
               </strong>
               <span className="overlay-step">{stepLabel}</span>
               {coach?.turn === "your_turn" && !interactive && (
-                <span className="overlay-turn">Your turn</span>
+                <span className="overlay-turn">{t("overlay.your_turn")}</span>
               )}
               {safetyLabel && (
                 <span className="overlay-safety">{safetyLabel}</span>
@@ -360,38 +349,38 @@ export function ControlOverlay() {
               <p className="overlay-pause-copy">{AUTH_PAUSE_COPY}</p>
             )}
             {feedbackPause && (
-              <p className="overlay-pause-copy">Was this the right step?</p>
+              <p className="overlay-pause-copy">{t("overlay.feedback_question")}</p>
             )}
             {expanded && !coachPaused && (
               <div className="overlay-details" data-tauri-drag-region>
                 <strong>{state.localWorkflowLabel}</strong>
-                <span>{modeLabel(state.mode, state.profile)}</span>
+                <span>{resolvedModeLabel}</span>
               </div>
             )}
           </div>
         </div>
 
         {interactive && (
-          <div className="overlay-controls" aria-label="Run controls">
+          <div className="overlay-controls" aria-label={t("overlay.run_controls_aria")}>
             {feedbackPause && (
               <>
                 <button
                   type="button"
                   className="overlay-button"
                   disabled={busy}
-                  aria-label="Mark the last step as wrong"
+                  aria-label={t("overlay.mark_wrong_aria")}
                   onClick={() => respond("wrong")}
                 >
-                  That was wrong
+                  {t("overlay.that_was_wrong")}
                 </button>
                 <button
                   type="button"
                   className="overlay-button"
                   disabled={busy}
-                  aria-label="Skip this suggested step"
+                  aria-label={t("overlay.skip_aria")}
                   onClick={() => respond("skip")}
                 >
-                  Skip
+                  {t("overlay.skip")}
                 </button>
               </>
             )}
@@ -403,12 +392,12 @@ export function ControlOverlay() {
               aria-describedby={!pauseAvailable ? "pause-unavailable" : undefined}
               aria-label={
                 coachPaused
-                  ? "Continue OpenAdapt"
+                  ? t("overlay.continue_aria")
                   : showResume
                     ? state.pausePrompt
-                      ? "Continue OpenAdapt"
-                      : "Resume OpenAdapt"
-                    : "Pause OpenAdapt"
+                      ? t("overlay.continue_aria")
+                      : t("overlay.resume_aria")
+                    : t("overlay.pause_aria")
               }
               onClick={() =>
                 coachPaused ? respond("continue") : control(showResume ? "resume" : "pause")
@@ -425,18 +414,18 @@ export function ControlOverlay() {
               }
               title={
                 state.controls.stop
-                  ? "Finalize this recording"
-                  : "Safe interruption is not available for this operation"
+                  ? t("overlay.stop_title_ok")
+                  : t("overlay.stop_title_disabled")
               }
-              aria-label="Stop OpenAdapt"
+              aria-label={t("overlay.stop_aria")}
               onClick={() => control("stop")}
             >
-              Stop
+              {t("common.stop")}
             </button>
             <button
               type="button"
               className="overlay-dismiss"
-              aria-label="Hide OpenAdapt control overlay"
+              aria-label={t("overlay.hide_aria")}
               onClick={() => send({ kind: "dismiss" })}
             >
               ×
@@ -445,14 +434,14 @@ export function ControlOverlay() {
         )}
         {controlError && (
           <span className="sr-only" role="alert">
-            The control could not be delivered. Open OpenAdapt Desktop for details.
+            {t("overlay.control_error")}
           </span>
         )}
         <span className="sr-only" id="pause-unavailable">
-          Lossless pause and resume are unavailable for this operation.
+          {t("overlay.pause_unavailable")}
         </span>
         <span className="sr-only" id="stop-unavailable">
-          Safe interruption is unavailable for this operation.
+          {t("overlay.stop_unavailable")}
         </span>
       </section>
     </div>

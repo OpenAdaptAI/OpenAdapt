@@ -387,6 +387,8 @@ class EngineDispatcher:
             # config / settings
             "get_config": self.get_config,
             "set_config": self.set_config,
+            "get_locale": self.get_locale,
+            "set_locale": self.set_locale,
             # usage stats consent and the update check (window wire only)
             "get_privacy_settings": self.get_privacy_settings,
             "set_usage_stats": self.set_usage_stats,
@@ -6062,6 +6064,33 @@ class EngineDispatcher:
         self._persist_config_key(key, value)
         return {"ok": True, **self.get_config()}
 
+    def get_locale(self, **params: Any) -> dict:
+        """Return the configured and resolved UI locale (``locale_settings.py``)."""
+        from openadapt_desktop import locale_settings
+
+        return locale_settings.get_locale_status()
+
+    def set_locale(self, **params: Any) -> dict:
+        """Persist the user's locale preference (``auto``, ``en``, or ``zh-CN``)."""
+        from openadapt_desktop import i18n, locale_settings
+
+        requested = params.get("locale")
+        try:
+            locale_settings.write_configured_locale(requested)
+        except ValueError as exc:
+            message = str(exc)
+            return {
+                "ok": False,
+                "error": message,
+                "message": message,
+                "message_key": "common.error.invalid_locale",
+                "message_params": {"locale": str(requested)},
+            }
+        i18n.clear_cache()
+        status = locale_settings.get_locale_status()
+        self.emit("locale_changed", status)
+        return {"ok": True, **status}
+
     # ------------------------------------------- usage stats and updates
 
     def get_privacy_settings(self, **params: Any) -> dict:
@@ -6249,7 +6278,7 @@ class EngineDispatcher:
         """
         from openadapt_desktop.capabilities import capability_report
 
-        return capability_report()
+        return capability_report(include_i18n=True)
 
     # ------------------------------------------------------- review / egress
 

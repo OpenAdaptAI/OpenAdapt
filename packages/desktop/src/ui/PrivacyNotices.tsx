@@ -8,6 +8,7 @@
 // anonymous request and reports through UPDATE_STATUS. Installing stays a
 // person's step: the notice links to the release page.
 import { useEffect, useRef, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, EVT, engineInvoke, engineTry, onEngineEvent, openExternal } from "../lib/engine";
 import type { PrivacySettings, UpdateStatus } from "../lib/types";
 import { Button, Callout } from "./primitives";
@@ -23,6 +24,7 @@ export const USAGE_STATS_BODY =
 // `engineUp` re-reads once the local engine starts, so a question or notice
 // isn't lost when the window opens before the engine does.
 export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
+  const { t } = useT();
   const [ask, setAsk] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -44,21 +46,21 @@ export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
         { share },
       );
       if (!result.ok) {
-        setError(result.error || "Your choice wasn't saved.");
+        setError(result.error || t("ui.privacy.not_saved"));
         return;
       }
       setAsk(false);
     } catch {
-      setError("Your choice wasn't saved. Nothing is shared until it is.");
+      setError(t("ui.privacy.not_saved_nothing_shared"));
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="shadow-prompts" aria-label="Usage stats">
-      <Callout title={USAGE_STATS_TITLE}>
-        <p>{USAGE_STATS_BODY}</p>
+    <div className="shadow-prompts" aria-label={t("ui.privacy.usage_aria")}>
+      <Callout title={t("ui.privacy.title")}>
+        <p>{t("ui.privacy.body")}</p>
         <div className="row">
           <Button
             size="sm"
@@ -66,10 +68,10 @@ export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
             disabled={busy}
             onClick={() => void answer(true)}
           >
-            Share
+            {t("ui.privacy.share")}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void answer(false)}>
-            No thanks
+            {t("ui.privacy.no_thanks")}
           </Button>
         </div>
         {error && <p className="hint">{error}</p>}
@@ -82,13 +84,14 @@ export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
 // Off by default: the address field appears only after the box is ticked,
 // and nothing is sent until the person presses Subscribe.
 export function ReleaseNotesSignup() {
+  const { t } = useT();
   const [open, setOpen] = useState(false);
   const [email, setEmail] = useState("");
   const [state, setState] = useState<"idle" | "sending" | "sent" | "error">("idle");
   const [message, setMessage] = useState<string | null>(null);
 
   if (state === "sent") {
-    return <p className="hint" role="status">Thanks. Release notes will come by email.</p>;
+    return <p className="hint" role="status">{t("ui.privacy.release_notes_sent")}</p>;
   }
 
   async function subscribe() {
@@ -103,9 +106,9 @@ export function ReleaseNotesSignup() {
         setState("sent");
         return;
       }
-      setMessage(result.error || "That didn't go through.");
+      setMessage(result.error || t("ui.privacy.release_notes_failed"));
     } catch {
-      setMessage("That didn't go through.");
+      setMessage(t("ui.privacy.release_notes_failed"));
     }
     setState("error");
   }
@@ -118,14 +121,14 @@ export function ReleaseNotesSignup() {
           checked={open}
           onChange={(e) => setOpen(e.target.checked)}
         />
-        <span>{RELEASE_NOTES_LABEL}</span>
+        <span>{t("ui.privacy.release_notes_label")}</span>
       </label>
       {open && (
         <>
           <div className="row">
             <input
               type="email"
-              aria-label="Email for release notes"
+              aria-label={t("ui.privacy.release_notes_email_aria")}
               placeholder="you@company.com"
               autoComplete="email"
               value={email}
@@ -137,10 +140,10 @@ export function ReleaseNotesSignup() {
               disabled={state === "sending" || !email.trim()}
               onClick={() => void subscribe()}
             >
-              {state === "sending" ? "Sending…" : "Subscribe"}
+              {state === "sending" ? t("common.sending") : t("ui.privacy.subscribe")}
             </Button>
           </div>
-          <p className="hint">{RELEASE_NOTES_CONSENT}</p>
+          <p className="hint">{t("ui.privacy.release_notes_consent")}</p>
           {message && <p className="hint">{message}</p>}
         </>
       )}
@@ -149,6 +152,7 @@ export function ReleaseNotesSignup() {
 }
 
 export function UpdateNotice({ engineUp }: { engineUp: boolean }) {
+  const { t } = useT();
   const [status, setStatus] = useState<UpdateStatus | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
   // Bumped on every live UPDATE_STATUS event so a late initial GET cannot
@@ -179,17 +183,19 @@ export function UpdateNotice({ engineUp }: { engineUp: boolean }) {
   return (
     <div className="pairing-notice" role="status">
       <span>
-        OpenAdapt {status.latest_version} is available. You have{" "}
-        {status.current_version}.
+        {t("ui.privacy.update_available", {
+          latest: status.latest_version,
+          current: status.current_version,
+        })}
       </span>
       <span className="allow-actions">
         <button type="button" onClick={() => void openExternal(status.url)}>
-          Download
+          {t("common.download")}
         </button>
       </span>
       <button
         type="button"
-        aria-label="Dismiss update notice"
+        aria-label={t("ui.privacy.dismiss_update_aria")}
         onClick={() => setDismissed(status.latest_version)}
       >
         ×

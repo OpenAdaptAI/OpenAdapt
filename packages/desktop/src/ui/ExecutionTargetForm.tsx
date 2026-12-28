@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
+import { getActiveLocale, t as coreT } from "../i18n/core";
 import { CMD, engineTry } from "../lib/engine";
 import type {
   CapabilityReport,
@@ -60,15 +62,24 @@ export const CAPABILITY_PILLS: Record<
 export function capabilityPill(
   capability: SurfaceCapability | null | undefined,
 ): { label: string; tone: PillTone } {
+  const locale = getActiveLocale();
   if (!capability) {
-    return { label: "Checking availability", tone: "neutral" };
-  }
-  return (
-    CAPABILITY_PILLS[capability.state] ?? {
-      label: "Availability unknown",
+    return {
+      label: coreT("target.cap.checking", undefined, { locale }),
       tone: "neutral",
-    }
-  );
+    };
+  }
+  const base = CAPABILITY_PILLS[capability.state];
+  if (!base) {
+    return {
+      label: coreT("target.cap.unknown", undefined, { locale }),
+      tone: "neutral",
+    };
+  }
+  return {
+    label: coreT(`target.cap.${capability.state}`, undefined, { locale }),
+    tone: base.tone,
+  };
 }
 
 export type RdpMode = "network" | "window";
@@ -116,7 +127,7 @@ export function ExecutionTargetForm({
    */
   capabilities?: CapabilityReport | null;
 }) {
-  const selected = TARGETS[target.backend];
+  const { t } = useT();
   const rdpMode = rdpModeForTarget(target);
   const [fetched, setFetched] = useState<CapabilityReport | null>(null);
   const external = capabilities !== undefined;
@@ -136,6 +147,21 @@ export function ExecutionTargetForm({
   const capability = report?.surfaces?.[target.backend] ?? null;
   const pill = capabilityPill(capability);
 
+  function localizedCapabilityText(cap: SurfaceCapability): string {
+    const detailKey = cap.reason_key ?? cap.detail_key;
+    const detailParams = cap.reason_params ?? cap.detail_params ?? undefined;
+    const detailText =
+      detailKey && t(detailKey, detailParams) !== detailKey
+        ? t(detailKey, detailParams)
+        : cap.detail;
+    const remKey = cap.remediation_key;
+    const remText =
+      remKey && t(remKey, cap.remediation_params ?? undefined) !== remKey
+        ? t(remKey, cap.remediation_params ?? undefined)
+        : cap.remediation;
+    return [detailText, remText].filter(Boolean).join(" ");
+  }
+
   function selectBackend(backend: TargetBackend) {
     onChange(
       backend === "rdp"
@@ -153,7 +179,7 @@ export function ExecutionTargetForm({
 
   return (
     <>
-      <Field label="App type" htmlFor={`${idPrefix}-backend`}>
+      <Field label={t("target.app_type")} htmlFor={`${idPrefix}-backend`}>
         <select
           id={`${idPrefix}-backend`}
           className="input"
@@ -166,7 +192,7 @@ export function ExecutionTargetForm({
         >
           {(Object.keys(TARGETS) as TargetBackend[]).map((backend) => (
             <option key={backend} value={backend}>
-              {TARGETS[backend].label}
+              {t(`target.backend.${backend}.label`)}
             </option>
           ))}
         </select>
@@ -176,12 +202,11 @@ export function ExecutionTargetForm({
         id={`${idPrefix}-backend-description`}
       >
         <Pill tone={pill.tone}>{pill.label}</Pill>
-        <span className="page-sub">{selected.description}</span>
+        <span className="page-sub">{t(`target.backend.${target.backend}.desc`)}</span>
       </div>
       {capability && capability.state !== "available" && (
         <p className="page-sub" data-testid={`${idPrefix}-capability-detail`}>
-          {capability.detail}
-          {capability.remediation ? ` ${capability.remediation}` : ""}
+          {localizedCapabilityText(capability)}
         </p>
       )}
 
@@ -218,16 +243,17 @@ function TargetFields({
   disabled: boolean;
   urlRequired: boolean;
 }) {
+  const { t } = useT();
   switch (target.backend) {
     case "web":
       return (
         <>
           <Field
-            label="Page URL"
+            label={t("target.web.url_label")}
             hint={
               urlRequired
-                ? "Enter the full address of the page you'll work in, starting with http:// or https://."
-                : "Leave blank to use Flow's bundled local demonstration."
+                ? t("target.web.url_hint_required")
+                : t("target.web.url_hint_optional")
             }
             htmlFor={`${idPrefix}-web-url`}
             hintId={`${idPrefix}-web-url-hint`}
@@ -245,8 +271,8 @@ function TargetFields({
             />
           </Field>
           <Field
-            label="Signed-in browser (optional)"
-            hint="The local debugging address of the browser you're signed in to. Runs then start there, already signed in, instead of in a new browser at the sign-in page."
+            label={t("target.web.cdp_label")}
+            hint={t("target.web.cdp_hint")}
             htmlFor={`${idPrefix}-web-cdp`}
             hintId={`${idPrefix}-web-cdp-hint`}
           >
@@ -276,8 +302,8 @@ function TargetFields({
     case "windows":
       return (
         <Field
-          label="Windows connection"
-          hint="The WAA agent URL on this machine or through your approved tunnel."
+          label={t("target.windows.label")}
+          hint={t("target.windows.hint")}
           htmlFor={`${idPrefix}-windows-agent`}
           hintId={`${idPrefix}-windows-agent-hint`}
         >
@@ -298,8 +324,8 @@ function TargetFields({
       return (
         <>
           <Field
-            label="Mac application"
-            hint="The owner application, for example TextEdit."
+            label={t("target.macos.app_label")}
+            hint={t("target.macos.app_hint")}
             htmlFor={`${idPrefix}-macos-app`}
             hintId={`${idPrefix}-macos-app-hint`}
           >
@@ -314,8 +340,8 @@ function TargetFields({
             />
           </Field>
           <Field
-            label="Window title"
-            hint="Optional title substring; ambiguous matches stop safely."
+            label={t("target.window_title_label")}
+            hint={t("target.macos.title_hint")}
             htmlFor={`${idPrefix}-macos-window-title`}
             hintId={`${idPrefix}-macos-window-title-hint`}
           >
@@ -336,8 +362,8 @@ function TargetFields({
       return (
         <>
           <Field
-            label="Linux application"
-            hint="Exact AT-SPI application name."
+            label={t("target.linux.app_label")}
+            hint={t("target.linux.app_hint")}
             htmlFor={`${idPrefix}-linux-app`}
             hintId={`${idPrefix}-linux-app-hint`}
           >
@@ -352,8 +378,8 @@ function TargetFields({
             />
           </Field>
           <Field
-            label="Window title"
-            hint="Exact top-level title; zero or multiple matches stop safely."
+            label={t("target.window_title_label")}
+            hint={t("target.linux.title_hint")}
             htmlFor={`${idPrefix}-linux-window-title`}
             hintId={`${idPrefix}-linux-window-title-hint`}
           >
@@ -381,10 +407,7 @@ function TargetFields({
                 setField("linux_allow_physical_input", event.target.checked)
               }
             />
-            <span>
-              Allow window-bound physical input if native AT-SPI action is
-              unavailable
-            </span>
+            <span>{t("target.linux.physical_input")}</span>
           </label>
         </>
       );
@@ -395,12 +418,12 @@ function TargetFields({
             className="field target-fieldset"
             disabled={disabled}
           >
-            <legend>RDP connection</legend>
+            <legend>{t("target.rdp.connection")}</legend>
             <div className="seg radio-seg">
               {(
                 [
-                  ["network", "Network host"],
-                  ["window", "Local client window"],
+                  ["network", t("target.rdp.mode_network")],
+                  ["window", t("target.rdp.mode_window")],
                 ] as const
               ).map(([mode, label]) => (
                 <label
@@ -421,8 +444,8 @@ function TargetFields({
           </fieldset>
           {rdpMode === "network" ? (
             <Field
-              label="RDP host"
-              hint="Host name or IP only. Credentials stay in the deployment config."
+              label={t("target.rdp.host_label")}
+              hint={t("target.rdp.host_hint")}
               htmlFor={`${idPrefix}-rdp-host`}
               hintId={`${idPrefix}-rdp-host-hint`}
             >
@@ -439,8 +462,8 @@ function TargetFields({
             </Field>
           ) : (
             <Field
-              label="Client window owner"
-              hint="Exact local app/process that paints the remote session."
+              label={t("target.rdp.window_owner_label")}
+              hint={t("target.rdp.window_owner_hint")}
               htmlFor={`${idPrefix}-rdp-window`}
               hintId={`${idPrefix}-rdp-window-hint`}
             >
@@ -467,14 +490,12 @@ function TargetFields({
     case "citrix":
       return (
         <>
-          <Callout tone="info" title="Open the session first">
-            OpenAdapt targets the Citrix Workspace or Viewer window already
-            running on this computer. The default owner is selected for your
-            operating system.
+          <Callout tone="info" title={t("target.citrix.callout_title")}>
+            {t("target.citrix.callout_body")}
           </Callout>
           <Field
-            label="Ready-screen text"
-            hint="Stable text that confirms the intended app is open before input."
+            label={t("target.readiness_label")}
+            hint={t("target.citrix.readiness_hint")}
             htmlFor={`${idPrefix}-citrix-readiness`}
             hintId={`${idPrefix}-citrix-readiness-hint`}
           >
@@ -521,12 +542,13 @@ function RemoteWindowFields({
   showWindowTitle: boolean;
   disabled: boolean;
 }) {
+  const { t } = useT();
   return (
     <>
       {citrix && (
         <Field
-          label="Workspace window owner"
-          hint="Optional override for a nonstandard Citrix client name."
+          label={t("target.citrix.owner_label")}
+          hint={t("target.citrix.owner_hint")}
           htmlFor={`${idPrefix}-window`}
           hintId={`${idPrefix}-window-hint`}
         >
@@ -543,8 +565,8 @@ function RemoteWindowFields({
       )}
       {showWindowTitle && (
         <Field
-          label="Session window title"
-          hint="Optional exact title to disambiguate multiple remote sessions."
+          label={t("target.remote.title_label")}
+          hint={t("target.remote.title_hint")}
           htmlFor={`${idPrefix}-window-title`}
           hintId={`${idPrefix}-window-title-hint`}
         >
@@ -562,8 +584,8 @@ function RemoteWindowFields({
       )}
       {!citrix && (
         <Field
-          label="Ready-screen text"
-          hint="Optional stable text checked on the current remote frame before input."
+          label={t("target.readiness_label")}
+          hint={t("target.remote.readiness_hint")}
           htmlFor={`${idPrefix}-readiness`}
           hintId={`${idPrefix}-readiness-hint`}
         >

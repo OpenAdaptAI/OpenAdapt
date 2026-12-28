@@ -12,6 +12,7 @@ import React, { useMemo, useState } from "react";
 import ReactDOM from "react-dom/client";
 import "@openadapt/program-graph/styles.css";
 import "../styles/app.css";
+import { I18nProvider, useT } from "../i18n/context";
 import { Stops, type StopBackend } from "../screens/Stops";
 import type { StopCard } from "../lib/types";
 
@@ -39,6 +40,7 @@ const DRILL_URL = new URLSearchParams(location.search).get("drill") ??
   "/benchmark/stop_queue/drill-2026-10-24.json";
 
 function Results({ answers, stops }: { answers: Answer[]; stops: DrillStop[] }) {
+  const { t } = useT();
   const correct = answers.filter((a) => a.correct).length;
   const hard = answers.filter((a) => a.hard);
   const caught = hard.filter((a) => a.correct).length;
@@ -69,21 +71,24 @@ function Results({ answers, stops }: { answers: Answer[]; stops: DrillStop[] }) 
       <header className="simple-head">
         <div>
           <h1>
-            {correct} of {stops.length} right
+            {t("practice.score_title", { correct, total: stops.length })}
           </h1>
           <p className="simple-sub">
-            You caught {caught} of {hard.length} hard stops: a possible match that was a
-            different person, or a save that went in wrong.
+            {t("practice.score_sub", { caught, total: hard.length })}
           </p>
         </div>
       </header>
       {misses.length > 0 && (
         <section>
-          <h3>To look at again</h3>
+          <h3>{t("practice.misses_title")}</h3>
           <ul>
             {misses.map((a) => (
               <li key={a.item_id}>
-                {a.item_id}: you chose "{a.choice}"; right was {a.expected.join(" or ")}.
+                {t("practice.miss_line", {
+                  id: a.item_id,
+                  choice: a.choice,
+                  expected: a.expected.join(" / "),
+                })}
               </li>
             ))}
           </ul>
@@ -91,18 +96,16 @@ function Results({ answers, stops }: { answers: Answer[]; stops: DrillStop[] }) 
       )}
       <p>
         <a className="btn btn-primary" href={blob} download="stop-queue-practice.json">
-          Download the results
+          {t("practice.download_results")}
         </a>
       </p>
-      <p className="fine-print">
-        The file holds each answer and how long its card was on screen, for the
-        seconds-per-stop measurement.
-      </p>
+      <p className="fine-print">{t("practice.fine_print")}</p>
     </div>
   );
 }
 
 function Practice() {
+  const { t } = useT();
   const [stops, setStops] = useState<DrillStop[] | null>(null);
   const [answers, setAnswers] = useState<Answer[]>([]);
   const [error, setError] = useState("");
@@ -148,14 +151,16 @@ function Practice() {
     };
   }, [stops]);
 
-  if (error) return <p className="notice warn">The drill didn't load: {error}</p>;
-  if (!stops || !backend) return <p className="simple-sub">Loading the drill…</p>;
+  if (error) return <p className="notice warn">{t("practice.load_error", { error })}</p>;
+  if (!stops || !backend) return <p className="simple-sub">{t("practice.loading")}</p>;
   if (answers.length >= stops.length) return <Results answers={answers} stops={stops} />;
-  return <Stops backend={backend} title="Practice: review stops" />;
+  return <Stops backend={backend} title={t("practice.title")} />;
 }
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <Practice />
+    <I18nProvider syncBackend={false}>
+      <Practice />
+    </I18nProvider>
   </React.StrictMode>,
 );

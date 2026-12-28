@@ -5,6 +5,7 @@
 // the notice changed, the profile is open elsewhere, or attach can't be
 // verified; this component only shows what the engine says.
 import { useCallback, useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { Button, Callout, Field } from "./primitives";
 
@@ -44,6 +45,7 @@ export function ChromeProfilePicker({
   idPrefix: string;
   onEndpoint: (endpoint: string | undefined) => void;
 }) {
+  const { t } = useT();
   const [profiles, setProfiles] = useState<ChromeProfile[]>([]);
   const [selected, setSelected] = useState<string>("");
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -76,7 +78,7 @@ export function ChromeProfilePicker({
       try {
         const reply = await engineInvoke<Reply>(cmd, params);
         if (!reply.ok) {
-          setError(reply.error ?? "OpenAdapt couldn't do that. Nothing changed.");
+          setError(reply.error ?? t("needs_you.error_resolve"));
           return null;
         }
         return reply;
@@ -87,7 +89,7 @@ export function ChromeProfilePicker({
         setBusy(false);
       }
     },
-    [],
+    [t],
   );
 
   const showNotice = useCallback(async (mode: "create" | "reack") => {
@@ -97,9 +99,9 @@ export function ChromeProfilePicker({
       setAgreed(false);
       setAgreeing(mode);
     } else {
-      setError("OpenAdapt couldn't load the notice. Nothing changed.");
+      setError(t("chrome_profile.notice_load_error"));
     }
-  }, []);
+  }, [t]);
 
   const current = profiles.find((p) => p.profile_id === selected) ?? null;
 
@@ -158,8 +160,8 @@ export function ChromeProfilePicker({
     <div className="chrome-profile" data-testid="chrome-profile-picker">
       {profiles.length > 0 && (
         <Field
-          label="OpenAdapt Chrome profile (optional)"
-          hint="Opens Google Chrome on a separate profile you signed in to before. Recordings and runs then start there, already signed in."
+          label={t("chrome_profile.label")}
+          hint={t("chrome_profile.hint")}
           htmlFor={selectId}
           hintId={`${selectId}-hint`}
         >
@@ -174,7 +176,7 @@ export function ChromeProfilePicker({
             {profiles.map((p) => (
               <option key={p.profile_id} value={p.profile_id}>
                 {p.name}
-                {p.open ? " (open)" : ""}
+                {p.open ? t("chrome_profile.open_suffix") : ""}
               </option>
             ))}
           </select>
@@ -183,25 +185,25 @@ export function ChromeProfilePicker({
       <div className="row">
         {current && current.consent_current && !current.open && (
           <Button variant="primary" disabled={disabled || busy} onClick={() => void open()}>
-            Open in Chrome
+            {t("chrome_profile.open_button")}
           </Button>
         )}
         {current && current.open && (
           <Button disabled={disabled || busy} onClick={() => void close()}>
-            Close Chrome window
+            {t("chrome_profile.close_button")}
           </Button>
         )}
         {current && !current.consent_current && (
           <Button disabled={disabled || busy} onClick={() => void showNotice("reack")}>
-            Review the notice again
+            {t("chrome_profile.review_notice")}
           </Button>
         )}
         <Button disabled={disabled || busy} onClick={() => void showNotice("create")}>
-          {profiles.length ? "New Chrome profile" : "Use a Chrome profile"}
+          {profiles.length ? t("chrome_profile.new_button") : t("chrome_profile.use_button")}
         </Button>
         {current && !current.open && (
           <Button variant="danger" disabled={disabled || busy} onClick={() => void remove()}>
-            Delete profile
+            {t("chrome_profile.delete_button")}
           </Button>
         )}
       </div>
@@ -211,7 +213,7 @@ export function ChromeProfilePicker({
             {notice.text}
           </div>
           {agreeing === "create" && (
-            <Field label="Profile name" htmlFor={nameId}>
+            <Field label={t("chrome_profile.name_label")} htmlFor={nameId}>
               <input
                 id={nameId}
                 className="input"
@@ -219,7 +221,7 @@ export function ChromeProfilePicker({
                 disabled={busy}
                 maxLength={60}
                 onChange={(event) => setName(event.target.value)}
-                placeholder="Work portals"
+                placeholder={t("chrome_profile.name_placeholder")}
               />
             </Field>
           )}
@@ -231,7 +233,7 @@ export function ChromeProfilePicker({
               disabled={busy}
               onChange={(event) => setAgreed(event.target.checked)}
             />{" "}
-            I've read this and agree
+            {t("chrome_profile.agree_checkbox")}
           </label>
           <div className="row">
             <Button
@@ -239,16 +241,16 @@ export function ChromeProfilePicker({
               disabled={busy || !agreed || (agreeing === "create" && !name.trim())}
               onClick={() => void agree()}
             >
-              Agree
+              {t("chrome_profile.agree_button")}
             </Button>
             <Button disabled={busy} onClick={() => setAgreeing(null)}>
-              Cancel
+              {t("common.cancel")}
             </Button>
           </div>
         </Callout>
       )}
       {error && (
-        <Callout tone="warn" title="Chrome profile">
+        <Callout tone="warn" title={t("chrome_profile.error_title")}>
           {error}
         </Callout>
       )}

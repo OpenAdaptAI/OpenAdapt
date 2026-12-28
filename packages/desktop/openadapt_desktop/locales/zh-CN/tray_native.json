@@ -1,0 +1,16 @@
+{
+  "tray.tooltip.default": "OpenAdapt Desktop",
+  "tray.tooltip.shadow_on": "OpenAdapt Desktop：影子模式已开启",
+  "tray.tooltip.shadow_paused": "OpenAdapt Desktop：影子模式已暂停",
+  "tray.title.shadow_on": "影子",
+  "tray.title.shadow_paused": "影子已暂停",
+  "tray.open_openadapt": "打开 OpenAdapt",
+  "tray.shadow.checking": "影子模式：检查中…",
+  "tray.shadow.on": "影子模式：已开启",
+  "tray.shadow.paused": "影子模式：已暂停",
+  "tray.shadow.off": "影子模式：已关闭",
+  "tray.shadow.pause": "暂停影子模式",
+  "tray.shadow.resume": "恢复影子模式",
+  "tray.shadow.settings": "影子模式设置…",
+  "tray.quit": "退出"
+}

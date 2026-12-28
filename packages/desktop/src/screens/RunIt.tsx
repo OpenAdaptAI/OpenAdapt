@@ -11,6 +11,7 @@
 // person has seen it. Continuing a paused list needs the engine to hold the
 // list (not built yet), so the rest of the items run as a new list.
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useT } from "../i18n/context";
 import { onlyProblemsComeToYou } from "../lib/approvalMode";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { humanizeInput, plainResult, resultCopy, sentenceCase } from "../lib/outcomes";
@@ -49,8 +50,8 @@ type ItemState =
     }
   | { state: "refused"; reason: string };
 
-function targetSummary(target: ExecutionTarget | null): string {
-  if (!target) return "Not set";
+function targetSummary(target: ExecutionTarget | null, notSetLabel: string): string {
+  if (!target) return notSetLabel;
   const label = TARGETS[target.backend]?.label ?? target.backend;
   const where =
     target.url ||
@@ -77,6 +78,7 @@ export function RunIt({
   onResults: () => void;
   onRunningChange?: (running: boolean) => void;
 }) {
+  const { t, tp } = useT();
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [inputs, setInputs] = useState<QualificationParameter[] | null>(null);
@@ -106,7 +108,7 @@ export function RunIt({
         engineTry<TaskInputs>(
           CMD.GET_TASK_INPUTS,
           { workflow_id: workflowId },
-          { ok: false, workflow_id: workflowId, error: "The local engine isn't answering." },
+          { ok: false, workflow_id: workflowId, error: t("run_it.engine_not_answering") },
         ),
         engineTry<ApprovalModeState | null>(
           CMD.GET_APPROVAL_MODE,
@@ -117,7 +119,7 @@ export function RunIt({
       setMode(approval && approval.ok ? approval : null);
       setWorkflow((Array.isArray(list) ? list : []).find((item) => item.id === workflowId) ?? null);
       if (!details.ok) {
-        setLoadError(details.error || "Desktop couldn't read this workflow's inputs.");
+        setLoadError(details.error || t("run_it.read_inputs_error"));
         setInputs([]);
         return;
       }
@@ -191,7 +193,7 @@ export function RunIt({
       for (const item of parsed.items) {
         if (item.problems.length) continue;
         if (stopRequested.current) {
-          setBatchNote("Stopped after the item that was running. The rest didn't run.");
+          setBatchNote(t("run_it.batch_stopped_user"));
           break;
         }
         next[item.position] = { state: "running" };
@@ -218,14 +220,14 @@ export function RunIt({
           };
           setStates([...next]);
           setBatchNote(
-            `OpenAdapt lost track of item ${item.position + 1} (${String(error)}). Check that record before you run more.`,
+            t("run_it.batch_lost_track", { n: item.position + 1, error: String(error) }),
           );
           break;
         }
         if (response.pre_action_refusal || !response.item) {
           next[item.position] = {
             state: "refused",
-            reason: response.error || "OpenAdapt didn't start this item.",
+            reason: response.error || t("run_it.batch_did_not_start"),
           };
           setStates([...next]);
           if (/may have gone through/i.test(response.error ?? "")) {
@@ -253,24 +255,18 @@ export function RunIt({
         ) {
           // Nobody answered: the next items would only wait the same way.
           setStoppedAt(item.position);
-          setBatchNote(
-            `Nobody approved the save for item ${item.position + 1} in time, so OpenAdapt stopped the list there. Nothing was saved for that item. Run the rest as a new list when you're at the computer.`,
-          );
+          setBatchNote(t("run_it.batch_approval_timeout", { n: item.position + 1 }));
           break;
         }
         if (onlyProblems && needsPerson) {
           // With the switch on, any item that needs a person stops the list.
           const label = response.item.label ? ` (${response.item.label})` : "";
           setStoppedAt(item.position);
-          setBatchNote(
-            `Item ${item.position + 1}${label} needs you, so OpenAdapt stopped the list there. Answer it in Needs you, then run the items after it as a new list.`,
-          );
+          setBatchNote(t("run_it.batch_needs_you", { n: item.position + 1, label }));
           break;
         }
         if (plain.key !== "done_checked" && !plain.nothingWritten) {
-          setBatchNote(
-            `The save for item ${item.position + 1} may have gone through. OpenAdapt stopped the list so a person can check that record first.`,
-          );
+          setBatchNote(t("run_it.batch_uncertain_save", { n: item.position + 1 }));
           break;
         }
       }
@@ -310,45 +306,43 @@ export function RunIt({
   const attempted = states.filter((item) => item.state === "finished").length;
 
   const sources = [
-    { value: "paste" as const, label: "Paste a list" },
-    { value: "file" as const, label: "Open a spreadsheet" },
-    { value: "one" as const, label: "Type one" },
+    { value: "paste" as const, label: t("run_it.source_paste") },
+    { value: "file" as const, label: t("run_it.source_file") },
+    { value: "one" as const, label: t("run_it.source_one") },
   ];
 
   return (
     <div className="content simple">
       <PageHead
-        title={workflow ? `Run: ${workflow.name}` : "Run it"}
+        title={workflow ? t("run_it.title_named", { name: workflow.name }) : t("run_it.title_default")}
         sub={
           onlyProblems
-            ? "Only problems come to you. OpenAdapt saves each item without asking first, reads the record back, and stops the list at the first item that needs you."
-            : "Give OpenAdapt the items to work on. It does them one at a time. Before each save, it shows you the filled form and waits for you to approve. After it saves, it checks the record, and it stops to ask you when something doesn't match."
+            ? t("run_it.sub_only_problems")
+            : t("run_it.sub_default")
         }
       />
 
       {loadError && (
-        <Callout tone="warn" title="Desktop couldn't read this workflow">
+        <Callout tone="warn" title={t("run_it.load_error_title")}>
           {loadError}
         </Callout>
       )}
       {notReady && (
-        <Callout tone="info" title="Check this workflow first">
-          OpenAdapt runs a workflow on real items only after it's checked and
-          approved.
+        <Callout tone="info" title={t("run_it.check_first_title")}>
+          {t("run_it.check_first_body")}
           <div className="callout-actions">
             <Button size="sm" variant="primary" onClick={() => onCheck(workflowId)}>
-              Check it
+              {t("run_it.check_it")}
             </Button>
           </div>
         </Callout>
       )}
       {blocked && (
-        <Callout tone="warn" title="Check a record before running more">
-          A save from an earlier item may have gone through. Look at that
-          record and answer it in Needs you. Then come back here.
+        <Callout tone="warn" title={t("run_it.blocked_title")}>
+          {t("run_it.blocked_body")}
           <div className="callout-actions">
             <Button size="sm" onClick={onNeedsYou}>
-              Open Needs you
+              {t("run_it.open_needs_you")}
             </Button>
           </div>
         </Callout>
@@ -356,12 +350,12 @@ export function RunIt({
 
       <section className="run-panel" aria-labelledby={`${idPrefix}-items`}>
         <div className="run-panel-head">
-          <h2 id={`${idPrefix}-items`}>Items</h2>
+          <h2 id={`${idPrefix}-items`}>{t("run_it.items_heading")}</h2>
           <SegControl options={sources} value={source} onChange={setSource} />
         </div>
         {Object.keys(fixed).length > 0 && (
           <p className="input-chips">
-            <span>Same on every item:</span>
+            <span>{t("run_it.same_on_every")}</span>
             {Object.entries(fixed).map(([name, value]) => (
               <span className="chip-plain" key={name}>
                 {sentenceCase(humanizeInput(name))}: {value}
@@ -371,11 +365,11 @@ export function RunIt({
         )}
         {declared.length > 0 && (
           <p className="input-chips">
-            <span>Each item needs:</span>
+            <span>{t("run_it.each_needs")}</span>
             {declared.map((input) => (
               <span className="chip-plain" key={input.name}>
                 {sentenceCase(humanizeInput(input.name))}
-                {!input.required && <em> (optional)</em>}
+                {!input.required && <em>{t("run_it.optional")}</em>}
               </span>
             ))}
           </p>
@@ -383,8 +377,8 @@ export function RunIt({
 
         {source === "paste" && (
           <Field
-            label="Paste rows from a spreadsheet or a list"
-            hint="Put the column names in the first row. For a workflow with one value, one item per line is enough."
+            label={t("run_it.paste_label")}
+            hint={t("run_it.paste_hint")}
             htmlFor={`${idPrefix}-paste`}
           >
             <textarea
@@ -408,8 +402,8 @@ export function RunIt({
         )}
         {source === "file" && (
           <Field
-            label="Open a spreadsheet"
-            hint="Save the sheet as CSV first (File, Save as, CSV). The first row names the columns. The file is read here and isn't uploaded."
+            label={t("run_it.file_label")}
+            hint={t("run_it.file_hint")}
             htmlFor={`${idPrefix}-file`}
           >
             <input
@@ -423,7 +417,7 @@ export function RunIt({
                 if (file) void readFile(file);
               }}
             />
-            {fileName && <span className="hint">Opened {fileName}</span>}
+            {fileName && <span className="hint">{t("run_it.opened_file", { name: fileName })}</span>}
           </Field>
         )}
         {source === "one" && (
@@ -450,7 +444,7 @@ export function RunIt({
         )}
 
         {parsed.error && (
-          <Callout tone="info" title="OpenAdapt can't read this list yet">
+          <Callout tone="info" title={t("run_it.cant_read_title")}>
             {parsed.error}
           </Callout>
         )}
@@ -464,21 +458,25 @@ export function RunIt({
           <p className="simple-sub">
             {plural(parsed.items.length, "item")}.{" "}
             {ready.length === parsed.items.length
-              ? "All ready."
-              : `${ready.length} ready. ${plural(parsed.items.length - ready.length, "item")} with a problem won't run.`}
+              ? t("run_it.all_ready")
+              : tp("run_it.some_ready", parsed.items.length - ready.length, {
+                  ready: ready.length,
+                })}
             {parsed.ignored.length > 0 &&
-              ` Ignored column${parsed.ignored.length === 1 ? "" : "s"}: ${parsed.ignored.join(", ")}.`}
+              tp("run_it.ignored_cols", parsed.ignored.length, {
+                cols: parsed.ignored.join(", "),
+              })}
           </p>
         )}
       </section>
 
       <section className="run-panel" aria-labelledby={`${idPrefix}-where`}>
         <div className="run-panel-head">
-          <h2 id={`${idPrefix}-where`}>Where it runs</h2>
-          <span className="simple-sub">{targetSummary(target)}</span>
+          <h2 id={`${idPrefix}-where`}>{t("run_it.where_heading")}</h2>
+          <span className="simple-sub">{targetSummary(target, t("run_it.target_not_set"))}</span>
         </div>
         <details className="technical">
-          <summary>Change where it runs</summary>
+          <summary>{t("run_it.change_where")}</summary>
           <div className="technical-body">
             {target && (
               <ExecutionTargetForm
@@ -489,8 +487,8 @@ export function RunIt({
               />
             )}
             <Field
-              label="Deployment settings file (for IT)"
-              hint="Optional. A local YAML or JSON file with record-check and policy settings."
+              label={t("run_it.deployment_label")}
+              hint={t("run_it.deployment_hint")}
               htmlFor={`${idPrefix}-config`}
             >
               <input
@@ -511,18 +509,18 @@ export function RunIt({
         {running ? (
           <>
             <Status tone="run" icon="dot">
-              {`Running: ${attempted} of ${ready.length} done`}
-              {needYou > 0 ? `, ${needYou} need you` : ""}
+              {t("run_it.running_status", { attempted, total: ready.length })}
+              {needYou > 0 ? t("run_it.running_need_you", { count: needYou }) : ""}
             </Status>
             <Button onClick={() => (stopRequested.current = true)}>
-              Stop after this item
+              {t("run_it.stop_after")}
             </Button>
           </>
         ) : finished ? (
-          <Button onClick={startNewList}>Start a new list</Button>
+          <Button onClick={startNewList}>{t("run_it.start_new_list")}</Button>
         ) : (
           <Button variant="primary" disabled={!canRun} onClick={() => void runAll()}>
-            {ready.length > 0 ? `Run ${plural(ready.length, "item")}` : "Run"}
+            {ready.length > 0 ? tp("run_it.run_items", ready.length) : t("run_it.run_button")}
           </Button>
         )}
       </div>
@@ -531,15 +529,15 @@ export function RunIt({
         <section className="run-summary" aria-live="polite">
           <h2>
             {stoppedAt !== null
-              ? `Stopped at item ${stoppedAt + 1}`
+              ? t("run_it.stopped_at", { n: stoppedAt + 1 })
               : needYou === 0 && notRun === 0
-                ? "All done and checked"
-                : "Finished this list"}
+                ? t("run_it.all_done")
+                : t("run_it.finished_list")}
           </h2>
           <p>
-            {plural(done, "item")} done and checked.
-            {needYou > 0 && ` ${plural(needYou, "item")} need${needYou === 1 ? "s" : ""} you.`}
-            {notRun > 0 && ` ${plural(notRun, "item")} didn't run.`}
+            {tp("run_it.summary_done", done)}
+            {needYou > 0 && tp("run_it.summary_need_you", needYou)}
+            {notRun > 0 && tp("run_it.summary_not_run", notRun)}
           </p>
           {batchNote && (
             <p className="run-summary-note">
@@ -550,10 +548,10 @@ export function RunIt({
           <div className="row">
             {needYou > 0 && (
               <Button variant="primary" onClick={onNeedsYou}>
-                Open Needs you
+                {t("run_it.open_needs_you")}
               </Button>
             )}
-            <Button onClick={onResults}>See results</Button>
+            <Button onClick={onResults}>{t("run_it.see_results")}</Button>
           </div>
         </section>
       )}
@@ -570,6 +568,7 @@ function ItemTable({
   inputs: QualificationParameter[];
   states: ItemState[];
 }) {
+  const { t } = useT();
   const shown = items.slice(0, 50);
   return (
     <div className="table-scroll">
@@ -580,7 +579,7 @@ function ItemTable({
             {inputs.map((input) => (
               <th key={input.name}>{sentenceCase(humanizeInput(input.name))}</th>
             ))}
-            <th>Status</th>
+            <th>{t("common.status")}</th>
           </tr>
         </thead>
         <tbody>
@@ -604,7 +603,7 @@ function ItemTable({
       </table>
       {items.length > shown.length && (
         <p className="fine-print">
-          Showing the first {shown.length} of {items.length}. All of them run.
+          {t("run_it.showing_first", { shown: shown.length, total: items.length })}
         </p>
       )}
     </div>
@@ -612,6 +611,7 @@ function ItemTable({
 }
 
 function ItemStatus({ item, state }: { item: ParsedItem; state?: ItemState }) {
+  const { t } = useT();
   if (!state) {
     return item.problems.length ? (
       <Status tone="warn" icon="attention">
@@ -619,7 +619,7 @@ function ItemStatus({ item, state }: { item: ParsedItem; state?: ItemState }) {
       </Status>
     ) : (
       <Status tone="neutral" icon="ring">
-        Ready
+        {t("run_it.status.ready")}
       </Status>
     );
   }
@@ -627,31 +627,31 @@ function ItemStatus({ item, state }: { item: ParsedItem; state?: ItemState }) {
     case "waiting":
       return (
         <Status tone="neutral" icon="ring">
-          Waiting
+          {t("run_it.status.waiting")}
         </Status>
       );
     case "running":
       return (
         <Status tone="run" icon="dot">
-          Running
+          {t("run_it.status.running")}
         </Status>
       );
     case "not_run":
       return (
         <Status tone="neutral" icon="minus">
-          Not run
+          {t("run_it.status.not_run")}
         </Status>
       );
     case "skipped":
       return (
         <Status tone="neutral" icon="minus">
-          {`Skipped: ${state.reason}`}
+          {t("run_it.status.skipped", { reason: state.reason })}
         </Status>
       );
     case "refused":
       return (
         <Status tone="neutral" icon="minus">
-          {`Didn't start: ${state.reason}`}
+          {t("run_it.status.refused", { reason: state.reason })}
         </Status>
       );
     case "finished": {

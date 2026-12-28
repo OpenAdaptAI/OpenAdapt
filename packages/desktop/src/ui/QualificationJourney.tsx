@@ -1,12 +1,13 @@
+import { useT } from "../i18n/context";
 import { qualificationJourney } from "../lib/qualificationJourney";
 import type { QualificationProject } from "../lib/types";
 import { Card, CardHead } from "./primitives";
 
-function stateLabel(state: ReturnType<typeof qualificationJourney>[number]["state"]): string {
-  if (state === "complete") return "Complete";
-  if (state === "current") return "Next";
-  if (state === "ready") return "Ready";
-  return "Waiting";
+function stateLabelKey(state: ReturnType<typeof qualificationJourney>[number]["state"]): string {
+  if (state === "complete") return "ui.journey.complete";
+  if (state === "current") return "ui.journey.next";
+  if (state === "ready") return "ui.journey.ready";
+  return "ui.journey.waiting";
 }
 
 export function QualificationJourney({
@@ -14,6 +15,7 @@ export function QualificationJourney({
 }: {
   project: QualificationProject;
 }) {
+  const { t } = useT();
   const steps = qualificationJourney(project);
   const active =
     steps.find((step) => step.state === "current") ||
@@ -30,7 +32,11 @@ export function QualificationJourney({
   return (
     <Card className="qualification-journey" data-testid="qualification-journey">
       <CardHead
-        title={active ? `Next: ${active.label}` : "Qualification is ready"}
+        title={
+          active
+            ? t("ui.journey.next_title", { label: active.label })
+            : t("ui.journey.ready_title")
+        }
         sub={active?.detail}
       />
       <ol className="qualification-journey-steps">
@@ -43,7 +49,7 @@ export function QualificationJourney({
               className="qualification-journey-button"
               type="button"
               title={step.detail}
-              aria-label={`Open ${step.label}`}
+              aria-label={t("ui.journey.open_aria", { label: step.label })}
               onClick={() => openStep(step.targetId)}
             >
               <span className="qualification-journey-index" aria-hidden="true">
@@ -52,7 +58,7 @@ export function QualificationJourney({
               <span className="qualification-journey-copy">
                 <strong>{step.label}</strong>
                 <span className="qualification-journey-state">
-                  {stateLabel(step.state)}
+                  {t(stateLabelKey(step.state))}
                 </span>
               </span>
             </button>

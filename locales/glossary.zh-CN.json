@@ -1,0 +1,247 @@
+{
+  "schema_version": "openadapt.glossary/v1",
+  "locale": "zh-CN",
+  "aligned_with": [
+    "openadapt.vocabulary/v1",
+    "openadapt.plain-outcomes/v1"
+  ],
+  "do_not_translate": [
+    "OpenAdapt",
+    "OpenAdapt Co-Pilot",
+    "OpenAdapt Desktop",
+    "MCP",
+    "Ed25519",
+    "SHA-256",
+    "CDP",
+    "WAL",
+    "Playwright",
+    "Tauri",
+    "Chrome",
+    "GitHub",
+    "JSON",
+    "API"
+  ],
+  "terms": [
+    {
+      "id": "workflow",
+      "en_business": "workflow",
+      "en_technical": [],
+      "zh_business": "工作流",
+      "zh_detail": "工作流"
+    },
+    {
+      "id": "recording",
+      "en_business": "showing the task",
+      "en_also_business": ["recording"],
+      "en_technical": ["demonstration", "capture", "trace"],
+      "zh_business": "示教录制",
+      "zh_also_business": ["录制"],
+      "zh_detail": "录制轨迹 (trace)"
+    },
+    {
+      "id": "automation",
+      "en_business": "the automation",
+      "en_technical": ["program", "compiled program", "bundle", "compile"],
+      "zh_business": "自动化程序",
+      "zh_detail": "编译产物 (bundle)"
+    },
+    {
+      "id": "run",
+      "en_business": "run",
+      "en_technical": ["replay"],
+      "zh_business": "执行",
+      "zh_also_business": ["运行"],
+      "zh_detail": "回放 (replay)"
+    },
+    {
+      "id": "receipt",
+      "en_business": "receipt",
+      "en_also_business": ["signed receipt"],
+      "en_technical": ["Seal", "attestation"],
+      "zh_business": "执行回执",
+      "zh_also_business": ["签名回执"],
+      "zh_detail": "加密回执 (Seal)"
+    },
+    {
+      "id": "readiness_test",
+      "en_business": "readiness test",
+      "en_technical": ["qualification profile", "qualification", "admission", "certification"],
+      "zh_business": "上线前测试",
+      "zh_detail": "准入校验 (qualification)"
+    },
+    {
+      "id": "approved_fix",
+      "en_business": "approved fix",
+      "en_technical": ["governed repair", "repair candidate"],
+      "zh_business": "已批准修复",
+      "zh_detail": "受控修复 (governed repair)"
+    },
+    {
+      "id": "screen_changes",
+      "en_business": "screen changes",
+      "en_technical": ["drift", "re-resolve", "self-healing"],
+      "zh_business": "界面变化",
+      "zh_detail": "界面漂移 (drift)"
+    },
+    {
+      "id": "right_record_check",
+      "en_business": "right-record check",
+      "en_technical": ["identity gate", "wrong-patient defense"],
+      "zh_business": "记录核对",
+      "zh_detail": "身份闸门 (identity gate)"
+    },
+    {
+      "id": "record_check",
+      "en_business": "record check",
+      "en_technical": ["effect check", "read-back", "system-of-record read", "effect contract", "oracle"],
+      "zh_business": "结果回读校验",
+      "zh_detail": "生效校验 (read-back)"
+    },
+    {
+      "id": "person_steps_in",
+      "en_business": "a person steps in",
+      "en_technical": ["attended operation", "takeover"],
+      "zh_business": "人工介入",
+      "zh_detail": "人工接管 (attended)"
+    },
+    {
+      "id": "computer_that_runs_it",
+      "en_business": "the computer that runs it",
+      "en_technical": ["runner"],
+      "zh_business": "运行该任务的电脑",
+      "zh_detail": "执行器 (runner)"
+    },
+    {
+      "id": "shadow_mode",
+      "en_business": "shadow mode",
+      "en_technical": [],
+      "zh_business": "影子模式",
+      "zh_detail": "影子模式"
+    },
+    {
+      "id": "stops",
+      "en_business": "stops",
+      "en_also_business": ["review stops"],
+      "en_technical": [],
+      "zh_business": "待审批拦截",
+      "zh_also_business": ["拦截记录"],
+      "zh_detail": "拦截点 (stops)"
+    }
+  ],
+  "outcomes": {
+    "VERIFIED": {
+      "result": "done",
+      "en_business": "Done and checked",
+      "zh_business": "已完成并校验",
+      "zh_detail": "已完成并校验 (VERIFIED)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    },
+    "HALTED_BEFORE_EFFECT": {
+      "result": "stopped_before_change",
+      "en_business": "Stopped before saving",
+      "zh_business": "保存前已中止",
+      "zh_detail": "保存前已中止 (HALTED_BEFORE_EFFECT)",
+      "may_have_changed": false,
+      "safe_to_retry": true,
+      "no_change_claim_allowed": true
+    },
+    "REJECTED_POLICY": {
+      "result": "refused",
+      "en_business": "Blocked before saving",
+      "zh_business": "策略拦截（未保存）",
+      "zh_detail": "策略拦截 (REJECTED_POLICY)",
+      "may_have_changed": false,
+      "safe_to_retry": true,
+      "no_change_claim_allowed": true
+    },
+    "RECONCILIATION_REQUIRED": {
+      "result": "check_the_record",
+      "en_business": "Check the record",
+      "zh_business": "请人工核对记录",
+      "zh_detail": "需人工核对 (RECONCILIATION_REQUIRED)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    },
+    "COMPLETED_UNVERIFIED": {
+      "result": "finished_not_checked",
+      "en_business": "Finished, not checked",
+      "zh_business": "已执行（未校验）",
+      "zh_detail": "已执行未校验 (COMPLETED_UNVERIFIED)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    },
+    "FAILED_PLATFORM": {
+      "result": "did_not_finish",
+      "en_business": "Didn't finish",
+      "zh_business": "未完成",
+      "zh_detail": "执行失败 (FAILED_PLATFORM)",
+      "may_have_changed": false,
+      "safe_to_retry": true,
+      "no_change_claim_allowed": true
+    },
+    "FAILED": {
+      "result": "did_not_finish",
+      "en_business": "Didn't finish",
+      "zh_business": "未完成",
+      "zh_detail": "执行失败 (FAILED)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    },
+    "HALTED": {
+      "result": "check_the_record",
+      "en_business": "Stopped for review",
+      "zh_business": "已暂停待核查",
+      "zh_detail": "已暂停 (HALTED)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    },
+    "CANCELED": {
+      "result": "stopped_before_change",
+      "en_business": "Stopped before saving",
+      "zh_business": "保存前已中止",
+      "zh_detail": "已取消 (CANCELED)",
+      "may_have_changed": false,
+      "safe_to_retry": true,
+      "no_change_claim_allowed": true
+    },
+    "ROLLED_BACK": {
+      "result": "check_the_record",
+      "en_business": "Check the record",
+      "zh_business": "请人工核对记录",
+      "zh_detail": "已回滚，需核对 (ROLLED_BACK)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    },
+    "SAVED_AWAITING_CHECK": {
+      "result": "check_the_record",
+      "en_business": "Check the record",
+      "zh_business": "请人工核对记录",
+      "zh_detail": "已保存待校验 (SAVED_AWAITING_CHECK)",
+      "may_have_changed": true,
+      "safe_to_retry": false,
+      "no_change_claim_allowed": false
+    }
+  },
+  "no_change_claims_zh": {
+    "rule": "对齐 vocabulary.json 的 no_change_claims 规则：中文翻译严禁把粗粒度 HALTED 或 FAILED 译成“未写入任何内容/无更改/安全停止”，只有 HALTED_BEFORE_EFFECT、REJECTED_POLICY、CANCELED 或 FAILED_PLATFORM 才能声称未写入。",
+    "forbidden_patterns": [
+      "未写入",
+      "没有写入",
+      "未更改",
+      "没有任何更改",
+      "无更改",
+      "未保存任何",
+      "没有保存任何",
+      "安全停止",
+      "可安全重试",
+      "不会重复写入"
+    ]
+  }
+}

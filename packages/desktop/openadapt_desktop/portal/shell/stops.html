@@ -8,20 +8,21 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0B1220">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F5F7FA">
-<title>OpenAdapt stops</title>
+<title data-i18n="portal.stops.page.title">OpenAdapt stops</title>
 <link rel="stylesheet" href="/styles.css">
 <link rel="stylesheet" href="/stops.css">
 </head>
 <body class="stops-page">
 <div class="app stops-app">
   <header class="top">
-    <span class="brand"><span class="mark" aria-hidden="true"></span>Review stops</span>
-    <a class="stops-link" href="/">Decisions</a>
+    <span class="brand"><span class="mark" aria-hidden="true"></span><span data-i18n="portal.stops.header.title">Review stops</span></span>
+    <a class="stops-link" href="/" data-i18n="portal.stops.nav.decisions">Decisions</a>
   </header>
   <p class="stops-notice" id="notice" role="status" hidden></p>
   <p class="stops-error" id="error" role="alert" hidden></p>
-  <main id="main" class="stops-main">Loading…</main>
+  <main id="main" class="stops-main" data-i18n="portal.loading">Loading…</main>
 </div>
+<script src="/i18n.js" defer></script>
 <script src="/stops.js" defer></script>
 </body>
 </html>

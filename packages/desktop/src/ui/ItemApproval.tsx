@@ -13,6 +13,7 @@
 // yet, the screen offers its one-step setup instead of Approve. The screen
 // never offers Approve without the filled form to compare.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useT } from "../i18n/context";
 import { DECLINED } from "../lib/approvalMode";
 import { CMD, EVT, engineInvoke, engineTry, onEngineEvent } from "../lib/engine";
 import { humanizeInput, sentenceCase } from "../lib/outcomes";
@@ -87,6 +88,7 @@ export function ItemApprovalPanel({
   state: ItemApprovalState;
   onAnswered: () => void | Promise<void>;
 }) {
+  const { t } = useT();
   const request = state.request;
   const [busy, setBusy] = useState(false);
   const [declining, setDeclining] = useState(false);
@@ -129,13 +131,13 @@ export function ItemApprovalPanel({
           setNeedsKey(true);
           return;
         }
-        setError(response.error || "OpenAdapt couldn't send your answer. Nothing was saved.");
+        setError(response.error || t("ui.item_approval.send_error"));
         return;
       }
       setSent(response.decision ?? (decision === "approve" ? "approved" : "declined"));
       await onAnswered();
     } catch (failure) {
-      setError(`OpenAdapt couldn't send your answer. Nothing was saved. (${String(failure)})`);
+      setError(t("ui.item_approval.send_error_detail", { error: String(failure) }));
     } finally {
       setBusy(false);
     }
@@ -151,44 +153,46 @@ export function ItemApprovalPanel({
       >
         <header className="approval-head">
           <h2 id="item-approval-title">
-            {practice ? "Approve the practice save?" : "Approve this save?"}
+            {practice ? t("ui.item_approval.title_practice") : t("ui.item_approval.title_real")}
           </h2>
           <p className="simple-sub">
-            OpenAdapt filled in the form and stopped before saving. Compare your
-            values with the form, then approve.
-            {until ? ` It waits until ${until}, then stops without saving.` : ""}
+            {t("ui.item_approval.sub")}
+            {until ? t("ui.item_approval.sub_until", { until }) : ""}
           </p>
         </header>
         <div className="approval-body">
           <div className="approval-values">
-            <h3>{practice ? "Your test values" : "Your values"}</h3>
+            <h3>
+              {practice
+                ? t("ui.item_approval.values_practice")
+                : t("ui.item_approval.values_real")}
+            </h3>
             {request.values.length ? (
               <dl>
                 {request.values.map((item) => (
                   <div key={item.name}>
                     <dt>{sentenceCase(humanizeInput(item.name))}</dt>
-                    <dd>{item.value === "" ? <em>Left empty</em> : item.value}</dd>
+                    <dd>{item.value === "" ? <em>{t("common.left_empty")}</em> : item.value}</dd>
                   </div>
                 ))}
               </dl>
             ) : (
-              <p className="simple-sub">This workflow takes no values.</p>
+              <p className="simple-sub">{t("ui.item_approval.no_values")}</p>
             )}
             <p className="simple-sub approval-step">
-              Next step: {request.step_intent || "the save"}
+              {t("ui.item_approval.next_step", {
+                step: request.step_intent || t("ui.item_approval.default_step"),
+              })}
             </p>
           </div>
           <figure className="approval-form">
-            <h3>The form</h3>
+            <h3>{t("ui.item_approval.the_form")}</h3>
             {request.screenshot ? (
-              <img src={request.screenshot} alt="The filled form, before saving" />
+              <img src={request.screenshot} alt={t("ui.item_approval.form_alt")} />
             ) : (
               <p className="notice warn" role="alert">
                 <Icon name="attention" />
-                <span>
-                  OpenAdapt couldn't show the filled form, so you can't approve
-                  this save. Choose Don't save.
-                </span>
+                <span>{t("ui.item_approval.no_form_warn")}</span>
               </p>
             )}
           </figure>
@@ -204,8 +208,8 @@ export function ItemApprovalPanel({
             <Icon name="check" />
             <span>
               {sent === "approved"
-                ? "Approved. OpenAdapt checks the form again, then saves."
-                : "OpenAdapt won't save it."}
+                ? t("ui.item_approval.sent_approved")
+                : t("ui.item_approval.sent_declined")}
             </span>
           </p>
         ) : showSetup ? (
@@ -217,7 +221,7 @@ export function ItemApprovalPanel({
           />
         ) : declining ? (
           <fieldset className="approval-decline">
-            <legend>Why shouldn't it save?</legend>
+            <legend>{t("ui.item_approval.decline_legend")}</legend>
             {(Object.keys(DECLINED) as DeclineReason[]).map((code) => (
               <label key={code} className="record-check">
                 <input
@@ -236,10 +240,10 @@ export function ItemApprovalPanel({
                 disabled={busy || !reason}
                 onClick={() => void answer("decline")}
               >
-                {busy ? "Sending…" : "Don't save"}
+                {busy ? t("common.sending") : t("ui.item_approval.dont_save")}
               </Button>
               <Button disabled={busy} onClick={() => setDeclining(false)}>
-                Back
+                {t("common.back")}
               </Button>
             </div>
           </fieldset>
@@ -250,17 +254,14 @@ export function ItemApprovalPanel({
               disabled={busy || !canApprove}
               onClick={() => void answer("approve")}
             >
-              {busy ? "Sending…" : "Approve and save"}
+              {busy ? t("common.sending") : t("ui.item_approval.approve_and_save")}
             </Button>
             <Button disabled={busy} onClick={() => setDeclining(true)}>
-              Don't save
+              {t("ui.item_approval.dont_save")}
             </Button>
           </div>
         )}
-        <p className="fine-print">
-          OpenAdapt records this approval without your name, because this
-          computer doesn't know who is signed in.
-        </p>
+        <p className="fine-print">{t("ui.item_approval.fine_print")}</p>
       </section>
     </div>
   );

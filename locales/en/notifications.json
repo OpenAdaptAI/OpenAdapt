@@ -1,0 +1,6 @@
+{
+  "notification.title": "OpenAdapt needs a decision",
+  "notification.body.zero": "Open OpenAdapt to review.",
+  "notification.body.one": "{count} decision waiting on this computer. Open OpenAdapt to review.",
+  "notification.body.other": "{count} decisions waiting on this computer. Open OpenAdapt to review."
+}

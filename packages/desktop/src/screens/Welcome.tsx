@@ -1,22 +1,14 @@
 // First screen. It says what OpenAdapt does in one sentence, shows the three
 // steps, and offers two ways in. Neither needs an account, and the sample
 // needs no operating-system permission. Cloud sign-in stays one click away.
+import { useT } from "../i18n/context";
 import { ChoiceButton } from "../ui/simple";
 
-const STEPS = [
-  {
-    title: "Show it",
-    body: "Do the workflow on test data, or have an AI agent do it, in the app where it's normally done.",
-  },
-  {
-    title: "Check it",
-    body: "Confirm what it changes and how it makes sure each save is right.",
-  },
-  {
-    title: "Run it",
-    body: "Give it a list. It works through it and asks you only when something doesn't match.",
-  },
-];
+const STEP_KEYS = [
+  { titleKey: "welcome.step1.title", bodyKey: "welcome.step1.body" },
+  { titleKey: "welcome.step2.title", bodyKey: "welcome.step2.body" },
+  { titleKey: "welcome.step3.title", bodyKey: "welcome.step3.body" },
+] as const;
 
 export function Welcome({
   onSample,
@@ -27,28 +19,23 @@ export function Welcome({
   onShow: () => void;
   onConnectCloud: () => void;
 }) {
+  const { t } = useT();
   return (
     <div className="content simple welcome">
       <section className="welcome-hero">
-        <h1>Show OpenAdapt a workflow. OpenAdapt repeats it.</h1>
-        <p className="welcome-lead">
-          A person or an AI agent does a workflow in any app. OpenAdapt
-          turns it into a program that repeats the workflow with new inputs
-          and checks each save by reading it back. When something doesn't
-          match, it stops and asks instead of guessing. It suits high-stakes
-          and regulated systems of record where a wrong entry matters.
-        </p>
+        <h1>{t("welcome.hero_title")}</h1>
+        <p className="welcome-lead">{t("welcome.hero_lead")}</p>
       </section>
 
       <ol className="welcome-steps">
-        {STEPS.map((step, index) => (
-          <li key={step.title}>
+        {STEP_KEYS.map((step, index) => (
+          <li key={step.titleKey}>
             <span className="welcome-step-number" aria-hidden="true">
               {index + 1}
             </span>
             <div>
-              <strong>{step.title}</strong>
-              <span>{step.body}</span>
+              <strong>{t(step.titleKey)}</strong>
+              <span>{t(step.bodyKey)}</span>
             </div>
           </li>
         ))}
@@ -57,23 +44,21 @@ export function Welcome({
       <div className="choice-row">
         <ChoiceButton
           tone="primary"
-          title="See it work on a sample app"
-          sub="About 2 minutes. Made-up data. No account or permissions needed."
+          title={t("welcome.choice_sample.title")}
+          sub={t("welcome.choice_sample.sub")}
           onClick={onSample}
         />
         <ChoiceButton
-          title="Show OpenAdapt your workflow"
-          sub="Pick the app, then do the workflow, or have a connected AI agent do it."
+          title={t("welcome.choice_show.title")}
+          sub={t("welcome.choice_show.sub")}
           onClick={onShow}
         />
       </div>
 
       <p className="welcome-foot">
-        OpenAdapt doesn't send your recordings or workflows anywhere unless you
-        choose to share or upload them. Backup, sync, and security software on
-        this computer can still copy its files.{" "}
+        {t("welcome.foot_prefix")}{" "}
         <button type="button" className="link-button" onClick={onConnectCloud}>
-          Connect to OpenAdapt Cloud
+          {t("welcome.connect_cloud")}
         </button>
       </p>
     </div>

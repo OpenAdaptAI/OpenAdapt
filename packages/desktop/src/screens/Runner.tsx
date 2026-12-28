@@ -1,5 +1,6 @@
 // Hosted runner status, operator control, and recent terminal outcomes.
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, EVT, engineInvoke, engineTry, onEngineEvent } from "../lib/engine";
 import { plainResultForTransaction, resultCopy } from "../lib/outcomes";
 import type { RunnerRun, RunnerStatus } from "../lib/types";
@@ -30,34 +31,34 @@ function stateTone(state: RunnerStatus["state"]): "ok" | "warn" | "off" | "run" 
   }
 }
 
-function stateLabel(state: RunnerStatus["state"]): string {
+function stateLabelKey(state: RunnerStatus["state"]): string {
   switch (state) {
     case "polling":
-      return "Online. Waiting for work.";
+      return "runner.state.polling";
     case "running":
-      return "Running an admitted workflow";
+      return "runner.state.running";
     case "stopping":
-      return "Stopping after the current run";
+      return "runner.state.stopping";
     case "reauth_required":
-      return "Sign-in required";
+      return "runner.state.reauth_required";
     case "incompatible":
-      return "Update required";
+      return "runner.state.incompatible";
     case "error":
-      return "Error";
+      return "runner.state.error";
     case "offline":
-      return "Offline. Reconnecting.";
+      return "runner.state.offline";
     default:
-      return "Disabled";
+      return "runner.state.disabled";
   }
 }
 
 // Cloud runs carry Flow's transaction outcome. The plain label derives from
 // it, so only a proven no-effect stop can read as "Stopped before saving".
-function outcomeView(outcome?: string | null): {
+function outcomeView(outcome: string | null | undefined, inProgressLabel: string): {
   label: string;
   tone: "ok" | "warn" | "neutral" | "crit";
 } {
-  if (!outcome) return { label: "In progress", tone: "neutral" };
+  if (!outcome) return { label: inProgressLabel, tone: "neutral" };
   const copy = resultCopy(plainResultForTransaction(outcome));
   return {
     label: copy.label,
@@ -66,6 +67,7 @@ function outcomeView(outcome?: string | null): {
 }
 
 export function Runner() {
+  const { t } = useT();
   const [status, setStatus] = useState<RunnerStatus>(EMPTY);
   const [busy, setBusy] = useState(false);
 
@@ -96,43 +98,38 @@ export function Runner() {
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          <h1>Let Cloud send runs to this computer</h1>
+          <h1>{t("runner.title")}</h1>
         </div>
       </div>
 
-      <Callout tone="info" title="How this works">
-        When you turn this on, OpenAdapt Cloud can send approved workflows here.
-        This computer reaches out to Cloud, and Cloud can't reach in. Each
-        workflow's approval is checked here before it runs, and only results with
-        no PHI go back.
+      <Callout tone="info" title={t("runner.how_title")}>
+        {t("runner.how_body")}
       </Callout>
 
       <Card>
         <CardHead
-          title="This computer"
-          sub="Connects out over HTTPS. It doesn't open an inbound port."
+          title={t("runner.this_computer")}
+          sub={t("runner.this_computer_sub")}
         />
         <div className="row">
           <StatusDot tone={stateTone(status.state)} />
-          <span>{stateLabel(status.state)}</span>
+          <span>{t(stateLabelKey(status.state))}</span>
           {status.runner_id && (
             <span className="page-sub mono">{status.runner_id}</span>
           )}
           <span className="spacer" />
           <Button onClick={toggle} disabled={busy || status.state === "stopping"}>
-            {status.enabled ? "Stop accepting runs" : "Accept runs from Cloud"}
+            {status.enabled ? t("runner.stop_button") : t("runner.accept_button")}
           </Button>
         </div>
         {status.state === "reauth_required" && (
-          <Callout tone="warn" title="Sign-in required">
-            OpenAdapt Cloud didn't accept this computer's sign-in. Sign in
-            again from Settings, then accept runs again.
+          <Callout tone="warn" title={t("runner.state.reauth_required")}>
+            {t("runner.reauth_body")}
           </Callout>
         )}
         {status.state === "incompatible" && (
-          <Callout tone="warn" title="Update required">
-            Install a current, approved Desktop release. Runs resume after
-            Desktop restarts.
+          <Callout tone="warn" title={t("runner.state.incompatible")}>
+            {t("runner.incompatible_body")}
           </Callout>
         )}
         {status.last_error &&
@@ -144,31 +141,34 @@ export function Runner() {
 
       <Card>
         <CardHead
-          title="Last runs"
-          sub="Runs from Cloud that this computer handled."
+          title={t("runner.last_runs_title")}
+          sub={t("runner.last_runs_sub")}
         />
         {status.last_runs.length === 0 ? (
           <EmptyState
-            title="No dispatched runs yet"
-            body="Runs launched from app.openadapt.ai will appear here."
+            title={t("runner.empty_title")}
+            body={t("runner.empty_body")}
           />
         ) : (
           <div className="list">
-            {status.last_runs.map((run: RunnerRun) => (
-              <div className="row" key={run.run_id}>
-                <span className="mono">{run.run_id}</span>
-                <span title={run.outcome ?? run.phase ?? "pending"}>
-                  <Pill tone={outcomeView(run.outcome).tone}>
-                    {run.outcome ? outcomeView(run.outcome).label : (run.phase ?? "In progress")}
-                  </Pill>
-                </span>
-                {run.updated_at && (
-                  <span className="page-sub">
-                    {new Date(run.updated_at).toLocaleString()}
+            {status.last_runs.map((run: RunnerRun) => {
+              const view = outcomeView(run.outcome, t("runner.in_progress"));
+              return (
+                <div className="row" key={run.run_id}>
+                  <span className="mono">{run.run_id}</span>
+                  <span title={run.outcome ?? run.phase ?? "pending"}>
+                    <Pill tone={view.tone}>
+                      {run.outcome ? view.label : (run.phase ?? t("runner.in_progress"))}
+                    </Pill>
                   </span>
-                )}
-              </div>
-            ))}
+                  {run.updated_at && (
+                    <span className="page-sub">
+                      {new Date(run.updated_at).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </Card>

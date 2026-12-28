@@ -1,0 +1,16 @@
+{
+  "tray.tooltip.default": "OpenAdapt Desktop",
+  "tray.tooltip.shadow_on": "OpenAdapt Desktop: shadow mode is on",
+  "tray.tooltip.shadow_paused": "OpenAdapt Desktop: shadow mode is paused",
+  "tray.title.shadow_on": "Shadow",
+  "tray.title.shadow_paused": "Shadow paused",
+  "tray.open_openadapt": "Open OpenAdapt",
+  "tray.shadow.checking": "Shadow mode: checking…",
+  "tray.shadow.on": "Shadow mode: on",
+  "tray.shadow.paused": "Shadow mode: paused",
+  "tray.shadow.off": "Shadow mode: off",
+  "tray.shadow.pause": "Pause shadow mode",
+  "tray.shadow.resume": "Resume shadow mode",
+  "tray.shadow.settings": "Shadow mode settings…",
+  "tray.quit": "Quit"
+}

@@ -227,6 +227,12 @@ pub fn open_external(url: String) -> Result<(), String> {
     })
 }
 
+/// Update the native tray menu items, tooltip, and macOS title to `locale`.
+#[tauri::command]
+pub fn set_tray_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    crate::tray::set_tray_locale(&app, &locale)
+}
+
 fn open_external_with<E>(
     url: &str,
     launch: impl FnOnce(String) -> Result<(), E>,

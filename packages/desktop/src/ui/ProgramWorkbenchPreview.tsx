@@ -1,4 +1,5 @@
 import { ProgramWorkbench } from "@openadapt/program-graph";
+import { useT } from "../i18n/context";
 import { PROGRAM_WORKBENCH_NOTES, PROGRAM_WORKBENCH_SURFACE } from "../lib/programWorkbench";
 import type { QualificationProject } from "../lib/types";
 
@@ -150,6 +151,7 @@ const graph = {
 } as QualificationProject["graph"];
 
 export function ProgramWorkbenchPreview() {
+  const { t } = useT();
   return (
     <div className="app">
       <header className="desktop-shell">
@@ -166,15 +168,15 @@ export function ProgramWorkbenchPreview() {
         <div className="content">
           <div className="page-head">
             <div className="titles">
-              <p className="eyebrow">Qualification</p>
-              <h1>Process incoming records</h1>
+              <p className="eyebrow">{t("app.crumb.qualify")}</p>
+              <h1>{t("ui.workbench_preview.title")}</h1>
               <span className="page-sub mono">bundle 7a4c1b2d9e0f</span>
             </div>
           </div>
           <div className="card">
             <div className="card-head">
-              <h2>Compiled structure and evidence contract</h2>
-              <span className="page-sub">Inspect the exact topology, recorded target evidence, identity gates, independent checks, and stop rules before you qualify this version.</span>
+              <h2>{t("ui.workbench_preview.card_title")}</h2>
+              <span className="page-sub">{t("ui.workbench_preview.card_sub")}</span>
             </div>
             <ProgramWorkbench spec={graph} className={PROGRAM_WORKBENCH_SURFACE} notes={PROGRAM_WORKBENCH_NOTES} />
           </div>

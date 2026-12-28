@@ -46,6 +46,52 @@ const HOLD_MS = 1200;
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_FIELDS = 24;
 
+function tr(key, params, fallback) {
+  if (typeof window.oaT === "function") return window.oaT(key, params, fallback);
+  return fallback !== undefined ? fallback : key;
+}
+
+function trp(key, count, params, fallback) {
+  if (typeof window.oaTp === "function") return window.oaTp(key, count, params, fallback);
+  return tr(key, Object.assign({ count }, params || {}), fallback);
+}
+
+function trMsg(res, fallbackKey, fallbackText) {
+  if (window.oaI18n && typeof window.oaI18n.resolveMessage === "function") {
+    return window.oaI18n.resolveMessage(res, fallbackKey, fallbackText);
+  }
+  return (res && (res.message || res.error)) || tr(fallbackKey, null, fallbackText);
+}
+
+function actionField(action, field) {
+  const entry = ACTION_WIRE[action];
+  if (!entry) return "";
+  return tr(`portal.action.${action}.${field}`, null, entry[field]);
+}
+
+function saveAnswerField(action, field) {
+  const entry = SAVE_ANSWER[action];
+  if (!entry) return "";
+  return tr(`portal.save_answer.${action}.${field}`, null, entry[field]);
+}
+
+function declineReasonField(reason, field) {
+  const entry = DECLINE_REASON[reason];
+  if (!entry) return "";
+  return tr(`portal.decline_reason.${reason}.${field}`, null, entry[field]);
+}
+
+function localizedReceiptCopy(key) {
+  const entry = RECEIPT_COPY[key];
+  if (!entry) return null;
+  const dotKey = key.replace("/", ".");
+  return {
+    ...entry,
+    label: tr(`portal.receipt_copy.${dotKey}.label`, null, entry.label),
+    text: tr(`portal.receipt_copy.${dotKey}.text`, null, entry.text),
+  };
+}
+
 const ACTION_WIRE = {
   verify_and_resume: {
     wire: "continue",
@@ -500,7 +546,7 @@ function syncConnection() {
     button.disabled = offline;
   });
   if (offline) {
-    hint.textContent = "Reconnect to answer.";
+    hint.textContent = tr("portal.hint.reconnect", null, "Reconnect to answer.");
   } else if (deck.card) {
     setHint();
   }
@@ -551,7 +597,12 @@ function setQueueRow() {
   const row = $("queue-row");
   const waiting = deck.queue.length;
   row.hidden = waiting === 0;
-  $("count").textContent = waiting === 1 ? "1 waiting" : `${waiting} waiting`;
+  $("count").textContent = trp(
+    "portal.queue.waiting",
+    waiting,
+    null,
+    waiting === 1 ? "1 waiting" : `${waiting} waiting`,
+  );
   const shown = deck.total < 2 ? 0 : Math.min(deck.total, 8);
   const on = Math.min(deck.total - waiting, shown - 1);
   $("pips").innerHTML = Array.from(
@@ -605,19 +656,34 @@ async function claimPairing(secret) {
   const body = response ? await response.json().catch(() => null) : null;
   if (!response || response.status !== 200 || !body || !body.session_token) {
     screen(
-      `<h1>Pairing didn't work</h1>
-       <p>${esc((body && body.message) || "Show a new code on the computer running OpenAdapt, then scan it again.")}</p>`,
+      `<h1>${esc(tr("portal.pair.failed.title", null, "Pairing didn't work"))}</h1>
+       <p>${esc(
+         trMsg(
+           body,
+           "portal.pair.failed.fallback",
+           "Show a new code on the computer running OpenAdapt, then scan it again.",
+         ),
+       )}</p>`,
     );
     return;
   }
   store.setItem("portal_token", body.session_token);
   store.setItem("portal_csrf", body.csrf_token);
   const code = String(body.confirm_code || "");
+  const spacedCode = code.split("").join(" ");
   screen(
-    `<span class="label">One more step</span>
-     <h1>Type this code on the computer</h1>
-     <p class="code" aria-label="Code ${esc(code.split("").join(" "))}">${esc(code)}</p>
-     <p>Only this phone can see it. Typing it there proves this is your phone.</p>`,
+    `<span class="label">${esc(tr("portal.pair.confirm.label", null, "One more step"))}</span>
+     <h1>${esc(tr("portal.pair.confirm.title", null, "Type this code on the computer"))}</h1>
+     <p class="code" aria-label="${esc(
+       tr("portal.pair.confirm.aria", { spaced_code: spacedCode }, `Code ${spacedCode}`),
+     )}">${esc(code)}</p>
+     <p>${esc(
+       tr(
+         "portal.pair.confirm.body",
+         null,
+         "Only this phone can see it. Typing it there proves this is your phone.",
+       ),
+     )}</p>`,
   );
   awaitApproval();
 }
@@ -633,9 +699,14 @@ async function awaitApproval() {
     await wait(2000);
   }
   screen(
-    `<h1>Not approved</h1>
-     <p>This phone wasn't approved in time. Show a new code on the computer
-     running OpenAdapt and scan it again.</p>`,
+    `<h1>${esc(tr("portal.pair.not_approved.title", null, "Not approved"))}</h1>
+     <p>${esc(
+       tr(
+         "portal.pair.not_approved.body",
+         null,
+         "This phone wasn't approved in time. Show a new code on the computer running OpenAdapt and scan it again.",
+       ),
+     )}</p>`,
   );
 }
 
@@ -646,13 +717,13 @@ function startPairing(note) {
   deviceLabel.textContent = "";
   $("status").hidden = true;
   $("queue-row").hidden = true;
-  screen(`<span class="label">Not paired</span>
-    <h1>Pair this phone</h1>
+  screen(`<span class="label">${esc(tr("portal.pair.start.label", null, "Not paired"))}</span>
+    <h1>${esc(tr("portal.pair.start.title", null, "Pair this phone"))}</h1>
     ${note ? `<p>${esc(note)}</p>` : ""}
     <ol>
-      <li>On the computer, open OpenAdapt and choose Pair a phone.</li>
-      <li>Scan the code it shows with this phone's camera.</li>
-      <li>Type the code this phone then shows into the computer.</li>
+      <li>${esc(tr("portal.pair.start.step1", null, "On the computer, open OpenAdapt and choose Pair a phone."))}</li>
+      <li>${esc(tr("portal.pair.start.step2", null, "Scan the code it shows with this phone's camera."))}</li>
+      <li>${esc(tr("portal.pair.start.step3", null, "Type the code this phone then shows into the computer."))}</li>
     </ol>`);
 }
 
@@ -660,22 +731,30 @@ function startPairing(note) {
 
 function unreachable() {
   screen(
-    `<h1>Can't reach OpenAdapt</h1>
-     <p>This phone can't reach the computer running OpenAdapt. Check the
-     connection. Nothing was sent.</p>
-     <button class="btn" id="retry" type="button">Try again</button>`,
+    `<h1>${esc(tr("portal.unreachable.title", null, "Can't reach OpenAdapt"))}</h1>
+     <p>${esc(
+       tr(
+         "portal.unreachable.body",
+         null,
+         "This phone can't reach the computer running OpenAdapt. Check the connection. Nothing was sent.",
+       ),
+     )}</p>
+     <button class="btn" id="retry" type="button">${esc(tr("portal.retry", null, "Try again"))}</button>`,
   );
   $("retry").addEventListener("click", route);
 }
 
 function notAttended(body) {
   screen(
-    `<h1>OpenAdapt isn't answering</h1>
+    `<h1>${esc(tr("portal.not_attended.title", null, "OpenAdapt isn't answering"))}</h1>
      <p>${esc(
-       (body && body.message) ||
+       trMsg(
+         body,
+         "portal.not_attended.body",
          "The computer running OpenAdapt isn't attending decisions right now. Nothing was sent.",
+       ),
      )}</p>
-     <button class="btn" id="retry" type="button">Try again</button>`,
+     <button class="btn" id="retry" type="button">${esc(tr("portal.retry", null, "Try again"))}</button>`,
   );
   $("retry").addEventListener("click", loadQueue);
 }
@@ -727,10 +806,22 @@ async function openTop() {
 function renderDone() {
   const partial = !deck.savesAttended || !deck.runsAttended;
   const note = !deck.savesAttended
-    ? "No paused runs. Saves waiting for approval aren't reaching this phone right now, so check the computer for those."
+    ? tr(
+        "portal.done.note.no_saves",
+        null,
+        "No paused runs. Saves waiting for approval aren't reaching this phone right now, so check the computer for those.",
+      )
     : !deck.runsAttended
-      ? "No saves waiting. Paused runs aren't reaching this phone right now, so check the computer for those."
-      : "Runs continue on their own. This phone hears from OpenAdapt only when something needs a person.";
+      ? tr(
+          "portal.done.note.no_runs",
+          null,
+          "No saves waiting. Paused runs aren't reaching this phone right now, so check the computer for those.",
+        )
+      : tr(
+          "portal.done.note.all",
+          null,
+          "Runs continue on their own. This phone hears from OpenAdapt only when something needs a person.",
+        );
   const receipts = deck.receipts
     .map(
       (r) => `<div class="receipt">
@@ -740,10 +831,14 @@ function renderDone() {
     .join("");
   screen(
     `${ring(partial ? "neutral" : "success")}
-     <h1>${partial ? "Nothing here right now" : "All clear"}</h1>
+     <h1>${esc(
+       partial
+         ? tr("portal.done.partial_title", null, "Nothing here right now")
+         : tr("portal.done.title", null, "All clear"),
+     )}</h1>
      <p>${esc(note)}</p>
      ${receipts ? `<div class="receipts">${receipts}</div>` : ""}
-     <button class="btn" id="retry" type="button">Check again</button>`,
+     <button class="btn" id="retry" type="button">${esc(tr("portal.done.check_again", null, "Check again"))}</button>`,
     { focus: false },
   );
   $("retry").addEventListener("click", loadQueue);
@@ -752,43 +847,77 @@ function renderDone() {
 // --------------------------------------------------------- paused runs
 
 function describeTarget(halt) {
-  const noun = ROLE_NOUN[halt.target_role] || "target";
+  const noun = halt.target_role
+    ? tr(`portal.role.${halt.target_role}`, null, ROLE_NOUN[halt.target_role] || tr("portal.role.default", null, "target"))
+    : tr("portal.role.default", null, "target");
   // A label is present only when Flow proved it is the control's own static
   // label. Otherwise the noun alone is the whole description, on purpose.
-  return halt.target_label ? `the ${noun} labelled “${halt.target_label}”` : `the ${noun}`;
+  return halt.target_label
+    ? tr("portal.target.labelled", { noun, label: halt.target_label }, `the ${noun} labelled “${halt.target_label}”`)
+    : tr("portal.target.plain", { noun }, `the ${noun}`);
 }
 
 function stepWhere(halt) {
   return halt && halt.step_ordinal && halt.step_count
-    ? `Step ${halt.step_ordinal} of ${halt.step_count}`
+    ? tr(
+        "portal.step.of",
+        { ordinal: halt.step_ordinal, count: halt.step_count },
+        `Step ${halt.step_ordinal} of ${halt.step_count}`,
+      )
     : "";
 }
 
 function describeStop(halt) {
   if (!halt) return "";
-  const where = stepWhere(halt) || "This step";
+  const where = stepWhere(halt) || tr("portal.step.this", null, "This step");
   const target = describeTarget(halt);
-  const verb = ACTION_VERB[halt.action_kind] || "act on";
+  const verb = halt.action_kind
+    ? tr(`portal.verb.${halt.action_kind}`, null, ACTION_VERB[halt.action_kind] || tr("portal.verb.default", null, "act on"))
+    : tr("portal.verb.default", null, "act on");
   switch (halt.category) {
     case "resolution":
-      return `${where} couldn't find ${target} on the screen, so OpenAdapt didn't ${verb} anything.`;
+      return tr(
+        "portal.halt.resolution",
+        { where, target, verb },
+        `${where} couldn't find ${target} on the screen, so OpenAdapt didn't ${verb} anything.`,
+      );
     case "disambiguation":
-      return `${where} found more than one thing that looked like ${target}, so OpenAdapt picked none.`;
+      return tr(
+        "portal.halt.disambiguation",
+        { where, target },
+        `${where} found more than one thing that looked like ${target}, so OpenAdapt picked none.`,
+      );
     case "identity":
-      return `${where} couldn't confirm the record on screen is the intended one, so OpenAdapt didn't ${verb} ${target}.`;
+      return tr(
+        "portal.halt.identity",
+        { where, target, verb },
+        `${where} couldn't confirm the record on screen is the intended one, so OpenAdapt didn't ${verb} ${target}.`,
+      );
     case "human_required":
-      return `${where} needs a person: complete the sign-in, challenge, or check in the live application yourself.`;
+      return tr(
+        "portal.halt.human_required",
+        { where },
+        `${where} needs a person: complete the sign-in, challenge, or check in the live application yourself.`,
+      );
     case "unmet_guard":
     case "postcondition":
-      return `${where} didn't leave the application in the state the workflow expects after OpenAdapt tried to ${verb} ${target}.`;
+      return tr(
+        "portal.halt.postcondition",
+        { where, target, verb },
+        `${where} didn't leave the application in the state the workflow expects after OpenAdapt tried to ${verb} ${target}.`,
+      );
     case "effect_refuted":
     case "effect_indeterminate":
     case "effect_escalated":
     case "effect_unverifiable":
     case "placeholder_effect":
-      return `${where} acted, but the result couldn't be confirmed in the system of record.`;
+      return tr(
+        "portal.halt.effect",
+        { where },
+        `${where} acted, but the result couldn't be confirmed in the system of record.`,
+      );
     default:
-      return `${where} stopped instead of guessing.`;
+      return tr("portal.halt.default", { where }, `${where} stopped instead of guessing.`);
   }
 }
 
@@ -797,34 +926,46 @@ function ladderBlock(halt) {
     (row) => row.verdict !== "not_attempted",
   );
   if (rows.length === 0) return "";
-  return `<h3>What OpenAdapt tried</h3><ul>${rows
-    .map((row) => `<li>${esc(RUNG_NOUN[row.rung] || row.rung)}: ${esc(RUNG_VERDICT[row.verdict] || row.verdict)}</li>`)
+  return `<h3>${esc(tr("portal.ladder.heading", null, "What OpenAdapt tried"))}</h3><ul>${rows
+    .map((row) => {
+      const rungText = tr(`portal.rung.${row.rung}`, null, RUNG_NOUN[row.rung] || row.rung);
+      const verdictText = tr(`portal.verdict.${row.verdict}`, null, RUNG_VERDICT[row.verdict] || row.verdict);
+      return `<li>${esc(rungText)}: ${esc(verdictText)}</li>`;
+    })
     .join("")}</ul>`;
 }
 
 function recheckBlock(halt) {
   const items = ((halt && halt.will_recheck) || [])
     .map((row) => {
-      const noun = RECHECK_NOUN[row.check];
-      if (!noun) return "";
+      if (!RECHECK_NOUN[row.check]) return "";
+      const noun = tr(`portal.recheck.${row.check}`, null, RECHECK_NOUN[row.check]);
       const count = typeof row.count === "number" ? ` (${row.count})` : "";
       return `<li>${esc(noun)}${esc(count)}</li>`;
     })
     .filter(Boolean)
     .join("");
-  return items ? `<h3>Before anything continues, OpenAdapt must</h3><ul>${items}</ul>` : "";
+  return items
+    ? `<h3>${esc(tr("portal.recheck.heading", null, "Before anything continues, OpenAdapt must"))}</h3><ul>${items}</ul>`
+    : "";
 }
 
 function evidenceBlock(task) {
   const e = (task && task.evidence) || {};
   const rows = [
-    ["Identity signals confirmed", e.identity_confirmed_count, e.identity_required_count],
-    ["Effect signals confirmed", e.effect_confirmed_count, e.effect_required_count],
+    [tr("portal.evidence.identity_signals", null, "Identity signals confirmed"), e.identity_confirmed_count, e.identity_required_count],
+    [tr("portal.evidence.effect_signals", null, "Effect signals confirmed"), e.effect_confirmed_count, e.effect_required_count],
   ]
     .filter(([, got, need]) => got != null || need != null)
     .map(
       ([label, got, need]) =>
-        `<div><dt>${esc(label)}</dt><dd>${esc(got == null ? "?" : got)} of ${esc(need == null ? "?" : need)}</dd></div>`,
+        `<div><dt>${esc(label)}</dt><dd>${esc(
+          tr(
+            "portal.evidence.of",
+            { got: got == null ? "?" : got, need: need == null ? "?" : need },
+            `${got == null ? "?" : got} of ${need == null ? "?" : need}`,
+          ),
+        )}</dd></div>`,
     )
     .join("");
   return rows ? `<dl class="detail-list">${rows}</dl>` : "";
@@ -837,12 +978,13 @@ function describeAge(iso) {
   if (!Number.isFinite(then)) return "";
   const seconds = Math.round((Date.now() - then) / 1000);
   if (seconds < 0) return "";
-  if (seconds < 90) return "less than a minute";
+  if (seconds < 90) return tr("portal.age.less_than_minute", null, "less than a minute");
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `about ${minutes} minutes`;
+  if (minutes < 60) return tr("portal.age.minutes", { count: minutes }, `about ${minutes} minutes`);
   const hours = Math.round(minutes / 60);
-  if (hours < 36) return `about ${hours} hour${hours === 1 ? "" : "s"}`;
-  return `about ${Math.round(hours / 24)} days`;
+  if (hours < 36) return trp("portal.age.hour", hours, null, `about ${hours} hour${hours === 1 ? "" : "s"}`);
+  const days = Math.round(hours / 24);
+  return tr("portal.age.days", { count: days }, `about ${days} days`);
 }
 
 function actionIsValidForTask(action, task) {
@@ -888,14 +1030,14 @@ async function openRun(item) {
     primary: primaryAction(task, actions),
     irreversible: task.risk_class === "irreversible",
     expiresAt: expiryOf(task),
-    title: "Run paused",
+    title: tr("portal.run.title", null, "Run paused"),
     step: stepWhere(halt),
-    question: presentation.question || "Check the live application.",
-    why: describeStop(halt) || presentation.explanation || "OpenAdapt stopped instead of guessing.",
+    question: presentation.question || tr("portal.run.question_fallback", null, "Check the live application."),
+    why: describeStop(halt) || presentation.explanation || tr("portal.run.why_fallback", null, "OpenAdapt stopped instead of guessing."),
     then:
       task.task_kind === "delivery_uncertain"
-        ? "OpenAdapt checks the saved result. It won't send the action again."
-        : "After your answer, OpenAdapt re-reads the live application before it continues.",
+        ? tr("portal.run.then_reconcile", null, "OpenAdapt checks the saved result. It won't send the action again.")
+        : tr("portal.run.then_default", null, "After your answer, OpenAdapt re-reads the live application before it continues."),
     fields: null,
     frameId,
     frameUrl: null,
@@ -1034,8 +1176,17 @@ function valuesChecked(presentation) {
 // Without checked values, any "exactly" in Flow's wording is replaced.
 function saveExplanation(presentation) {
   const text = typeof presentation.explanation === "string" ? presentation.explanation : "";
-  if (!valuesChecked(presentation) && (!text || /exactly/i.test(text))) return UNCHECKED_EXPLANATION;
-  return text || "Before it saves, OpenAdapt reads the form again. If anything changed, it stops and asks again.";
+  if (!valuesChecked(presentation) && (!text || /exactly/i.test(text))) {
+    return tr("portal.save.explanation_unchecked", null, UNCHECKED_EXPLANATION);
+  }
+  return (
+    text ||
+    tr(
+      "portal.save.explanation_default",
+      null,
+      "Before it saves, OpenAdapt reads the form again. If anything changed, it stops and asks again.",
+    )
+  );
 }
 
 // `presentation.provenance`: why an agent asked for this save. The agent's
@@ -1070,12 +1221,14 @@ async function openSave(item) {
   if (actions.length === 0) {
     return resultCard({
       tone: "neutral",
-      label: "Answer on the computer",
-      title: "This phone can't show that request",
-      text: "Answer it on the computer running OpenAdapt. Nothing was sent.",
+      label: tr("portal.save.unsupported.label", null, "Answer on the computer"),
+      title: tr("portal.save.unsupported.title", null, "This phone can't show that request"),
+      text: tr("portal.save.unsupported.text", null, "Answer it on the computer running OpenAdapt. Nothing was sent."),
     });
   }
-  const step = Number.isInteger(presentation.step_index) ? `Step ${presentation.step_index + 1}` : "";
+  const step = Number.isInteger(presentation.step_index)
+    ? tr("portal.step.single", { index: presentation.step_index + 1 }, `Step ${presentation.step_index + 1}`)
+    : "";
   const card = {
     kind: "save",
     id: item.id,
@@ -1091,10 +1244,12 @@ async function openSave(item) {
         : null,
     irreversible: task.risk_class === "irreversible",
     expiresAt: expiryOf(task),
-    title: "Approve a save",
+    title: tr("portal.save.title", null, "Approve a save"),
     step,
-    question: presentation.question || "Save this?",
-    why: String(presentation.step_intent || "").trim() || "OpenAdapt filled the form and stopped before saving.",
+    question: presentation.question || tr("portal.save.question_fallback", null, "Save this?"),
+    why:
+      String(presentation.step_intent || "").trim() ||
+      tr("portal.save.why_fallback", null, "OpenAdapt filled the form and stopped before saving."),
     then: saveExplanation(presentation),
     fields: saveFields(presentation),
     sources: saveSources(presentation),
@@ -1153,8 +1308,12 @@ async function loadSaveFrame(card) {
     card.frameState = "missing";
     card.notice = {
       tone: "halted",
-      label: "No picture, so no approval",
-      text: "The exact screen couldn't be shown or didn't match the request. You can still choose Don't save, or answer on the computer.",
+      label: tr("portal.save.no_picture.label", null, "No picture, so no approval"),
+      text: tr(
+        "portal.save.no_picture.text",
+        null,
+        "The exact screen couldn't be shown or didn't match the request. You can still choose Don't save, or answer on the computer.",
+      ),
     };
   }
   refreshEvidence();
@@ -1193,7 +1352,9 @@ function timerMarkup(card) {
   const left = card.expiresAt - Date.now();
   const offset = (50.3 * (1 - Math.max(0, Math.min(1, left / span)))).toFixed(2);
   return `<div class="timer${left < 120000 ? " low" : ""}" id="timer" role="timer"
-      aria-label="Closes at ${esc(clockTime(card.expiresAt))}">
+      aria-label="${esc(
+        tr("portal.timer.closes_at", { time: clockTime(card.expiresAt) }, `Closes at ${clockTime(card.expiresAt)}`),
+      )}">
       <svg viewBox="0 0 20 20" aria-hidden="true"><circle class="track" cx="10" cy="10" r="8" fill="none" stroke-width="2.4"/>
       <circle class="left" id="timer-left" cx="10" cy="10" r="8" fill="none" stroke-width="2.4"
         stroke-dasharray="50.3" stroke-dashoffset="${offset}" stroke-linecap="round"/></svg>
@@ -1222,9 +1383,16 @@ function expire(card) {
   if (deck.pending && deck.pending.card === card) dropPending();
   return resultCard({
     tone: "neutral",
-    label: "Expired",
-    title: card.kind === "save" ? "This save expired" : "This decision expired",
-    text: "Nothing was sent from this phone. OpenAdapt doesn't act on an expired request.",
+    label: tr("portal.expired.label", null, "Expired"),
+    title:
+      card.kind === "save"
+        ? tr("portal.expired.save_title", null, "This save expired")
+        : tr("portal.expired.run_title", null, "This decision expired"),
+    text: tr(
+      "portal.expired.text",
+      null,
+      "Nothing was sent from this phone. OpenAdapt doesn't act on an expired request.",
+    ),
   });
 }
 
@@ -1236,16 +1404,26 @@ function evidenceMarkup(card) {
   const title =
     card.kind === "save"
       ? card.exact === false
-        ? "The screen when the agent asked"
-        : "Exactly what will be saved"
-      : "Screen when it stopped";
+        ? tr("portal.evidence.save_agent", null, "The screen when the agent asked")
+        : tr("portal.evidence.save_exact", null, "Exactly what will be saved")
+      : tr("portal.evidence.run", null, "Screen when it stopped");
   let sub;
-  if (card.frameState === "loading") sub = "Loading the picture";
-  else if (card.frameState === "missing") sub = card.kind === "save" ? "Couldn't be shown" : "Not available";
-  else if (card.kind === "save") sub = "Tap to see the full screen";
+  if (card.frameState === "loading") sub = tr("portal.evidence.loading", null, "Loading the picture");
+  else if (card.frameState === "missing") {
+    sub =
+      card.kind === "save"
+        ? tr("portal.evidence.missing_save", null, "Couldn't be shown")
+        : tr("portal.evidence.missing_run", null, "Not available");
+  } else if (card.kind === "save") sub = tr("portal.evidence.tap_full", null, "Tap to see the full screen");
   else {
     const age = describeAge(card.task.created_at);
-    sub = `${age ? `${age.charAt(0).toUpperCase()}${age.slice(1)} ago` : "Kept earlier"} · not live`;
+    sub = age
+      ? tr(
+          "portal.age.ago_not_live",
+          { age: `${age.charAt(0).toUpperCase()}${age.slice(1)}` },
+          `${age.charAt(0).toUpperCase()}${age.slice(1)} ago · not live`,
+        )
+      : tr("portal.age.earlier_not_live", null, "Kept earlier · not live");
   }
   const image = card.frameOk
     ? `<img class="thumb" src="${esc(card.frameUrl)}" alt="">`
@@ -1262,38 +1440,48 @@ function sourceMarkup(card, field) {
   if (!card.sources) return "";
   const row = card.sources.get(field.label);
   if (!row) return "";
-  const text = row.source === null ? "none given" : row.source === "" ? "empty" : row.source;
+  const emptyPlain = tr("portal.fields.empty_plain", null, "empty");
+  const differsBadge = `<span class="stops-flag">${esc(tr("portal.fields.differs", null, "Differs"))}</span> `;
+  const text =
+    row.source === null
+      ? tr("portal.fields.none_given", null, "none given")
+      : row.source === ""
+        ? emptyPlain
+        : row.source;
   // Flow compares the values (dates, numbers) and sends the result.
   const intended =
     row.intended === null
       ? ""
-      : `<span class="stops-record">${row.heldDiffers ? '<span class="stops-flag">Differs</span> ' : ""}Task says: <strong>${esc(row.intended === "" ? "empty" : row.intended)}</strong></span>`;
+      : `<span class="stops-record">${row.heldDiffers ? differsBadge : ""}${esc(tr("portal.fields.task_says", null, "Task says:"))} <strong>${esc(row.intended === "" ? emptyPlain : row.intended)}</strong></span>`;
   // With no write adapter: the value the form showed when the agent asked.
   const onScreen =
     row.screen === null
       ? ""
-      : `<span class="stops-record">${row.screenDiffers ? '<span class="stops-flag">Differs</span> ' : ""}On screen at the save: <strong>${esc(row.screen === "" ? "empty" : row.screen)}</strong></span>`;
-  return `${onScreen}${intended}<span class="stops-record">${row.differs ? '<span class="stops-flag">Differs</span> ' : ""}Source: <strong>${esc(text)}</strong></span>`;
+      : `<span class="stops-record">${row.screenDiffers ? differsBadge : ""}${esc(tr("portal.fields.on_screen", null, "On screen at the save:"))} <strong>${esc(row.screen === "" ? emptyPlain : row.screen)}</strong></span>`;
+  return `${onScreen}${intended}<span class="stops-record">${row.differs ? differsBadge : ""}${esc(tr("portal.fields.source", null, "Source:"))} <strong>${esc(text)}</strong></span>`;
 }
 
 function fieldsMarkup(card) {
   if (!card.fields) return "";
   const unread = card.fields.some((field) => field.after === NOT_READ || field.before === NOT_READ);
-  return `<dl class="fields" aria-label="What this save writes">${card.fields
+  const nowNotRead = esc(tr("portal.fields.now_not_read", null, "Now: not read"));
+  const wasPrefix = esc(tr("portal.fields.was_prefix", null, "Was "));
+  const emptyText = esc(tr("portal.fields.empty", null, "(empty)"));
+  return `<dl class="fields" aria-label="${esc(tr("portal.fields.aria", null, "What this save writes"))}">${card.fields
     .map(
       (field) => `<div><dt>${esc(field.label)}</dt><dd>${
         field.before === NOT_READ
-          ? '<span class="stops-record">Now: not read</span>'
+          ? `<span class="stops-record">${nowNotRead}</span>`
           : field.before != null && field.before !== field.after
-            ? `<s><span class="sr">Was </span>${esc(field.before)}</s>`
+            ? `<s><span class="sr">${wasPrefix}</span>${esc(field.before)}</s>`
             : ""
-      }${field.after === "" ? '<span class="empty">(empty)</span>' : esc(field.after)}${sourceMarkup(card, field)}</dd></div>`,
+      }${field.after === "" ? `<span class="empty">${emptyText}</span>` : esc(field.after)}${sourceMarkup(card, field)}</dd></div>`,
     )
     .join("")}</dl>${
     card.exact === false
-      ? '<p class="stops-reason" role="note">OpenAdapt could not read the values this save will send, so they were not checked before saving. Compare the screen with what the task says.</p>'
+      ? `<p class="stops-reason" role="note">${esc(tr("portal.fields.unchecked_note", null, "OpenAdapt could not read the values this save will send, so they were not checked before saving. Compare the screen with what the task says."))}</p>`
       : unread
-        ? '<p class="stops-reason" role="note">A value marked not read was not checked; this approval does not cover it.</p>'
+        ? `<p class="stops-reason" role="note">${esc(tr("portal.fields.unread_note", null, "A value marked not read was not checked; this approval does not cover it."))}</p>`
         : ""
   }`;
 }
@@ -1302,14 +1490,14 @@ function provenanceMarkup(card) {
   const p = card.provenance;
   if (!p) return "";
   const warning = p.instructionLike.length
-    ? `<div class="prov-warn" role="note"><strong>The page had text aimed at an agent</strong><ul>${p.instructionLike
+    ? `<div class="prov-warn" role="note"><strong>${esc(tr("portal.provenance.warn_title", null, "The page had text aimed at an agent"))}</strong><ul>${p.instructionLike
         .map((line) => `<li>${esc(line)}</li>`)
         .join("")}</ul></div>`
     : "";
-  return `<section class="provenance" aria-label="Why the agent asked">
-      <p class="prov-actor">Asked by ${esc(p.actor)}</p>
-      ${p.reason ? `<blockquote><span class="sr">The agent's own words: </span>${esc(p.reason)}</blockquote>` : ""}
-      ${p.taskScope ? `<p class="prov-scope">The task allows: ${esc(p.taskScope)}</p>` : ""}
+  return `<section class="provenance" aria-label="${esc(tr("portal.provenance.aria", null, "Why the agent asked"))}">
+      <p class="prov-actor">${esc(tr("portal.provenance.asked_by", { actor: p.actor }, `Asked by ${p.actor}`))}</p>
+      ${p.reason ? `<blockquote><span class="sr">${esc(tr("portal.provenance.agent_words", null, "The agent's own words:"))} </span>${esc(p.reason)}</blockquote>` : ""}
+      ${p.taskScope ? `<p class="prov-scope">${esc(tr("portal.provenance.task_allows", { scope: p.taskScope }, `The task allows: ${p.taskScope}`))}</p>` : ""}
       ${warning}
     </section>`;
 }
@@ -1322,12 +1510,12 @@ function noticeMarkup(card) {
 
 function yesLabel(card) {
   if (!card.right) return "";
-  return card.kind === "save" ? SAVE_ANSWER.verify_and_resume.short : ACTION_WIRE[card.right].short;
+  return card.kind === "save" ? saveAnswerField("verify_and_resume", "short") : actionField(card.right, "short");
 }
 
 function noLabel(card) {
   if (!card.left) return "";
-  return card.kind === "save" ? SAVE_ANSWER.reject.short : ACTION_WIRE.reject.short;
+  return card.kind === "save" ? saveAnswerField("reject", "short") : actionField("reject", "short");
 }
 
 function cardMarkup(card) {
@@ -1340,7 +1528,7 @@ function cardMarkup(card) {
       }</div>${timerMarkup(card)}</div>
       <h1 class="q" id="q" tabindex="-1">${esc(card.question)}</h1>
       <p class="why">${esc(card.why)}</p>
-      ${card.irreversible ? `<span class="chip-risk">Can't be undone</span>` : ""}
+      ${card.irreversible ? `<span class="chip-risk">${esc(tr("portal.chip.irreversible", null, "Can't be undone"))}</span>` : ""}
       <div id="notice">${noticeMarkup(card)}</div>
       ${fieldsMarkup(card)}
       ${provenanceMarkup(card)}
@@ -1401,18 +1589,30 @@ function setHint() {
     return;
   }
   if (isOffline()) {
-    hint.textContent = "Reconnect to answer.";
+    hint.textContent = tr("portal.hint.reconnect", null, "Reconnect to answer.");
   } else if (deck.armed) {
-    hint.textContent = "Hold for about a second. Let go to cancel.";
+    hint.textContent = tr("portal.hint.hold", null, "Hold for about a second. Let go to cancel.");
   } else if (card.irreversible && card.right) {
-    hint.textContent = `Swipe right or tap ${yesLabel(card)} to arm. A hold sends it.`;
+    hint.textContent = tr(
+      "portal.hint.arm",
+      { action: yesLabel(card) },
+      `Swipe right or tap ${yesLabel(card)} to arm. A hold sends it.`,
+    );
   } else if (card.left && canApprove(card)) {
     hint.textContent =
       card.kind === "save"
-        ? "Swipe right to save, left to decline."
-        : `Swipe right to ${yesLabel(card).toLowerCase()}, left to stop.`;
+        ? tr("portal.hint.swipe_save", null, "Swipe right to save, left to decline.")
+        : tr(
+            "portal.hint.swipe_run",
+            { action: yesLabel(card).toLowerCase() },
+            `Swipe right to ${yesLabel(card).toLowerCase()}, left to stop.`,
+          );
   } else if (card.left) {
-    hint.textContent = `Swipe left or tap ${noLabel(card)}.`;
+    hint.textContent = tr(
+      "portal.hint.swipe_left",
+      { action: noLabel(card) },
+      `Swipe left or tap ${noLabel(card)}.`,
+    );
   } else {
     hint.textContent = "";
   }
@@ -1432,7 +1632,7 @@ function renderAnswers() {
         data-answer="${esc(card.right)}"${yesDisabled ? " disabled data-locked=\"true\"" : ""}>${icon("yes")}<span>${esc(yesLabel(card))}</span></button>`
     : `<span class="ans slot" aria-hidden="true"></span>`;
   actionBar.innerHTML = `${left}
-    <button class="more" type="button" id="more" aria-label="More answers and details">${MORE_ICON}</button>
+    <button class="more" type="button" id="more" aria-label="${esc(tr("portal.more.aria", null, "More answers and details"))}">${MORE_ICON}</button>
     ${right}`;
   actionBar.hidden = false;
   actionBar.querySelectorAll("[data-answer]").forEach((node) => {
@@ -1464,7 +1664,11 @@ function matchQuestion(card) {
     const options = distinct.slice(0, 3);
     if (!options.includes(target.after)) options[0] = target.after;
     return {
-      question: `Tap the “${target.label}” shown on the card.`,
+      question: tr(
+        "portal.match.field_question",
+        { label: target.label },
+        `Tap the “${target.label}” shown on the card.`,
+      ),
       answer: target.after,
       options: rotate(options, card.id),
     };
@@ -1472,8 +1676,13 @@ function matchQuestion(card) {
   // No fields to match: match the step number instead.
   const number = Number.parseInt(String(card.step).replace(/\D+/g, " ").trim().split(" ")[0], 10);
   if (Number.isInteger(number) && number > 0) {
-    const options = [number - 1, number, number + 1].filter((n) => n > 0).map((n) => `Step ${n}`);
-    return { question: "Which step is this?", answer: `Step ${number}`, options: rotate(options, card.id) };
+    const stepOpt = (n) => tr("portal.step.single", { index: n }, `Step ${n}`);
+    const options = [number - 1, number, number + 1].filter((n) => n > 0).map(stepOpt);
+    return {
+      question: tr("portal.match.step_question", null, "Which step is this?"),
+      answer: stepOpt(number),
+      options: rotate(options, card.id),
+    };
   }
   return null;
 }
@@ -1509,9 +1718,11 @@ function renderArmed(card) {
     <button class="hold" id="hold" type="button"${ready ? "" : ' disabled data-locked="true"'}
       aria-describedby="hint">
       <span class="fill" id="hold-fill"></span><span>${icon("lock")}<span id="hold-label">${
-        ready ? `Hold to ${esc(verb)}` : "Match the fact first"
+        ready
+          ? esc(tr("portal.hold.ready", { action: verb }, `Hold to ${verb}`))
+          : esc(tr("portal.hold.match_first", null, "Match the fact first"))
       }</span></span></button>
-    <button class="quiet" type="button" id="disarm">Back</button>`;
+    <button class="quiet" type="button" id="disarm">${esc(tr("portal.hold.back", null, "Back"))}</button>`;
   actionBar.hidden = false;
   if (match) {
     actionBar.querySelectorAll("[data-opt]").forEach((button) => {
@@ -1520,12 +1731,18 @@ function renderArmed(card) {
           deck.matched = true;
           renderArmed(card);
           $("hold").focus({ preventScroll: true });
-          announce(`Matched. Hold to ${verb}.`);
+          announce(tr("portal.hold.matched_announce", { action: verb }, `Matched. Hold to ${verb}.`));
         } else {
           button.classList.remove("wrong");
           void button.offsetWidth;
           button.classList.add("wrong");
-          announce("That isn't what the card shows. Check the card and try again.");
+          announce(
+            tr(
+              "portal.hold.wrong_announce",
+              null,
+              "That isn't what the card shows. Check the card and try again.",
+            ),
+          );
         }
       });
     });
@@ -1548,11 +1765,11 @@ function bindHold(button, card) {
     if (event && event.preventDefault) event.preventDefault();
     holding = true;
     button.classList.add("filling");
-    $("hold-label").textContent = "Keep holding";
+    $("hold-label").textContent = tr("portal.hold.keep_holding", null, "Keep holding");
     clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
       holding = false;
-      $("hold-label").textContent = "Sending";
+      $("hold-label").textContent = tr("portal.hold.sending", null, "Sending");
       send(card, card.right, null);
     }, HOLD_MS);
   };
@@ -1562,7 +1779,11 @@ function bindHold(button, card) {
     clearTimeout(holdTimer);
     holdTimer = null;
     button.classList.remove("filling");
-    $("hold-label").textContent = `Hold to ${yesLabel(card).toLowerCase()}`;
+    $("hold-label").textContent = tr(
+      "portal.hold.ready",
+      { action: yesLabel(card).toLowerCase() },
+      `Hold to ${yesLabel(card).toLowerCase()}`,
+    );
   };
   button.addEventListener("pointerdown", start);
   ["pointerup", "pointerleave", "pointercancel"].forEach((name) => button.addEventListener(name, stop));
@@ -1575,7 +1796,9 @@ function bindHold(button, card) {
   // A click alone (no hold) does nothing, but say so.
   button.addEventListener("click", (event) => {
     event.preventDefault();
-    if (!holding && !deck.busy) announce("Press and hold for about a second.");
+    if (!holding && !deck.busy) {
+      announce(tr("portal.hold.click_announce", null, "Press and hold for about a second."));
+    }
   });
 }
 
@@ -1692,14 +1915,20 @@ function choose(action, { swiped = false } = {}) {
   if (!card || deck.pending || deck.busy) return;
   if (isOffline()) {
     springBack($("card"));
-    announce("This phone is offline. Nothing was sent.");
+    announce(tr("portal.offline.announce", null, "This phone is offline. Nothing was sent."));
     return;
   }
   if (!card.actions.includes(action)) return;
   const continuing = card.kind === "save" ? action === "verify_and_resume" : CONTINUING.has(action);
   if (card.kind === "save" && action === "verify_and_resume" && !card.frameOk) {
     springBack($("card"));
-    announce("No picture, so this phone can't approve. You can still choose Don't save.");
+    announce(
+      tr(
+        "portal.save.no_picture.announce",
+        null,
+        "No picture, so this phone can't approve. You can still choose Don't save.",
+      ),
+    );
     return;
   }
   if (card.irreversible && continuing) {
@@ -1710,7 +1939,9 @@ function choose(action, { swiped = false } = {}) {
     deck.matched = false;
     card.right = action;
     renderAnswers();
-    announce(`Armed. ${matchQuestion(card) ? matchQuestion(card).question : "Hold to send."}`);
+    const match = matchQuestion(card);
+    const prompt = match ? match.question : tr("portal.armed.hold_to_send", null, "Hold to send.");
+    announce(tr("portal.armed.announce", { prompt }, `Armed. ${prompt}`));
     return;
   }
   if (card.kind === "save" && action === "reject") {
@@ -1733,27 +1964,33 @@ async function holdForUndo(card, action, reason) {
   if (gone) gone.hidden = true;
   main.insertAdjacentHTML(
     "beforeend",
-    `<div class="held" id="held"><p>Held on this phone.<br>Nothing is sent until the bar runs out.</p></div>`,
+    `<div class="held" id="held"><p>${esc(tr("portal.held.line1", null, "Held on this phone."))}<br>${esc(tr("portal.held.line2", null, "Nothing is sent until the bar runs out."))}</p></div>`,
   );
   const message =
     card.kind === "save"
       ? reason
-        ? `${SAVE_ANSWER.reject.toast}: ${DECLINE_REASON[reason].label.toLowerCase()}`
-        : SAVE_ANSWER.verify_and_resume.toast
-      : ACTION_WIRE[action].toast;
-  showToast(message, `Sends in ${Math.round(UNDO_MS / 1000)} seconds`, UNDO_MS, {
-    onDone: () => {
-      if (!deck.pending || deck.pending.card !== card) return;
-      deck.pending = null;
-      send(card, action, reason);
+        ? `${saveAnswerField("reject", "toast")}: ${declineReasonField(reason, "label").toLowerCase()}`
+        : saveAnswerField("verify_and_resume", "toast")
+      : actionField(action, "toast");
+  const seconds = Math.round(UNDO_MS / 1000);
+  showToast(
+    message,
+    tr("portal.toast.sends_in", { seconds }, `Sends in ${seconds} seconds`),
+    UNDO_MS,
+    {
+      onDone: () => {
+        if (!deck.pending || deck.pending.card !== card) return;
+        deck.pending = null;
+        send(card, action, reason);
+      },
+      onUndo: () => {
+        if (!deck.pending || deck.pending.card !== card) return;
+        deck.pending = null;
+        announce(tr("portal.toast.undone", null, "Undone. Nothing was sent."));
+        restoreCard(card);
+      },
     },
-    onUndo: () => {
-      if (!deck.pending || deck.pending.card !== card) return;
-      deck.pending = null;
-      announce("Undone. Nothing was sent.");
-      restoreCard(card);
-    },
-  });
+  );
 }
 
 function dropPending() {
@@ -1799,8 +2036,12 @@ async function send(card, action, reason) {
   if (isOffline()) {
     card.notice = {
       tone: "halted",
-      label: "Not sent",
-      text: "This phone went offline, so nothing was sent and nothing is queued. Answer again once it reconnects.",
+      label: tr("portal.send.offline.label", null, "Not sent"),
+      text: tr(
+        "portal.send.offline.text",
+        null,
+        "This phone went offline, so nothing was sent and nothing is queued. Answer again once it reconnects.",
+      ),
     };
     deck.armed = false;
     return restoreCard(card);
@@ -1808,16 +2049,21 @@ async function send(card, action, reason) {
   if (card.expiresAt != null && card.expiresAt <= Date.now()) return expire(card);
   const json = JSON.stringify(buildPayload(card, action, reason));
   if (bodyBytes(json) > MAX_BODY_BYTES) {
-    card.notice = { tone: "halted", label: "Not sent", text: "This answer was too large to send. Answer on the computer." };
+    card.notice = {
+      tone: "halted",
+      label: tr("portal.send.offline.label", null, "Not sent"),
+      text: tr("portal.send.too_large.text", null, "This answer was too large to send. Answer on the computer."),
+    };
     deck.armed = false;
     return restoreCard(card);
   }
   deck.busy = true;
   hideActions();
-  hint.textContent = "Sending to the computer…";
+  const sendingText = tr("portal.send.sending", null, "Sending to the computer…");
+  hint.textContent = sendingText;
   const held = $("held");
-  if (held) held.innerHTML = "<p>Sending to the computer…</p>";
-  announce("Sending your answer to the computer.");
+  if (held) held.innerHTML = `<p>${esc(sendingText)}</p>`;
+  announce(tr("portal.send.sending_announce", null, "Sending your answer to the computer."));
   const path =
     card.kind === "save"
       ? `/api/portal/save-approvals/${encodeURIComponent(card.id)}/actions/${encodeURIComponent(action)}`
@@ -1825,7 +2071,11 @@ async function send(card, action, reason) {
   const { status, body } = await api(path, { method: "POST", body: json });
   deck.busy = false;
   if (deck.card !== card) return;
-  if (needsPairing(status)) return startPairing("Pair again to answer. Nothing was sent from this phone.");
+  if (needsPairing(status)) {
+    return startPairing(
+      tr("portal.pair.again_note", null, "Pair again to answer. Nothing was sent from this phone."),
+    );
+  }
   const reply = card.kind === "save" ? interpretSaveReply(status, body, action) : interpretReply(status, body, action);
   return applyReply(card, action, reason, reply, body);
 }
@@ -1843,9 +2093,13 @@ function hasReconciliationSuccessProof(body) {
 function interpretReply(status, body, portableAction) {
   if (status === 0 || status >= 500) {
     return {
-      label: "Result uncertain",
+      label: tr("portal.reply.uncertain.label", null, "Result uncertain"),
       tone: "uncertain",
-      text: "The result is uncertain. Don't answer again. Check this decision on the computer running OpenAdapt.",
+      text: tr(
+        "portal.reply.uncertain.text",
+        null,
+        "The result is uncertain. Don't answer again. Check this decision on the computer running OpenAdapt.",
+      ),
       terminal: true,
     };
   }
@@ -1853,9 +2107,13 @@ function interpretReply(status, body, portableAction) {
     return RUN_GONE.has(flowCode(body))
       ? { gone: true }
       : {
-          label: "Not sent to a run",
+          label: tr("portal.reply.not_sent_run.label", null, "Not sent to a run"),
           tone: "halted",
-          text: "The computer isn't attending this run right now, so nothing was done. Try again, or answer on the computer.",
+          text: tr(
+            "portal.reply.not_sent_run.text",
+            null,
+            "The computer isn't attending this run right now, so nothing was done. Try again, or answer on the computer.",
+          ),
           terminal: false,
         };
   }
@@ -1871,27 +2129,31 @@ function interpretReply(status, body, portableAction) {
     }
   }
   if (state && reason) {
-    const copy = RECEIPT_COPY[`${state}/${reason}`];
+    const copy = localizedReceiptCopy(`${state}/${reason}`);
     if (copy) {
       // `reconciled_and_resumed` is a success only when the receipt commits to
       // both a successful report and the transition that consumed the pause.
       if (copy.reconciliation && !hasReconciliationSuccessProof(body)) {
         return {
-          label: "Proof incomplete",
+          label: tr("portal.reply.proof_incomplete.label", null, "Proof incomplete"),
           tone: "uncertain",
-          text:
-            "OpenAdapt returned an incomplete reconciliation receipt and didn't " +
-            "claim the earlier action succeeded. Check it on the computer running OpenAdapt.",
+          text: tr(
+            "portal.reply.proof_incomplete.text",
+            null,
+            "OpenAdapt returned an incomplete reconciliation receipt and didn't claim the earlier action succeeded. Check it on the computer running OpenAdapt.",
+          ),
           terminal: true,
         };
       }
       if (portableAction === "reconcile" && state === "refused" && reason === "revalidation_refused") {
         return {
-          label: "Result not proved",
+          label: tr("portal.reply.result_not_proved.label", null, "Result not proved"),
           tone: "halted",
-          text:
-            "OpenAdapt couldn't prove the saved result yet and didn't send the " +
-            "earlier action again. Review the live record, then check again or hand it on.",
+          text: tr(
+            "portal.reply.result_not_proved.text",
+            null,
+            "OpenAdapt couldn't prove the saved result yet and didn't send the earlier action again. Review the live record, then check again or hand it on.",
+          ),
           terminal: false,
         };
       }
@@ -1900,18 +2162,26 @@ function interpretReply(status, body, portableAction) {
     // A state this build has no wording for is reported as exactly that. It is
     // NOT a refusal.
     return {
-      label: "Unknown outcome",
+      label: tr("portal.reply.unknown.label", null, "Unknown outcome"),
       tone: "uncertain",
-      text: `OpenAdapt returned an outcome this phone has no wording for (${state}). Check it on the computer running OpenAdapt.`,
+      text: tr(
+        "portal.reply.unknown.text",
+        { state },
+        `OpenAdapt returned an outcome this phone has no wording for (${state}). Check it on the computer running OpenAdapt.`,
+      ),
       terminal: true,
     };
   }
   // No receipt at all: a refusal before admission (expired task, wrong
   // binding, action not allowed, another operator already answered).
   return {
-    label: "Not accepted",
+    label: tr("portal.reply.not_accepted.label", null, "Not accepted"),
     tone: "halted",
-    text: "OpenAdapt didn't accept that answer and did nothing. Review the live state and answer again.",
+    text: tr(
+      "portal.reply.not_accepted.text",
+      null,
+      "OpenAdapt didn't accept that answer and did nothing. Review the live state and answer again.",
+    ),
     terminal: false,
   };
 }
@@ -1926,39 +2196,53 @@ function interpretSaveReply(status, body, action) {
   if (status === 409 && code === "request_expired") return { expired: true };
   if (status === 404) {
     return {
-      label: "Not sent to a save",
+      label: tr("portal.reply.not_sent_save.label", null, "Not sent to a save"),
       tone: "halted",
-      text: "The computer isn't answering saves from this phone right now. Nothing was saved. Answer on the computer.",
+      text: tr(
+        "portal.reply.not_sent_save.text",
+        null,
+        "The computer isn't answering saves from this phone right now. Nothing was saved. Answer on the computer.",
+      ),
       terminal: false,
     };
   }
   const state = body && body.state;
   const reason = body && body.reason_code;
   if (status === 200 && action === "verify_and_resume" && state === "accepted_pending_runner" && reason === "pending_runner") {
+    const approvedLabel = tr("portal.reply.save_approved.label", null, "Approved");
     return {
-      label: "Approved",
-      result: "Approved",
+      label: approvedLabel,
+      result: approvedLabel,
       tone: "success",
-      text: "OpenAdapt reads the form again and saves only if nothing changed.",
+      text: tr(
+        "portal.reply.save_approved.text",
+        null,
+        "OpenAdapt reads the form again and saves only if nothing changed.",
+      ),
       terminal: true,
       advance: true,
     };
   }
   if (status === 200 && action === "reject" && state === "rejected" && reason === "rejected_by_operator") {
+    const rejectedLabel = tr("portal.reply.save_rejected.label", null, "Not saved");
     return {
-      label: "Not saved",
-      result: "Not saved",
+      label: rejectedLabel,
+      result: rejectedLabel,
       tone: "neutral",
-      text: "This save is stopped. Nothing was saved.",
+      text: tr("portal.reply.save_rejected.text", null, "This save is stopped. Nothing was saved."),
       terminal: true,
       advance: true,
     };
   }
   if (status === 200 && state && reason) return interpretReply(status, body, action);
   return {
-    label: "Not accepted",
+    label: tr("portal.reply.not_accepted.label", null, "Not accepted"),
     tone: "halted",
-    text: "OpenAdapt didn't accept that answer and saved nothing. Look at the save again and answer.",
+    text: tr(
+      "portal.reply.save_not_accepted.text",
+      null,
+      "OpenAdapt didn't accept that answer and saved nothing. Look at the save again and answer.",
+    ),
     terminal: false,
   };
 }
@@ -1966,8 +2250,8 @@ function interpretSaveReply(status, body, action) {
 function receiptFor(card, action, reason, reply, body) {
   const what =
     card.kind === "save"
-      ? `Save${card.step ? ` · ${card.step}` : ""}`
-      : `Paused run${card.step ? ` · ${card.step}` : ""}`;
+      ? `${tr("portal.receipt.save", null, "Save")}${card.step ? ` · ${card.step}` : ""}`
+      : `${tr("portal.receipt.paused_run", null, "Paused run")}${card.step ? ` · ${card.step}` : ""}`;
   // The time Flow recorded the answer, not this phone's clock.
   const decided = Date.parse((body && body.decided_at) || "");
   const digest =
@@ -1975,18 +2259,18 @@ function receiptFor(card, action, reason, reply, body) {
       ? body.decision_digest.slice(7, 19)
       : "";
   const meta = [
-    "On this phone",
+    tr("portal.receipt.on_this_phone", null, "On this phone"),
     Number.isFinite(decided) ? clockTime(decided) : "",
-    digest ? `receipt ${digest}` : "",
+    digest ? tr("portal.receipt.id", { digest }, `receipt ${digest}`) : "",
   ]
     .filter(Boolean)
     .join(" · ");
   const answer =
     card.kind === "save"
       ? reason
-        ? `${SAVE_ANSWER.reject.short}: ${DECLINE_REASON[reason].label}`
-        : SAVE_ANSWER.verify_and_resume.short
-      : ACTION_WIRE[action].label;
+        ? `${saveAnswerField("reject", "short")}: ${declineReasonField(reason, "label")}`
+        : saveAnswerField("verify_and_resume", "short")
+      : actionField(action, "label");
   return { what, result: reply.result || reply.label, tone: reply.tone || "neutral", meta, answer };
 }
 
@@ -1996,10 +2280,14 @@ function applyReply(card, action, reason, reply, body) {
   if (reply.changed) {
     return resultCard({
       tone: "neutral",
-      label: "Changed",
-      title: "This save changed",
-      text: "The form or the request changed after this phone showed it. Nothing was sent. Look at it again before you answer.",
-      next: "Look again",
+      label: tr("portal.result.changed.label", null, "Changed"),
+      title: tr("portal.result.changed.title", null, "This save changed"),
+      text: tr(
+        "portal.result.changed.text",
+        null,
+        "The form or the request changed after this phone showed it. Nothing was sent. Look at it again before you answer.",
+      ),
+      next: tr("portal.result.changed.next", null, "Look again"),
       onNext: () => openTop(),
     });
   }
@@ -2043,7 +2331,9 @@ function resultCard({ tone = "neutral", label, title, text, receipt = null, next
             <span class="ro ${esc(receipt.tone)}">${esc(receipt.result)}</span><span class="rk">${esc(receipt.meta)}</span></div></div>`
          : ""
      }
-     <button class="btn primary" id="next" type="button">${esc(next || (more ? "Next" : "Done"))}</button>`,
+     <button class="btn primary" id="next" type="button">${esc(
+       next || (more ? tr("portal.result.next", null, "Next") : tr("portal.result.done", null, "Done")),
+     )}</button>`,
   );
   const panel = main.querySelector(".panel");
   panel.id = "outcome";
@@ -2054,21 +2344,30 @@ function resultCard({ tone = "neutral", label, title, text, receipt = null, next
 function showGone(kind) {
   return resultCard({
     tone: "neutral",
-    label: "No longer waiting",
-    title: kind === "save" ? "This save is no longer waiting" : "This run is no longer waiting",
-    text: "It was answered elsewhere, already used, or it expired. Nothing was sent from this phone.",
+    label: tr("portal.result.gone.label", null, "No longer waiting"),
+    title:
+      kind === "save"
+        ? tr("portal.result.gone.save_title", null, "This save is no longer waiting")
+        : tr("portal.result.gone.run_title", null, "This run is no longer waiting"),
+    text: tr(
+      "portal.result.gone.text",
+      null,
+      "It was answered elsewhere, already used, or it expired. Nothing was sent from this phone.",
+    ),
   });
 }
 
 function notAttendedCard(body) {
   return resultCard({
     tone: "uncertain",
-    label: "Not attended",
-    title: "OpenAdapt isn't answering this one",
-    text:
-      (body && body.message) ||
+    label: tr("portal.result.not_attended.label", null, "Not attended"),
+    title: tr("portal.result.not_attended.title", null, "OpenAdapt isn't answering this one"),
+    text: trMsg(
+      body,
+      "portal.result.not_attended.text",
       "The computer running OpenAdapt isn't attending this decision right now. It may still be waiting there. Nothing was sent.",
-    next: "Skip for now",
+    ),
+    next: tr("portal.result.not_attended.next", null, "Skip for now"),
   });
 }
 
@@ -2142,22 +2441,26 @@ function openReasons() {
   if (reasons.length === 0) {
     card.notice = {
       tone: "halted",
-      label: "Answer on the computer",
-      text: "This phone has no reason it can send for Don't save. Answer it on the computer running OpenAdapt.",
+      label: tr("portal.save.unsupported.label", null, "Answer on the computer"),
+      text: tr(
+        "portal.reasons.none_text",
+        null,
+        "This phone has no reason it can send for Don't save. Answer it on the computer running OpenAdapt.",
+      ),
     };
     refreshNotice();
     return;
   }
   openSheet(
-    `<h2 id="sheet-title">Why shouldn't it save?</h2>
-     <p class="sub">Your answer goes back to the run. Nothing is saved either way.</p>
+    `<h2 id="sheet-title">${esc(tr("portal.reasons.title", null, "Why shouldn't it save?"))}</h2>
+     <p class="sub">${esc(tr("portal.reasons.sub", null, "Your answer goes back to the run. Nothing is saved either way."))}</p>
      ${reasons
        .map(
          (reason) => `<button class="opt${reason === "wrong_record" ? " danger" : ""}" type="button" data-decline="${esc(reason)}">
-           <b>${esc(DECLINE_REASON[reason].label)}</b><span>${esc(DECLINE_REASON[reason].then)}</span></button>`,
+           <b>${esc(declineReasonField(reason, "label"))}</b><span>${esc(declineReasonField(reason, "then"))}</span></button>`,
        )
        .join("")}
-     <button class="quiet" type="button" data-close>Back to the card</button>`,
+     <button class="quiet" type="button" data-close>${esc(tr("portal.sheet.back", null, "Back to the card"))}</button>`,
     (sheet) => {
       sheet.querySelectorAll("[data-decline]").forEach((button) => {
         button.disabled = isOffline();
@@ -2188,45 +2491,76 @@ function openMore() {
   const options = others
     .map(
       (action) => `<button class="opt" type="button" data-answer="${esc(action)}">
-        <b>${esc(ACTION_WIRE[action].label)}</b><span>${esc(ACTION_WIRE[action].consequence)}</span></button>`,
+        <b>${esc(actionField(action, "label"))}</b><span>${esc(actionField(action, "consequence"))}</span></button>`,
     )
     .join("");
   const screenOption = card.frameOk
-    ? `<button class="opt" type="button" data-screen><b>${
-        card.kind === "save" ? "See the full screen" : "See the screen it kept"
-      }</b><span>${
+    ? `<button class="opt" type="button" data-screen><b>${esc(
+        card.kind === "save"
+          ? tr("portal.more.see_full_screen", null, "See the full screen")
+          : tr("portal.more.see_kept_screen", null, "See the screen it kept"),
+      )}</b><span>${esc(
         card.kind === "save"
           ? card.exact === false
-            ? "The agent's screen when it asked. Its values were not read."
-            : "The form exactly as OpenAdapt will save it."
-          : "Kept when it stopped. Not live."
-      }</span></button>`
+            ? tr("portal.more.screen_agent", null, "The agent's screen when it asked. Its values were not read.")
+            : tr("portal.more.screen_exact", null, "The form exactly as OpenAdapt will save it.")
+          : tr("portal.more.screen_kept", null, "Kept when it stopped. Not live."),
+      )}</span></button>`
     : "";
   const closes =
-    card.expiresAt != null ? [["Closes", `${esc(clockTime(card.expiresAt))}. After that, nothing happens.`]] : [];
+    card.expiresAt != null
+      ? [
+          [
+            tr("portal.more.closes_label", null, "Closes"),
+            esc(
+              tr(
+                "portal.more.closes_value",
+                { time: clockTime(card.expiresAt) },
+                `${clockTime(card.expiresAt)}. After that, nothing happens.`,
+              ),
+            ),
+          ],
+        ]
+      : [];
   const digest = String(card.detail.task_digest || "");
+  const detailsHeading = esc(tr("portal.more.details_heading", null, "Details"));
+  const requestLabel = tr("portal.more.request_label", null, "Request");
+  const requestValue = `<code>${esc(digest.slice(7, 19))}</code> · ${esc(tr("portal.more.request_signed", null, "signed"))}`;
   const details =
     card.kind === "save"
-      ? `${others.length ? "<h3>Details</h3>" : ""}${detailRows([
-          card.step ? ["Step", esc(card.step)] : null,
+      ? `${others.length ? `<h3>${detailsHeading}</h3>` : ""}${detailRows([
+          card.step ? [tr("portal.more.step_label", null, "Step"), esc(card.step)] : null,
           ...closes,
-          ["Request", `<code>${esc(digest.slice(7, 19))}</code> · signed`],
-          ["Recorded as", "A person on this phone. A paired phone proves a device, not who held it."],
+          [requestLabel, requestValue],
+          [
+            tr("portal.more.recorded_as_label", null, "Recorded as"),
+            esc(
+              tr(
+                "portal.more.recorded_as_value",
+                null,
+                "A person on this phone. A paired phone proves a device, not who held it.",
+              ),
+            ),
+          ],
         ])}`
-      : `<h3>Why it stopped</h3><p>${esc(card.why)}</p>
+      : `<h3>${esc(tr("portal.more.why_stopped", null, "Why it stopped"))}</h3><p>${esc(card.why)}</p>
          ${recheckBlock(card.presentation.halt)}
          ${ladderBlock(card.presentation.halt)}
          ${evidenceBlock(card.task)}
-         <h3>Details</h3>${detailRows([
+         <h3>${detailsHeading}</h3>${detailRows([
            ...closes,
-           ["Request", `<code>${esc(digest.slice(7, 19))}</code> · signed`],
+           [requestLabel, requestValue],
          ])}
-         <p class="sub">${esc(LIMIT_COPY)}</p>`;
+         <p class="sub">${esc(tr("portal.limit_copy", null, LIMIT_COPY))}</p>`;
   openSheet(
-    `<h2 id="sheet-title">${others.length ? "Other answers" : "Details"}</h2>
+    `<h2 id="sheet-title">${esc(
+      others.length
+        ? tr("portal.more.title_others", null, "Other answers")
+        : tr("portal.more.title_details", null, "Details"),
+    )}</h2>
      <p class="sub">${esc(card.title)}${card.step ? ` · ${esc(card.step)}` : ""}</p>
      ${options}${screenOption}${details}
-     <button class="quiet" type="button" data-close>Back to the card</button>`,
+     <button class="quiet" type="button" data-close>${esc(tr("portal.sheet.back", null, "Back to the card"))}</button>`,
     (sheet) => {
       sheet.querySelectorAll("[data-answer]").forEach((button) => {
         button.disabled = isOffline();
@@ -2243,12 +2577,32 @@ function openScreen() {
   if (!card || !card.frameOk) return;
   const save = card.kind === "save";
   const exact = card.exact !== false;
+  const heading = save
+    ? exact
+      ? tr("portal.evidence.save_exact", null, "Exactly what will be saved")
+      : tr("portal.evidence.save_agent", null, "The screen when the agent asked")
+    : tr("portal.screen.title_kept", null, "The screen it kept");
+  const sub = save
+    ? exact
+      ? tr("portal.screen.sub_exact", null, "The form as OpenAdapt will save it.")
+      : tr(
+          "portal.screen.sub_agent",
+          null,
+          "The agent's screen when it asked. OpenAdapt did not read the values it will send.",
+        )
+    : tr("portal.screen.sub_kept", null, "Kept when it stopped. Not live, so check the application.");
+  const panHint = tr("portal.screen.pan_hint", null, "Drag to pan. Tap the picture to fit it.");
+  const alt = save
+    ? exact
+      ? tr("portal.screen.alt_exact", null, "The filled form, exactly as OpenAdapt will save it.")
+      : tr("portal.screen.alt_agent", null, "The agent's screen when it asked to save.")
+    : tr("portal.screen.alt_kept", null, "The screen OpenAdapt kept when it stopped.");
   openSheet(
-    `<h2 id="sheet-title">${save ? (exact ? "Exactly what will be saved" : "The screen when the agent asked") : "The screen it kept"}</h2>
-     <p class="sub">${save ? (exact ? "The form as OpenAdapt will save it." : "The agent's screen when it asked. OpenAdapt did not read the values it will send.") : "Kept when it stopped. Not live, so check the application."} Drag to pan. Tap the picture to fit it.</p>
+    `<h2 id="sheet-title">${esc(heading)}</h2>
+     <p class="sub">${esc(sub)} ${esc(panHint)}</p>
      <div class="screen-wrap" id="screen-wrap"><img id="frame" src="${esc(card.frameUrl)}"
-       alt="${save ? (exact ? "The filled form, exactly as OpenAdapt will save it." : "The agent's screen when it asked to save.") : "The screen OpenAdapt kept when it stopped."}"></div>
-     <button class="quiet" type="button" data-close>Back to the card</button>`,
+       alt="${esc(alt)}"></div>
+     <button class="quiet" type="button" data-close>${esc(tr("portal.sheet.back", null, "Back to the card"))}</button>`,
     () => {
       const wrap = $("screen-wrap");
       wrap.addEventListener("click", () => wrap.classList.toggle("fit"));
@@ -2281,5 +2635,7 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
-syncConnection();
-route();
+(window.oaI18n && window.oaI18n.ready ? window.oaI18n.ready : Promise.resolve()).then(() => {
+  syncConnection();
+  route();
+});

@@ -5,6 +5,7 @@
 // Elsewhere the key is set up once at a terminal, and this shows the steps.
 // The key itself never reaches the window; only its status does.
 import { useCallback, useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import type { ApproverKeyStatus } from "../lib/types";
 import { Button, Card, CardHead, Callout } from "./primitives";
@@ -38,6 +39,7 @@ async function setUp(replace: boolean): Promise<ApproverKeyStatus> {
 
 /** The one-screen setup shown in place of Approve until the key exists. */
 export function ApproverKeySetup({ onReady }: { onReady: () => void | Promise<void> }) {
+  const { t } = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -47,7 +49,7 @@ export function ApproverKeySetup({ onReady }: { onReady: () => void | Promise<vo
     const result = await setUp(false);
     setBusy(false);
     if (!result.ok || !result.set_up) {
-      setError(result.error || "OpenAdapt couldn't set up the approver key. Nothing changed.");
+      setError(result.error || t("ui.approver_key.setup_error"));
       return;
     }
     await onReady();
@@ -55,11 +57,8 @@ export function ApproverKeySetup({ onReady }: { onReady: () => void | Promise<vo
 
   return (
     <section className="approver-setup" aria-labelledby="approver-setup-title">
-      <h3 id="approver-setup-title">Set up your approver key</h3>
-      <p className="simple-sub">
-        On this Mac, each approval asks for your Touch ID or login password, so
-        only a person can approve a save. Set it up once.
-      </p>
+      <h3 id="approver-setup-title">{t("ui.approver_key.setup_title")}</h3>
+      <p className="simple-sub">{t("ui.approver_key.setup_sub")}</p>
       {error && (
         <p className="notice warn" role="alert">
           <Icon name="attention" />
@@ -68,7 +67,7 @@ export function ApproverKeySetup({ onReady }: { onReady: () => void | Promise<vo
       )}
       <div className="check-actions">
         <Button variant="primary" disabled={busy} onClick={() => void start()}>
-          {busy ? "Waiting for Touch ID…" : "Set up with Touch ID"}
+          {busy ? t("ui.approver_key.waiting_touch_id") : t("ui.approver_key.setup_button")}
         </Button>
       </div>
     </section>
@@ -77,6 +76,7 @@ export function ApproverKeySetup({ onReady }: { onReady: () => void | Promise<vo
 
 /** Settings: see, replace or remove this computer's approver key. */
 export function ApproverKeyCard() {
+  const { t } = useT();
   const { status, refresh } = useApproverKey();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -89,7 +89,7 @@ export function ApproverKeyCard() {
     setError("");
     const result = await setUp(status?.set_up ?? false);
     setBusy(false);
-    if (!result.ok) setError(result.error || "The approver key didn't change.");
+    if (!result.ok) setError(result.error || t("ui.approver_key.error_unchanged"));
     await refresh();
   }
 
@@ -98,9 +98,9 @@ export function ApproverKeyCard() {
     setError("");
     try {
       const result = await engineInvoke<ApproverKeyStatus>(CMD.REMOVE_APPROVER_KEY, {});
-      if (!result.ok) setError(result.error || "The approver key wasn't removed.");
+      if (!result.ok) setError(result.error || t("ui.approver_key.error_remove"));
     } catch (failure) {
-      setError(`The approver key wasn't removed. (${String(failure)})`);
+      setError(t("ui.approver_key.error_remove_detail", { error: String(failure) }));
     }
     setBusy(false);
     setConfirmRemove(false);
@@ -110,13 +110,13 @@ export function ApproverKeyCard() {
   return (
     <Card>
       <CardHead
-        title="Approver key"
+        title={t("ui.approver_key.card_title")}
         sub={
           !status.supported
-            ? "Approvals from this computer need a key set up once at a terminal."
+            ? t("ui.approver_key.sub_unsupported")
             : status.set_up
-              ? "Set up. Each approval asks for your Touch ID or login password. On this Mac, only this key counts; a key made at a terminal doesn't."
-              : "Not set up. Approvals from this computer are refused until it is. On this Mac, a key made at a terminal doesn't count."
+              ? t("ui.approver_key.sub_set_up")
+              : t("ui.approver_key.sub_not_set_up")
         }
       />
       {!status.supported && status.instructions && (
@@ -128,32 +128,32 @@ export function ApproverKeyCard() {
             <span className="page-sub mono">{status.fingerprint}</span>
           )}
           <Button variant={status.set_up ? "ghost" : "primary"} disabled={busy} onClick={() => void replace()}>
-            {status.set_up ? "Replace key" : "Set up with Touch ID"}
+            {status.set_up ? t("ui.approver_key.replace_button") : t("ui.approver_key.setup_button")}
           </Button>
           {status.stored &&
             (confirmRemove ? (
               <>
                 <Button variant="danger" disabled={busy} onClick={() => void remove()}>
-                  Remove key
+                  {t("ui.approver_key.remove_button")}
                 </Button>
                 <Button disabled={busy} onClick={() => setConfirmRemove(false)}>
-                  Keep it
+                  {t("ui.approver_key.keep_button")}
                 </Button>
               </>
             ) : (
               <Button variant="danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
-                Remove key…
+                {t("ui.approver_key.remove_prompt_button")}
               </Button>
             ))}
         </div>
       )}
       {confirmRemove && (
-        <Callout tone="warn" title="Remove the approver key?">
-          Approvals from this computer are refused until you set up a new key.
+        <Callout tone="warn" title={t("ui.approver_key.confirm_remove_title")}>
+          {t("ui.approver_key.confirm_remove_body")}
         </Callout>
       )}
       {error && (
-        <Callout tone="warn" title="The approver key didn't change">
+        <Callout tone="warn" title={t("ui.approver_key.error_title")}>
           {error}
         </Callout>
       )}

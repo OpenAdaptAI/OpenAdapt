@@ -3,6 +3,7 @@
 // is off by default, and OpenAdapt never sends its data off this computer. It
 // offers drafts; it never runs anything.
 import { useCallback, useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import {
   CMD,
   EVT,
@@ -89,6 +90,7 @@ export function ShadowModeIndicator({
   status: ShadowStatus;
   onTogglePause?: () => void;
 }) {
+  const { t } = useT();
   if (!status.active) return null;
   return (
     <span
@@ -96,15 +98,17 @@ export function ShadowModeIndicator({
       role="status"
       title={
         status.paused
-          ? "Shadow mode is paused. It isn't recording."
-          : "Shadow mode is on. Pause it before you view sensitive material."
+          ? t("ui.shadow.indicator_paused_title")
+          : t("ui.shadow.indicator_on_title")
       }
     >
       <StatusDot tone={status.paused ? "off" : "run"} />
-      <strong>{status.paused ? "Shadow mode paused" : "Shadow mode on"}</strong>
+      <strong>
+        {status.paused ? t("ui.shadow.indicator_paused") : t("ui.shadow.indicator_on")}
+      </strong>
       {onTogglePause && (
         <Button size="sm" variant="ghost" onClick={onTogglePause}>
-          {status.paused ? "Resume" : "Pause"}
+          {status.paused ? t("common.resume") : t("common.pause")}
         </Button>
       )}
     </span>
@@ -119,6 +123,7 @@ export function ShadowPromptBanner({
   status: ShadowStatus;
   onDecided?: (decision: ShadowDecision) => void;
 }) {
+  const { t } = useT();
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -132,7 +137,11 @@ export function ShadowPromptBanner({
         motif_id: prompt.motif_id,
         action,
       });
-      setNote(action === "review_draft" ? (result.next ?? "The draft is saved.") : null);
+      setNote(
+        action === "review_draft"
+          ? (result.next ?? t("ui.shadow.draft_saved_fallback"))
+          : null,
+      );
       onDecided?.(result);
     } catch (e) {
       setError(String(e));
@@ -142,7 +151,7 @@ export function ShadowPromptBanner({
   }
 
   return (
-    <div className="shadow-prompts" aria-label="Repeated workflows">
+    <div className="shadow-prompts" aria-label={t("ui.shadow.prompts_aria")}>
       {status.pending.map((prompt) => (
         <Callout key={prompt.motif_id} title={prompt.title}>
           <p>{prompt.body}</p>
@@ -162,12 +171,12 @@ export function ShadowPromptBanner({
         </Callout>
       ))}
       {note && (
-        <Callout title="Draft saved on this computer">
+        <Callout title={t("ui.shadow.draft_saved_title")}>
           <p>{note}</p>
         </Callout>
       )}
       {error && (
-        <Callout tone="warn" title="Shadow mode couldn't save that answer">
+        <Callout tone="warn" title={t("ui.shadow.decide_error_title")}>
           {error}
         </Callout>
       )}
@@ -187,6 +196,7 @@ export function ShadowNoticeDialog({
   onAcknowledge: () => void;
   onDecline: () => void;
 }) {
+  const { t } = useT();
   return (
     <div role="dialog" aria-modal="true" aria-labelledby="shadow-notice-title" className="shadow-notice">
       <h3 id="shadow-notice-title">{notice.title}</h3>
@@ -201,7 +211,7 @@ export function ShadowNoticeDialog({
           </ul>
         </section>
       ))}
-      <p className="hint">Notice version {notice.version}</p>
+      <p className="hint">{t("ui.shadow.notice_version", { version: notice.version })}</p>
       <div className="row">
         <Button variant="primary" disabled={busy} onClick={onAcknowledge}>
           {notice.acknowledge_label}
@@ -216,6 +226,7 @@ export function ShadowNoticeDialog({
 
 /** The Settings card: status, the notice, work domains, and delete-and-off. */
 export function ShadowModeCard() {
+  const { t } = useT();
   const { status, setStatus, togglePause } = useShadowMode();
   const [notice, setNotice] = useState<ShadowNotice | null>(null);
   const [domains, setDomains] = useState("");
@@ -238,9 +249,7 @@ export function ShadowModeCard() {
         setStatus(readShadowStatus(result));
       }
       if (result && typeof result === "object" && (result as { key_deleted?: unknown }).key_deleted === false) {
-        setError(
-          "The buffer is deleted, but the system keychain didn't delete its key. OpenAdapt tries again the next time it starts.",
-        );
+        setError(t("ui.shadow.keychain_warn"));
       }
       if (done) setMessage(done);
     } catch (e) {
@@ -267,13 +276,13 @@ export function ShadowModeCard() {
   const turnOff = () =>
     run(
       () => engineInvoke(CMD.SHADOW_TURN_OFF),
-      "Shadow mode is off. Its buffer, key, and drafts are erased.",
+      t("ui.shadow.turned_off_msg"),
     );
 
   const purge = () =>
     run(
       () => engineInvoke(CMD.SHADOW_PURGE_AND_DISABLE),
-      "Shadow mode is off. Everything it kept on this computer is erased.",
+      t("ui.shadow.purged_msg"),
     );
 
   const pause = () =>
@@ -286,26 +295,30 @@ export function ShadowModeCard() {
   const saveDomains = () =>
     run(
       () => engineInvoke(CMD.SHADOW_SET_WORK_DOMAINS, { domains: parseDomains(domains) }),
-      "Work sites saved.",
+      t("ui.shadow.work_sites_saved"),
     );
 
   return (
     <Card>
       <CardHead
-        title="Shadow mode"
-        sub="Off unless you turn it on. When on, OpenAdapt notices a workflow you repeat and offers to make a draft. It never runs anything. Its encrypted buffer on this computer is cleared at least every 24 hours, and when you turn it off or quit."
+        title={t("ui.shadow.card_title")}
+        sub={t("ui.shadow.card_sub")}
       />
       {!status.known ? (
-        <p className="page-sub">Checking shadow mode…</p>
+        <p className="page-sub">{t("ui.shadow.checking")}</p>
       ) : !status.available ? (
-        <Callout title="Not available in this version">
-          This version of the OpenAdapt engine doesn't include shadow mode.
+        <Callout title={t("ui.shadow.unavailable_title")}>
+          {t("ui.shadow.unavailable_body")}
         </Callout>
       ) : (
         <>
           <div className="row">
             <Pill tone={status.active && !status.paused ? "run" : "neutral"}>
-              {status.active ? (status.paused ? "Paused" : "On") : "Off"}
+              {status.active
+                ? status.paused
+                  ? t("ui.shadow.pill_paused")
+                  : t("ui.shadow.pill_on")
+                : t("ui.shadow.pill_off")}
             </Pill>
             {status.active && (
               <span className="page-sub">
@@ -329,31 +342,31 @@ export function ShadowModeCard() {
             />
           ) : status.active ? (
             <>
-              <p className="hint">Pause shadow mode before you view sensitive material.</p>
+              <p className="hint">{t("ui.shadow.pause_hint")}</p>
               <div className="row">
                 <Button variant="primary" disabled={busy} onClick={() => void pause()}>
-                  {status.paused ? "Resume" : "Pause"}
+                  {status.paused ? t("common.resume") : t("common.pause")}
                 </Button>
                 <Button variant="ghost" disabled={busy} onClick={() => void turnOff()}>
-                  Turn off
+                  {t("common.turn_off")}
                 </Button>
                 <Button variant="danger" disabled={busy} onClick={() => void purge()}>
-                  Delete everything and turn off
+                  {t("ui.shadow.delete_all")}
                 </Button>
               </div>
             </>
           ) : (
             <div className="row">
               <Button variant="ghost" disabled={busy} onClick={() => void openNotice()}>
-                Read the notice to turn on
+                {t("ui.shadow.read_notice")}
               </Button>
             </div>
           )}
 
           <Field
-            label="Work sites"
+            label={t("ui.shadow.work_sites_label")}
             htmlFor="shadow-work-domains"
-            hint="Shadow mode keeps browser steps only on these sites, one per line, such as erp.example.com. On any other site it notes only that a browser was in use."
+            hint={t("ui.shadow.work_sites_hint")}
           >
             <textarea
               id="shadow-work-domains"
@@ -364,14 +377,14 @@ export function ShadowModeCard() {
           </Field>
           <div className="row">
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => void saveDomains()}>
-              Save work sites
+              {t("ui.shadow.save_work_sites")}
             </Button>
           </div>
         </>
       )}
       {message && <p className="page-sub">{message}</p>}
       {error && (
-        <Callout tone="warn" title="Shadow mode didn't change">
+        <Callout tone="warn" title={t("ui.shadow.error_title")}>
           {error}
         </Callout>
       )}

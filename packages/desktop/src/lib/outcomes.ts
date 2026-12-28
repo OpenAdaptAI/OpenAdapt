@@ -8,6 +8,8 @@
 // A coarse HALTED (or FAILED, or anything unknown) never proves that, so it
 // renders as "Check the record", never as "Stopped before saving".
 
+import { getActiveLocale, t as coreT } from "../i18n/core";
+
 export type PlainResultKey =
   | "done_checked"
   | "stopped_before_saving"
@@ -143,61 +145,56 @@ export interface ResultCopy {
  * written is reachable only through a result whose `nothingWritten` is true.
  */
 export function resultCopy(plain: Pick<PlainResult, "key" | "nothingWritten">): ResultCopy {
+  const locale = getActiveLocale();
+  const tr = (key: string) => coreT(key, undefined, { locale });
   switch (plain.key) {
     case "done_checked":
       return {
-        label: "Done and checked",
-        sentence:
-          "It saved the entry and read the record back to confirm it.",
+        label: tr("lib.outcomes.done_checked.label"),
+        sentence: tr("lib.outcomes.done_checked.sentence"),
         next: "",
         tone: "ok",
       };
     case "stopped_before_saving":
       return {
-        label: "Stopped before saving",
-        sentence:
-          "Something didn't match, so it stopped before changing anything. Nothing was written.",
-        next: "Decide what happens next in Needs you.",
+        label: tr("lib.outcomes.stopped_before_saving.label"),
+        sentence: tr("lib.outcomes.stopped_before_saving.sentence"),
+        next: tr("lib.outcomes.stopped_before_saving.next"),
         tone: "warn",
       };
     case "check_record":
       return {
-        label: "Check the record",
-        sentence:
-          "A save may have gone through. A person checks the record before anything is retried.",
-        next: "Look at the record, then tell OpenAdapt what you found.",
+        label: tr("lib.outcomes.check_record.label"),
+        sentence: tr("lib.outcomes.check_record.sentence"),
+        next: tr("lib.outcomes.check_record.next"),
         tone: "warn",
       };
     case "finished_unchecked":
       return {
-        label: "Finished, not checked",
-        sentence:
-          "It did the steps but didn't confirm the saved result.",
-        next: "Check the record yourself before you rely on it.",
+        label: tr("lib.outcomes.finished_unchecked.label"),
+        sentence: tr("lib.outcomes.finished_unchecked.sentence"),
+        next: tr("lib.outcomes.finished_unchecked.next"),
         tone: "neutral",
       };
     case "did_not_finish":
       return plain.nothingWritten
         ? {
-            label: "Didn't finish",
-            sentence:
-              "OpenAdapt had a problem before it could change anything. Nothing was written.",
-            next: "Try again once the problem is fixed.",
+            label: tr("lib.outcomes.did_not_finish.label"),
+            sentence: tr("lib.outcomes.did_not_finish.sentence_clean"),
+            next: tr("lib.outcomes.did_not_finish.next_clean"),
             tone: "crit",
           }
         : {
-            label: "Didn't finish",
-            sentence:
-              "It couldn't complete the workflow, and it can't tell whether anything was saved.",
-            next: "Check the record before you try again.",
+            label: tr("lib.outcomes.did_not_finish.label"),
+            sentence: tr("lib.outcomes.did_not_finish.sentence_uncertain"),
+            next: tr("lib.outcomes.did_not_finish.next_uncertain"),
             tone: "crit",
           };
     case "did_not_start":
       return {
-        label: "Didn't start",
-        sentence:
-          "OpenAdapt refused before it touched the app. Nothing was written.",
-        next: "Fix what it asked for, then try again.",
+        label: tr("lib.outcomes.did_not_start.label"),
+        sentence: tr("lib.outcomes.did_not_start.sentence"),
+        next: tr("lib.outcomes.did_not_start.next"),
         tone: "neutral",
       };
   }

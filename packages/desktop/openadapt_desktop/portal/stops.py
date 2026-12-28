@@ -56,7 +56,11 @@ class DispatcherStopQueue:
 
         listed = self._dispatcher.list_stop_cards()
         if not listed.get("ok"):
-            return {"ok": False, "error": listed.get("error") or "No stops to show."}
+            err = listed.get("error")
+            result: dict[str, Any] = {"ok": False, "error": err or "No stops to show."}
+            if not err:
+                result["message_key"] = "portal.stops.error.no_stops"
+            return result
         return {
             "ok": True,
             "cards": listed["cards"],
@@ -101,6 +105,7 @@ class DispatcherStopQueue:
                 "code": "busy",
                 "error": "OpenAdapt is busy on the computer. Try again in a moment. "
                 "Nothing changed.",
+                "message_key": "portal.stops.error.busy",
             }
         try:
             return self._dispatcher.answer_stop_cards_from_portal(

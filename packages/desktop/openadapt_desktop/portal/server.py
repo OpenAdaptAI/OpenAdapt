@@ -44,6 +44,7 @@ PROTECTED_PREFIX = "/api/portal/"
 #: Shell assets the phone may fetch without a session, and the only paths the
 #: service worker is permitted to precache.
 SHELL_ASSETS: dict[str, tuple[str, str]] = {
+    "/i18n.js": ("shell/i18n.js", "application/javascript; charset=utf-8"),
     "/app.js": ("shell/app.js", "application/javascript; charset=utf-8"),
     "/styles.css": ("shell/styles.css", "text/css; charset=utf-8"),
     "/fonts/PublicSans-Variable.woff2": ("shell/fonts/PublicSans-Variable.woff2", "font/woff2"),
@@ -95,6 +96,7 @@ _ROUTE_SAVE_ACTION = re.compile(
 _CARD_HEX = r"[0-9a-f]{64}"
 _CARD_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ROUTE_STOPS = re.compile(r"^/api/portal/stops$")
+_ROUTE_LOCALE_CATALOG = re.compile(r"^/locales/(?P<locale>en|zh-CN)/portal\.json$")
 _ROUTE_STOPS_BATCH = re.compile(r"^/api/portal/stops/answer$")
 _ROUTE_STOP_SCREENSHOT = re.compile(
     rf"^/api/portal/stops/(?P<card>{_CARD_HEX})/screenshot$"
@@ -257,6 +259,25 @@ class PortalApp:
             return self._shell("stops.html")
         if method == "GET" and path in SHELL_ASSETS:
             return self._asset(path)
+        if method == "GET" and path == "/api/locale":
+            from openadapt_desktop import locale_settings
+
+            return self._json(200, locale_settings.get_locale_status(), protected=True)
+        locale_catalog = _ROUTE_LOCALE_CATALOG.fullmatch(path)
+        if method == "GET" and locale_catalog:
+            from openadapt_desktop import i18n
+
+            catalog = i18n.load_catalog(
+                locale=locale_catalog.group("locale"), ns="portal"
+            )
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+            headers.update(_SECURITY_HEADERS)
+            headers["Cache-Control"] = "no-cache"
+            return (
+                200,
+                headers,
+                json.dumps(catalog, ensure_ascii=False).encode("utf-8"),
+            )
 
         if not path.startswith(PROTECTED_PREFIX):
             return self._refusal(404, "not_found", "No such page.")

@@ -1,6 +1,7 @@
 // Workflow library — local compiled workflows, their last-run state, halts, and
 // sync status. Push to cloud (cloud lane) or open the local teach view (byoc).
 import { useEffect, useState } from "react";
+import { useT } from "../i18n/context";
 import { CMD, engineTry } from "../lib/engine";
 import type { Workflow } from "../lib/types";
 import {
@@ -23,6 +24,7 @@ export function WorkflowLibrary({
   onTeach: (id: string) => void;
   onRecord: () => void;
 }) {
+  const { t } = useT();
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -40,26 +42,26 @@ export function WorkflowLibrary({
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          <h1>Workflows</h1>
+          <h1>{t("workflow_library.title")}</h1>
         </div>
         <Button variant="primary" onClick={onRecord}>
-          Record new
+          {t("workflow_library.record_new")}
         </Button>
       </div>
 
       <Card>
         <CardHead
-          title="Your workflows"
+          title={t("workflow_library.card_title")}
         />
         {loading ? (
-          <p className="page-sub">Loading…</p>
+          <p className="page-sub">{t("common.loading")}</p>
         ) : workflows.length === 0 ? (
           <EmptyState
-            title="No workflows yet"
-            body="Record a demonstration and OpenAdapt compiles it into a workflow you can watch run."
+            title={t("workflow_library.empty_title")}
+            body={t("workflow_library.empty_body")}
             action={
               <Button variant="primary" onClick={onRecord}>
-                Record your first workflow
+                {t("workflow_library.empty_action")}
               </Button>
             }
           />
@@ -67,10 +69,10 @@ export function WorkflowLibrary({
           <table>
             <thead>
               <tr>
-                <th>Name</th>
-                <th className="num">Steps</th>
-                <th>Last run</th>
-                <th>Sync</th>
+                <th>{t("workflow_library.col.name")}</th>
+                <th className="num">{t("workflow_library.col.steps")}</th>
+                <th>{t("workflow_library.col.last_run")}</th>
+                <th>{t("workflow_library.col.sync")}</th>
                 <th />
               </tr>
             </thead>
@@ -87,7 +89,9 @@ export function WorkflowLibrary({
                       {w.name}
                       {w.open_halts ? (
                         <span style={{ marginLeft: "var(--space-2)" }}>
-                          <Pill tone="warn">{w.open_halts} halt</Pill>
+                          <Pill tone="warn">
+                            {t("workflow_library.halt_pill", { count: w.open_halts })}
+                          </Pill>
                         </span>
                       ) : null}
                     </td>
@@ -101,22 +105,22 @@ export function WorkflowLibrary({
                     </td>
                     <td>
                       <Pill tone={w.synced ? "ok" : "neutral"}>
-                        {w.synced ? "synced" : "local"}
+                        {w.synced ? t("workflow_library.synced") : t("workflow_library.local")}
                       </Pill>
                     </td>
                     <td className="num">
                       <div className="row" style={{ justifyContent: "flex-end" }}>
                         {!stopped && (
                           <Button size="sm" onClick={() => onQualify(w.id)}>
-                            Qualify
+                            {t("workflow_library.qualify")}
                           </Button>
                         )}
                         <Button size="sm" onClick={() => onWatch(w.id)}>
-                          Watch run
+                          {t("workflow_library.watch_run")}
                         </Button>
                         {teach ? (
                           <Button size="sm" onClick={() => onTeach(w.id)}>
-                            Teach fix
+                            {t("workflow_library.teach_fix")}
                           </Button>
                         ) : null}
                       </div>

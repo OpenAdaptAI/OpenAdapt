@@ -17,6 +17,9 @@
 // a short workspace ID, and a different workspace with the current one's
 // name is called out.
 
+import { useT } from "../i18n/context";
+import { getActiveLocale, t as coreT } from "../i18n/core";
+
 export type PairingPrompt = {
   status: "pending_confirm";
   request_id: string;
@@ -42,24 +45,27 @@ function hostLabel(origin: string): string {
 }
 
 export function pairingQuestion(prompt: PairingPrompt): string {
+  const locale = getActiveLocale();
+  const tr = (key: string, params?: Record<string, string>) =>
+    coreT(key, params, { locale });
   const target = hostLabel(prompt.host);
-  const named = [
-    prompt.workspace ? `workspace ${prompt.workspace}` : null,
-    prompt.account ? `account ${prompt.account}` : null,
+  const namedParts = [
+    prompt.workspace ? tr("ui.pairing.workspace_named", { name: prompt.workspace }) : null,
+    prompt.account ? tr("ui.pairing.account_named", { name: prompt.account }) : null,
   ].filter(Boolean);
-  const who = named.length
-    ? ` (${named.join(", ")})`
-    : ". OpenAdapt shows which workspace this link belongs to after you allow it";
+  const who = namedParts.length
+    ? ` (${namedParts.join(", ")})`
+    : tr("ui.pairing.who_after_allow");
   const replaces = prompt.already_paired
     ? prompt.current_host
-      ? ` This computer is already connected to ${hostLabel(prompt.current_host)}. Your connection stays as it is unless you then choose Switch.`
-      : " This computer is already connected to OpenAdapt Cloud. Your connection stays as it is unless you then choose Switch."
+      ? tr("ui.pairing.replaces_host", { host: hostLabel(prompt.current_host) })
+      : tr("ui.pairing.replaces_cloud")
     : "";
   return (
-    `Connect this computer to OpenAdapt Cloud at ${target}${who}.` +
+    tr("ui.pairing.connect_question", { target, who }) +
     replaces +
-    (prompt.after_conflict ? AFTER_CONFLICT : "") +
-    " Only allow a link you just created yourself."
+    (prompt.after_conflict ? tr("ui.pairing.after_conflict") : "") +
+    tr("ui.pairing.only_allow_own")
   );
 }
 
@@ -72,19 +78,20 @@ export function PairingConfirm({
   onAllow: (requestId: string) => void;
   onDeny: () => void;
 }) {
+  const { t } = useT();
   return (
     <div
       className="pairing-notice"
       role="alertdialog"
-      aria-label="Connect this computer to OpenAdapt Cloud?"
+      aria-label={t("ui.pairing.confirm_aria")}
     >
       <span>{pairingQuestion(prompt)}</span>
       <span className="allow-actions">
         <button type="button" onClick={() => onAllow(prompt.request_id)}>
-          Allow
+          {t("common.allow")}
         </button>
         <button type="button" onClick={onDeny}>
-          Not now
+          {t("common.not_now")}
         </button>
       </span>
     </div>
@@ -117,36 +124,56 @@ function named(workspace: Workspace): string {
 }
 
 export function switchQuestion(prompt: PairingSwitchPrompt): string {
-  const account = prompt.account?.email ? ` as ${prompt.account.email}` : "";
-  const target = `This link connects this computer to the workspace ${named(prompt.workspace)}${account} on ${hostLabel(prompt.host)}.`;
-  const warning = prompt.after_conflict ? AFTER_CONFLICT : "";
+  const locale = getActiveLocale();
+  const tr = (key: string, params?: Record<string, string>) =>
+    coreT(key, params, { locale });
+  const account = prompt.account?.email
+    ? tr("ui.pairing.as_account", { email: prompt.account.email })
+    : "";
+  const target = tr("ui.pairing.switch_target", {
+    workspace: named(prompt.workspace),
+    account,
+    host: hostLabel(prompt.host),
+  });
+  const warning = prompt.after_conflict ? tr("ui.pairing.after_conflict") : "";
   if (!prompt.already_paired) {
-    return `${target}${warning} Switch only if this is the workspace you meant.`;
+    return `${target}${warning}${tr("ui.pairing.switch_only_if")}`;
   }
   const known = prompt.current_workspace;
   const current = !known
-    ? " This computer is already connected to a workspace OpenAdapt didn't record. Switching replaces that connection."
+    ? tr("ui.pairing.current_unknown")
     : prompt.same_workspace
-      ? ` This computer already uses ${named(known)}; switching replaces its connection.`
+      ? tr("ui.pairing.current_same", { workspace: named(known) })
       : prompt.same_name
-        ? ` This is a different workspace that is also named ${prompt.workspace.name}. This computer is connected to ${named(known)}. Switching replaces that connection.`
-        : ` This computer is connected to ${named(known)}. Switching replaces that connection.`;
-  return `${target}${current}${warning} Switch only if this is the workspace you meant.`;
+        ? tr("ui.pairing.current_same_name", {
+            name: prompt.workspace.name,
+            current: named(known),
+          })
+        : tr("ui.pairing.current_other", { current: named(known) });
+  return `${target}${current}${warning}${tr("ui.pairing.switch_only_if")}`;
 }
 
 export function switchLabel(prompt: PairingSwitchPrompt): string {
+  const locale = getActiveLocale();
   const details = [
     prompt.account?.email || null,
     `ID ${shortId(prompt.workspace.id)}`,
   ].filter(Boolean);
-  return `Switch to ${prompt.workspace.name} (${details.join(", ")})`;
+  return coreT(
+    "ui.pairing.switch_to",
+    { name: prompt.workspace.name, details: details.join(", ") },
+    { locale },
+  );
 }
 
 export function keepLabel(prompt: PairingSwitchPrompt): string {
-  if (!prompt.already_paired) return "Don't connect";
+  const locale = getActiveLocale();
+  if (!prompt.already_paired) {
+    return coreT("ui.pairing.dont_connect", undefined, { locale });
+  }
   return prompt.current_workspace
-    ? `Keep ${named(prompt.current_workspace)}`
-    : "Keep current connection";
+    ? coreT("ui.pairing.keep_workspace", { workspace: named(prompt.current_workspace) }, { locale })
+    : coreT("ui.pairing.keep_current", undefined, { locale });
 }
 
 export function PairingSwitch({
@@ -158,11 +185,12 @@ export function PairingSwitch({
   onSwitch: (requestId: string) => void;
   onKeep: () => void;
 }) {
+  const { t } = useT();
   return (
     <div
       className="pairing-notice"
       role="alertdialog"
-      aria-label={`Switch to ${prompt.workspace.name}?`}
+      aria-label={t("ui.pairing.switch_aria", { name: prompt.workspace.name })}
     >
       <span>{switchQuestion(prompt)}</span>
       <span className="allow-actions">
