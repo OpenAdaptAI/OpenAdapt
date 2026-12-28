@@ -428,6 +428,7 @@ def test_guard_clock_jump_latches_hold_until_explicit_resume() -> None:
     mono = [100.0]
     guard = WorkstationGuard(
         GuardPolicy(max_clock_jump_seconds=30.0),
+        screen_lock_probe=lambda: False,
         wall_clock=lambda: wall[0],
         monotonic_clock=lambda: mono[0],
     )
@@ -453,7 +454,10 @@ def test_guard_clock_jump_latches_hold_until_explicit_resume() -> None:
 
 
 def test_guard_human_takeover_latches_until_resume() -> None:
-    guard = WorkstationGuard(GuardPolicy(pause_on_human_takeover=True))
+    guard = WorkstationGuard(
+        GuardPolicy(pause_on_human_takeover=True),
+        screen_lock_probe=lambda: False,
+    )
     assert guard.check_pre_action().allowed is True
 
     guard.mark_human_takeover()
@@ -470,6 +474,7 @@ def test_guard_origin_and_path_traversal_blocked() -> None:
     guard = WorkstationGuard(
         GuardPolicy(allowed_path_prefixes=("/ap/invoices",)),
         allowed_origins=("https://erp.acme.example",),
+        screen_lock_probe=lambda: False,
     )
 
     ok = guard.check_pre_action(
@@ -490,7 +495,7 @@ def test_guard_origin_and_path_traversal_blocked() -> None:
         target_path="/ap/invoices/2026/001",
     )
     assert bad_scheme.allowed is False
-    assert bad_scheme.reason_code == "invalid_target_origin"
+    assert bad_scheme.reason_code == "invalid_origin"
 
     for traversal in (
         "/ap/invoices/../../etc/passwd",
@@ -509,6 +514,7 @@ def test_guard_voice_copilot_microphone_policy() -> None:
     # Default pause_on_microphone=False allows voice copilot when mic is active
     copilot_guard = WorkstationGuard(
         GuardPolicy(pause_on_microphone=False),
+        screen_lock_probe=lambda: False,
         microphone_active_probe=lambda: True,
     )
     assert copilot_guard.check_pre_action().allowed is True
@@ -516,6 +522,7 @@ def test_guard_voice_copilot_microphone_policy() -> None:
     # pause_on_microphone=True pauses when mic is active
     strict_guard = WorkstationGuard(
         GuardPolicy(pause_on_microphone=True),
+        screen_lock_probe=lambda: False,
         microphone_active_probe=lambda: True,
     )
     decision = strict_guard.check_pre_action()
@@ -524,7 +531,10 @@ def test_guard_voice_copilot_microphone_policy() -> None:
 
 
 def test_guard_unresolved_reconciliation_blocks_mutations() -> None:
-    guard = WorkstationGuard(GuardPolicy(block_on_unresolved_reconciliation=True))
+    guard = WorkstationGuard(
+        GuardPolicy(block_on_unresolved_reconciliation=True),
+        screen_lock_probe=lambda: False,
+    )
     guard.mark_unresolved_reconciliation(True)
 
     blocked = guard.check_pre_action(action_kind="mutation")
@@ -548,6 +558,7 @@ def test_guard_work_window_schedule() -> None:
             work_window_start_hour=8,
             work_window_end_hour=18,
         ),
+        screen_lock_probe=lambda: False,
         local_datetime_fn=lambda: current_dt[0],
     )
     assert guard.check_pre_action().allowed is True
@@ -561,6 +572,287 @@ def test_guard_work_window_schedule() -> None:
     weekend = guard.check_pre_action()
     assert weekend.allowed is False
     assert weekend.reason_code == "outside_work_window"
+
+
+def test_guard_missing_probes_and_non_bool_mic_fail_closed() -> None:
+    # require_unlocked_screen=True without screen_lock_probe fails closed
+    no_screen_probe = WorkstationGuard(GuardPolicy(require_unlocked_screen=True))
+    screen_dec = no_screen_probe.check_pre_action()
+    assert screen_dec.allowed is False
+    assert screen_dec.reason_code == "screen_lock_probe_missing"
+
+    # pause_on_microphone=True without microphone_active_probe fails closed
+    no_mic_probe = WorkstationGuard(
+        GuardPolicy(pause_on_microphone=True),
+        screen_lock_probe=lambda: False,
+    )
+    mic_missing = no_mic_probe.check_pre_action()
+    assert mic_missing.allowed is False
+    assert mic_missing.reason_code == "microphone_probe_missing"
+
+    # Non-boolean microphone probe return fails closed
+    bad_mic_probe = WorkstationGuard(
+        GuardPolicy(pause_on_microphone=True),
+        screen_lock_probe=lambda: False,
+        microphone_active_probe=lambda: "yes",  # type: ignore[arg-type,return-value]
+    )
+    mic_invalid = bad_mic_probe.check_pre_action()
+    assert mic_invalid.allowed is False
+    assert mic_invalid.reason_code == "microphone_probe_invalid"
+
+
+def test_guard_path_required_and_empty_origin_allowlist_fail_closed() -> None:
+    # allowed_path_prefixes configured with target_path=None -> path_required
+    path_guard = WorkstationGuard(
+        GuardPolicy(allowed_path_prefixes=("/ap/invoices",)),
+        screen_lock_probe=lambda: False,
+    )
+    missing_path = path_guard.check_pre_action(target_path=None)
+    assert missing_path.allowed is False
+    assert missing_path.reason_code == "path_required"
+
+    # Empty allowed_origins with supplied target_origin -> origin_not_allowed
+    origin_guard = WorkstationGuard(
+        GuardPolicy(),
+        allowed_origins=(),
+        screen_lock_probe=lambda: False,
+    )
+    supplied_origin = origin_guard.check_pre_action(
+        target_origin="https://erp.acme.example"
+    )
+    assert supplied_origin.allowed is False
+    assert supplied_origin.reason_code == "origin_not_allowed"
+
+
+@pytest.mark.parametrize(
+    "bypass_path",
+    [
+        "/ap/invoices/%252e%252e/secrets",
+        "/ap/invoices/%2525252525252e%2525252525252e/secrets",
+        "/ap/invoices/..;/secrets",
+        "/ap/invoices/..?a=1",
+        "/ap/invoices/..#a",
+        "/ap/invoices/%2e%2e%3b/secrets",
+        "/ap/invoices/%25",
+        "/ap/invoices/sub\\..\\secrets",
+    ],
+)
+def test_guard_blocks_encoded_and_delimiter_path_bypasses(bypass_path: str) -> None:
+    guard = WorkstationGuard(
+        GuardPolicy(allowed_path_prefixes=("/ap/invoices",)),
+        allowed_origins=("https://erp.acme.example",),
+        screen_lock_probe=lambda: False,
+    )
+    decision = guard.check_pre_action(
+        target_origin="https://erp.acme.example",
+        target_path=bypass_path,
+    )
+    assert decision.allowed is False
+    assert decision.reason_code == "path_traversal_rejected"
+
+
+@pytest.mark.parametrize(
+    "malformed_origin",
+    [
+        "https://erp.acme.example:99999",
+        "https://erp.acme.example:abc",
+        "https://[::1",
+        ":99999",
+        ":abc",
+        "[::1",
+    ],
+)
+def test_guard_malformed_origin_returns_structured_denial(
+    malformed_origin: str,
+) -> None:
+    guard = WorkstationGuard(
+        GuardPolicy(),
+        allowed_origins=("https://erp.acme.example",),
+        screen_lock_probe=lambda: False,
+    )
+    decision = guard.check_pre_action(target_origin=malformed_origin)
+    assert decision.allowed is False
+    assert decision.reason_code == "invalid_origin"
+
+
+def test_guard_origin_default_port_normalization_and_ipv6_brackets() -> None:
+    guard = WorkstationGuard(
+        GuardPolicy(),
+        allowed_origins=(
+            "https://erp.acme.example:443",
+            "http://127.0.0.1:80",
+            "https://[::1]:443",
+            "https://[::1]:8443",
+        ),
+        screen_lock_probe=lambda: False,
+    )
+    assert guard.check_pre_action(target_origin="https://erp.acme.example").allowed
+    assert guard.check_pre_action(target_origin="https://erp.acme.example:443").allowed
+    assert guard.check_pre_action(target_origin="http://127.0.0.1").allowed
+    assert guard.check_pre_action(target_origin="https://[::1]").allowed
+    assert guard.check_pre_action(target_origin="https://[::1]:8443").allowed
+    assert (
+        guard.check_pre_action(target_origin="https://[::1]:9443").reason_code
+        == "origin_not_allowed"
+    )
+
+
+def test_guard_app_and_window_title_allowlist_enforcement() -> None:
+    guard = WorkstationGuard(
+        GuardPolicy(
+            allowed_apps=("LedgerFlow Desktop",),
+            allowed_window_titles=("* - LedgerFlow ERP",),
+        ),
+        screen_lock_probe=lambda: False,
+    )
+
+    missing_app = guard.check_pre_action(
+        target_window_title="Invoices - LedgerFlow ERP"
+    )
+    assert missing_app.allowed is False
+    assert missing_app.reason_code == "app_required"
+
+    wrong_app = guard.check_pre_action(
+        target_app="Terminal",
+        target_window_title="Invoices - LedgerFlow ERP",
+    )
+    assert wrong_app.allowed is False
+    assert wrong_app.reason_code == "app_not_allowed"
+
+    missing_title = guard.check_pre_action(target_app="LedgerFlow Desktop")
+    assert missing_title.allowed is False
+    assert missing_title.reason_code == "window_title_required"
+
+    wrong_title = guard.check_pre_action(
+        target_app="LedgerFlow Desktop",
+        target_window_title="System Settings",
+    )
+    assert wrong_title.allowed is False
+    assert wrong_title.reason_code == "window_title_not_allowed"
+
+    allowed = guard.check_pre_action(
+        target_app="ledgerflow desktop",
+        target_window_title="Invoices - LedgerFlow ERP",
+    )
+    assert allowed.allowed is True
+
+
+@pytest.mark.parametrize(
+    "disallowed_state",
+    [
+        "reconciliation_required",
+        "needs_reconciliation",
+        "running",
+        "WRITING",
+        "IDLE",
+        "paused",
+        "",
+        "unknown_state",
+    ],
+)
+def test_update_admission_positive_state_allowlist_and_holds(
+    tmp_path: Path,
+    disallowed_state: str,
+) -> None:
+    admission, manifest, artifact, _ = _build_signed_update(tmp_path)
+    rejected = admission.admit(
+        manifest,  # type: ignore[arg-type]
+        runtime_state=disallowed_state,
+        artifact_path=artifact,
+        now=_NOW_VALID,
+    )
+    assert rejected.admitted is False
+    assert rejected.reason_code == "runtime_state_blocked"
+
+    # Stopped is positively allowed when unresolved_holds_count == 0
+    stopped_ok = admission.admit(
+        manifest,  # type: ignore[arg-type]
+        runtime_state="stopped",
+        unresolved_holds_count=0,
+        artifact_path=artifact,
+        now=_NOW_VALID,
+    )
+    assert stopped_ok.admitted is True
+
+    # Non-zero unresolved_holds_count blocks even in idle state
+    held = admission.admit(
+        manifest,  # type: ignore[arg-type]
+        runtime_state="idle",
+        unresolved_holds_count=1,
+        artifact_path=artifact,
+        now=_NOW_VALID,
+    )
+    assert held.admitted is False
+    assert held.reason_code == "unresolved_holds_blocked"
+
+
+def test_update_admission_enforces_pinned_signers_future_published_at_and_filename(
+    tmp_path: Path,
+) -> None:
+    pinned_priv, pinned_pub = generate_ed25519_keypair()
+    unpinned_priv, unpinned_pub = generate_ed25519_keypair()
+    content = b"signed-release-binary-payload"
+    artifact = tmp_path / "openadapt-workstation-1.2.0.tar.gz"
+    artifact.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+
+    payload = UpdateManifestPayload(
+        version="1.2.0",
+        channel="stable",
+        published_at="2026-05-01T00:00:00Z",
+        expires_at="2026-12-01T00:00:00Z",
+        artifact_filename="openadapt-workstation-1.2.0.tar.gz",
+        artifact_sha256=digest,
+        artifact_size_bytes=len(content),
+    )
+
+    admission = UpdateAdmissionPolicy(
+        policy=UpdatePolicy(channel="stable", pinned_signer_keys=(pinned_pub,)),
+        current_version="1.1.0",
+        trusted_signer_keys={"pinned": pinned_pub, "unpinned": unpinned_pub},
+        staging_root=tmp_path,
+    )
+
+    # Signed by a trusted key that is NOT in pinned_signer_keys -> rejected
+    unpinned_manifest = sign_update_manifest(payload, unpinned_priv, key_id="unpinned")
+    unpinned_dec = admission.admit(
+        unpinned_manifest,
+        runtime_state="idle",
+        artifact_path=artifact,
+        now=_NOW_VALID,
+    )
+    assert unpinned_dec.admitted is False
+    assert unpinned_dec.reason_code == "signer_not_pinned"
+
+    # Future published_at beyond 60s skew tolerance -> rejected
+    future_payload = payload.model_copy(
+        update={
+            "published_at": "2026-06-01T12:05:00Z",
+            "expires_at": "2026-12-01T00:00:00Z",
+        }
+    )
+    future_manifest = sign_update_manifest(future_payload, pinned_priv, key_id="pinned")
+    future_dec = admission.admit(
+        future_manifest,
+        runtime_state="idle",
+        artifact_path=artifact,
+        now=_NOW_VALID,
+    )
+    assert future_dec.admitted is False
+    assert future_dec.reason_code == "manifest_not_yet_valid"
+
+    # Staged artifact filename mismatch -> rejected
+    wrong_name = tmp_path / "different-name.tar.gz"
+    wrong_name.write_bytes(content)
+    pinned_manifest = sign_update_manifest(payload, pinned_priv, key_id="pinned")
+    mismatch_dec = admission.admit(
+        pinned_manifest,
+        runtime_state="idle",
+        artifact_path=wrong_name,
+        now=_NOW_VALID,
+    )
+    assert mismatch_dec.admitted is False
+    assert mismatch_dec.reason_code == "artifact_filename_mismatch"
 
 
 # ---------------------------------------------------------------------------

@@ -214,6 +214,8 @@ def validate_frozen_notice_inventory(
         raise ValueError(f"workstation-runner closure must omit {CAPTURE_DISTRIBUTION}")
 
     for required_name, required_tokens in REQUIRED_NOTICE_TOKENS.items():
+        if not require_capture and required_name == CAPTURE_DISTRIBUTION:
+            continue
         package = package_index.get(required_name)
         if package is None:
             raise ValueError(f"required frozen notice package is absent: {required_name}")
