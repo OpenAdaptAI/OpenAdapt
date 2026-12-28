@@ -415,6 +415,8 @@ class WorkstationProfile(BaseModel):
     capabilities: CapabilityFlags = Field(default_factory=CapabilityFlags)
     guard: GuardPolicy = Field(default_factory=GuardPolicy)
     updates: UpdatePolicy = Field(default_factory=UpdatePolicy)
+    trusted_pack_signing_keys: dict[str, str] = Field(default_factory=dict)
+    allowed_operations: tuple[str, ...] = ()
 
     @field_validator("profile_id")
     @classmethod
@@ -422,6 +424,38 @@ class WorkstationProfile(BaseModel):
         if _PROFILE_ID_RE.match(value) is None:
             raise ValueError("profile_id must match ^[a-z0-9][a-z0-9._-]{1,63}$")
         return value
+
+    @field_validator("trusted_pack_signing_keys")
+    @classmethod
+    def _check_trusted_pack_signing_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        for key_id, key_b64 in value.items():
+            if (
+                not key_id
+                or len(key_id) > 64
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in key_id)
+            ):
+                raise ValueError(
+                    "trusted_pack_signing_keys key_id must be 1..64 printable characters"
+                )
+            pub_key = decode_ed25519_public_key(key_b64)
+            canonical_b64 = base64.b64encode(
+                pub_key.public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw)
+            ).decode("ascii")
+            if canonical_b64 != key_b64:
+                raise ValueError(
+                    f"trusted_pack_signing_keys[{key_id!r}] must be canonical base64"
+                )
+        return value
+
+    @field_validator("allowed_operations")
+    @classmethod
+    def _check_allowed_operations(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for op_name in values:
+            if _PROFILE_ID_RE.match(op_name) is None:
+                raise ValueError(
+                    "allowed_operations entries must match ^[a-z0-9][a-z0-9._-]{1,63}$"
+                )
+        return values
 
     @model_validator(mode="after")
     def _check_timestamps(self) -> WorkstationProfile:

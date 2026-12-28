@@ -1213,6 +1213,16 @@ class CapabilityRuntime:
                     actuator_id=actuator.actuator_id,
                     actuator_kind=actuator.kind.value,
                 )
+            except Exception as exc:
+                self._mark_entity_hold_needs_reconciliation(
+                    tenant_id,
+                    entity_id,
+                    operation_id,
+                    f"unexpected_exception:{type(exc).__name__}",
+                    intent_sha256=full_intent_sha256,
+                    contract_id=contract.capability_id,
+                )
+                raise
 
             # 6. Structural PolicyGate enforcement + independent verification + WrapReceipt signature
             outcome = outcome_holder[-1]

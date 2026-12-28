@@ -132,6 +132,14 @@ class RunnerTrustManifestError(RuntimeError):
     """The operator-authored runner trust manifest cannot admit hosted work."""
 
 
+class _WorkstationGuardDenied(RuntimeError):
+    """Internal fail-closed refusal raised when WorkstationGuard denies dispatch."""
+
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+
+
 def _model_dump(model: Any) -> dict[str, Any]:
     """Return one strict model as JSON-ready data."""
 
@@ -679,12 +687,17 @@ class RunnerService:
         emit: Callable[[str, dict[str, Any]], None] | None = None,
         transport_factory: Callable[..., Any] | None = None,
         rng: random.Random | None = None,
+        workstation_guard: Any = None,
+        workstation_profile_id: str | None = None,
     ) -> None:
         self.config = config
         self.services = services
         self.emit = emit or (lambda _event, _data: None)
         self._transport_factory = transport_factory or self._default_transport_factory
         self._rng = rng or random.Random()
+        self._workstation_guard = workstation_guard
+        self._workstation_profile_id = workstation_profile_id
+        self._last_guard_denial: str | None = None
         self.journal = RunnerJournal(config.data_dir / "runner" / "observations")
         self.runner_config = config.data_dir / "runner.toml"
         self._state = "disabled" if not config.runner_enabled else "offline"
@@ -912,6 +925,9 @@ class RunnerService:
             "last_error": self._last_error,
             "last_seen_at": self._last_seen_at,
             "last_runs": self.journal.last_runs(),
+            "guard_active": self._workstation_guard is not None,
+            "profile_id": self._workstation_profile_id,
+            "last_guard_denial": self._last_guard_denial,
         }
 
     def enable(self) -> dict[str, Any]:
@@ -1102,6 +1118,37 @@ class RunnerService:
             self._attempt += 1
             return delay
 
+    def _evaluate_workstation_guard(self) -> None:
+        if self._workstation_guard is None:
+            return
+        try:
+            decision = self._workstation_guard.check_pre_action(action_kind="mutation")
+        except Exception as exc:
+            raise _WorkstationGuardDenied(f"guard_error:{type(exc).__name__}") from exc
+        if getattr(decision, "allowed", False) is not True:
+            reason_code = str(getattr(decision, "reason_code", "") or "guard_denied")
+            raise _WorkstationGuardDenied(reason_code)
+        self._last_guard_denial = None
+
+    def _check_workstation_guard(self, dispatch: Any) -> bool:
+        try:
+            self._evaluate_workstation_guard()
+        except _WorkstationGuardDenied as exc:
+            self._last_guard_denial = exc.reason_code
+            self.services.audit.log(
+                "hosted_runner_guard_denied",
+                dispatch_id=str(getattr(dispatch, "dispatch_id", "")),
+                run_id=str(getattr(dispatch, "run_id", "")),
+                reason_code=exc.reason_code,
+                profile_id=self._workstation_profile_id,
+            )
+            with self._pause_cond:
+                self._paused.set()
+                self._lifecycle_generation += 1
+            self._set_state("paused")
+            return False
+        return True
+
     def _handle_dispatch(
         self,
         contract: Any,
@@ -1109,6 +1156,8 @@ class RunnerService:
         transport: Any,
         dispatch: Any,
     ) -> None:
+        if not self._check_workstation_guard(dispatch):
+            return
         dispatch_id = str(dispatch.dispatch_id)
         run_id = str(dispatch.run_id)
         workflow_id = str(dispatch.workflow_id)

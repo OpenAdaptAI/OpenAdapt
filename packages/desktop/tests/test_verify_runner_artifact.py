@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -195,3 +196,105 @@ def test_runner_service_pause_and_resume_hold_at_poll_boundary(tmp_path: Path) -
         "paused",
         "running",
     ]
+
+
+def test_runner_service_workstation_guard_blocks_dispatch_and_pauses(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    class _BlockingGuard:
+        def check_pre_action(self, *, action_kind: str = "mutation") -> SimpleNamespace:
+            calls.append(action_kind)
+            return SimpleNamespace(
+                allowed=False,
+                reason_code="screen_locked",
+                detail="workstation screen is locked",
+            )
+
+    emitted: list[tuple[str, dict]] = []
+    config = EngineConfig(data_dir=tmp_path, runner_enabled=True)
+    services = MagicMock()
+    service = RunnerService(
+        config,
+        services,
+        emit=lambda event, data: emitted.append((event, data)),
+        workstation_guard=_BlockingGuard(),
+        workstation_profile_id="clinic-workstation-01",
+    )
+    service._state = "polling"  # noqa: SLF001
+
+    adapter = MagicMock()
+    transport = MagicMock()
+    dispatch = SimpleNamespace(
+        dispatch_id="dispatch-guard-001",
+        run_id="11111111-1111-4111-8111-111111111111",
+        workflow_id="wf-1",
+    )
+
+    service._handle_dispatch(MagicMock(), adapter, transport, dispatch)  # noqa: SLF001
+
+    assert calls == ["mutation"]
+    adapter.execute.assert_not_called()
+    adapter.recovery_binding.assert_not_called()
+    assert service.journal.get("dispatch-guard-001") is None
+
+    status = service.status()
+    assert status["state"] == "paused"
+    assert status["guard_active"] is True
+    assert status["profile_id"] == "clinic-workstation-01"
+    assert status["last_guard_denial"] == "screen_locked"
+    assert service.tick() == 0.0
+    services.audit.log.assert_called_once_with(
+        "hosted_runner_guard_denied",
+        dispatch_id="dispatch-guard-001",
+        run_id="11111111-1111-4111-8111-111111111111",
+        reason_code="screen_locked",
+        profile_id="clinic-workstation-01",
+    )
+    assert emitted[-1][0] == "runner_state"
+    assert emitted[-1][1]["state"] == "paused"
+    assert emitted[-1][1]["last_guard_denial"] == "screen_locked"
+
+
+def test_runner_service_workstation_guard_exception_fails_closed(tmp_path: Path) -> None:
+    class _ExplodingGuard:
+        def check_pre_action(self, *, action_kind: str = "mutation") -> SimpleNamespace:
+            raise RuntimeError(f"probe unavailable for {action_kind}")
+
+    config = EngineConfig(data_dir=tmp_path, runner_enabled=True)
+    services = MagicMock()
+    service = RunnerService(
+        config,
+        services,
+        workstation_guard=_ExplodingGuard(),
+        workstation_profile_id="clinic-workstation-02",
+    )
+    service._state = "polling"  # noqa: SLF001
+
+    adapter = MagicMock()
+    dispatch = SimpleNamespace(
+        dispatch_id="dispatch-guard-002",
+        run_id="22222222-2222-4222-8222-222222222222",
+        workflow_id="wf-2",
+    )
+
+    service._handle_dispatch(MagicMock(), adapter, MagicMock(), dispatch)  # noqa: SLF001
+
+    adapter.execute.assert_not_called()
+    status = service.status()
+    assert status["state"] == "paused"
+    assert status["guard_active"] is True
+    assert status["profile_id"] == "clinic-workstation-02"
+    assert status["last_guard_denial"] == "guard_error:RuntimeError"
+
+
+def test_runner_service_without_workstation_guard_unchanged(tmp_path: Path) -> None:
+    config = EngineConfig(data_dir=tmp_path, runner_enabled=True)
+    services = MagicMock()
+    service = RunnerService(config, services)
+
+    status = service.status()
+    assert status["guard_active"] is False
+    assert status["profile_id"] is None
+    assert status["last_guard_denial"] is None
+    assert service._check_workstation_guard(SimpleNamespace(dispatch_id="d1")) is True  # noqa: SLF001
+    assert service.status()["state"] == "offline"

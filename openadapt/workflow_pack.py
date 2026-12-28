@@ -1,16 +1,19 @@
-"""Signed declarative WorkflowPack (v1) models and Ed25519 verification.
+"""Signed WorkflowPack (v1) distribution and verification envelope over Flow IR.
 
-Provides domain-agnostic, strictly validated declarative workflow packs that allow
-any vertical SaaS to execute bounded reads and confirmed writes on the OpenAdapt
-workstation runtime with zero vertical Python code on the workstation:
-- Strict immutable Pydantic v2 schemas (`frozen=True, extra="forbid"`).
-- Bounded step vocabulary (navigation, origin/text/digest/state assertions, bounded
-  selector reads, policy-gated field writes and action clicks, and post-save readback).
-- Structural mutation boundary validation (`first_mutation_step_index` prevents any
-  mutating step from appearing before preconditions complete).
+Provides domain-agnostic, strictly validated signed envelopes that bind
+OpenAdapt Flow IR workflow bundles (`packages/flow`) to workstation policy,
+surface scope, mutation boundaries, and independent readback contracts:
+- Immutable Pydantic v2 schemas (`frozen=True, extra="forbid"`).
+- `FlowOperationContract` binds each operation to an exact Flow IR bundle via
+  `flow_bundle_sha256`, `flow_ir_version`, `entry_workflow_id`, allowed target
+  surfaces/origins/paths/apps, precondition selectors, `first_mutation_step_id`,
+  allowlisted `safe_action_labels`, and a mandatory `ReadbackContract` for
+  mutations (`fresh_get_separate_context` or `independent_api`; never page reload).
 - Domain-separated canonical JSON Ed25519 signing and verification using
   `WORKFLOW_PACK_DOMAIN = b"openadapt.workflow-pack.v1|"` with strict canonical
   base64 validation, expiry checks, and anti-downgrade serial enforcement.
+- `PackWatermarkStore`: durable SQLite monotonic watermark store so
+  `min_pack_serial` and `min_profile_revision` survive restarts.
 """
 
 from __future__ import annotations
@@ -18,11 +21,14 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import re
+import sqlite3
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from enum import Enum
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature
@@ -41,18 +47,20 @@ from openadapt.workstation_profile import (
 WORKFLOW_PACK_SCHEMA = "openadapt.workflow-pack/v1"
 WORKFLOW_PACK_DOMAIN = b"openadapt.workflow-pack.v1|"
 
-MAX_WORKFLOW_STEPS = 64
 MAX_WORKFLOW_OPERATIONS = 64
-MAX_READ_FIELDS = 64
 DEFAULT_MAX_READ_CHARS = 32768
 MAX_READ_CHARS_LIMIT = 262144
 
 _IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 _STEP_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _PARAM_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 ActionKind = Literal["read_only", "mutation"]
+TargetSurface = Literal["web", "windows_uia", "macos_ax", "citrix", "rdp", "api"]
+ReadbackMode = Literal["fresh_get_separate_context", "independent_api", "none"]
+WatermarkKind = Literal["pack", "profile"]
 
 
 class WorkflowPackVerificationError(ValueError):
@@ -64,34 +72,18 @@ class WorkflowPackVerificationError(ValueError):
         self.detail = detail
 
 
-class WorkflowStepKind(str, Enum):
-    """Closed declarative vocabulary of bounded workstation workflow steps."""
-
-    NAVIGATE = "navigate"
-    ASSERT_ORIGIN = "assert_origin"
-    ASSERT_TEXT_EQUALS = "assert_text_equals"
-    ASSERT_FIELD_DIGEST = "assert_field_digest"
-    ASSERT_FIELD_STATE = "assert_field_state"
-    READ_FIELDS = "read_fields"
-    FILL_FIELD = "fill_field"
-    CLICK_ACTION = "click_action"
-    READBACK_FIELD_EQUALS = "readback_field_equals"
-
-
-MUTATING_STEP_KINDS: frozenset[WorkflowStepKind] = frozenset(
-    {
-        WorkflowStepKind.FILL_FIELD,
-        WorkflowStepKind.CLICK_ACTION,
-    }
-)
-
-
 def _check_no_control_chars(value: str, *, field_name: str) -> str:
     if "\x00" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(
             f"{field_name} must not contain control characters or null bytes"
         )
     return value
+
+
+def _check_non_blank(value: str, *, field_name: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{field_name} must not be blank")
+    return _check_no_control_chars(value, field_name=field_name)
 
 
 def _validate_pack_origin(origin: str) -> str:
@@ -117,165 +109,114 @@ def _validate_pack_origin(origin: str) -> str:
     )
 
 
-def _validate_path_prefix(prefix: str) -> str:
+def _validate_path_prefix(
+    prefix: str, *, field_name: str = "allowed_path_prefixes"
+) -> str:
     if not prefix:
-        raise ValueError("allowed_path_prefixes entry must be non-empty")
-    _check_no_control_chars(prefix, field_name="allowed_path_prefixes")
+        raise ValueError(f"{field_name} entry must be non-empty")
+    _check_no_control_chars(prefix, field_name=field_name)
     if "\\" in prefix:
-        raise ValueError("allowed_path_prefixes entry must use forward slashes")
+        raise ValueError(f"{field_name} entry must use forward slashes")
     if ".." in prefix.split("/"):
-        raise ValueError("allowed_path_prefixes entry must not contain '..' segments")
+        raise ValueError(f"{field_name} entry must not contain '..' segments")
     if "://" in prefix:
-        raise ValueError("allowed_path_prefixes entry must not contain a URI scheme")
+        raise ValueError(f"{field_name} entry must not contain a URI scheme")
     return prefix
 
 
-class WorkflowStep(BaseModel):
-    """Single declarative, bounded step within a WorkflowOperation."""
+class ReadbackContract(BaseModel):
+    """Independent post-mutation verification contract (never in-page reload)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    step_id: str = Field(min_length=1, max_length=64)
-    kind: WorkflowStepKind
-    selector: str | None = Field(default=None, min_length=1, max_length=512)
-    selectors: dict[str, str] | None = None
-    value_param: str | None = Field(default=None, min_length=1, max_length=64)
-    expected_param: str | None = Field(default=None, min_length=1, max_length=64)
-    expected_literal: str | None = Field(default=None, max_length=4096)
-    forbidden_literal: str | None = Field(default=None, max_length=4096)
-    action_label: str | None = Field(default=None, min_length=1, max_length=128)
+    mode: ReadbackMode
+    readback_path: str | None = None
+    target_selector: str | None = Field(default=None, min_length=1, max_length=512)
+    expected_value_param: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_state_selector: str | None = Field(
+        default=None, min_length=1, max_length=512
+    )
+    expected_state_literal: str | None = Field(default=None, max_length=256)
+    forbidden_state_literal: str | None = Field(default=None, max_length=256)
     max_chars: int = Field(
         default=DEFAULT_MAX_READ_CHARS, ge=1, le=MAX_READ_CHARS_LIMIT
     )
-    post_state_selector: str | None = Field(default=None, min_length=1, max_length=512)
-    post_state_expected_literal: str | None = Field(default=None, max_length=256)
-    post_state_forbidden_literal: str | None = Field(default=None, max_length=256)
 
-    @field_validator("step_id")
+    @field_validator("readback_path")
     @classmethod
-    def _check_step_id(cls, value: str) -> str:
-        if _STEP_ID_RE.match(value) is None:
-            raise ValueError("step_id must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-        return value
+    def _check_readback_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_path_prefix(value, field_name="readback_path")
 
-    @field_validator("value_param", "expected_param")
+    @field_validator("target_selector", "expected_state_selector")
+    @classmethod
+    def _check_selectors(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _check_non_blank(value, field_name="selector")
+
+    @field_validator("expected_value_param")
     @classmethod
     def _check_param_name(cls, value: str | None) -> str | None:
         if value is None:
             return None
         if _PARAM_NAME_RE.match(value) is None:
-            raise ValueError("parameter name must match ^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
-        return value
-
-    @field_validator("selector", "action_label", "post_state_selector")
-    @classmethod
-    def _check_clean_strings(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("selector/label must not be blank")
-        return _check_no_control_chars(value, field_name="selector/label")
-
-    @field_validator("selectors")
-    @classmethod
-    def _check_selectors_map(
-        cls, value: dict[str, str] | None
-    ) -> dict[str, str] | None:
-        if value is None:
-            return None
-        if not value or len(value) > MAX_READ_FIELDS:
             raise ValueError(
-                f"selectors must contain between 1 and {MAX_READ_FIELDS} entries"
+                "expected_value_param must match ^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
             )
-        for field_key, sel in value.items():
-            if _PARAM_NAME_RE.match(field_key) is None:
-                raise ValueError(f"invalid READ_FIELDS key: {field_key!r}")
-            if not sel or not sel.strip() or len(sel) > 512:
-                raise ValueError(f"invalid selector for field {field_key!r}")
-            _check_no_control_chars(sel, field_name=f"selectors[{field_key}]")
         return value
+
+    @field_validator("expected_state_literal", "forbidden_state_literal")
+    @classmethod
+    def _check_state_literals(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _check_no_control_chars(value, field_name="state_literal")
 
     @model_validator(mode="after")
-    def _validate_step_contract(self) -> WorkflowStep:
-        kind = self.kind
-        if kind == WorkflowStepKind.NAVIGATE:
-            if self.value_param is None and self.expected_literal is None:
-                raise ValueError("NAVIGATE requires value_param or expected_literal")
-        elif kind == WorkflowStepKind.ASSERT_ORIGIN:
-            if self.expected_param is None and self.expected_literal is None:
-                raise ValueError(
-                    "ASSERT_ORIGIN requires expected_param or expected_literal"
-                )
-        elif kind == WorkflowStepKind.ASSERT_TEXT_EQUALS:
-            if not self.selector:
-                raise ValueError("ASSERT_TEXT_EQUALS requires selector")
-            if self.expected_param is None and self.expected_literal is None:
-                raise ValueError(
-                    "ASSERT_TEXT_EQUALS requires expected_param or expected_literal"
-                )
-        elif kind == WorkflowStepKind.ASSERT_FIELD_DIGEST:
-            if not self.selector:
-                raise ValueError("ASSERT_FIELD_DIGEST requires selector")
-            if self.expected_param is None and self.expected_literal is None:
-                raise ValueError(
-                    "ASSERT_FIELD_DIGEST requires expected_param or expected_literal"
-                )
-        elif kind == WorkflowStepKind.ASSERT_FIELD_STATE:
-            if not self.selector:
-                raise ValueError("ASSERT_FIELD_STATE requires selector")
-            if (
-                self.expected_param is None
-                and self.expected_literal is None
-                and self.forbidden_literal is None
-            ):
-                raise ValueError(
-                    "ASSERT_FIELD_STATE requires expected_param, expected_literal, or forbidden_literal"
-                )
-        elif kind == WorkflowStepKind.READ_FIELDS:
-            if not self.selectors:
-                raise ValueError("READ_FIELDS requires a non-empty selectors mapping")
-        elif kind == WorkflowStepKind.FILL_FIELD:
-            if not self.selector:
-                raise ValueError("FILL_FIELD requires selector")
-            if not self.value_param:
-                raise ValueError("FILL_FIELD requires value_param")
-        elif kind == WorkflowStepKind.CLICK_ACTION:
-            if not self.selector:
-                raise ValueError("CLICK_ACTION requires selector")
-            if not self.action_label:
-                raise ValueError(
-                    "CLICK_ACTION requires action_label for PolicyGate mediation"
-                )
-        elif kind == WorkflowStepKind.READBACK_FIELD_EQUALS:
-            if not self.selector:
-                raise ValueError("READBACK_FIELD_EQUALS requires selector")
-            if self.expected_param is None and self.expected_literal is None:
-                raise ValueError(
-                    "READBACK_FIELD_EQUALS requires expected_param or expected_literal"
-                )
-            if (
-                self.post_state_expected_literal is not None
-                or self.post_state_forbidden_literal is not None
-            ) and not self.post_state_selector:
-                raise ValueError(
-                    "post_state_selector is required when post_state expectations are set"
-                )
+    def _validate_readback_invariants(self) -> ReadbackContract:
+        if self.mode == "fresh_get_separate_context" and not self.readback_path:
+            raise ValueError(
+                "readback_path is required when mode='fresh_get_separate_context'"
+            )
+        if (
+            self.expected_state_literal is not None
+            or self.forbidden_state_literal is not None
+        ) and not self.expected_state_selector:
+            raise ValueError(
+                "expected_state_selector is required when expected_state_literal "
+                "or forbidden_state_literal is set"
+            )
         return self
 
 
-class WorkflowOperation(BaseModel):
-    """Single bounded read or confirmed-write operation within a WorkflowPack."""
+class FlowOperationContract(BaseModel):
+    """Signed contract binding a workstation operation to a Flow IR bundle."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     operation_name: str
     action_kind: ActionKind
+    flow_bundle_sha256: str
+    flow_ir_version: str = Field(default="2", min_length=1, max_length=32)
+    entry_workflow_id: str = Field(min_length=1, max_length=128)
+    target_surfaces: tuple[TargetSurface, ...] = Field(default=("web",), min_length=1)
     allowed_origins: tuple[str, ...] = ()
     allowed_path_prefixes: tuple[str, ...] = ()
     allowed_apps: tuple[str, ...] = ()
-    first_mutation_step_index: int | None = None
-    steps: tuple[WorkflowStep, ...] = Field(min_length=1, max_length=MAX_WORKFLOW_STEPS)
+    identity_selector: str | None = Field(default=None, min_length=1, max_length=512)
+    prior_digest_selector: str | None = Field(
+        default=None, min_length=1, max_length=512
+    )
+    prior_state_selector: str | None = Field(default=None, min_length=1, max_length=512)
+    expected_prior_state: str | None = Field(default=None, max_length=256)
+    forbidden_prior_state: str | None = Field(default=None, max_length=256)
+    first_mutation_step_id: str | None = Field(
+        default=None, min_length=1, max_length=64
+    )
+    safe_action_labels: tuple[str, ...] = ()
+    readback: ReadbackContract | None = None
 
     @field_validator("operation_name")
     @classmethod
@@ -283,6 +224,18 @@ class WorkflowOperation(BaseModel):
         if _IDENTIFIER_RE.match(value) is None:
             raise ValueError("operation_name must match ^[a-z0-9][a-z0-9._-]{1,63}$")
         return value
+
+    @field_validator("flow_bundle_sha256")
+    @classmethod
+    def _check_flow_bundle_sha256(cls, value: str) -> str:
+        if _SHA256_RE.match(value) is None:
+            raise ValueError("flow_bundle_sha256 must be 64 lowercase hex characters")
+        return value
+
+    @field_validator("flow_ir_version", "entry_workflow_id")
+    @classmethod
+    def _check_flow_identifiers(cls, value: str) -> str:
+        return _check_non_blank(value, field_name="flow identifier")
 
     @field_validator("allowed_origins")
     @classmethod
@@ -294,70 +247,75 @@ class WorkflowOperation(BaseModel):
     def _check_prefixes(cls, prefixes: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(_validate_path_prefix(prefix) for prefix in prefixes)
 
-    @field_validator("allowed_apps")
+    @field_validator("allowed_apps", "safe_action_labels")
     @classmethod
-    def _check_apps(cls, apps: tuple[str, ...]) -> tuple[str, ...]:
-        for app in apps:
-            if not app or not app.strip():
-                raise ValueError("allowed_apps entries must be non-empty")
-            _check_no_control_chars(app, field_name="allowed_apps")
-        return apps
+    def _check_non_blank_entries(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for item in values:
+            _check_non_blank(item, field_name="allowlist entry")
+        return values
+
+    @field_validator(
+        "identity_selector",
+        "prior_digest_selector",
+        "prior_state_selector",
+    )
+    @classmethod
+    def _check_optional_selectors(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _check_non_blank(value, field_name="selector")
+
+    @field_validator("expected_prior_state", "forbidden_prior_state")
+    @classmethod
+    def _check_prior_state_literals(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _check_no_control_chars(value, field_name="prior_state")
+
+    @field_validator("first_mutation_step_id")
+    @classmethod
+    def _check_first_mutation_step_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _STEP_ID_RE.match(value) is None:
+            raise ValueError(
+                "first_mutation_step_id must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+            )
+        return value
 
     @model_validator(mode="after")
-    def _validate_mutation_boundary(self) -> WorkflowOperation:
-        step_ids = [step.step_id for step in self.steps]
-        if len(set(step_ids)) != len(step_ids):
-            raise ValueError("step_id values must be unique within an operation")
-
-        mutating_indices = [
-            idx
-            for idx, step in enumerate(self.steps)
-            if step.kind in MUTATING_STEP_KINDS
-        ]
-        readback_indices = [
-            idx
-            for idx, step in enumerate(self.steps)
-            if step.kind == WorkflowStepKind.READBACK_FIELD_EQUALS
-        ]
+    def _validate_operation_invariants(self) -> FlowOperationContract:
+        if (
+            self.expected_prior_state is not None
+            or self.forbidden_prior_state is not None
+        ) and not self.prior_state_selector:
+            raise ValueError(
+                "prior_state_selector is required when expected_prior_state "
+                "or forbidden_prior_state is set"
+            )
 
         if self.action_kind == "read_only":
-            if mutating_indices:
+            if self.first_mutation_step_id is not None:
                 raise ValueError(
-                    "read_only operation must not contain mutating steps (FILL_FIELD or CLICK_ACTION)"
+                    "read_only operation must not set first_mutation_step_id"
                 )
-            if self.first_mutation_step_index is not None:
-                raise ValueError(
-                    "read_only operation must not set first_mutation_step_index"
-                )
+            if self.safe_action_labels:
+                raise ValueError("read_only operation must not set safe_action_labels")
             return self
 
-        if self.first_mutation_step_index is None:
+        if not self.identity_selector:
+            raise ValueError("mutation operation requires identity_selector")
+        if not self.first_mutation_step_id:
+            raise ValueError("mutation operation requires first_mutation_step_id")
+        if self.readback is None or self.readback.mode == "none":
             raise ValueError(
-                "mutation operation must specify first_mutation_step_index"
-            )
-        if not (0 <= self.first_mutation_step_index < len(self.steps)):
-            raise ValueError(
-                "first_mutation_step_index must be within [0, len(steps) - 1]"
-            )
-        if not mutating_indices:
-            raise ValueError(
-                "mutation operation must contain at least one mutating step"
-            )
-        first_mut_idx = mutating_indices[0]
-        if first_mut_idx < self.first_mutation_step_index:
-            raise ValueError(
-                f"mutating step at index {first_mut_idx} appears before "
-                f"first_mutation_step_index={self.first_mutation_step_index}"
-            )
-        if readback_indices and max(mutating_indices) > min(readback_indices):
-            raise ValueError(
-                "mutating steps must not appear after READBACK_FIELD_EQUALS steps"
+                "mutation operation requires a ReadbackContract with mode != 'none'"
             )
         return self
 
 
 class WorkflowPack(BaseModel):
-    """Declarative domain-agnostic workflow pack (`openadapt.workflow-pack/v1`)."""
+    """Signed distribution envelope wrapping Flow IR operation contracts."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -366,7 +324,7 @@ class WorkflowPack(BaseModel):
     serial: int = Field(ge=1)
     issued_at: str
     expires_at: str
-    operations: tuple[WorkflowOperation, ...] = Field(
+    operations: tuple[FlowOperationContract, ...] = Field(
         min_length=1, max_length=MAX_WORKFLOW_OPERATIONS
     )
     metadata: dict[str, str] = Field(default_factory=dict)
@@ -401,7 +359,7 @@ class WorkflowPack(BaseModel):
             raise ValueError("operation_name values must be unique within a pack")
         return self
 
-    def get_operation(self, operation_name: str) -> WorkflowOperation | None:
+    def get_operation(self, operation_name: str) -> FlowOperationContract | None:
         """Return the operation matching ``operation_name``, or None if absent."""
         for op in self.operations:
             if op.operation_name == operation_name:
@@ -429,6 +387,23 @@ def compute_pack_sha256(pack: WorkflowPack) -> str:
     return hashlib.sha256(
         canonical_json_bytes(pack.model_dump(mode="json"))
     ).hexdigest()
+
+
+def compute_flow_bundle_sha256(
+    bundle_payload: Mapping[str, Any] | bytes | str,
+) -> str:
+    """Compute the canonical JSON SHA-256 hex digest of a Flow IR bundle."""
+    if isinstance(bundle_payload, bytes):
+        parsed = json.loads(bundle_payload.decode("utf-8"))
+    elif isinstance(bundle_payload, str):
+        parsed = json.loads(bundle_payload)
+    elif isinstance(bundle_payload, Mapping):
+        parsed = dict(bundle_payload)
+    else:
+        raise TypeError("bundle_payload must be a mapping, JSON string, or UTF-8 bytes")
+    if not isinstance(parsed, Mapping):
+        raise ValueError("Flow IR bundle payload must decode to a JSON object")
+    return hashlib.sha256(canonical_json_bytes(parsed)).hexdigest()
 
 
 def _coerce_public_key(key: str | Ed25519PublicKey) -> Ed25519PublicKey:
@@ -546,22 +521,138 @@ def verify_workflow_pack(
     )
 
 
+class PackWatermarkStore:
+    """Durable SQLite anti-downgrade watermark store for packs and profiles.
+
+    Stores the highest verified ``serial`` (for workflow packs) or ``revision``
+    (for workstation profiles) in ``pack_watermarks(kind, item_id, max_serial)``
+    so minimum accepted versions persist across process restarts.
+    """
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._db_path = str(db_path)
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pack_watermarks (
+                kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                max_serial INTEGER NOT NULL CHECK (max_serial >= 1),
+                PRIMARY KEY (kind, item_id)
+            )
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> PackWatermarkStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _validate_key(kind: str, item_id: str) -> None:
+        if not kind or not kind.strip():
+            raise ValueError("watermark kind must be non-empty")
+        if not item_id or not item_id.strip():
+            raise ValueError("watermark item_id must be non-empty")
+        _check_no_control_chars(kind, field_name="kind")
+        _check_no_control_chars(item_id, field_name="item_id")
+
+    def get_min_serial(self, kind: str, item_id: str, *, default: int = 1) -> int:
+        """Return the durable minimum serial for ``(kind, item_id)``."""
+        self._validate_key(kind, item_id)
+        if default < 1:
+            raise ValueError("default serial must be >= 1")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT max_serial FROM pack_watermarks WHERE kind = ? AND item_id = ?",
+                (kind, item_id),
+            ).fetchone()
+        if row is None:
+            return default
+        return max(int(row[0]), default)
+
+    def advance(self, kind: str, item_id: str, serial: int) -> int:
+        """Atomically record ``serial`` if >= stored watermark; reject downgrades."""
+        self._validate_key(kind, item_id)
+        if serial < 1:
+            raise ValueError("serial must be >= 1")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT max_serial FROM pack_watermarks WHERE kind = ? AND item_id = ?",
+                    (kind, item_id),
+                ).fetchone()
+                current = int(row[0]) if row is not None else 0
+                if serial < current:
+                    self._conn.rollback()
+                    raise WorkflowPackVerificationError(
+                        "watermark_downgrade",
+                        f"{kind} {item_id!r} serial {serial} is below durable watermark {current}",
+                    )
+                if serial > current:
+                    self._conn.execute(
+                        """
+                        INSERT INTO pack_watermarks (kind, item_id, max_serial)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(kind, item_id) DO UPDATE SET max_serial = excluded.max_serial
+                        WHERE excluded.max_serial > pack_watermarks.max_serial
+                        """,
+                        (kind, item_id, serial),
+                    )
+                self._conn.commit()
+                return max(serial, current)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def get_pack_min_serial(self, pack_id: str, *, default: int = 1) -> int:
+        """Return the durable minimum serial for a workflow pack."""
+        return self.get_min_serial("pack", pack_id, default=default)
+
+    def advance_pack_serial(self, pack_id: str, serial: int) -> int:
+        """Advance the durable minimum serial for a workflow pack."""
+        return self.advance("pack", pack_id, serial)
+
+    def get_profile_min_revision(self, profile_id: str, *, default: int = 1) -> int:
+        """Return the durable minimum revision for a workstation profile."""
+        return self.get_min_serial("profile", profile_id, default=default)
+
+    def advance_profile_revision(self, profile_id: str, revision: int) -> int:
+        """Advance the durable minimum revision for a workstation profile."""
+        return self.advance("profile", profile_id, revision)
+
+
 __all__ = [
     "ActionKind",
     "DEFAULT_MAX_READ_CHARS",
+    "FlowOperationContract",
     "MAX_READ_CHARS_LIMIT",
-    "MAX_READ_FIELDS",
     "MAX_WORKFLOW_OPERATIONS",
-    "MAX_WORKFLOW_STEPS",
-    "MUTATING_STEP_KINDS",
+    "PackWatermarkStore",
+    "ReadbackContract",
+    "ReadbackMode",
     "SignedWorkflowPack",
+    "TargetSurface",
     "WORKFLOW_PACK_DOMAIN",
     "WORKFLOW_PACK_SCHEMA",
-    "WorkflowOperation",
+    "WatermarkKind",
     "WorkflowPack",
     "WorkflowPackVerificationError",
-    "WorkflowStep",
-    "WorkflowStepKind",
+    "compute_flow_bundle_sha256",
     "compute_pack_sha256",
     "compute_text_sha256",
     "sign_workflow_pack",
