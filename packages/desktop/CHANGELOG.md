@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.39.0 (2026-12-28)
+
+### Features
+
+- **desktop**: MSP Ticket Workbench (per-client KB RAG, cited drafting, edit learning), in-app presence vault, and zero-PHI UGC reports/packages
+
+
+
 ## v0.38.0 (2026-12-28)
 
 ### Features

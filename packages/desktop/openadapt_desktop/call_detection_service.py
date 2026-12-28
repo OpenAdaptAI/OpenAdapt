@@ -57,9 +57,57 @@ class CallDetectionService:
     ) -> None:
         self.data_dir = Path(data_dir)
         self._config_path = self.data_dir / "call_detection.json"
+        self._vault_path = self.data_dir / "presence_vault.json"
         self._http_get: HttpGetFn = http_get or _default_http_get
         self._graph_url = graph_url
         self._zoom_url = zoom_url
+
+    def _load_vault(self) -> dict[str, str]:
+        if not self._vault_path.exists():
+            return {}
+        try:
+            loaded = json.loads(self._vault_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return {
+                    k: str(v).strip()
+                    for k, v in loaded.items()
+                    if k in ("graph", "zoom") and isinstance(v, str) and v.strip()
+                }
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _resolve_token(self, provider: str, cfg: dict[str, Any]) -> tuple[str, str]:
+        vault = self._load_vault()
+        if vault.get(provider):
+            return vault[provider], "in_app"
+        env_key = str(cfg.get(f"{provider}_token_env") or "")
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return env_val, "env"
+        return "", "none"
+
+    def set_presence_token(self, *, provider: str, token: str) -> dict[str, Any]:
+        """Store a presence token in the local 0600 vault (never in call_detection.json)."""
+        prov = str(provider or "").strip().lower()
+        if prov not in ("graph", "zoom"):
+            return {"ok": False, "error": "provider must be 'graph' or 'zoom'."}
+        tok = str(token or "").strip()
+        if len(tok) < 8:
+            return {"ok": False, "error": "Token looks too short to be valid."}
+        vault = self._load_vault()
+        vault[prov] = tok
+        _write_private_json(self._vault_path, vault)
+        return {"ok": True, **self.get_config()}
+
+    def clear_presence_token(self, *, provider: str) -> dict[str, Any]:
+        prov = str(provider or "").strip().lower()
+        if prov not in ("graph", "zoom"):
+            return {"ok": False, "error": "provider must be 'graph' or 'zoom'."}
+        vault = self._load_vault()
+        vault.pop(prov, None)
+        _write_private_json(self._vault_path, vault)
+        return {"ok": True, **self.get_config()}
 
     def _load(self) -> dict[str, Any]:
         defaults: dict[str, Any] = {
@@ -88,10 +136,14 @@ class CallDetectionService:
 
     def get_config(self) -> dict[str, Any]:
         cfg = self._load()
+        graph_tok, graph_src = self._resolve_token("graph", cfg)
+        zoom_tok, zoom_src = self._resolve_token("zoom", cfg)
         return {
             **cfg,
-            "graph_token_present": bool(os.environ.get(str(cfg["graph_token_env"]), "").strip()),
-            "zoom_token_present": bool(os.environ.get(str(cfg["zoom_token_env"]), "").strip()),
+            "graph_token_present": bool(graph_tok),
+            "graph_token_source": graph_src,
+            "zoom_token_present": bool(zoom_tok),
+            "zoom_token_source": zoom_src,
         }
 
     def set_config(
@@ -169,7 +221,7 @@ class CallDetectionService:
             )
 
         if cfg["graph_presence_enabled"]:
-            tok = os.environ.get(str(cfg["graph_token_env"]), "").strip()
+            tok, _ = self._resolve_token("graph", cfg)
             if not tok:
                 signals.append(
                     {
@@ -177,7 +229,10 @@ class CallDetectionService:
                         "active": False,
                         "status": "missing_token",
                         "observed_at": now,
-                        "error": f"Environment variable {cfg['graph_token_env']} is not set.",
+                        "error": (
+                            "No Microsoft Graph token saved in Desktop vault or "
+                            f"environment variable {cfg['graph_token_env']}."
+                        ),
                     }
                 )
             else:
@@ -212,7 +267,7 @@ class CallDetectionService:
                     )
 
         if cfg["zoom_presence_enabled"]:
-            tok = os.environ.get(str(cfg["zoom_token_env"]), "").strip()
+            tok, _ = self._resolve_token("zoom", cfg)
             if not tok:
                 signals.append(
                     {
@@ -220,7 +275,10 @@ class CallDetectionService:
                         "active": False,
                         "status": "missing_token",
                         "observed_at": now,
-                        "error": f"Environment variable {cfg['zoom_token_env']} is not set.",
+                        "error": (
+                            "No Zoom token saved in Desktop vault or "
+                            f"environment variable {cfg['zoom_token_env']}."
+                        ),
                     }
                 )
             else:
@@ -301,8 +359,19 @@ def call_detection_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str
     def test_call_detection(**params: Any) -> dict[str, Any]:
         return _svc().test_signals()
 
+    def set_presence_token(**params: Any) -> dict[str, Any]:
+        return _svc().set_presence_token(
+            provider=str(params.get("provider") or ""),
+            token=str(params.get("token") or ""),
+        )
+
+    def clear_presence_token(**params: Any) -> dict[str, Any]:
+        return _svc().clear_presence_token(provider=str(params.get("provider") or ""))
+
     return {
         "get_call_detection_config": get_call_detection_config,
         "set_call_detection_config": set_call_detection_config,
         "test_call_detection": test_call_detection,
+        "set_presence_token": set_presence_token,
+        "clear_presence_token": clear_presence_token,
     }
