@@ -23,7 +23,7 @@ from datetime import UTC
 
 import pystray
 
-from openadapt_tray import capture_watch, local_record
+from openadapt_tray import capture_watch, local_record, telemetry
 from openadapt_tray.capture_watch import CaptureEvent, CaptureWatcher
 from openadapt_tray.config import ConfigLoadError, TrayConfig
 from openadapt_tray.desktop import DesktopLaunchError, launch_native_desktop
@@ -109,6 +109,9 @@ class TrayApplication:
         # A tray-started recording runs in its own session. If the tray exits
         # without stopping it, it would keep recording with no cue.
         atexit.register(self.local_recorder.interrupt_if_running)
+
+        # Usage stats: sends nothing unless the person chose to share.
+        self.usage_session = telemetry.new_session()
 
         # Create tray icon
         self.icon = pystray.Icon(
@@ -200,6 +203,7 @@ class TrayApplication:
         # Show notification if appropriate
         previous = self._previous_tray_state
         self._previous_tray_state = state.state
+        telemetry.recording_transition(previous, state.state)
         if self.config.show_notifications:
             self._show_state_notification(state, previous=previous)
 
@@ -336,6 +340,7 @@ class TrayApplication:
         """
         if not self.state.current.can_start_recording():
             return
+        self.usage_session.touch()
 
         # Prompt for name if not provided
         if name is None and self.config.use_native_dialogs:
@@ -608,6 +613,8 @@ class TrayApplication:
 
     def open_desktop_app(self) -> None:
         """Open (or focus) the desktop app's workflow library."""
+        self.usage_session.touch()
+        telemetry.opened("desktop_app")
         if self.ipc.is_connected():
             if not self.ipc.send_open_workflow_library():
                 self._report_desktop_open_failure()
@@ -635,6 +642,8 @@ class TrayApplication:
 
     def open_cloud_dashboard(self) -> bool:
         """Open the hosted cloud dashboard in the system browser."""
+        self.usage_session.touch()
+        telemetry.opened("cloud_dashboard")
         return self._open_browser(
             self.config.hosted_url,
             "Could not open the cloud dashboard",
@@ -653,6 +662,8 @@ class TrayApplication:
             when a byoc click started the desktop app (that thread reports its
             own failure).
         """
+        self.usage_session.touch()
+        telemetry.opened("needs_attention")
         lane = self._needs_attention_lane()
         if lane == LANE_BYOC and not self.ipc.is_connected():
             threading.Thread(target=self._open_teach_async, daemon=True).start()
@@ -710,6 +721,8 @@ class TrayApplication:
         page (the desktop app owns the interactive providers) so the user can
         mint/paste a token that lands in the shared keychain.
         """
+        self.usage_session.touch()
+        telemetry.sign_in_started()
         return self._open_browser(
             f"{self.config.hosted_url.rstrip('/')}/dashboard/settings/ingest",
             "Could not open login settings",
@@ -737,6 +750,7 @@ class TrayApplication:
             )
             return False
         self.state.set_sync_state(SyncState.PAUSED)
+        telemetry.sync_changed()
         return True
 
     def resume_sync(self) -> bool:
@@ -748,6 +762,7 @@ class TrayApplication:
             )
             return False
         self.state.set_sync_state(SyncState.SYNCED)
+        telemetry.sync_changed()
         return True
 
     def _report_config_error(self) -> None:
@@ -930,6 +945,8 @@ class TrayApplication:
                 "recordings started outside the desktop app will not show."
             )
 
+        self.usage_session.open()
+
         # Run the tray icon (blocks)
         self.icon.run()
 
@@ -956,6 +973,7 @@ class TrayApplication:
 
         # Stop tray icon
         self.icon.stop()
+        self.usage_session.close()
 
 
 def main() -> None:
