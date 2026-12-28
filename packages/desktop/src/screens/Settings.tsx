@@ -10,6 +10,7 @@ import {
   openExternal,
   updaterAvailable,
 } from "../lib/engine";
+import { recordWindowEvent } from "../lib/usage";
 import type {
   AuthStatus,
   DeploymentLane,
@@ -158,6 +159,7 @@ export function Settings({
           : "You're on the latest version.",
       );
       if (update) {
+        recordWindowEvent({ event: "update_clicked" });
         await update.downloadAndInstall();
         setUpdateMsg(`Installed ${update.version}. Restart to apply.`);
       }
@@ -397,7 +399,14 @@ export function Settings({
                   : `You have ${release.current_version}.`}
             </span>
             {release.available ? (
-              <Button variant="primary" size="sm" onClick={() => void openExternal(release.url)}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  recordWindowEvent({ event: "update_clicked" });
+                  void openExternal(release.url);
+                }}
+              >
                 Download {release.latest_version}
               </Button>
             ) : (

@@ -28,6 +28,7 @@ from loguru import logger
 
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.dispatch import EngineDispatcher, EngineServices
+from openadapt_desktop.telemetry_hooks import session, window_event
 
 #: Commands served while another command runs. A run can stop before a save
 #: and wait for a person; these read and answer that wait, and set up the
@@ -43,8 +44,14 @@ CONCURRENT_COMMANDS = frozenset(
         "remove_approver_key",
         "list_stop_cards",
         "answer_stop_approval",
+        "record_window_event",
     }
 )
+
+#: Usage stats about the window's own screens (telemetry_hooks.py). Only the
+#: window's wire serves it: it isn't a dispatcher command, so the local socket
+#: can't reach it. It never waits for a run and touches no engine state.
+WINDOW_EVENT_COMMAND = "record_window_event"
 
 #: Sent by the Tauri shell when the app quits. Handled on the reader thread,
 #: ahead of queued commands, because the shell kills the engine shortly after.
@@ -87,6 +94,7 @@ class IPCHandler:
             cmd: (lambda _cmd=cmd, **params: self._dispatch_command(_cmd, params))
             for cmd in self.dispatcher.commands
         }
+        self._handlers[WINDOW_EVENT_COMMAND] = window_event
 
     def _dispatch_command(self, cmd: str, params: dict) -> dict | None:
         """Serialize commands from the two local IPC wires.
@@ -160,6 +168,8 @@ class IPCHandler:
         except Exception:
             logger.exception("Chrome profiles didn't close cleanly")
         self.send_response(msg_id, {"stopping": True})
+        # The shell ends this process soon. main() waits for the event last.
+        session.close(wait=False)
 
     def _dispatch(self, message: dict) -> None:
         """Dispatch a command message to the appropriate handler.

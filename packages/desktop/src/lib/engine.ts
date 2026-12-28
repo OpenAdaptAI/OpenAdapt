@@ -130,6 +130,9 @@ export const CMD = {
   SET_USAGE_STATS: "set_usage_stats",
   SUBSCRIBE_RELEASE_NOTES: "subscribe_release_notes",
   SET_UPDATE_CHECK: "set_update_check",
+  // Which of its own screens the window showed, by fixed name. The engine
+  // drops it unless usage stats are on (openadapt_desktop/telemetry_hooks.py).
+  RECORD_WINDOW_EVENT: "record_window_event",
   // Returns the last result at once; a due (or forced) check answers with
   // the UPDATE_STATUS event.
   GET_UPDATE_STATUS: "get_update_status",

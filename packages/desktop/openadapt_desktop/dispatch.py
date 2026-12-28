@@ -525,7 +525,8 @@ class EngineDispatcher:
         handler = self._handlers.get(cmd)
         if handler is None:
             raise KeyError(f"Unknown command: {cmd}")
-        return handler(**(params or {}))
+        from openadapt_desktop.telemetry_hooks import observe
+        return observe(self, cmd, params or {}, handler)
 
     # ------------------------------------------------------- recording
 

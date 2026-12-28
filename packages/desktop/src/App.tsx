@@ -30,6 +30,7 @@ import { GearMenu, PageHead } from "./ui/simple";
 import { Login } from "./screens/Login";
 import { Onboarding } from "./screens/Onboarding";
 import { Welcome } from "./screens/Welcome";
+import { recordWindowEvent } from "./lib/usage";
 import { UpdateNotice, UsageStatsPrompt } from "./ui/PrivacyNotices";
 import { Tasks } from "./screens/Tasks";
 import { NeedsYou } from "./screens/NeedsYou";
@@ -349,6 +350,23 @@ export default function App() {
     const unlisten = onShadowSettingsRequested(() => setRoute({ name: "settings" }));
     return () => void unlisten.then((fn) => fn()).catch(() => {});
   }, []);
+  // Usage stats get the screen's name only, never the route's id or task.
+  const shownView = !checkedAuth
+    ? null
+    : showLogin
+      ? "login"
+      : onboarded === null
+        ? null
+        : onboarded
+          ? route.name
+          : "welcome";
+  useEffect(() => {
+    if (!shownView) return;
+    recordWindowEvent({ event: "view_navigated", view: shownView });
+    if (shownView === "welcome") {
+      recordWindowEvent({ event: "onboarding_step_viewed", step: "welcome" });
+    }
+  }, [shownView]);
   const [screenBusy, setScreenBusy] = useState(false);
 
   const [engineUp, setEngineUp] = useState(false);

@@ -95,10 +95,12 @@ deployment HIPAA-compliant.
   are deleted. Without the keychain key, Desktop doesn't run new items.
 - Usage stats are off until a person picks Share in the first-launch question
   or in Settings. `DO_NOT_TRACK=1`, `OPENADAPT_TELEMETRY=0`, or `OPENADAPT_TELEMETRY_ENABLED=false`
-  turns them off and skips the question. Events carry a random install id,
-  the app version, OS, architecture, and short fixed values, never screen
-  content, keystrokes, file paths, task text, or item values. See
-  [the README](../README.md#usage-stats-and-update-checks).
+  turns them off and skips the question. Events carry random install and
+  session ids, versions, OS and install facts, fixed words, counts, durations,
+  yes/no answers, and known error class names. They never carry screen content,
+  keystrokes, window titles, file paths, task text, item values, or error
+  messages. See [the README](../README.md#usage-stats-and-update-checks) and
+  [the full list](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/docs/design/telemetry-design.md).
 - A daily update check reads GitHub's public release list with no
   identifiers. `OPENADAPT_UPDATE_CHECK=false` turns it off.
 - An optional release-notes signup posts an email address to the website's

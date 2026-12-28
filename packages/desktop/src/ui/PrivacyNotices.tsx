@@ -9,6 +9,7 @@
 // person's step: the notice links to the release page.
 import { useEffect, useRef, useState } from "react";
 import { CMD, EVT, engineInvoke, engineTry, onEngineEvent, openExternal } from "../lib/engine";
+import { recordWindowEvent } from "../lib/usage";
 import type { PrivacySettings, UpdateStatus } from "../lib/types";
 import { Button, Callout } from "./primitives";
 
@@ -183,7 +184,13 @@ export function UpdateNotice({ engineUp }: { engineUp: boolean }) {
         {status.current_version}.
       </span>
       <span className="allow-actions">
-        <button type="button" onClick={() => void openExternal(status.url)}>
+        <button
+          type="button"
+          onClick={() => {
+            recordWindowEvent({ event: "update_clicked" });
+            void openExternal(status.url);
+          }}
+        >
           Download
         </button>
       </span>

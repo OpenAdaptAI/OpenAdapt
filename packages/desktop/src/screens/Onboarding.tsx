@@ -11,6 +11,7 @@ import {
   openExternal,
   retryFfmpegRuntime,
 } from "../lib/engine";
+import { recordWindowEvent } from "../lib/usage";
 import type { FfmpegRuntimeStatus, PermissionStatus } from "../lib/types";
 import { Button, Card, CardHead, Callout, Pill } from "../ui/primitives";
 
@@ -71,6 +72,7 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
   }
 
   useEffect(() => {
+    recordWindowEvent({ event: "onboarding_step_viewed", step: "recording_setup" });
     void refresh();
     void ffmpegRuntimeStatus().then(setVideoRuntime);
     let unlisten: (() => void) | undefined;
@@ -103,6 +105,10 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
       perms.input_monitoring === true);
   const videoReady = videoRuntime.phase === "ready";
   const ready = permissionsReady && videoReady;
+  useEffect(() => {
+    if (!ready) return;
+    recordWindowEvent({ event: "onboarding_step_completed", step: "recording_setup" });
+  }, [ready]);
   const videoBusy = ["checking", "downloading", "verifying"].includes(
     videoRuntime.phase,
   );

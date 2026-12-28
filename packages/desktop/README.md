@@ -299,22 +299,26 @@ once whether to share anonymous usage stats. Nothing is sent before you pick
 **Share**, and **No thanks** is saved the same way. Change it any time in
 **Settings → Usage stats**.
 
-When it's on, Desktop sends these events to PostHog: `app_opened`,
-`recording_started`, `recording_stopped`, `recording_failed`,
-`replay_started`, `replay_stopped`, `replay_failed`, `teach_started`,
-`teach_completed`, and `update_check`. Each one carries only:
+The answer also covers the `openadapt` command, the recorder, the tray and
+`openadapt.wrap` on this computer. They read it and never ask.
+
+When it's on, Desktop reports that something happened: the app opened or
+closed, a setup step, a screen or a setting key changed, a permission is on or
+off, and a recording, compile, run, check, fix, sign-in or update check started
+or ended. Each event carries only:
 
 - a random install id, made on this computer (not your hostname, username,
-  or hardware)
-- `app_version`, `os`, and `arch`
-- `internal`, true on CI and developer machines
-- short fixed values such as `surface`, `mode`, `outcome`, `error_code`, and
-  `update_available`
+  or hardware), and a random id for this session
+- the version, operating system, processor type, Python version, how it was
+  installed, and yes/no facts such as whether it's a CI machine
+- fixed words, counts, durations, yes/no answers, and the class name of a known
+  error
 
-It never sends screen content, keystrokes, file paths, task text, workflow
-names, item values, or error messages. PostHog is asked not to create a person
-profile or look up a location. The full list is in
-[`openadapt_desktop/telemetry.py`](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/packages/desktop/openadapt_desktop/telemetry.py).
+It never sends screen content, keystrokes, window titles, file paths, task
+text, workflow names, item values, setting values, or error messages. PostHog
+is asked not to create a person profile or look up a location.
+[Usage stats](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/docs/design/telemetry-design.md)
+lists every event and every allowed value.
 
 **Update checks are on by default.** Once a day Desktop asks GitHub's public
 release list whether a newer `openadapt-desktop-vX.Y.Z` release exists, and
