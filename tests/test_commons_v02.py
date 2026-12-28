@@ -303,7 +303,9 @@ def test_app_tested_calc_fixture_and_runner_emit_signed_receipt(tmp_path: Path) 
 
 def test_committed_receipts_verify_and_tampering_is_rejected(tmp_path: Path) -> None:
     verified = gate.verify_receipts_dir(RECEIPTS_DIR)
-    assert len(verified) == 3
+    expected = len([p for p in RECEIPTS_DIR.glob("*.json") if p.name != "KEYS.json"])
+    assert len(verified) == expected
+    assert expected >= 3
     by_outcome = {r["outcome_kind"]: r for r in verified}
     assert set(by_outcome) == {"pass", "wrong_state_rejected", "verifier_break_locked"}
     assert by_outcome["pass"]["track"] == "1A"
