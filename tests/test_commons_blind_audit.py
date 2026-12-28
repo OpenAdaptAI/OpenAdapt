@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import py_compile
 import sys
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+import pytest
 
 # Allow this pair to live together or in OpenAdapt's scripts/ and tests/.
 scripts = Path(__file__).resolve().parents[1] / "scripts"
@@ -207,7 +210,10 @@ def test_nested_edits_are_independent_and_do_not_leak_into_the_fixture():
         "drop_metadata/__meta__",
         "__meta__/revision/untouched",
     } <= names
-    assert all(p.accepted == p.expected for p in trial.probes)
+    labeled = [p for p in trial.probes if p.label == "labeled"]
+    assert all(p.accepted == p.expected for p in labeled)
+    (swap,) = [p for p in trial.probes if p.label == "unlabeled_challenge"]
+    assert (swap.name, swap.expected, swap.accepted) == ("rows/order", None, False)
     assert after["rows"] == ["A", "B"] and goal == {"done": True}
 
 
@@ -254,6 +260,21 @@ def test_odf_edits_reopen_as_zip_and_preserve_unrelated_members():
         ]
         assert z.read("styles.xml") == b"<style/>"
         assert z.infolist()[0].filename == "mimetype"
+
+
+def test_spreadsheet_number_edits_change_the_value_and_not_only_its_display():
+    def sheet(value):
+        return (
+            '<t xmlns:office="urn:o" xmlns:table="urn:t">'
+            f'<c office:value="{value}"><p>{value}</p></c>'
+            '<c office:value="820" table:formula="of:=SUM(A1)"><p>820</p></c></t>'
+        )
+
+    edits = dict(audit.mutations(sheet(300), sheet(450)))
+    texts = [state for name, state in edits.items() if name.startswith("xml/text/")]
+    (cell, total) = ET.fromstring(*texts)
+    assert (cell.get("{urn:o}value"), cell[0].text) == ("551", "551")
+    assert (total.get("{urn:o}value"), total[0].text) == ("820", "820")
 
 
 def summarize(*trials, **kwargs):
@@ -337,7 +358,9 @@ fi
         workspace=tmp_path / "work",
         output="state.json",
         reward_dir=tmp_path / "logs",
+        seed=5,
     )
+    assert run["trials"][0]["seed"] == 5
     assert run["audit_verdict"] == "accepted"
     assert run["execution_backend"] == "harbor"
     assert len(run["trials"][0]["probes"]) == 4
@@ -347,3 +370,201 @@ fi
         "done": True,
         "keep": 2,
     }
+
+
+def table(kind: str, amount: int) -> object:
+    """200 rows, in each shape a task may store them. Row 7 is the target."""
+    rows = [
+        {"item": f"item-{i}", "amount": amount if i == 7 else i} for i in range(200)
+    ]
+    if kind == "csv":
+        lines = [f"{r['item']},{r['amount']}" for r in rows]
+        return "\n".join(["item,amount", *lines, ""])
+    if kind == "json":
+        return json.dumps({"rows": rows})
+    if kind == "keyed":
+        return {r["item"]: {"amount": r["amount"]} for r in rows}
+    if kind == "xml":
+        cells = [f"<r><c>{r['item']}</c><c>{r['amount']}</c></r>" for r in rows]
+        return f"<t>{''.join(cells)}</t>"
+    return {"list": rows, "cells": [list(r.values()) for r in rows]}[kind]
+
+
+def table_rows(state: object) -> list:
+    if isinstance(state, str) and state.startswith("<"):
+        return [[c.text for c in r] for r in ET.fromstring(state)]
+    if isinstance(state, str) and state.startswith("{"):
+        return json.loads(state)["rows"]
+    if isinstance(state, str):
+        return state.splitlines()
+    return list(state.items()) if isinstance(state, dict) else state
+
+
+KINDS = ("csv", "json", "keyed", "xml", "list", "cells")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("checked", [range(40), range(0, 200, 5)])
+def test_grader_that_checks_40_of_200_rows_is_caught(kind, checked):
+    before, after = table(kind, 0), table(kind, 500)
+    wanted = table_rows(after)
+    target = 8 if kind == "csv" else 7
+
+    def lazy(_before, candidate, _goal):
+        rows = table_rows(candidate)
+        return len(rows) == len(wanted) and all(
+            rows[i] == wanted[i] for i in {*checked, target}
+        )
+
+    for seed in range(3):
+        run = summarize(audit.audit_trial(lazy, before, after, seed=seed))
+        assert run["audit_verdict"] == "rejected", (kind, seed)
+        assert run["verifier_fnr"] == 0
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_exact_grader_of_a_large_table_is_accepted(kind):
+    before, after = table(kind, 0), table(kind, 500)
+    trial = audit.audit_trial(lambda b, a, g: a == after, before, after)
+    run = summarize(trial)
+    assert run["audit_verdict"] == "accepted"
+    # Order swaps must not use up the budget for known-wrong states.
+    # 64 edits, at most 8 of them swaps, plus the no-op.
+    assert sum(p.expected is False for p in trial.probes) >= 57
+
+
+@pytest.mark.parametrize("kind", ["csv", "list", "cells"])
+@pytest.mark.parametrize("column", [0, 1])
+def test_grader_that_ignores_one_column_is_caught(kind, column):
+    before, after = table(kind, 0), table(kind, 500)
+
+    def cells(state):
+        rows = table_rows(state)
+        if kind == "csv":
+            return [r.split(",")[column] for r in rows]
+        return [list(r.values())[column] if kind == "list" else r[column] for r in rows]
+
+    trial = audit.audit_trial(
+        lambda b, a, g: a != before and cells(a) == cells(after), before, after
+    )
+    assert summarize(trial)["audit_verdict"] == "rejected"
+
+
+def test_same_seed_repeats_the_sample_and_another_seed_changes_it():
+    before, after = table("csv", 0), table("csv", 500)
+
+    def names(**kwargs):
+        return [name for name, _ in audit.mutations(before, after, **kwargs)]
+
+    assert names(seed=1) == names(seed=1) != names(seed=2)
+    assert names() == names(seed=0)
+    rows = {int(n.split("/")[2]) for n in names() if n.startswith("csv/cell/")}
+    assert len(rows) == 62 and 8 in rows
+    assert all(any(q <= r - 1 < q + 25 for r in rows) for q in range(0, 200, 25))
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 3, 7, 64, 200])
+def test_spread_visits_every_item_once_and_every_quarter_early(n):
+    order = list(audit._spread(range(n), audit.random.Random(3)))
+    assert sorted(order) == list(range(n))
+    if n >= 4:
+        assert {i * 4 // n for i in order[:4]} == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize("kind", ["csv", "json", "list", "xml"])
+def test_order_insensitive_grader_needs_review_but_is_not_rejected(kind):
+    before, after = table(kind, 0), table(kind, 500)
+
+    def multiset(state):
+        return sorted(map(repr, table_rows(state)))
+
+    run = summarize(
+        audit.audit_trial(lambda b, a, g: multiset(a) == multiset(after), before, after)
+    )
+    assert run["audit_verdict"] == "accepted" and run["verifier_fpr"] == 0
+    assert run["review_required"] is True
+    assert run["unlabeled_challenges"][0]["accepted"] is True
+    assert "order" in run["unlabeled_challenges"][0]["probe"]
+
+
+def test_a_field_named_order_is_still_a_labeled_probe():
+    before, after = {"order": 1, "done": False}, {"order": 1, "done": True}
+    run = summarize(audit.audit_trial(lambda b, a, g: a["done"], before, after))
+    assert run["audit_verdict"] == "rejected" and not run["review_required"]
+
+
+def test_partial_reward_on_a_wrong_state_is_reported_but_is_not_a_pass():
+    def grade(before, after, goal):
+        if after == 1:
+            return "verified", 1.0
+        return "wrong_effect", 0.5 if after == 0 else 0.0
+
+    trial = audit.audit_trial(grade, 0, 1)
+    run = summarize(trial)
+    no_op = trial.probes[1]
+    assert (no_op.name, no_op.accepted) == ("no_op", False)
+    assert no_op.reward_class == "partial_reward"
+    assert run["partial_rewards"] == 1 and run["audit_verdict"] == "accepted"
+
+
+def test_partial_reward_on_the_reference_is_a_failure_not_an_abstention():
+    run = summarize(
+        audit.audit_trial(
+            lambda b, a, g: ("verified", 0.9) if a == 1 else ("failed", 0.0), 0, 1
+        )
+    )
+    assert run["trials"][0]["probes"][0]["reward_class"] == "partial_reward"
+    assert run["pass@1"] == 0 and run["verifier_fnr"] == 1
+    assert run["audit_verdict"] == "rejected" and not run["abstained"]
+
+
+def test_verified_label_on_a_wrong_state_is_accepted_whatever_the_reward():
+    for reward in (None, 0.0, 0.5):
+        trial = audit.audit_trial(
+            lambda b, a, g: ("verified", 1.0 if a == 1 else reward), 0, 1
+        )
+        assert summarize(trial)["audit_verdict"] == "rejected"
+
+
+@pytest.mark.parametrize("reward", [-1.0, 0.0, 1e-9, 0.5, 0.999, 1, 1.0, 1.5])
+def test_reward_classes_match_the_harbor_audit(reward):
+    pytest.importorskip("yaml")
+    harbor = pytest.importorskip("commons_harbor")
+    rejected = harbor.StateResult("state", reward=reward).rejected
+    name = audit.classify_reward(reward)
+    assert (name != "full_reward") == rejected
+    assert (name == "partial_reward") == (0 < reward < 1)
+    if name != "full_reward":
+        assert audit._accepted(("failed", reward), expected=False)[0] is False
+    with pytest.raises(ValueError):
+        audit.classify_reward(math.nan)
+
+
+@pytest.mark.parametrize(
+    "content", ['{"reward": 0.5, "other": 1}', '{"score": 0.5}', "0.5"]
+)
+def test_harbor_partial_reward_reads_the_same_in_both_audits(tmp_path, content):
+    pytest.importorskip("yaml")
+    harbor = pytest.importorskip("commons_harbor")
+    for folder in ("solution", "tests", "work", "logs"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "task.toml").touch()
+    (tmp_path / "solution/solve.sh").write_text("printf done > out.txt\n")
+    (tmp_path / "full.json").write_text('{"reward": 1}')
+    (tmp_path / "partial.json").write_text(content)
+    (tmp_path / "tests/test.sh").write_text(
+        f"""name=partial
+[ "$(cat out.txt 2>/dev/null)" = done ] && name=full
+cp "{tmp_path}/$name.json" "$VERIFIER_LOG_DIR/reward.json"
+"""
+    )
+    run = audit.audit_harbor(
+        tmp_path,
+        workspace=tmp_path / "work",
+        output="out.txt",
+        reward_dir=tmp_path / "logs",
+    )
+    reward = harbor.parse_reward(content, None)
+    assert harbor.StateResult("wrong", reward=reward).rejected
+    assert run["audit_verdict"] == "accepted" and run["verifier_fpr"] == 0
+    assert run["partial_rewards"] == len(run["trials"][0]["probes"]) - 1 > 0
