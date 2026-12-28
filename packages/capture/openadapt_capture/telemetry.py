@@ -1,6 +1,6 @@
-"""Usage stats for recordings. Off until a person chooses to share.
+"""Usage stats for recordings. On unless a person turns them off.
 
-The consent rule, the closed event list and the sender are in
+The on/off rules, the closed event list and the sender are in
 :mod:`openadapt_capture._telemetry_core`. This module turns a finished
 recording into counts and ranges. It reads the capture's own database to count
 event types and to sort the recorded application into a category. No title,

@@ -93,9 +93,13 @@ deployment HIPAA-compliant.
   and observed text of a right-record check are stored encrypted (AES-256-GCM).
   The key is in the OS keychain, never in the database. A closed item's values
   are deleted. Without the keychain key, Desktop doesn't run new items.
-- Usage stats are off until a person picks Share in the first-launch question
-  or in Settings. `DO_NOT_TRACK=1`, `OPENADAPT_TELEMETRY=0`, or `OPENADAPT_TELEMETRY_ENABLED=false`
-  turns them off and skips the question. Events carry random install and
+- Anonymous usage stats are on by default and go to PostHog. A first-launch
+  notice says so and can turn them off, as can Settings or
+  `openadapt telemetry off`. `openadapt telemetry inspect` shows the last
+  requests as sent. For zero egress, IT can deploy `policy.toml` with
+  `usage_stats = "off"` under `[privacy]`, which no user setting overrides, or
+  set `OPENADAPT_TELEMETRY=0`. With `OPENADAPT_WORKSTATION_MODE=workstation-runner`,
+  they are off unless a variable turns them on. Events carry random install and
   session ids, versions, OS and install facts, fixed words, counts, durations,
   yes/no answers, and known error class names. They never carry screen content,
   keystrokes, window titles, file paths, task text, item values, or error

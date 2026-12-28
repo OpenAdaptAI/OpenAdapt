@@ -9,6 +9,7 @@ never reaches the wrapped call.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import time
@@ -50,7 +51,7 @@ _REOPENED = frozenset({"reopened", "separate_session", "system_of_record"})
 
 def framework(target: Any) -> str:
     """The agent library ``target`` comes from. Never the target's own name."""
-    try:
+    with contextlib.suppress(Exception):  # A proxy may refuse to be looked at.
         owner = getattr(target, "__self__", target)
         is_function = inspect.isroutine(target) and not inspect.ismethod(target)
         classes = () if is_function else type(owner).__mro__
@@ -63,8 +64,7 @@ def framework(target: Any) -> str:
             if found:
                 return found
         return "python_callable" if inspect.isroutine(target) else "other"
-    except Exception:
-        return "other"
+    return "other"
 
 
 def initialized(target: Any, path: str, *, checks: bool = False) -> None:
@@ -101,12 +101,11 @@ class Run:
     def __exit__(self, _type: Any, exc: BaseException | None, _tb: Any) -> None:
         if self._token is None:
             return
-        try:
+        with contextlib.suppress(ValueError):  # Closed from another context.
             _run.reset(self._token)
-            self._report(exc)
-        except Exception:
-            pass
+        self._report(exc)
 
+    @telemetry.quietly
     def _report(self, exc: BaseException | None) -> None:
         receipt = self._receipt
         if receipt is None and exc is None:
@@ -141,54 +140,52 @@ def receipt(value: Any) -> None:
         run._receipt = value
 
 
+@telemetry.quietly
 def transducer_turn(supervisor: Any, observation: Any, task: Any, action: Any) -> None:
     """One supervised agent turn. Reports the run when that turn ended it."""
     if not client.enabled():
         return
-    try:
-        run_id, task_id = supervisor._resolve_ids(observation, task)
-        state = supervisor.get_state(run_id, task_id)
-        started = getattr(state, "_usage_started", None)
-        if started is None:
-            started = state._usage_started = time.monotonic()
-        stopped = bool(getattr(action, "is_abstained", False))
-        if not stopped and not supervisor._is_terminal_action(action):
-            return
-        if getattr(state, "_usage_reported", False):
-            return
-        state._usage_reported = True
-        confirmed = bool(state.save_evidence_commits)
-        properties = {
-            "framework": framework(supervisor.__wrapped__),
-            "wrap_path": "transducer",
-            "latency_ms": (time.monotonic() - started) * 1000,
-        }
+    run_id, task_id = supervisor._resolve_ids(observation, task)
+    state = supervisor.get_state(run_id, task_id)
+    started = getattr(state, "_usage_started", None)
+    if started is None:
+        started = state._usage_started = time.monotonic()
+    stopped = bool(getattr(action, "is_abstained", False))
+    if not stopped and not supervisor._is_terminal_action(action):
+        return
+    if getattr(state, "_usage_reported", False):
+        return
+    state._usage_reported = True
+    confirmed = bool(state.save_evidence_commits)
+    properties = {
+        "framework": framework(supervisor.__wrapped__),
+        "wrap_path": "transducer",
+        "latency_ms": (time.monotonic() - started) * 1000,
+    }
+    client.capture(
+        "wrap_run_completed",
+        {
+            **properties,
+            "outcome": "refused" if stopped else "completed",
+            "step_count": state.step_count,
+            "reopen_checked": confirmed or bool(state.save_evidence_refusal),
+        },
+    )
+    if confirmed or state.save_evidence_refusal:
         client.capture(
-            "wrap_run_completed",
+            "wrap_reopen_check_result",
             {
                 **properties,
-                "outcome": "refused" if stopped else "completed",
-                "step_count": state.step_count,
-                "reopen_checked": confirmed or bool(state.save_evidence_refusal),
+                "outcome": "confirmed" if confirmed else "refuted",
+                "checked_how": "separate_session",
             },
         )
-        if confirmed or state.save_evidence_refusal:
-            client.capture(
-                "wrap_reopen_check_result",
-                {
-                    **properties,
-                    "outcome": "confirmed" if confirmed else "refuted",
-                    "checked_how": "separate_session",
-                },
-            )
-    except Exception:
-        pass
 
 
 _AUTO_OUTCOMES = {
-    "VERIFIED": "verified",
-    "STOPPED": "halt",
-    "DUPLICATE_SKIPPED": "blocked",
+    "verified": "verified",
+    "stopped": "halt",
+    "duplicate_skipped": "blocked",
 }
 
 
@@ -212,27 +209,25 @@ def auto_run(method: Callable[..., Any]) -> Callable[..., Any]:
     return run
 
 
+@telemetry.quietly
 def _auto_finished(
     compiler: Any, result: Any, error: BaseException | None, started: float
 ) -> None:
     if not client.enabled():
         return
-    try:
-        word = getattr(getattr(result, "outcome", None), "value", "")
-        how = getattr(getattr(result, "receipt", None), "checked_how", None)
-        client.capture(
-            "wrap_run_completed",
-            {
-                "framework": framework(getattr(compiler, "agent", None)),
-                "wrap_path": "auto_compile",
-                "outcome": _AUTO_OUTCOMES.get(word, "failed"),
-                "reopen_checked": how in _REOPENED,
-                "latency_ms": (time.monotonic() - started) * 1000,
-                "error_class": error,
-            },
-        )
-    except Exception:
-        pass
+    word = getattr(getattr(result, "outcome", None), "value", "")
+    how = getattr(getattr(result, "receipt", None), "checked_how", None)
+    client.capture(
+        "wrap_run_completed",
+        {
+            "framework": framework(getattr(compiler, "agent", None)),
+            "wrap_path": "auto_compile",
+            "outcome": _AUTO_OUTCOMES.get(word.lower(), "failed"),
+            "reopen_checked": how in _REOPENED,
+            "latency_ms": (time.monotonic() - started) * 1000,
+            "error_class": error,
+        },
+    )
 
 
 def seal_check(target: str, is_link: bool, check: Callable[[], int]) -> int:

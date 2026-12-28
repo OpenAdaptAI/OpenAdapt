@@ -1,41 +1,93 @@
 # Usage stats
 
-OpenAdapt can send anonymous usage stats: which features are used, how long
-they take and whether they work. It sends nothing until a person says yes.
+OpenAdapt sends anonymous usage stats: which features are used, how long they
+take and whether they work. They are on by default. One command turns them off,
+and another shows what was sent:
+
+```bash
+openadapt telemetry off
+openadapt telemetry inspect
+```
 
 This page lists everything that can be sent. The lists in
 [`openadapt/telemetry.py`](../../openadapt/telemetry.py) are the source, and
 `tests/test_telemetry.py` fails when this page and the code differ.
 
-An earlier version of this page proposed an error-reporting service that was on
-by default. It was never built, and this page replaces it.
+## What turns them on or off
 
-## Consent
+The first rule in this list that decides wins. `openadapt telemetry status`
+names it.
 
-Usage stats are on only after one of these:
+| Order | Rule | Result | Source shown |
+|---|---|---|---|
+| 1 | The computer's policy file has `usage_stats = "off"` under `[privacy]`, or can't be read | Off | `mdm_policy` |
+| 2 | `DO_NOT_TRACK=1`, `OPENADAPT_TELEMETRY=0` or `OPENADAPT_TELEMETRY_ENABLED=false` | Off | `env:` and the variable |
+| 3 | `OPENADAPT_TELEMETRY=1` or `OPENADAPT_TELEMETRY_ENABLED=true` | On | `env:` and the variable |
+| 4 | `OPENADAPT_WORKSTATION_MODE` is `workstation-runner` or `headless-daemon` | Off | `workstation_mode` |
+| 5 | The nearest `pyproject.toml` has `telemetry = false` under `[tool.openadapt]` | Off | `pyproject.toml` |
+| 6 | `~/.openadapt/config.toml` has `usage_stats = "off"` under `[privacy]` | Off | `config.toml` |
+| 6 | `~/.config/openadapt/telemetry.json` has `"enabled": false` | Off | `telemetry.json` |
+| 7 | A CI machine, unless `OPENADAPT_TELEMETRY_IN_CI=1` | Off | `ci` |
+| 8 | Nothing above decides | On | `default` |
 
-- `[privacy].usage_stats = "share"` in `~/.openadapt/config.toml`. OpenAdapt
-  Desktop writes it when a person picks **Share** on first launch or in
-  **Settings → Usage stats**. `OPENADAPT_CONFIG_TOML` moves the file.
-- `OPENADAPT_TELEMETRY_ENABLED=true`, for managed installs.
+The variables also accept `true`, `yes` and `on`, or `false`, `no` and `off`. A
+settings file or `pyproject.toml` that exists but can't be read counts as off,
+because it may hold a no.
 
-One answer covers the CLI, the recorder, Desktop, the tray and the Python SDK
-on that computer. Only Desktop asks. The others read the answer and never
-prompt, so a computer without one sends nothing.
+The rules are checked again for every event, and once more just before it is
+sent, so a change takes effect without a restart. One answer covers the CLI,
+the recorder, Desktop, the tray and the Python SDK on that computer.
 
-Each of these turns usage stats off, whatever the file or the variable above
-says:
+### The notice
 
-- `DO_NOT_TRACK=1`
-- `OPENADAPT_TELEMETRY=0`
-- `OPENADAPT_TELEMETRY_ENABLED=false`
-- `usage_stats = "off"` in the file (unless a managed install set
-  `OPENADAPT_TELEMETRY_ENABLED=true`)
+The first `openadapt` command run in a terminal prints a four-line notice
+before it sends anything. It is printed once, and
+`~/.openadapt/telemetry_notice_shown` records that. A command with `--json` or
+`--quiet`, or one whose error output isn't a terminal, leaves the notice for a
+later command. Usage stats are still on then, and for code that uses
+`openadapt.wrap` or the recorder without the CLI. Set one of the rules above
+before the first run if nothing may be sent.
 
-The answer is checked again for every event, so a change takes effect without a
-restart. Before consent no install id is made, no recording is read for counts,
-and events aren't saved up to send later. Setup steps finished before the
-answer are therefore never counted.
+Desktop shows its own notice on first launch, with **Got it**, **Turn off** and
+**Inspect what's sent**. Desktop's launch is counted before the notice is
+answered.
+
+### The commands
+
+- `openadapt telemetry status` shows whether usage stats are on, the rule that
+  decided, the install ID or `none`, the settings file and the address events
+  go to.
+- `openadapt telemetry off` saves `usage_stats = "off"`, updates
+  `telemetry.json` if that file exists, and deletes the install ID.
+- `openadapt telemetry on` saves `usage_stats = "share"`, and warns when another
+  rule still turns usage stats off.
+- `openadapt telemetry inspect` prints the latest requests. `--limit` takes 1
+  to 20, and `--json` prints one JSON array.
+
+These commands and shell completion report nothing.
+
+### Organizations
+
+To turn usage stats off for every user of a computer, deploy this file:
+
+```toml
+[privacy]
+usage_stats = "off"
+```
+
+| System | Path |
+|---|---|
+| macOS | `/Library/Application Support/OpenAdapt/policy.toml` |
+| Linux | `/etc/openadapt/policy.toml` |
+| Windows | `%ProgramData%\OpenAdapt\policy.toml` |
+
+No setting or variable overrides it. `OPENADAPT_POLICY_TOML` names another path,
+so also control the environment where that matters. Desktop shows the switch as
+locked.
+
+Managed runners (`OPENADAPT_WORKSTATION_MODE`) send no usage stats unless
+`OPENADAPT_TELEMETRY=1` is set, so they contact only the addresses their
+operator pinned.
 
 ## What is never sent
 
@@ -76,10 +128,11 @@ has it. An event name or property that isn't listed is dropped.
 
 `distinct_id` is a random id made on this computer and kept in
 `~/.openadapt/telemetry_id`. It isn't derived from the computer, its user or
-its hardware. `telemetry_created_at` next to it holds the time it was made.
-Deleting both files makes a new install. Because the id is made on the first
-event after consent, `is_first_run` and `days_since_install` count from when
-sharing began, not from when the software was installed.
+its hardware. `telemetry_created_at` next to it holds the time it was made. The
+separate `openadapt-telemetry` package shares the ID file, and each keeps an ID
+the other made. `openadapt telemetry off` deletes both files, and turning usage
+stats on again makes a new ID. `is_first_run` and `days_since_install` count
+from the first event, not from when the software was installed.
 
 Every event sets `$process_person_profile: false` and `$geoip_disable: true`,
 which ask PostHog not to build a person profile or look up a location. Like any
@@ -110,7 +163,7 @@ web request, the connection itself shows PostHog the sender's IP address.
 
 | Event | Properties | Sent when |
 |---|---|---|
-| `app_opened` | none | The engine or tray started, or consent was given |
+| `app_opened` | none | The engine or tray started, or usage stats were turned on while it ran |
 | `app_closed` | `active_minutes_bucket` | The engine or tray is closing |
 | `session_heartbeat` | `active_minutes_bucket` | Every 15 minutes, only if the app was used since the last one |
 | `onboarding_step_viewed` | `step` | A setup step was shown |
@@ -213,8 +266,15 @@ command that sent something waits at most 1.5 seconds for it at exit. At most
 
 The project key in the source is public and write-only. The openadapt.ai website
 sends the same key to every browser, and it can't read data.
-`OPENADAPT_POSTHOG_KEY` and `OPENADAPT_POSTHOG_HOST` send events to another
-project, over HTTPS only.
+`OPENADAPT_POSTHOG_PROJECT_API_KEY` (or `OPENADAPT_POSTHOG_KEY`) and
+`OPENADAPT_POSTHOG_HOST` send events to another project, over HTTPS only.
+
+The last 20 requests stay on this computer in
+`~/.openadapt/telemetry_recent.jsonl`, readable by its owner only, with the
+project key replaced by `[redacted]`. `openadapt telemetry inspect` and Desktop
+read that file. A request is listed even if the network then failed. Turning
+usage stats off leaves the file, install ID included, so the person can still
+check it; delete it to clear the history.
 
 The core uses only Python's standard library. Capture, Desktop and the tray are
 installed without the launcher, so each carries a byte-identical copy named
@@ -229,11 +289,10 @@ over the three. A test fails when a copy differs.
   `seal_verified` comes from the Python command that checks a receipt.
 - The browser extensions, and the runtime in `packages/flow`.
 
-One separate thing isn't covered by the Share answer. When a computer runs
-workflows for Cloud, Flow's connector adds a short failure summary of fixed
-words to the result it returns to Cloud, never to PostHog. It's included unless
-`DO_NOT_TRACK=1` or `OPENADAPT_TELEMETRY=0` is set
-(`openadapt_flow/failure_signals.py`).
+When a computer runs workflows for Cloud, Flow's connector adds a short failure
+summary of fixed words to the result it returns to Cloud, never to PostHog.
+Rules 1 to 6 above turn it off too (`openadapt_flow/telemetry_policy.py`). Rule
+7 doesn't, because the summary goes to the service that asked for the run.
 
 ## Update check
 

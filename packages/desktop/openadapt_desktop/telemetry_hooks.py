@@ -1,8 +1,8 @@
 """Which usage event each engine command stands for.
 
-The dispatcher passes every command through :func:`observe`. Before consent
-that is one check and a plain call. After it, the command's name and the shape
-of its result decide the event. Parameters and results are read only for a
+The dispatcher passes every command through :func:`observe`. While usage stats
+are off that is one check and a plain call. While they are on, the command's
+name and the shape of its result decide the event. Parameters and results are read only for a
 success flag, a known outcome word, or a permission's yes or no; their other
 contents (task text, targets, item values, hosts, tokens, error messages) are
 never read into an event. The allowed events and properties are in
@@ -205,7 +205,7 @@ def observe(
     try:
         seen = _before(dispatcher, cmd)
     except Exception:
-        telemetry.logger.debug("Usage stats for {} skipped", cmd)
+        telemetry.logger.debug("Usage stats for %s skipped", cmd)
     started = time.monotonic()
     result: Any = None
     error: BaseException | None = None
@@ -221,7 +221,7 @@ def observe(
             try:
                 _after(dispatcher, cmd, params, seen, result, error, elapsed)
             except Exception:
-                telemetry.logger.debug("Usage stats for {} skipped", cmd)
+                telemetry.logger.debug("Usage stats for %s skipped", cmd)
 
 
 def window_event(**params: Any) -> dict:

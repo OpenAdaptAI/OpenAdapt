@@ -294,15 +294,15 @@ reviewers are in
 
 ## Usage stats and update checks
 
-**Usage stats are off until you say yes.** On first launch Desktop asks
-once whether to share anonymous usage stats. Nothing is sent before you pick
-**Share**, and **No thanks** is saved the same way. Change it any time in
-**Settings → Usage stats**.
+**Anonymous usage stats are on by default.** On first launch Desktop shows a
+notice with **Got it**, **Turn off** and **Inspect what's sent**. Change it any
+time in **Settings → Usage stats**, which also lists the last 10 events, or run
+`openadapt telemetry off`. Turning them off deletes the install ID.
 
 The answer also covers the `openadapt` command, the recorder, the tray and
-`openadapt.wrap` on this computer. They read it and never ask.
+`openadapt.wrap` on this computer.
 
-When it's on, Desktop reports that something happened: the app opened or
+While they're on, Desktop reports that something happened: the app opened or
 closed, a setup step, a screen or a setting key changed, a permission is on or
 off, and a recording, compile, run, check, fix, sign-in or update check started
 or ended. Each event carries only:
@@ -327,24 +327,32 @@ install id, version, or account. Installing stays manual. Turn it off in
 **Settings → Version and updates**.
 
 **Release notes by email are optional and off by default.** The first-launch
-question has a **Get release notes by email** box. Only if you tick it, type an
+notice has a **Get release notes by email** box. Only if you tick it, type an
 address, and press **Subscribe** does Desktop post that address to the
 website's signup form (`https://openadapt.ai/form.html`, form `newsletter`,
 `source=desktop`). Nothing else goes with it, and the address isn't stored on
 this computer.
 
 Both choices are saved in the `[privacy]` table of `~/.openadapt/config.toml`.
-Environment variables win over the file:
+A policy file from IT wins over everything, and environment variables win over
+the saved choice:
 
 | Variable | Effect |
 | --- | --- |
-| `DO_NOT_TRACK=1` | Usage stats off; the first-launch question isn't asked |
-| `OPENADAPT_TELEMETRY=0` | Same as above (established Flow/subprocess opt-out) |
+| `DO_NOT_TRACK=1` | Usage stats off; the first-launch notice isn't shown |
+| `OPENADAPT_TELEMETRY=0` | Same as above |
 | `OPENADAPT_TELEMETRY_ENABLED=false` | Same as above |
-| `OPENADAPT_TELEMETRY_ENABLED=true` | Usage stats on without asking (managed installs) |
+| `OPENADAPT_TELEMETRY=1`, `OPENADAPT_TELEMETRY_ENABLED=true` | Usage stats on, without the notice |
+| `OPENADAPT_WORKSTATION_MODE=workstation-runner` | Usage stats off unless a variable above turns them on |
 | `OPENADAPT_UPDATE_CHECK=false` | Update check off |
 | `OPENADAPT_EMAIL_SIGNUP=false` | The release-notes signup sends nothing |
 | `OPENADAPT_POSTHOG_KEY`, `OPENADAPT_POSTHOG_HOST` | Send usage stats to another PostHog project |
+
+For zero egress on managed computers, IT can deploy `policy.toml` with
+`usage_stats = "off"` under `[privacy]`. Desktop then shows the switch as
+locked. The
+[usage stats page](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/docs/design/telemetry-design.md#organizations)
+lists the file's path on each system and the full order of rules.
 
 ## More documentation
 

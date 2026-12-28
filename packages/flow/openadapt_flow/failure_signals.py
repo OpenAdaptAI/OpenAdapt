@@ -9,12 +9,12 @@ promote a repair.
 
 from __future__ import annotations
 
-import os
 import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from openadapt_flow import __version__
+from openadapt_flow.telemetry_policy import optional_reporting_allowed
 
 AUTOMATION_FAILURE_SIGNAL_SCHEMA = "openadapt.automation-failure-signal/v1"
 _VERSION = re.compile(r"^(?:unknown|[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?)$")
@@ -23,20 +23,14 @@ _VERSION = re.compile(r"^(?:unknown|[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+
 def failure_signal_sharing_enabled() -> bool:
     """Whether optional categorical failure sharing is enabled.
 
-    Customer-controlled connectors may opt out with the standard
-    ``DO_NOT_TRACK`` convention or ``OPENADAPT_TELEMETRY=0``.  The governed run
-    callback itself remains operationally required; only this optional envelope
-    is omitted.
+    Any usage-stats opt-out on the connector's computer turns it off: IT's
+    ``policy.toml``, ``DO_NOT_TRACK``, ``OPENADAPT_TELEMETRY=0``, a managed
+    workstation runner, ``pyproject.toml`` or a saved choice
+    (:mod:`openadapt_flow.telemetry_policy`). The governed run callback itself
+    remains operationally required; only this optional envelope is omitted.
     """
 
-    if os.environ.get("DO_NOT_TRACK", "").strip().lower() in {"1", "true", "yes"}:
-        return False
-    return os.environ.get("OPENADAPT_TELEMETRY", "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return optional_reporting_allowed()
 
 
 def _outcome(report: dict[str, Any], status: str) -> str:

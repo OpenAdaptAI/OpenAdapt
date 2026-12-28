@@ -349,6 +349,8 @@ def test_customer_controlled_failure_signal_is_closed_and_optional(monkeypatch):
         ],
     }
     signal = automation_failure_signal(report, "halt", "citrix")
+    monkeypatch.delenv("DO_NOT_TRACK")
+    monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
     body = phi_free_callback_body(
         job,
         ExecutionResult(

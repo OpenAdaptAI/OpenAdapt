@@ -1,6 +1,6 @@
 # Contributing to OpenAdapt & OpenAdapt Commons
 
-Thank you for contributing to OpenAdapt! Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). OpenAdapt sends no usage stats unless you choose to share them; [the usage stats page](docs/design/telemetry-design.md) lists everything it can send.
+Thank you for contributing to OpenAdapt! Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). OpenAdapt sends anonymous usage stats by default, except in CI. `openadapt telemetry off` turns them off, `openadapt telemetry inspect` shows what was sent, and [the usage stats page](docs/design/telemetry-design.md) lists everything they can include.
 
 ## Quick start (OpenAdapt Commons)
 

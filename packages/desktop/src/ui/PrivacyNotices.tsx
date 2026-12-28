@@ -1,8 +1,9 @@
-// First-launch usage-stats question and the "update available" notice.
+// First-launch usage-stats notice and the "update available" notice.
 //
-// Usage stats: nothing is sent until the person picks Share. The question
-// appears only while no answer is saved and nothing in the environment
-// (DO_NOT_TRACK, OPENADAPT_TELEMETRY_ENABLED) decides. Settings can change it.
+// Usage stats are on by default. The notice says so, shows what was sent, and
+// turns them off in one click. It appears only while no answer is saved and no
+// rule on this computer (a policy file, DO_NOT_TRACK, OPENADAPT_TELEMETRY)
+// decides. Settings can change the answer.
 //
 // Updates: the engine checks the Desktop releases at most once a day with an
 // anonymous request and reports through UPDATE_STATUS. Installing stays a
@@ -13,28 +14,70 @@ import { recordWindowEvent } from "../lib/usage";
 import type { PrivacySettings, UpdateStatus } from "../lib/types";
 import { Button, Callout } from "./primitives";
 
-export const USAGE_STATS_TITLE = "Help improve OpenAdapt";
+export const USAGE_STATS_TITLE = "Anonymous usage stats are on";
 export const RELEASE_NOTES_LABEL = "Get release notes by email";
 export const RELEASE_NOTES_CONSENT =
   "Optional. We send release notes and setup tips from MLDSAI Inc. (OpenAdapt), 180 John St., Toronto, ON M5T 1X5. Unsubscribe any time with the link in each email or at hello@openadapt.ai. Your address isn't stored on this computer.";
 
 export const USAGE_STATS_BODY =
-  "Share anonymous usage stats, like which features are used and whether they work. No screen content, keystrokes, file paths, or task text. You can change this in Settings.";
+  "OpenAdapt sends anonymous counts of which features are used and whether they work (app version, OS, random install ID). Never recordings, screenshots, keystrokes, window titles, file paths, or task text.";
+
+// The last requests as the engine sent them, minus the public project key.
+// Read when opened, and again on each opening.
+export function RecentUsageEvents({ label }: { label: string }) {
+  const [events, setEvents] = useState<unknown[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  async function load() {
+    const result = await engineTry<{ events: unknown[] } | null>(
+      CMD.GET_RECENT_TELEMETRY_EVENTS,
+      {},
+      null,
+    );
+    setFailed(result === null);
+    setEvents(result?.events ?? null);
+  }
+
+  return (
+    <details
+      className="technical"
+      onToggle={(event) => {
+        if (event.currentTarget.open) void load();
+      }}
+    >
+      <summary>{label}</summary>
+      <div className="technical-body">
+        {failed && <p className="hint">Desktop can't read the events right now.</p>}
+        {events?.length === 0 && <p className="hint">Nothing has been sent yet.</p>}
+        {events && events.length > 0 && (
+          <pre
+            className="mono"
+            aria-label="Recent usage events"
+            tabIndex={0}
+            style={{ maxHeight: "16rem", overflow: "auto", whiteSpace: "pre-wrap" }}
+          >
+            {JSON.stringify(events, null, 2)}
+          </pre>
+        )}
+      </div>
+    </details>
+  );
+}
 
 // `engineUp` re-reads once the local engine starts, so a question or notice
 // isn't lost when the window opens before the engine does.
 export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
-  const [ask, setAsk] = useState(false);
+  const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     void engineTry<PrivacySettings | null>(CMD.GET_PRIVACY_SETTINGS, {}, null).then(
-      (settings) => setAsk(settings?.ask_usage_stats === true),
+      (settings) => setShown(settings?.show_usage_stats_notice === true),
     );
   }, [engineUp]);
 
-  if (!ask) return null;
+  if (!shown) return null;
 
   async function answer(share: boolean) {
     setBusy(true);
@@ -48,9 +91,9 @@ export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
         setError(result.error || "Your choice wasn't saved.");
         return;
       }
-      setAsk(false);
+      setShown(false);
     } catch {
-      setError("Your choice wasn't saved. Nothing is shared until it is.");
+      setError("Your choice wasn't saved. Try again, or change it in Settings.");
     } finally {
       setBusy(false);
     }
@@ -67,12 +110,13 @@ export function UsageStatsPrompt({ engineUp }: { engineUp: boolean }) {
             disabled={busy}
             onClick={() => void answer(true)}
           >
-            Share
+            Got it
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void answer(false)}>
-            No thanks
+            Turn off
           </Button>
         </div>
+        <RecentUsageEvents label="Inspect what's sent" />
         {error && <p className="hint">{error}</p>}
         <ReleaseNotesSignup />
       </Callout>

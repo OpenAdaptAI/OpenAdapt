@@ -1,4 +1,4 @@
-"""Anonymous usage stats, sent only after a person has said yes.
+"""Anonymous usage stats: on by default, with one command to turn them off.
 
 This one file serves every OpenAdapt surface. It uses the standard library
 only, does nothing at import time, and is copied byte for byte into the
@@ -7,14 +7,24 @@ packages that can't import the launcher (``openadapt_capture``,
 ``tests/test_telemetry.py`` fails when a copy differs. Edit
 ``openadapt/telemetry.py`` and copy it over the others.
 
-Consent. Nothing is sent, and no install id is written, until one of these:
+On or off. :func:`telemetry_status` takes the first rule that decides:
 
-* ``[privacy].usage_stats = "share"`` in ``~/.openadapt/config.toml``, which is
-  the answer to OpenAdapt Desktop's first-launch question; or
-* ``OPENADAPT_TELEMETRY_ENABLED=true``, for managed installs.
+1. The computer's ``policy.toml`` (:func:`policy_path`), written by IT, with
+   ``[privacy].usage_stats = "off"``. A policy file that can't be read counts
+   as off.
+2. ``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` or
+   ``OPENADAPT_TELEMETRY_ENABLED=false``: off.
+3. ``OPENADAPT_TELEMETRY=1`` or ``OPENADAPT_TELEMETRY_ENABLED=true``: on.
+4. ``OPENADAPT_WORKSTATION_MODE`` names a managed runner: off.
+5. The nearest ``pyproject.toml`` has ``[tool.openadapt] telemetry = false``.
+6. ``~/.openadapt/config.toml`` has ``[privacy].usage_stats = "off"``, or
+   ``~/.config/openadapt/telemetry.json`` has ``"enabled": false``.
+7. A CI machine, unless ``OPENADAPT_TELEMETRY_IN_CI=1``: off.
+8. Otherwise: on.
 
-``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` and
-``OPENADAPT_TELEMETRY_ENABLED=false`` always win over both.
+``openadapt telemetry off`` and Desktop's Settings write rule 6. The last 20
+requests stay in ``~/.openadapt/telemetry_recent.jsonl`` for
+``openadapt telemetry inspect``.
 
 Contents. :data:`EVENTS` lists every event and the only properties each may
 carry. :data:`PROPERTIES` gives every property a closed type: a member of a
@@ -26,8 +36,9 @@ that member.
 
 Sending. Each event goes to PostHog's capture API on a daemon thread with a
 3-second timeout. Failures are silent. The project key is public and
-write-only: it can't read any data. ``OPENADAPT_POSTHOG_KEY`` and
-``OPENADAPT_POSTHOG_HOST`` point events at another project.
+write-only: it can't read any data. ``OPENADAPT_POSTHOG_PROJECT_API_KEY`` (or
+``OPENADAPT_POSTHOG_KEY``) and ``OPENADAPT_POSTHOG_HOST`` point events at
+another project.
 
 The full list is in docs/design/telemetry-design.md.
 """
@@ -44,13 +55,14 @@ import platform
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
-from functools import lru_cache
+from collections.abc import Callable, Iterator, Mapping
+from functools import lru_cache, wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 #: Public, write-only PostHog project key, the one the website ships.
 POSTHOG_PROJECT_KEY = "phc_935iWKc6O7u6DCp2eFAmK5WmCwv35QXMa6LulTJ3uqh"
@@ -63,6 +75,19 @@ EXIT_FLUSH_S = 1.5
 #: a wrapped function must not start thousands of requests.
 MAX_PENDING = 32
 MAX_PER_EVENT = 200
+#: Requests kept on this computer for ``openadapt telemetry inspect``.
+RECENT_LIMIT = 20
+
+#: Printed once, to a terminal, before the first command reports anything.
+FIRST_RUN_NOTICE = (
+    "OpenAdapt collects anonymous usage counts (command names, OS, Python version, "
+    "exit code) to fix bugs and guide development.\n"
+    "No screenshots, typed text, file paths, window titles, or arguments are ever "
+    "collected.\n"
+    "Inspect payloads: openadapt telemetry inspect | Disable: openadapt telemetry "
+    "off (or DO_NOT_TRACK=1)\n"
+    "Details: https://openadapt.ai/telemetry"
+)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -93,7 +118,7 @@ _COMMAND_NAMES = _words(
     from-demo gate guard handoff health hooks import induce init inspect install
     intake item-approval jit judgment-cases kernel key keygen keys known-ids label
     learn ledger lint list local-seal login mark materialize-approved mcpify medplum
-    mock narration no-outbound notices onboard pf plan policy pool prepare probe
+    mock narration no-outbound notices off on onboard pf plan policy pool prepare probe
     process profile proof propose propose-qualification proxy public pull purge push
     qualify quickstart readiness receipt reconcile record recovery redact-report
     register reject release repair replay report report-break report-run research
@@ -102,7 +127,7 @@ _COMMAND_NAMES = _words(
     sections send serve serve-execute serve-reward service services set-effect
     set-identity set-risk settle setup shadow show shred sign sign-policy
     silent-saves simulate skill stage standard-changes start status stop submit
-    summary support-bundle teach teach-authorization teach-branch test timestamp
+    summary support-bundle teach teach-authorization teach-branch telemetry test timestamp
     timestamp-baseline train triage trust trust-runner tutorial undo uninstall up
     validate-hosted variants verify verify-run version view visualize watch workflow
     wrap wrap-dispatch
@@ -122,7 +147,7 @@ _FLAG_NAMES = _words(
     exclude-already-sampled explain fault-gate force found guard guided headed
     headless held-out help hold host human-yield i-accept-unscrubbed image input
     install-browser interactive interactive-record json key-dir ledger ledger-row
-    linux-allow-physical-input list local-grounding max-samples min-samples model
+    limit linux-allow-physical-input list local-grounding max-samples min-samples model
     more name narration-model no-audio no-auto-repair no-break no-browser
     no-confirm-params no-egress-block no-encrypt no-hold no-input no-ledger-row
     no-open no-receipt no-restart no-revert no-save no-scrub no-teach no-video
@@ -576,58 +601,269 @@ def app_category(app_name: Any) -> str:
     return "other"
 
 
-# --------------------------------------------------------------------- consent
+# ------------------------------------------------------------------- on or off
+
+#: Managed runners that talk only to the addresses their operator pinned.
+_QUIET_WORKSTATION_MODES = frozenset(
+    {"workstation-runner", "workstation_runner", "headless-daemon", "headless_daemon"}
+)
+
+
+class TelemetryStatus(NamedTuple):
+    """Whether usage stats are on, and the rule that decided it."""
+
+    enabled: bool
+    source: str
 
 
 def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip().lower()
 
 
+def policy_path() -> Path:
+    """The computer-wide file an IT team manages. A person can't override it."""
+    override = (os.environ.get("OPENADAPT_POLICY_TOML") or "").strip()
+    if override:
+        return Path(override)
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/OpenAdapt/policy.toml")
+    if sys.platform == "win32":
+        root = os.environ.get("ProgramData") or r"C:\ProgramData"
+        return Path(root) / "OpenAdapt" / "policy.toml"
+    return Path("/etc/openadapt/policy.toml")
+
+
 def config_path() -> Path:
-    """The settings file Desktop writes the usage-stats answer to."""
+    """The person's settings file, shared with Desktop."""
     override = (os.environ.get("OPENADAPT_CONFIG_TOML") or "").strip()
     return Path(override) if override else Path.home() / ".openadapt" / "config.toml"
 
 
-_config_cache: tuple[tuple[str, int, int], str | None] | None = None
+def legacy_config_path() -> Path:
+    """The settings file of the separate ``openadapt-telemetry`` package."""
+    return Path.home() / ".config" / "openadapt" / "telemetry.json"
 
 
-def _stored_choice() -> str | None:
-    """The saved answer, re-read only when the file changes."""
-    global _config_cache
-    path = config_path()
+def _file_state(path: Path) -> str:
+    """Identifies one version of the file, so it is parsed once per change."""
+    stat = path.stat()
+    return f"{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
+_file_cache: dict[str, tuple[str, bool]] = {}
+
+
+def _opts_out(path: Path, says_off: Callable[[str], bool]) -> bool:
+    """Whether the file says off. A missing one doesn't; an unreadable one does."""
     try:
-        stat = path.stat()
+        state = _file_state(path)
+    except FileNotFoundError:
+        return False
     except OSError:
-        return None
-    key = (str(path), stat.st_mtime_ns, stat.st_size)
-    cached = _config_cache
-    if cached is not None and cached[0] == key:
+        return True
+    cached = _file_cache.get(str(path))
+    if cached is not None and cached[0] == state:
         return cached[1]
+    try:
+        off = says_off(path.read_text(encoding="utf-8"))
+    except OSError:
+        return True  # Maybe only for a moment, so it isn't remembered.
+    except (ValueError, RecursionError):
+        off = True
+    _file_cache[str(path)] = (state, off)
+    return off
+
+
+def _is_no(value: Any) -> bool:
+    return str(value).strip().lower() in _FALSY
+
+
+def _toml_says_off(text: str) -> bool:
     import tomllib
 
-    choice = None
+    privacy = tomllib.loads(text).get("privacy", {})
+    return not isinstance(privacy, dict) or _is_no(privacy.get("usage_stats"))
+
+
+def _json_says_off(text: str) -> bool:
+    data = json.loads(text)
+    return not isinstance(data, dict) or _is_no(data.get("enabled"))
+
+
+def _pyproject_says_off(text: str) -> bool:
+    import tomllib
+
+    table: Any = tomllib.loads(text)
+    for name in ("tool", "openadapt"):
+        table = table.get(name, {})
+        if not isinstance(table, dict):
+            return True
+    return _is_no(table.get("telemetry"))
+
+
+def _repository_opts_out() -> bool:
+    folder = Path.cwd()
+    for parent in (folder, *folder.parents):
+        project = parent / "pyproject.toml"
+        if project.is_file():
+            return _opts_out(project, _pyproject_says_off)
+    return False
+
+
+def _environment_status() -> TelemetryStatus | None:
+    """What the environment decides, if anything. Any "no" beats a "yes"."""
+    if _env("DO_NOT_TRACK") in _TRUTHY:
+        return TelemetryStatus(False, "env:DO_NOT_TRACK")
+    names = ("OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED")
+    for answer, words in ((False, _FALSY), (True, _TRUTHY)):
+        for name in names:
+            if _env(name) in words:
+                return TelemetryStatus(answer, f"env:{name}")
+    return None
+
+
+def telemetry_status() -> TelemetryStatus:
+    """``(enabled, source)``. Writes nothing and makes no install id."""
     try:
-        privacy = tomllib.loads(path.read_text(encoding="utf-8")).get("privacy")
-        value = privacy.get("usage_stats") if isinstance(privacy, dict) else None
-        choice = value if value in ("share", "off") else None
-    except (OSError, ValueError):
-        choice = None
-    _config_cache = (key, choice)
-    return choice
+        if _opts_out(policy_path(), _toml_says_off):
+            return TelemetryStatus(False, "mdm_policy")
+        decided = _environment_status()
+        if decided is not None:
+            return decided
+        if _env("OPENADAPT_WORKSTATION_MODE") in _QUIET_WORKSTATION_MODES:
+            return TelemetryStatus(False, "workstation_mode")
+        if _repository_opts_out():
+            return TelemetryStatus(False, "pyproject.toml")
+        if _opts_out(config_path(), _toml_says_off):
+            return TelemetryStatus(False, "config.toml")
+        if _opts_out(legacy_config_path(), _json_says_off):
+            return TelemetryStatus(False, "telemetry.json")
+        if is_ci() and _env("OPENADAPT_TELEMETRY_IN_CI") != "1":
+            return TelemetryStatus(False, "ci")
+        return TelemetryStatus(True, "default")
+    except (OSError, RuntimeError, ValueError):  # No home or working folder.
+        return TelemetryStatus(False, "error")
 
 
 def enabled() -> bool:
-    """True only after a yes, and only when nothing says no."""
+    """Whether usage stats are on right now. Checked again for every event."""
+    return telemetry_status().enabled
+
+
+@contextlib.contextmanager
+def _folder_lock(folder: Path) -> Iterator[None]:
+    """One writer at a time across processes, with openadapt-telemetry's locks.
+
+    A disk that can't lock (some network homes) is written without one.
+    """
+    if sys.platform == "win32":
+        import msvcrt
+
+        flags = os.O_CREAT | os.O_RDWR | os.O_TEMPORARY
+        handle = os.open(folder / "telemetry_recent.lock", flags, 0o600)
+        with os.fdopen(handle, "r+b") as lock:
+            with contextlib.suppress(OSError):
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+
+        handle = os.open(folder, os.O_RDONLY)
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(handle)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Replace a file in one step. A new one is readable by its owner only."""
+    path = path.resolve()  # Keep a link to a settings file a link.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        if _env("DO_NOT_TRACK") in _TRUTHY or _env("OPENADAPT_TELEMETRY") in _FALSY:
-            return False
-        managed = _env("OPENADAPT_TELEMETRY_ENABLED")
-        if managed in _FALSY:
-            return False
-        return managed in _TRUTHY or _stored_choice() == "share"
-    except Exception:
-        return False
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o600
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
+            file.write(text)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+_PRIVACY_TABLE = re.compile(r"\s*\[\s*privacy\s*\]\s*(#.*)?")
+_ANY_TABLE = re.compile(r"\s*\[")
+_USAGE_STATS = re.compile(
+    r"""(\s*usage_stats\s*=\s*)("[^"]*"|'[^']*'|[^\s#]+)(\s*(?:#.*)?)"""
+)
+
+
+def _with_usage_stats(text: str, choice: str) -> str:
+    """``text`` with ``[privacy].usage_stats`` set and every other line kept."""
+    import tomllib
+
+    expected = tomllib.loads(text)
+    privacy = expected.setdefault("privacy", {})
+    if not isinstance(privacy, dict):
+        raise ValueError("[privacy] isn't a table")  # noqa: TRY004
+    privacy["usage_stats"] = choice
+
+    end = "\r\n" if "\r\n" in text else "\n"
+    lines = re.split(r"\r?\n", text)
+    if not lines[-1]:
+        lines.pop()
+    new = f'usage_stats = "{choice}"'
+    table = next((i for i, x in enumerate(lines) if _PRIVACY_TABLE.fullmatch(x)), None)
+    if table is None:
+        lines += [*([""] if lines else []), "[privacy]", new]
+    else:
+        for number in range(table + 1, len(lines)):
+            found = _USAGE_STATS.fullmatch(lines[number])
+            if found:
+                lines[number] = f'{found[1]}"{choice}"{found[3]}'
+                break
+            if _ANY_TABLE.match(lines[number]):
+                lines.insert(table + 1, new)
+                break
+        else:
+            lines.insert(table + 1, new)
+    changed = end.join(lines) + end
+    # An unusual layout must never cost the person another setting.
+    if tomllib.loads(changed) != expected:
+        raise ValueError("the [privacy] table has a layout this can't edit")
+    return changed
+
+
+def set_telemetry_enabled(enabled: bool) -> None:
+    """Save the person's choice, and forget the install id when it is off.
+
+    Raises ``OSError`` or ``ValueError`` when the choice can't be saved. An
+    environment variable or a policy file can still decide otherwise; ask
+    :func:`telemetry_status` afterwards.
+    """
+    path = config_path()
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        text = ""
+    _write_private(path, _with_usage_stats(text, "share" if enabled else "off"))
+    # A file the other package made keeps saying the same thing. A damaged one
+    # already counts as off, and is left for the person to look at.
+    with contextlib.suppress(OSError, ValueError, RecursionError):
+        other = legacy_config_path()
+        if other.exists():
+            settings = json.loads(other.read_text(encoding="utf-8"))
+            if isinstance(settings, dict):
+                settings["enabled"] = bool(enabled)
+                _write_private(other, json.dumps(settings, indent=2) + "\n")
+    if not enabled:
+        _forget_install()
 
 
 # ---------------------------------------------------------------- install facts
@@ -636,11 +872,26 @@ _install_lock = threading.Lock()
 _install_cache: dict[str, tuple[str, float, bool]] = {}
 
 
+def _read_install_id(path: Path) -> str | None:
+    """A stored id, in either form OpenAdapt packages write, or None."""
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except (FileNotFoundError, ValueError):
+        return None
+    if re.fullmatch(r"[0-9a-f]{32}", value):
+        return value
+    if re.fullmatch(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", value):
+        return value if uuid.UUID(value).version == 4 else None
+    return None
+
+
 def _install() -> tuple[str, float, bool]:
     """``(id, created_at, first_run)``. Writes the id on first use.
 
-    ``telemetry_id`` holds only the random id, the format Desktop already
-    uses. Its creation time is kept next to it.
+    ``telemetry_id`` holds only the random id. The ``openadapt-telemetry``
+    package shares the file and writes a hyphenated UUID, so a valid id in
+    either form is kept as it is. ``telemetry_distinct_id`` is that package's
+    earlier name for the file. The creation time is kept next to the id.
     """
     folder = config_path().parent
     with _install_lock:
@@ -650,26 +901,42 @@ def _install() -> tuple[str, float, bool]:
         id_path, created_path = folder / "telemetry_id", folder / "telemetry_created_at"
         value, created, first = uuid.uuid4().hex, time.time(), False
         try:
-            stored = id_path.read_text().strip() if id_path.exists() else ""
-            if re.fullmatch(r"[0-9a-f]{32}", stored):
-                value, created = stored, id_path.stat().st_mtime
-                try:
-                    created = float(created_path.read_text().strip())
-                except (OSError, ValueError):
-                    pass
-            else:
-                folder.mkdir(parents=True, exist_ok=True)
-                for path, text in ((id_path, value), (created_path, f"{created:.0f}")):
-                    path.write_text(text)
-                    try:
-                        path.chmod(0o600)
-                    except OSError:
-                        pass
-                first = True
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with _folder_lock(folder):  # Two commands started together share one.
+                stored = None
+                for path in (id_path, folder / "telemetry_distinct_id"):
+                    stored = _read_install_id(path)
+                    if stored is not None:
+                        value, created = stored, path.stat().st_mtime
+                        break
+                if stored is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        created = float(created_path.read_text().strip())
+                if stored is None or path != id_path:
+                    _write_private(id_path, value)
+                    _write_private(created_path, f"{created:.0f}")
+                    first = stored is None
         except OSError:
             pass  # A read-only home: this process gets an id of its own.
         _install_cache[str(folder)] = (value, created, first)
         return _install_cache[str(folder)]
+
+
+def _forget_install() -> None:
+    """Delete the install id, with the older copy it could come back from."""
+    folder = config_path().parent
+    with _install_lock:
+        _install_cache.pop(str(folder), None)
+        for name in ("telemetry_distinct_id", "telemetry_id", "telemetry_created_at"):
+            (folder / name).unlink(missing_ok=True)
+
+
+def stored_install_id() -> str | None:
+    """The install id if there is one. Never makes one."""
+    try:
+        return _read_install_id(config_path().parent / "telemetry_id")
+    except OSError:
+        return None
 
 
 def install_id() -> str:
@@ -678,7 +945,7 @@ def install_id() -> str:
 
 
 def days_since_install() -> int:
-    """Whole days since the install id was made, which is when sharing began."""
+    """Whole days since the install id was made."""
     created = _install()[1]
     age = time.time() - created if math.isfinite(created) else 0
     return max(0, min(36500, int(age // 86400)))
@@ -735,11 +1002,25 @@ def _os_version() -> str:
     return _version_text(platform.release(), 2)
 
 
+_CI_VARIABLES = (
+    "CI",
+    "CONTINUOUS_INTEGRATION",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "TRAVIS",
+    "CIRCLECI",
+    "BUILDKITE",
+    "AZURE_PIPELINES",
+    "TF_BUILD",
+    "CODEBUILD_BUILD_ID",
+    "TEAMCITY_VERSION",
+    "BITBUCKET_BUILD_NUMBER",
+)
+
+
 def is_ci() -> bool:
-    return any(
-        os.environ.get(name)
-        for name in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL", "BUILDKITE")
-    )
+    return any(os.environ.get(name) for name in _CI_VARIABLES)
 
 
 def is_internal() -> bool:
@@ -770,7 +1051,7 @@ def _install_method(package: str) -> str:
         direct = distribution(package).read_text("direct_url.json")
         if direct and json.loads(direct).get("dir_info", {}).get("editable"):
             return "source"
-    except Exception:
+    except (ImportError, OSError, ValueError, AttributeError):
         return "source"  # No installed distribution: a source checkout.
     if os.path.isdir(os.path.join(sys.prefix, "conda-meta")):
         return "conda"
@@ -790,7 +1071,7 @@ def _app_version(package: str) -> str:
         from importlib.metadata import version
 
         return _version_text(version(package))
-    except Exception:
+    except (ImportError, OSError, ValueError):
         return "unknown"
 
 
@@ -828,7 +1109,9 @@ def context(surface: str, package: str, app_version: str | None = None) -> dict:
 
 
 def endpoint() -> tuple[str, str] | None:
-    key = (os.environ.get("OPENADAPT_POSTHOG_KEY") or "").strip() or POSTHOG_PROJECT_KEY
+    names = ("OPENADAPT_POSTHOG_PROJECT_API_KEY", "OPENADAPT_POSTHOG_KEY")
+    given = ((os.environ.get(name) or "").strip() for name in names)
+    key = next(filter(None, given), POSTHOG_PROJECT_KEY)
     host = (os.environ.get("OPENADAPT_POSTHOG_HOST") or "").strip() or POSTHOG_HOST
     if not key.startswith("phc_") or not host.startswith("https://"):
         return None
@@ -843,7 +1126,7 @@ def _post(url: str, payload: dict[str, Any]) -> None:
         import certifi
 
         tls = ssl.create_default_context(cafile=certifi.where())
-    except Exception:
+    except (ImportError, OSError):
         tls = ssl.create_default_context()
     request = urllib.request.Request(
         url,
@@ -856,6 +1139,80 @@ def _post(url: str, payload: dict[str, Any]) -> None:
     )
     with urllib.request.urlopen(request, timeout=TIMEOUT_S, context=tls):
         pass
+
+
+def _recent_path() -> Path:
+    return config_path().parent / "telemetry_recent.jsonl"
+
+
+def _remember(payload: Mapping[str, Any]) -> None:
+    """Keep a copy of one request for the person to read."""
+    path = _recent_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _folder_lock(path.parent):
+        kept = recent_events(RECENT_LIMIT - 1)
+        lines = [json.dumps(p) for p in (*kept, {**payload, "api_key": "[redacted]"})]
+        _write_private(path, "\n".join(lines) + "\n")
+
+
+def recent_events(limit: int = 10) -> list[dict[str, Any]]:
+    """The last requests from this computer, oldest first, without the key."""
+    try:
+        lines = _recent_path().read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return []
+    found = []
+    for line in lines:
+        with contextlib.suppress(ValueError, RecursionError):
+            payload = json.loads(line)
+            if isinstance(payload, dict):
+                found.append({**payload, "api_key": "[redacted]"})
+    return found[-min(limit, RECENT_LIMIT) :] if limit > 0 else []
+
+
+def deliver(
+    url: str, payload: dict[str, Any], post: Callable[[str, dict[str, Any]], Any]
+) -> None:
+    """Send one request from a sender thread, unless the answer became no."""
+    if not enabled():
+        return
+    with contextlib.suppress(Exception):
+        _remember(payload)
+    with contextlib.suppress(Exception):
+        post(url, payload)
+
+
+def quietly(report: Callable[..., None]) -> Callable[..., None]:
+    """A report that never disturbs the work it reports on."""
+
+    @wraps(report)
+    def run(*args: Any, **kwargs: Any) -> None:
+        with contextlib.suppress(Exception):
+            report(*args, **kwargs)
+
+    return run
+
+
+def maybe_print_first_run_notice(quiet: bool = False) -> None:
+    """Say once, on a terminal, that usage stats are on and how to stop them.
+
+    Call it from an interactive command before anything is sent. Without a
+    terminal it prints nothing and leaves the notice for a later command.
+    """
+    try:
+        if quiet or sys.stderr is None or not sys.stderr.isatty() or not enabled():
+            return
+        marker = config_path().parent / "telemetry_notice_shown"
+        try:
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return
+        except OSError:
+            pass  # A read-only home. Saying it again beats not saying it.
+        print(FIRST_RUN_NOTICE, file=sys.stderr)
+    except (OSError, ValueError):
+        return
 
 
 _pending: set[threading.Thread] = set()
@@ -945,27 +1302,24 @@ class Telemetry:
 
     def capture(self, event: str, properties: Mapping[str, Any] | None = None) -> bool:
         """Queue one event in the background. Returns whether it was queued."""
-        try:
-            if event not in EVENTS or not enabled():
-                return False
-            with _send_lock:
-                if _sent.get(event, 0) >= MAX_PER_EVENT:
-                    return False
-                _sent[event] = _sent.get(event, 0) + 1
-            payload = self.build_payload(event, properties)
-            resolved = endpoint()
-            if payload is None or resolved is None:
-                return False
-            url = f"{resolved[1]}/capture/"
+        with contextlib.suppress(Exception):
+            return self._queue(event, properties)
+        return False
 
-            def send() -> None:
-                with contextlib.suppress(Exception):
-                    _post(url, payload)
-
-            _start(send)
-            return True
-        except Exception:
+    def _queue(self, event: str, properties: Mapping[str, Any] | None) -> bool:
+        if event not in EVENTS or not enabled():
             return False
+        with _send_lock:
+            if _sent.get(event, 0) >= MAX_PER_EVENT:
+                return False
+            _sent[event] = _sent.get(event, 0) + 1
+        payload = self.build_payload(event, properties)
+        resolved = endpoint()
+        if payload is None or resolved is None:
+            return False
+        url = f"{resolved[1]}/capture/"
+        _start(lambda: deliver(url, payload, _post))
+        return True
 
 
 #: Seconds between ``session_heartbeat`` events.

@@ -8,6 +8,8 @@ option's value never is, whatever position it was typed in.
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -65,15 +67,13 @@ def _names(command: click.Command | None, args: Sequence[str]) -> dict[str, Any]
     }
 
 
+@telemetry.quietly
 def resolved(command: click.Command | None, args: Sequence[str]) -> None:
     """Report the command the launcher is about to run."""
     if _current is None:
         return
-    try:
-        _current.names = _names(command, args)
-        client.capture("cli_command_invoked", _current.names)
-    except Exception:
-        pass
+    _current.names = _names(command, args)
+    client.capture("cli_command_invoked", _current.names)
 
 
 def failed(exc: BaseException) -> None:
@@ -91,30 +91,46 @@ def _exit_code(exc: BaseException | None) -> int:
     return code & 0xFF if isinstance(code, int) else 1
 
 
+@telemetry.quietly
 def _finish(run: _Invocation, exc: BaseException | None) -> None:
-    try:
-        code = _exit_code(exc)
-        properties = {
-            **run.names,
-            "exit_code": code,
-            "duration_ms": (time.monotonic() - run.started) * 1000,
-        }
-        if code == 0:
-            client.capture("cli_command_completed", properties)
-        else:
-            properties["error_class"] = run.error or exc
-            client.capture("cli_command_failed", properties)
-    except Exception:
-        pass
+    code = _exit_code(exc)
+    properties = {
+        **run.names,
+        "exit_code": code,
+        "duration_ms": (time.monotonic() - run.started) * 1000,
+    }
+    if code == 0:
+        client.capture("cli_command_completed", properties)
+    else:
+        properties["error_class"] = run.error or exc
+        client.capture("cli_command_failed", properties)
+
+
+def _silent(argv: Sequence[str]) -> bool:
+    """Runs that report nothing: shell completion and ``openadapt telemetry``."""
+    if "_OPENADAPT_COMPLETE" in os.environ:
+        return True
+    return next((a for a in argv if not a.startswith("-")), None) == "telemetry"
+
+
+def _quiet(argv: Sequence[str]) -> bool:
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    return "--json" in options or "--quiet" in options
 
 
 @contextmanager
-def invocation() -> Iterator[None]:
-    """Time one run of the command line and report how it ended."""
+def invocation(args: Sequence[str] | None = None) -> Iterator[None]:
+    """Time one run of the command line and report how it ended.
+
+    ``args`` is what Click was given; without it, the process's own. The
+    first-run notice comes first, before anything is sent.
+    """
     global _current
-    if _current is not None or not client.enabled():
+    argv = [str(arg) for arg in (sys.argv[1:] if args is None else args)]
+    if _current is not None or _silent(argv) or not client.enabled():
         yield
         return
+    telemetry.maybe_print_first_run_notice(quiet=_quiet(argv))
     run = _current = _Invocation()
     try:
         yield

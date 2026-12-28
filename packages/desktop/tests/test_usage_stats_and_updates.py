@@ -1,7 +1,9 @@
-"""Usage stats are sent only after consent; the update check is anonymous."""
+"""Usage stats are on until turned off; the update check is anonymous."""
 
 from __future__ import annotations
 
+import ast
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,7 @@ from typing import Any
 import pytest
 
 from openadapt_desktop import __version__, privacy_settings, telemetry, updates
+from openadapt_desktop import _telemetry_core as core
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.dispatch import EngineDispatcher
 
@@ -20,10 +23,16 @@ def clean_env(monkeypatch, tmp_path: Path) -> Path:
         "OPENADAPT_TELEMETRY",
         "OPENADAPT_TELEMETRY_ENABLED",
         "OPENADAPT_UPDATE_CHECK",
+        "OPENADAPT_WORKSTATION_MODE",
+        "OPENADAPT_TELEMETRY_IN_CI",
+        "OPENADAPT_POSTHOG_PROJECT_API_KEY",
         "OPENADAPT_POSTHOG_KEY",
         "OPENADAPT_POSTHOG_HOST",
+        *core._CI_VARIABLES,
     ):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(tmp_path / "policy.toml"))
+    monkeypatch.setattr(core, "legacy_config_path", lambda: tmp_path / "telemetry.json")
     config = tmp_path / "config.toml"
     monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(config))
     return config
@@ -38,31 +47,104 @@ def sent(monkeypatch) -> list[tuple[str, dict[str, Any]]]:
     return calls
 
 
-# ------------------------------------------------------------ consent
+# ------------------------------------------------------------ on or off
 
 
-def test_nothing_is_sent_before_consent(clean_env, sent) -> None:
-    assert privacy_settings.should_ask_about_usage_stats() is True
-    assert telemetry.telemetry_enabled() is False
-    assert telemetry.capture("app_opened", {"surface": "engine"}) is False
-    assert sent == []
-    assert not (clean_env.parent / "telemetry_id").exists()
+def test_usage_stats_are_on_with_a_notice_until_answered(clean_env, sent) -> None:
+    status = privacy_settings.status()
+    assert status["usage_stats"] is None
+    assert status["usage_stats_enabled"] is True
+    assert status["show_usage_stats_notice"] is True
+    assert status["usage_stats_managed_by"] is None
+    assert telemetry.capture("app_opened", {"surface": "engine"}) is True
+    assert len(sent) == 1
 
 
-def test_declining_sends_nothing_and_stops_asking(clean_env, sent) -> None:
+def test_turning_off_sends_nothing_and_deletes_the_install_id(clean_env, sent) -> None:
+    other = clean_env.parent / "telemetry.json"
+    other.write_text('{"enabled": true, "sample_rate": 0.5}')
+    telemetry.capture("app_opened")
+    first = sent[0][1]["distinct_id"]
+    assert (clean_env.parent / "telemetry_id").read_text() == first
+
     privacy_settings.set_usage_stats(False)
-    assert privacy_settings.should_ask_about_usage_stats() is False
+    assert not (clean_env.parent / "telemetry_id").exists()
+    assert core.json.loads(other.read_text()) == {"enabled": False, "sample_rate": 0.5}
+    assert privacy_settings.show_usage_stats_notice() is False
+    assert privacy_settings.usage_stats_managed_by() is None
+    assert telemetry.capture("app_opened") is False
+    assert len(sent) == 1
+
+    privacy_settings.set_usage_stats(True)
+    telemetry.capture("app_opened")
+    assert sent[1][1]["distinct_id"] != first
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "rule"),
+    [
+        ("DO_NOT_TRACK", "1", "env:DO_NOT_TRACK"),
+        ("OPENADAPT_TELEMETRY", "0", "env:OPENADAPT_TELEMETRY"),
+        ("OPENADAPT_WORKSTATION_MODE", "workstation-runner", "workstation_mode"),
+        ("GITHUB_ACTIONS", "true", "ci"),
+        (None, None, "mdm_policy"),
+    ],
+)
+def test_a_rule_settings_cannot_change_is_named(
+    clean_env, sent, monkeypatch, name, value, rule
+) -> None:
+    privacy_settings.set_usage_stats(True)
+    if name is None:
+        policy = clean_env.parent / "policy.toml"
+        policy.write_text('[privacy]\nusage_stats = "off"\nlocked = true\n')
+    else:
+        monkeypatch.setenv(name, value)
+    status = privacy_settings.status()
+    assert status["usage_stats_managed_by"] == rule
+    assert status["usage_stats_enabled"] is False
+    assert status["show_usage_stats_notice"] is False
     assert telemetry.capture("app_opened") is False
     assert sent == []
 
 
-def test_consent_is_persisted_in_the_config_file(clean_env, sent) -> None:
+def test_a_managed_yes_shows_no_notice(clean_env, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
+    status = privacy_settings.status()
+    assert status["usage_stats_enabled"] is True
+    assert status["show_usage_stats_notice"] is False
+    assert status["usage_stats_managed_by"] == "env:OPENADAPT_TELEMETRY"
+
+
+def test_runner_builds_can_ship_the_telemetry_modules_alone() -> None:
+    """They import the standard library and each other, never the recorder."""
+    package = Path(telemetry.__file__).parent
+    for name in ("_telemetry_core", "telemetry", "telemetry_hooks"):
+        tree = ast.parse((package / f"{name}.py").read_text(encoding="utf-8"))
+        found = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                found |= {alias.name for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module == "openadapt_desktop":
+                found |= {f"openadapt_desktop.{alias.name}" for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                found.add(node.module)
+        ours = {
+            *("openadapt_desktop.__version__", "openadapt_desktop.privacy_settings"),
+            *("openadapt_desktop._telemetry_core", "openadapt_desktop.telemetry"),
+        }
+        # certifi is optional: without it, Python's own certificates are used.
+        rest = found - ours - {"certifi"}
+        assert {module.partition(".")[0] for module in rest} <= sys.stdlib_module_names, name
+
+
+def test_the_answer_is_kept_in_the_config_file(clean_env, sent) -> None:
     clean_env.write_text('[hosted]\nhost = "https://app.openadapt.ai"\n')
     privacy_settings.set_usage_stats(True)
     data = tomllib.loads(clean_env.read_text())
     assert data["privacy"]["usage_stats"] == "share"
     assert data["hosted"]["host"] == "https://app.openadapt.ai"
-    assert privacy_settings.usage_stats_choice() == "share"
+    assert privacy_settings.stored_usage_stats() == "share"
+    assert privacy_settings.show_usage_stats_notice() is False
     assert telemetry.capture("app_opened", {"surface": "engine"}) is True
     assert len(sent) == 1
 
@@ -75,12 +157,12 @@ def test_consent_is_persisted_in_the_config_file(clean_env, sent) -> None:
         ("OPENADAPT_TELEMETRY", "0"),
     ],
 )
-def test_environment_opt_out_wins_and_suppresses_the_question(
+def test_environment_opt_out_wins_and_suppresses_the_notice(
     clean_env, sent, monkeypatch, var, value
 ) -> None:
     privacy_settings.set_usage_stats(True)
     monkeypatch.setenv(var, value)
-    assert privacy_settings.should_ask_about_usage_stats() is False
+    assert privacy_settings.show_usage_stats_notice() is False
     assert privacy_settings.status()["usage_stats_managed_by_env"] is True
     assert telemetry.capture("app_opened") is False
     assert sent == []
@@ -300,7 +382,8 @@ def test_update_request_carries_no_identifiers(clean_env, monkeypatch, sent) -> 
     assert "Authorization" not in blob
 
 
-def test_update_check_event_needs_consent(clean_env, sent) -> None:
+def test_update_check_event_follows_usage_stats(clean_env, sent) -> None:
+    privacy_settings.set_usage_stats(False)
     fetch = lambda: [_release("openadapt-desktop-v0.26.0")]  # noqa: E731
     updates.check_now("0.25.0", fetch=fetch, now=1.0)
     assert sent == []
@@ -319,13 +402,21 @@ def test_update_check_event_needs_consent(clean_env, sent) -> None:
 def test_engine_commands_round_trip(clean_env, sent, tmp_path: Path) -> None:
     disp = EngineDispatcher(EngineConfig(data_dir=tmp_path / "data"))
     first = disp.dispatch("get_privacy_settings", {})
-    assert first["ask_usage_stats"] is True and first["usage_stats"] is None
+    assert first["show_usage_stats_notice"] is True and first["usage_stats"] is None
+    telemetry.capture("app_opened", {"surface": "engine"})  # what the launch sends
     assert disp.dispatch("set_usage_stats", {"share": "yes"})["ok"] is False
 
     answered = disp.dispatch("set_usage_stats", {"share": True})
-    assert answered["ok"] is True and answered["ask_usage_stats"] is False
-    # The launch event skipped before consent is counted once, on consent.
+    assert answered["ok"] is True and answered["show_usage_stats_notice"] is False
+    # "Got it" doesn't count the launch a second time.
     assert [payload["event"] for _url, payload in sent] == ["app_opened"]
+    recent = disp.dispatch("get_recent_telemetry_events", {})["events"]
+    assert recent == [{**sent[0][1], "api_key": "[redacted]"}]
+
+    # A launch skipped while usage stats were off is counted when they go on.
+    disp.dispatch("set_usage_stats", {"share": False})
+    disp.dispatch("set_usage_stats", {"share": True})
+    assert [payload["event"] for _url, payload in sent] == ["app_opened"] * 2
 
     off = disp.dispatch("set_update_check", {"enabled": False})
     assert off["ok"] is True and off["update_check"] is False
@@ -341,7 +432,8 @@ def test_privacy_commands_stay_off_the_local_socket() -> None:
         | socket_server._LOCAL_AGENT_COMMANDS
         | socket_server._SETUP_AGENT_COMMANDS
     )
-    assert not exposed & {"set_usage_stats", "set_update_check"}
+    window_only = {"set_usage_stats", "set_update_check", "get_recent_telemetry_events"}
+    assert not exposed & window_only
 
 
 def test_openadapt_telemetry_zero_overrides_saved_share(clean_env, sent, monkeypatch) -> None:

@@ -123,6 +123,9 @@ class _Usage:
     def share(self) -> None:
         self.config.write_text('[privacy]\nusage_stats = "share"\n')
 
+    def refuse(self) -> None:
+        self.config.write_text('[privacy]\nusage_stats = "off"\n')
+
     def names(self) -> list[str]:
         return [payload["event"] for payload in self.sent]
 
@@ -142,17 +145,30 @@ def real_start():
 
 @pytest.fixture
 def usage(monkeypatch, tmp_path_factory, real_start):
-    """Usage stats with no answer saved yet, collected instead of sent."""
+    """Usage stats with no answer saved yet, collected instead of sent.
+
+    Nothing on the computer running the tests decides: not its environment
+    (CI turns usage stats off), its policy file or its saved answers.
+    """
     from openadapt import telemetry
 
     for name in (
         "DO_NOT_TRACK",
         "OPENADAPT_TELEMETRY",
         "OPENADAPT_TELEMETRY_ENABLED",
+        "OPENADAPT_TELEMETRY_IN_CI",
+        "OPENADAPT_WORKSTATION_MODE",
+        "OPENADAPT_POSTHOG_PROJECT_API_KEY",
         "OPENADAPT_POSTHOG_KEY",
         "OPENADAPT_POSTHOG_HOST",
+        *telemetry._CI_VARIABLES,
     ):
         monkeypatch.delenv(name, raising=False)
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(home / "policy.toml"))
+    monkeypatch.setattr(
+        telemetry, "legacy_config_path", lambda: home / "telemetry.json"
+    )
     found = _Usage(tmp_path_factory.mktemp("usage") / "config.toml")
     monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(found.config))
     monkeypatch.setattr(telemetry, "_post", lambda _url, body: found.sent.append(body))

@@ -41,6 +41,7 @@ import click
 
 from openadapt import _cli_telemetry
 from openadapt._wrap_telemetry import seal_check
+from openadapt.telemetry_commands import telemetry
 from openadapt.version import __version__
 
 
@@ -55,8 +56,8 @@ class _FlowFirstGroup(click.Group):
     """Present task names while retaining every original Click command."""
 
     def main(self, *args, **kwargs):
-        # Usage stats: nothing is sent unless the person chose to share.
-        with _cli_telemetry.invocation():
+        # Usage stats: on unless turned off (`openadapt telemetry off`).
+        with _cli_telemetry.invocation(args[0] if args else kwargs.get("args")):
             return super().main(*args, **kwargs)
 
     def list_commands(self, ctx):
@@ -5335,6 +5336,9 @@ def doctor(backend: str | None, install_browser: bool, recording: bool):
             "[MISSING], or use a host that supports each [UNSUPPORTED] surface, "
             "and then run this command again."
         )
+
+
+main.add_command(telemetry)
 
 
 if __name__ == "__main__":

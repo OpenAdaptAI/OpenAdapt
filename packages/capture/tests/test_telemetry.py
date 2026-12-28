@@ -1,4 +1,4 @@
-"""A recording is reported as counts and ranges, after consent only."""
+"""A recording is reported as counts and ranges, unless a person opts out."""
 
 from __future__ import annotations
 
@@ -19,8 +19,15 @@ PATIENT = "Jane Roe"
 
 @pytest.fixture
 def usage(monkeypatch, tmp_path_factory):
-    for name in ("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"):
+    for name in (
+        *("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"),
+        *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_TELEMETRY_IN_CI"),
+        *core._CI_VARIABLES,
+    ):
         monkeypatch.delenv(name, raising=False)
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(home / "policy.toml"))
+    monkeypatch.setattr(core, "legacy_config_path", lambda: home / "telemetry.json")
     config = tmp_path_factory.mktemp("usage") / "config.toml"
     monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(config))
     sent: list[dict] = []
@@ -149,16 +156,23 @@ def test_the_start_event_carries_the_category_not_the_window(usage) -> None:
     assert "Jane" not in json.dumps(usage.sent) and "Excel" not in json.dumps(usage.sent)
 
 
-@pytest.mark.parametrize("answer", ["none", "off", "dnt"])
-def test_nothing_is_read_or_sent_without_consent(usage, tmp_path, monkeypatch, answer) -> None:
+def test_a_recording_is_reported_without_an_answer(usage, tmp_path) -> None:
+    telemetry.recording_finished(_finished(_capture(tmp_path / "jane-roe-chart")))
+    assert [payload["event"] for payload in usage.sent] == ["recording_stopped"]
+
+
+@pytest.mark.parametrize("answer", ["off", "dnt", "runner"])
+def test_nothing_is_read_or_sent_after_an_opt_out(usage, tmp_path, monkeypatch, answer) -> None:
     if answer == "off":
         usage.config.write_text('[privacy]\nusage_stats = "off"\n')
     elif answer == "dnt":
         usage.share()
         monkeypatch.setenv("DO_NOT_TRACK", "1")
+    else:
+        monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "workstation-runner")
 
     def unread(*_args):
-        raise AssertionError("the capture was read without consent")
+        raise AssertionError("the capture was read after an opt-out")
 
     monkeypatch.setattr(telemetry, "_facts", unread)
     telemetry.recording_started(SimpleNamespace())

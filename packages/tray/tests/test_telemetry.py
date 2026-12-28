@@ -1,4 +1,4 @@
-"""The tray reports fixed words, after consent only."""
+"""The tray reports fixed words, and nothing once a person turns it off."""
 
 from __future__ import annotations
 
@@ -16,8 +16,15 @@ from openadapt_tray.state import AppState, TrayState
 
 @pytest.fixture
 def usage(monkeypatch, tmp_path_factory):
-    for name in ("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"):
+    for name in (
+        *("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"),
+        *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_TELEMETRY_IN_CI"),
+        *core._CI_VARIABLES,
+    ):
         monkeypatch.delenv(name, raising=False)
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(home / "policy.toml"))
+    monkeypatch.setattr(core, "legacy_config_path", lambda: home / "telemetry.json")
     config = tmp_path_factory.mktemp("usage") / "config.toml"
     monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(config))
     sent: list[dict] = []
@@ -28,6 +35,7 @@ def usage(monkeypatch, tmp_path_factory):
         sent=sent,
         names=lambda: [payload["event"] for payload in sent],
         share=lambda: config.write_text('[privacy]\nusage_stats = "share"\n'),
+        refuse=lambda: config.write_text('[privacy]\nusage_stats = "off"\n'),
     )
 
 
@@ -76,11 +84,17 @@ def test_a_failure_reports_a_code_not_the_message(usage, app) -> None:
 
 def test_a_cancelled_start_is_not_a_stopped_recording(usage, app) -> None:
     usage.share()
-    _states(app, AppState(state=TrayState.RECORDING_STARTING), AppState(state=TrayState.IDLE))
+    _states(
+        app,
+        AppState(state=TrayState.RECORDING_STARTING),
+        AppState(state=TrayState.IDLE),
+    )
     assert usage.sent == []
 
 
-def test_opening_the_dashboard_sends_a_name_not_the_address(usage, app, monkeypatch) -> None:
+def test_opening_the_dashboard_sends_a_name_not_the_address(
+    usage, app, monkeypatch
+) -> None:
     usage.share()
     app.config.hosted_url = "https://clinic.example"
     monkeypatch.setattr(app, "_open_browser", lambda *_args, **_kwargs: True)
@@ -90,7 +104,13 @@ def test_opening_the_dashboard_sends_a_name_not_the_address(usage, app, monkeypa
     assert "clinic" not in json.dumps(usage.sent)
 
 
-def test_nothing_is_sent_without_consent(usage, app, monkeypatch) -> None:
+def test_usage_stats_are_on_without_an_answer(usage, app) -> None:
+    _states(app, AppState(state=TrayState.RECORDING))
+    assert usage.names() == ["recording_started"]
+
+
+def test_nothing_is_sent_after_an_opt_out(usage, app, monkeypatch) -> None:
+    usage.refuse()
     _states(app, AppState(state=TrayState.RECORDING), AppState(state=TrayState.IDLE))
     usage.share()
     monkeypatch.setenv("DO_NOT_TRACK", "1")

@@ -1323,11 +1323,16 @@ export interface StopAnswer {
   results?: { card_id: string; ok: boolean; error?: string | null }[];
 }
 
-/** Usage-stats consent and the update-check switch (privacy_settings.py). */
+/** Usage stats and the update-check switch (privacy_settings.py). */
 export interface PrivacySettings {
+  /** The saved answer; null until the person gives one. */
   usage_stats: "share" | "off" | null;
-  /** True only before the person has answered and nothing in the env decides. */
-  ask_usage_stats: boolean;
+  /** Whether usage stats are on right now, whatever decided it. */
+  usage_stats_enabled: boolean;
+  /** True until the person answers, while usage stats are on by default. */
+  show_usage_stats_notice: boolean;
+  /** The rule Settings can't change ("mdm_policy", "env:DO_NOT_TRACK", ...), or null. */
+  usage_stats_managed_by: string | null;
   usage_stats_managed_by_env: boolean;
   update_check: boolean;
   update_check_managed_by_env: boolean;

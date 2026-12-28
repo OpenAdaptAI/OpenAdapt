@@ -124,10 +124,12 @@ export const CMD = {
   // config / settings (lane, hosted host)
   GET_CONFIG: "get_config",
   SET_CONFIG: "set_config",
-  // Usage-stats consent and the update check (openadapt_desktop/privacy_settings.py).
-  // Nothing is sent before SET_USAGE_STATS {share: true}.
+  // Usage stats and the update check (openadapt_desktop/privacy_settings.py).
+  // Usage stats are on until SET_USAGE_STATS {share: false}, or a rule on this
+  // computer, turns them off.
   GET_PRIVACY_SETTINGS: "get_privacy_settings",
   SET_USAGE_STATS: "set_usage_stats",
+  GET_RECENT_TELEMETRY_EVENTS: "get_recent_telemetry_events",
   SUBSCRIBE_RELEASE_NOTES: "subscribe_release_notes",
   SET_UPDATE_CHECK: "set_update_check",
   // Which of its own screens the window showed, by fixed name. The engine

@@ -1,6 +1,6 @@
 // Usage stats the window can report: which screen, which setup step, and the
 // update link. Names only. A route's id, target and task never go in, and the
-// engine sends nothing unless the person chose Share.
+// engine sends nothing while usage stats are off.
 import { CMD, engineTry } from "./engine";
 
 export type WindowEvent =

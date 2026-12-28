@@ -387,9 +387,10 @@ class EngineDispatcher:
             # config / settings
             "get_config": self.get_config,
             "set_config": self.set_config,
-            # usage stats consent and the update check (window wire only)
+            # usage stats and the update check (window wire only)
             "get_privacy_settings": self.get_privacy_settings,
             "set_usage_stats": self.set_usage_stats,
+            "get_recent_telemetry_events": self.get_recent_telemetry_events,
             "set_update_check": self.set_update_check,
             "get_update_status": self.get_update_status,
             "subscribe_release_notes": self.subscribe_release_notes,
@@ -6066,27 +6067,22 @@ class EngineDispatcher:
     # ------------------------------------------- usage stats and updates
 
     def get_privacy_settings(self, **params: Any) -> dict:
-        """Usage-stats consent and the update-check switch (privacy_settings.py)."""
+        """Usage stats and the update-check switch (privacy_settings.py)."""
         from openadapt_desktop import privacy_settings
 
         return privacy_settings.status()
 
     def set_usage_stats(self, **params: Any) -> dict:
-        """Save the person's usage-stats answer. Nothing is sent before ``share``."""
-        from openadapt_desktop import privacy_settings, telemetry
+        """Save the person's usage-stats answer."""
+        from openadapt_desktop import telemetry
 
-        share = params.get("share")
-        if not isinstance(share, bool):
-            return {"ok": False, "error": "share must be true or false"}
-        was_enabled = telemetry.telemetry_enabled()
-        try:
-            privacy_settings.set_usage_stats(share)
-        except Exception as exc:
-            return {"ok": False, "error": f"The choice was not saved: {exc}"}
-        if share and not was_enabled:
-            # The launch event was skipped before consent; count this session.
-            telemetry.capture("app_opened", {"surface": "consent"})
-        return {"ok": True, **privacy_settings.status()}
+        return telemetry.set_sharing(params.get("share"))
+
+    def get_recent_telemetry_events(self, **params: Any) -> dict:
+        """The last usage-stats requests from this computer, as sent."""
+        from openadapt_desktop import _telemetry_core as core
+
+        return {"events": core.recent_events(limit=10)}
 
     def subscribe_release_notes(self, **params: Any) -> dict:
         """Send the optional release-notes signup (release_notes_signup.py).

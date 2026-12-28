@@ -173,7 +173,8 @@ def test_the_framework_is_a_known_library_or_other() -> None:
     assert _wrap_telemetry.framework(private) == "other"
 
 
-def test_nothing_is_sent_or_changed_without_consent(usage, monkeypatch) -> None:
+def test_nothing_is_sent_or_changed_after_an_opt_out(usage, monkeypatch) -> None:
+    usage.refuse()
     save = _wrapped(lambda result: True)
     assert save(PATIENT, MRN, note="penicillin")["mrn"] == MRN
     usage.share()

@@ -121,7 +121,8 @@ def test_values_after_an_option_and_a_double_dash_are_ignored(usage) -> None:
     }
 
 
-def test_nothing_is_sent_without_consent(usage, probe, monkeypatch) -> None:
+def test_nothing_is_sent_after_an_opt_out(usage, probe, monkeypatch) -> None:
+    usage.refuse()
     assert _run("doctor", SECRET).exit_code == 0
     usage.share()
     monkeypatch.setenv("DO_NOT_TRACK", "1")
@@ -140,8 +141,125 @@ def test_a_broken_sender_never_changes_the_command(usage, probe, monkeypatch) ->
 
 
 def test_output_is_the_same_with_and_without_sharing(usage) -> None:
+    usage.refuse()
     before = _run("version")
     usage.share()
     after = _run("version")
     assert (before.output, before.exit_code) == (after.output, after.exit_code)
     assert "openadapt.telemetry" in sys.modules
+
+
+# ------------------------------------------------------------ the first-run notice
+
+
+@pytest.fixture
+def shown(monkeypatch):
+    """The ``quiet`` value of every call for the notice."""
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        telemetry,
+        "maybe_print_first_run_notice",
+        lambda quiet=False: seen.append(quiet),
+    )
+    return seen
+
+
+def test_the_notice_comes_before_the_first_event(usage, probe, monkeypatch) -> None:
+    sent_by_then = []
+    monkeypatch.setattr(
+        telemetry,
+        "maybe_print_first_run_notice",
+        lambda quiet=False: sent_by_then.append((quiet, len(usage.sent))),
+    )
+    _run("doctor")
+    assert sent_by_then == [(False, 0)]
+    assert usage.names()[0] == "cli_command_invoked"
+
+
+@pytest.mark.parametrize("option", ["--json", "--quiet"])
+def test_a_quiet_command_shows_no_notice(usage, probe, shown, option) -> None:
+    _run("doctor", option)
+    assert shown == [True]
+
+
+def test_shell_completion_reports_nothing(usage, shown, monkeypatch) -> None:
+    monkeypatch.setenv("_OPENADAPT_COMPLETE", "zsh_complete")
+    with _cli_telemetry.invocation([]):
+        assert _cli_telemetry._current is None
+    assert (shown, usage.sent) == ([], [])
+
+
+# ------------------------------------------------------------ openadapt telemetry
+
+
+def _written(usage) -> set[str]:
+    return {path.name for path in usage.config.parent.iterdir()}
+
+
+def test_off_as_the_first_command_sends_and_keeps_nothing(usage, shown) -> None:
+    result = _run("telemetry", "off")
+    assert result.exit_code == 0, result.output
+    assert (shown, usage.sent) == ([], [])
+    assert _written(usage) == {"config.toml"}
+    assert telemetry.telemetry_status() == (False, "config.toml")
+
+
+def test_status_names_the_rule_and_makes_no_id(usage, monkeypatch) -> None:
+    result = _run("telemetry", "status")
+    assert "Usage stats: on" in result.output
+    assert "default" in result.output
+    assert "Install ID:  none" in result.output
+    assert str(usage.config) in result.output
+    assert "https://us.i.posthog.com/capture/" in result.output
+    assert _written(usage) == set()
+
+    made = telemetry.install_id()
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
+    result = _run("telemetry", "status")
+    assert "Usage stats: off" in result.output
+    assert "env:DO_NOT_TRACK" in result.output
+    assert made in result.output
+
+
+def test_off_then_on(usage) -> None:
+    telemetry.install_id()
+    assert _run("telemetry", "off").exit_code == 0
+    assert "telemetry_id" not in _written(usage)
+    result = _run("telemetry", "on")
+    assert "Usage stats are on." in result.output
+    assert 'usage_stats = "share"' in usage.config.read_text()
+
+
+def test_on_says_what_still_turns_it_off(usage, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", "headless-daemon")
+    result = _run("telemetry", "on")
+    assert result.exit_code == 0
+    assert "Usage stats are on." not in result.output
+    assert "OPENADAPT_WORKSTATION_MODE" in result.stderr
+
+
+def test_off_says_so_when_a_variable_keeps_it_on(usage, monkeypatch) -> None:
+    monkeypatch.setenv("OPENADAPT_TELEMETRY", "1")
+    result = _run("telemetry", "off")
+    assert result.exit_code == 1
+    assert "still on because of the environment variable OPENADAPT_TELEMETRY" in (
+        result.output
+    )
+
+
+def test_a_choice_that_cannot_be_saved_is_an_error(usage) -> None:
+    usage.config.write_text("not toml [")
+    result = _run("telemetry", "off")
+    assert result.exit_code == 1
+    assert "DO_NOT_TRACK=1" in result.output
+
+
+def test_inspect_shows_what_was_sent(usage, probe) -> None:
+    assert "No usage stats have been sent" in _run("telemetry", "inspect").output
+    _run("doctor", SECRET)
+    expected = [{**payload, "api_key": "[redacted]"} for payload in usage.sent]
+    assert json.loads(_run("telemetry", "inspect", "--json").output) == expected
+    last = _run("telemetry", "inspect", "--limit", "1").stdout
+    assert json.loads(last) == expected[-1]
+    assert telemetry.POSTHOG_PROJECT_KEY not in last
+    assert len(usage.sent) == 2, "inspecting reports nothing"

@@ -1260,7 +1260,7 @@ This application captures EVERYTHING on the user's screen, including:
 - Cloud upload is opt-in and clearly labeled.
 - All processing (recording, scrubbing, compression) happens locally.
 - The app never phones home without user knowledge (update checks can be disabled).
-- No telemetry or analytics without opt-in.
+- Anonymous usage stats are on by default, with a first-launch notice, one-click opt-out, and a policy file for IT. They never carry captured data.
 
 ### 13.3 Encryption at Rest
 

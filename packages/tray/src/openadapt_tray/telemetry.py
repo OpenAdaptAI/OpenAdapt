@@ -1,6 +1,7 @@
-"""Usage stats for the tray. Off until a person chooses to share.
+"""Usage stats for the tray. On unless a person turns them off.
 
-The tray reads the answer OpenAdapt Desktop saved. Events carry fixed words
+The tray follows the answer saved by OpenAdapt Desktop or
+``openadapt telemetry off``. Events carry fixed words
 only: never a capture's name, an error's text, an address or a path. The rules
 and the sender are in :mod:`openadapt_tray._telemetry_core`.
 
