@@ -98,7 +98,7 @@ def _default_call_active_fn() -> CallActiveFn:
     """Return a callable that reports whether a host microphone/call is active."""
     if sys.platform == "win32":
         try:
-            mod = importlib.import_module("openadapt_flow.runtime.human_yield")
+            mod = importlib.import_module(".".join(("openadapt_flow", "runtime", "human_yield")))
             monitor = mod.Win32AudioCaptureMonitor()
             return monitor.is_call_active
         except (ImportError, AttributeError):
