@@ -23,6 +23,7 @@ import type {
   TaskInputs,
   Workflow,
 } from "../lib/types";
+import { AutoSelectWorkflowPanel } from "../ui/AutoSelectWorkflowPanel";
 import { ExecutionTargetForm, TARGETS } from "../ui/ExecutionTargetForm";
 import { Button, Callout, Field, SegControl } from "../ui/primitives";
 import {
@@ -70,15 +71,18 @@ export function RunIt({
   onNeedsYou,
   onResults,
   onRunningChange,
+  onSwitchWorkflow,
 }: {
   workflowId: string;
   onCheck: (workflowId: string) => void;
   onNeedsYou: () => void;
   onResults: () => void;
   onRunningChange?: (running: boolean) => void;
+  onSwitchWorkflow?: (workflowId: string) => void;
 }) {
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
+  const [allWorkflows, setAllWorkflows] = useState<Workflow[]>([]);
   const [inputs, setInputs] = useState<QualificationParameter[] | null>(null);
   // Values Check it said are the same on every item. The engine fills them
   // in; Run it doesn't ask for them.
@@ -90,6 +94,11 @@ export function RunIt({
   const [pasted, setPasted] = useState("");
   const [fileName, setFileName] = useState("");
   const [single, setSingle] = useState<Record<string, string>>({});
+  const pendingAutoFill = useRef<{
+    workflowId: string;
+    params: Record<string, string>;
+  } | null>(null);
+  const [autoSelectNotice, setAutoSelectNotice] = useState("");
   const [states, setStates] = useState<ItemState[]>([]);
   const [running, setRunning] = useState(false);
   const [finished, setFinished] = useState(false);
@@ -115,7 +124,9 @@ export function RunIt({
         ),
       ]);
       setMode(approval && approval.ok ? approval : null);
-      setWorkflow((Array.isArray(list) ? list : []).find((item) => item.id === workflowId) ?? null);
+      const wfList = Array.isArray(list) ? list : [];
+      setAllWorkflows(wfList);
+      setWorkflow(wfList.find((item) => item.id === workflowId) ?? null);
       if (!details.ok) {
         setLoadError(details.error || "Desktop couldn't read this workflow's inputs.");
         setInputs([]);
@@ -125,6 +136,14 @@ export function RunIt({
       setFixed(same);
       setInputs((details.inputs ?? []).filter((item) => !item.secret && !(item.name in same)));
       setTarget(details.target ?? { backend: "web" });
+      if (
+        pendingAutoFill.current &&
+        pendingAutoFill.current.workflowId === workflowId
+      ) {
+        setSource("one");
+        setSingle(pendingAutoFill.current.params);
+        pendingAutoFill.current = null;
+      }
     })();
   }, [workflowId]);
 
@@ -355,6 +374,37 @@ export function RunIt({
       )}
 
       <section className="run-panel" aria-labelledby={`${idPrefix}-items`}>
+        <AutoSelectWorkflowPanel
+          workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
+          currentWorkflowId={workflowId}
+          title="Find a workflow for a ticket"
+          onSelect={(matchedId, extracted) => {
+            setAutoSelectNotice("");
+            if (matchedId !== workflowId) {
+              if (onSwitchWorkflow) {
+                pendingAutoFill.current = {
+                  workflowId: matchedId,
+                  params: extracted,
+                };
+                onSwitchWorkflow(matchedId);
+              } else {
+                setAutoSelectNotice(
+                  `This request matched another workflow (${matchedId}). Open that workflow from Tasks before running.`,
+                );
+              }
+              return;
+            }
+            if (Object.keys(extracted).length > 0) {
+              setSource("one");
+              setSingle((prev) => ({ ...prev, ...extracted }));
+            }
+          }}
+        />
+        {autoSelectNotice && (
+          <Callout tone="warn" title="Switch workflow before running">
+            {autoSelectNotice}
+          </Callout>
+        )}
         <div className="run-panel-head">
           <h2 id={`${idPrefix}-items`}>Items</h2>
           <SegControl options={sources} value={source} onChange={setSource} />

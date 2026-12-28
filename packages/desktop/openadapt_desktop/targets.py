@@ -39,16 +39,20 @@ _TARGET_FIELDS = {
     "rdp_readiness_text",
     "rdp_preset",
     "session_id",
+    "human_yield",
+    "pause_on_call",
 }
 
 _FIELDS_BY_BACKEND: dict[str, set[str]] = {
     "web": {"url", "browser_cdp_endpoint", "browser_page_url"},
-    "windows": {"agent_url"},
-    "macos": {"macos_app", "macos_window_title"},
+    "windows": {"agent_url", "human_yield", "pause_on_call"},
+    "macos": {"macos_app", "macos_window_title", "human_yield", "pause_on_call"},
     "linux": {
         "linux_app",
         "linux_window_title",
         "linux_allow_physical_input",
+        "human_yield",
+        "pause_on_call",
     },
     "rdp": {
         "rdp_host",
@@ -57,6 +61,8 @@ _FIELDS_BY_BACKEND: dict[str, set[str]] = {
         "rdp_readiness_text",
         "rdp_preset",
         "session_id",
+        "human_yield",
+        "pause_on_call",
     },
     "citrix": {
         "rdp_window",
@@ -64,6 +70,8 @@ _FIELDS_BY_BACKEND: dict[str, set[str]] = {
         "rdp_readiness_text",
         "rdp_preset",
         "session_id",
+        "human_yield",
+        "pause_on_call",
     },
 }
 
@@ -93,6 +101,8 @@ class ExecutionTarget(BaseModel):
     rdp_readiness_text: str | None = None
     rdp_preset: str | None = None
     session_id: str | None = None
+    human_yield: bool | None = None
+    pause_on_call: bool | None = None
 
     @field_validator(
         "url",
@@ -215,7 +225,7 @@ class ExecutionTarget(BaseModel):
         else:
             required = ()
         missing = [name for name in required if not getattr(self, name)]
-        if self.backend == "rdp" and not (self.rdp_host or self.rdp_window):
+        if self.backend == "rdp" and not (self.rdp_host or self.rdp_window or self.rdp_preset):
             missing.append("rdp_host or rdp_window")
         if missing:
             raise ValueError(
@@ -237,7 +247,7 @@ class ExecutionTarget(BaseModel):
         else:
             required = ()
         missing = [name for name in required if not getattr(self, name)]
-        if self.backend == "rdp" and not (self.rdp_host or self.rdp_window):
+        if self.backend == "rdp" and not (self.rdp_host or self.rdp_window or self.rdp_preset):
             missing.append("rdp_host or rdp_window")
         if missing:
             raise ValueError(f"{self.backend} recording target requires " + ", ".join(missing))
@@ -271,12 +281,18 @@ class ExecutionTarget(BaseModel):
                 ("rdp_window", self.rdp_window),
                 ("rdp_window_title", self.rdp_window_title),
                 ("rdp_readiness_text", self.rdp_readiness_text),
+                ("rdp_preset", self.rdp_preset),
+                ("session_id", self.session_id),
             )
         for key, value in values:
             if value:
                 overrides[key] = value
         if self.backend == "linux" and self.linux_allow_physical_input:
             overrides["linux_allow_physical_input"] = True
+        if self.human_yield:
+            overrides["human_yield"] = True
+        if self.pause_on_call:
+            overrides["pause_on_call"] = True
         return overrides
 
     def record_args(self, out_dir: Path, *, task: str = "") -> list[str]:

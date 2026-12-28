@@ -899,6 +899,37 @@ def cmd_doctor(args: argparse.Namespace, engine: types.SimpleNamespace) -> None:
         print("[--] marks an optional item that isn't set up.")
 
 
+def cmd_local_models(args: argparse.Namespace, engine: object) -> None:
+    """Detect local hardware and list recommended/installed local triage models."""
+    import json
+
+    from openadapt_desktop.local_models import LocalModelManager
+    from openadapt_desktop.triage_service import TriageService
+
+    data_dir = getattr(engine, "config").data_dir
+    svc = TriageService(data_dir)
+    mgr = LocalModelManager(data_dir, svc)
+    report = mgr.detect_and_recommend()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    hw = report["hardware"]
+    print(
+        f"Host: {hw['os_name']} {hw['arch']} | "
+        f"GPU: {hw['gpu_name'] or 'not detected'} ({hw['gpu_vram_gb'] or 'unknown'} GB) | "
+        f"RAM: {hw['ram_total_gb'] or 'unknown'} GB | "
+        f"Free disk: {hw['disk_free_gb'] or 'unknown'} GB"
+    )
+    print(f"Ollama reachable: {report['ollama_reachable']}")
+    for rec in report["recommendations"]:
+        star = "*" if rec["recommended"] else " "
+        inst = " [installed]" if rec["installed"] else ""
+        print(
+            f" {star} {rec['name']} ({rec['ollama_tag']}, {rec['download_gb']} GB, "
+            f"{rec['license']}) [{rec['fit']}]{inst}: {rec['fit_reason']}"
+        )
+
+
 _COMMANDS = {
     "record": cmd_record,
     "list": cmd_list,
@@ -923,6 +954,7 @@ _COMMANDS = {
     "cleanup": cmd_cleanup,
     "config": cmd_config,
     "capabilities": cmd_capabilities,
+    "local-models": cmd_local_models,
     "doctor": cmd_doctor,
     "approver-key": cmd_approver_key,
 }
@@ -1059,6 +1091,13 @@ def main(argv: list[str] | None = None) -> None:
     p = subparsers.add_parser(
         "capabilities",
         help="Report capability-aware execution-surface availability",
+    )
+    p.add_argument("--json", action="store_true", help="Emit the machine-readable report")
+
+    # local-models
+    p = subparsers.add_parser(
+        "local-models",
+        help="Detect host hardware and recommend local Ollama triage models",
     )
     p.add_argument("--json", action="store_true", help="Emit the machine-readable report")
 

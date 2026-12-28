@@ -34,16 +34,19 @@ _PHI_CAPABLE_BACKEND_KEYS = {
     "rdp_window",
     "rdp_window_title",
     "rdp_readiness_text",
+    "session_id",
 }
 
 _BACKEND_FIELDS_BY_KIND: dict[str, set[str]] = {
     "web": {"url", "headed", "browser_cdp_endpoint", "browser_page_url"},
-    "windows": {"agent_url", "agent_token", "agent_tls_pin"},
-    "macos": {"macos_app", "macos_window_title"},
+    "windows": {"agent_url", "agent_token", "agent_tls_pin", "human_yield", "pause_on_call"},
+    "macos": {"macos_app", "macos_window_title", "human_yield", "pause_on_call"},
     "linux": {
         "linux_app",
         "linux_window_title",
         "linux_allow_physical_input",
+        "human_yield",
+        "pause_on_call",
     },
     "rdp": {
         "rdp_host",
@@ -56,6 +59,10 @@ _BACKEND_FIELDS_BY_KIND: dict[str, set[str]] = {
         "rdp_readiness_min_ratio",
         "rdp_window",
         "rdp_window_title",
+        "rdp_preset",
+        "session_id",
+        "human_yield",
+        "pause_on_call",
     },
     "citrix": {
         "rdp_max_frame_age_s",
@@ -63,6 +70,10 @@ _BACKEND_FIELDS_BY_KIND: dict[str, set[str]] = {
         "rdp_readiness_min_ratio",
         "rdp_window",
         "rdp_window_title",
+        "rdp_preset",
+        "session_id",
+        "human_yield",
+        "pause_on_call",
     },
 }
 _ALL_BACKEND_FIELDS = set().union(*_BACKEND_FIELDS_BY_KIND.values())
@@ -163,7 +174,7 @@ def _merged_config(
     if target.backend == "rdp":
         explicit = target.model_fields_set
         selected_network = "rdp_host" in explicit
-        selected_window = "rdp_window" in explicit
+        selected_window = "rdp_window" in explicit or "rdp_preset" in explicit
         if selected_network and selected_window:
             raise PrivateFlowConfigError(
                 "Selected RDP target declares both network-host and local-window "
@@ -172,17 +183,24 @@ def _merged_config(
         if selected_network:
             for key in _RDP_WINDOW_FIELDS:
                 backend.pop(key, None)
+            backend.pop("rdp_preset", None)
         elif selected_window:
             for key in _RDP_NETWORK_FIELDS:
                 backend.pop(key, None)
         elif backend.get("rdp_host") and (
-            backend.get("rdp_window") or backend.get("rdp_window_title")
+            backend.get("rdp_window")
+            or backend.get("rdp_window_title")
+            or backend.get("rdp_preset")
         ):
             raise PrivateFlowConfigError(
                 "Selected RDP deployment contains both network-host and local-window "
                 "transports; choose exactly one"
             )
-        if not backend.get("rdp_host") and not backend.get("rdp_window"):
+        if (
+            not backend.get("rdp_host")
+            and not backend.get("rdp_window")
+            and not backend.get("rdp_preset")
+        ):
             raise PrivateFlowConfigError(
                 "Selected RDP deployment requires a network host or local client window"
             )
@@ -260,8 +278,7 @@ def prepare_flow_config(
         existing = (approvers or {}).get("root_public_key")
         if existing and str(existing).strip().lower() != approver_root:
             raise PrivateFlowConfigError(
-                "The deployment config pins another approver root than this Mac. "
-                "Nothing was run."
+                "The deployment config pins another approver root than this Mac. Nothing was run."
             )
         section = {**dict(approvers or {}), "root_public_key": approver_root}
         if approver_head is not None:

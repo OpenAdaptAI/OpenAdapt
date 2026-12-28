@@ -16,7 +16,13 @@ export interface ShadowStatus {
   work_domains: string[];
   keys_in_keychain: boolean;
   epoch_ends_at: number | null;
-  watches: "recordings" | null;
+  watches: "recordings" | "background" | null;
+  background_active: boolean;
+  background_target_window: string | null;
+  background_pause_on_call: boolean;
+  background_excluded_apps: string[];
+  background_paused_for_call: boolean;
+  background_events_observed: number;
   pending: ShadowPrompt[];
 }
 
@@ -66,6 +72,19 @@ export const SHADOW_OFF: ShadowStatus = {
   keys_in_keychain: false,
   epoch_ends_at: null,
   watches: null,
+  background_active: false,
+  background_target_window: null,
+  background_pause_on_call: true,
+  background_excluded_apps: [
+    "1Password",
+    "Bitwarden",
+    "KeePass",
+    "KeePassXC",
+    "Keychain Access",
+    "Windows Security",
+  ],
+  background_paused_for_call: false,
+  background_events_observed: 0,
   pending: [],
 };
 
@@ -88,7 +107,26 @@ export function readShadowStatus(raw: unknown): ShadowStatus {
     work_domains: Array.isArray(r.work_domains) ? r.work_domains.map(String) : [],
     keys_in_keychain: r.keys_in_keychain === true,
     epoch_ends_at: typeof r.epoch_ends_at === "number" ? r.epoch_ends_at : null,
-    watches: r.watches === "recordings" ? "recordings" : null,
+    watches:
+      r.watches === "background"
+        ? "background"
+        : r.watches === "recordings"
+          ? "recordings"
+          : null,
+    background_active: active && r.background_active === true,
+    background_target_window:
+      typeof r.background_target_window === "string"
+        ? r.background_target_window
+        : null,
+    background_pause_on_call: r.background_pause_on_call !== false,
+    background_excluded_apps: Array.isArray(r.background_excluded_apps)
+      ? r.background_excluded_apps.map(String)
+      : SHADOW_OFF.background_excluded_apps,
+    background_paused_for_call: active && r.background_paused_for_call === true,
+    background_events_observed:
+      typeof r.background_events_observed === "number"
+        ? r.background_events_observed
+        : 0,
     pending: Array.isArray(r.pending) ? r.pending.filter(isPrompt) : [],
   };
 }

@@ -1,0 +1,75 @@
+{
+  "schema": "openadapt.local-model-catalog/v1",
+  "catalog_version": 20261228,
+  "updated_at": "2026-12-28",
+  "models": [
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "name": "Muse Glimmer 1.5 (30B)",
+      "family": "muse-glimmer",
+      "license": "Apache-2.0",
+      "runtime_tags": {
+        "ollama": "muse-glimmer-1.5:30b"
+      },
+      "download_gb": 19.0,
+      "min_vram_gb": 22.0,
+      "min_unified_ram_gb": 32.0,
+      "min_cpu_ram_gb": 48.0,
+      "context_tokens": 1000000,
+      "quality_rank": 100,
+      "capabilities": ["triage", "json_tools", "vision", "it_support", "coding"],
+      "summary": "Top local choice for 24 GB VRAM GPUs or 32 GB+ unified memory. Strong tool calling, structured JSON output, and multimodal reasoning."
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen 4 (35B-A3B MoE)",
+      "family": "qwen4",
+      "license": "Apache-2.0",
+      "runtime_tags": {
+        "ollama": "qwen4:35b-a3b"
+      },
+      "download_gb": 36.5,
+      "min_vram_gb": 40.0,
+      "min_unified_ram_gb": 48.0,
+      "min_cpu_ram_gb": 48.0,
+      "context_tokens": 1000000,
+      "quality_rank": 96,
+      "capabilities": ["triage", "json_tools", "vision", "it_support", "coding"],
+      "summary": "Mixture-of-Experts model (3B active parameters, 1M context) for 48 GB+ RAM / unified memory workstations."
+    },
+    {
+      "id": "gemma4-12b",
+      "name": "Gemma 4 (12B)",
+      "family": "gemma4",
+      "license": "Gemma",
+      "runtime_tags": {
+        "ollama": "gemma4:12b"
+      },
+      "download_gb": 8.0,
+      "min_vram_gb": 12.0,
+      "min_unified_ram_gb": 16.0,
+      "min_cpu_ram_gb": 16.0,
+      "context_tokens": 128000,
+      "quality_rank": 86,
+      "capabilities": ["triage", "json_tools", "it_support"],
+      "summary": "Best fit for 12-16 GB VRAM GPUs or 16 GB+ laptops. Reliable instruction following, ticket drafting, and PowerShell/sysadmin tasks."
+    },
+    {
+      "id": "qwen3.5-9b",
+      "name": "Qwen 3.5 (9B)",
+      "family": "qwen3.5",
+      "license": "Apache-2.0",
+      "runtime_tags": {
+        "ollama": "qwen3.5:9b"
+      },
+      "download_gb": 6.6,
+      "min_vram_gb": 8.0,
+      "min_unified_ram_gb": 16.0,
+      "min_cpu_ram_gb": 12.0,
+      "context_tokens": 256000,
+      "quality_rank": 80,
+      "capabilities": ["triage", "json_tools", "it_support", "coding"],
+      "summary": "Lightweight fast option for 8-12 GB VRAM GPUs or CPU-only workstations with generous context headroom."
+    }
+  ]
+}

@@ -12,6 +12,113 @@ export type TargetBackend =
   | "rdp"
   | "citrix";
 
+export type RdpPreset = "windows_app" | "mstsc" | "citrix" | "parallels";
+
+export interface HostWindowInfo {
+  preset: string;
+  window_id: string | number;
+  pid?: number;
+  owner: string;
+  title: string;
+  width?: number;
+  height?: number;
+}
+
+export interface TriageConfigState {
+  base_url: string;
+  model: string;
+  strict_local: boolean;
+  scrub_remote: boolean;
+  has_api_key: boolean;
+  preset_urls?: Record<string, string>;
+}
+
+export interface TriageConnectionTestResult {
+  ok: boolean;
+  reachable: boolean;
+  base_url: string;
+  models: string[];
+  error?: string | null;
+}
+
+export interface HostHardwareProfile {
+  os_name: string;
+  arch: string;
+  ram_total_gb: number | null;
+  ram_available_gb: number | null;
+  ram_source: string;
+  unified_memory: boolean;
+  gpu_name: string | null;
+  gpu_vram_gb: number | null;
+  gpu_source: string;
+  effective_accelerator_gb: number | null;
+  disk_free_gb: number | null;
+  disk_path: string;
+  disk_source: string;
+}
+
+export interface LocalModelRecommendation {
+  id: string;
+  name: string;
+  family: string;
+  license: string;
+  ollama_tag: string;
+  download_gb: number;
+  min_vram_gb: number;
+  min_unified_ram_gb: number;
+  min_cpu_ram_gb: number;
+  context_tokens: number;
+  capabilities: string[];
+  summary: string;
+  fit: "fits" | "tight" | "insufficient_memory" | "insufficient_disk";
+  fit_reason: string;
+  installed: boolean;
+  recommended: boolean;
+}
+
+export interface ModelDownloadJobState {
+  active: boolean;
+  job_id: string | null;
+  model_id: string | null;
+  ollama_tag: string | null;
+  status: string;
+  completed_bytes: number;
+  total_bytes: number;
+  percent: number;
+  configured: boolean;
+  error?: string | null;
+}
+
+export interface LocalModelsDetectResult {
+  ok: boolean;
+  hardware: HostHardwareProfile;
+  catalog_version: number;
+  ollama_reachable: boolean;
+  installed_models: string[];
+  recommendations: LocalModelRecommendation[];
+  download_job: ModelDownloadJobState;
+}
+
+export interface AutoSelectWorkflowCandidate {
+  workflow_id: string;
+  workflow_name: string;
+  score: number;
+  reason: string;
+}
+
+export interface AutoSelectWorkflowResult {
+  ok: boolean;
+  matched_workflow_id: string | null;
+  matched_workflow_name: string | null;
+  confidence: number;
+  reason: string;
+  extracted_params: Record<string, string>;
+  flagged_instructions: string[];
+  mode: "llm" | "heuristic";
+  candidates: AutoSelectWorkflowCandidate[];
+  error?: string | null;
+}
+
 /**
  * PHI-capable execution target staged in a private Flow deployment config.
  * Backend credentials and policy stay in the operator-owned deployment config
@@ -38,6 +145,10 @@ export interface ExecutionTarget {
   rdp_window?: string;
   rdp_window_title?: string;
   rdp_readiness_text?: string;
+  rdp_preset?: RdpPreset;
+  session_id?: string;
+  human_yield?: boolean;
+  pause_on_call?: boolean;
 }
 
 /**
