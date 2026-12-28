@@ -184,8 +184,26 @@ export const CMD = {
   SHADOW_UNPAUSE: "shadow_unpause",
   SHADOW_PURGE_AND_DISABLE: "shadow_purge_and_disable",
   SHADOW_SET_WORK_DOMAINS: "shadow_set_work_domains",
+  SHADOW_SET_BACKGROUND: "shadow_set_background",
   SHADOW_DECIDE: "shadow_decide",
   SHADOW_SCAN: "shadow_scan",
+  // Outside-VDI host window discovery (Microsoft Windows App, mstsc, Citrix, Parallels)
+  LIST_HOST_WINDOWS: "list_host_windows",
+  // Local Ollama / BYO LLM triage settings & workflow auto-selection
+  GET_TRIAGE_CONFIG: "get_triage_config",
+  SET_TRIAGE_CONFIG: "set_triage_config",
+  TEST_TRIAGE_CONNECTION: "test_triage_connection",
+  AUTO_SELECT_WORKFLOW: "auto_select_workflow",
+  // Hardware-aware local model recommendation & consented Ollama download
+  DETECT_LOCAL_MODELS: "detect_local_models",
+  START_MODEL_DOWNLOAD: "start_model_download",
+  GET_MODEL_DOWNLOAD_STATUS: "get_model_download_status",
+  CANCEL_MODEL_DOWNLOAD: "cancel_model_download",
+  IMPORT_MODEL_CATALOG: "import_model_catalog",
+  // Multi-signal enterprise call and meeting pause detection
+  GET_CALL_DETECTION_CONFIG: "get_call_detection_config",
+  SET_CALL_DETECTION_CONFIG: "set_call_detection_config",
+  TEST_CALL_DETECTION: "test_call_detection",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */

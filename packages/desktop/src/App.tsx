@@ -1219,6 +1219,7 @@ export default function App() {
           <RunIt
             workflowId={route.id}
             onCheck={(id) => void openCheck(id)}
+            onSwitchWorkflow={(id) => setRoute({ name: "run", id })}
             onNeedsYou={() => {
               void refreshAttention();
               setRoute({ name: "needs" });

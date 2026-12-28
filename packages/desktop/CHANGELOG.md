@@ -1,13 +1,29 @@
 # CHANGELOG
 
 
-## v0.38.0 (2026-12-28)
+## v0.39.0 (2026-12-28)
 
 ### Features
 
 - **telemetry**: send usage stats to OpenAdapt's ingest address and pin runners
 - **telemetry**: turn usage stats on by default, with one-command opt-out
 - **desktop**: widen usage stats to setup, screens, runs and sign-in
+
+
+
+## v0.38.0 (2026-12-28)
+
+### Features
+
+- **desktop**: hardware-aware local model catalog, detection, and consented Ollama pull/configure
+- **desktop**: outside-VDI GUI picker, Ollama triage & auto-select, opt-in background Shadow Mode
+- **flow,desktop**: multi-signal enterprise call and meeting pause controller (Microsoft Graph and Zoom presence, host audio/camera, local visual controls)
+
+### Bug Fixes
+
+- **desktop,flow**: fix Opus/Astra review blockers (scrubbing, ShadowEvent, RunIt switch, stdlib probe, CLI & docs)
+- **desktop**: handle Linux list_host_windows, direct triage HTTP, and pinned Flow imports
+- **desktop**: extract vdi/triage dispatch handlers, dynamic flow imports, bump desktop 0.37.0
 
 
 

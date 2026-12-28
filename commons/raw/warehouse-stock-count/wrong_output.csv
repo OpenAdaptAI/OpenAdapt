@@ -1,0 +1,8 @@
+sku,item,bin,system_quantity,counted_quantity,difference,status
+SKU-4402,Pallet wrap,A-01,120,120,0,Matched
+SKU-4405,Box cutter,A-03,64,61,-3,Adjusted
+SKU-4407,Packing tape,B-02,310,310,0,Matched
+SKU-4410,Bubble mailer,B-04,250,243,7,Adjusted
+SKU-4413,Shipping label roll,B-07,88,90,2,Adjusted
+SKU-4416,Hand truck,C-01,12,12,0,Matched
+Total,,,844,836,6,0 open

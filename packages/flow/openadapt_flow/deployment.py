@@ -209,6 +209,12 @@ class BackendConfig(BaseModel):
     rdp_frame_settle_max_wait_s: Optional[float] = Field(default=None, ge=0.0, le=30.0)
     #: Optional isolated VDI session identifier used to partition local state.
     session_id: Optional[str] = None
+    #: Immediately suspend execution when physical mouse/keyboard input is
+    #: detected (ignoring synthetic SendInput events) or an E-stop hotkey fires.
+    human_yield: bool = False
+    #: Automatically pause execution while an active microphone/call session
+    #: (Teams, Zoom, Meet, etc.) is detected on the host.
+    pause_on_call: bool = False
 
     # -- canvas (no-DOM HTML5 <canvas> browser VDI / noVNC) ------------------
     #: CSS selector for the target HTML5 ``<canvas>`` element. Defaults to ``"canvas"``.

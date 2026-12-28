@@ -711,3 +711,44 @@ def test_cli_rdp_preset_and_windows_subcommand() -> None:
     resolved = resolve_backend_config(args, cfg)
     assert resolved.rdp_preset == "windows_app"
     assert resolved.session_id == "client-a-vdi"
+
+
+def test_backend_config_human_yield_and_pause_on_call_start_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    from openadapt_flow.cli.run_on_premises import start_yield_monitor_for_args
+    from openadapt_flow.deployment import BackendConfig
+    from openadapt_flow.runtime import human_yield
+
+    class _FakeInput:
+        def start(self, on_event: object) -> None:
+            self._cb = on_event
+
+        def stop(self) -> None:
+            pass
+
+    class _FakeAudio:
+        def active_capture_processes(self) -> list[str]:
+            return []
+
+    monkeypatch.setattr(human_yield, "Win32LowLevelInputMonitor", _FakeInput)
+    monkeypatch.setattr(human_yield, "Win32AudioCaptureMonitor", _FakeAudio)
+
+    class _DummyBackend:
+        def __init__(self) -> None:
+            self._yield_monitor = None
+
+    backend_cfg = BackendConfig(
+        kind="rdp",
+        rdp_window="WindowsApp",
+        human_yield=True,
+        pause_on_call=True,
+    )
+    args = argparse.Namespace(human_yield=False, pause_on_call=False)
+    backend = _DummyBackend()
+    monitor = start_yield_monitor_for_args(args, backend, backend_cfg=backend_cfg)
+    assert monitor is not None
+    assert backend._yield_monitor is monitor
+    monitor.stop()

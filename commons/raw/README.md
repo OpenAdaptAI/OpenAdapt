@@ -26,6 +26,8 @@ instruction: Update Cloud Storage to 450 in Operations and update Total to match
 - Total equals the exact sum of all non-Total rows.
 ```
 
+A pull request may add only this folder. The gate checks that all four files are there, that the three data files differ, and that there are no installers or programs, and that the text files hold no real email addresses. A person still has to look inside `.xlsx` and `.docx` files. The gate does not check the task itself, because there is no verifier yet.
+
 ## Generate a draft task scaffold from a raw drop
 
 With local Claude Code (zero paid API spend; paid API keys are stripped automatically):

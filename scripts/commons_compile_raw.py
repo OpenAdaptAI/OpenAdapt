@@ -88,33 +88,6 @@ def parse_spec_md(spec_path: Path, slug: str) -> dict[str, str]:
     }
 
 
-def discover_raw_files(raw_dir: Path) -> tuple[Path, Path, Path, Path]:
-    """Locate spec.md, s_0.*, expected_output.*, and wrong_output.* in raw_dir."""
-    if not raw_dir.is_dir():
-        raise gate.GateError(f"Raw drop directory not found: {raw_dir}")
-    spec_path = raw_dir / "spec.md"
-    if not spec_path.is_file():
-        raise gate.GateError(f"Missing spec.md in {raw_dir}")
-
-    def _find_one(prefix: str) -> Path:
-        matches = sorted(
-            p for p in raw_dir.iterdir() if p.is_file() and p.stem == prefix
-        )
-        if not matches:
-            raise gate.GateError(f"Missing {prefix}.* file in {raw_dir}")
-        return matches[0]
-
-    s0 = _find_one("s_0")
-    expected = _find_one("expected_output")
-    wrong = _find_one("wrong_output")
-    if not (s0.suffix == expected.suffix == wrong.suffix):
-        raise gate.GateError(
-            f"Mismatched extensions in {raw_dir}: "
-            f"{s0.name}, {expected.name}, {wrong.name}"
-        )
-    return spec_path, s0, expected, wrong
-
-
 def _compile_deterministic_csv(
     meta: dict[str, str],
     s0_text: str,
@@ -487,7 +460,7 @@ def compile_raw_drop(
     raw_dir = raw_dir.resolve()
     out_dir = out_dir.resolve()
     slug = raw_dir.name
-    spec_path, s0_path, expected_path, wrong_path = discover_raw_files(raw_dir)
+    spec_path, s0_path, expected_path, wrong_path = gate.discover_raw_files(raw_dir)
     meta = parse_spec_md(spec_path, slug)
 
     out_dir.mkdir(parents=True, exist_ok=True)

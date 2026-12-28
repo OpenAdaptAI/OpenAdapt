@@ -4,11 +4,20 @@ import type {
   CapabilityReport,
   CapabilityState,
   ExecutionTarget,
+  HostWindowInfo,
+  RdpPreset,
   SurfaceCapability,
   TargetBackend,
 } from "../lib/types";
 import { ChromeProfilePicker } from "./ChromeProfilePicker";
-import { Callout, Field, Pill } from "./primitives";
+import { Button, Callout, Field, Pill } from "./primitives";
+
+const RDP_PRESETS: Array<{ value: RdpPreset; label: string }> = [
+  { value: "windows_app", label: "Microsoft Windows App (Windows 365 / AVD)" },
+  { value: "mstsc", label: "Windows Remote Desktop (mstsc)" },
+  { value: "citrix", label: "Citrix Workspace / Viewer" },
+  { value: "parallels", label: "Parallels Desktop" },
+];
 
 export const TARGETS: Record<
   TargetBackend,
@@ -74,7 +83,8 @@ export function capabilityPill(
 export type RdpMode = "network" | "window";
 
 export function rdpModeForTarget(target: ExecutionTarget): RdpMode {
-  return target.backend === "rdp" && "rdp_window" in target
+  return target.backend === "rdp" &&
+    ("rdp_window" in target || "rdp_preset" in target)
     ? "window"
     : "network";
 }
@@ -85,10 +95,17 @@ export function switchRdpTransport(
 ): ExecutionTarget {
   const shared = {
     rdp_readiness_text: current.rdp_readiness_text,
+    ...(current.human_yield ? { human_yield: true } : {}),
+    ...(current.pause_on_call ? { pause_on_call: true } : {}),
   };
   return mode === "network"
     ? { backend: "rdp", rdp_host: "", ...shared }
-    : { backend: "rdp", rdp_window: "", ...shared };
+    : {
+        backend: "rdp",
+        rdp_window: "",
+        ...(current.session_id ? { session_id: current.session_id } : {}),
+        ...shared,
+      };
 }
 
 export function ExecutionTargetForm({
@@ -438,22 +455,55 @@ function TargetFields({
               />
             </Field>
           ) : (
-            <Field
-              label="Client window owner"
-              hint="Exact local app/process that paints the remote session."
-              htmlFor={`${idPrefix}-rdp-window`}
-              hintId={`${idPrefix}-rdp-window-hint`}
-            >
-              <input
-                id={`${idPrefix}-rdp-window`}
-                className="input"
-                value={target.rdp_window ?? ""}
+            <>
+              <Field
+                label="Remote desktop preset"
+                hint="Optional outside-VDI preset. Runs strictly outside the remote desktop with nothing installed inside the VDI."
+                htmlFor={`${idPrefix}-rdp-preset`}
+                hintId={`${idPrefix}-rdp-preset-hint`}
+              >
+                <select
+                  id={`${idPrefix}-rdp-preset`}
+                  className="input"
+                  value={target.rdp_preset ?? ""}
+                  disabled={disabled}
+                  aria-describedby={`${idPrefix}-rdp-preset-hint`}
+                  onChange={(event) => {
+                    const val = event.target.value as RdpPreset | "";
+                    setField("rdp_preset", val || undefined);
+                  }}
+                >
+                  <option value="">Custom local client window</option>
+                  {RDP_PRESETS.map((preset) => (
+                    <option key={preset.value} value={preset.value}>
+                      {preset.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <HostWindowPicker
+                target={target}
+                setField={setField}
+                idPrefix={`${idPrefix}-rdp`}
                 disabled={disabled}
-                aria-describedby={`${idPrefix}-rdp-window-hint`}
-                onChange={(event) => setField("rdp_window", event.target.value)}
-                placeholder="Microsoft Remote Desktop"
               />
-            </Field>
+              <Field
+                label="Client window owner"
+                hint="Exact local app/process that paints the remote session."
+                htmlFor={`${idPrefix}-rdp-window`}
+                hintId={`${idPrefix}-rdp-window-hint`}
+              >
+                <input
+                  id={`${idPrefix}-rdp-window`}
+                  className="input"
+                  value={target.rdp_window ?? ""}
+                  disabled={disabled}
+                  aria-describedby={`${idPrefix}-rdp-window-hint`}
+                  onChange={(event) => setField("rdp_window", event.target.value)}
+                  placeholder="WindowsApp or Microsoft Remote Desktop"
+                />
+              </Field>
+            </>
           )}
           <RemoteWindowFields
             target={target}
@@ -579,6 +629,156 @@ function RemoteWindowFields({
           />
         </Field>
       )}
+      {showWindowTitle && (
+        <Field
+          label="Isolated VDI session ID (optional)"
+          hint="Keeps workflow state, checkpoints, and local audit logs separate per client VDI."
+          htmlFor={`${idPrefix}-session-id`}
+          hintId={`${idPrefix}-session-id-hint`}
+        >
+          <input
+            id={`${idPrefix}-session-id`}
+            className="input"
+            value={target.session_id ?? ""}
+            disabled={disabled}
+            aria-describedby={`${idPrefix}-session-id-hint`}
+            onChange={(event) => setField("session_id", event.target.value)}
+            placeholder="client-a-win365"
+            spellCheck={false}
+          />
+        </Field>
+      )}
+      <HumanYieldToggles
+        target={target}
+        setField={setField}
+        idPrefix={idPrefix}
+        disabled={disabled}
+      />
     </>
+  );
+}
+
+function HostWindowPicker({
+  target,
+  setField,
+  idPrefix,
+  disabled,
+}: {
+  target: ExecutionTarget;
+  setField: <K extends keyof ExecutionTarget>(
+    key: K,
+    value: ExecutionTarget[K],
+  ) => void;
+  idPrefix: string;
+  disabled: boolean;
+}) {
+  const [windows, setWindows] = useState<HostWindowInfo[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [checked, setChecked] = useState(false);
+
+  async function detectWindows() {
+    setLoading(true);
+    try {
+      const res = await engineTry<{ ok: boolean; windows?: HostWindowInfo[] }>(
+        CMD.LIST_HOST_WINDOWS,
+        { preset: target.rdp_preset ?? null },
+        { ok: false, windows: [] },
+      );
+      setWindows(Array.isArray(res.windows) ? res.windows : []);
+      setChecked(true);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="field">
+      <div className="row">
+        <Button
+          size="sm"
+          variant="ghost"
+          type="button"
+          disabled={disabled || loading}
+          onClick={() => void detectWindows()}
+        >
+          {loading ? "Checking open windows..." : "Detect open VDI windows"}
+        </Button>
+        {checked && windows.length === 0 && (
+          <span className="page-sub">
+            No matching remote-desktop windows detected right now.
+          </span>
+        )}
+      </div>
+      {windows.length > 0 && (
+        <select
+          id={`${idPrefix}-detected-window`}
+          aria-label="Select detected VDI window"
+          className="input"
+          defaultValue=""
+          disabled={disabled}
+          onChange={(event) => {
+            const idx = Number(event.target.value);
+            const win = windows[idx];
+            if (!win) return;
+            setField("rdp_window", win.owner);
+            if (win.title) {
+              setField("rdp_window_title", win.title);
+            }
+          }}
+        >
+          <option value="">Choose a running remote window...</option>
+          {windows.map((win, idx) => (
+            <option key={`${win.window_id}-${idx}`} value={String(idx)}>
+              {win.owner}
+              {win.title ? ` - ${win.title}` : ""} ({win.preset})
+            </option>
+          ))}
+        </select>
+      )}
+    </div>
+  );
+}
+
+function HumanYieldToggles({
+  target,
+  setField,
+  idPrefix,
+  disabled,
+}: {
+  target: ExecutionTarget;
+  setField: <K extends keyof ExecutionTarget>(
+    key: K,
+    value: ExecutionTarget[K],
+  ) => void;
+  idPrefix: string;
+  disabled: boolean;
+}) {
+  return (
+    <div className="field">
+      <label className="check" htmlFor={`${idPrefix}-human-yield`}>
+        <input
+          id={`${idPrefix}-human-yield`}
+          type="checkbox"
+          checked={Boolean(target.human_yield)}
+          disabled={disabled}
+          onChange={(event) => setField("human_yield", event.target.checked)}
+        />
+        <span>
+          Pause immediately when I move the mouse or type (human takeover)
+        </span>
+      </label>
+      <label className="check" htmlFor={`${idPrefix}-pause-on-call`}>
+        <input
+          id={`${idPrefix}-pause-on-call`}
+          type="checkbox"
+          checked={Boolean(target.pause_on_call)}
+          disabled={disabled}
+          onChange={(event) => setField("pause_on_call", event.target.checked)}
+        />
+        <span>
+          Auto-pause while a microphone or call (Teams, Zoom, Meet) is active
+        </span>
+      </label>
+    </div>
   );
 }

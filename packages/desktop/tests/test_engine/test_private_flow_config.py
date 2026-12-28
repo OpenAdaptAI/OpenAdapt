@@ -246,11 +246,7 @@ def test_remote_decisions_is_read_from_the_same_snapshot_as_the_payload(tmp_path
     source = tmp_path / "deployment.json"
     source.write_text(
         json.dumps(
-            {
-                "human_decisions": {
-                    "remote": {"enabled": True, "runner_id": " runner_exact_01 "}
-                }
-            }
+            {"human_decisions": {"remote": {"enabled": True, "runner_id": " runner_exact_01 "}}}
         ),
         encoding="utf-8",
     )
@@ -313,9 +309,7 @@ def test_signed_in_browser_fields_are_cleared_when_another_backend_is_selected(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "deployment.yaml"
-    source.write_text(
-        "backend:\n  kind: web\n  browser_cdp_endpoint: http://127.0.0.1:9334\n"
-    )
+    source.write_text("backend:\n  kind: web\n  browser_cdp_endpoint: http://127.0.0.1:9334\n")
     prepared = prepare_flow_config(
         source, ExecutionTarget(backend="windows", agent_url="http://localhost:5001")
     )
@@ -357,9 +351,7 @@ def test_staged_config_says_when_it_names_a_signed_in_browser(tmp_path: Path) ->
 
     web = ExecutionTarget(backend="web", url="http://127.0.0.1:9401/front/")
     from_file = tmp_path / "deployment.yaml"
-    from_file.write_text(
-        "backend:\n  kind: web\n  browser_cdp_endpoint: http://127.0.0.1:9334\n"
-    )
+    from_file.write_text("backend:\n  kind: web\n  browser_cdp_endpoint: http://127.0.0.1:9334\n")
     plain = tmp_path / "plain.yaml"
     plain.write_text("backend:\n  kind: web\n")
 
@@ -383,3 +375,26 @@ def test_staged_config_says_when_it_names_a_signed_in_browser(tmp_path: Path) ->
         from_file, ExecutionTarget(backend="windows", agent_url="http://localhost:5001")
     )
     assert other_backend is not None and other_backend.attached_browser is False
+
+
+def test_rdp_preset_session_id_and_human_yield_stage_cleanly() -> None:
+    target = ExecutionTarget(
+        backend="rdp",
+        rdp_preset="windows_app",
+        rdp_window="WindowsApp",
+        rdp_window_title="Client A - Windows 365",
+        session_id="client-a-win365",
+        human_yield=True,
+        pause_on_call=True,
+    )
+    target.validate_required(deployment_config=False)
+    prepared = prepare_flow_config(None, target)
+    assert prepared is not None
+    loaded = yaml.safe_load(prepared.payload)
+    assert loaded["backend"]["kind"] == "rdp"
+    assert loaded["backend"]["rdp_preset"] == "windows_app"
+    assert loaded["backend"]["session_id"] == "client-a-win365"
+    assert loaded["backend"]["human_yield"] is True
+    assert loaded["backend"]["pause_on_call"] is True
+    assert "client-a-win365" in prepared.redactions
+    assert "WindowsApp" in prepared.redactions

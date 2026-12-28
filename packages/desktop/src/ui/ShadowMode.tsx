@@ -100,8 +100,16 @@ export function ShadowModeIndicator({
           : "Shadow mode is on. Pause it before you view sensitive material."
       }
     >
-      <StatusDot tone={status.paused ? "off" : "run"} />
-      <strong>{status.paused ? "Shadow mode paused" : "Shadow mode on"}</strong>
+      <StatusDot tone={status.paused || status.background_paused_for_call ? "off" : "run"} />
+      <strong>
+        {status.paused
+          ? "Shadow mode paused"
+          : status.background_paused_for_call
+            ? "Paused for active call"
+            : status.background_active
+              ? "Background observing"
+              : "Shadow mode on"}
+      </strong>
       {onTogglePause && (
         <Button size="sm" variant="ghost" onClick={onTogglePause}>
           {status.paused ? "Resume" : "Pause"}
@@ -219,6 +227,9 @@ export function ShadowModeCard() {
   const { status, setStatus, togglePause } = useShadowMode();
   const [notice, setNotice] = useState<ShadowNotice | null>(null);
   const [domains, setDomains] = useState("");
+  const [bgTargetWindow, setBgTargetWindow] = useState("");
+  const [bgPauseOnCall, setBgPauseOnCall] = useState(true);
+  const [bgExcluded, setBgExcluded] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -227,6 +238,18 @@ export function ShadowModeCard() {
   useEffect(() => {
     setDomains(savedDomains);
   }, [savedDomains]);
+
+  const savedBgTarget = status.background_target_window ?? "";
+  const savedBgExcluded = status.background_excluded_apps.join("\n");
+  useEffect(() => {
+    setBgTargetWindow(savedBgTarget);
+  }, [savedBgTarget]);
+  useEffect(() => {
+    setBgPauseOnCall(status.background_pause_on_call);
+  }, [status.background_pause_on_call]);
+  useEffect(() => {
+    setBgExcluded(savedBgExcluded);
+  }, [savedBgExcluded]);
 
   async function run(action: () => Promise<unknown>, done?: string) {
     setBusy(true);
@@ -289,6 +312,29 @@ export function ShadowModeCard() {
       "Work sites saved.",
     );
 
+  const setBackground = (enabled: boolean) =>
+    run(
+      () =>
+        engineInvoke(CMD.SHADOW_SET_BACKGROUND, {
+          enabled,
+          target_window_owner: bgTargetWindow.trim() || null,
+          pause_on_call: bgPauseOnCall,
+          excluded_apps: bgExcluded
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      enabled
+        ? "Background observation started locally."
+        : "Background observation stopped.",
+    );
+
+  const scanNow = () =>
+    run(
+      () => engineInvoke(CMD.SHADOW_SCAN),
+      "Scanned local shadow buffer for repeated tasks.",
+    );
+
   return (
     <Card>
       <CardHead
@@ -340,6 +386,69 @@ export function ShadowModeCard() {
                 <Button variant="danger" disabled={busy} onClick={() => void purge()}>
                   Delete everything and turn off
                 </Button>
+              </div>
+              <div className="field">
+                <h4>Background observation</h4>
+                <p className="page-sub">
+                  Off by default. Tracks app switches, clicks, and key categories to suggest
+                  workflows. Does not save typed characters or window titles.
+                  {status.background_active
+                    ? ` Active (${status.background_events_observed} events observed).`
+                    : ""}
+                </p>
+                <Field
+                  label="Scope to one window (optional)"
+                  htmlFor="shadow-bg-target-window"
+                  hint="Leave blank for all non-excluded apps, or enter WindowsApp or msrdc to observe only your remote desktop."
+                >
+                  <input
+                    id="shadow-bg-target-window"
+                    className="input"
+                    value={bgTargetWindow}
+                    onChange={(e) => setBgTargetWindow(e.target.value)}
+                    placeholder="WindowsApp or msrdc"
+                  />
+                </Field>
+                <label className="check" htmlFor="shadow-bg-pause-call">
+                  <input
+                    id="shadow-bg-pause-call"
+                    type="checkbox"
+                    checked={bgPauseOnCall}
+                    onChange={(e) => setBgPauseOnCall(e.target.checked)}
+                  />
+                  <span>Auto-pause background observation during Teams, Zoom, or Meet calls</span>
+                </label>
+                <Field
+                  label="Excluded apps (one per line)"
+                  htmlFor="shadow-bg-excluded-apps"
+                >
+                  <textarea
+                    id="shadow-bg-excluded-apps"
+                    rows={3}
+                    value={bgExcluded}
+                    onChange={(e) => setBgExcluded(e.target.value)}
+                  />
+                </Field>
+                <div className="row">
+                  <Button
+                    size="sm"
+                    variant={status.background_active ? "ghost" : "primary"}
+                    disabled={busy || status.paused}
+                    onClick={() => void setBackground(!status.background_active)}
+                  >
+                    {status.background_active
+                      ? "Stop background observation"
+                      : "Start background observation"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => void scanNow()}
+                  >
+                    Scan for repeated tasks now
+                  </Button>
+                </div>
               </div>
             </>
           ) : (

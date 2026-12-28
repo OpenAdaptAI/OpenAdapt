@@ -49,6 +49,7 @@ from openadapt_desktop.chrome_profile import dispatch_handlers as chrome_profile
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.macos_permissions import control_permission_guidance
 from openadapt_desktop.private_fs import ensure_private_dir
+from openadapt_desktop.triage_service import vdi_triage_handlers as _vdi_triage_handlers
 
 EmitFn = Callable[[str, dict], None]
 
@@ -426,7 +427,6 @@ class EngineDispatcher:
             "portal_devices": self.portal_devices,
             "portal_revoke_device": self.portal_revoke_device,
             "portal_notification": self.portal_notification,
-            # Shadow mode (local only, off by default; enabled from Desktop window).
             "shadow_status": self.shadow_status,
             "shadow_notice": self.shadow_notice,
             "shadow_enable": self.shadow_enable,
@@ -438,7 +438,8 @@ class EngineDispatcher:
             "shadow_decide": self.shadow_decide,
             "shadow_scan": self.shadow_scan,
             "at_rest_status": self.at_rest_status,  # Unencrypted patient data (Flow ledger)
-            **chrome_profile_handlers(self.config.data_dir),  # window wire only
+            **chrome_profile_handlers(self.config.data_dir),
+            **_vdi_triage_handlers(self),
         }
 
     # ------------------------------------------------------- shadow mode

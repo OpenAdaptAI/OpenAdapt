@@ -149,3 +149,57 @@ it("lets a browser task name the signed-in browser its runs start from", () => {
     browser_cdp_endpoint: "http://127.0.0.1:9334",
   });
 });
+
+it("lets an RDP local-window task pick a preset, detect open windows, set session ID, and toggle human yield", async () => {
+  vi.mocked(engineTry).mockResolvedValueOnce({
+    ok: true,
+    windows: [
+      {
+        preset: "windows_app",
+        window_id: 4242,
+        owner: "WindowsApp",
+        title: "Client A - Windows 365",
+        width: 1920,
+        height: 1080,
+      },
+    ],
+  });
+  const changes: ExecutionTarget[] = [];
+  renderForm(
+    { backend: "rdp", rdp_window: "" },
+    report(),
+    (t) => changes.push(t),
+  );
+
+  fireEvent.change(screen.getByLabelText("Remote desktop preset"), {
+    target: { value: "windows_app" },
+  });
+  expect(changes[changes.length - 1]).toMatchObject({
+    backend: "rdp",
+    rdp_preset: "windows_app",
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Detect open VDI windows" }));
+  const picker = await screen.findByLabelText("Select detected VDI window");
+  fireEvent.change(picker, { target: { value: "0" } });
+  expect(changes.some((c) => c.rdp_window === "WindowsApp")).toBe(true);
+
+  fireEvent.change(screen.getByLabelText("Isolated VDI session ID (optional)"), {
+    target: { value: "client-a-win365" },
+  });
+  expect(changes[changes.length - 1]).toMatchObject({ session_id: "client-a-win365" });
+
+  fireEvent.click(
+    screen.getByLabelText(
+      "Pause immediately when I move the mouse or type (human takeover)",
+    ),
+  );
+  expect(changes[changes.length - 1]).toMatchObject({ human_yield: true });
+
+  fireEvent.click(
+    screen.getByLabelText(
+      "Auto-pause while a microphone or call (Teams, Zoom, Meet) is active",
+    ),
+  );
+  expect(changes[changes.length - 1]).toMatchObject({ pause_on_call: true });
+});

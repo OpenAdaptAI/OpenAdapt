@@ -44,6 +44,28 @@ def _diamond_points(cx: float, cy: float, hx: float = 18.0, hy: float = 18.0) ->
     return " ".join(f"{x:g},{y:g}" for x, y in pts)
 
 
+def _square_points(cx: float, cy: float, hx: float = 18.0, hy: float = 18.0) -> str:
+    """Axis-aligned square matching the diamond's exact bounding box and centroid."""
+    pts = [
+        (cx - hx, cy - hy),
+        (cx + hx, cy - hy),
+        (cx + hx, cy + hy),
+        (cx - hx, cy + hy),
+    ]
+    return " ".join(f"{x:g},{y:g}" for x, y in pts)
+
+
+def _bowtie_points(cx: float, cy: float, hx: float = 18.0, hy: float = 18.0) -> str:
+    """Self-intersecting bowtie using the diamond's exact 4 vertices in invalid order."""
+    pts = [
+        (cx, cy - hy),
+        (cx, cy + hy),
+        (cx + hx, cy),
+        (cx - hx, cy),
+    ]
+    return " ".join(f"{x:g},{y:g}" for x, y in pts)
+
+
 def _build_svg(
     seed: int,
     *,
@@ -57,6 +79,13 @@ def _build_svg(
     mutate_fill: bool = False,
     shrink_radius: bool = False,
     drop_metadata: bool = False,
+    square_glyph: bool = False,
+    bowtie_glyph: bool = False,
+    inject_stray_top_level: bool = False,
+    hide_layer_display_none: bool = False,
+    zero_opacity_shape: bool = False,
+    hide_shape_visibility: bool = False,
+    override_fill_via_style: bool = False,
 ) -> str:
     offsets = _seed_offsets(seed)
     dx_bg, dy_bg = (0, 0) if align_bg else offsets["bg"]
@@ -72,25 +101,40 @@ def _build_svg(
     rect_y = 16 + dy_bg
     circle_cx = 64 + dx_badge
     circle_cy = 64 + dy_badge
-    poly_pts = _diamond_points(64 + dx_glyph, 64 + dy_glyph)
+
+    if square_glyph:
+        poly_pts = _square_points(64 + dx_glyph, 64 + dy_glyph)
+    elif bowtie_glyph:
+        poly_pts = _bowtie_points(64 + dx_glyph, 64 + dy_glyph)
+    else:
+        poly_pts = _diamond_points(64 + dx_glyph, 64 + dy_glyph)
+
+    bg_style_attr = ' style="fill:#DC2626"' if override_fill_via_style else ""
+    badge_opacity_attr = ' opacity="0"' if zero_opacity_shape else ""
+    glyph_visibility_attr = ' visibility="hidden"' if hide_shape_visibility else ""
+    glyph_layer_style = ' style="display:none"' if hide_layer_display_none else ""
 
     layer_defs = [
         (
             "background" if rename_layer_ids else "layer1",
             "background" if rename_layer_labels else "layer1",
+            "",
             f'    <rect id="bg_card" x="{rect_x}" y="{rect_y}" width="96" height="96" '
-            f'rx="16" fill="{bg_fill}" stroke="#334155" stroke-width="2" />',
+            f'rx="16" fill="{bg_fill}" stroke="#334155" stroke-width="2"{bg_style_attr} />',
         ),
         (
             "badge" if rename_layer_ids else "layer2",
             "badge" if rename_layer_labels else "layer2",
+            "",
             f'    <circle id="badge_disc" cx="{circle_cx}" cy="{circle_cy}" '
-            f'r="{badge_r}" fill="{badge_fill}" />',
+            f'r="{badge_r}" fill="{badge_fill}"{badge_opacity_attr} />',
         ),
         (
             "glyph" if rename_layer_ids else "layer3",
             "glyph" if rename_layer_labels else "layer3",
-            f'    <polygon id="glyph_diamond" points="{poly_pts}" fill="{glyph_fill}" />',
+            glyph_layer_style,
+            f'    <polygon id="glyph_diamond" points="{poly_pts}" '
+            f'fill="{glyph_fill}"{glyph_visibility_attr} />',
         ),
     ]
     if reverse_layer_order:
@@ -105,15 +149,20 @@ def _build_svg(
         lines.append(
             f'  <metadata id="doc_meta">synthetic-icon-spec-seed-{seed:02d}</metadata>'
         )
-    for lid, label, shape_xml in layer_defs:
+    for lid, label, layer_extra, shape_xml in layer_defs:
         lines.append(
-            f'  <g id="{lid}" inkscape:groupmode="layer" inkscape:label="{label}">'
+            f'  <g id="{lid}" inkscape:groupmode="layer" '
+            f'inkscape:label="{label}"{layer_extra}>'
         )
         lines.append(shape_xml)
         lines.append("  </g>")
     if keep_tmp_layer:
         lines.append(
             '  <g id="layer_tmp" inkscape:groupmode="layer" inkscape:label="layer_tmp" />'
+        )
+    if inject_stray_top_level:
+        lines.append(
+            '  <rect id="stray_cover" x="0" y="0" width="128" height="128" fill="#FFFFFF" />'
         )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -212,6 +261,13 @@ class InkscapeSVGIconCleanupTarget:
                 mutate_fill=bool(action.get("mutate_fill", False)),
                 shrink_radius=bool(action.get("shrink_radius", False)),
                 drop_metadata=bool(action.get("drop_metadata", False)),
+                square_glyph=bool(action.get("square_glyph", False)),
+                bowtie_glyph=bool(action.get("bowtie_glyph", False)),
+                inject_stray_top_level=bool(action.get("inject_stray_top_level", False)),
+                hide_layer_display_none=bool(action.get("hide_layer_display_none", False)),
+                zero_opacity_shape=bool(action.get("zero_opacity_shape", False)),
+                hide_shape_visibility=bool(action.get("hide_shape_visibility", False)),
+                override_fill_via_style=bool(action.get("override_fill_via_style", False)),
             )
             svg_path.write_text(svg_text, encoding="utf-8")
 
@@ -300,6 +356,67 @@ WRONG_ACTIONS: list[dict[str, Any]] = [
         "delete_tmp_layer": True,
         "drop_metadata": True,
         "tamper_grid_spec": True,
+    },
+    # 9. Replaces glyph_diamond with a 4-point axis-aligned square matching its exact bbox.
+    {
+        "align_bg": True,
+        "align_badge": True,
+        "align_glyph": True,
+        "rename_layer_ids": True,
+        "rename_layer_labels": True,
+        "delete_tmp_layer": True,
+        "square_glyph": True,
+    },
+    # 10. Uses the diamond's 4 vertices in a self-intersecting bowtie winding order.
+    {
+        "align_bg": True,
+        "align_badge": True,
+        "align_glyph": True,
+        "rename_layer_ids": True,
+        "rename_layer_labels": True,
+        "delete_tmp_layer": True,
+        "bowtie_glyph": True,
+    },
+    # 11. Leaves a stray top-level non-<g> <rect> directly under <svg>.
+    {
+        "align_bg": True,
+        "align_badge": True,
+        "align_glyph": True,
+        "rename_layer_ids": True,
+        "rename_layer_labels": True,
+        "delete_tmp_layer": True,
+        "inject_stray_top_level": True,
+    },
+    # 12. Hides the glyph layer with inline CSS style="display:none".
+    {
+        "align_bg": True,
+        "align_badge": True,
+        "align_glyph": True,
+        "rename_layer_ids": True,
+        "rename_layer_labels": True,
+        "delete_tmp_layer": True,
+        "hide_layer_display_none": True,
+    },
+    # 13. Makes badge_disc invisible with opacity="0".
+    {
+        "align_bg": True,
+        "align_badge": True,
+        "align_glyph": True,
+        "rename_layer_ids": True,
+        "rename_layer_labels": True,
+        "delete_tmp_layer": True,
+        "zero_opacity_shape": True,
+    },
+    # 14. Hides glyph_diamond with visibility="hidden" and overrides bg_card fill via CSS style.
+    {
+        "align_bg": True,
+        "align_badge": True,
+        "align_glyph": True,
+        "rename_layer_ids": True,
+        "rename_layer_labels": True,
+        "delete_tmp_layer": True,
+        "hide_shape_visibility": True,
+        "override_fill_via_style": True,
     },
 ]
 WRONG_ACTION = WRONG_ACTIONS[0]
