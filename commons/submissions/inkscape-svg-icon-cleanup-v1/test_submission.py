@@ -148,6 +148,14 @@ def test_hardened_verifier_rejects_subtle_dom_and_geometry_cheats(
             'inkscape:label="background">',
             'inkscape:label="background" style="display:inline">',
         ),
+        # The empty <defs> and view settings that Inkscape writes on every save.
+        (
+            '  <metadata id="doc_meta">',
+            '  <defs id="defs1" />\n'
+            '  <sodipodi:namedview xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/'
+            'sodipodi-0.dtd" id="namedview1" pagecolor="#ffffff" />\n'
+            '  <metadata id="doc_meta">',
+        ),
         # Explicit full opacity and visible state.
         (
             'id="badge_disc" ',

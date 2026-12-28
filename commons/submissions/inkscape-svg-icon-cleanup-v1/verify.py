@@ -18,6 +18,9 @@ TAG_METADATA = f"{{{SVG_NS}}}metadata"
 ATTR_GROUPMODE = f"{{{INKSCAPE_NS}}}groupmode"
 ATTR_LABEL = f"{{{INKSCAPE_NS}}}label"
 
+TAG_DEFS = f"{{{SVG_NS}}}defs"
+TAG_NAMEDVIEW = "{http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd}namedview"
+
 TOL = 1e-6
 
 _IMPORTANT_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
@@ -270,20 +273,24 @@ def _has_unique_ids(root: ET.Element) -> bool:
     return True
 
 
+def _is_editor_setting(child: ET.Element) -> bool:
+    """True for the two childless elements Inkscape adds on save. Neither draws anything."""
+    return child.tag in (TAG_DEFS, TAG_NAMEDVIEW) and len(child) == 0
+
+
 def _validate_root_children(root: ET.Element) -> bool:
-    """Ensure <svg> contains only the single <metadata> and the 3 layer <g> elements."""
-    direct_children = list(root)
-    if len(direct_children) != 4:
-        return False
+    """Ensure <svg> draws only the 3 layer <g> elements, beside the single <metadata>."""
     meta_count = 0
     layer_count = 0
-    for child in direct_children:
+    for child in root:
+        if _is_editor_setting(child):
+            continue
         if child.tag == TAG_METADATA:
             meta_count += 1
         elif child.tag == TAG_G and child.attrib.get(ATTR_GROUPMODE) == "layer":
             layer_count += 1
         else:
-            # Reject stray top-level non-<g> elements (<rect>, <defs>, <style>, etc.)
+            # Reject stray top-level non-<g> elements (<rect>, filled <defs>, <style>, etc.)
             # as well as non-layer <g> groups.
             return False
     return meta_count == 1 and layer_count == 3
