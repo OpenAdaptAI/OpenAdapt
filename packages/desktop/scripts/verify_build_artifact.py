@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 
 try:
@@ -65,6 +66,15 @@ FORBIDDEN_FROZEN_MEMBERS = re.compile(
 FORBIDDEN_EMBEDDED_VISION_MEMBERS = re.compile(
     r"(?:^|[/.'\" _-])(?:numpy|cv2|opencv[_-]python(?:[_-]headless)?|"
     r"rapidocr[_-]onnxruntime)(?:[/.'\" _-]|$)",
+    re.IGNORECASE,
+)
+FORBIDDEN_RUNNER_MEMBERS = re.compile(
+    r"(?:^|[/.'\" _-])(?:"
+    r"openadapt[_-]capture|"
+    r"pynput|"
+    r"recorder|"
+    r"capture[_-]watcher"
+    r")(?:[/.'\" _-]|$|\.py[co]?$)",
     re.IGNORECASE,
 )
 
@@ -122,6 +132,7 @@ def validate_frozen_notice_inventory(
     members: set[str],
     extract_member,
     capture_floor: str | None = None,
+    require_capture: bool = True,
 ) -> tuple[str, ...]:
     """Validate the generated notice inventory against exact archive bytes.
 
@@ -188,16 +199,19 @@ def validate_frozen_notice_inventory(
     # modifier chord fail conversion after the operator has already performed
     # the workflow.
     capture_package = package_index.get(CAPTURE_DISTRIBUTION)
-    if capture_package is None:
-        raise ValueError(f"frozen runtime closure omits {CAPTURE_DISTRIBUTION}")
-    capture_floor = capture_floor or declared_capture_floor()
-    capture_version = str(capture_package["version"])
-    if not capture_floor_is_satisfied(capture_version, capture_floor):
-        raise ValueError(
-            f"frozen {CAPTURE_DISTRIBUTION} {capture_version} is below the "
-            f">={capture_floor} floor the bundled openadapt-flow declares for "
-            "its 'capture' extra"
-        )
+    if require_capture:
+        if capture_package is None:
+            raise ValueError(f"frozen runtime closure omits {CAPTURE_DISTRIBUTION}")
+        capture_floor = capture_floor or declared_capture_floor()
+        capture_version = str(capture_package["version"])
+        if not capture_floor_is_satisfied(capture_version, capture_floor):
+            raise ValueError(
+                f"frozen {CAPTURE_DISTRIBUTION} {capture_version} is below the "
+                f">={capture_floor} floor the bundled openadapt-flow declares for "
+                "its 'capture' extra"
+            )
+    elif capture_package is not None:
+        raise ValueError(f"workstation-runner closure must omit {CAPTURE_DISTRIBUTION}")
 
     for required_name, required_tokens in REQUIRED_NOTICE_TOKENS.items():
         package = package_index.get(required_name)
@@ -322,7 +336,53 @@ def reject_frozen_build_only_imports(
         )
 
 
-def verify_frozen_notice_bundle(artifact: Path) -> None:
+def find_forbidden_runner_members(members: Iterable[str]) -> list[str]:
+    """Return sorted normalized archive members banned from runner-only builds."""
+
+    violations: list[str] = []
+    for raw in members:
+        normalized = normalized_inventory(str(raw)).strip()
+        if not normalized:
+            continue
+        if FORBIDDEN_RUNNER_MEMBERS.search(normalized):
+            violations.append(normalized)
+    return sorted(set(violations))
+
+
+def verify_runner_artifact(artifact_or_members: Path | Iterable[str]) -> None:
+    """Enforce build-time absence of capture, keyhook, and recording modules.
+
+    Accepts either a ``Path`` to a frozen PyInstaller artifact or an iterable
+    of manifest/archive member names. Raises ``ValueError`` if ``openadapt_capture``,
+    ``pynput``, ``recorder``, or ``capture_watcher`` is present.
+    """
+
+    if isinstance(artifact_or_members, Path):
+        artifact = artifact_or_members
+        if not artifact.is_file() or artifact.stat().st_size == 0:
+            raise ValueError(f"missing or empty runner artifact: {artifact}")
+        try:
+            from PyInstaller.archive.readers import CArchiveReader
+        except ImportError as exc:  # pragma: no cover - build environment guard
+            raise RuntimeError(
+                "PyInstaller is required to inspect frozen runner artifacts"
+            ) from exc
+        reader = CArchiveReader(str(artifact))
+        members: Iterable[str] = _frozen_python_modules(reader) | set(
+            frozen_member_keys(reader.toc)
+        )
+    else:
+        members = artifact_or_members
+
+    violations = find_forbidden_runner_members(members)
+    if violations:
+        raise ValueError(
+            "workstation-runner artifact contains forbidden capture/keyhook/recording modules: "
+            + "; ".join(violations[:20])
+        )
+
+
+def verify_frozen_notice_bundle(artifact: Path, *, require_capture: bool = True) -> None:
     """Read and validate license data from the actual PyInstaller archive."""
 
     try:
@@ -350,6 +410,7 @@ def verify_frozen_notice_bundle(artifact: Path) -> None:
         extract_member(NOTICE_INVENTORY_MEMBER),
         members=set(member_keys),
         extract_member=extract_member,
+        require_capture=require_capture,
     )
     reject_frozen_build_only_imports(
         modules=_frozen_python_modules(reader),
@@ -364,7 +425,12 @@ def artifact_path(kind: str, root: Path = ROOT) -> Path:
     return root / "src-tauri" / "target" / "release" / f"openadapt-desktop{suffix}"
 
 
-def verify_python_distributions(parser: argparse.ArgumentParser, root: Path = ROOT) -> None:
+def verify_python_distributions(
+    parser: argparse.ArgumentParser,
+    root: Path = ROOT,
+    *,
+    runner_only: bool = False,
+) -> None:
     """Inspect the archives users actually install, not only the source tree."""
 
     archives = sorted((root / "dist").glob("openadapt_desktop-*.whl"))
@@ -397,6 +463,11 @@ def verify_python_distributions(parser: argparse.ArgumentParser, root: Path = RO
                 f"{archive.name} crossed the AGPL/private-corpus boundary: "
                 + "; ".join(forbidden[:20])
             )
+        if runner_only:
+            try:
+                verify_runner_artifact(members)
+            except ValueError as exc:
+                parser.error(f"{archive.name}: {exc}")
         print(f"Verified Python distribution: {archive} ({archive.stat().st_size} bytes)")
 
 
@@ -409,10 +480,18 @@ def main() -> int:
         default=ROOT,
         help="repository root containing the artifact (used by guarded recovery publication)",
     )
+    parser.add_argument(
+        "--runner-only",
+        action="store_true",
+        help=(
+            "enforce build-time absence of openadapt_capture, pynput, and "
+            "recording modules (recorder, capture_watcher) in workstation-runner builds"
+        ),
+    )
     args = parser.parse_args()
 
     if args.kind == "python-distribution":
-        verify_python_distributions(parser, args.root)
+        verify_python_distributions(parser, args.root, runner_only=args.runner_only)
         return 0
 
     artifact = artifact_path(args.kind, args.root)
@@ -496,6 +575,11 @@ def main() -> int:
                 "frozen sidecar crossed the AGPL/private-corpus boundary: "
                 + "; ".join(forbidden[:20])
             )
+        if args.runner_only:
+            try:
+                verify_runner_artifact(inventory_text.splitlines())
+            except ValueError as exc:
+                parser.error(str(exc))
         missing_notices = [
             member for member in REQUIRED_FROZEN_NOTICES if member not in inventory_text
         ]
@@ -504,7 +588,7 @@ def main() -> int:
                 "frozen sidecar omitted required third-party notices: " + "; ".join(missing_notices)
             )
         try:
-            verify_frozen_notice_bundle(artifact)
+            verify_frozen_notice_bundle(artifact, require_capture=not args.runner_only)
         except (RuntimeError, ValueError) as exc:
             parser.error(str(exc))
 

@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.37.0 (2026-12-28)
+
+### Features
+
+- enterprise workstation platform, write-integrity hardening, and tray/desktop security fixes
+
+
+
 ## v0.36.0 (2026-12-26)
 
 ### Features

@@ -39,7 +39,8 @@ class TestTrayConfig:
         assert config.dashboard_port == 8080
         assert config.auto_launch_dashboard is True
         assert config.show_notifications is True
-        assert config.stop_on_triple_ctrl is True
+        assert config.enable_hotkeys is False
+        assert config.stop_on_triple_ctrl is False
         assert config.captures_directory == "~/openadapt/captures"
 
     def test_hotkeys_default(self):
@@ -53,6 +54,7 @@ class TestTrayConfig:
         config = TrayConfig()
         data = config.to_dict()
 
+        assert data["enable_hotkeys"] is False
         assert "hotkeys" in data
         assert data["hotkeys"]["toggle_recording"] == "<ctrl>+<shift>+r"
         assert data["dashboard_port"] == 8080
@@ -187,16 +189,15 @@ class TestTrayConfig:
         config_file = tmp_path / "tray.json"
         config_file.write_text("invalid json {{{")
 
-        with patch.object(
-            TrayConfig, "config_path", return_value=config_file
-        ), pytest.raises(ConfigLoadError) as excinfo:
+        with (
+            patch.object(TrayConfig, "config_path", return_value=config_file),
+            pytest.raises(ConfigLoadError) as excinfo,
+        ):
             TrayConfig.load()
 
         assert excinfo.value.path == config_file
 
-    def test_load_or_defaults_reports_the_error_alongside_the_defaults(
-        self, tmp_path
-    ):
+    def test_load_or_defaults_reports_the_error_alongside_the_defaults(self, tmp_path):
         """``load_or_defaults`` hands back BOTH, so the caller cannot miss it."""
         config_file = tmp_path / "tray.json"
         config_file.write_text("invalid json {{{")

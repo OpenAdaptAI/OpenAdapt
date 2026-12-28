@@ -187,8 +187,7 @@ class HotkeyManager:
         if self._running:
             return
 
-        self._running = True
-
+        started = False
         try:
             from pynput import keyboard
 
@@ -207,17 +206,20 @@ class HotkeyManager:
             if hotkeys:
                 self._listener = keyboard.GlobalHotKeys(hotkeys)
                 self._listener.start()
+                started = True
 
             # Also listen for triple-ctrl pattern
-            if "<ctrl>+<ctrl>+<ctrl>" in self._handlers:
-                self._start_ctrl_listener()
+            if "<ctrl>+<ctrl>+<ctrl>" in self._handlers and self._start_ctrl_listener():
+                started = True
 
         except ImportError:
             print("Warning: pynput not available, hotkeys disabled")
         except Exception as e:
             print(f"Warning: Could not start hotkey listener: {e}")
 
-    def _start_ctrl_listener(self) -> None:
+        self._running = started
+
+    def _start_ctrl_listener(self) -> bool:
         """Start listener for triple-ctrl pattern."""
         try:
             from pynput import keyboard
@@ -234,8 +236,10 @@ class HotkeyManager:
                 on_release=on_release,
             )
             self._key_listener.start()
+            return True
         except Exception as e:
             print(f"Warning: Could not start ctrl listener: {e}")
+            return False
 
     def _on_ctrl_press(self) -> None:
         """Handle ctrl key press for triple-ctrl detection."""

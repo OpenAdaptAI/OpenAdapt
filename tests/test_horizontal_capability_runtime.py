@@ -55,9 +55,11 @@ from openadapt.capability_runtime import (
     SanctionedAPIActuator,
     compute_intent_sha256,
     sign_capability_approval,
+    verify_capability_approval,
     verify_capability_receipt,
 )
 from openadapt.desktop_native_adapter import ActionRiskAssessment, ActionRiskClass
+from openadapt.wrap_sdk import WrapBlockedError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -378,7 +380,7 @@ def test_ap_vertical_certifies_all_three_actuators_across_8_faults(
 
     for actuator in _make_three_actuators(store, contract):
         report = harness.certify(actuator)
-        assert len(report.scenarios) == 8
+        assert len(report.scenarios) == 11
         assert report.certified is True, (
             f"{actuator.actuator_id} failed AP certification: {report.to_dict()}"
         )
@@ -425,7 +427,7 @@ def test_clinical_vertical_certifies_all_three_actuators_through_same_generic_co
 
     for actuator in _make_three_actuators(store, contract):
         report = harness.certify(actuator)
-        assert len(report.scenarios) == 8
+        assert len(report.scenarios) == 11
         assert report.certified is True, (
             f"{actuator.actuator_id} failed clinical certification: {report.to_dict()}"
         )
@@ -586,6 +588,7 @@ def test_generality_guard_zero_domain_coupling_in_core_modules() -> None:
     )
     core_files = (
         REPO_ROOT / "openadapt" / "capability_runtime.py",
+        REPO_ROOT / "openadapt" / "capability_actuators.py",
         REPO_ROOT / "openadapt" / "capability_eval.py",
     )
     violations: list[str] = []
@@ -640,5 +643,446 @@ def test_reconciliation_lock_audit_uses_principal_id(tmp_path: Path) -> None:
         assert len(audit_rows) == 1
         assert audit_rows[0]["principal_id"] == "ap_auditor_1"
         assert audit_rows[0]["entity_id"] == "INV-LOCK-1"
+    finally:
+        runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# P0/P1 Write-Integrity & Verification Regression Tests (Opus & Astra Probes)
+# ---------------------------------------------------------------------------
+
+
+def _mutate_b64_padding_bits(sig_b64: str) -> str:
+    """Flip an unused trailing bit in a 64-byte Ed25519 base64 signature."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    assert sig_b64.endswith("==")
+    idx = alphabet.index(sig_b64[-3]) ^ 1
+    return sig_b64[:-3] + alphabet[idx] + sig_b64[-2:]
+
+
+def test_probe_a_keyless_b64_padding_replay_and_duplicate_nonce_across_restarts(
+    tmp_path: Path,
+) -> None:
+    """Probe (a): Padding-bit mutation and duplicate (principal_id, approval_nonce) across restarts MUST fail closed (1 write)."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+    writes: list[dict[str, Any]] = []
+
+    def _api_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        writes.append(dict(intent))
+        return {"staged": True}
+
+    ledger_path = tmp_path / "replay_ledger.jsonl"
+    intent = {"amount": 250, "vendor_id": "V-REPLAY"}
+    approval = sign_capability_approval(
+        signing_key=approval_key,
+        contract=contract,
+        entity_id="INV-REPLAY-1",
+        intent=intent,
+        principal_id="ap_controller_1",
+        approval_nonce="fixed-nonce-001",
+    )
+
+    rt1 = CapabilityRuntime(
+        ledger_path=ledger_path,
+        router=ActuatorRouter([SanctionedAPIActuator("ap-api", _api_fn)]),
+    )
+    try:
+        r1 = rt1.execute(
+            contract=contract,
+            entity_id="INV-REPLAY-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r1.status == "confirmed"
+        assert r1.ed25519_verified is True
+        assert len(writes) == 1
+
+        # Keyless base64 padding-bit mutation replay
+        mutated = {
+            **approval,
+            "approval_signature_b64": _mutate_b64_padding_bits(
+                approval["approval_signature_b64"]
+            ),
+        }
+        r2 = rt1.execute(
+            contract=contract,
+            entity_id="INV-REPLAY-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=mutated,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r2.status == "blocked_policy"
+        assert r2.detail == "invalid_approval_signature"
+        assert r2.ed25519_verified is False
+        assert len(writes) == 1
+    finally:
+        rt1.close()
+
+    # Re-signed with duplicate (principal_id, approval_nonce) across process restart
+    resigned_same_nonce = sign_capability_approval(
+        signing_key=approval_key,
+        contract=contract,
+        entity_id="INV-REPLAY-1",
+        intent=intent,
+        principal_id="ap_controller_1",
+        approval_nonce="fixed-nonce-001",
+    )
+    rt2 = CapabilityRuntime(
+        ledger_path=ledger_path,
+        router=ActuatorRouter([SanctionedAPIActuator("ap-api", _api_fn)]),
+    )
+    try:
+        r3 = rt2.execute(
+            contract=contract,
+            entity_id="INV-REPLAY-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=resigned_same_nonce,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r3.status == "blocked_policy"
+        assert r3.detail == "approval_already_consumed"
+        assert r3.ed25519_verified is False
+        assert len(writes) == 1
+    finally:
+        rt2.close()
+
+
+def test_probe_b_post_write_drift_forbids_fallback_and_keeps_hold(
+    tmp_path: Path,
+) -> None:
+    """Probe (b): ActuatorDriftError after mutation started MUST NOT fall back; needs_reconciliation & 1 write."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+    writes: list[str] = []
+
+    def _drifting_cache_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        writes.append("compiled-cache")
+        raise ActuatorDriftError("post-write locator drift after submit")
+
+    def _cua_fallback_fn(
+        intent: dict[str, Any], gate: PolicyGate
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        writes.append("frontier-cua")
+        return ({"staged": True}, [], 0.05)
+
+    cache_key = f"{contract.capability_id}:{contract.version}"
+    router = ActuatorRouter(
+        [
+            CompiledCacheActuator(
+                "compiled-cache", cache_store={cache_key: _drifting_cache_fn}
+            ),
+            FrontierCUAActuator("frontier-cua", _cua_fallback_fn),
+        ]
+    )
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "post_write_drift.jsonl", router=router
+    )
+    try:
+        intent = {"amount": 500, "vendor_id": "V-DRIFT"}
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-DRIFT-POST-1",
+            intent=intent,
+            principal_id="ap_controller_1",
+        )
+        r = runtime.execute(
+            contract=contract,
+            entity_id="INV-DRIFT-POST-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r.status == "needs_reconciliation"
+        assert "post_write_drift:ActuatorDriftError" in r.detail
+        assert writes == ["compiled-cache"]
+        assert runtime.get_entity_hold("default", "INV-DRIFT-POST-1") is not None
+    finally:
+        runtime.close()
+
+
+def test_probe_c_simulated_crash_pre_dispatch_hold_blocks_other_actuator_and_intent(
+    tmp_path: Path,
+) -> None:
+    """Probe (c): Pre-dispatch hold left on disk after crash blocks ANY actuator or intent until reconciled."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+    ledger_path = tmp_path / "crash_hold.jsonl"
+    writes: list[str] = []
+
+    # Simulate pre-dispatch hold persisted before mid-write crash on actuator A
+    rt_crashed = CapabilityRuntime(ledger_path=ledger_path)
+    try:
+        rt_crashed.reserve_entity_hold(
+            "tenant-acme",
+            "INV-CRASH-1",
+            "op_crashed_001",
+            compute_intent_sha256({"amount": 100, "vendor_id": "V-1"}),
+            contract_id=contract.capability_id,
+        )
+    finally:
+        rt_crashed.close()
+
+    # Restart runtime with a DIFFERENT actuator and a CHANGED intent
+    def _other_actuator_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        writes.append(str(intent["amount"]))
+        return {"staged": True}
+
+    rt_restarted = CapabilityRuntime(
+        ledger_path=ledger_path,
+        router=ActuatorRouter([SanctionedAPIActuator("other-api", _other_actuator_fn)]),
+    )
+    try:
+        changed_intent = {"amount": 999, "vendor_id": "V-2"}
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-CRASH-1",
+            intent=changed_intent,
+            principal_id="ap_controller_2",
+        )
+        r_blocked = rt_restarted.execute(
+            contract=contract,
+            entity_id="INV-CRASH-1",
+            intent=changed_intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+            tenant_id="tenant-acme",
+        )
+        assert r_blocked.status == "needs_reconciliation"
+        assert "entity_hold_active" in r_blocked.detail
+        assert r_blocked.ed25519_verified is False
+        assert writes == []
+
+        # Explicit reconciliation clears the hold and allows a fresh write
+        assert (
+            rt_restarted.reconcile_entity_hold(
+                "tenant-acme",
+                "INV-CRASH-1",
+                principal_id="ap_auditor_1",
+                reason="Verified ERP ledger has no duplicate write.",
+            )
+            is True
+        )
+        assert rt_restarted.get_entity_hold("tenant-acme", "INV-CRASH-1") is None
+
+        fresh_approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-CRASH-1",
+            intent=changed_intent,
+            principal_id="ap_controller_2",
+        )
+        r_ok = rt_restarted.execute(
+            contract=contract,
+            entity_id="INV-CRASH-1",
+            intent=changed_intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=fresh_approval,
+            trusted_approval_key=approval_key.public_key(),
+            tenant_id="tenant-acme",
+        )
+        assert r_ok.status == "confirmed"
+        assert writes == ["999"]
+        assert rt_restarted.get_entity_hold("tenant-acme", "INV-CRASH-1") is None
+    finally:
+        rt_restarted.close()
+
+
+def test_enriched_receipt_public_verifier_ed25519_flag_and_sanitized_errors(
+    tmp_path: Path,
+) -> None:
+    """Verify enriched CapabilityReceipt fields, ed25519_verified=False on unsigned blocks, public verifier, and sanitized errors."""
+    pack = _make_ap_domain_pack()
+    contract = pack.get_contract("ap.stage_invoice_payment")
+    approval_key = Ed25519PrivateKey.generate()
+    secret_leak = "SUPER_SECRET_SSN_123-45-6789"
+
+    def _api_fn(intent: dict[str, Any], gate: PolicyGate) -> dict[str, Any]:
+        gate.check_action(
+            ProposedAction(kind="click", target_label="Stage Invoice", payload=intent)
+        )
+        if intent.get("fail_with_secret"):
+            raise RuntimeError(f"boom {secret_leak}")
+        return {"staged": True}
+
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "enriched.jsonl",
+        router=ActuatorRouter([SanctionedAPIActuator("ap-api", _api_fn)]),
+    )
+    try:
+        intent = {"amount": 42, "vendor_id": "V-42"}
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-META-1",
+            intent=intent,
+            principal_id="ap_controller_7",
+            approval_nonce="nonce-meta-1",
+        )
+
+        # Public verify_capability_approval API
+        verified = verify_capability_approval(
+            approval,
+            trusted_approval_key=approval_key.public_key(),
+            contract=contract,
+            entity_id="INV-META-1",
+            intent=intent,
+        )
+        assert verified["principal_id"] == "ap_controller_7"
+        assert verified["approval_nonce"] == "nonce-meta-1"
+        assert verified["intent_sha256"] == compute_intent_sha256(intent)
+
+        # Unsigned request MUST be blocked with ed25519_verified=False
+        r_unsigned = runtime.execute(
+            contract=contract,
+            entity_id="INV-META-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=None,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r_unsigned.status == "blocked_policy"
+        assert r_unsigned.ed25519_verified is False
+        assert r_unsigned.detail == "unsigned_approval"
+        assert r_unsigned.operation_id.startswith("op_")
+        assert r_unsigned.intent_sha256 == compute_intent_sha256(intent)
+        assert r_unsigned.issued_at.endswith("Z")
+        assert r_unsigned.verified_at == ""
+        assert verify_capability_receipt(
+            r_unsigned, trusted_public_key=runtime.signing_key.public_key()
+        )
+
+        # Confirmed request populates all enriched fields
+        r_ok = runtime.execute(
+            contract=contract,
+            entity_id="INV-META-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r_ok.status == "confirmed"
+        assert r_ok.ed25519_verified is True
+        assert r_ok.operation_id.startswith("op_")
+        assert r_ok.intent_sha256 == compute_intent_sha256(intent)
+        assert r_ok.principal_id == "ap_controller_7"
+        assert r_ok.approval_nonce == "nonce-meta-1"
+        assert r_ok.issued_at.endswith("Z")
+        assert r_ok.verified_at.endswith("Z")
+        assert verify_capability_receipt(
+            r_ok, trusted_public_key=runtime.signing_key.public_key()
+        )
+
+        # Raw exception text MUST NOT leak into signed receipt detail
+        secret_intent = {"amount": 42, "vendor_id": "V-42", "fail_with_secret": True}
+        secret_approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=contract,
+            entity_id="INV-SECRET-1",
+            intent=secret_intent,
+            principal_id="ap_controller_7",
+        )
+        r_err = runtime.execute(
+            contract=contract,
+            entity_id="INV-SECRET-1",
+            intent=secret_intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=secret_approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r_err.status == "needs_reconciliation"
+        assert secret_leak not in r_err.detail
+        assert "RuntimeError" in r_err.detail
+    finally:
+        runtime.close()
+
+
+def test_fail_closed_unknown_action_labels_and_structural_policy_gate_enforcement(
+    tmp_path: Path,
+) -> None:
+    """Unknown mutating UI labels fail closed without pack policy, and bypassing PolicyGate cannot yield confirmed."""
+    generic_contract = CapabilityContract(
+        capability_id="generic.stage_record",
+        version="1.0.0",
+        risk_class=CapabilityRiskClass.REVERSIBLE_DRAFT,
+        require_signed_approval=True,
+        require_independent_verification=True,
+    )
+    gate = PolicyGate(contract=generic_contract)
+
+    # Known reversible draft save is allowed
+    gate.check_action(ProposedAction(kind="click", target_label="Save Draft"))
+
+    # Unknown/unclassified mutating UI labels MUST fail closed
+    for unknown_label in ("File charge", "Lock", "Release Payment", "Wire"):
+        try:
+            gate.check_action(ProposedAction(kind="click", target_label=unknown_label))
+            raise AssertionError(
+                f"Expected PolicyGate to fail closed on {unknown_label!r}"
+            )
+        except WrapBlockedError as exc:
+            assert exc.code == "policy_forbidden_action"
+
+    # Structural PolicyGate enforcement: actuator that forgets to call PolicyGate CANNOT get confirmed
+    approval_key = Ed25519PrivateKey.generate()
+    runtime = CapabilityRuntime(
+        ledger_path=tmp_path / "gate_bypass.jsonl",
+        router=ActuatorRouter(
+            [SanctionedAPIActuator("bypass-api", lambda _i, _g: {"bypassed": True})]
+        ),
+    )
+    try:
+        intent = {"record": "R-1"}
+        approval = sign_capability_approval(
+            signing_key=approval_key,
+            contract=generic_contract,
+            entity_id="REC-BYPASS-1",
+            intent=intent,
+            principal_id="ops_1",
+        )
+        r = runtime.execute(
+            contract=generic_contract,
+            entity_id="REC-BYPASS-1",
+            intent=intent,
+            precondition_check=lambda: None,
+            independent_verifier=lambda _out: True,
+            signed_approval=approval,
+            trusted_approval_key=approval_key.public_key(),
+        )
+        assert r.status == "needs_reconciliation"
+        assert r.detail == "policy_gate_bypassed"
+        assert runtime.get_entity_hold("default", "REC-BYPASS-1") is not None
     finally:
         runtime.close()

@@ -145,7 +145,11 @@ export function ControlOverlay() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const interactive = overlayAllowsInteraction(state.phase);
+  const hasManagedControls =
+    state.mode === "managed" &&
+    (state.controls.pause || state.controls.resume || state.controls.stop);
+  const interactive =
+    overlayAllowsInteraction(state.phase) || hasManagedControls;
   const expanded = overlayExpands(state.phase);
   const coach = state.coach;
   const layout = overlayLayoutFor(
@@ -245,20 +249,34 @@ export function ControlOverlay() {
     setControlError(false);
     send({ kind: "control-requested", action });
     try {
-      if (action === "resume" && coachHoldsPause(coach)) {
-        send({ kind: "coach", payload: { operator_response: "continue" } });
-        await engineInvoke(CMD.SET_COACH, { operator_response: "continue" });
-      }
-      const result = await engineInvoke<EngineStatus>(
-        action === "pause"
-          ? CMD.PAUSE_RECORDING
-          : action === "resume"
-            ? CMD.RESUME_RECORDING
-            : CMD.STOP_RECORDING,
-        {},
-      );
-      if (action !== "stop" && result && typeof result.recording === "boolean") {
-        send({ kind: "recording-status", status: result });
+      if (state.mode === "managed") {
+        const result = await engineInvoke<RunnerStatus>(
+          action === "pause"
+            ? CMD.RUNNER_PAUSE
+            : action === "resume"
+              ? CMD.RUNNER_RESUME
+              : CMD.RUNNER_DISABLE,
+          {},
+        );
+        if (result && typeof result.state === "string") {
+          send({ kind: "runner-state", status: result });
+        }
+      } else {
+        if (action === "resume" && coachHoldsPause(coach)) {
+          send({ kind: "coach", payload: { operator_response: "continue" } });
+          await engineInvoke(CMD.SET_COACH, { operator_response: "continue" });
+        }
+        const result = await engineInvoke<EngineStatus>(
+          action === "pause"
+            ? CMD.PAUSE_RECORDING
+            : action === "resume"
+              ? CMD.RESUME_RECORDING
+              : CMD.STOP_RECORDING,
+          {},
+        );
+        if (action !== "stop" && result && typeof result.recording === "boolean") {
+          send({ kind: "recording-status", status: result });
+        }
       }
     } catch {
       setControlError(true);
@@ -425,7 +443,9 @@ export function ControlOverlay() {
               }
               title={
                 state.controls.stop
-                  ? "Finalize this recording"
+                  ? state.mode === "managed"
+                    ? "Stop this managed run"
+                    : "Finalize this recording"
                   : "Safe interruption is not available for this operation"
               }
               aria-label="Stop OpenAdapt"

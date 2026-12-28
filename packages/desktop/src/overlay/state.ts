@@ -326,6 +326,14 @@ export function reduceControlOverlay(
       };
     }
     case "runner-state":
+      if (
+        state.mode === "managed" &&
+        ((state.phase === "pausing" && input.status.state === "running") ||
+          (state.phase === "resuming" && input.status.state === "paused") ||
+          (state.phase === "stopping" && input.status.state === "running"))
+      ) {
+        return state;
+      }
       if (input.status.state === "running") {
         return {
           ...state,
@@ -334,11 +342,40 @@ export function reduceControlOverlay(
           mode: "managed",
           surface: state.surface,
           localWorkflowLabel: "Managed workflow",
-          controls: { pause: false, resume: false, stop: false },
+          controls: { pause: true, resume: false, stop: true },
           pausePrompt: null,
         };
       }
-      if (state.mode !== "managed" || state.phase !== "executing") return state;
+      if (input.status.state === "paused") {
+        return {
+          ...state,
+          visible: true,
+          phase: "paused",
+          mode: "managed",
+          surface: state.surface,
+          localWorkflowLabel: "Managed workflow",
+          controls: { pause: false, resume: true, stop: true },
+          pausePrompt: null,
+        };
+      }
+      if (input.status.state === "stopping" && state.mode === "managed") {
+        return {
+          ...state,
+          visible: true,
+          phase: "stopping",
+          controls: { pause: false, resume: false, stop: false },
+        };
+      }
+      if (
+        state.mode !== "managed" ||
+        (state.phase !== "executing" &&
+          state.phase !== "paused" &&
+          state.phase !== "pausing" &&
+          state.phase !== "resuming" &&
+          state.phase !== "stopping")
+      ) {
+        return state;
+      }
       {
         const result = managedRunResult(
           input.status.last_runs[0]?.outcome,
@@ -348,6 +385,7 @@ export function reduceControlOverlay(
           ...state,
           visible: true,
           phase: result.phase,
+          controls: { pause: false, resume: false, stop: false },
           pausePrompt: result.prompt,
         };
       }

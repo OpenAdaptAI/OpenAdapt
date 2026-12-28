@@ -415,3 +415,56 @@ it("badges only states that differ from working normally", () => {
   expect(overlaySafetyLabel("verified")).toBe("VERIFIED");
   expect(overlaySafetyLabel("halted")).toBe("HALTED");
 });
+
+it("enables authoritative pause, resume, and stop controls during managed execution", () => {
+  const running = reduceControlOverlay(EMPTY_OVERLAY_STATE, {
+    kind: "runner-state",
+    status: { enabled: true, state: "running", last_runs: [] },
+  });
+  expect(running).toMatchObject({
+    visible: true,
+    phase: "executing",
+    mode: "managed",
+    controls: { pause: true, resume: false, stop: true },
+  });
+
+  const pausing = reduceControlOverlay(running, {
+    kind: "control-requested",
+    action: "pause",
+  });
+  expect(pausing.phase).toBe("pausing");
+  expect(pausing.controls).toEqual({ pause: false, resume: false, stop: false });
+
+  // Stale running polls while pausing do not clobber the transition.
+  const stillPausing = reduceControlOverlay(pausing, {
+    kind: "runner-state",
+    status: { enabled: true, state: "running", last_runs: [] },
+  });
+  expect(stillPausing.phase).toBe("pausing");
+
+  const paused = reduceControlOverlay(stillPausing, {
+    kind: "runner-state",
+    status: { enabled: true, state: "paused", last_runs: [] },
+  });
+  expect(paused).toMatchObject({
+    visible: true,
+    phase: "paused",
+    mode: "managed",
+    controls: { pause: false, resume: true, stop: true },
+  });
+
+  const ended = reduceControlOverlay(paused, {
+    kind: "runner-state",
+    status: {
+      enabled: false,
+      state: "disabled",
+      last_runs: [{ run_id: "r1", outcome: "CANCELED" }],
+    },
+  });
+  expect(ended).toMatchObject({
+    visible: true,
+    phase: "halted",
+    controls: { pause: false, resume: false, stop: false },
+    pausePrompt: "Stopped before saving",
+  });
+});

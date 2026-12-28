@@ -226,9 +226,11 @@ class TestLinuxDialogsSeparateFailureFromAnswer:
 
     def test_prompt_input_raises_when_nothing_can_ask(self):
         handler = LinuxHandler()
-        with patch("subprocess.run", return_value=self._result(255)), patch.dict(
-            sys.modules, {"tkinter": None}
-        ), pytest.raises(DialogUnavailableError):
+        with (
+            patch("subprocess.run", return_value=self._result(255)),
+            patch.dict(sys.modules, {"tkinter": None}),
+            pytest.raises(DialogUnavailableError),
+        ):
             handler.prompt_input("t", "m")
 
     def test_confirm_dialog_exit_1_is_a_real_no(self):
@@ -253,9 +255,11 @@ class TestLinuxDialogsSeparateFailureFromAnswer:
 
     def test_confirm_dialog_raises_rather_than_answering_no_for_the_user(self):
         handler = LinuxHandler()
-        with patch("subprocess.run", return_value=self._result(255)), patch.dict(
-            sys.modules, {"tkinter": None}
-        ), pytest.raises(DialogUnavailableError):
+        with (
+            patch("subprocess.run", return_value=self._result(255)),
+            patch.dict(sys.modules, {"tkinter": None}),
+            pytest.raises(DialogUnavailableError),
+        ):
             handler.confirm_dialog("t", "m")
 
 
@@ -264,15 +268,17 @@ class TestWindowsDialogsSeparateFailureFromAnswer:
         handler = WindowsHandler()
         # Block BOTH mechanisms, on every OS: blocking ctypes matters on
         # Windows runners, where the real MessageBoxW would block forever.
-        with patch.dict(
-            sys.modules, {"ctypes": None, "tkinter": None}
-        ), pytest.raises(DialogUnavailableError):
+        with (
+            patch.dict(sys.modules, {"ctypes": None, "tkinter": None}),
+            pytest.raises(DialogUnavailableError),
+        ):
             handler.confirm_dialog("t", "m")
 
     def test_prompt_input_raises_when_no_dialog_can_be_shown(self):
         handler = WindowsHandler()
-        with patch.dict(sys.modules, {"tkinter": None}), pytest.raises(
-            DialogUnavailableError
+        with (
+            patch.dict(sys.modules, {"tkinter": None}),
+            pytest.raises(DialogUnavailableError),
         ):
             handler.prompt_input("t", "m")
 
@@ -328,16 +334,17 @@ class TestSettingsOpensTrayJson:
         ("handler_class", "command"),
         [(MacOSHandler, ["open", "-t"]), (LinuxHandler, ["xdg-open"])],
     )
-    def test_opens_the_file_and_reports_success(
-        self, tmp_path, handler_class, command
-    ):
+    def test_opens_the_file_and_reports_success(self, tmp_path, handler_class, command):
         from openadapt_tray.config import TrayConfig
 
         config, path = self._config(tmp_path)
-        with patch.object(TrayConfig, "config_path", return_value=path), patch(
-            "openadapt_tray.platform.base.subprocess.run",
-            return_value=subprocess.CompletedProcess([], 0, b"", b""),
-        ) as run:
+        with (
+            patch.object(TrayConfig, "config_path", return_value=path),
+            patch(
+                "openadapt_tray.platform.base.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, b"", b""),
+            ) as run,
+        ):
             assert handler_class().open_settings_dialog(config) is True
         assert run.call_args.args[0] == [*command, str(path)]
         assert path.exists()
@@ -346,9 +353,10 @@ class TestSettingsOpensTrayJson:
         from openadapt_tray.config import TrayConfig
 
         config, path = self._config(tmp_path)
-        with patch.object(TrayConfig, "config_path", return_value=path), patch(
-            "openadapt_tray.platform.windows.subprocess.Popen"
-        ) as popen:
+        with (
+            patch.object(TrayConfig, "config_path", return_value=path),
+            patch("openadapt_tray.platform.windows.subprocess.Popen") as popen,
+        ):
             assert WindowsHandler().open_settings_dialog(config) is True
         assert popen.call_args.args[0] == ["notepad.exe", str(path)]
 
@@ -356,9 +364,12 @@ class TestSettingsOpensTrayJson:
         from openadapt_tray.config import TrayConfig
 
         config, path = self._config(tmp_path)
-        with patch.object(TrayConfig, "config_path", return_value=path), patch(
-            "openadapt_tray.platform.windows.subprocess.Popen",
-            side_effect=FileNotFoundError,
+        with (
+            patch.object(TrayConfig, "config_path", return_value=path),
+            patch(
+                "openadapt_tray.platform.windows.subprocess.Popen",
+                side_effect=FileNotFoundError,
+            ),
         ):
             assert WindowsHandler().open_settings_dialog(config) is False
 
@@ -366,9 +377,12 @@ class TestSettingsOpensTrayJson:
         from openadapt_tray.config import TrayConfig
 
         config, path = self._config(tmp_path)
-        with patch.object(TrayConfig, "config_path", return_value=path), patch(
-            "openadapt_tray.platform.base.subprocess.run",
-            return_value=subprocess.CompletedProcess([], 1, b"", b"no editor"),
+        with (
+            patch.object(TrayConfig, "config_path", return_value=path),
+            patch(
+                "openadapt_tray.platform.base.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 1, b"", b"no editor"),
+            ),
         ):
             assert LinuxHandler().open_settings_dialog(config) is False
 
@@ -376,8 +390,155 @@ class TestSettingsOpensTrayJson:
         from openadapt_tray.config import TrayConfig
 
         config, path = self._config(tmp_path)
-        with patch.object(TrayConfig, "config_path", return_value=path), patch(
-            "openadapt_tray.platform.base.subprocess.run",
-            side_effect=FileNotFoundError,
+        with (
+            patch.object(TrayConfig, "config_path", return_value=path),
+            patch(
+                "openadapt_tray.platform.base.subprocess.run",
+                side_effect=FileNotFoundError,
+            ),
         ):
             assert LinuxHandler().open_settings_dialog(config) is False
+
+
+class TestMacOSAppleScriptSecurityAndCancel:
+    """Verify argv-only AppleScript invocation, -128 cancel, hidden input, and plist."""
+
+    PAYLOADS = (
+        'foo" & (do shell script "id") & "',
+        'back\\slash\\"quote',
+        "line1\nline2\r\nline3",
+        "unicode — café 日本語 🔐",
+    )
+
+    @pytest.mark.parametrize("payload", PAYLOADS)
+    def test_prompt_input_passes_payload_via_argv_never_interpolated(self, payload):
+        handler = MacOSHandler()
+        ok = subprocess.CompletedProcess([], 0, "answer\n", "")
+        with patch("subprocess.run", return_value=ok) as run:
+            assert handler.prompt_input(payload, payload) == "answer"
+
+        cmd = run.call_args.args[0]
+        assert cmd[0:2] == ["osascript", "-e"]
+        script = cmd[2]
+        assert "on run argv" in script
+        assert "item 1 of argv" in script
+        assert "item 2 of argv" in script
+        assert payload not in script
+        assert cmd[3:] == ["--", payload, payload]
+
+    @pytest.mark.parametrize("payload", PAYLOADS)
+    def test_confirm_dialog_passes_payload_via_argv_never_interpolated(self, payload):
+        handler = MacOSHandler()
+        ok = subprocess.CompletedProcess([], 0, "OK\n", "")
+        with patch("subprocess.run", return_value=ok) as run:
+            assert handler.confirm_dialog(payload, payload) is True
+
+        cmd = run.call_args.args[0]
+        assert cmd[0:2] == ["osascript", "-e"]
+        script = cmd[2]
+        assert "on run argv" in script
+        assert payload not in script
+        assert cmd[3:] == ["--", payload, payload]
+
+    def test_user_canceled_128_is_not_dialog_unavailable(self):
+        handler = MacOSHandler()
+        canceled = subprocess.CompletedProcess(
+            [], 1, "", "execution error: User canceled. (-128)\n"
+        )
+        with patch("subprocess.run", return_value=canceled):
+            assert handler.prompt_input("Title", "Message") is None
+            assert handler.confirm_dialog("Title", "Message") is False
+
+    def test_macos_hidden_prompt_uses_hidden_answer(self):
+        handler = MacOSHandler()
+        ok = subprocess.CompletedProcess([], 0, "s3cr3t\n", "")
+        with patch("subprocess.run", return_value=ok) as run:
+            assert (
+                handler.prompt_input("API Key", "Enter token:", hidden=True) == "s3cr3t"
+            )
+
+        cmd = run.call_args.args[0]
+        assert "with hidden answer" in cmd[2]
+        assert cmd[3:] == ["--", "Enter token:", "API Key"]
+
+    def test_macos_launch_agent_plist_uses_list_program_arguments_and_0600(
+        self, tmp_path, monkeypatch
+    ):
+        import plistlib
+        import stat
+
+        monkeypatch.setattr("openadapt_tray.platform.macos.Path.home", lambda: tmp_path)
+        handler = MacOSHandler()
+        with (
+            patch("openadapt_tray.platform.macos.shutil.which", return_value=None),
+            patch("subprocess.run") as run,
+        ):
+            assert handler.setup_autostart(True) is True
+
+        plist_path = tmp_path / "Library/LaunchAgents/ai.openadapt.tray.plist"
+        assert plist_path.exists()
+        assert stat.S_IMODE(plist_path.stat().st_mode) == 0o600
+
+        parsed = plistlib.loads(plist_path.read_bytes())
+        assert parsed["Label"] == "ai.openadapt.tray"
+        assert parsed["ProgramArguments"] == [sys.executable, "-m", "openadapt_tray"]
+        assert parsed["LimitLoadToSessionType"] == "Aqua"
+        assert parsed["RunAtLoad"] is True
+        assert parsed["KeepAlive"] is False
+        run.assert_called_once_with(["launchctl", "load", str(plist_path)], check=True)
+
+
+class TestHiddenSecretPromptCrossPlatform:
+    """Verify hidden=True secret entry on Windows and Linux handlers."""
+
+    def test_windows_hidden_prompt_masks_with_asterisk(self):
+        import types
+
+        fake_tk = types.ModuleType("tkinter")
+        fake_root = MagicMock()
+        fake_tk.Tk = MagicMock(return_value=fake_root)
+        fake_simpledialog = types.ModuleType("tkinter.simpledialog")
+        fake_simpledialog.askstring = MagicMock(return_value="secret-val")
+        fake_tk.simpledialog = fake_simpledialog
+
+        handler = WindowsHandler()
+        with patch.dict(
+            sys.modules,
+            {"tkinter": fake_tk, "tkinter.simpledialog": fake_simpledialog},
+        ):
+            result = handler.prompt_input("Token", "Enter token:", hidden=True)
+
+        assert result == "secret-val"
+        fake_simpledialog.askstring.assert_called_once_with(
+            "Token", "Enter token:", parent=fake_root, show="*"
+        )
+
+    def test_linux_hidden_prompt_uses_zenity_password(self):
+        handler = LinuxHandler()
+        ok = subprocess.CompletedProcess([], 0, "secret-val\n", "")
+        with patch("subprocess.run", return_value=ok) as run:
+            assert (
+                handler.prompt_input("Token", "Enter token:", hidden=True)
+                == "secret-val"
+            )
+
+        cmd = run.call_args.args[0]
+        assert cmd == ["zenity", "--password", "--title=Token"]
+
+    def test_linux_hidden_prompt_falls_back_to_kdialog_password(self):
+        handler = LinuxHandler()
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            if cmd[0] == "zenity":
+                raise FileNotFoundError("zenity")
+            return subprocess.CompletedProcess([], 0, "secret-val\n", "")
+
+        with patch("subprocess.run", side_effect=fake_run):
+            assert (
+                handler.prompt_input("Token", "Enter token:", hidden=True)
+                == "secret-val"
+            )
+
+        assert seen[-1] == ["kdialog", "--password", "Enter token:", "--title", "Token"]
