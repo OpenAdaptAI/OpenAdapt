@@ -68,7 +68,10 @@ def _parse_mbox(raw_text: Any) -> dict[str, dict[str, str]] | None:
     for line in lines:
         if line.startswith("From "):
             envelope_parts = line.split()
-            if len(envelope_parts) < 3 or not _SYNTHETIC_ADDR_RE.match(envelope_parts[1]):
+            # Thunderbird itself writes "From - <date>" instead of the sender's address.
+            if len(envelope_parts) < 3 or not (
+                envelope_parts[1] == "-" or _SYNTHETIC_ADDR_RE.match(envelope_parts[1])
+            ):
                 return None
             if current is not None:
                 chunks.append(current)

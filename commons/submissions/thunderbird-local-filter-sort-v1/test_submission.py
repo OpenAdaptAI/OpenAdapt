@@ -97,6 +97,16 @@ def test_metamorphic_mbox_order_and_and_clause_order_accepted() -> None:
     assert reward == 1.0
 
 
+def test_thunderbird_envelope_without_an_address_accepted() -> None:
+    before, after = _clean_pair(seed=1)
+    variant = dict(after)
+    variant["invoices_mbox"] = after["invoices_mbox"].replace(
+        "From billing@example.com ", "From - "
+    )
+    assert variant["invoices_mbox"].count("From - ") == 3
+    assert exact_thunderbird_filter_sort(before, variant, GOAL) == ("verified", 1.0)
+
+
 @pytest.mark.parametrize(
     ("field", "find_text", "replace_text"),
     [
