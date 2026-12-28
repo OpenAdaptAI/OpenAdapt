@@ -35,7 +35,7 @@ In a 103-case `.ods` stress audit (`62` wrong edits and `41` valid solutions, in
 
 The five untouched-surface checks run in this repository on every pull request. The perturbation probes do not.
 
-Read the full breakdown, root causes, and limitations in [`CALC_VERIFIER_AUDIT.md`](CALC_VERIFIER_AUDIT.md).
+Read the full breakdown, root causes, and limitations in [`CALC_VERIFIER_AUDIT.md`](CALC_VERIFIER_AUDIT.md), and our 100-run audit of real MIT-licensed `OSWorld-Verified` `PASS` trajectories in [`OSWORLD_100_AUDIT.md`](OSWORLD_100_AUDIT.md).
 
 Guides: [Attribution Charter](CHARTER.md), [Grade the Grader GitHub Action](GRADE_THE_GRADER.md), [Harbor and Prime Intellect `verifiers`](HARBOR_AND_VERIFIERS.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
 
