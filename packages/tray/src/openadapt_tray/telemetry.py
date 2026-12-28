@@ -11,6 +11,8 @@ A recording the tray shows is also reported by the package that made it
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from openadapt_tray import _telemetry_core as core
 from openadapt_tray.state import TrayState
 
@@ -21,8 +23,9 @@ _RECORDING = frozenset(
 )
 
 
-def new_session() -> core.Session:
+def new_session(origin: Callable[[], str] | None = None) -> core.Session:
     """This run of the tray app."""
+    client.runner_origin = origin
     return core.Session(client.capture, surface="tray")
 
 

@@ -1,7 +1,7 @@
 {
  "click": "8.5.0",
  "help": {
-  "openadapt": "Usage: openadapt [OPTIONS] COMMAND [ARGS]...\n\n  Record, compile and run workflows with OpenAdapt.\n\n  Compile a demonstrated workflow into deterministic local replay. Healthy runs make no model calls;\n  configured checks can halt on ambiguity. Native and remote substrates use platform-specific extras\n  and permissions; training/evaluation commands are research.\n\n  Quick Start (uv fetches Python 3.12 if needed):\n      uvx --python 3.12 openadapt@latest quickstart\n  Or, on Python 3.11-3.14 (3.11-3.13 on an Intel Mac):\n      python -m pip install --upgrade openadapt\n      openadapt quickstart\n\n  Manual Demo Lifecycle:\n      openadapt flow demo-record --out rec\n      openadapt compile rec --out bundle --name demo\n      openadapt flow lint bundle\n      openadapt flow certify bundle --policy permissive\n      openadapt flow replay bundle --demo-app\n\n  Lint lists the demo's coverage gaps. The demo has warnings, so `lint --strict` exits 1 on it. The\n  manual demo is runnable but not certified for consequential work. Use `openadapt flow tutorial`\n  for the effect-verified first run.\n\n  Give an MCP client your compiled workflows:\n      openadapt agent serve --bundles DIR --mode production\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo      Try the demonstration and tutorial\n  verify    Check effects, receipts, and evidence\n  record    Record a task and its narration\n  teach     Teach a correction to a stopped workflow\n  compile   Compile and prepare workflow bundles\n  run       Run, resume, and route workflows\n  approve   Review and approve paused work\n  undo      Declare and run approved undo steps\n  qualify   Qualify a workflow for its intended use\n  repair    Review, test, and promote repairs\n  inspect   Inspect workflows, runs, and reports\n  workflow  Manage reusable workflow libraries\n  services  Run local services and connectors\n  setup     Configure connections, privacy, and access\n  research  Run benchmarks and research tools\n  kernel    Run the commit-boundary runtime (optional alpha extra)\n  mcpify    Serve compiled workflow packs or JIT plans as a local MCP server\n  wrap      Run an agent task, then reuse its checked compiled tool\n  test      Test an agent on real apps with planted faults, for CI\n  audit     Sample verified runs for statistical compliance spot-checks\n\nLegacy commands:\n  agent           Serve compiled workflows to an MCP client...\n  bench           Public benchmarks you can rerun with your...\n  capture         Standalone local human GUI capture...\n  cohort-receipt  Build or verify a zero-PHI Ed25519 Merkle...\n  connect         Connect this computer or VPC runner to...\n  deploy          Check this host and print the safe...\n  doctor          Check system requirements and dependencies.\n  eval            Research: evaluate computer-use models on...\n  flight          Record any agent you already run, and hold...\n  flow            Run the canonical demonstration compiler...\n  handoff         Hand a result to another agent with its...\n  hooks           Check a coding agent's writes to declared...\n  login           Sign in to OpenAdapt Cloud: `openadapt...\n  plan            Legacy (superseded by `openadapt kernel`):...\n  pool            Manage containerized xfreerdp3 + Xvfb...\n  prepare         Review prepare cards on this computer;...\n  proxy           Legacy (superseded by `openadapt kernel`):...\n  pull            Download a packaged workflow: `openadapt...\n  quickstart      Show OpenAdapt a task, then run it, stop...\n  receipt         Check, view and share a run's receipt:...\n  serve           Research: serve the training dashboard and...\n  shadow          Check each write your agent makes against...\n  support-bundle  Redact a run directory into a...\n  train           Research: train ML models on captured...\n  trust           Manage customer-owned Ed25519 signing keys.\n  version         Show version information for all packages.",
+  "openadapt": "Usage: openadapt [OPTIONS] COMMAND [ARGS]...\n\n  Record, compile and run workflows with OpenAdapt.\n\n  Compile a demonstrated workflow into deterministic local replay. Healthy runs make no model calls;\n  configured checks can halt on ambiguity. Native and remote substrates use platform-specific extras\n  and permissions; training/evaluation commands are research.\n\n  Quick Start (uv fetches Python 3.12 if needed):\n      uvx --python 3.12 openadapt@latest quickstart\n  Or, on Python 3.11-3.14 (3.11-3.13 on an Intel Mac):\n      python -m pip install --upgrade openadapt\n      openadapt quickstart\n\n  Manual Demo Lifecycle:\n      openadapt flow demo-record --out rec\n      openadapt compile rec --out bundle --name demo\n      openadapt flow lint bundle\n      openadapt flow certify bundle --policy permissive\n      openadapt flow replay bundle --demo-app\n\n  Lint lists the demo's coverage gaps. The demo has warnings, so `lint --strict` exits 1 on it. The\n  manual demo is runnable but not certified for consequential work. Use `openadapt flow tutorial`\n  for the effect-verified first run.\n\n  Give an MCP client your compiled workflows:\n      openadapt agent serve --bundles DIR --mode production\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo       Try the demonstration and tutorial\n  verify     Check effects, receipts, and evidence\n  record     Record a task and its narration\n  teach      Teach a correction to a stopped workflow\n  compile    Compile and prepare workflow bundles\n  run        Run, resume, and route workflows\n  approve    Review and approve paused work\n  undo       Declare and run approved undo steps\n  qualify    Qualify a workflow for its intended use\n  repair     Review, test, and promote repairs\n  inspect    Inspect workflows, runs, and reports\n  workflow   Manage reusable workflow libraries\n  services   Run local services and connectors\n  setup      Configure connections, privacy, and access\n  research   Run benchmarks and research tools\n  kernel     Run the commit-boundary runtime (optional alpha extra)\n  mcpify     Serve compiled workflow packs or JIT plans as a local MCP server\n  wrap       Run an agent task, then reuse its checked compiled tool\n  test       Test an agent on real apps with planted faults, for CI\n  audit      Sample verified runs for statistical compliance spot-checks\n  telemetry  See, inspect, or turn off anonymous usage stats\n\nLegacy commands:\n  agent           Serve compiled workflows to an MCP client...\n  bench           Public benchmarks you can rerun with your...\n  capture         Standalone local human GUI capture...\n  cohort-receipt  Build or verify a zero-PHI Ed25519 Merkle...\n  connect         Connect this computer or VPC runner to...\n  deploy          Check this host and print the safe...\n  doctor          Check system requirements and dependencies.\n  eval            Research: evaluate computer-use models on...\n  flight          Record any agent you already run, and hold...\n  flow            Run the canonical demonstration compiler...\n  handoff         Hand a result to another agent with its...\n  hooks           Check a coding agent's writes to declared...\n  login           Sign in to OpenAdapt Cloud: `openadapt...\n  plan            Legacy (superseded by `openadapt kernel`):...\n  pool            Manage containerized xfreerdp3 + Xvfb...\n  prepare         Review prepare cards on this computer;...\n  proxy           Legacy (superseded by `openadapt kernel`):...\n  pull            Download a packaged workflow: `openadapt...\n  quickstart      Show OpenAdapt a task, then run it, stop...\n  receipt         Check, view and share a run's receipt:...\n  serve           Research: serve the training dashboard and...\n  shadow          Check each write your agent makes against...\n  support-bundle  Redact a run directory into a...\n  train           Research: train ML models on captured...\n  trust           Manage customer-owned Ed25519 signing keys.\n  version         Show version information for all packages.",
   "openadapt approve": "Usage: openadapt approve [OPTIONS]\n\n  Run the canonical demonstration compiler and governed runtime.\n\n  Every argument passes to openadapt-flow unchanged. This keeps the launcher command list, help,\n  options, validation, and exit codes identical to the installed engine version.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt audit": "Usage: openadapt audit [OPTIONS] COMMAND [ARGS]...\n\n  Sample verified runs for statistical compliance spot-checks.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  sample  Draw a random statistical spot-check sample of verified runs.\n  status  Decide halt, certify or keep sampling from recorded reviewer verdicts.",
   "openadapt audit sample": "Usage: openadapt audit sample [OPTIONS]\n\n  Draw a random statistical spot-check sample of verified runs.\n\nOptions:\n  --receipts-dir, --input PATH    Path to receipts directory or JSONL ledger (default:\n                                  ~/.openadapt/verify).\n  --rate FLOAT                    Fraction of eligible runs to sample, in (0.0, 1.0].  [default:\n                                  0.05]\n  --count INTEGER                 Explicit number of runs to sample instead of using --rate.\n  --min-samples INTEGER           Minimum number of runs to sample (capped at eligible count).\n  --max-samples INTEGER           Maximum number of runs to sample.\n  --since TEXT                    Include only runs at or after this ISO date/timestamp or window\n                                  (e.g. 7d, 24h).\n  --seed TEXT                     Deterministic seed for reproducible sampling (omit for\n                                  cryptographic random sampling).\n  --status TEXT                   Run status filter (case-insensitive, comma-separated, or ALL).\n                                  [default: VERIFIED]\n  --out PATH                      Write an audit_sample_v1 manifest to a JSON or JSONL file.\n  --json                          Print the audit_sample_v1 manifest as JSON to stdout.\n  --exclude-already-sampled PATH  Exclude run IDs and digests already in a prior manifest or ledger\n                                  (repeatable).\n  --help                          Show this message and exit.",
@@ -19,6 +19,11 @@
   "openadapt services": "Usage: openadapt services [OPTIONS]\n\n  Run the canonical demonstration compiler and governed runtime.\n\n  Every argument passes to openadapt-flow unchanged. This keeps the launcher command list, help,\n  options, validation, and exit codes identical to the installed engine version.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt setup": "Usage: openadapt setup [OPTIONS]\n\n  Add OpenAdapt to Claude Code, Cursor, Codex and Gemini CLI.\n\n  For each one installed, register the OpenAdapt MCP server and install a skill that tells the agent\n  how to turn an app task into a tool it can call again. By default the agent teaches read-only\n  tasks in web apps. With --app and --verify it teaches saves in that one app, on the web, the\n  desktop, or over RDP or Citrix. Prints every change. Running it again changes nothing that is\n  already set up.\n\nOptions:\n  --dry-run                       List what setup would change, and change nothing.\n  --undo                          Reverse what earlier setup runs changed.\n  --client [claude|cursor|codex|gemini]\n                                  Set up only this client (repeat for more). Default: every one\n                                  found.\n  --app FILE                      deploy.yaml naming one app (web, desktop, RDP or Citrix). The\n                                  agent then teaches saves in that app, each read back with\n                                  --verify.\n  --verify FILE                   With --app: the verify.yaml that reads the app's system of record.\n  --authorization FILE            With --app: a person's signed teach authorization (openadapt-flow\n                                  teach-authorization). Without one, nothing the agent teaches is\n                                  admitted.\n  --help                          Show this message and exit.\n\n  Also available as: setup clients Operations: clients, connect, deploy, doctor, version",
   "openadapt teach": "Usage: openadapt teach [OPTIONS]\n\n  Run the canonical demonstration compiler and governed runtime.\n\n  Every argument passes to openadapt-flow unchanged. This keeps the launcher command list, help,\n  options, validation, and exit codes identical to the installed engine version.\n\nOptions:\n  --help  Show this message and exit.",
+  "openadapt telemetry": "Usage: openadapt telemetry [OPTIONS] COMMAND [ARGS]...\n\n  See, inspect, or turn off anonymous usage stats.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  inspect  Show the latest requests, exactly as sent, without the project key.\n  off      Stop usage stats.\n  on       Turn usage stats on.\n  status   Show whether usage stats are on, and what decided it.",
+  "openadapt telemetry inspect": "Usage: openadapt telemetry inspect [OPTIONS]\n\n  Show the latest requests, exactly as sent, without the project key.\n\nOptions:\n  --limit INTEGER RANGE  How many of the latest requests to show.  [default: 10; 1<=x<=20]\n  --json                 Print one JSON array.\n  --help                 Show this message and exit.",
+  "openadapt telemetry off": "Usage: openadapt telemetry off [OPTIONS]\n\n  Stop usage stats. Deletes the install ID and the kept requests.\n\nOptions:\n  --help  Show this message and exit.",
+  "openadapt telemetry on": "Usage: openadapt telemetry on [OPTIONS]\n\n  Turn usage stats on.\n\nOptions:\n  --help  Show this message and exit.",
+  "openadapt telemetry status": "Usage: openadapt telemetry status [OPTIONS]\n\n  Show whether usage stats are on, and what decided it.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt test": "Usage: openadapt test [OPTIONS]\n\n  Test an agent on real apps with planted faults, for CI.\n\n  Runs any agent against stateful scenarios on an app in local containers (OpenEMR, Dolibarr,\n  EspoCRM), plants faults on its saves, grades the app's database, and gates against a stored\n  baseline. Every argument passes to openadapt_flow.agent_test unchanged.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt undo": "Usage: openadapt undo [OPTIONS]\n\n  Run the canonical demonstration compiler and governed runtime.\n\n  Every argument passes to openadapt-flow unchanged. This keeps the launcher command list, help,\n  options, validation, and exit codes identical to the installed engine version.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt verify": "Usage: openadapt verify [OPTIONS] COMMAND [ARGS]...\n\n  Verify writes against the system of record, for any agent.\n\n  Around each write your agent makes, it gets a verified receipt or a refusal, never an unverified\n  success. Python agents use the SDK (`from openadapt.verify import ...`); any MCP client uses\n  `openadapt verify serve`.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  draft   Draft a write contract with a model; admit it only if OpenAdapt qualifies it on a...\n  ledger  Writes whose outcome isn't known yet, held so they aren't sent twice.\n  serve   Serve verify_contracts, verify_begin, verify_check and verify_recheck over MCP (stdio).",
@@ -50,6 +55,7 @@
     "services": false,
     "setup": false,
     "teach": false,
+    "telemetry": false,
     "test": false,
     "undo": false,
     "verify": false,
@@ -575,6 +581,76 @@
    ]
   },
   "openadapt teach": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt telemetry": {
+   "commands": {
+    "inspect": false,
+    "off": false,
+    "on": false,
+    "status": false
+   },
+   "group": true,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt telemetry inspect": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": [
+    {
+     "choices": null,
+     "default": 10,
+     "help": "How many of the latest requests to show.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "limit",
+     "nargs": 1,
+     "opts": [
+      "--limit"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "IntRange"
+    },
+    {
+     "choices": null,
+     "default": "<Sentinel>",
+     "help": "Print one JSON array.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "as_json",
+     "nargs": 1,
+     "opts": [
+      "--json"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    }
+   ]
+  },
+  "openadapt telemetry off": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt telemetry on": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt telemetry status": {
    "commands": {},
    "group": false,
    "hidden": false,

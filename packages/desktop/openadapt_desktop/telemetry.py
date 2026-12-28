@@ -107,8 +107,12 @@ def sanitize(properties: dict[str, Any] | None, event: str | None = None) -> dic
 
 def build_payload(event: str, properties: dict[str, Any] | None = None) -> dict[str, Any] | None:
     to = endpoint()
-    if to is None:
+    if to is None or event not in ALLOWED_EVENTS:
         return None
+    return _payload(to, event, properties)
+
+
+def _payload(to: core.Endpoint, event: str, properties: dict[str, Any] | None) -> dict[str, Any]:
     return core.request_body(to, event, sanitize(properties, event), "openadapt-desktop")
 
 
@@ -129,10 +133,10 @@ def capture(event: str, properties: dict[str, Any] | None = None) -> bool:
     try:
         if event not in ALLOWED_EVENTS or not telemetry_enabled():
             return False
-        payload = build_payload(event, properties)
         to = endpoint()
-        if payload is None or to is None:
+        if to is None:
             return False
+        payload = _payload(to, event, properties)
         _start(lambda: core.deliver(to.url, payload, _post))
         return True
     except Exception:

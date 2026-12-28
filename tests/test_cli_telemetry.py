@@ -21,8 +21,8 @@ def _walk(command: click.Command, path: tuple[str, ...] = ()):
             yield from _walk(child, (*path, name))
 
 
-def test_every_command_and_option_is_in_the_lists() -> None:
-    """A name missing here would be reported as ``other`` or left out."""
+def test_every_generic_command_and_option_is_in_the_lists() -> None:
+    """A benchmark target never belongs in the shared telemetry vocabulary."""
     names, flags = set(), set()
     for path, command in _walk(cli.main):
         names |= set(path)
@@ -30,8 +30,11 @@ def test_every_command_and_option_is_in_the_lists() -> None:
             if isinstance(option, click.Option):
                 spelled = (*option.opts, *option.secondary_opts)
                 flags |= {o[2:] for o in spelled if o.startswith("--")}
-    assert names - telemetry.PROPERTIES["command"] == set()
+    assert names - telemetry.PROPERTIES["command"] == {"medplum"}
     assert flags - telemetry._FLAG_NAMES == set()
+    assert telemetry.sanitize(
+        {"subcommand": "medplum", "flags": ["--seed-mockmed"]}
+    ) == {"subcommand": "other", "flags": []}
 
 
 @pytest.fixture

@@ -25,8 +25,8 @@ names it.
 | 3 | `OPENADAPT_TELEMETRY=1` or `OPENADAPT_TELEMETRY_ENABLED=true` | On | `env:` and the variable |
 | 4 | The nearest `pyproject.toml` has `telemetry = false` under `[tool.openadapt]` | Off | `pyproject.toml` |
 | 5 | `~/.openadapt/config.toml` has `usage_stats = "off"` under `[privacy]` | Off | `config.toml` |
-| 5 | `~/.config/openadapt/telemetry.json` has `"enabled": false` | Off | `telemetry.json` |
-| 6 | Nothing above decides | On | `default` |
+| 6 | `~/.config/openadapt/telemetry.json` has `"enabled": false` | Off | `telemetry.json` |
+| 7 | Nothing above decides | On | `default` |
 
 The variables also accept `true`, `yes` and `on`, or `false`, `no` and `off`. A
 settings file or `pyproject.toml` that exists but can't be read counts as off,
@@ -100,13 +100,14 @@ to one of two places:
   `openadapt.ai`, events go to `/api/telemetry/ingest` on that address and
   nowhere else. The first such address is used: `OPENADAPT_CONTROL_PLANE_ORIGIN`,
   `OPENADAPT_CLOUD_URL`, `OPENADAPT_HOSTED_HOST`, then `host` under `[hosted]`
-  in `~/.openadapt/config.toml`.
+  in `~/.openadapt/config.toml`. The tray also checks its own `hosted_url` in
+  `tray.json` when none of those settings supplies a custom origin.
 - **OpenAdapt.** With no such address, events go to
   `https://app.openadapt.ai/api/telemetry/ingest`.
 
 A pinned address must be HTTPS. If it isn't valid, nothing is sent. A managed
-runner ignores `OPENADAPT_TELEMETRY_ENDPOINT` and the PostHog variables, so
-they can't send its events to another host. A runner shows no notice, so its
+runner ignores `OPENADAPT_TELEMETRY_ENDPOINT` and the PostHog variables. A
+queued event is dropped if its destination changes. A runner shows no notice, so its
 operator decides with `policy.toml` or a variable.
 
 ## What is never sent
@@ -121,11 +122,10 @@ of a fixed list, yes or no, or a bounded whole number. No property accepts free
 text. A value that doesn't fit is dropped, or becomes `other` where the list
 has it. An event name or property that isn't listed is dropped.
 
-- **Commands and options.** A name is sent only if OpenAdapt defines it. A
-  mistyped command is `none` or `other`.
-- **Errors.** Only the class name goes, and only for classes that Python,
-  OpenAdapt or a library it uses defines. A caller's own exception class is
-  reported as its nearest listed base class.
+- **Commands and options.** Only listed names are sent. Benchmark-specific
+  options are omitted and unlisted commands appear as `none` or `other`.
+- **Errors.** Only built-in exception names and the names in
+  `_LIBRARY_ERRORS` are allowed. Other errors use the nearest listed base class.
 - **Applications.** The recorder sorts the application's name into one of the
   `app_category` values on this computer and sends the category.
 - **Counts.** The recorder counts event types from its own database, opened

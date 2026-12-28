@@ -238,3 +238,27 @@ def test_a_scrubbed_share_reports_how_many_items(usage, tmp_path) -> None:
     props = usage.sent[0]["properties"]
     assert (props["privacy_scrub_enabled"], props["redaction_count"]) == (True, 7)
     assert "jane" not in json.dumps(usage.sent)
+
+
+@pytest.mark.parametrize(
+    ("name", "category"),
+    [
+        ("Microsoft Excel", "spreadsheet"),
+        ("EXCEL.EXE", "spreadsheet"),
+        ("Google Chrome", "browser"),
+        ("Visual Studio Code", "ide"),
+        ("Microsoft Word", "document"),
+        ("Figma", "design"),
+        ("saplogon.exe", "erp_crm"),
+        ("iTerm2", "terminal"),
+        ("Microsoft Outlook", "communication"),
+        ("pgAdmin 4", "database"),
+        ("Finder", "file_manager"),
+        ("Jane Roe's Charting Tool", "other"),
+        ("Passwords", "other"),
+        (None, "other"),
+    ],
+)
+def test_app_category(name, category) -> None:
+    assert telemetry.app_category(name) == category
+    assert category in core.APP_CATEGORIES

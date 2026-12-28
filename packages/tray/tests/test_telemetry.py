@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,11 +17,24 @@ from openadapt_tray.config import TrayConfig
 from openadapt_tray.state import AppState, TrayState
 
 
+def test_tray_telemetry_imports_without_site_packages() -> None:
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import openadapt_tray.telemetry\n"
+        "assert not {'openadapt_capture', 'pynput', 'pystray', 'httpx', 'keyring'} "
+        "& set(sys.modules)"
+    )
+    src = Path(telemetry.__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-I", "-S", "-c", code, str(src)], check=True)
+
+
 @pytest.fixture
 def usage(monkeypatch, tmp_path_factory):
     for name in (
         *("DO_NOT_TRACK", "OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"),
         *("OPENADAPT_WORKSTATION_MODE", "OPENADAPT_POLICY_TOML"),
+        *("OPENADAPT_CONTROL_PLANE_ORIGIN", "OPENADAPT_CLOUD_URL", "OPENADAPT_HOSTED_HOST"),
         *("OPENADAPT_TELEMETRY_ENDPOINT", "OPENADAPT_POSTHOG_HOST"),
         *("OPENADAPT_POSTHOG_KEY", "OPENADAPT_POSTHOG_PROJECT_API_KEY"),
         *core._CI_VARIABLES,
@@ -109,6 +125,19 @@ def test_opening_the_dashboard_sends_a_name_not_the_address(
 def test_usage_stats_are_on_without_an_answer(usage, app) -> None:
     _states(app, AppState(state=TrayState.RECORDING))
     assert usage.names() == ["recording_started"]
+
+
+@pytest.mark.parametrize("mode", ["headless-daemon", "workstation-runner"])
+def test_managed_tray_honors_its_own_host(usage, app, monkeypatch, mode) -> None:
+    urls = []
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", mode)
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", core.POSTHOG_HOST)
+    monkeypatch.setattr(core, "_post", lambda url, _body: urls.append(url))
+    app.config.hosted_url = "https://runner.example:8443/"
+    telemetry.sign_in_started()
+    app.config.hosted_url = "http://insecure.example"
+    telemetry.sign_in_started()
+    assert urls == ["https://runner.example:8443/api/telemetry/ingest"]
 
 
 def test_nothing_is_sent_after_an_opt_out(usage, app, monkeypatch) -> None:

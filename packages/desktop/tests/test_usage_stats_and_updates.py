@@ -195,6 +195,22 @@ def test_a_runner_reports_to_the_host_its_operator_set(clean_env, sent, monkeypa
     assert [url for url, _ in sent] == ["https://cp.customer.example/api/telemetry/ingest"]
 
 
+@pytest.mark.parametrize("mode", ["workstation-runner", "headless-daemon"])
+def test_changed_pin_stops_pending_desktop_events(clean_env, sent, monkeypatch, mode) -> None:
+    waiting = []
+    monkeypatch.setattr(telemetry, "_start", waiting.append)
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", mode)
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", core.POSTHOG_HOST)
+    assert telemetry.capture("app_opened")
+    clean_env.write_text('[hosted]\nhost = "https://runner.example"\n')
+    waiting.pop()()
+    assert sent == []
+    assert telemetry.capture("app_closed")
+    waiting.pop()()
+    assert [url for url, _ in sent] == ["https://runner.example/api/telemetry/ingest"]
+    assert "api_key" not in sent[0][1]
+
+
 def test_a_posthog_host_uses_the_embedded_public_key(clean_env, sent, monkeypatch) -> None:
     monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", core.POSTHOG_HOST)
     privacy_settings.set_usage_stats(True)

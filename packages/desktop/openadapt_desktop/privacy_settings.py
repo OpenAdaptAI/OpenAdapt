@@ -42,9 +42,7 @@ def _env(name: str) -> str:
 
 
 def config_path() -> Path:
-    from openadapt_desktop.config import _config_toml_path
-
-    return _config_toml_path()
+    return core.config_path()
 
 
 def state_dir() -> Path:

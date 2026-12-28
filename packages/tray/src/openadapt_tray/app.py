@@ -111,7 +111,7 @@ class TrayApplication:
         atexit.register(self.local_recorder.interrupt_if_running)
 
         # Anonymous usage stats: on by default. `openadapt telemetry off` stops them.
-        self.usage_session = telemetry.new_session()
+        self.usage_session = telemetry.new_session(self._usage_origin)
 
         # Create tray icon
         self.icon = pystray.Icon(
@@ -135,6 +135,12 @@ class TrayApplication:
         # Register hotkey handlers only when explicitly opted in
         if self.hotkeys is not None:
             self._setup_hotkeys()
+
+    def _usage_origin(self) -> str:
+        """The tray has its own control plane setting in tray.json."""
+        if self._config_error or not isinstance(self.config.hosted_url, str):
+            raise ValueError("Cannot read the tray's control plane")
+        return self.config.hosted_url
 
     def _setup_hotkeys(self) -> None:
         """Configure global hotkeys."""

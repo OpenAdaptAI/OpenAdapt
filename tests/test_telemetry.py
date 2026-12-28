@@ -397,6 +397,34 @@ def test_an_unknown_event_is_not_sent(usage) -> None:
     assert usage.sent == []
 
 
+@pytest.mark.parametrize(
+    ("surface", "package"),
+    [("person@example.org", "openadapt"), ("cli", "/home/person/private")],
+)
+def test_unknown_sender_metadata_is_not_sent(usage, surface, package) -> None:
+    client = telemetry.Telemetry(surface, package)
+    assert client.capture("app_opened") is False
+    assert usage.sent == []
+
+
+def test_exception_module_alone_does_not_make_a_name_public(usage) -> None:
+    error = type("PrivateCaseName", (ValueError,), {"__module__": "openadapt_plugin"})
+    client = telemetry.Telemetry("wrap_sdk", "openadapt")
+    client.capture("wrap_run_completed", {"error_class": error()})
+    assert usage.props("wrap_run_completed")["error_class"] == "ValueError"
+
+
+def test_string_enums_cannot_add_text_to_a_known_value() -> None:
+    from enum import Enum
+
+    class PrivateCaseName(str, Enum):
+        OK = "confirmed"
+
+    assert telemetry.sanitize({"outcome": PrivateCaseName.OK}) == {
+        "outcome": "confirmed"
+    }
+
+
 def test_error_class_reports_the_nearest_known_class() -> None:
     class JaneRoeChartError(FileNotFoundError):
         pass
@@ -405,30 +433,6 @@ def test_error_class_reports_the_nearest_known_class() -> None:
     assert telemetry.error_class("ValueError") == "ValueError"
     assert telemetry.error_class("JaneRoeError") is None
     assert telemetry.error_class("print") is None
-
-
-@pytest.mark.parametrize(
-    ("name", "category"),
-    [
-        ("Microsoft Excel", "spreadsheet"),
-        ("EXCEL.EXE", "spreadsheet"),
-        ("Google Chrome", "browser"),
-        ("Visual Studio Code", "ide"),
-        ("Microsoft Word", "document"),
-        ("Figma", "design"),
-        ("saplogon.exe", "erp_crm"),
-        ("iTerm2", "terminal"),
-        ("Microsoft Outlook", "communication"),
-        ("pgAdmin 4", "database"),
-        ("Finder", "file_manager"),
-        ("Jane Roe's Charting Tool", "other"),
-        ("Passwords", "other"),
-        (None, "other"),
-    ],
-)
-def test_app_category(name, category) -> None:
-    assert telemetry.app_category(name) == category
-    assert category in telemetry.APP_CATEGORIES
 
 
 def test_bucket_bounds() -> None:
@@ -681,6 +685,33 @@ def test_a_no_stops_a_request_that_was_already_queued(usage, monkeypatch) -> Non
     waiting[0]()
     assert usage.sent == []
     assert telemetry.recent_events() == []
+
+
+@pytest.mark.parametrize("mode", ["workstation-runner", "headless-daemon"])
+def test_queued_posthog_event_cannot_outlive_a_change_of_pin(
+    usage, monkeypatch, mode
+) -> None:
+    waiting = []
+    monkeypatch.setattr(telemetry, "_start", waiting.append)
+    monkeypatch.setenv("OPENADAPT_POSTHOG_HOST", telemetry.POSTHOG_HOST)
+    client = telemetry.Telemetry("cli", "openadapt")
+    assert client.capture("app_opened")
+    monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", mode)
+    monkeypatch.setenv("OPENADAPT_CONTROL_PLANE_ORIGIN", "https://cp.example")
+    waiting.pop()()
+    assert usage.sent == []
+    assert telemetry.recent_events() == []
+
+
+def test_a_different_process_can_delete_the_cached_install_id(usage) -> None:
+    client = telemetry.Telemetry("cli", "openadapt")
+    assert client.capture("app_opened")
+    first = usage.sent[0]
+    (usage.config.parent / "telemetry_id").unlink()
+    assert client.capture("app_closed")
+    second = usage.sent[1]
+    assert second["distinct_id"] != first["distinct_id"]
+    assert second["properties"]["session_id"] != first["properties"]["session_id"]
 
 
 class _Terminal:

@@ -11,6 +11,7 @@ here never reaches the recorder.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -20,6 +21,143 @@ from typing import Any
 from openadapt_capture import _telemetry_core as core
 
 client = core.Telemetry("capture", "openadapt-capture")
+
+
+# ---------------------------------------------------------------- app category
+
+# Application name words -> category, most specific first. Matching is on whole
+# words of the application's own name, never on a window title.
+_APP_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "ide",
+        (
+            "visual studio",
+            "vs code",
+            "vscode",
+            "code",
+            "xcode",
+            "pycharm",
+            "intellij",
+            "webstorm",
+            "android studio",
+            "sublime text",
+            "cursor",
+            "eclipse",
+        ),
+    ),
+    (
+        "database",
+        ("dbeaver", "datagrip", "pgadmin", "msaccess", "ssms", "tableplus", "access"),
+    ),
+    (
+        "erp_crm",
+        (
+            "sap",
+            "saplogon",
+            "salesforce",
+            "dynamics",
+            "netsuite",
+            "quickbooks",
+            "odoo",
+        ),
+    ),
+    ("spreadsheet", ("excel", "numbers", "calc", "soffice calc")),
+    (
+        "design",
+        (
+            "figma",
+            "photoshop",
+            "illustrator",
+            "sketch",
+            "indesign",
+            "gimp",
+            "inkscape",
+            "blender",
+            "autocad",
+        ),
+    ),
+    (
+        "communication",
+        (
+            "outlook",
+            "mail",
+            "thunderbird",
+            "slack",
+            "teams",
+            "zoom",
+            "discord",
+            "messages",
+            "whatsapp",
+            "skype",
+        ),
+    ),
+    (
+        "terminal",
+        (
+            "terminal",
+            "iterm",
+            "iterm2",
+            "powershell",
+            "pwsh",
+            "cmd",
+            "windowsterminal",
+            "konsole",
+            "xterm",
+            "alacritty",
+            "kitty",
+            "warp",
+        ),
+    ),
+    ("file_manager", ("finder", "explorer", "nautilus", "dolphin", "thunar")),
+    (
+        "browser",
+        (
+            "chrome",
+            "chromium",
+            "firefox",
+            "safari",
+            "msedge",
+            "edge",
+            "brave",
+            "opera",
+            "vivaldi",
+            "arc",
+        ),
+    ),
+    (
+        "document",
+        (
+            "word",
+            "winword",
+            "pages",
+            "acrobat",
+            "acrord32",
+            "preview",
+            "notepad",
+            "textedit",
+            "writer",
+            "powerpoint",
+            "powerpnt",
+            "keynote",
+        ),
+    ),
+)
+
+
+def app_category(app_name: Any) -> str:
+    """The category of an application, from its own name.
+
+    Pass the application or process name (``"Google Chrome"``,
+    ``"EXCEL.EXE"``). Only the category leaves this function.
+    """
+    if not isinstance(app_name, str):
+        return "other"
+    name = re.sub(r"\.(exe|app|bin)$", "", app_name.strip().lower())
+    words = f" {' '.join(re.findall(r'[a-z0-9]+', name))} "
+    for category, names in _APP_WORDS:
+        if any(f" {candidate} " in words for candidate in names):
+            return category
+    return "other"
 
 
 def os_backend() -> str:
@@ -40,7 +178,7 @@ def recording_started(recorder: Any) -> None:
         owner = recorder._recording_config.window_owner
         client.capture(
             "recording_started",
-            {"os_backend": os_backend(), "app_category": core.app_category(owner)},
+            {"os_backend": os_backend(), "app_category": app_category(owner)},
         )
     except Exception:
         pass
@@ -116,7 +254,7 @@ def _database_facts(path: Path) -> dict[str, Any]:
             "click_count": counts.get("click", 0),
             "key_event_count": counts.get("press", 0),
             "scroll_count": counts.get("scroll", 0),
-            "app_category": core.app_category(_main_application(database)),
+            "app_category": app_category(_main_application(database)),
         }
     except sqlite3.Error:
         return {}

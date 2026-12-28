@@ -107,8 +107,8 @@ def _words(text: str) -> frozenset[str]:
     return frozenset(text.split())
 
 
-# Every command, subcommand and option name OpenAdapt itself defines. A name
-# outside these lists is reported as "other" (commands) or left out (flags).
+# Generic command, subcommand and option names. Unknown or app-specific
+# names become "other" (commands) or are left out (flags).
 _COMMAND_NAMES = _words(
     """
     accept add add-case add-requalification admit admit-local agent allow anchor
@@ -124,7 +124,7 @@ _COMMAND_NAMES = _words(
     estimate eval evict exceptions explain export file fleet flight flow for-each
     from-demo gate guard handoff health hooks import induce init inspect install
     intake item-approval jit judgment-cases kernel key keygen keys known-ids label
-    learn ledger lint list local-seal login mark materialize-approved mcpify medplum
+    learn ledger lint list local-seal login mark materialize-approved mcpify
     mock narration no-outbound notices off on onboard pf plan policy pool prepare probe
     process profile proof propose propose-qualification proxy public pull purge push
     qualify quickstart readiness receipt reconcile record recovery redact-report
@@ -163,7 +163,7 @@ _FLAG_NAMES = _words(
     pool-name port print-service probe-baseline probe-reads production public-key
     rate rdp-host reason receipts receipts-dir recording recurrence refresh-trust
     remote-decisions report require-approval reset revert roll-back runtime
-    sample-rate secret-ref seed seed-mockmed self-repair server show-browser since
+    sample-rate secret-ref seed self-repair server show-browser since
     start state state-dir status stop-before-effect storage strict strict-templates
     task tasks title token trusted-host undo uri url verbose verify version video watch
     with-check workers worklist write yes
@@ -238,13 +238,15 @@ COUNT = "count"
 FLAGS = "flags"
 ERROR = "error"
 
+_SURFACES = _words(
+    "cli capture desktop tray wrap_sdk seal engine controller dispatch consent window"
+)
+_PACKAGES = _words("openadapt openadapt-capture openadapt-desktop openadapt-tray")
+
 #: Property name -> its closed type: a set of allowed strings, or one of
 #: ``BOOL``, ``COUNT``, ``FLAGS`` and ``ERROR``.
 PROPERTIES: dict[str, frozenset[str] | str] = {
-    "surface": _words(
-        "cli capture desktop tray wrap_sdk seal engine controller dispatch consent "
-        "window"
-    ),
+    "surface": _SURFACES,
     # command line
     "command": _COMMAND_NAMES | {"none", "other"},
     "subcommand": _COMMAND_NAMES | {"none", "other"},
@@ -384,46 +386,36 @@ EVENTS: dict[str, frozenset[str]] = {
 _MAX_COUNT = 10**9
 _MAX_FLAGS = 24
 
-# Exceptions whose class name OpenAdapt or a library it drives defines. Another
-# exception is reported as its nearest listed base class, because a caller's
-# own class name could say something about their work.
-_ERROR_MODULES = frozenset(
-    {
-        "builtins",
-        "asyncio",
-        "click",
-        "concurrent",
-        "http",
-        "httpx",
-        "json",
-        "playwright",
-        "pydantic_core",
-        "socket",
-        "sqlalchemy",
-        "sqlite3",
-        "ssl",
-        "subprocess",
-        "urllib",
-    }
+# A module prefix alone cannot identify a public exception. Plugins define
+# their own exceptions and the class name itself can contain private text.
+_BUILTIN_ERRORS = frozenset(
+    name
+    for name, cls in vars(builtins).items()
+    if isinstance(cls, type) and issubclass(cls, BaseException)
 )
-_ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_LIBRARY_ERRORS = _words(
+    """
+    Abort BadArgumentUsage BadOptionUsage BadParameter ClickException FileError
+    MissingParameter NoSuchOption UsageError WrapBlockedError WrapError
+    WrapVerificationError HTTPError HTTPStatusError RequestError ConnectError
+    ConnectTimeout ReadTimeout WriteTimeout TimeoutException URLError
+    JSONDecodeError ValidationError OperationalError IntegrityError SSLError
+    CalledProcessError TimeoutExpired
+    """
+)
 
 
 def error_class(value: Any) -> str | None:
-    """A known exception class name for ``value``, never its message."""
+    """A listed exception class name for ``value``, never its message."""
     if isinstance(value, BaseException):
         value = type(value)
     if isinstance(value, type) and issubclass(value, BaseException):
         for cls in value.__mro__:
-            root = (cls.__module__ or "").partition(".")[0]
-            known = root in _ERROR_MODULES or f"{root}_".startswith("openadapt_")
-            if known and _ERROR_NAME.fullmatch(cls.__name__):
-                return cls.__name__
-        return None
-    if isinstance(value, str):
-        found = getattr(builtins, value, None)
-        if isinstance(found, type) and issubclass(found, BaseException):
-            return value
+            name = cls.__name__
+            if name in _BUILTIN_ERRORS or name in _LIBRARY_ERRORS:
+                return name
+    if isinstance(value, str) and value in _BUILTIN_ERRORS:
+        return str.__str__(value)
     return None
 
 
@@ -432,14 +424,18 @@ def _clean(kind: frozenset[str] | str, value: Any) -> Any:
     if isinstance(kind, frozenset):
         if not isinstance(value, str):
             return None
-        if value in kind:
-            return str(value)
+        word = str.__str__(value)  # str(Enum) may add a caller-defined class name.
+        if word in kind:
+            return word
         return "other" if "other" in kind else None
     if kind == BOOL:
         return value if isinstance(value, bool) else None
     if kind == COUNT:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
+        if isinstance(value, int):
+            return max(0, min(_MAX_COUNT, int(value)))
+        value = float(value)
         if not math.isfinite(value):
             return None
         return max(0, min(_MAX_COUNT, round(value)))
@@ -463,149 +459,15 @@ def sanitize(
     allowed = EVENTS.get(event, frozenset()) if event is not None else PROPERTIES
     out: dict[str, Any] = {}
     for key, value in (properties or {}).items():
+        if not isinstance(key, str):
+            continue
+        key = str.__str__(key)
         if key not in allowed or key not in PROPERTIES or value is None:
             continue
         cleaned = _clean(PROPERTIES[key], value)
         if cleaned is not None:
             out[key] = cleaned
     return out
-
-
-# ---------------------------------------------------------------- app category
-
-# Application name words -> category, most specific first. Matching is on whole
-# words of the application's own name, never on a window title.
-_APP_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "ide",
-        (
-            "visual studio",
-            "vs code",
-            "vscode",
-            "code",
-            "xcode",
-            "pycharm",
-            "intellij",
-            "webstorm",
-            "android studio",
-            "sublime text",
-            "cursor",
-            "eclipse",
-        ),
-    ),
-    (
-        "database",
-        ("dbeaver", "datagrip", "pgadmin", "msaccess", "ssms", "tableplus", "access"),
-    ),
-    (
-        "erp_crm",
-        (
-            "sap",
-            "saplogon",
-            "salesforce",
-            "dynamics",
-            "netsuite",
-            "quickbooks",
-            "odoo",
-        ),
-    ),
-    ("spreadsheet", ("excel", "numbers", "calc", "soffice calc")),
-    (
-        "design",
-        (
-            "figma",
-            "photoshop",
-            "illustrator",
-            "sketch",
-            "indesign",
-            "gimp",
-            "inkscape",
-            "blender",
-            "autocad",
-        ),
-    ),
-    (
-        "communication",
-        (
-            "outlook",
-            "mail",
-            "thunderbird",
-            "slack",
-            "teams",
-            "zoom",
-            "discord",
-            "messages",
-            "whatsapp",
-            "skype",
-        ),
-    ),
-    (
-        "terminal",
-        (
-            "terminal",
-            "iterm",
-            "iterm2",
-            "powershell",
-            "pwsh",
-            "cmd",
-            "windowsterminal",
-            "konsole",
-            "xterm",
-            "alacritty",
-            "kitty",
-            "warp",
-        ),
-    ),
-    ("file_manager", ("finder", "explorer", "nautilus", "dolphin", "thunar")),
-    (
-        "browser",
-        (
-            "chrome",
-            "chromium",
-            "firefox",
-            "safari",
-            "msedge",
-            "edge",
-            "brave",
-            "opera",
-            "vivaldi",
-            "arc",
-        ),
-    ),
-    (
-        "document",
-        (
-            "word",
-            "winword",
-            "pages",
-            "acrobat",
-            "acrord32",
-            "preview",
-            "notepad",
-            "textedit",
-            "writer",
-            "powerpoint",
-            "powerpnt",
-            "keynote",
-        ),
-    ),
-)
-
-
-def app_category(app_name: Any) -> str:
-    """The category of an application, from its own name.
-
-    Pass the application or process name (``"Google Chrome"``,
-    ``"EXCEL.EXE"``). Only the category leaves this function.
-    """
-    if not isinstance(app_name, str):
-        return "other"
-    name = re.sub(r"\.(exe|app|bin)$", "", app_name.strip().lower())
-    words = f" {' '.join(re.findall(r'[a-z0-9]+', name))} "
-    for category, names in _APP_WORDS:
-        if any(f" {candidate} " in words for candidate in names):
-            return category
-    return "other"
 
 
 # ------------------------------------------------------------------- on or off
@@ -656,7 +518,7 @@ def legacy_config_path() -> Path:
 def _file_state(path: Path) -> str:
     """Identifies one version of the file, so it is parsed once per change."""
     stat = path.stat()
-    return f"{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+    return f"{stat.st_ino}:{stat.st_ctime_ns}:{stat.st_mtime_ns}:{stat.st_size}"
 
 
 _file_cache: dict[str, tuple[str, bool]] = {}
@@ -874,7 +736,7 @@ def set_telemetry_enabled(enabled: bool) -> None:
 # ---------------------------------------------------------------- install facts
 
 _install_lock = threading.Lock()
-_install_cache: dict[str, tuple[str, float, bool]] = {}
+_install_cache: dict[str, tuple[str, tuple[str, float, bool]]] = {}
 
 
 def _read_install_id(path: Path) -> str | None:
@@ -900,10 +762,14 @@ def _install() -> tuple[str, float, bool]:
     """
     folder = config_path().parent
     with _install_lock:
+        id_path, created_path = folder / "telemetry_id", folder / "telemetry_created_at"
         cached = _install_cache.get(str(folder))
         if cached is not None:
-            return cached
-        id_path, created_path = folder / "telemetry_id", folder / "telemetry_created_at"
+            # Another process may have turned sharing off and deleted the id.
+            with contextlib.suppress(OSError):
+                if cached[0] == _file_state(id_path):
+                    return cached[1]
+            del _install_cache[str(folder)]
         value, created, first = uuid.uuid4().hex, time.time(), False
         try:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -921,10 +787,13 @@ def _install() -> tuple[str, float, bool]:
                     _write_private(id_path, value)
                     _write_private(created_path, f"{created:.0f}")
                     first = stored is None
+                _install_cache[str(folder)] = (
+                    _file_state(id_path),
+                    (value, created, first),
+                )
         except OSError:
-            pass  # A read-only home: this process gets an id of its own.
-        _install_cache[str(folder)] = (value, created, first)
-        return _install_cache[str(folder)]
+            pass  # A read-only home cannot keep an id.
+        return value, created, first
 
 
 def _forget_install() -> None:
@@ -962,15 +831,16 @@ def is_first_run() -> bool:
     return _install()[2]
 
 
-_session: tuple[int, str] | None = None
+_session: tuple[int, str, str] | None = None
 
 
 def session_id() -> str:
     """A random id for this process."""
     global _session
-    if _session is None or _session[0] != os.getpid():
-        _session = (os.getpid(), uuid.uuid4().hex)
-    return _session[1]
+    identity = (os.getpid(), install_id())
+    if _session is None or _session[:2] != identity:
+        _session = (*identity, uuid.uuid4().hex)
+    return _session[2]
 
 
 # --------------------------------------------------------------------- context
@@ -1136,7 +1006,7 @@ def _is_managed_runner() -> bool:
     return mode in _RUNNER_MODES
 
 
-def _control_planes() -> Iterator[str]:
+def _control_planes(extra: Callable[[], str] | None) -> Iterator[str]:
     """Every control plane this computer is set up with, in Desktop's order."""
     names = ("CONTROL_PLANE_ORIGIN", "CLOUD_URL", "HOSTED_HOST")
     for name in names:
@@ -1146,22 +1016,24 @@ def _control_planes() -> Iterator[str]:
     try:
         settings = tomllib.loads(config_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return
+        settings = {}
     hosted = settings.get("hosted")
     for value in (
         hosted.get("host") if isinstance(hosted, dict) else None,
         settings.get("hosted_host"),
     ):
         yield str(value or "").strip()
+    if extra is not None:
+        yield extra().strip()
 
 
-def _runner_endpoint() -> Endpoint | None:
+def _runner_endpoint(extra: Callable[[], str] | None) -> Endpoint | None:
     """The first control plane that isn't OpenAdapt's, or OpenAdapt's address.
 
     A pinned address that isn't valid HTTPS means no request at all: falling
     back to OpenAdapt would contact a host the operator didn't choose.
     """
-    for value in filter(None, _control_planes()):
+    for value in filter(None, _control_planes(extra)):
         match = _HTTPS_URL.fullmatch(value)
         if match is None:
             return None
@@ -1170,11 +1042,11 @@ def _runner_endpoint() -> Endpoint | None:
     return Endpoint(DEFAULT_ENDPOINT)
 
 
-def endpoint() -> Endpoint | None:
+def endpoint(extra: Callable[[], str] | None = None) -> Endpoint | None:
     """Where events go now, or None when the configured address isn't valid."""
     if _is_managed_runner():
         try:
-            return _runner_endpoint()
+            return _runner_endpoint(extra)
         except (OSError, ValueError, RecursionError):  # Its pin can't be read.
             return None
     url = (os.environ.get("OPENADAPT_TELEMETRY_ENDPOINT") or "").strip()
@@ -1280,15 +1152,29 @@ def recent_events(limit: int = 10) -> list[dict[str, Any]]:
 
 
 def deliver(
-    url: str, payload: dict[str, Any], post: Callable[[str, dict[str, Any]], Any]
+    url: str,
+    payload: dict[str, Any],
+    post: Callable[[str, dict[str, Any]], Any],
+    extra: Callable[[], str] | None = None,
 ) -> None:
     """Send one request from a sender thread, unless the answer became no."""
-    if not enabled():
+    destination = Endpoint(url, payload.get("api_key"))
+
+    def allowed() -> bool:
+        return (
+            enabled()
+            and endpoint(extra) == destination
+            and stored_install_id() == payload["distinct_id"]
+        )
+
+    if not allowed():
         return
     with contextlib.suppress(Exception):
         _remember(payload)
+    # The history lock may have blocked while a policy or a pin changed.
     with contextlib.suppress(Exception):
-        post(url, payload)
+        if allowed():
+            post(url, payload)
 
 
 def quietly(report: Callable[..., None]) -> Callable[..., None]:
@@ -1385,6 +1271,7 @@ class Telemetry:
         self.surface = surface
         self.package = package
         self.app_version = app_version
+        self.runner_origin: Callable[[], str] | None = None
 
     def enabled(self) -> bool:
         return enabled()
@@ -1393,8 +1280,17 @@ class Telemetry:
         self, event: str, properties: Mapping[str, Any] | None = None
     ) -> dict[str, Any] | None:
         """The exact request body for ``event``."""
-        to = endpoint()
-        if to is None or event not in EVENTS:
+        return self._payload(endpoint(self.runner_origin), event, properties)
+
+    def _payload(
+        self, to: Endpoint | None, event: str, properties: Mapping[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if (
+            to is None
+            or event not in EVENTS
+            or self.surface not in _SURFACES
+            or self.package not in _PACKAGES
+        ):
             return None
         facts = context(self.surface, self.package, self.app_version)
         facts.update(sanitize(properties, event=event))
@@ -1413,11 +1309,13 @@ class Telemetry:
             if _sent.get(event, 0) >= MAX_PER_EVENT:
                 return False
             _sent[event] = _sent.get(event, 0) + 1
-        payload = self.build_payload(event, properties)
-        to = endpoint()
-        if payload is None or to is None:
+        to = endpoint(self.runner_origin)
+        if to is None:
             return False
-        _start(lambda: deliver(to.url, payload, _post))
+        payload = self._payload(to, event, properties)
+        if payload is None:
+            return False
+        _start(lambda: deliver(to.url, payload, _post, self.runner_origin))
         return True
 
 
