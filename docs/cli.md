@@ -196,6 +196,14 @@ browser libraries with:
 python -m playwright install-deps chromium
 ```
 
+That command does not install `libatomic` or `libGL`, and it cannot start
+without `libatomic`. If `doctor` lists `atomic` or `GL`, run this first on
+Debian or Ubuntu:
+
+```bash
+sudo apt-get install -y libatomic1 libgl1
+```
+
 Playwright asks for administrator access when the package manager needs it.
 The command printed by `doctor` uses the exact Python interpreter that runs the
 launcher, including an interpreter inside an isolated tool environment.

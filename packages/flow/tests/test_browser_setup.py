@@ -15,6 +15,7 @@ browser: the install subprocess is always mocked. Covered:
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import subprocess
 from pathlib import Path
@@ -265,6 +266,7 @@ def test_lib_probe_reports_only_missing_sonames(monkeypatch):
         return "lib{}.so.9".format(name) if name in present else None
 
     monkeypatch.setattr(bs.ctypes.util, "find_library", fake_find_library)
+    monkeypatch.setattr(bs, "_runs_without", lambda soname: False)
 
     missing = bs._missing_chromium_system_libs()
 
@@ -320,6 +322,69 @@ def test_missing_system_libs_abort_before_any_download(monkeypatch):
     assert "apt-get install" in msg  # apt alternative line
     assert "Nothing was downloaded" in msg
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("missing", "packages"),
+    [
+        (["atomic"], "libatomic1"),
+        (["GL"], "libgl1"),
+        (["nss3", "atomic", "GL"], "libatomic1 libgl1"),
+    ],
+)
+def test_remedy_covers_what_playwright_does_not_install(monkeypatch, missing, packages):
+    """install-deps installs neither library and needs libatomic to start (#2998)."""
+    monkeypatch.setattr(bs.sys, "platform", "linux")
+    monkeypatch.setattr(
+        bs.ctypes.util, "find_library", lambda name: None if name in missing else name
+    )
+    monkeypatch.setattr(bs, "_runs_without", lambda soname: False)
+
+    with pytest.raises(RuntimeError) as exc:
+        bs._require_linux_system_libs()
+
+    msg = str(exc.value)
+    assert f"({', '.join(missing)})" in msg
+    apt = msg.index(f"sudo apt-get install -y {packages}\n")
+    if "nss3" in missing:
+        assert apt < msg.index("-m playwright install-deps chromium")
+    else:
+        assert "install-deps" not in msg
+
+
+@pytest.mark.parametrize(
+    ("error", "works"),
+    [
+        (None, True),  # opencv-python-headless
+        (ModuleNotFoundError("No module named 'cv2'"), True),
+        (ImportError("libGL.so.1: cannot open shared object file"), False),
+    ],
+)
+def test_missing_libgl_matters_only_if_opencv_needs_it(monkeypatch, error, works):
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name != "cv2":
+            return real_import(name, *args, **kwargs)
+        if error is not None:
+            raise error
+        return object()
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert bs._runs_without("GL") is works
+
+
+@pytest.mark.parametrize(("returncode", "works"), [(0, True), (127, False)])
+def test_missing_libatomic_matters_only_if_the_driver_needs_it(
+    monkeypatch, returncode, works
+):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, returncode),
+    )
+    assert bs._runs_without("atomic") is works
+    assert bs._runs_without("nss3") is False
 
 
 def test_linux_remedy_quotes_the_exact_python_environment(monkeypatch):

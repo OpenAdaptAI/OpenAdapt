@@ -652,6 +652,20 @@ def test_doctor_fails_for_missing_chromium_system_libraries(monkeypatch, backend
     assert "System check failed" in result.output
 
 
+def test_doctor_names_the_packages_playwright_does_not_install(monkeypatch):
+    monkeypatch.setattr("importlib.util.find_spec", lambda _name: object())
+    monkeypatch.setattr(
+        "openadapt_flow._browser_setup._missing_chromium_system_libs",
+        lambda: ["nss3", "atomic", "GL"],
+    )
+
+    result = CliRunner().invoke(cli_main, ["doctor"])
+
+    assert result.exit_code != 0
+    first = result.output.index("sudo apt-get install -y libatomic1 libgl1")
+    assert first < result.output.index("-m playwright install-deps chromium")
+
+
 def test_doctor_reports_lazy_browser_download_after_host_is_ready(monkeypatch):
     monkeypatch.delenv("OPENADAPT_FLOW_BROWSER", raising=False)
     monkeypatch.setattr(
