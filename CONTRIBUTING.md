@@ -43,7 +43,7 @@ More Commons guides:
 Every Commons task states its maturity tier explicitly:
 
 1. **Fixture tested** (`maturity: fixture_tested`): checks reset and verifier logic offline; does not launch the app yet. The starter CSV/JSON templates under `commons/starters/` are `Fixture tested`.
-2. **App tested** (`maturity: app_tested`): drives a real app or document archive (such as LibreOffice Calc `.ods`), saves the file, and reopens it in a second independent process to verify persisted values and formulas. Trivial in-memory stubs are flagged in `Fixture tested` output and blocked from `App tested`.
+2. **App tested** (`maturity: app_tested`): drives a real app or document archive (such as LibreOffice Calc `.ods`), saves the file, and reopens it in a second independent process to verify persisted values and formulas. `act()` must report what it ran on, for example `info["backend"] = "libreoffice"`, or the tier drops to `Fixture tested`. Trivial in-memory stubs are flagged in `Fixture tested` output and blocked from `App tested`.
 3. **Independently reproduced** (`maturity: independently_reproduced`): verified by a second contributor with a signed receipt in `commons/receipts/`.
 
 Run the `App tested` LibreOffice Calc runner locally:
@@ -77,7 +77,7 @@ Both tasks must be merged and `App tested`. The gate does not let a `Fixture tes
    If the task already has reproductions, add 1 to the number. In the pull request, link the original one and include the commit from step 2, the gate output, your operating system, and the app version.
 5. **Your partner does the same** with your task.
 
-Before merging, a maintainer signs the receipt and adds it to your pull request under `commons/receipts/`. Don't sign it yourself or edit `KEYS.json`. The same person can't be both author and reproducer.
+The gate fails until your signed receipt is there, because the number in `env.yaml` proves nothing by itself. Before merging, a maintainer signs the receipt and adds it to your pull request under `commons/receipts/`. The original author needs a receipt too, since the earliest one names the author. Don't sign it yourself or edit `KEYS.json`. The same person can't be both author and reproducer.
 
 ## Pick a Commons track
 

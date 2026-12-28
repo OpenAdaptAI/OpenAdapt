@@ -106,7 +106,7 @@ def score_frontier_gap(
     """Run stock VLM across num_seeds on an App tested task and compute frontier_gap."""
     task_dir = task_dir.resolve()
     env, _fixture_mod, spec = gate.load_track_1a_env(task_dir)
-    maturity_tier = gate.normalize_maturity_tier(spec.get("maturity"))
+    maturity_tier = gate.resolve_maturity(spec, track="1a")[0]
     if not allow_fixture_tested and maturity_tier not in (
         "App tested",
         "Independently reproduced",

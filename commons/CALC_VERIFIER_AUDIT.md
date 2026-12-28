@@ -54,6 +54,12 @@ Running the same workbooks through real headless LibreOffice Calc 24.2.7.2 expos
 
 To verify that a formula is live rather than hardcoded without relying on fragile syntax regexes, the hardened prototype runs two metamorphic perturbation probes in real LibreOffice (perturbing a non-target input cell, reopening in a second process, and confirming the `Total` cell shifts by the exact delta). That reduced false rejects from `30/41` (offline XML) and `6/41` (schema-aware Python fallback) to `0/41`.
 
+### What runs in this repository
+
+`commons/fixtures/track1a_calc_app_tested/` checks all five untouched surfaces, plus formulas in columns A and B. `WRONG_ACTIONS` in `fixture.py` plants six states, at least one per surface, each on top of a correct solution. The gate runs them on every pull request. On December 28, 2026 the earlier `verify.py` accepted all six and the current one rejects all six, both with the Python XML reader and with LibreOffice 7.4.7.2 in Docker. Both accept the correct solution.
+
+The two perturbation probes are not in this repository, and neither is the 103-case matrix. Without LibreOffice the gate still uses the Python XML reader, so the offline false rejections described above remain. Each result names its reader in `execution_backend`.
+
 ## Measured Execution Cost and Operational Findings
 
 Measured on Apple Silicon macOS with local Docker (`--network=none`, 4 workers, LibreOffice 24.2.7.2):

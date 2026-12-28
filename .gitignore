@@ -47,6 +47,8 @@ install.sh
 *.txt
 # The review brief for AI reviewers is generated but published.
 !/llms-full.txt
+# Unmodified third-party Harbor task that a test audits.
+!/tests/fixtures/harbor/**/*.txt
 output.png
 
 # Legacy untracked directories (not part of repo)

@@ -4,6 +4,8 @@
 
 This fixture writes a real OpenDocument Spreadsheet (`budget.ods` ZIP/XML archive with an ODF `of:=SUM([.C2:.C4])` formula), updates `Cloud Storage` to `450.00` in `Operations`, saves the workbook, and reopens it in a second independent process to verify both persisted numeric values and the `SUM` formula.
 
+The verifier also rejects edits nobody asked for: a changed `Total` category, header row, sheet name, or row order, or a formula in the target cell. `WRONG_ACTIONS` in `fixture.py` plants each one.
+
 ## Run with the App Tested runner
 
 ```bash

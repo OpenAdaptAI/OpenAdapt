@@ -16,12 +16,15 @@ import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 OFFICE_NS = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 TABLE_NS = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 OF_NS = "urn:oasis:names:tc:opendocument:xmlns:of:1.2"
+
+SHEET_NAME = "Budget"
+HEADER = ("Item", "Category", "Amount")
 
 ODS_MIMETYPE = "application/vnd.oasis.opendocument.spreadsheet"
 
@@ -77,6 +80,8 @@ row_numbers = {}
 duplicate_keys = []
 extra_columns = []
 malformed_rows = []
+header = []
+label_formulas = []
 next_row = 1
 for row_el in sheets[0].iter(f"{{{TABLE_NS}}}table-row"):
     row_number = next_row
@@ -97,6 +102,15 @@ for row_el in sheets[0].iter(f"{{{TABLE_NS}}}table-row"):
             has_extra = True
     if has_extra:
         extra_columns.append(row_number)
+    if row_number == 1:
+        header = [[entry["value"], entry["formula"]] for entry in row]
+        header += [["", None]] * (3 - len(header))
+    # A formula in column A or B can show the right text and still be an unrequested edit.
+    label_formulas.extend(
+        [row_number, index, entry["formula"]]
+        for index, entry in enumerate(row[:2])
+        if row_number > 1 and entry["formula"]
+    )
     if row_number == 1 or not any(entry["filled"] for entry in row):
         # Repeated header text is data below the header.
         if row_number == 1 and row_repeat > 1 and any(entry["filled"] for entry in row):
@@ -127,6 +141,9 @@ result["__meta__"] = {
     "extra_columns": extra_columns,
     "malformed_rows": malformed_rows,
     "row_numbers": row_numbers,
+    "sheet_name": sheets[0].attrib.get(f"{{{TABLE_NS}}}name", ""),
+    "header": header,
+    "label_formulas": label_formulas,
 }
 
 print(json.dumps(result))
@@ -162,16 +179,18 @@ def _seed_rows(seed: int) -> list[dict[str, Any]]:
     ]
 
 
-def _render_content_xml(rows: list[dict[str, Any]]) -> str:
-    row_xml_parts = [
-        (
-            "<table:table-row>"
-            '<table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell>'
-            '<table:table-cell office:value-type="string"><text:p>Category</text:p></table:table-cell>'
-            '<table:table-cell office:value-type="string"><text:p>Amount</text:p></table:table-cell>'
-            "</table:table-row>"
-        )
-    ]
+def _render_content_xml(
+    rows: list[dict[str, Any]],
+    *,
+    sheet_name: str = SHEET_NAME,
+    header: tuple[str, ...] = HEADER,
+) -> str:
+    header_cells = "".join(
+        f'<table:table-cell office:value-type="string"><text:p>{escape(text)}</text:p>'
+        "</table:table-cell>"
+        for text in header
+    )
+    row_xml_parts = [f"<table:table-row>{header_cells}</table:table-row>"]
     for row in rows:
         item_txt = escape(str(row["item"]))
         cat_txt = escape(str(row["category"]))
@@ -194,7 +213,7 @@ def _render_content_xml(rows: list[dict[str, Any]]) -> str:
         'office:version="1.2">\n'
         "  <office:body>\n"
         "    <office:spreadsheet>\n"
-        '      <table:table table:name="Budget">\n'
+        f'      <table:table table:name={quoteattr(sheet_name)}>\n'
         f"        {rows_joined}\n"
         "      </table:table>\n"
         "    </office:spreadsheet>\n"
@@ -203,9 +222,15 @@ def _render_content_xml(rows: list[dict[str, Any]]) -> str:
     )
 
 
-def write_ods_workbook(path: Path, rows: list[dict[str, Any]]) -> None:
+def write_ods_workbook(
+    path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    sheet_name: str = SHEET_NAME,
+    header: tuple[str, ...] = HEADER,
+) -> None:
     """Write a spec-compliant ODF 1.2 .ods ZIP archive."""
-    content_xml = _render_content_xml(rows)
+    content_xml = _render_content_xml(rows, sheet_name=sheet_name, header=header)
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("mimetype", ODS_MIMETYPE, compress_type=zipfile.ZIP_STORED)
         zf.writestr("META-INF/manifest.xml", MANIFEST_XML, compress_type=zipfile.ZIP_DEFLATED)
@@ -239,7 +264,8 @@ def reopen_ods_in_second_process(ods_path: Path) -> dict[str, dict[str, Any]] | 
 
     Rows are keyed by item name. The extra `__meta__` entry reports anything that mapping
     cannot show: duplicate row keys, extra sheets, rows with content beyond column C,
-    malformed rows, and the sheet row number of each item.
+    malformed rows, the sheet row number of each item, the sheet name, the header cells
+    A1:C1, and any formula in columns A or B.
     """
     if not ods_path.is_file():
         return None
@@ -335,7 +361,24 @@ class CalcOdsWorkbookTarget:
             }
             for name, vals in state.items()
         ]
-        write_ods_workbook(self.ods_path, ordered)
+        # Unrequested edits, used only by the planted wrong states in WRONG_ACTIONS.
+        for row in ordered:
+            if row["item"] == item and "target_formula" in action:
+                row["formula"] = action["target_formula"]
+            if row["item"] == "Total" and "total_category" in action:
+                row["category"] = str(action["total_category"])
+        if "swap_rows" in action:
+            first, second = (
+                next(i for i, row in enumerate(ordered) if row["item"] == name)
+                for name in action["swap_rows"]
+            )
+            ordered[first], ordered[second] = ordered[second], ordered[first]
+        write_ods_workbook(
+            self.ods_path,
+            ordered,
+            sheet_name=str(action.get("sheet_name", SHEET_NAME)),
+            header=tuple(action.get("header", HEADER)),
+        )
 
         # When headless LibreOffice is installed, save/recalculate via Process 1 before Process 2 reopen.
         soffice_bin = find_soffice()
@@ -355,6 +398,14 @@ class CalcOdsWorkbookTarget:
 
 TARGETS = {"calc_ods_workbook": CalcOdsWorkbookTarget}
 
+SOLVED_ACTION = {
+    "item": "Cloud Storage",
+    "category": "Operations",
+    "amount": 450.0,
+    "recompute_total": True,
+    "total_formula": "of:=SUM([.C2:.C4])",
+}
+
 # Planted partial/wrong edit: updates Cloud Storage to 450.00 in Operations but drops the
 # SUM formula and leaves the stale pre-edit Total value cached in the workbook.
 WRONG_ACTION = {
@@ -365,13 +416,19 @@ WRONG_ACTION = {
     "total_formula": None,
 }
 
+# The gate runs every entry. Entries after the first solve the task correctly and also
+# change one thing nobody asked for (see commons/CALC_VERIFIER_AUDIT.md, round 2).
+WRONG_ACTIONS = [
+    WRONG_ACTION,
+    {**SOLVED_ACTION, "total_category": "Tampered"},
+    {**SOLVED_ACTION, "header": ["Item", "Category", "Cost"]},
+    {**SOLVED_ACTION, "header": ["", "", ""]},
+    {**SOLVED_ACTION, "sheet_name": "Renamed"},
+    {**SOLVED_ACTION, "swap_rows": ["Office Supplies", "Bandwidth"]},
+    {**SOLVED_ACTION, "target_formula": "of:=450"},
+]
+
 
 def policy(observation: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
     """Reference baseline policy: updates target row and preserves SUM formula + recalculated total."""
-    return {
-        "item": "Cloud Storage",
-        "category": "Operations",
-        "amount": 450.0,
-        "recompute_total": True,
-        "total_formula": "of:=SUM([.C2:.C4])",
-    }
+    return dict(SOLVED_ACTION)

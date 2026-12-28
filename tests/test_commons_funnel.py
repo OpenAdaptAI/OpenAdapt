@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -329,40 +330,97 @@ def test_only_top_level_commons_guides_need_no_submission(
     assert status == ("empty_commons_pr" if expected_rc else "commons docs only")
 
 
-def test_reproduction_receipt_passes_the_gate_and_credits_the_reproducer(
+def test_reproduction_claim_needs_a_signed_receipt_from_another_person(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task = tmp_path / "commons" / "submissions" / "calc-swap"
     receipts = tmp_path / "commons" / "receipts"
     shutil.copytree(TRACK1A_APP_FIXTURE, task)
+    # This test is about receipts, so one planted mistake per run is enough.
+    with (task / "fixture.py").open("a", encoding="utf-8") as f:
+        f.write("\nWRONG_ACTIONS = [WRONG_ACTION]\n")
     env = (task / "env.yaml").read_text(encoding="utf-8")
-    swapped = env.replace(
+    key = tmp_path / "key.hex"
+    key.write_text("11" * 32, encoding="utf-8")
+    monkeypatch.setattr(commons_ci_gate, "REPO_ROOT", tmp_path)
+    out = tmp_path / "report.json"
+
+    def sign(handle: str) -> None:
+        emit = ["--resets", "1", "--submission", str(task), "--signing-key", str(key)]
+        emit += ["--emit-receipt", str(receipts), "--handle", handle]
+        assert commons_ci_gate.main(emit) == 0
+
+    def pull_request_check() -> tuple[int, dict[str, Any]]:
+        changed = ["commons/submissions/calc-swap/env.yaml"]
+        monkeypatch.setattr(commons_ci_gate, "changed_files_from", lambda *a, **k: changed)
+        # The pull request workflow does not name a receipts folder.
+        rc = commons_ci_gate.main(
+            ["--resets", "1", "--changed-from", "HEAD^1", "--json-out", str(out)]
+        )
+        (result,) = json.loads(out.read_text(encoding="utf-8"))["results"]
+        return rc, result
+
+    # The author's own receipt, signed when the task was merged.
+    sign("author")
+    # Receipt times have one-second resolution, and the earliest one names the author.
+    time.sleep(1.1)
+    claimed = env.replace(
         "maturity: app_tested",
         "maturity: independently_reproduced\nindependent_reproductions: 1",
     )
-    assert swapped != env
-    (task / "env.yaml").write_text(swapped, encoding="utf-8")
-    key = tmp_path / "key.hex"
-    key.write_text("11" * 32, encoding="utf-8")
-    emit = ["--resets", "1", "--submission", str(task), "--signing-key", str(key)]
-    emit += ["--emit-receipt", str(receipts), "--handle", "reproducer"]
-    assert commons_ci_gate.main(emit) == 0
+    assert claimed != env
+    (task / "env.yaml").write_text(claimed, encoding="utf-8")
 
-    (receipt,) = commons_ci_gate.verify_receipts_dir(receipts)
-    assert receipt["handle"] == "reproducer"
-    assert receipt["maturity_tier"] == "Independently reproduced"
-    assert receipt["independent_reproductions"] == 1
-    assert receipt["baseline_fixture"] is False
+    # The number in env.yaml proves nothing, and neither do more receipts from the author
+    # (in any letter case) or from the project's own CI.
+    rc, result = pull_request_check()
+    assert rc == 1
+    assert commons_ci_gate.UNVERIFIED_REPRODUCTION in result["error"]
+    sign("Author")
+    sign("openadapt-commons-ci")
+    assert pull_request_check()[0] == 1
+    res = commons_ci_gate.validate_track_1a(task, resets=1)
+    assert res["maturity_tier"] == "App tested"
+    assert res["independent_reproductions"] == 0
+    assert any("signed receipts prove 0" in w for w in res["warnings"])
 
-    changed = [
-        "commons/submissions/calc-swap/env.yaml",
-        f"commons/receipts/{receipt['receipt_id']}.json",
-        "commons/receipts/KEYS.json",
-    ]
-    monkeypatch.setattr(commons_ci_gate, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(commons_ci_gate, "changed_files_from", lambda *a, **k: changed)
-    check = ["--resets", "1", "--changed-from", "HEAD^1", "--verify-receipts", str(receipts)]
-    assert commons_ci_gate.main(check) == 0
+    # Signing the reproducer's receipt works before the claim is proven, and that receipt
+    # does not repeat the claim.
+    sign("reproducer")
+    signed = {r["handle"]: r for r in commons_ci_gate.verify_receipts_dir(receipts)}
+    assert signed["reproducer"]["maturity_tier"] == "App tested"
+    assert signed["reproducer"]["independent_reproductions"] == 0
+    assert signed["reproducer"]["baseline_fixture"] is False
+
+    # Now two different people have signed receipts, so the claim holds.
+    rc, result = pull_request_check()
+    assert rc == 0, result
+    assert result["maturity_tier"] == "Independently reproduced"
+    assert result["independent_reproductions"] == 1
+
+    # Claiming one more than the receipts prove fails again.
+    (task / "env.yaml").write_text(
+        claimed.replace("reproductions: 1", "reproductions: 2"), encoding="utf-8"
+    )
+    assert pull_request_check()[0] == 1
+
+
+def test_committed_receipts_do_not_prove_a_reproduction_of_the_writer_task(
+    tmp_path: Path,
+) -> None:
+    task = tmp_path / "writer"
+    shutil.copytree(REPO_ROOT / "commons" / "submissions" / "writer-quarterly-memo-v1", task)
+    env = (task / "env.yaml").read_text(encoding="utf-8")
+    (task / "env.yaml").write_text(
+        env.replace(
+            "maturity: app_tested",
+            "maturity: independently_reproduced\nindependent_reproductions: 1",
+        ),
+        encoding="utf-8",
+    )
+    res = commons_ci_gate.validate_track_1a(task, resets=1)
+    assert res["maturity_tier"] == "App tested"
+    assert any("author=tr3npa1, reproducers=[]" in w for w in res["warnings"])
 
 
 def test_preview_comment_reports_a_real_gate_run(tmp_path: Path) -> None:

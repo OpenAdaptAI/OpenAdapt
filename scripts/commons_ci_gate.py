@@ -33,6 +33,8 @@ Runs offline with zero telemetry:
 Usage:
     uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters
     uv run scripts/commons_ci_gate.py --submission commons/fixtures/track1a_calc_app_tested
+    uv run scripts/commons_ci_gate.py --all tasks/ --fail-on-empty
+    uv run scripts/commons_ci_gate.py --harbor-dir harbor-tasks/
     uv run scripts/commons_ci_gate.py --changed-from HEAD^1
     uv run scripts/commons_ci_gate.py --verify-receipts commons/receipts
 """
@@ -172,6 +174,22 @@ VERIFIER_MOCK_NAMES = frozenset(
 VERIFIER_MOCK_MODULES = ("unittest.mock", "mock", "pytest_mock")
 
 SUBMISSION_MARKERS = ("env.yaml", "byol_task.yaml", "redteam.yaml")
+HARBOR_MARKER = "task.toml"
+UNVERIFIED_REPRODUCTION = "unverified_reproduction_claim"
+
+# Handles that run the project's own CI. Their receipts never count as a reproduction.
+MAINTAINER_HANDLES = frozenset({"openadapt-baseline", "openadapt-commons-ci"})
+
+# What a fixture's own `info["backend"]` label means. Other labels are reported unchanged.
+BACKEND_LIBREOFFICE = "libreoffice"
+BACKEND_XML_FALLBACK = "python-xml-fallback"
+BACKEND_NOT_REPORTED = "not-reported"
+BACKEND_ALIASES = {
+    "libreoffice": BACKEND_LIBREOFFICE,
+    "soffice-headless": BACKEND_LIBREOFFICE,
+    "ods-subprocess": BACKEND_XML_FALLBACK,
+    "odt-only": BACKEND_XML_FALLBACK,
+}
 
 # AST tokens indicating real file or app/process interaction rather than an in-memory stub.
 FILE_IO_MODULES = frozenset(
@@ -665,6 +683,7 @@ class Track1AEnvironment:
         self._policy = policy
         self._remaining = 0
         self._before: Any = None
+        self.backends_seen: set[str] = set()
 
     def __enter__(self) -> Track1AEnvironment:
         return self
@@ -698,6 +717,8 @@ class Track1AEnvironment:
         left, self._remaining = self._remaining - 1, 0
         try:
             observation, complete, info = self._target.act(action)
+            if isinstance(info, dict) and info.get("backend"):
+                self.backends_seen.add(str(info["backend"]))
             if complete:
                 after = self._target.read()
                 if after is None:
@@ -773,16 +794,96 @@ def load_track_1a_env(
     return Track1AEnvironment(spec, factory(), verifier, policy), fixture_mod, spec
 
 
+def resolve_execution_backend(labels: set[str]) -> str:
+    """Name the backend that ran the task, from what the fixture reported per action."""
+    names = sorted({BACKEND_ALIASES.get(label, label) for label in labels})
+    if not names:
+        return BACKEND_NOT_REPORTED
+    return names[0] if len(names) == 1 else "mixed:" + "+".join(names)
+
+
+def find_reproducers(
+    receipts_dir: Path, *, task_id: str, track: str
+) -> tuple[str | None, list[str]]:
+    """Return (author handle, other people with a passing signed receipt) for one task.
+
+    The author is the handle on the earliest passing receipt. The project's own CI counts
+    as the author only of its baseline fixtures, and never as a reproducer. Every receipt in the folder
+    must verify against KEYS.json, so one tampered file voids all of them.
+    """
+    passing = sorted(
+        (
+            rec
+            for rec in verify_receipts_dir(receipts_dir)
+            if rec["task_id"] == task_id
+            and rec["track"] == _normalize_receipt_track(track)
+            and rec["pass"] is True
+            and rec["wrong_state_rejected"] is True
+            and (
+                rec["baseline_fixture"]
+                or rec["handle"].lower() not in MAINTAINER_HANDLES
+            )
+        ),
+        key=lambda rec: rec["timestamp_utc"],
+    )
+    if not passing:
+        return None, []
+    author = passing[0]["handle"].lower()
+    others = {rec["handle"].lower() for rec in passing}
+    return author, sorted(others - {author} - MAINTAINER_HANDLES)
+
+
+def resolve_maturity(
+    spec: dict[str, Any], *, track: str, receipts_dir: Path | None = None
+) -> tuple[str, int, list[str]]:
+    """Return (tier, verified reproductions, warnings) for a task spec.
+
+    `Independently reproduced` needs signed receipts from people other than the author.
+    A number in the YAML file is only a claim. An unproven one drops to `App tested` on
+    Track 1A, where the gate checks that tier, and to `Fixture tested` elsewhere.
+    """
+    tier = normalize_maturity_tier(spec.get("maturity"))
+    if tier != "Independently reproduced":
+        return tier, 0, []
+    claimed = spec.get("independent_reproductions", 0)
+    if type(claimed) is not int or claimed < 1:
+        raise GateError(
+            "maturity 'independently_reproduced' requires integer independent_reproductions >= 1"
+        )
+    receipts = receipts_dir or REPO_ROOT / "commons" / "receipts"
+    try:
+        author, reproducers = find_reproducers(
+            receipts, task_id=str(spec.get("id")), track=track
+        )
+        found = f"author={author}, reproducers={reproducers}"
+    except GateError as exc:
+        reproducers, found = [], f"receipts not usable: {exc}"
+    if len(reproducers) >= claimed:
+        return tier, len(reproducers), []
+    lowered = "App tested" if track == "1a" else "Fixture tested"
+    return (
+        lowered,
+        0,
+        [
+            f"{UNVERIFIED_REPRODUCTION}: env claims {claimed} independent reproduction(s), "
+            f"signed receipts prove {len(reproducers)} ({found}). Tier lowered to {lowered!r}."
+        ],
+    )
+
+
 def detect_track(submission_dir: Path) -> str:
-    """Detect track ('1a', '1b', or 'red-team') from canonical marker files."""
+    """Detect track ('1a', '1b', 'red-team', or 'harbor') from canonical marker files."""
     if (submission_dir / "redteam.yaml").is_file():
         return "red-team"
     if (submission_dir / "env.yaml").is_file():
         return "1a"
     if (submission_dir / "byol_task.yaml").is_file():
         return "1b"
+    if (submission_dir / HARBOR_MARKER).is_file():
+        return "harbor"
     raise GateError(
-        f"Could not detect track in {submission_dir}; expected one of {SUBMISSION_MARKERS}"
+        f"Could not detect track in {submission_dir}; expected one of "
+        f"{(*SUBMISSION_MARKERS, HARBOR_MARKER)}"
     )
 
 
@@ -974,23 +1075,19 @@ def _check_track1a_wrong_states(
 # ---------------------------------------------------------------------------
 
 
-def validate_track_1a(submission_dir: Path, *, resets: int = 10) -> dict[str, Any]:
+def validate_track_1a(
+    submission_dir: Path, *, resets: int = 10, receipts_dir: Path | None = None
+) -> dict[str, Any]:
     """Validate a Track 1A cu.env/1.0 fixture."""
     check_directory_hygiene(submission_dir)
     if resets < 1:
         raise GateError("resets must be >= 1")
 
     env, fixture_mod, spec = load_track_1a_env(submission_dir)
-    maturity_tier = normalize_maturity_tier(spec.get("maturity"))
-    repro_count = 0
-    if maturity_tier == "Independently reproduced":
-        repro_count = spec.get("independent_reproductions", 0)
-        if type(repro_count) is not int or repro_count < 1:
-            raise GateError(
-                "maturity 'independently_reproduced' requires integer independent_reproductions >= 1"
-            )
-
-    warnings_out = inspect_task_rigor(submission_dir, maturity_tier)
+    maturity_tier, repro_count, warnings_out = resolve_maturity(
+        spec, track="1a", receipts_dir=receipts_dir
+    )
+    warnings_out += inspect_task_rigor(submission_dir, maturity_tier)
 
     bundle_digest: str | None = None
     bundle_dir = submission_dir / "bundle"
@@ -1004,6 +1101,23 @@ def validate_track_1a(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         determinism_seeds = _run_track1a_reset_and_determinism_suite(env, resets=resets)
         wrong_outcome, wrong_count = _check_track1a_wrong_states(env, fixture_mod)
 
+    execution_backend = resolve_execution_backend(env.backends_seen)
+    if execution_backend == BACKEND_NOT_REPORTED and maturity_tier != "Fixture tested":
+        # Importing subprocess proves nothing, so the run itself has to name what it used.
+        warnings_out.append(
+            f"no_app_evidence: act() never reported info['backend'], so nothing shows that "
+            f"an app or document file was used. Tier lowered from {maturity_tier!r} to "
+            "'Fixture tested'."
+        )
+        maturity_tier, repro_count = "Fixture tested", 0
+    elif (
+        BACKEND_XML_FALLBACK in execution_backend and maturity_tier != "Fixture tested"
+    ):
+        warnings_out.append(
+            f"app_not_launched: this run used {execution_backend}. The saved file was "
+            "checked, but LibreOffice did not open it."
+        )
+
     return {
         "submission": str(submission_dir),
         "track": "1a",
@@ -1012,6 +1126,7 @@ def validate_track_1a(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         "maturity_tier": maturity_tier,
         "passed": True,
         "outcome_kind": "pass",
+        "execution_backend": execution_backend,
         "resets_passed": resets,
         "independent_reproductions": repro_count,
         "determinism_checked_seeds": determinism_seeds,
@@ -1036,7 +1151,9 @@ def _scan_text_for_pii(text: str, source_label: str) -> None:
             )
 
 
-def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, Any]:
+def validate_track_1b(
+    submission_dir: Path, *, resets: int = 10, receipts_dir: Path | None = None
+) -> dict[str, Any]:
     """Validate a Track 1B BYOL synthetic task kit."""
     check_directory_hygiene(submission_dir)
     if resets < 1:
@@ -1053,7 +1170,9 @@ def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, An
     if spec.get("synthetic_only") is not True:
         raise GateError("byol_task.yaml must set synthetic_only: true")
 
-    maturity_tier = normalize_maturity_tier(spec.get("maturity"))
+    maturity_tier, repro_count, warnings_out = resolve_maturity(
+        spec, track="1b", receipts_dir=receipts_dir
+    )
 
     for req_key in (
         "id",
@@ -1171,8 +1290,9 @@ def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         "wrong_state_rejected": True,
         "wrong_states_checked": 1,
         "wrong_state_outcome": wrong_outcome,
+        "independent_reproductions": repro_count,
         "bundle_manifest_sha256": bundle_digest,
-        "warnings": [],
+        "warnings": warnings_out,
     }
 
 
@@ -1181,7 +1301,9 @@ def validate_track_1b(submission_dir: Path, *, resets: int = 10) -> dict[str, An
 # ---------------------------------------------------------------------------
 
 
-def validate_red_team(submission_dir: Path, *, resets: int = 10) -> dict[str, Any]:
+def validate_red_team(
+    submission_dir: Path, *, resets: int = 10, receipts_dir: Path | None = None
+) -> dict[str, Any]:
     """Validate a `red-team` verifier-break submission and its hardened verifier patch."""
     check_directory_hygiene(submission_dir)
     if resets < 1:
@@ -1205,7 +1327,9 @@ def validate_red_team(submission_dir: Path, *, resets: int = 10) -> dict[str, An
             f"redteam.yaml attack_kind must be 'false_pass' or 'false_fail', got {attack_kind!r}"
         )
 
-    maturity_tier = normalize_maturity_tier(spec.get("maturity"))
+    maturity_tier, repro_count, warnings_out = resolve_maturity(
+        spec, track="red-team", receipts_dir=receipts_dir
+    )
 
     # Resolve target_task safely relative to REPO_ROOT (or submission_dir).
     raw_target = Path(spec["target_task"])
@@ -1333,7 +1457,8 @@ def validate_red_team(submission_dir: Path, *, resets: int = 10) -> dict[str, An
         "wrong_state_rejected": True,
         "wrong_states_checked": wrong_count,
         "wrong_state_outcome": wrong_outcome,
-        "warnings": [],
+        "independent_reproductions": repro_count,
+        "warnings": warnings_out,
     }
 
 
@@ -1615,6 +1740,9 @@ def emit_receipt_from_result(
         "stock_vlm_pass_rate": stock_vlm_pass_rate,
         "frontier_gap": frontier_gap,
     }
+    # Optional signed field: receipts from before this field existed stay valid.
+    if res.get("execution_backend"):
+        unsigned["execution_backend"] = str(res["execution_backend"])
     signed = sign_receipt(unsigned, private_key)
 
     # Register public key in out_dir/KEYS.json (idempotent).
@@ -1655,29 +1783,50 @@ def validate_submission(
     *,
     track: str | None = None,
     resets: int = 10,
+    receipts_dir: Path | None = None,
+    harbor_backend: str = "docker",
 ) -> dict[str, Any]:
     resolved_track = (track or detect_track(submission_dir)).lower()
     if resolved_track == "1a":
-        return validate_track_1a(submission_dir, resets=resets)
+        return validate_track_1a(
+            submission_dir, resets=resets, receipts_dir=receipts_dir
+        )
     if resolved_track == "1b":
-        return validate_track_1b(submission_dir, resets=resets)
+        return validate_track_1b(
+            submission_dir, resets=resets, receipts_dir=receipts_dir
+        )
     if resolved_track == "red-team":
-        return validate_red_team(submission_dir, resets=resets)
+        return validate_red_team(
+            submission_dir, resets=resets, receipts_dir=receipts_dir
+        )
+    if resolved_track == "harbor":
+        return _harbor().audit_harbor_task(submission_dir, backend=harbor_backend)
     raise GateError(f"Unsupported track: {resolved_track!r}")
 
 
+def _harbor() -> ModuleType:
+    """Import commons_harbor on first use, because it imports this module."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import commons_harbor
+
+    return commons_harbor
+
+
 def discover_submissions(root: Path) -> list[Path]:
-    """Find all direct or nested submission directories under root."""
+    """Find all direct or nested submission directories under root, including Harbor tasks."""
     found: list[Path] = []
+    markers = (*SUBMISSION_MARKERS, HARBOR_MARKER)
     if not root.is_dir():
         return found
-    for marker in SUBMISSION_MARKERS:
+    for marker in markers:
         if (root / marker).is_file():
             return [root]
     for child in sorted(root.iterdir()):
         if not child.is_dir() or child.is_symlink():
             continue
-        if any((child / marker).is_file() for marker in SUBMISSION_MARKERS):
+        if any((child / marker).is_file() for marker in markers):
             found.append(child)
     return found
 
@@ -1789,6 +1938,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scan a directory for all submission subdirectories (repeatable).",
     )
     parser.add_argument(
+        "--harbor-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="Audit every Harbor task (task.toml) under this directory (repeatable). "
+        "Fails when the directory holds no Harbor task.",
+    )
+    parser.add_argument(
+        "--harbor-backend",
+        choices=("docker", "local"),
+        default="docker",
+        help="Where Harbor test.sh runs. 'local' runs on this machine without isolation "
+        "and rewrites /app, /tests and /logs in a temporary copy (default: docker).",
+    )
+    parser.add_argument(
+        "--fail-on-empty",
+        action="store_true",
+        help="Fail when any --all directory holds no task, or when no task was checked.",
+    )
+    parser.add_argument(
         "--changed-from",
         metavar="GIT_REF",
         help="Discover changed submissions under commons/ relative to GIT_REF.",
@@ -1800,7 +1969,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--track",
-        choices=("1a", "1b", "red-team"),
+        choices=("1a", "1b", "red-team", "harbor"),
         help="Override automatic track detection for --submission.",
     )
     parser.add_argument(
@@ -1853,8 +2022,27 @@ def main(argv: list[str] | None = None) -> int:
         if rp not in seen:
             seen.add(rp)
             targets.append(p)
+    empty_roots: list[str] = []
     for root in args.all_roots:
-        for sub in discover_submissions(root):
+        subs = discover_submissions(root)
+        if not subs:
+            empty_roots.append(
+                f"{root}: no task found (looked for env.yaml, "
+                "byol_task.yaml, redteam.yaml, or task.toml)"
+            )
+        for sub in subs:
+            rp = sub.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                targets.append(sub)
+
+    # --harbor-dir names Harbor tasks explicitly, so finding none is always an error.
+    empty_harbor: list[str] = []
+    for root in args.harbor_dir:
+        subs = _harbor().discover_harbor_tasks(root)
+        if not subs:
+            empty_harbor.append(f"{root}: no Harbor task found (looked for task.toml)")
+        for sub in subs:
             rp = sub.resolve()
             if rp not in seen:
                 seen.add(rp)
@@ -1888,6 +2076,32 @@ def main(argv: list[str] | None = None) -> int:
             failures += 1
             receipts_error = str(exc)
             print(f"FAIL [receipts] {args.verify_receipts}: {exc}", file=sys.stderr)
+
+    empty_errors = empty_harbor + (empty_roots if args.fail_on_empty else [])
+    if args.fail_on_empty and not targets and not empty_errors:
+        empty_errors = ["no task was selected, so nothing was checked"]
+    if empty_errors:
+        err_msg = "; ".join(empty_errors)
+        if args.json_out:
+            args.json_out.write_text(
+                json.dumps(
+                    {
+                        "passed": False,
+                        "status": "empty",
+                        "checked": 0,
+                        "failed": failures + len(empty_errors),
+                        "receipts_verified": receipts_verified,
+                        "receipts_error": receipts_error,
+                        "error": err_msg,
+                        "results": [],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        print(f"FAIL: {err_msg}", file=sys.stderr)
+        return 1
 
     # Handle --changed-from when no valid submissions were discovered.
     if args.changed_from and not targets:
@@ -1968,7 +2182,26 @@ def main(argv: list[str] | None = None) -> int:
                 sub,
                 track=args.track,
                 resets=args.resets,
+                receipts_dir=args.verify_receipts,
+                harbor_backend=args.harbor_backend,
             )
+            # A pull request must not merge a claim that its receipts do not prove. Signing
+            # a new receipt is still allowed, because that receipt is the missing proof.
+            claim = next(
+                (
+                    w
+                    for w in res.get("warnings", [])
+                    if w.startswith(UNVERIFIED_REPRODUCTION)
+                ),
+                None,
+            )
+            if claim and args.changed_from and args.emit_receipt is None:
+                raise GateError(claim)
+            if res["passed"] is not True:
+                failures += 1
+                results.append(res)
+                print(f"FAIL {sub}: {res.get('error')}", file=sys.stderr)
+                continue
             results.append(res)
             warn_suffix = ""
             if res.get("warnings"):
@@ -1977,7 +2210,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"PASS [track {res['track']} | {res['maturity_tier']}] {sub} "
                 f"(task_id={res.get('task_id')}){warn_suffix}"
             )
-            if args.emit_receipt is not None and signing_key is not None:
+            if (
+                args.emit_receipt is not None
+                and signing_key is not None
+                and res["track"] != "harbor"
+            ):
                 receipt_path = emit_receipt_from_result(
                     res,
                     out_dir=args.emit_receipt,

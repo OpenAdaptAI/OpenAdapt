@@ -15,7 +15,7 @@ from typing import Any
 
 MARKER = "<!-- openadapt-commons-pr-preview -->"
 RESULTS_URL = "https://openadapt.ai/commons/results"
-TRACK_LABELS = {"1a": "1A", "1b": "1B", "red-team": "Red-Team"}
+TRACK_LABELS = {"1a": "1A", "1b": "1B", "red-team": "Red-Team", "harbor": "Harbor"}
 MAX_ROWS = 50
 
 

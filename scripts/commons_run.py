@@ -10,7 +10,8 @@ Runs a Commons Track 1A task with:
 - Real OpenDocument (.ods) creation, save, and second-process reopen verification:
   * `soffice` backend: launches headless LibreOffice (`soffice --headless`) with isolated
     `-env:UserInstallation` profiles for Process 1 (save/recalc) and Process 2 (reopen).
-  * `docker` backend: runs headless LibreOffice inside a cleanroom `--network=none` container.
+  * `docker` backend: also reopens one solved workbook with headless LibreOffice inside a
+    `--network=none` container and verifies the copy it saved.
   * `ods-native` fallback: when LibreOffice is not installed locally, creates real `.ods`
     archives and reopens them in a second independent subprocess, printing exact install
     instructions for full `soffice` recalculation.
@@ -64,46 +65,62 @@ def verify_docker_image_available(image: str) -> bool:
 
 
 def run_docker_calc_reopen(image: str, ods_path: Path) -> Path:
-    """Run headless LibreOffice inside a cleanroom `--network=none` container."""
+    """Reopen and save a workbook with LibreOffice in a container that has no network.
+
+    Copies files in and out instead of mounting a folder, because Docker often runs in a
+    virtual machine that cannot see the host's temporary directory.
+    """
     docker_bin = shutil.which("docker")
     if not docker_bin:
         raise gate.GateError("docker CLI not found on PATH for --backend docker")
-    work_dir = ods_path.parent.resolve()
-    cmd = [
-        docker_bin,
-        "run",
-        "--rm",
-        "--network=none",
-        "--hostname",
-        "cleanroom",
-        "--init",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "-v",
-        f"{work_dir}:/work:rw",
-        image,
-        "soffice",
-        "--headless",
-        "--nologo",
-        "--nodefault",
-        "--nofirststartwizard",
-        "-env:UserInstallation=file:///tmp/lo_profile",
-        "--convert-to",
-        "ods",
-        "--outdir",
-        "/work/reopened",
-        f"/work/{ods_path.name}",
-    ]
-    (work_dir / "reopened").mkdir(exist_ok=True)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
-    if proc.returncode != 0:
-        raise gate.GateError(f"Docker LibreOffice reopen failed: {proc.stderr.strip()}")
-    out_file = work_dir / "reopened" / ods_path.name
-    if not out_file.is_file():
-        raise gate.GateError(
-            f"Docker LibreOffice did not produce reopened file: {out_file}"
+
+    def docker(*args: str) -> str:
+        proc = subprocess.run(
+            [docker_bin, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
         )
+        if proc.returncode != 0:
+            raise gate.GateError(f"docker {args[0]} failed: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+
+    container = docker(
+        "create", "--network=none", "--init", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", image,
+        "soffice", "--headless", "--nologo", "--nodefault", "--nofirststartwizard",
+        "-env:UserInstallation=file:///tmp/lo_profile",
+        "--convert-to", "ods", "--outdir", "/tmp/reopened", f"/tmp/{ods_path.name}",
+    )  # fmt: skip
+    out_dir = ods_path.parent / "reopened"
+    out_dir.mkdir(exist_ok=True)
+    out_file = out_dir / ods_path.name
+    try:
+        docker("cp", str(ods_path), f"{container}:/tmp/{ods_path.name}")
+        docker("start", "--attach", container)
+        docker("cp", f"{container}:/tmp/reopened/{ods_path.name}", str(out_file))
+    finally:
+        docker("rm", "--force", container)
     return out_file
+
+
+def _check_docker_reopen(task_dir: Path, image: str) -> None:
+    """Solve the task once, reopen the saved workbook in `image`, and verify that copy."""
+    env, fixture_mod, _spec = gate.load_track_1a_env(task_dir)
+    reopen = getattr(fixture_mod, "reopen_ods_in_second_process", None)
+    if not callable(reopen) or env._policy is None:
+        raise gate.GateError("--backend docker supports only .ods Calc tasks")
+    with env:
+        observation, info = env.reset()
+        before = env._before
+        env._target.act(env._policy(observation, info))
+        reopened = run_docker_calc_reopen(image, env._target.ods_path)
+        outcome, reward = env._verify(before, reopen(reopened), env._goal)
+    if outcome != "verified" or reward != 1.0:
+        raise gate.GateError(
+            f"The workbook reopened by LibreOffice in {image} failed verification: {outcome}"
+        )
 
 
 def run_task(
@@ -125,17 +142,12 @@ def run_task(
             "Ubuntu: `sudo apt-get install libreoffice-calc`) or use --backend auto."
         )
 
-    resolved_backend = "ods-subprocess"
     if backend == "docker":
         if not docker_image:
             raise gate.GateError("--backend docker requires --docker-image <image>")
         if not verify_docker_image_available(docker_image):
             raise gate.GateError(f"Docker image not found locally: {docker_image}")
-        resolved_backend = f"docker:{docker_image}"
-    elif backend == "soffice" or (backend == "auto" and soffice_bin is not None):
-        resolved_backend = "soffice-headless"
     elif backend == "auto" and soffice_bin is None:
-        resolved_backend = "ods-subprocess"
         fallback_note = (
             "LibreOffice (`soffice`) not found on PATH; ran real .ods creation and "
             "second-process reopen verification using the Python ODF subprocess reader. "
@@ -156,7 +168,15 @@ def run_task(
             else:
                 os.environ["COMMONS_DISABLE_SOFFICE"] = prev_disable
 
-    result["execution_backend"] = resolved_backend
+    # Keep the backend the gate observed. The requested one is only a request.
+    if backend == "soffice" and result["execution_backend"] != gate.BACKEND_LIBREOFFICE:
+        raise gate.GateError(
+            f"Requested --backend soffice, but the task ran on {result['execution_backend']}"
+        )
+    if backend == "docker":
+        assert docker_image is not None
+        _check_docker_reopen(task_dir, docker_image)
+        result["docker_reopen_image"] = docker_image
     result["reopen_verified_second_process"] = True
     if fallback_note:
         result["backend_note"] = fallback_note

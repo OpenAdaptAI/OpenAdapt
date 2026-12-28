@@ -8,6 +8,8 @@ from typing import Any
 
 META_KEY = "__meta__"
 LAYOUT_FLAGS = ("duplicate_keys", "extra_sheets", "extra_columns", "malformed_rows")
+# Parts of the sheet the task never asks anyone to change. `row_numbers` covers row order.
+UNTOUCHED_LAYOUT = ("sheet_name", "header", "row_numbers", "label_formulas")
 
 # One SUM over one range in column C, as ODF `[.C2:.C4]` or plain `C2:C4`. Spaces are allowed
 # only between tokens, and `$` only before a column or row.
@@ -46,6 +48,12 @@ def exact_ods_reconcile(
     meta = after.get(META_KEY) or {}
     if any(meta.get(flag) for flag in LAYOUT_FLAGS):
         return "wrong_effect", 0.0
+    # The .ods reader always reports the layout. Only hand-built states have none, and
+    # then both sides must have none.
+    before_meta = before.get(META_KEY) or {}
+    layout_changed = any(
+        meta.get(key) != before_meta.get(key) for key in UNTOUCHED_LAYOUT
+    )
     before = {key: vals for key, vals in before.items() if key != META_KEY}
     after = {key: vals for key, vals in after.items() if key != META_KEY}
 
@@ -53,7 +61,7 @@ def exact_ods_reconcile(
     target_category = str(goal["target_category"])
     target_amount = round(float(goal["target_amount"]), 2)
 
-    if target_item not in before or target_item not in after or "Total" not in after:
+    if any(key not in state for key in (target_item, "Total") for state in (before, after)):
         return "reconciliation_required", None
 
     before_target = before[target_item]
@@ -63,11 +71,19 @@ def exact_ods_reconcile(
     ):
         return "failed_platform", None
 
-    if after == before:
+    if after == before and not layout_changed:
         return "halted_before_effect", 0.0
 
-    # Reject added or removed rows (blocks extra-row total padding).
-    if set(after.keys()) != set(before.keys()):
+    # Reject a changed sheet name, header row, row position, or label formula.
+    if layout_changed:
+        return "wrong_effect", 0.0
+
+    # Reject added, removed, or reordered rows (blocks extra-row total padding).
+    if list(after) != list(before):
+        return "wrong_effect", 0.0
+
+    # The task does not ask for a new Total label.
+    if after["Total"].get("category") != before["Total"].get("category"):
         return "wrong_effect", 0.0
 
     # Non-target rows must remain untouched.
@@ -81,6 +97,10 @@ def exact_ods_reconcile(
     if after_target.get("category") != target_category or not math.isclose(
         float(after_target.get("amount", -1)), target_amount, abs_tol=1e-6
     ):
+        return "wrong_effect", 0.0
+    # The target amount is typed in as a number. A formula there (`of:=450`) shows the same
+    # value but changes what the cell is.
+    if after_target.get("formula") != before_target.get("formula"):
         return "wrong_effect", 0.0
 
     if goal.get("require_sum_formula", True):

@@ -11,7 +11,7 @@
     },
     {
       "key_id": "commons-ed25519-2e39e1fee48c",
-      "owner": "darkaimzzz",
+      "owner": "openadapt-commons-ci",
       "algorithm": "Ed25519",
       "public_key_hex": "2e39e1fee48cfdab8ca1640e151a8e34b3b2a4bec314581b5a239e80d46b98be",
       "status": "active",

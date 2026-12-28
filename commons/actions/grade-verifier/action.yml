@@ -6,13 +6,25 @@ branding:
 
 inputs:
   submission:
-    description: Path to a single submission or verifier directory (containing env.yaml, byol_task.yaml, or redteam.yaml).
+    description: Path to a single submission or verifier directory (containing env.yaml, byol_task.yaml, redteam.yaml, or a Harbor task.toml).
     required: false
     default: ""
   all-dir:
-    description: Path to a parent directory containing multiple submission subdirectories to audit.
+    description: Path to a parent directory containing multiple submission or Harbor task subdirectories to audit.
     required: false
     default: ""
+  harbor-dir:
+    description: Path to a directory of Harbor tasks (task.toml), searched at every depth. Fails if it holds none.
+    required: false
+    default: ""
+  harbor-backend:
+    description: Where Harbor test.sh runs. "docker" runs each check in a new container. "local" runs on the runner itself, without isolation.
+    required: false
+    default: "docker"
+  fail-on-empty:
+    description: Fail when a directory holds no task, instead of passing with 0 checked.
+    required: false
+    default: "true"
   resets:
     description: Number of consecutive clean resets to verify per task.
     required: false
@@ -48,19 +60,30 @@ runs:
       env:
         INPUT_SUBMISSION: ${{ inputs.submission }}
         INPUT_ALL_DIR: ${{ inputs.all-dir }}
+        INPUT_HARBOR_DIR: ${{ inputs.harbor-dir }}
+        INPUT_HARBOR_BACKEND: ${{ inputs.harbor-backend }}
+        INPUT_FAIL_ON_EMPTY: ${{ inputs.fail-on-empty }}
         INPUT_RESETS: ${{ inputs.resets }}
         INPUT_JSON_OUT: ${{ inputs.json-out }}
       run: |
         set -euo pipefail
         ARGS=(--resets "$INPUT_RESETS" --json-out "$INPUT_JSON_OUT")
+        ARGS+=(--harbor-backend "$INPUT_HARBOR_BACKEND")
+        # Anything except an explicit "false" keeps the check on.
+        if [ "$INPUT_FAIL_ON_EMPTY" != "false" ]; then
+          ARGS+=(--fail-on-empty)
+        fi
         if [ -n "$INPUT_SUBMISSION" ]; then
           ARGS+=(--submission "$INPUT_SUBMISSION")
         fi
         if [ -n "$INPUT_ALL_DIR" ]; then
           ARGS+=(--all "$INPUT_ALL_DIR")
         fi
-        if [ -z "$INPUT_SUBMISSION" ] && [ -z "$INPUT_ALL_DIR" ]; then
-          echo "::error::Provide either 'submission' or 'all-dir' input."
+        if [ -n "$INPUT_HARBOR_DIR" ]; then
+          ARGS+=(--harbor-dir "$INPUT_HARBOR_DIR")
+        fi
+        if [ -z "$INPUT_SUBMISSION$INPUT_ALL_DIR$INPUT_HARBOR_DIR" ]; then
+          echo "::error::Set the 'submission', 'all-dir', or 'harbor-dir' input."
           exit 1
         fi
         python3 "${{ github.action_path }}/../../../scripts/commons_ci_gate.py" "${ARGS[@]}"
@@ -83,14 +106,19 @@ runs:
             "",
             f"- **Status:** {'PASS' if data.get('passed') else 'FAIL'}",
             f"- **Checked:** {data.get('checked', 0)} | **Failed:** {data.get('failed', 0)}",
+        ]
+        if data.get("error"):
+            lines.append(f"- **Error:** {data['error']}")
+        lines += [
             "",
-            "| Submission | Track | Tier | Result |",
-            "|---|---|---|---|",
+            "| Submission | Track | Tier | Ran on | Wrong states tried | Result |",
+            "|---|---|---|---|---|---|",
         ]
         for item in data.get("results", []):
             status = "PASS" if item.get("passed", True) and not item.get("error") else f"FAIL ({item.get('error', 'error')})"
+            status = " ".join(status.split()).replace("|", "/")
             lines.append(
-                f"| `{item.get('task_id') or item.get('submission')}` | {item.get('track', '-')} | {item.get('maturity_tier', '-')} | {status} |"
+                f"| `{item.get('task_id') or item.get('submission')}` | {item.get('track', '-')} | {item.get('maturity_tier', '-')} | {item.get('execution_backend', '-')} | {item.get('wrong_states_checked', '-')} | {status} |"
             )
         lines.append("")
         lines.append("Powered by [OpenAdapt Commons](https://openadapt.ai/commons) — verify the verifier.")

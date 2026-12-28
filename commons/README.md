@@ -8,7 +8,7 @@ Every task carries an explicit maturity tier:
 
 1. **Fixture tested**: checks reset and verifier logic offline; does not launch the app yet.
 2. **App tested**: writes/drives a real app artifact (for example a LibreOffice Calc `.ods` workbook), saves, and verifies persisted state in a second independent process.
-3. **Independently reproduced**: reproduced by a second contributor with a signed receipt.
+3. **Independently reproduced**: reproduced by a second contributor with a signed receipt. The gate counts receipts in `commons/receipts/` from people other than the author. A number in `env.yaml` alone does not count.
 
 ## Directory layout
 
@@ -33,8 +33,10 @@ In a 103-case `.ods` stress audit (`62` wrong edits and `41` valid solutions, in
 - The offline XML verifier accepted **22/62** wrong edits (`35.5%`) and rejected **30/41** valid edits (`73.2%`).
 - Adding schema-aware untouched-surface checks plus second-process reopen and 2 perturbation probes in real headless LibreOffice Calc 24.2.7.2 (`--network=none`) reduced false accepts to **0/62** and false rejects to **0/41** (`~2.47 s` per task, `$0` API cost).
 
+The five untouched-surface checks run in this repository on every pull request. The perturbation probes do not.
+
 Read the full breakdown, root causes, and limitations in [`CALC_VERIFIER_AUDIT.md`](CALC_VERIFIER_AUDIT.md).
 
-Guides: [Attribution Charter](CHARTER.md), [Grade the Grader GitHub Action](GRADE_THE_GRADER.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
+Guides: [Attribution Charter](CHARTER.md), [Grade the Grader GitHub Action](GRADE_THE_GRADER.md), [Harbor and Prime Intellect `verifiers`](HARBOR_AND_VERIFIERS.md), [project ideas for 2027](IDEAS_2027.md), and a [90-minute lab for software testing classes](LAB_PACK.md).
 
 See the root [CONTRIBUTING.md](../CONTRIBUTING.md) for the 3-second local check command, track rules, and runners.
