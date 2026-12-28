@@ -1,6 +1,16 @@
 # CHANGELOG
 
 
+## v0.38.0 (2026-12-28)
+
+### Features
+
+- **telemetry**: send usage stats to OpenAdapt's ingest address and pin runners
+- **telemetry**: turn usage stats on by default, with one-command opt-out
+- **desktop**: widen usage stats to setup, screens, runs and sign-in
+
+
+
 ## v0.37.0 (2026-12-28)
 
 ### Features
