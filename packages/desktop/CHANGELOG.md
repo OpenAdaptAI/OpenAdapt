@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.37.0 (2026-12-28)
+
+### Features
+
+- **desktop**: outside-VDI GUI picker, Ollama triage & auto-select, opt-in background Shadow Mode
+
+
+
 ## v0.36.0 (2026-12-26)
 
 ### Features

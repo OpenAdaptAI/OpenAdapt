@@ -16,6 +16,7 @@ Privacy and safety guarantees:
 
 from __future__ import annotations
 
+import importlib
 import sys
 import threading
 import time
@@ -97,11 +98,10 @@ def _default_call_active_fn() -> CallActiveFn:
     """Return a callable that reports whether a host microphone/call is active."""
     if sys.platform == "win32":
         try:
-            from openadapt_flow.runtime.human_yield import Win32AudioCaptureMonitor
-
-            monitor = Win32AudioCaptureMonitor()
+            mod = importlib.import_module("openadapt_flow.runtime.human_yield")
+            monitor = mod.Win32AudioCaptureMonitor()
             return monitor.is_call_active
-        except ImportError:
+        except (ImportError, AttributeError):
             return lambda: False
     return lambda: False
 

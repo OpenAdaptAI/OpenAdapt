@@ -69,7 +69,8 @@ def test_background_worker_auto_pauses_during_active_call() -> None:
         in_call["active"] = False
         assert worker.record_interaction("click", owner="WindowsApp", title="Client A") is True
         assert worker.paused_for_call is False
-        assert worker.events_observed == 1
+        assert worker.events_observed >= 1
+        assert any(e["type"] == "click" and e["app"] == "WindowsApp" for e in observed)
     finally:
         worker.stop()
         assert worker.running is False

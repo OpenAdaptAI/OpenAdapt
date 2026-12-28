@@ -12,6 +12,7 @@ always scanned for prompt-injection patterns before returning a recommendation.
 
 from __future__ import annotations
 
+import importlib
 import ipaddress
 import json
 import os
@@ -53,16 +54,19 @@ _TICKET_ID_RE = re.compile(r"\b([A-Z]{2,6}-\d{2,8}|#\d{3,8})\b")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 
+def _optional_flow_module(dotted_name: str) -> Any | None:
+    """Dynamically load an optional post-4.2 openadapt_flow module if installed."""
+    try:
+        return importlib.import_module(dotted_name)
+    except ImportError:
+        return None
+
+
 def is_loopback_url(url: str) -> bool:
     """Return True only for explicit loopback HTTP(S) URLs."""
-    try:
-        from openadapt_flow.intake.llm_triage import (
-            is_loopback_url as _flow_is_loopback_url,
-        )
-
-        return bool(_flow_is_loopback_url(url))
-    except ImportError:
-        pass
+    mod = _optional_flow_module("openadapt_flow.intake.llm_triage")
+    if mod is not None and hasattr(mod, "is_loopback_url"):
+        return bool(mod.is_loopback_url(url))
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
@@ -78,14 +82,9 @@ def is_loopback_url(url: str) -> bool:
 def detect_prompt_injection_lines(text: str) -> list[str]:
     """Return lines in ``text`` that look like prompt-injection instructions."""
     flagged: list[str] = []
-    try:
-        from openadapt_flow.intake.llm_triage import (
-            detect_prompt_injection_lines as _flow_detect,
-        )
-
-        flagged = list(_flow_detect(text))
-    except ImportError:
-        flagged = []
+    mod = _optional_flow_module("openadapt_flow.intake.llm_triage")
+    if mod is not None and hasattr(mod, "detect_prompt_injection_lines"):
+        flagged = list(mod.detect_prompt_injection_lines(text))
     seen = set(flagged)
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -458,14 +457,9 @@ class TriageService:
         params_out: dict[str, Any] | None = None
         extra_flags: list[str] = []
 
-        try:
-            from openadapt_flow.intake.llm_triage import (
-                TriagePolicyError,
-                TriageProviderConfig,
-                run_hybrid_triage,
-            )
-
-            provider = TriageProviderConfig(
+        triage_mod = _optional_flow_module("openadapt_flow.intake.llm_triage")
+        if triage_mod is not None and hasattr(triage_mod, "run_hybrid_triage"):
+            provider = triage_mod.TriageProviderConfig(
                 base_url=base_url,
                 model=model,
                 api_key=self._api_key,
@@ -474,7 +468,7 @@ class TriageService:
                 timeout_s=5.0,
             )
             try:
-                triage_res = run_hybrid_triage(
+                triage_res = triage_mod.run_hybrid_triage(
                     prompt,
                     required_fields=("workflow_id",),
                     optional_fields=tuple(f for f in all_fields if f != "workflow_id"),
@@ -484,14 +478,14 @@ class TriageService:
                 params_out = dict(triage_res.params)
                 extra_flags = list(triage_res.flagged_instructions)
             except (
-                TriagePolicyError,
+                triage_mod.TriagePolicyError,
                 urllib.error.URLError,
                 TimeoutError,
                 OSError,
                 ValueError,
             ):
                 return None
-        except ImportError:
+        else:
             # Isolated Desktop environment without openadapt_flow installed:
             # call OpenAI-compatible chat/completions directly.
             chat_url = f"{base_url.rstrip('/')}/chat/completions"
@@ -579,3 +573,90 @@ class TriageService:
             ],
             "error": None,
         }
+
+
+def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, Any]]]:
+    """Return IPC handler bindings for outside-VDI, triage, and background Shadow Mode."""
+
+    def _service() -> TriageService:
+        svc = getattr(dispatcher, "_triage_service", None)
+        if svc is None:
+            svc = TriageService(dispatcher.config.data_dir)
+            dispatcher._triage_service = svc
+        return svc
+
+    def shadow_set_background(**params: Any) -> dict[str, Any]:
+        raw_excluded = params.get("excluded_apps")
+        excluded = (
+            [str(x) for x in raw_excluded if str(x).strip()]
+            if isinstance(raw_excluded, list)
+            else None
+        )
+        return dispatcher.shadow.set_background(
+            bool(params.get("enabled", False)),
+            target_window_owner=(
+                str(params["target_window_owner"]) if params.get("target_window_owner") else None
+            ),
+            excluded_apps=excluded,
+            pause_on_call=bool(params.get("pause_on_call", True)),
+        )
+
+    def list_host_windows(**params: Any) -> dict[str, Any]:
+        preset = params.get("preset")
+        preset_str = str(preset).strip() if isinstance(preset, str) and preset.strip() else None
+        mod = _optional_flow_module("openadapt_flow.backends.remote_window_presets")
+        if mod is not None and hasattr(mod, "list_host_windows"):
+            return {"ok": True, "windows": list(mod.list_host_windows(preset=preset_str))}
+        return {"ok": True, "windows": []}
+
+    def get_triage_config(**params: Any) -> dict[str, Any]:
+        return _service().get_config()
+
+    def set_triage_config(**params: Any) -> dict[str, Any]:
+        return _service().set_config(
+            base_url=params.get("base_url"),
+            model=params.get("model"),
+            strict_local=params.get("strict_local"),
+            scrub_remote=params.get("scrub_remote"),
+            api_key=params.get("api_key"),
+            clear_api_key=bool(params.get("clear_api_key", False)),
+        )
+
+    def test_triage_connection(**params: Any) -> dict[str, Any]:
+        return _service().test_connection()
+
+    def auto_select_workflow(**params: Any) -> dict[str, Any]:
+        text = str(params.get("text") or "")
+        workflows = dispatcher.get_workflows()
+        if not isinstance(workflows, list):
+            workflows = []
+        allowed_ids = params.get("workflow_ids")
+        if isinstance(allowed_ids, list) and allowed_ids:
+            allowed_set = {str(x) for x in allowed_ids}
+            workflows = [w for w in workflows if str(w.get("id")) in allowed_set]
+        workflow_inputs: dict[str, list[str]] = {}
+        for wf in workflows:
+            wf_id = str(wf.get("id") or "")
+            if not wf_id:
+                continue
+            try:
+                details = dispatcher.get_task_inputs(workflow_id=wf_id)
+                raw_inputs = details.get("inputs") if isinstance(details, dict) else None
+                if isinstance(raw_inputs, list):
+                    workflow_inputs[wf_id] = [
+                        str(inp["name"])
+                        for inp in raw_inputs
+                        if isinstance(inp, dict) and inp.get("name") and not inp.get("secret")
+                    ]
+            except (KeyError, ValueError, OSError):
+                workflow_inputs[wf_id] = []
+        return _service().auto_select_workflow(text, workflows, workflow_inputs=workflow_inputs)
+
+    return {
+        "shadow_set_background": shadow_set_background,
+        "list_host_windows": list_host_windows,
+        "get_triage_config": get_triage_config,
+        "set_triage_config": set_triage_config,
+        "test_triage_connection": test_triage_connection,
+        "auto_select_workflow": auto_select_workflow,
+    }
