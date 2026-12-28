@@ -179,6 +179,10 @@ export const CMD = {
   SHADOW_SET_WORK_DOMAINS: "shadow_set_work_domains",
   SHADOW_DECIDE: "shadow_decide",
   SHADOW_SCAN: "shadow_scan",
+  // Multi-signal enterprise call and meeting pause detection
+  GET_CALL_DETECTION_CONFIG: "get_call_detection_config",
+  SET_CALL_DETECTION_CONFIG: "set_call_detection_config",
+  TEST_CALL_DETECTION: "test_call_detection",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */

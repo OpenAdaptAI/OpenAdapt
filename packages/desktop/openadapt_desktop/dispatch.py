@@ -45,6 +45,7 @@ from urllib.parse import urlsplit
 from loguru import logger
 
 from openadapt_desktop import pairing_confirm
+from openadapt_desktop.call_detection_service import call_detection_handlers
 from openadapt_desktop.chrome_profile import dispatch_handlers as chrome_profile_handlers
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.macos_permissions import control_permission_guidance
@@ -425,7 +426,6 @@ class EngineDispatcher:
             "portal_devices": self.portal_devices,
             "portal_revoke_device": self.portal_revoke_device,
             "portal_notification": self.portal_notification,
-            # Shadow mode (local only, off by default; enabled from Desktop window).
             "shadow_status": self.shadow_status,
             "shadow_notice": self.shadow_notice,
             "shadow_enable": self.shadow_enable,
@@ -437,7 +437,8 @@ class EngineDispatcher:
             "shadow_decide": self.shadow_decide,
             "shadow_scan": self.shadow_scan,
             "at_rest_status": self.at_rest_status,  # Unencrypted patient data (Flow ledger)
-            **chrome_profile_handlers(self.config.data_dir),  # window wire only
+            **chrome_profile_handlers(self.config.data_dir),
+            **call_detection_handlers(self),
         }
 
     # ------------------------------------------------------- shadow mode

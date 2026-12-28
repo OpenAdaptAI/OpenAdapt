@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.37.0 (2026-12-28)
+
+### Features
+
+- **flow,desktop**: multi-signal enterprise call and meeting pause controller (Microsoft Graph and Zoom presence, host audio/camera, local visual controls)
+
+
+
 ## v0.36.0 (2026-12-26)
 
 ### Features
