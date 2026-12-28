@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
+  - name: OpenAdapt Commons Contributor Guide
+    url: https://github.com/OpenAdaptAI/OpenAdapt/blob/main/CONTRIBUTING.md
+    about: Exact install commands and specs for Track 1A (open-source apps) and Track 1B (BYOL synthetic task kits)
+  - name: Open a Commons Submission PR
+    url: https://github.com/OpenAdaptAI/OpenAdapt/compare?quick_pull=1&template=commons_submission.md
+    about: Submit a validated Track 1A or Track 1B folder using the Commons PR template
   - name: openadapt-ml issues
     url: https://github.com/OpenAdaptAI/openadapt-ml/issues
     about: For issues related to ML training and inference

@@ -1,0 +1,51 @@
+name: "Commons Track 1B (BYOL): Microsoft PowerPoint Task Kit"
+description: "Contribute a synthetic Bring-Your-Own-License PowerPoint task kit (s_0 + scrubbed Layer T + output verify.py)"
+title: "[Commons 1B][PowerPoint BYOL] "
+labels: ["good-first-task", "commons", "track-1b"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1B: Microsoft PowerPoint Bring-Your-Own-License (BYOL) Task Kit
+        Record a workflow on your own licensed copy of Microsoft PowerPoint using **synthetic slides only** (for example: updating a synthetic quarterly summary table, replacing placeholder slide titles, or adding speaker notes). Bundle:
+        1. `byol_task.yaml` (`format: cu.byol/1.0`, `license_model: byol`, `synthetic_only: true`)
+        2. Synthetic starting file `s_0` (e.g. `.pptx` or `.json` deck fixture)
+        3. Scrubbed Layer T recording (`recording_layer_t.json` or signed `cu/1.0` bundle)
+        4. Output-file `verify.py` + `expected_output` and `wrong_output` test fixtures
+
+        **Never bundle proprietary binaries or real company slide decks.**
+        **Starter kit:** copy `commons/starters/track1b/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: powerpoint-quarterly-summary-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic slide deck task and output verifier check
+      placeholder: |
+        - Starting file (s_0): Synthetic 3-slide status deck with a placeholder title and an outdated KPI row.
+        - Output check: verify.py inspects saved slide XML/text and rejects missing title or wrong KPI value.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic slide deck only; zero PII, employer files, or proprietary binaries
+          required: true
+        - label: Layer T recording is scrubbed and contains zero sensitive strings
+          required: true
+        - label: Passes 10 clean resets + 1 planted wrong output rejection in scripts/commons_ci_gate.py
+          required: true

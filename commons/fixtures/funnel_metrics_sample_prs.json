@@ -1,0 +1,68 @@
+{
+  "pull_requests": [
+    {
+      "number": 101,
+      "author": "alice",
+      "labels": ["commons", "good-first-task", "track-1a"],
+      "files": ["commons/submissions/calc-budget-v1/env.yaml"],
+      "ci_first_pass": true,
+      "merged": true
+    },
+    {
+      "number": 102,
+      "author": "bob",
+      "labels": ["commons", "good-first-task", "track-1b"],
+      "files": ["commons/submissions/excel-audit-v1/byol_task.yaml"],
+      "ci_first_pass": false,
+      "merged": true
+    },
+    {
+      "number": 103,
+      "author": "alice",
+      "labels": ["commons", "good-first-task", "track-1a"],
+      "files": ["commons/submissions/vscode-settings-v1/env.yaml"],
+      "ci_first_pass": true,
+      "merged": true
+    },
+    {
+      "number": 104,
+      "author": "carol",
+      "labels": ["commons", "good-first-task", "track-1b"],
+      "files": ["commons/submissions/word-memo-v1/byol_task.yaml"],
+      "ci_first_pass": true,
+      "merged": true
+    },
+    {
+      "number": 105,
+      "author": "bob",
+      "labels": ["commons", "good-first-task", "track-1a"],
+      "files": ["commons/submissions/odoo-invoice-v1/env.yaml"],
+      "ci_first_pass": true,
+      "merged": true
+    },
+    {
+      "number": 106,
+      "author": "dave",
+      "labels": ["commons", "good-first-task", "track-1b"],
+      "files": ["commons/submissions/powerpoint-deck-v1/byol_task.yaml"],
+      "ci_first_pass": true,
+      "merged": false
+    },
+    {
+      "number": 107,
+      "author": "erin",
+      "labels": ["commons", "track-1a"],
+      "files": ["commons/submissions/gimp-crop-v1/env.yaml"],
+      "ci_first_pass": false,
+      "merged": false
+    },
+    {
+      "number": 108,
+      "author": "frank",
+      "labels": ["docs"],
+      "files": ["README.md"],
+      "ci_first_pass": true,
+      "merged": true
+    }
+  ]
+}

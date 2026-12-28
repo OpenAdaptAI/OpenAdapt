@@ -1,0 +1,51 @@
+name: "Commons Track 1B (BYOL): Adobe Photoshop Task Kit"
+description: "Contribute a synthetic Bring-Your-Own-License Photoshop task kit (s_0 + scrubbed Layer T + output verify.py)"
+title: "[Commons 1B][Photoshop BYOL] "
+labels: ["good-first-task", "commons", "track-1b"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1B — Adobe Photoshop Bring-Your-Own-License (BYOL) Task Kit
+        Record a workflow on your own licensed copy of Adobe Photoshop using **synthetic images only** (for example: resizing a synthetic badge, converting color profile to sRGB, or hiding a named layer before PNG export). Bundle:
+        1. `byol_task.yaml` (`format: cu.byol/1.0`, `license_model: byol`, `synthetic_only: true`)
+        2. Synthetic starting file `s_0` (generated `.psd` or `.png`, zero copyrighted artwork)
+        3. Scrubbed Layer T recording (`recording_layer_t.json` or signed `cu/1.0` bundle)
+        4. Output-file `verify.py` + `expected_output` and `wrong_output` test fixtures
+
+        **Never bundle proprietary binaries, Adobe plugins, or copyrighted stock assets.**
+        **Starter kit:** copy `commons/starters/track1b/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: photoshop-synthetic-badge-export-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic image workflow and output verifier check
+      placeholder: |
+        - Starting file (s_0): Generated 512x512 geometric test graphic.
+        - Output check: verify.py checks exported dimensions (256x256), RGBA channels, and color bounds.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Generated synthetic image only; zero PII, copyrighted photos, or proprietary binaries
+          required: true
+        - label: Layer T recording is scrubbed and contains zero sensitive strings
+          required: true
+        - label: Passes 10 clean resets + 1 planted wrong output rejection in scripts/commons_ci_gate.py
+          required: true

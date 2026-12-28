@@ -263,14 +263,15 @@ class TestQuit:
     @patch("openadapt_tray.app.pystray")
     @patch("openadapt_tray.app.get_platform_handler")
     def test_quit_stops_hotkeys(self, mock_platform, mock_pystray):
-        """Test that quit stops hotkey listener."""
+        """Test that quit stops hotkey listener when hotkeys are enabled."""
         from openadapt_tray.app import TrayApplication
 
         mock_platform.return_value = MagicMock()
         mock_pystray.Icon.return_value = MagicMock()
 
-        app = TrayApplication()
+        app = TrayApplication(config=TrayConfig(enable_hotkeys=True))
 
+        assert app.hotkeys is not None
         with patch.object(app.hotkeys, "stop") as mock_stop:
             app.quit()
             mock_stop.assert_called_once()
@@ -358,8 +359,47 @@ class TestUnreadableConfigIsReported:
         app.notifications.show.assert_not_called()
 
 
+class TestHotkeysOptIn:
+    """Global hotkeys are strictly opt-in (enable_hotkeys=False by default)."""
+
+    @patch("openadapt_tray.app.pystray")
+    @patch("openadapt_tray.app.get_platform_handler")
+    def test_default_config_never_starts_hotkeys_or_imports_pynput(
+        self, mock_platform, mock_pystray
+    ):
+        import sys
+
+        from openadapt_tray.app import TrayApplication
+
+        mock_platform.return_value = MagicMock()
+        mock_pystray.Icon.return_value = MagicMock()
+
+        with patch.dict(sys.modules, {"pynput": None, "pynput.keyboard": None}):
+            app = TrayApplication(config=TrayConfig())
+            assert app.hotkeys is None
+            app.notifications = MagicMock()
+            app.ipc = MagicMock()
+            app.ipc.refresh_from_discovery.return_value = False
+            app.hosted = MagicMock()
+            app.capture_watch = MagicMock()
+
+            app.run()
+            app.quit()
+
+    @patch("openadapt_tray.app.pystray")
+    @patch("openadapt_tray.app.get_platform_handler")
+    def test_opt_in_enables_hotkey_manager(self, mock_platform, mock_pystray):
+        from openadapt_tray.app import TrayApplication
+
+        mock_platform.return_value = MagicMock()
+        mock_pystray.Icon.return_value = MagicMock()
+
+        app = TrayApplication(config=TrayConfig(enable_hotkeys=True))
+        assert app.hotkeys is not None
+
+
 class TestStartRecordingWhenNoDialogCanBeShown:
-    """ "The prompt never appeared" used to be indistinguishable from "cancelled"."""
+    """Cancel or dialog failure must never start an unprompted recording."""
 
     def _app(self, mock_platform, mock_pystray):
         from openadapt_tray.app import TrayApplication
@@ -371,7 +411,7 @@ class TestStartRecordingWhenNoDialogCanBeShown:
 
     @patch("openadapt_tray.app.pystray")
     @patch("openadapt_tray.app.get_platform_handler")
-    def test_unavailable_dialog_still_starts_the_recording(
+    def test_unavailable_dialog_does_not_start_recording(
         self, mock_platform, mock_pystray
     ):
         platform = MagicMock()
@@ -379,11 +419,11 @@ class TestStartRecordingWhenNoDialogCanBeShown:
         mock_platform.return_value = platform
 
         app = self._app(mock_platform, mock_pystray)
-        with patch.object(app, "_dispatch_start_recording"):
+        with patch.object(app, "_dispatch_start_recording") as dispatch:
             app.start_recording()
 
-        assert app.state.current.state == TrayState.RECORDING_STARTING
-        # And the user is told why no naming prompt appeared.
+        assert app.state.current.state == TrayState.IDLE
+        dispatch.assert_not_called()
         app.notifications.show.assert_called_once()
 
     @patch("openadapt_tray.app.pystray")
@@ -394,10 +434,40 @@ class TestStartRecordingWhenNoDialogCanBeShown:
         mock_platform.return_value = platform
 
         app = self._app(mock_platform, mock_pystray)
-        with patch.object(app, "_dispatch_start_recording"):
+        with patch.object(app, "_dispatch_start_recording") as dispatch:
             app.start_recording()
 
         assert app.state.current.state == TrayState.IDLE
+        dispatch.assert_not_called()
+        app.notifications.show.assert_not_called()
+
+    @patch("openadapt_tray.app.pystray")
+    @patch("openadapt_tray.app.get_platform_handler")
+    def test_macos_user_canceled_128_never_starts_recording(
+        self, mock_platform, mock_pystray
+    ):
+        """Real macOS osascript Cancel stderr (-128) must never start recording."""
+        import subprocess
+
+        from openadapt_tray.platform.macos import MacOSHandler
+
+        mock_platform.return_value = MacOSHandler()
+        app = self._app(mock_platform, mock_pystray)
+
+        canceled = subprocess.CompletedProcess(
+            ["osascript"],
+            1,
+            stdout="",
+            stderr="execution error: User canceled. (-128)\n",
+        )
+        with (
+            patch("subprocess.run", return_value=canceled),
+            patch.object(app, "_dispatch_start_recording") as dispatch,
+        ):
+            app.start_recording()
+
+        assert app.state.current.state == TrayState.IDLE
+        dispatch.assert_not_called()
         app.notifications.show.assert_not_called()
 
 
@@ -472,9 +542,10 @@ class TestByocNeedsAttentionStaysLocal:
     def test_background_launch_opens_teach_once_connected(self):
         app = self._byoc_app(connected=False)
         app.ipc.send_open_teach.return_value = True
-        with patch.object(
-            app, "ensure_desktop_connection", return_value=True
-        ), patch("openadapt_tray.hosted.webbrowser.open") as browser:
+        with (
+            patch.object(app, "ensure_desktop_connection", return_value=True),
+            patch("openadapt_tray.hosted.webbrowser.open") as browser,
+        ):
             app._open_teach_async()
         app.ipc.send_open_teach.assert_called_once()
         browser.assert_not_called()
@@ -482,9 +553,10 @@ class TestByocNeedsAttentionStaysLocal:
 
     def test_background_launch_failure_is_reported_without_the_dashboard(self):
         app = self._byoc_app(connected=False)
-        with patch.object(
-            app, "ensure_desktop_connection", return_value=False
-        ), patch("openadapt_tray.hosted.webbrowser.open") as browser:
+        with (
+            patch.object(app, "ensure_desktop_connection", return_value=False),
+            patch("openadapt_tray.hosted.webbrowser.open") as browser,
+        ):
             app._open_teach_async()
         browser.assert_not_called()
         app.ipc.send_open_teach.assert_not_called()

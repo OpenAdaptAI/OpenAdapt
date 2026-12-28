@@ -1,0 +1,50 @@
+name: "Commons Track 1A: Inkscape Vector Task"
+description: "Contribute a resettable Inkscape SVG editing task with deterministic verify.py"
+title: "[Commons 1A][Inkscape] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A: Inkscape Vector Editing Task
+        Package a synthetic Inkscape task (for example: updating SVG text labels, aligning geometric shapes, or exporting a fixed-size synthetic diagram) as a resettable `cu.env/1.0` fixture under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      description: Lowercase identifier for your directory under commons/submissions/
+      placeholder: inkscape-badge-label-export-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic SVG input and deterministic verify.py check
+      description: Describe how s_0 is generated programmatically (no copyrighted artwork) and what verify.py checks in the saved SVG or exported PNG.
+      placeholder: |
+        - Starting state: Generated synthetic SVG diagram in TemporaryDirectory with two rectangles and a placeholder label.
+        - Goal: Update the label text, change fill color to #2563eb, and save output.svg.
+        - Planted wrong state: Wrong fill color or unchanged label rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Uses only generated synthetic SVG assets (zero copyrighted logos or artwork)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

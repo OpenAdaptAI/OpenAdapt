@@ -1,0 +1,22 @@
+{
+  "schema_version": "commons.receipt/0.2",
+  "receipt_id": "baseline-track1a-calc-wrong-state-control",
+  "handle": "openadapt-baseline",
+  "track": "1A",
+  "task_id": "track1a-calc-ods-reconcile-v1",
+  "app": "libreoffice-calc",
+  "maturity_tier": "App tested",
+  "pass": false,
+  "outcome_kind": "wrong_state_rejected",
+  "reset_count": 1,
+  "wrong_state_rejected": true,
+  "baseline_fixture": true,
+  "source_pr_url": "https://github.com/OpenAdaptAI/OpenAdapt/pull/2999",
+  "commit_sha": "80927131d5de50fe9bd4bda25cb454a90475a473",
+  "timestamp_utc": "2026-12-22T15:12:54Z",
+  "independent_reproductions": 0,
+  "stock_vlm_pass_rate": null,
+  "frontier_gap": null,
+  "public_key_hex": "260b938928fa41e2b237911df73e1605ae541b485583830c45879f060b1a8da0",
+  "signature_hex": "819d43bcc0e98572bcad74448ee2aedc627756a98726a3e0668c548cef520f4cda934b6df5053943bd780229e295eb0af185ad2c4a5e2a340ee1e829187c3f0f"
+}

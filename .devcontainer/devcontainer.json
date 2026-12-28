@@ -1,0 +1,6 @@
+{
+  "name": "OpenAdapt Commons",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "onCreateCommand": "pipx install uv==0.11.29",
+  "postCreateCommand": "uv run scripts/commons_ci_gate.py --all commons/fixtures --all commons/starters"
+}

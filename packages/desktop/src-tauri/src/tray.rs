@@ -32,6 +32,18 @@ use tauri::{
 
 const TRAY_ID: &str = "openadapt-desktop-tray";
 const TOOLTIP: &str = "OpenAdapt Desktop";
+const RUNNER_TOOLTIP: &str = "OpenAdapt Workstation Runner";
+
+/// Menu specification for `workstation-runner` mode: `(id, label, enabled)`.
+/// Deliberately contains zero authoring or recording items (no Start Recording).
+pub const RUNNER_MENU_SPEC: &[(&str, &str, bool)] = &[
+    ("runner-status", "Status: Workstation Runner", false),
+    ("runner-pause", "Pause", true),
+    ("runner-resume", "Resume", true),
+    ("runner-stop", "Stop", true),
+    ("runner-diagnostics", "Diagnostics", true),
+    ("quit", "Quit", true),
+];
 
 /// The tray's shadow-mode status line and pause item, kept so they can change.
 pub struct ShadowTrayItem(pub Mutex<Option<(MenuItem<Wry>, MenuItem<Wry>)>>);
@@ -67,8 +79,18 @@ pub fn shadow_pause_label(active: Option<bool>, paused: bool) -> (&'static str, 
     }
 }
 
-/// Build the minimal tray icon + context menu.
+/// Build the minimal tray icon + context menu for the default authoring studio.
+#[allow(dead_code)]
 pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    setup_tray_for_mode(app, false)
+}
+
+/// Build the tray icon + context menu for either authoring-studio or
+/// enterprise workstation-runner mode.
+pub fn setup_tray_for_mode(app: &App, runner_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if runner_mode {
+        return setup_runner_tray(app);
+    }
     let show = MenuItem::with_id(app, "show", "Open OpenAdapt", true, None::<&str>)?;
     let (label, _, _) = shadow_labels(None, false);
     let shadow = MenuItem::with_id(app, "shadow-status", label, false, None::<&str>)?;
@@ -124,6 +146,64 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn setup_runner_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    let mut items: Vec<MenuItem<Wry>> = Vec::with_capacity(RUNNER_MENU_SPEC.len());
+    for &(id, label, enabled) in RUNNER_MENU_SPEC {
+        items.push(MenuItem::with_id(app, id, label, enabled, None::<&str>)?);
+    }
+    let item_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = items
+        .iter()
+        .map(|item| item as &dyn tauri::menu::IsMenuItem<Wry>)
+        .collect();
+    let menu = Menu::with_items(app, &item_refs)?;
+
+    TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(RUNNER_TOOLTIP)
+        .icon(
+            app.default_window_icon()
+                .cloned()
+                .ok_or("missing default window icon")?,
+        )
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| {
+            use tauri::Emitter;
+            match event.id.as_ref() {
+                "runner-pause" => {
+                    let _ = app.emit("tray://runner-pause", ());
+                    dispatch_runner_command(app, "runner_pause");
+                }
+                "runner-resume" => {
+                    let _ = app.emit("tray://runner-resume", ());
+                    dispatch_runner_command(app, "runner_resume");
+                }
+                "runner-stop" => {
+                    let _ = app.emit("tray://runner-stop", ());
+                    dispatch_runner_command(app, "runner_disable");
+                }
+                "runner-diagnostics" => {
+                    let _ = app.emit("tray://runner-diagnostics", ());
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+fn dispatch_runner_command(app: &AppHandle, cmd: &'static str) {
+    if let Some(sidecar) = app.try_state::<crate::sidecar::SidecarHandle>() {
+        let engine = sidecar.0.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = engine.send_command(cmd, serde_json::json!({})).await;
+        });
+    }
+}
+
 fn show_main(app: &AppHandle) {
     crate::window::show_main(app);
 }
@@ -160,7 +240,29 @@ pub fn set_shadow_tray_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{shadow_labels, shadow_pause_label};
+    use super::{shadow_labels, shadow_pause_label, RUNNER_MENU_SPEC};
+
+    #[test]
+    fn runner_tray_menu_has_runner_controls_and_zero_recording_items() {
+        let labels: Vec<&str> = RUNNER_MENU_SPEC.iter().map(|(_, label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Status: Workstation Runner",
+                "Pause",
+                "Resume",
+                "Stop",
+                "Diagnostics",
+                "Quit",
+            ]
+        );
+        assert!(!RUNNER_MENU_SPEC[0].2, "status line must not be clickable");
+        for &(_, label, _) in RUNNER_MENU_SPEC {
+            let lower = label.to_ascii_lowercase();
+            assert!(!lower.contains("record"), "unexpected recording item: {label}");
+            assert!(!lower.contains("shadow"), "unexpected shadow item: {label}");
+        }
+    }
 
     #[test]
     fn shadow_indicator_says_on_paused_off_or_checking() {

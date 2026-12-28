@@ -17,12 +17,15 @@ class WindowsHandler(PlatformHandler):
         """Windows-specific setup."""
         # No special setup needed on Windows
 
-    def prompt_input(self, title: str, message: str) -> str | None:
+    def prompt_input(
+        self, title: str, message: str, hidden: bool = False
+    ) -> str | None:
         """Show Windows input dialog using tkinter.
 
         Args:
             title: Dialog title.
             message: Prompt message.
+            hidden: When True, mask the entered text with ``*``.
 
         Returns:
             User input string, or None if the user cancelled.
@@ -40,7 +43,10 @@ class WindowsHandler(PlatformHandler):
             root.withdraw()  # Hide the root window
             root.attributes("-topmost", True)  # Bring to front
 
-            result = simpledialog.askstring(title, message, parent=root)
+            kwargs: dict[str, object] = {"parent": root}
+            if hidden:
+                kwargs["show"] = "*"
+            result = simpledialog.askstring(title, message, **kwargs)
             root.destroy()
             return result
         except Exception as e:

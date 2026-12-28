@@ -152,6 +152,7 @@
         ".github/workflows/refresh-generated.yml",
         ".github/workflows/notify-docs.yml",
         ".github/workflows/signpath-test-sign.yml",
+        ".github/workflows/commons-pr-preview.yml",
         ".github/workflows/*release*.yml",
         ".github/actions/**"
       ]

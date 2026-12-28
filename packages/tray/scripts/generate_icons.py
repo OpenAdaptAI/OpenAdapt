@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Generate OpenAdapt Tray state icons from the OpenAdapt mark.
 
-Every tray icon is the OpenAdapt mark (the chat/robot face) tinted with a
-per-state colour, so the state stays readable at a glance while the brand mark
-replaces the old plain coloured circle.
+Each tray icon uses the Apex Gate silhouette tinted for its state.
 
 Source of truth
 ---------------
-* ``assets/mark.svg``        -- the vector mark (from openadapt.ai favicon).
+* ``assets/mark.svg``        -- the monochrome Apex Gate mark.
 * ``assets/mark-master.png`` -- a 1024px transparent raster master rendered from
   the SVG. This is the canonical silhouette used for tinting.
 * ``src/openadapt_tray/assets/mark-master.png`` -- a 512px copy packaged inside

@@ -646,6 +646,7 @@ def _configured_replayer(
     qualification_fault_driver=None,
     surface_backends=None,
     deployment_surface: Optional[str] = None,
+    yield_monitor=None,
 ):
     """Wire the grounding, verification, and actuation layers into a Replayer.
 
@@ -687,6 +688,7 @@ def _configured_replayer(
         approval_gate=approval_gate,
         qualification_fault_driver=qualification_fault_driver,
         deployment_surface=deployment_surface,
+        yield_monitor=yield_monitor,
     )
     if surface_backends:
         # Backend surfaces of a multi-surface bundle (docs/MULTI_SURFACE.md),
@@ -738,6 +740,7 @@ def _build_and_run_replayer(
     gui_undo_counts: Optional[bool] = None,
     synthetic_app: bool = False,
     idempotency=None,
+    yield_monitor=None,
 ):
     """Build the shared Replayer configuration and execute one workflow.
 
@@ -769,6 +772,7 @@ def _build_and_run_replayer(
         qualification_fault_driver=qualification_fault_driver,
         surface_backends=surface_backends,
         deployment_surface=deployment_surface,
+        yield_monitor=yield_monitor,
     )
     # Worklist workers (cli_worklist_pool): a per-worker read-back pipeline
     # and per-account secret sources. Both default to the serial behavior.
@@ -1238,6 +1242,9 @@ def _replay_desktop(
     except ValueError as e:
         raise SystemExit(str(e))
     surface_backends = _build_surface_backends(surface_cfgs or {}, page=None)
+    from openadapt_flow.cli.run_on_premises import start_yield_monitor_for_args
+
+    yield_monitor = start_yield_monitor_for_args(args, backend)
 
     try:
         report = _build_and_run_replayer(
@@ -1284,8 +1291,11 @@ def _replay_desktop(
                 screen_undo_counts(workflow) if rollback_plan is not None else None
             ),
             idempotency=getattr(args, "_local_idempotency", None),
+            yield_monitor=yield_monitor,
         )
     finally:
+        if yield_monitor is not None:
+            yield_monitor.stop()
         for owned in (backend, *surface_backends.values()):
             close = getattr(owned, "close", None)
             if callable(close):
@@ -8766,50 +8776,9 @@ def _add_backend_flags(p: argparse.ArgumentParser) -> None:
             "unavailable. Record refuses this replay-only flag."
         ),
     )
-    p.add_argument(
-        "--rdp-host",
-        default=None,
-        metavar="HOST",
-        help=(
-            "RDP host/IP for --backend rdp (network RDP via FreeRDP). Overrides "
-            "backend.rdp_host. Replay/run only: record cannot connect local "
-            "Capture to this endpoint. Record inside the remote session, or "
-            "capture a local client with --window/--rdp-window."
-        ),
-    )
-    p.add_argument(
-        "--rdp-window",
-        default=None,
-        metavar="OWNER",
-        help=(
-            "Exact local remote-display window owner/process for --backend "
-            "rdp or citrix. On Windows this is the process basename (for "
-            "example wfica32); on macOS it is the app owner (for example "
-            "'Citrix Viewer'). During record it also scopes local Capture to "
-            "that window; during replay/run it overrides backend.rdp_window."
-        ),
-    )
-    p.add_argument(
-        "--rdp-window-title",
-        default=None,
-        metavar="TITLE",
-        help=(
-            "Exact local remote-display window title used to disambiguate "
-            "multiple matching RDP/Citrix client windows. During record it "
-            "also scopes local Capture; during replay/run it overrides "
-            "backend.rdp_window_title."
-        ),
-    )
-    p.add_argument(
-        "--rdp-readiness-text",
-        default=None,
-        metavar="TEXT",
-        help=(
-            "Stable text that must be visible in the current remote frame "
-            "before input. Required for governed Citrix `run`; overrides "
-            "backend.rdp_readiness_text."
-        ),
-    )
+    from openadapt_flow.cli.run_on_premises import add_rdp_yield_flags
+
+    add_rdp_yield_flags(p)
     p.add_argument(
         "--allow-surface-override",
         action="store_true",

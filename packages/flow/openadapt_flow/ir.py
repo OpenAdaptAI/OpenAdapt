@@ -755,6 +755,11 @@ class Postcondition(BaseModel):
     #: (``compiler.empty_result_guard``), where "2 matches were found" must
     #: not pass for "No matches were found.".
     exact: bool = False
+    #: When True, ``region`` is interpreted as an offset relative to the
+    #: resolved target's bounding box rather than absolute frame coordinates,
+    #: preventing false stops when a remote desktop session changes resolution
+    #: or reflows (rdp_avc_real Cause 4).
+    anchor_relative: bool = False
 
     #: TEXT_PRESENT / TEXT_ABSENT: the clock template of a ``text`` read from
     #: the clock (:mod:`openadapt_flow.clock_text`); checked as rendered from
@@ -775,6 +780,8 @@ class Postcondition(BaseModel):
         data: dict[str, Any] = handler(self)
         if not self.exact:
             data.pop("exact", None)
+        if not self.anchor_relative:
+            data.pop("anchor_relative", None)
         if self.text_clock is None:
             data.pop("text_clock", None)
         if self.field_selector is None:

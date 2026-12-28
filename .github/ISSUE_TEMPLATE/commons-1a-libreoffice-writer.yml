@@ -1,0 +1,50 @@
+name: "Commons Track 1A: LibreOffice Writer Task"
+description: "Contribute a resettable LibreOffice Writer document editing task with deterministic verify.py"
+title: "[Commons 1A][LibreOffice Writer] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A: LibreOffice Writer Task
+        Package a synthetic LibreOffice Writer task (for example: filling a synthetic invoice template, normalizing heading styles, or updating a summary table) as a resettable `cu.env/1.0` fixture under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/` or inspect the working example in `commons/fixtures/track1a_sample_calc_budget/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      description: Lowercase identifier for your directory under commons/submissions/
+      placeholder: writer-synthetic-memo-format-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic document scenario and exact goal state
+      description: Describe the starting document (s_0), the edit required, and what verify.py checks.
+      placeholder: |
+        - Starting state: Synthetic 2-page project brief in TemporaryDirectory with placeholder date and inconsistent heading styles.
+        - Goal: Replace placeholder fields and set all section titles to Heading 2.
+        - Planted wrong state: Missing replacement or unchanged heading level rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic text and documents only (zero PII, client, or employer files)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

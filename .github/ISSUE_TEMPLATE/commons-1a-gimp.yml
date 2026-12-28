@@ -1,0 +1,49 @@
+name: "Commons Track 1A: GIMP Image Editing Task"
+description: "Contribute a resettable OpenEnv 1.0 GIMP task with deterministic pixel/metadata verify.py"
+title: "[Commons 1A][GIMP] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A — GIMP OpenEnv 1.0 Task
+        Package a synthetic GIMP editing task (for example: cropping a generated test banner to exact dimensions, toggling a layer, or exporting a clean PNG) under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: gimp-banner-crop-export-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic image input and deterministic verifier check
+      description: Describe how s_0 is generated programmatically (no copyrighted photos) and what verify.py inspects (dimensions, color channels, pixel hash, or metadata).
+      placeholder: |
+        - Starting state: Generated 640x480 synthetic geometric PNG in TemporaryDirectory.
+        - Goal: Cropped 320x240 PNG exported to output/banner.png with expected corner color values.
+        - Planted wrong state: Uncropped or wrong-dimension export rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Uses only generated synthetic images (zero copyrighted or personal photos)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true

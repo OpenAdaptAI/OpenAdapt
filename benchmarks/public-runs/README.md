@@ -20,9 +20,9 @@ The "Verified Results" block in the top-level [`README.md`](../../README.md) is 
 
 | File | Benchmark | Scope |
 |---|---|---|
-| [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.json) | Real-upgrade UI drift (Gitea, Vikunja, Memos, Mealie) | `N = 60` workflows (`N = 20` paired `gpt-5.4` subset), `60/60` signed Ed25519 receipts |
+| [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.json) | Real-upgrade UI drift (Gitea, Vikunja, Memos, Mealie); excluded from top-level README OpenAdapt table | `N = 60` workflows (`N = 20` paired `gpt-5.4` subset); `arm4_commitjit` ran an unversioned standalone script that imported no OpenAdapt code |
 | [`clean_asi_baseline_n60_results.json`](clean_asi_baseline_n60_results.json) | ASI programmatic skill synthesis on real-upgrade UI drift | `N = 60` workflows across the same 4 apps |
-| [`exp_proof_gemini31pro_n60_results.json`](exp_proof_gemini31pro_n60_results.json) | Paired `gemini-3.1-pro-preview` unwrapped vs. `+openadapt-kernel` on real-upgrade UI drift | `N = 36` paired episodes completed before Google Tier-1 250 RPD quota halt (target `60`) |
+| [`exp_proof_gemini31pro_n60_results.json`](exp_proof_gemini31pro_n60_results.json) | Paired `gemini-3.1-pro-preview` unwrapped vs. unversioned harness on real-upgrade UI drift; excluded from top-level README OpenAdapt table | `N = 36` paired episodes completed before Google Tier-1 250 RPD quota halt (target `60`); harness script not located and read-back is self-scored |
 | [`clean_hab_results.json`](clean_hab_results.json) | Zero-leak Stanford `HealthAdminBench` (Single-Tab) | `N = 24` paired (`gpt-5.4` + `claude-sonnet-5-5`), 132 real page reloads |
 | [`clean_hab_multitab_results.json`](clean_hab_multitab_results.json) | Zero-leak Stanford `HealthAdminBench` (Multi-Tab) | `N = 24` paired (`gpt-5.4` + `claude-sonnet-5-5`), 95 real page reloads |
 | [`stweb_policy_gate_n44_results.json`](stweb_policy_gate_n44_results.json) | `ST-WebAgentBench` (ICLR 2026) on WebArena + SuiteCRM Docker, three arms including the pre-action policy gate | `N = 44` paired, every arm on `claude-opus-5-5`, across GitLab, ShoppingAdmin, SuiteCRM |
@@ -33,14 +33,14 @@ The "Verified Results" block in the top-level [`README.md`](../../README.md) is 
 
 ---
 
-## 1. Real-Upgrade UI Drift (`N = 60`, 4 Web Apps)
+## 1. Archived Real-Upgrade UI Drift (`N = 60`, 4 Web Apps; Unversioned Standalone Script)
 
-Source files: [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.json), [`clean_asi_baseline_n60_results.json`](clean_asi_baseline_n60_results.json).
+Source files: [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.json), [`clean_asi_baseline_n60_results.json`](clean_asi_baseline_n60_results.json). These ledgers are archived here for audit transparency and are excluded from the OpenAdapt results table in the top-level [`README.md`](../../README.md).
 
 | System | Verified Survival | 95% Clopper-Pearson CI | Silent Errors | 95% Clopper-Pearson CI | Amortized Cost / Run (100 runs) | Warm p50 Latency |
 |---|---|---|---|---|---|---|
-| **OpenAdapt (`CommitJIT`, `N = 60`)** | **70.0%** (`42/60`) | `[56.8%, 81.2%]` | not measured | not measured | **$0.000015** | **1.88 s** |
-| **OpenAdapt (`CommitJIT`, paired `N = 20`)** | **70.0%** (`14/20`) | `[45.7%, 88.1%]` | not measured | not measured | **$0.000013** | **1.86 s** |
+| Standalone script (`arm4_commitjit`, no OpenAdapt imports, `N = 60`) | 70.0% (`42/60`) | `[56.8%, 81.2%]` | not measured | not measured | $0.000015 | 1.88 s |
+| Standalone script (`arm4_commitjit`, no OpenAdapt imports, paired `N = 20`) | 70.0% (`14/20`) | `[45.7%, 88.1%]` | not measured | not measured | $0.000013 | 1.86 s |
 | Unwrapped `gpt-5.4` (paired `N = 20`) | 80.0% (`16/20`) | `[56.3%, 94.3%]` | 15.0% (`3/20`) | `[3.2%, 37.9%]` | $0.017824 | 9.53 s |
 | ASI Programmatic Skill Synthesis (`N = 60`) | 70.0% (`42/60`) | `[56.8%, 81.2%]` | 18.3% (`11/60`) | `[9.5%, 30.4%]` | $0.000003 | 1.88 s |
 | Stagehand-style unverified self-heal (`N = 60`) | 71.7% (`43/60`) | `[58.6%, 82.5%]` | 3.3% (`2/60`) | `[0.4%, 11.5%]` | $0.000205 | 4.47 s |
@@ -48,18 +48,18 @@ Source files: [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.jso
 | Static Playwright (`N = 60`) | 6.7% (`4/60`) | `[1.8%, 16.2%]` | 0.0% (`0/60`) | `[0.0%, 6.0%]` | $0.000000 | 2.82 s |
 | Prompt-AWM (`N = 60`) | 1.7% (`1/60`) | `[0.0%, 8.9%]` | 0.0% (`0/60`) | `[0.0%, 6.0%]` | $0.001505 | 10.71 s |
 
-**Correction (silent errors for the OpenAdapt rows):** An earlier version of this table showed `0.0%` silent errors for the OpenAdapt (`CommitJIT`) rows, with a confidence interval and a McNemar test against ASI. An audit found those figures were true by construction and invalidated them. The script that ran this arm (unversioned, not in this repository) imports no OpenAdapt code. Its self-healing loop is written inside the benchmark script. It uses the same REST query to confirm a write as the one that scores the run, and it sets `silent_error` to `False` as a constant. So the rows now read *not measured*, and the comparison against ASI is withdrawn. The same applies to the paired `gemini-3.1-pro-preview` `+openadapt-kernel` row below, whose harness has the same read-back construction and whose script we could not find.
+**Audit disclosure (withdrawn OpenAdapt label and silent-error claim):** An earlier version of this table labeled `arm4_commitjit` as "OpenAdapt (`CommitJIT`)" and reported `0.0%` (`0/60`) silent errors with a confidence interval and a McNemar test against ASI. An audit found both claims invalid: the unversioned script that ran `arm4_commitjit` (not in this repository) imported no OpenAdapt code, implemented its own self-healing loop inside the benchmark script, used the same REST query to confirm a write as the one that scored the run, and hardcoded `silent_error` to `False`. The OpenAdapt label is removed, the silent-error cells read *not measured*, the McNemar comparison against ASI is withdrawn, and the ledger is excluded from the top-level `README.md` OpenAdapt table. The same applies to the paired `gemini-3.1-pro-preview` run below, whose unversioned harness script could not be located and used the same self-scored REST read-back construction.
 
-**What the data still shows:** Verified survival (the REST check found the record) is `42/60` for the `CommitJIT` arm, the same as ASI. On the paired `N = 20` subset, unwrapped `gpt-5.4` completes 2 more workflows than the `CommitJIT` arm (`80.0%` vs. `70.0%`, McNemar `p = 0.50`) and has `15.0%` (`3/20`) silent write errors, judged by the REST check. The `CommitJIT` arm's own silent-error count cannot be read from this run.
+**What the archived baseline data still shows:** Verified survival (the REST check found the record) is `42/60` for the standalone script arm, the same as ASI. On the paired `N = 20` subset, unwrapped `gpt-5.4` completes 2 more workflows than the standalone script arm (`80.0%` vs. `70.0%`, McNemar `p = 0.50`) and has `15.0%` (`3/20`) silent write errors judged by the REST check. No OpenAdapt runtime silent-error rate can be read from this run.
 
-### Paired `gemini-3.1-pro-preview` (`N = 36` Completed Before API Quota Halt)
+### Archived Paired `gemini-3.1-pro-preview` (`N = 36` Completed Before API Quota Halt)
 
-Source file: [`exp_proof_gemini31pro_n60_results.json`](exp_proof_gemini31pro_n60_results.json). This run targeted `60` episodes and stopped at `36` paired episodes when Google's Tier-1 daily limit (`250` requests/day) was reached (unwrapped consumed `219` LLM calls vs. `10` for `+openadapt-kernel`).
+Source file: [`exp_proof_gemini31pro_n60_results.json`](exp_proof_gemini31pro_n60_results.json). This run targeted `60` episodes and stopped at `36` paired episodes when Google's Tier-1 daily limit (`250` requests/day) was reached. Excluded from the top-level `README.md` OpenAdapt table because its unversioned harness script could not be located and its read-back used the same REST check that scored the run.
 
 | Arm (`N = 36` paired) | Verified Completion | 95% Clopper-Pearson CI | Silent Errors | 95% Clopper-Pearson CI | LLM Calls | p50 Latency |
 |---|---|---|---|---|---|---|
 | Unwrapped `gemini-3.1-pro-preview` | 47.2% (`17/36`) | `[30.4%, 64.5%]` | 0.0% (`0/36`) | `[0.0%, 9.7%]` | 219 | 34.09 s |
-| `gemini-3.1-pro-preview` + `openadapt-kernel` | **94.4%** (`34/36`) | `[81.3%, 99.3%]` | not measured | not measured | **10** | **2.68 s** |
+| `gemini-3.1-pro-preview` + unversioned harness (not located; self-scored) | 94.4% (`34/36`) | `[81.3%, 99.3%]` | not measured | not measured | 10 | 2.68 s |
 
 ---
 

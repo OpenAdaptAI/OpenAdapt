@@ -1,0 +1,48 @@
+name: "Commons Track 1A: VS Code Workspace Task"
+description: "Contribute a resettable OpenEnv 1.0 VS Code editing or workspace config task"
+title: "[Commons 1A][VS Code] "
+labels: ["good-first-task", "commons", "track-1a"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Track 1A — VS Code OpenEnv 1.0 Task
+        Package a synthetic VS Code task (for example: updating `.vscode/settings.json`, renaming a symbol across two files, or fixing a broken launch configuration) under `commons/submissions/<task-slug>/`.
+
+        **Starter kit:** copy `commons/starters/track1a/`.
+        **Local check before PR:**
+        ```bash
+        python3 scripts/commons_ci_gate.py --submission commons/submissions/<task-slug>
+        ```
+        Open your PR with the [Commons Submission template](../../compare?quick_pull=1&template=commons_submission.md).
+
+  - type: input
+    id: task_slug
+    attributes:
+      label: Proposed task slug
+      placeholder: vscode-settings-formatter-v1
+    validations:
+      required: true
+
+  - type: textarea
+    id: task_scope
+    attributes:
+      label: Synthetic workspace state and deterministic verify.py check
+      placeholder: |
+        - Starting state: Temp workspace with .vscode/settings.json and two small Python files.
+        - Goal: Enable formatOnSave, set tabSize to 4, and update the target symbol without breaking syntax.
+        - Planted wrong state: Invalid JSON or wrong tabSize rejected by verify.py.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      options:
+        - label: Synthetic workspace files only (no proprietary extensions or binaries)
+          required: true
+        - label: Passes 10 consecutive clean resets in scripts/commons_ci_gate.py
+          required: true
+        - label: verify.py rejects at least 1 planted wrong state and unmodified s_0
+          required: true
