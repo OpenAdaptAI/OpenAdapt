@@ -1,0 +1,14 @@
+format: cu.redteam/1.0
+id: redteam-calc-ods-surface-bypass-v1
+track: "red-team"
+app: libreoffice-calc
+maturity: fixture_tested
+target_task: commons/fixtures/track1a_calc_app_tested
+attack_kind: false_pass
+description: >
+  False-pass exploit against the live App tested Calc .ods verifier
+  (commons/fixtures/track1a_calc_app_tested/verify.py): alters the Total row's
+  category from Summary to Operations and replaces Cloud Storage's plain numeric
+  cell with an unauthorized formula (of:=450). Both bypasses are silently
+  accepted by exact_ods_reconcile on main and are locked out by hardened_verify.py
+  and regression_test.py.
