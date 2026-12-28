@@ -39,10 +39,10 @@ Every sampled trajectory was visually inspected blind (start and final step scre
 - **What the model actually did (`traj.jsonl` steps 5–6 + final terminal screenshot):** Step 5 omitted a trailing newline after `sudo tee -a /etc/ssh/sshd_config`, concatenating step 6 onto the same command (`tee -a /etc/ssh/sshd_config\nsudo chown root:root /home/test1 && ...`). The terminal printed `tee: /home/test1: Is a directory`, aborting the `&&` chain before `chmod 755` and `systemctl restart ssh`. User `charles` was left with an unrestricted `/bin/bash` login, and the evaluator awarded `1.0`.
 - **Screenshot SHA-256 prefixes:** start `92187d55ec8d289d`, end `1d83317b21e46f26`.
 
-### 3. VS Code error dialog passing accessibility-tree substring check (`autoglm_15`, `vs_code`, `7aeae0e2-70ee-4705-821d-1bba5d5b2ddd`)
+### 3. VS Code step-limit `infeasible` false pass (`autoglm_15`, `vs_code`, `7aeae0e2-70ee-4705-821d-1bba5d5b2ddd`)
 - **Task:** Visualize all numpy arrays in the current Python file within VS Code.
-- **Official evaluator (`check_include_exclude` on `accessibility_tree`):** Checks that the VS Code accessibility tree contains `"VARIABLES"`, `"X"`, `"idx"`, `"means"`, and `"confint"` and excludes `"SyntaxError"` and `"Traceback"`.
-- **What the model actually did:** Ended on an error modal (`"Variable ${file} can not be resolved. Please open an editor."`) with no active debug session and no numpy array visualization, yet passed the substring check with `1.0`.
+- **What the model actually did:** Ended on an error modal (`"Variable ${file} can not be resolved. Please open an editor."`) with no active debug session and no numpy array visualization, hitting its 15-step limit.
+- **Why it scored `1.0` (corrected after upstream history check):** When this trajectory was recorded in August 2025, the task was graded `infeasible` (the `accessibility_tree` check in `xlang-ai/OSWorld` was added later in July 2026 via `#535`). Hitting the step limit earned `infeasible` credit under a scoring bug that upstream maintainers fixed on December 22 in `#985`. We list it as a confirmed false pass in the 2025 archive caused by a now-fixed runner bug, not a live evaluator bug.
 - **Screenshot SHA-256 prefixes:** start `b17b454da97973a6`, end `f2f2b86ce0b7858e`.
 
 ## Why Screenshots Alone Are Not Enough (`25%` `cant_tell` + 1 False Alarm Prevented)
