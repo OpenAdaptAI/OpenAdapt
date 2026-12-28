@@ -249,11 +249,35 @@ class ShadowModeService:
     def _on_background_event(self, payload: dict[str, Any]) -> None:
         with self._lock:
             observer = self._observer
-            if observer is not None and observer.enabled and not observer.paused:
-                try:
-                    observer.observe(payload)
-                except (TypeError, ValueError):
-                    pass
+            if observer is None or not observer.enabled or observer.paused:
+                return
+            try:
+                from openadapt_capture.shadow.events import ShadowEvent
+            except ImportError:
+                return
+            raw_kind = str(payload.get("type") or "")
+            kind_map = {
+                "window_focus": "focus",
+                "click": "click",
+                "key_category": "key",
+            }
+            shadow_kind = kind_map.get(raw_kind)
+            if shadow_kind is None:
+                return
+            app_name = str(payload.get("app") or "").strip() or None
+            key_name = (
+                str(payload.get("key_category")).strip() if payload.get("key_category") else None
+            )
+            event = ShadowEvent(
+                timestamp=float(payload.get("timestamp") or self._clock()),
+                kind=shadow_kind,  # type: ignore[arg-type]
+                app=app_name,
+                key=key_name if shadow_kind == "key" else None,
+            )
+            try:
+                observer.observe(event)
+            except (TypeError, ValueError):
+                pass
 
     def _stop_background_worker(self) -> None:
         worker = self._bg_worker

@@ -126,3 +126,53 @@ def test_auto_select_workflow_llm_transport(tmp_path: Path) -> None:
     assert res["extracted_params"]["ticket_id"] == "INC-2099"
     assert res["mode"] == "llm"
     assert res["confidence"] == 0.94
+
+
+def test_remote_triage_always_scrubs_sensitive_values_before_egress(tmp_path: Path) -> None:
+    """Adversarial test: emails, phones, and IPs never leave the host when scrub_remote=True."""
+    svc = TriageService(tmp_path)
+    svc.set_config(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        strict_local=False,
+        scrub_remote=True,
+        api_key="sk-test",
+    )
+    seen_outbound: list[str] = []
+
+    def fake_transport(
+        url: str, headers: Mapping[str, str], body: Mapping[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        content = str(body["messages"][1]["content"])
+        seen_outbound.append(content)
+        assert "secret.user@clinic.example" not in content
+        assert "10.20.30.40" not in content
+        assert "555-867-5309" not in content
+        assert "<EMAIL_1>" in content
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "workflow_id": "wf-ticket",
+                                "confidence": 0.9,
+                                "reason": "Matched ticket",
+                                "email": "<EMAIL_1>",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    res = svc.auto_select_workflow(
+        "Ticket from secret.user@clinic.example at 10.20.30.40 call 555-867-5309",
+        [{"id": "wf-ticket", "name": "Ticket Triage", "task": "Draft reply"}],
+        workflow_inputs={"wf-ticket": ["email"]},
+        transport=fake_transport,
+    )
+    assert seen_outbound
+    assert res["matched_workflow_id"] == "wf-ticket"
+    # Local reversible token restoration restores the real email locally after egress.
+    assert res["extracted_params"]["email"] == "secret.user@clinic.example"

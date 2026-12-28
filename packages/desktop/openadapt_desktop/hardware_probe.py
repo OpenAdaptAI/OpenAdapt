@@ -12,7 +12,6 @@ import ctypes
 import os
 import platform
 import shutil
-import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -64,10 +63,11 @@ def _detect_ram() -> tuple[float | None, float | None, str]:
         pass
     if sys.platform == "darwin":
         try:
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2.0)
-            total = _bytes_to_gb(int(out.strip()))
-            return total, None, "sysctl"
-        except (OSError, ValueError, subprocess.SubprocessError):
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                return _bytes_to_gb(page_size * phys_pages), None, "sysconf"
+        except (OSError, ValueError, AttributeError):
             return None, None, "unknown"
     if sys.platform.startswith("linux"):
         try:

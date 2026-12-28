@@ -52,6 +52,49 @@ _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _-]{1,40})\s*:\s*(.+?)\s*$")
 _TICKET_ID_RE = re.compile(r"\b([A-Z]{2,6}-\d{2,8}|#\d{3,8})\b")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_SCRUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("EMAIL", _EMAIL_RE),
+    ("PHONE", re.compile(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b")),
+    ("IPV4", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
+)
+
+
+def _scrub_sensitive_text(text: str) -> tuple[str, dict[str, str]]:
+    """Replace emails, phone numbers, and IPv4 addresses with reversible local tokens."""
+    token_map: dict[str, str] = {}
+    counter = 0
+    scrubbed = text
+    for label, pattern in _SCRUB_PATTERNS:
+
+        def _repl(match: re.Match[str], _label: str = label) -> str:
+            nonlocal counter
+            val = match.group(0)
+            for existing_tok, existing_val in token_map.items():
+                if existing_val == val:
+                    return existing_tok
+            counter += 1
+            tok = f"<{_label}_{counter}>"
+            token_map[tok] = val
+            return tok
+
+        scrubbed = pattern.sub(_repl, scrubbed)
+    return scrubbed, token_map
+
+
+def _restore_scrubbed_values(
+    params: Mapping[str, Any], token_map: Mapping[str, str]
+) -> dict[str, Any]:
+    """Restore reversible local tokens in string parameter values."""
+    restored: dict[str, Any] = {}
+    for k, v in params.items():
+        if isinstance(v, str):
+            out = v
+            for tok, orig in token_map.items():
+                out = out.replace(tok, orig)
+            restored[k] = out
+        else:
+            restored[k] = v
+    return restored
 
 
 def _optional_flow_module(*parts: str) -> Any | None:
@@ -463,6 +506,8 @@ class TriageService:
             triage_mod = _optional_flow_module("intake", "llm_triage")
             if triage_mod is not None and hasattr(triage_mod, "scrub_sensitive_text"):
                 send_prompt, token_map = triage_mod.scrub_sensitive_text(prompt)
+            else:
+                send_prompt, token_map = _scrub_sensitive_text(prompt)
 
         chat_url = f"{base_url.rstrip('/')}/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -509,6 +554,8 @@ class TriageService:
                 triage_mod = _optional_flow_module("intake", "llm_triage")
                 if triage_mod is not None and hasattr(triage_mod, "restore_scrubbed_values"):
                     parsed = dict(triage_mod.restore_scrubbed_values(parsed, token_map))
+                else:
+                    parsed = _restore_scrubbed_values(parsed, token_map)
             params_out = parsed
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError):
             return None

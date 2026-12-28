@@ -74,3 +74,41 @@ def test_background_worker_auto_pauses_during_active_call() -> None:
     finally:
         worker.stop()
         assert worker.running is False
+
+
+def test_background_worker_feeds_real_shadow_observer_without_window_titles(tmp_path: Any) -> None:
+    """End-to-end test: BackgroundObservationWorker emits ShadowEvent into real ShadowObserver."""
+    import time
+
+    import pytest
+
+    shadow = pytest.importorskip("openadapt_capture.shadow")
+    from openadapt_desktop.shadow_mode import ShadowModeService
+
+    n = shadow.notice()
+    obs = shadow.ShadowObserver(
+        shadow.ShadowConfig(enabled=True, store_path=None),
+        acknowledgement=shadow.Acknowledgement(n["version"], n["sha256"], time.time()),
+        digest_key=bytes(32),
+    )
+    service = ShadowModeService(tmp_path, shadow_dir=tmp_path / "shadow", autostart_scanner=False)
+    service._observer = obs
+    worker = BackgroundObservationWorker(
+        service._on_background_event,
+        config=BackgroundObservationConfig(enabled=True, poll_interval_s=5.0),
+        active_window_fn=lambda: ("", ""),
+        call_active_fn=lambda: False,
+        use_os_hooks=False,
+    )
+    worker.start()
+    try:
+        assert worker.record_interaction("click", owner="WindowsApp", title="Secret Title") is True
+        assert (
+            worker.record_interaction("key_category", owner="WindowsApp", key_category="enter")
+            is True
+        )
+        symbols = obs.symbols()
+        assert len(symbols) >= 2
+    finally:
+        worker.stop()
+        obs.shutdown()

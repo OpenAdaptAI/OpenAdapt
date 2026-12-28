@@ -49,7 +49,11 @@ class BackgroundObservationConfig:
 
 
 def _default_active_window() -> tuple[str, str]:
-    """Return ``(owner_app, window_title)`` for the current foreground window."""
+    """Return ``(owner_app, "")`` for the current foreground window.
+
+    Window titles are intentionally NEVER read, matching Shadow Mode's
+    consent notice.
+    """
     if sys.platform == "win32":
         try:
             import ctypes
@@ -60,10 +64,6 @@ def _default_active_window() -> tuple[str, str]:
             hwnd = user32.GetForegroundWindow()
             if not hwnd:
                 return "", ""
-            length = user32.GetWindowTextLengthW(hwnd)
-            buf = ctypes.create_unicode_buffer(max(1, length + 1))
-            user32.GetWindowTextW(hwnd, buf, len(buf))
-            title = buf.value or ""
 
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -79,7 +79,7 @@ def _default_active_window() -> tuple[str, str]:
                             owner = raw_path.rsplit("\\", 1)[-1].rsplit(".", 1)[0]
                     finally:
                         kernel32.CloseHandle(handle)
-            return owner, title
+            return owner, ""
         except (OSError, AttributeError):
             return "", ""
     if sys.platform == "darwin":
@@ -100,7 +100,7 @@ def _default_call_active_fn() -> CallActiveFn:
         try:
             mod = importlib.import_module(".".join(("openadapt_flow", "runtime", "human_yield")))
             monitor = mod.Win32AudioCaptureMonitor()
-            return monitor.is_call_active
+            return lambda: bool(monitor.active_capture_processes())
         except (ImportError, AttributeError):
             return lambda: False
     return lambda: False
@@ -209,7 +209,6 @@ class BackgroundObservationWorker:
                 "timestamp": self._clock(),
                 "type": kind,
                 "app": win_owner,
-                "window_title": win_title[:120],
                 "source": "background",
             }
             if button:

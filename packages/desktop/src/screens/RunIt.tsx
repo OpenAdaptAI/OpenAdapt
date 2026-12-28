@@ -71,12 +71,14 @@ export function RunIt({
   onNeedsYou,
   onResults,
   onRunningChange,
+  onSwitchWorkflow,
 }: {
   workflowId: string;
   onCheck: (workflowId: string) => void;
   onNeedsYou: () => void;
   onResults: () => void;
   onRunningChange?: (running: boolean) => void;
+  onSwitchWorkflow?: (workflowId: string) => void;
 }) {
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
@@ -92,6 +94,11 @@ export function RunIt({
   const [pasted, setPasted] = useState("");
   const [fileName, setFileName] = useState("");
   const [single, setSingle] = useState<Record<string, string>>({});
+  const pendingAutoFill = useRef<{
+    workflowId: string;
+    params: Record<string, string>;
+  } | null>(null);
+  const [autoSelectNotice, setAutoSelectNotice] = useState("");
   const [states, setStates] = useState<ItemState[]>([]);
   const [running, setRunning] = useState(false);
   const [finished, setFinished] = useState(false);
@@ -129,6 +136,14 @@ export function RunIt({
       setFixed(same);
       setInputs((details.inputs ?? []).filter((item) => !item.secret && !(item.name in same)));
       setTarget(details.target ?? { backend: "web" });
+      if (
+        pendingAutoFill.current &&
+        pendingAutoFill.current.workflowId === workflowId
+      ) {
+        setSource("one");
+        setSingle(pendingAutoFill.current.params);
+        pendingAutoFill.current = null;
+      }
     })();
   }, [workflowId]);
 
@@ -363,13 +378,33 @@ export function RunIt({
           workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
           currentWorkflowId={workflowId}
           title="Auto-select workflow or extract fields from a ticket"
-          onSelect={(_matchedId, extracted) => {
+          onSelect={(matchedId, extracted) => {
+            setAutoSelectNotice("");
+            if (matchedId !== workflowId) {
+              if (onSwitchWorkflow) {
+                pendingAutoFill.current = {
+                  workflowId: matchedId,
+                  params: extracted,
+                };
+                onSwitchWorkflow(matchedId);
+              } else {
+                setAutoSelectNotice(
+                  `This request matched another workflow (${matchedId}). Open that workflow from Tasks before running.`,
+                );
+              }
+              return;
+            }
             if (Object.keys(extracted).length > 0) {
               setSource("one");
               setSingle((prev) => ({ ...prev, ...extracted }));
             }
           }}
         />
+        {autoSelectNotice && (
+          <Callout tone="warn" title="Switch workflow before running">
+            {autoSelectNotice}
+          </Callout>
+        )}
         <div className="run-panel-head">
           <h2 id={`${idPrefix}-items`}>Items</h2>
           <SegControl options={sources} value={source} onChange={setSource} />
