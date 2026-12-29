@@ -4758,18 +4758,26 @@ def _compile_recording(
         workflow.created_at = REPRODUCIBLE_CREATED_AT
 
     workflow, pruned_autoselect = prune_transient_autoselect_checks(
-        workflow, recorded_param_values=params.values()
+        workflow,
+        recorded_param_values_by_param={k: (v,) for k, v in params.items()},
     )
     for item in pruned_autoselect:
+        text_digest = hashlib.sha256(item.removed_text.encode("utf-8")).hexdigest()[:12]
         note = {
             "step": item.step_id,
-            "change": (
-                f"pruned transient auto-selected header check {item.removed_text!r} "
-                f"(superseded by {item.superseded_by_step_id})"
-            ),
+            "change": "pruned_transient_autoselect_check",
+            "superseded_by": item.superseded_by_step_id,
+            "target_param": item.target_param,
+            "removed_text_sha256_prefix": text_digest,
         }
         compile_notes.append(note)
-        logger.info("compile-pass %s: %s", note["step"], note["change"])
+        logger.info(
+            "compile-pass %s: pruned transient auto-selected header check "
+            "(sha256=%s, superseded by %s)",
+            item.step_id,
+            text_digest,
+            item.superseded_by_step_id,
+        )
 
     source_recording_sha256: Optional[str] = None
     if _sealed.is_file(recording / ".openadapt-approval.json"):

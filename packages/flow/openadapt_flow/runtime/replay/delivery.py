@@ -937,9 +937,40 @@ class ConsequentialDelivery(_Base):
                 elif fresh_resolution is not None:
                     x, y = fresh_resolution.point
                     protected.append((x - 1, y - 1, 3, 3))
-                protected.extend(
-                    pc.region for pc in step.expect if pc.region is not None
+                from openadapt_flow.vision.settle import (
+                    resolve_postcondition_region,
                 )
+
+                frame_vp = getattr(self.backend, "viewport", None)
+                live_box = fresh_region
+                if live_box is None and fresh_resolution is not None:
+                    sh = getattr(fresh_resolution, "structural_handle", None)
+                    ve = getattr(fresh_resolution, "visual_evidence", None)
+                    live_box = getattr(sh, "region", None) or (
+                        getattr(ve, "matched_region", None) if ve is not None else None
+                    )
+                for pc in step.expect:
+                    if pc.region is None:
+                        continue
+                    if getattr(pc, "anchor_relative", False):
+                        try:
+                            resolved_pc = resolve_postcondition_region(
+                                tuple(pc.region),
+                                resolved_box=live_box,
+                                frame_size=frame_vp,
+                                anchor_relative=True,
+                            )
+                        except ValueError:
+                            return (
+                                fresh_resolution,
+                                fresh_region,
+                                fresh_png,
+                                "Actuation preflight HALTED because anchor-relative "
+                                "postcondition region could not be resolved on live frame",
+                            )
+                        protected.append(resolved_pc)
+                    else:
+                        protected.append(pc.region)
                 if workflow.qualification is not None:
                     policy = workflow.qualification.identity_policies.get(step.id)
                     if policy is not None:
