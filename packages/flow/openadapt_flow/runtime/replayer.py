@@ -311,6 +311,7 @@ if TYPE_CHECKING:
         ReadbackPipeline,
     )
     from openadapt_flow.transaction import IdempotencyLedger
+    from openadapt_flow.voice_intent import VoiceBinding
 
 from openadapt_flow.runtime.replay._shared import (  # noqa: F401
     _DIRECT_TARGET_RUNGS,
@@ -562,8 +563,10 @@ class Replayer(
         readback_pipeline: Optional["ReadbackPipeline"] = None,
         render_scale: Optional[bool] = None,
         clinic_hooks: Optional[Any] = None,
+        voice_binding: Optional["VoiceBinding"] = None,
         yield_monitor: Optional[Any] = None,
     ) -> None:
+        self.voice_binding = voice_binding
         self.clinic_hooks = clinic_hooks
         self._yield_monitor = yield_monitor
         # Per-run secret sources (worklist workers): secret param name -> the
@@ -1514,11 +1517,7 @@ class Replayer(
         forget = getattr(self.backend, "clear_verified_windows", None)
         if callable(forget):
             forget()
-        # Parameter resolution (Workflow-program IR, Phase 1): recorded defaults
-        # (``params`` dict) plus each TYPED ``param_specs`` example as a default,
-        # with caller-supplied values overriding both. A v0 bundle (empty
-        # ``param_specs``) collapses to exactly the old ``{**workflow.params,
-        # **caller}`` merge.
+        # Check voice inputs against the effective values, including defaults.
         prior_external_network_calls = self._initial_external_network_calls(
             prior_external_network_calls
         )
@@ -1529,6 +1528,8 @@ class Replayer(
                 merged.setdefault(pname, spec.example)
         merged.update(params or {})
         params = merged
+        if self.voice_binding is not None:
+            self.voice_binding.pre_action(workflow, params, self.approval_gate)
         self._outcome_worklists = deepcopy(worklists or {})
 
         # Keep the admitted base parameter scope separate from row-derived
@@ -1537,8 +1538,6 @@ class Replayer(
         # iteration scope from the exact loop cursor below. Hashing ``params``
         # inside a loop would count each row twice and reject valid runs.
         self._governed_base_params = dict(params)
-        # The run's own parameters, for postconditions that compare the screen
-        # with a value (a program run also tracks them per state).
         self._run_params: dict[str, RuntimeParamScalar] = dict(params)
         # Preserve the exact caller-owned worklist object for last-common-point
         # authorization checks.  A callback that mutates it after admission
@@ -9687,6 +9686,10 @@ class Replayer(
             )
         ):
             refusal = self._approval_gate_refusal(workflow, step, result)
+        if refusal is None and not interstitial:
+            refusal = _clinic_hooks.delivery_refusal(
+                self, workflow, step, result, params, api=api_delivery
+            )
         initial_guard = getattr(self, "_durable_initial_delivery_guard", None)
         if refusal is None and initial_guard is not None:
             try:

@@ -22,7 +22,7 @@ from openadapt_flow.compiler import compile_recording  # noqa: E402
 from openadapt_flow.interactive_recorder import record_interactive  # noqa: E402
 from openadapt_flow.ir import ActionKind, Workflow  # noqa: E402
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 app_url = _e2e.app_url
 browser = _e2e.browser

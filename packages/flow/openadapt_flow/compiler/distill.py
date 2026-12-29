@@ -10,6 +10,7 @@ resolver more places to halt.
 removed and the frames renumbered, plus ``distill.json`` listing each dropped
 step and the rule that dropped it. The source recording is not changed.
 
+Named checks, reviewed spans and possible reads take precedence over all rules.
 The rules are conservative. A step is dropped only when its own before and
 after frames show it had no visible effect, and never when:
 
@@ -77,12 +78,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from openadapt_flow.compiler.cleanup import CleanupProposal, analyze, propose_cleanup
+
 if TYPE_CHECKING:
     # NumPy and Pillow are Flow's vision extra; the frame helpers import them
     # when called, so field_key stays importable on the base install.
     import numpy as np
 
 __all__ = [
+    "CleanupProposal",
+    "propose_cleanup",
     "DistillReport",
     "DroppedStep",
     "distill_recording",
@@ -121,6 +126,7 @@ class DistillReport:
     steps_in: int
     steps_out: int
     dropped: list[DroppedStep] = field(default_factory=list)
+    proposals: list[CleanupProposal] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -203,7 +209,9 @@ def _keeps_because(
 def _target_labels(event: dict[str, Any]) -> list[str]:
     structural = event.get("structural") or {}
     labels = [structural.get("name"), structural.get("selector")]
-    labels.append(event.get("structured_identity"))
+    labels.extend(
+        event.get(key) for key in ("structured_identity", "intent", "ocr_text")
+    )
     return [str(label) for label in labels if label]
 
 
@@ -416,6 +424,7 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
     if dst.exists():
         raise FileExistsError(dst)
     events = _load(src)
+    proposals, protected = analyze(src, events)
     frames = src / "frames"
     dropped: dict[int, str] = {}
 
@@ -425,6 +434,8 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
     # Rule 1: a scroll undone by the next scroll, with the screen back where it started.
     for pos in range(len(events) - 1):
         a, b = events[pos], events[pos + 1]
+        if pos in protected or pos + 1 in protected:
+            continue
         if pos in dropped or a.get("kind") != "scroll" or b.get("kind") != "scroll":
             continue
         if int(a.get("dx", 0)) + int(b.get("dx", 0)) or int(a.get("dy", 0)) + int(
@@ -465,11 +476,21 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
 
     # The correction rule (see the module doc), before the frame rules.
     _corrections(events, dropped)
+    for pos in protected:
+        dropped.pop(pos, None)
+
+    # Named controls can open a reference even when the eventual screen is
+    # identical. Pixel comparisons alone cannot prove they were mistakes.
+    protected.update(
+        i
+        for i, event in enumerate(events)
+        if event.get("kind") == "click" and _target_labels(event)
+    )
 
     # Rule 3: a dead end, a run of steps that ends where it started.
     pos = 0
     while pos < len(events):
-        if pos in dropped or not _dead_end_member(events[pos]):
+        if pos in protected or pos in dropped or not _dead_end_member(events[pos]):
             pos += 1
             continue
         start = events[pos]
@@ -478,7 +499,7 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
         for j in range(pos + 1, len(events)):
             if j in dropped:
                 continue
-            if not _dead_end_member(events[j]):
+            if j in protected or not _dead_end_member(events[j]):
                 break
             run.append(j)
             nxt = next(
@@ -507,7 +528,7 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
 
     # Rule 4: a step whose own frames show no effect.
     for pos, event in enumerate(events):
-        if pos in dropped:
+        if pos in protected or pos in dropped or not _dead_end_member(event):
             continue
         nxt = next(
             (events[j] for j in range(pos + 1, len(events)) if j not in dropped), None
@@ -535,6 +556,7 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
     with target:
         kept_lines = _write_distilled(src, dst, events, dropped, frames)
         report = _distill_report(src, dst, events, dropped, kept_lines)
+        report.proposals = proposals
         sealed_set.write_text(
             dst / "distill.json", json.dumps(report.to_dict(), indent=2) + "\n"
         )

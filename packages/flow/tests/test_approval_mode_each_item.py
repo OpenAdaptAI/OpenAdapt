@@ -32,6 +32,7 @@ from openadapt_flow.runtime.durable import resume
 from openadapt_flow.runtime.durable.approval import ApprovalRequired
 from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
 from openadapt_flow.runtime.effects import Effect, EffectKind, ValueExpr
+from tests._approver_keys import answer_as_person
 from tests.test_approval_mode_replayer import RecordSystem, _create_workflow
 from tests.test_execution_profiles import (
     _KEY,
@@ -40,7 +41,6 @@ from tests.test_execution_profiles import (
     _ReadyVision,
     _sealed,
 )
-from tests._approver_keys import answer_as_person
 from tests.test_replayer import FakeBackend
 
 # Every person in these tests signs with a registered Desktop approver key.
@@ -98,6 +98,19 @@ class Person:
             if decision is None:
                 continue
             self.store.write_answer(answer_as_person(self.store, request, **decision))
+
+
+def synthetic_approval_gate(run_dir, count: int) -> ApprovalGate:
+    """Answer a bounded number of real per-save requests on a synthetic run."""
+    person = Person([APPROVE] * count)
+    person.store = ItemApprovalStore(run_dir)
+    return ApprovalGate(
+        "each_item",
+        approval_store=person.store,
+        approval_wait_s=5,
+        sleep=person.sleep,
+        monotonic=person.monotonic,
+    )
 
 
 def _save_delivered(backend: FakeBackend) -> bool:

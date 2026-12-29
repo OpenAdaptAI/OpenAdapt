@@ -26,7 +26,7 @@ from openadapt_flow.ir import ActionKind, Workflow  # noqa: E402
 from openadapt_flow.recorder import Recorder  # noqa: E402
 from openadapt_flow.runtime.replayer import Replayer  # noqa: E402
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 VIEWPORT = {"width": 1280, "height": 800}
 
@@ -205,9 +205,13 @@ def _replay(
     browser: object, url: str, bundle_dir: Path, run_dir: Path
 ) -> tuple[object, object]:
     page = _fresh_page(browser, url)
-    report = Replayer(PlaywrightBackend(page), poll_interval_s=0.05).run(
-        Workflow.load(bundle_dir), bundle_dir=bundle_dir, run_dir=run_dir
-    )
+    from tests.test_approval_mode_each_item import synthetic_approval_gate
+
+    report = Replayer(
+        PlaywrightBackend(page),
+        poll_interval_s=0.05,
+        approval_gate=synthetic_approval_gate(run_dir, 1),
+    ).run(Workflow.load(bundle_dir), bundle_dir=bundle_dir, run_dir=run_dir)
     return report, page
 
 

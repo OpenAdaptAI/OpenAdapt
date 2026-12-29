@@ -123,6 +123,9 @@ class MockMedBackend(FakeBackend):
         super().__init__()
         self.session = session
 
+    def form_state(self):
+        return {"record": self.session.patient, "note": self.session.note}
+
     def type_text(self, text):
         landed = self.session.type(text)
         self._type_accept_results = [landed]
@@ -181,8 +184,13 @@ class MockMedTestCopy:
     def run(self, workflow, *, bundle_dir, run_dir, params) -> RunSignal:
         self.sessions += 1
         session = MockMedSession(self.base_url)  # a fresh session every run
+        # Exercise the forbidden effect on the test copy after a person
+        # answers each request. The oracle still has to detect the extra write.
+        from tests.test_approval_mode_each_item import synthetic_approval_gate
+
         report = Replayer(
             MockMedBackend(session),
+            approval_gate=synthetic_approval_gate(run_dir, 3),
             vision=MockMedVision(session),
             poll_interval_s=0.01,
         ).run(workflow, bundle_dir=bundle_dir, run_dir=run_dir, params=params)
@@ -262,7 +270,7 @@ def undecidable_traces(tmp: Path) -> list[ProbeTrace]:
 
 
 @pytest.fixture()
-def mockmed() -> Iterator[tuple[str, object]]:
+def mockmed(approver) -> Iterator[tuple[str, object]]:
     url, db, stop = serve_fault(port=0)
     yield url, db
     stop()

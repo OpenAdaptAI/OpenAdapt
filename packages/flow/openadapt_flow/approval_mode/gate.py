@@ -907,6 +907,22 @@ class ApprovalGate:
         self._saves_without_person += 1
         return GateVerdict(proceed=True, decision=None, checks=tuple(checks))
 
+    def approved_by_person(self, step: Step, result: StepResult) -> bool:
+        """A human approved this execution and the form still matches."""
+        entry = self._approved.get(id(result))
+        return (
+            entry is not None
+            and entry[0] == step.id
+            and entry[1] is result
+            and id(result) in self._approved_edge_checked
+            and any(
+                ref.request_sha256 == entry[2].digest()
+                and ref.decided_by == "human"
+                and ref.decision == "approved"
+                for ref in self._approvals
+            )
+        )
+
     def _approved_save(
         self, ctx: SaveContext, request: ItemApprovalRequest
     ) -> GateVerdict:

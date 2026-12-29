@@ -176,6 +176,10 @@ def _recording(tmp_path: Path) -> Path:
 
 
 class _RuntimeBackend:
+    def read_modal(self) -> None:
+        """This synthetic screen has no dialogs or banners."""
+        return None
+
     def __init__(self):
         self.actions: list[tuple[str, str]] = []
         self.value = ""

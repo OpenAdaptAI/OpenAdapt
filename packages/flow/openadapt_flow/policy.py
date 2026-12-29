@@ -389,6 +389,10 @@ def effective_step_risk(
 ) -> Literal["reversible", "irreversible"]:
     """Return the conservative executable risk after a qualified override."""
 
+    from openadapt_flow.risk import requires_per_save_approval
+
+    if requires_per_save_approval(step):
+        return "irreversible"
     inferred = classify_step_risk(step)
     if (
         inferred == "irreversible"

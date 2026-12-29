@@ -64,6 +64,10 @@ class _Backend:
 
 
 class _RuntimeBackend(_Backend):
+    def read_modal(self) -> None:
+        """This synthetic screen has no dialogs or banners."""
+        return None
+
     def __init__(self, structured: str | None) -> None:
         super().__init__(structured)
         self.actions: list[tuple[object, ...]] = []
