@@ -17,6 +17,9 @@ installing anything inside remote VDIs (Windows 365, AVD, RDP, Citrix):
 Combining rule:
 - Any active **high-confidence** signal pauses immediately.
 - Two independent active **medium-confidence** signals pause immediately.
+- While a named voice copilot holds the microphone, that microphone session no
+  longer counts as a call, so any other active signal pauses on its own. A
+  copilot can never hide a call that another signal sees.
 - A stale or failing **required** signal pauses safely rather than guessing.
 - After all signals clear, ``clear_hold_s`` (default 15 s) must elapse before
   the controller reports clear.
@@ -43,6 +46,8 @@ SignalConfidence = Literal["high", "medium", "low"]
 GRAPH_PRESENCE_URL = "https://graph.microsoft.com/v1.0/me/presence"
 ZOOM_PRESENCE_URL = "https://api.zoom.us/v2/users/me/presence_status"
 
+VOICE_COPILOTS_ENV = "OPENADAPT_VOICE_COPILOTS"
+
 _GRAPH_CALL_ACTIVITIES = frozenset(
     {"InACall", "InAConferenceCall", "InAMeeting", "Presenting"}
 )
@@ -68,6 +73,7 @@ class CallSignal:
     required: bool = False
     stale: bool = False
     error: str | None = None
+    exempt_microphone_active: bool = False
 
     def to_audit_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +85,7 @@ class CallSignal:
             "required": self.required,
             "stale": self.stale,
             "error": self.error,
+            "exempt_microphone_active": self.exempt_microphone_active,
         }
 
 
@@ -318,17 +325,23 @@ class HostAudioCameraAdapter:
         required: bool = False,
     ) -> None:
         # Only the microphone can be shared with an explicitly named copilot.
-        self._mic_monitor = Win32AudioCaptureMonitor(
+        # One read of the capture sessions feeds both the full and the
+        # filtered list, so the two never describe different moments.
+        self._all_mics = Win32AudioCaptureMonitor(
             probe_fn=(lambda: list(mic_provider())) if mic_provider else None,
-            ignored_processes=exempt_processes,
         )
+        self._exempt_processes = tuple(exempt_processes)
         self._camera_provider = (
             camera_provider or _query_windows_active_camera_processes
         )
         self.required = required
 
     def poll(self, now: float) -> CallSignal:
-        mic_procs = self._mic_monitor.active_capture_processes()
+        all_mics = self._all_mics.active_capture_processes()
+        mic_procs = Win32AudioCaptureMonitor(
+            probe_fn=lambda: all_mics,
+            ignored_processes=self._exempt_processes,
+        ).active_capture_processes()
         cam_procs = list(self._camera_provider())
         active = bool(mic_procs or cam_procs)
         parts: list[str] = []
@@ -344,7 +357,23 @@ class HostAudioCameraAdapter:
             observed_at=now,
             required=self.required,
             stale=False,
+            exempt_microphone_active=len(mic_procs) < len(all_mics),
         )
+
+
+def voice_copilots_from_env() -> tuple[str, ...]:
+    """Process names the operator approved as voice copilots, or none.
+
+    ``OPENADAPT_VOICE_COPILOTS`` holds a JSON list of exact process names.
+    Anything else exempts nothing, so a bad value can only add pauses.
+    """
+    try:
+        names = json.loads(os.environ.get(VOICE_COPILOTS_ENV, "[]"))
+    except ValueError:
+        return ()
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return ()
+    return tuple(names)
 
 
 class LocalVisualCallControlAdapter:
@@ -450,7 +479,11 @@ class EnterpriseCallPauseController:
     ) -> "EnterpriseCallPauseController":
         adapters: list[CallSignalAdapter] = []
         if include_host_audio_camera:
-            adapters.append(HostAudioCameraAdapter(exempt_processes=exempt_processes))
+            adapters.append(
+                HostAudioCameraAdapter(
+                    exempt_processes=exempt_processes or voice_copilots_from_env()
+                )
+            )
         if os.environ.get("OPENADAPT_GRAPH_ACCESS_TOKEN"):
             adapters.append(
                 MicrosoftGraphPresenceAdapter(
@@ -489,6 +522,10 @@ class EnterpriseCallPauseController:
         for adapter in self.adapters:
             signals.append(adapter.poll(now))
 
+        # An exempt microphone session would have paused the run by itself.
+        # With it set aside, any other active signal is enough to pause.
+        copilot_listening = any(sig.exempt_microphone_active for sig in signals)
+
         reasons: list[str] = []
         medium_active: list[str] = []
         for sig in signals:
@@ -498,7 +535,7 @@ class EnterpriseCallPauseController:
                 continue
             if not sig.active:
                 continue
-            if sig.confidence == "high":
+            if sig.confidence == "high" or copilot_listening:
                 reasons.append(f"{sig.adapter}:{sig.reason}")
             elif sig.confidence == "medium":
                 medium_active.append(f"{sig.adapter}:{sig.reason}")

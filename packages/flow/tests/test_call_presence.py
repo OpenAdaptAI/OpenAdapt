@@ -16,7 +16,10 @@ from openadapt_flow.runtime.call_presence import (
     MicrosoftGraphPresenceAdapter,
     ZoomPresenceAdapter,
 )
-from openadapt_flow.runtime.human_yield import HumanYieldMonitor
+from openadapt_flow.runtime.human_yield import (
+    HumanYieldMonitor,
+    Win32AudioCaptureMonitor,
+)
 
 
 def test_live_graph_and_zoom_presence_http_adapters() -> None:
@@ -190,3 +193,61 @@ def test_missing_dictation_observation_pauses():
 
     ctrl = EnterpriseCallPauseController(adapters=[], dictation_busy=unavailable)
     assert ctrl.evaluate().reasons == ("dictation_busy",)
+
+
+def test_a_listening_copilot_never_hides_a_call_another_signal_sees():
+    mic = ["DictationHelper.exe"]
+    frame = [""]
+    calendar = [False]
+    ctrl = EnterpriseCallPauseController(
+        adapters=[
+            HostAudioCameraAdapter(
+                mic_provider=lambda: mic,
+                camera_provider=lambda: [],
+                exempt_processes=["dictationhelper"],
+            ),
+            LocalVisualCallControlAdapter(lambda: frame[0]),
+            CalendarBusyAdapter(lambda: calendar[0], confidence="low"),
+        ],
+        policy=CallPausePolicy(clear_hold_s=0.0),
+        clock=lambda: 100.0,
+    )
+    assert not ctrl.evaluate().paused
+    # One medium signal alone would not pause; beside a copilot it does.
+    frame[0] = "Meeting 04:12 Mute Leave"
+    assert ctrl.evaluate().paused
+    frame[0] = ""
+    calendar[0] = True
+    assert ctrl.evaluate().paused
+    # Without the copilot the ordinary combining rule is unchanged.
+    mic.clear()
+    assert not ctrl.evaluate().paused
+
+
+def test_voice_copilots_reach_a_run_from_the_environment(monkeypatch):
+    from openadapt_flow.runtime import call_presence
+
+    for bad in ("", "not json", '"app.exe"', "[1]", "{}"):
+        monkeypatch.setenv(call_presence.VOICE_COPILOTS_ENV, bad)
+        assert call_presence.voice_copilots_from_env() == ()
+    monkeypatch.delenv(call_presence.VOICE_COPILOTS_ENV)
+    assert call_presence.voice_copilots_from_env() == ()
+
+    monkeypatch.setenv(call_presence.VOICE_COPILOTS_ENV, '["dictationhelper"]')
+    monkeypatch.setattr(
+        Win32AudioCaptureMonitor,
+        "active_capture_processes",
+        lambda self: self._filter(
+            self._probe_fn() if self._probe_fn else ["DictationHelper.exe", *others]
+        ),
+    )
+    monkeypatch.setattr(
+        call_presence, "_query_windows_active_camera_processes", lambda: []
+    )
+    others: list[str] = []
+    ctrl = EnterpriseCallPauseController.from_env(
+        policy=CallPausePolicy(clear_hold_s=0.0)
+    )
+    assert not ctrl.evaluate().paused
+    others.append("OtherCaller.exe")
+    assert ctrl.evaluate().paused

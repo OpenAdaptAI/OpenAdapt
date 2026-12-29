@@ -124,4 +124,7 @@ the constraints invalidates the pack and requires fresh qualification.
 For a microphone shared with a copilot, pass exact process names to
 `EnterpriseCallPauseController.from_env(exempt_processes=...)`. Supply a
 `dictation_busy` callback that returns false when the keyboard is free.
-The exemption leaves camera activity and other call signals in force.
+The exemption leaves camera activity and other call signals in force. While
+an exempt app is listening, one other active signal is enough to pause. A
+run started from the command line reads the names from
+`OPENADAPT_VOICE_COPILOTS`, a JSON list. A bad value exempts nothing.
