@@ -22,6 +22,14 @@ inputs:
     description: "Comma-separated outcomes that count as a pass."
     required: false
     default: "VERIFIED"
+  stopped-outcomes:
+    description: "Comma-separated outcomes of your own that do not count as a pass. An outcome the action doesn't know is an error."
+    required: false
+    default: ""
+  allow-empty-baseline:
+    description: "Set to 'true' to compare with a baseline in which no run was accepted. Otherwise that is an error."
+    required: false
+    default: "false"
   post-pr-comment:
     description: "'true' posts or updates one pull request comment and warns if it can't. 'required' fails the step if it can't."
     required: false
@@ -77,7 +85,7 @@ outputs:
     description: "Runs that were not accepted before and still are not."
     value: ${{ steps.diff.outputs.still-stopped-count }}
   review-reduction-ratio:
-    description: "Runs compared divided by runs to review, such as '10.0x', or 'all clear (10 skipped)'."
+    description: "Runs compared divided by runs to review, such as '10.0x', 'all clear (10 skipped)', or 'checks only (10 skipped)' when saved values were not compared."
     value: ${{ steps.diff.outputs.review-reduction-ratio }}
   case-cards-path:
     description: "Path of the case card JSON, or empty on error."
@@ -104,6 +112,8 @@ runs:
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
         INPUT_ACCEPTED_OUTCOMES: ${{ inputs.accepted-outcomes }}
+        INPUT_STOPPED_OUTCOMES: ${{ inputs.stopped-outcomes }}
+        INPUT_ALLOW_EMPTY_BASELINE: ${{ inputs.allow-empty-baseline }}
         INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_CASE_CARDS_OUTPUT: ${{ inputs.case-cards-output }}
@@ -113,11 +123,13 @@ runs:
         set -euo pipefail
         PYTHON="$(command -v python || command -v python3)"
         # -I keeps modules in the checkout from replacing the standard library.
-        "${PYTHON}" -I "${ACTION_PATH}/diff_card.py" \
+        "${PYTHON}" -I "${ACTION_PATH}/action.py" \
           --candidate="${INPUT_CANDIDATE}" \
           --baseline="${INPUT_BASELINE}" \
           --fail-on-regression="${INPUT_FAIL_ON_REGRESSION}" \
           --accepted-outcomes="${INPUT_ACCEPTED_OUTCOMES}" \
+          --stopped-outcomes="${INPUT_STOPPED_OUTCOMES}" \
+          --allow-empty-baseline="${INPUT_ALLOW_EMPTY_BASELINE}" \
           --post-pr-comment="${INPUT_POST_PR_COMMENT}" \
           --case-cards-output="${INPUT_CASE_CARDS_OUTPUT}" \
           --summary-output="${INPUT_SUMMARY_OUTPUT}" \

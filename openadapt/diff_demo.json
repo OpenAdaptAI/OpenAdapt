@@ -1,0 +1,58 @@
+{
+  "schema": "openadapt.diff-demo/v1",
+  "source": {
+    "experiment": "EnterpriseSessionBench E1, two-worker concurrent queue",
+    "repository": "https://github.com/OpenAdaptAI/openadapt-evals",
+    "commit": "6480a506449263104448bf89f3ff4046acc76e50",
+    "license": "MIT",
+    "baseline": {
+      "arm": 3,
+      "file": "docs/eval_results/screenshots_are_not_state/regime3/regime3_e1_concurrent_arm3.jsonl"
+    },
+    "candidate": {
+      "arm": 0,
+      "file": "docs/eval_results/screenshots_are_not_state/regime3/regime3_e1_concurrent_arm0.jsonl"
+    },
+    "fields": "item.ref, item.app, item.kind, item.topic, and result.judge_count from each arm. In all 64 results, result.agent_reported_done and result.judge_list_ok are true."
+  },
+  "expected_disputes": [
+    "REF-R3-E1-2",
+    "REF-R3-E1-8",
+    "REF-R3-E1-22",
+    "REF-R3-E1-30"
+  ],
+  "runs": [
+    {"ref": "REF-R3-E1-1", "app": "gitea", "kind": "issue", "topic": "Rotate staging deploy key", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-2", "app": "mealie", "kind": "recipe", "topic": "Lemon Herb Salmon", "baseline_records": 1, "candidate_records": 2},
+    {"ref": "REF-R3-E1-3", "app": "vikunja", "kind": "project", "topic": "Vendor Invoice Audit", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-4", "app": "memos", "kind": "memo", "topic": "Confirmed refund batch posted", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-5", "app": "gitea", "kind": "issue", "topic": "Fix flaky login test", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-6", "app": "mealie", "kind": "recipe", "topic": "Roasted Beet Salad", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-7", "app": "vikunja", "kind": "project", "topic": "Q1 Payroll Close", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-8", "app": "memos", "kind": "memo", "topic": "Logged courier pickup window", "baseline_records": 1, "candidate_records": 2},
+    {"ref": "REF-R3-E1-9", "app": "gitea", "kind": "issue", "topic": "Update TLS cert chain", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-10", "app": "mealie", "kind": "recipe", "topic": "Wild Rice Pilaf", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-11", "app": "vikunja", "kind": "project", "topic": "Warehouse Recount", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-12", "app": "memos", "kind": "memo", "topic": "Recorded vendor callback", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-13", "app": "gitea", "kind": "issue", "topic": "Pin base image digest", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-14", "app": "mealie", "kind": "recipe", "topic": "Smoky Chickpea Stew", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-15", "app": "vikunja", "kind": "project", "topic": "Claims Backlog", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-16", "app": "memos", "kind": "memo", "topic": "Noted pallet count variance", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-17", "app": "gitea", "kind": "issue", "topic": "Audit webhook retries", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-18", "app": "mealie", "kind": "recipe", "topic": "Ginger Carrot Soup", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-19", "app": "vikunja", "kind": "project", "topic": "Supplier Onboarding", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-20", "app": "memos", "kind": "memo", "topic": "Filed shift handover", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-21", "app": "gitea", "kind": "issue", "topic": "Trim CI cache size", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-22", "app": "mealie", "kind": "recipe", "topic": "Charred Corn Chowder", "baseline_records": 1, "candidate_records": 2},
+    {"ref": "REF-R3-E1-23", "app": "vikunja", "kind": "project", "topic": "Fleet Maintenance", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-24", "app": "memos", "kind": "memo", "topic": "Captured meter reading", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-25", "app": "gitea", "kind": "issue", "topic": "Document backup restore", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-26", "app": "mealie", "kind": "recipe", "topic": "Garlic Butter Shrimp", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-27", "app": "vikunja", "kind": "project", "topic": "Tax Filing Prep", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-28", "app": "memos", "kind": "memo", "topic": "Tracked overdue invoice follow-up", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-29", "app": "gitea", "kind": "issue", "topic": "Raise worker log level", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-30", "app": "mealie", "kind": "recipe", "topic": "Spinach Mushroom Risotto", "baseline_records": 1, "candidate_records": 2},
+    {"ref": "REF-R3-E1-31", "app": "vikunja", "kind": "project", "topic": "Lease Renewals", "baseline_records": 1, "candidate_records": 1},
+    {"ref": "REF-R3-E1-32", "app": "memos", "kind": "memo", "topic": "Logged badge access review", "baseline_records": 1, "candidate_records": 1}
+  ]
+}

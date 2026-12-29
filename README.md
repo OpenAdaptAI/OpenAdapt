@@ -88,6 +88,36 @@ What each runtime path checks by default:
 - **`openadapt.wrap(agent, auto_compile=...)` ([`openadapt/auto_compile.py`](openadapt/auto_compile.py)):** runs the Playwright reopen check by default (`require_reopen=True`). After a save, `PlaywrightDriver` opens the saved record in a new tab (`reopen_url`, `reopen_fields`, or `reopen_fn`) and checks each written field before issuing `VERIFIED`.
 - **Compiled Flow runs (`openadapt run`, [`packages/flow/openadapt_flow/runtime/post_save_screen.py`](packages/flow/openadapt_flow/runtime/post_save_screen.py)):** inspects the post-save screen (visible error regions, edit-mode exit, and typed values bound to their labels) and reopens the record in a new tab when reloading is safe.
 
+### Compare Two Versions of an Agent (`diff`)
+
+`openadapt diff` lists only the runs whose outcome or saved record changed. To see it on 32 recorded pairs of runs from four real apps, with no account or API key:
+
+```bash
+uvx --python 3.12 openadapt@latest diff --demo
+```
+
+In both sets, two agent workers were given the same list and reported every item done. In the second set they no longer shared a work lease, and four items ended up with two records.
+
+For your own agent, write each run to a folder from your tests, once with the old version and once with the new one:
+
+```python
+from openadapt.diff_receipt import write_comparison
+
+write_comparison(
+    "receipts/candidate",
+    task_id="follow-up-note",
+    receipt=safe_save.last_receipt,
+    readback={"note": note_read_from_the_app},  # what your reader saw on reopening
+)
+```
+
+```bash
+openadapt diff receipts/baseline receipts/candidate   # exits 1 on a regression
+openadapt diff init-ci                                # writes a GitHub Actions workflow
+```
+
+Without `readback`, a `wrap` receipt holds no saved values, so the report says "Saved values not compared (checks only)". The comparison runs on your computer. The workflow uses the [diff-card action](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/.github/actions/diff-card).
+
 ### Local Walkthrough (`quickstart`)
 
 To try the record, compile, reopen-check, and crash-resume loop offline without an account or API key, run the bundled local walkthrough:
@@ -177,7 +207,7 @@ The paper behind the save-point checks and the write-ahead log is [*Screenshots 
 
 | Package | Role | Source |
 |---|---|---|
-| [`openadapt`](https://pypi.org/project/openadapt/) | Unified CLI (`quickstart`, `wrap`, `connect`, `record`, `compile`, `run`, `verify`, `kernel`, `agent`, `mcpify`) | [`openadapt/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/openadapt) |
+| [`openadapt`](https://pypi.org/project/openadapt/) | Unified CLI (`quickstart`, `wrap`, `diff`, `connect`, `record`, `compile`, `run`, `verify`, `kernel`, `agent`, `mcpify`) | [`openadapt/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/openadapt) |
 | [`openadapt-kernel`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/kernel) | Optional alpha extra (`pip install 'openadapt[kernel]'`). Commit-boundary kernel: default-deny write ledger, wire/DOM commit interceptor, stepwise live-DOM healer, cross-rail oracles, Ed25519 receipts, stdio MCP | [`packages/kernel/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/kernel) |
 | [`openadapt-flow`](https://pypi.org/project/openadapt-flow/) | Demonstration compiler, certification, qualification, governed replay, auto-repair, and BYOC connector | [`packages/flow/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/flow) |
 | [`openadapt-agent`](https://pypi.org/project/openadapt-agent/) | MCP server, Agent Skills export, and A2A handoffs | [`packages/agent/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/agent) |

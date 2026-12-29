@@ -1,12 +1,17 @@
-#!/usr/bin/env python3
-"""Compare OpenAdapt run receipts and report only the runs that changed.
+"""Compare agent run receipts and report only the runs that changed.
 
-Standard library only. Nothing is sent anywhere unless ``--post-pr-comment`` is
-on, and then only to the GitHub API. This script reads receipts; it does not
+``openadapt diff`` and the ``diff-card`` GitHub Action both run this module. It
+exists twice, as ``openadapt/diff_card.py`` and
+``.github/actions/diff-card/diff_card.py``, and a test keeps the two files
+identical byte for byte. Edit one, then copy it over the other. The same goes
+for ``diff_scrub.py``, which cuts out personal data.
+
+Standard library only, and no network calls. It reads receipts; it does not
 check their signatures (``.github/actions/verify-seal`` does).
 
-How a pair is sorted, where "accepted" means the outcome is in
-``--accepted-outcomes``. ``*`` marks the ones that fail the check:
+How a pair is sorted. "Accepted" means the outcome is a pass for that kind of
+receipt (``_WRAP_STOPS``, ``_read_transfer``) or is named in the accepted
+outcomes. ``*`` marks the ones that fail the check:
 
 =============  =============  ==================================================
 Baseline       Candidate      Category
@@ -31,37 +36,59 @@ missing        not accepted   ``new_regression`` ``*``
 
 With no baseline at all, an accepted run that saved more than once is
 ``changed_effect`` and a run that isn't accepted is ``new_regression``. Both fail.
+
+An outcome that is neither accepted nor a known stop is an error, and so is a
+baseline in which no run was accepted: a wrong name in the settings would
+otherwise turn every regression into ``still_stopped``.
 """
 
 from __future__ import annotations
 
-import argparse
 import base64
 import binascii
 import json
 import os
 import re
-import sys
-import unicodedata
-import urllib.error
-import urllib.parse
-import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from openadapt.diff_scrub import (
+        LABEL_WORDS,
+        PRIVATE_KEY_NAME,
+        REDACTED,
+        WITHHELD,
+        clean_text,
+        clip,
+        refuse_or_scrub_text,
+        scrub_text,
+    )
+else:  # The GitHub Action runs these files with no package around them.
+    from diff_scrub import (
+        LABEL_WORDS,
+        PRIVATE_KEY_NAME,
+        REDACTED,
+        WITHHELD,
+        clean_text,
+        clip,
+        refuse_or_scrub_text,
+        scrub_text,
+    )
 
 CARD_SCHEMA = "openadapt.receipt-card/v1"
 CASE_SCHEMA = "openadapt.case-card/v1"
 COMMONS_URL = "https://openadapt.ai/commons/case"
-MARKER = "<!-- openadapt-diff-card -->"
+COMPARISON_SCHEMA = "openadapt.comparison/v1"
+WRAP_SCHEMA = "openadapt.wrap_receipt/v1"
+TRANSFER_SCHEMA = "openadapt.cross-app-transfer/v1"
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 PREDICATE_TYPE = "https://openadapt.ai/record/run/v1"
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_FILES = 10_000
-# GitHub refuses a comment over 65,536 characters and a summary over 1 MiB.
-MAX_COMMENT_CHARS = 60_000
+# GitHub refuses a job summary over 1 MiB.
 MAX_SUMMARY_CHARS = 240_000
 
 REGRESSION = "new_regression"
@@ -71,215 +98,24 @@ STILL_STOPPED = "still_stopped"
 UNCHANGED = "unchanged_verified"
 SURFACED = (REGRESSION, CHANGED, NEW_PASS, STILL_STOPPED)
 
-OUTPUT_NAMES = (
-    "status",
-    "total-items",
-    "unchanged-verified",
-    "changed-count",
-    "regression-count",
-    "changed-effect-count",
-    "new-pass-count",
-    "still-stopped-count",
-    "review-reduction-ratio",
-    "case-cards-path",
-    "summary-markdown-path",
+NOT_COMPARED = "Saved values not compared (checks only)"
+
+DEFAULT_ACCEPTED = "VERIFIED"
+# Outcomes OpenAdapt's own tools use for a run that must not count as a pass.
+# Anything that is in neither set is an error, never a silent stop.
+KNOWN_STOPS = frozenset(
+    "STOPPED FAILED FAIL UNKNOWN HALTED HALT BLOCKED REFUSED REFUTED UNCERTAIN"
+    " UNCHECKED ERROR DUPLICATE UNCONFIRMED_WRITE COMPLETED_UNVERIFIED"
+    " RECONCILIATION_REQUIRED BLOCKED_PRECOMMIT HALTED_BEFORE_EFFECT"
+    " REJECTED_POLICY ROLLED_BACK ROLLED_BACK_VERIFIED".split()
 )
+# A run whose record was reopened by the caller's reader, with no other check.
+READ_BACK = "READ_BACK"
+NOT_DONE = "NOT_DONE"
 
 
 class DiffCardError(Exception):
     """The inputs can't be compared. The message is safe to print."""
-
-
-# --------------------------------------------------------------------------
-# Removing personal data and secrets
-# --------------------------------------------------------------------------
-
-REDACTED = "(redacted)"
-WITHHELD = "Withheld: this text may hold personal data or a secret."
-MAX_SCRUB_CHARS = 4_000
-
-# Same characters as INVISIBLE in openadapt-web/lib/jobTextGuard.js.
-_INVISIBLE = re.compile(
-    "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200f"
-    "\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]"
-)
-_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*"
-_KEYWORD = (
-    r"\b(?:MRN|SSN|DOB|NHS number|passport|date of birth|social security"
-    r"|(?:patient|member|policy|account)(?:'s)? (?:name|id|number|no)\b)"
-)
-_TOKEN_PREFIX = (
-    r"\b(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|xapp-|hf_|npm_|pypi-"
-    r"|AIza|AKIA|ASIA|eyJ)[A-Za-z0-9_.-]{8,}"
-)
-_WEB_TLDS = (
-    "com|net|org|io|ai|co|app|dev|xyz|ru|info|me|gg|ly|link|site|online|shop|top"
-)
-_MORE_TLDS = (
-    "edu|gov|mil|uk|ca|de|fr|au|eu|cloud|tech|health|care|local|internal|example"
-)
-_CAPITALS = r"(?-i:(?: [A-Z][\w'-]*){0,3})"
-
-
-def _ascii(pattern: str, flags: int = 0) -> re.Pattern[str]:
-    # JavaScript's \b, \d and \w are ASCII only, so the ported rules are too.
-    return re.compile(pattern, re.ASCII | flags)
-
-
-# The refusals in openadapt-web: lib/jobTextGuard.js, then lib/commons/caseCard.mjs.
-# /commons/case refuses a card that matches one, so an exported card never may.
-_SITE_REFUSALS = (
-    _ascii(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
-    _ascii(r"\b\d{3}-\d{2}-\d{4}\b"),
-    _ascii(r"\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}\b"),
-    _ascii(r"\d(?:[\s().-]?\d){6,}"),
-    _ascii(
-        r"(?:[a-z][a-z0-9+.-]*://|\bwww\.|\b(?:javascript|vbscript|mailto|file):"
-        r"|\bdata:[a-z]+/)",
-        re.I,
-    ),
-    _ascii(r"[<>`]|\]\("),
-    _ascii(r"(?:^|[^\w])@\w"),
-    _ascii(_KEYWORD, re.I),
-    _ascii(r"\b(?:Mr|Mrs|Ms|Dr)\.? [A-Z]"),
-    _ascii(rf"\b{_MONTH}\.? \d{{1,2}}(?:st|nd|rd|th)?,? \d{{4}}\b", re.I),
-    _ascii(rf"\b\d{{1,2}}(?:st|nd|rd|th)? {_MONTH}\.?,? \d{{4}}\b", re.I),
-    _ascii(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
-    _ascii(r"\b(?:sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|eyJ)[A-Za-z0-9_-]{8,}"),
-    _ascii(r"[A-Za-z0-9_+/=-]{32,}"),
-    _ascii(r"\b(?:password|passcode|api key|secret|token)\s*(?:is\b|[:=])", re.I),
-    _ascii(rf"\b[a-z0-9-]+\.(?:{_WEB_TLDS})\b", re.I),
-)
-
-_LONG_TOKEN = _ascii(r"[A-Za-z0-9_+/=-]{32,}")
-
-# What gets cut out, in order. Each takes the whole value, not just the part
-# that gives it away: a path with a space in a folder name goes in one piece.
-_SCRUB = (
-    _ascii(r"-----BEGIN .*?(?:-----END[^-]*-----|$)"),
-    _ascii(r"[a-z][a-z0-9+.-]*://\S*", re.I),
-    _ascii(r"\bwww\.\S*", re.I),
-    _ascii(r"\b(?:javascript|vbscript|mailto|file):\S*|\bdata:[a-z]+/\S*", re.I),
-    _ascii(
-        rf"\b[A-Z]:[\\/](?:[^\\/,;:*?\"<>|]*[\\/])*[^\s,;]*{_CAPITALS}",
-        re.I,
-    ),
-    _ascii(rf"\\\\[\w.$-]+(?:\\[^\\,;]*)*\\[^\s,;]*{_CAPITALS}"),
-    _ascii(rf"/(?:Users|home|root)/(?:[^/,;]*/)*[^\s,;]*{_CAPITALS}", re.I),
-    _ascii(r"(?<![\w/.])(?:~|\.{1,2})?/(?:[\w.@%+-]+/)+[\w.@%+-]*"),
-    _ascii(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
-    _ascii(_TOKEN_PREFIX),
-    _ascii(r"\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.I),
-    _ascii(
-        r"\b(?:password|passcode|passwd|pwd|api[ _-]?key|secret|token)"
-        r"\s*(?:is\b|[:=])\s*\S*",
-        re.I,
-    ),
-    _ascii(r"(?<!\w)@\w[\w-]*"),
-    _ascii(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
-    _ascii(r"(?<![\w:])(?:[0-9a-f]{0,4}:){3,7}[0-9a-f]{0,4}(?![\w:])", re.I),
-    _ascii(r"\b\d{3}-\d{2}-\d{4}\b"),
-    _ascii(rf"\b{_MONTH}\.? \d{{1,2}}(?:st|nd|rd|th)?,? \d{{4}}\b", re.I),
-    _ascii(rf"\b\d{{1,2}}(?:st|nd|rd|th)? {_MONTH}\.?,? \d{{4}}\b", re.I),
-    _ascii(r"[+(]{0,2}\d(?:[\s().+-]{0,2}\d){6,}"),
-    _ascii(r"\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}\b"),
-    re.compile(
-        _KEYWORD + r"\S*(?:\s*(?:is|was|[:=#]))?"
-        r"(?:(?-i:(?:\s*[A-Z][\w.'-]*){1,3})|\s*[^\s(]*)",
-        re.I,
-    ),
-    re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Dr|Prof)\.? [A-Z][\w'-]*(?: [A-Z][\w'-]*){0,2}"),
-    _LONG_TOKEN,
-    _ascii(
-        rf"\b(?:[a-z0-9-]+\.)+(?:{_WEB_TLDS}|{_MORE_TLDS})\b(?:[:/?#]\S*)?",
-        re.I,
-    ),
-)
-
-# A value under one of these names is hidden whatever it looks like.
-_PRIVATE_KEY_NAME = re.compile(
-    r"(?:.*_)?(?:ssn|mrn|dob|birth_?date|date_of_birth|e_?mail|phone|mobile|fax"
-    r"|address|street|zip|zip_code|post_?code|postal_code|passport|password|passcode"
-    r"|secret|token|api_?key|insurance_id|member_id|patient_id|account_number"
-    r"|policy_number|surname|last_?name|first_?name|full_?name|middle_?name"
-    r"|given_?name|family_?name|maiden_?name|patient_?name|member_?name"
-    r"|customer_?name|contact_?name|client_?name|guardian_?name)"
-    r"|name|patient|e_?mail_.*|phone_.*|address_.*|street_.*"
-)
-_LABEL_WORDS = frozenset(
-    "patient member customer contact client guardian first last full middle given"
-    " family maiden name surname email phone mobile fax home work address street zip"
-    " postal code date of birth dob ssn mrn passport password passcode insurance"
-    " account policy number id".split()
-)
-
-
-def clean_text(raw: Any) -> str:
-    """One line of plain text, normalized the way the website does it."""
-    if not isinstance(raw, str):
-        return ""
-    text = unicodedata.normalize("NFKC", raw[:MAX_SCRUB_CHARS])
-    text = "".join(
-        str(unicodedata.decimal(ch)) if not ch.isascii() and ch.isdecimal() else ch
-        for ch in text
-        if not 0xD800 <= ord(ch) <= 0xDFFF
-    )
-    # Line breaks become spaces before the other control characters go, so two
-    # lines never run together.
-    text = re.sub(r"\s+", " ", text)
-    return re.sub(r"\s+", " ", _INVISIBLE.sub("", text)).strip()
-
-
-def scrub_text(raw: Any, *, keep_long_words: bool = False) -> tuple[str, bool]:
-    """Cut out contact details, record numbers, paths, links and secrets."""
-    text = clean_text(raw)
-    before = text
-    for pattern in _SCRUB:
-        if keep_long_words and pattern is _LONG_TOKEN:
-            continue
-        text = pattern.sub(REDACTED, text)
-    text = re.sub(r"\(redacted\)(?:\s*\(redacted\))+", REDACTED, text)
-    return text, text != before
-
-
-def _utf16_length(text: str) -> int:
-    return len(text) + sum(1 for ch in text if ord(ch) > 0xFFFF)
-
-
-def clip(text: str, limit: int) -> str:
-    """Shorten to ``limit`` as JavaScript counts it (UTF-16 units)."""
-    if _utf16_length(text) <= limit:
-        return text
-    # Three dots, not one ellipsis: the site's NFKC step turns one into three.
-    kept: list[str] = []
-    size = 0
-    for ch in text:
-        size += _utf16_length(ch)
-        if size > limit - 3:
-            break
-        kept.append(ch)
-    return "".join(kept).rstrip() + "..."
-
-
-def is_refused(text: str) -> bool:
-    """True when /commons/case, or one of the extra rules here, refuses this."""
-    return any(p.search(text) for p in _SITE_REFUSALS + _SCRUB)
-
-
-def refuse_or_scrub_text(raw: Any, limit: int) -> tuple[str, bool]:
-    """Text that is safe on a public card, and whether anything was removed.
-
-    What can be cut out is cut out. If the result would still be refused, the
-    whole text is replaced.
-    """
-    text, scrubbed = scrub_text(raw)
-    plain = re.sub(r"\]\(", "] (", re.sub(r"[<>`]", " ", text))
-    plain = re.sub(r"\s+", " ", plain).strip()
-    scrubbed = scrubbed or plain != text
-    clipped = clip(plain, limit)
-    if is_refused(clipped):
-        return clip(WITHHELD, limit), True
-    return clipped, scrubbed
 
 
 # --------------------------------------------------------------------------
@@ -317,9 +153,16 @@ class Receipt:
     state: Mapping[FieldPath, Any] | None = None
     # The parts of ``state`` that must not be shown, whatever their own names are.
     private: PrivatePaths = _NOTHING_PRIVATE
-    # True when ``state`` says how each write was checked, not what was saved.
-    checks_only: bool = False
+    # How each write was checked. This is not what was saved.
+    checks: Mapping[FieldPath, Any] | None = None
     saves: int | None = None
+    # For a format with its own outcome words: does this one count as a pass?
+    # None leaves it to the accepted outcomes.
+    passed: bool | None = None
+    # No check graded this run. Its record can only be compared with another's.
+    ungraded: bool = False
+    # The saved values came from the caller's own reader.
+    caller_values: bool = False
 
 
 @dataclass
@@ -376,7 +219,7 @@ def _private_part(name: str) -> int:
     """
     for at, part in enumerate(name.split("."), start=1):
         words = re.sub(r"[\W_]+", "_", _key_words(part)).strip("_")
-        if _PRIVATE_KEY_NAME.fullmatch(words):
+        if PRIVATE_KEY_NAME.fullmatch(words):
             return at
     return 0
 
@@ -532,7 +375,7 @@ def _read_grade(data: Mapping[str, Any]) -> str:
     return ""
 
 
-def _read_outcome(raw: str) -> str:
+def read_outcome(raw: str) -> str:
     # Scrub before changing case: some of the patterns are case-sensitive.
     text, _ = scrub_text(raw, keep_long_words=_is_slug(raw))
     return text.upper().replace(REDACTED.upper(), REDACTED)
@@ -556,10 +399,128 @@ def _open_envelope(envelope: Mapping[str, Any]) -> Mapping[str, Any]:
     return predicate
 
 
+# ``openadapt.wrap()`` outcomes other than "confirmed". None of them is a pass.
+_WRAP_STOPS = frozenset({"refuted", "uncertain", "blocked", "unchecked", "error"})
+
+
+def _read_wrap(data: Mapping[str, Any]) -> dict[str, Any]:
+    """A receipt from ``openadapt.wrap()``. It holds no saved values."""
+    word = _first_text(data, "outcome")
+    how = _first_text(data, "checked_how") or "unchecked"
+    passed = word == "confirmed" and how != "unchecked"
+    if word != "confirmed" and word not in _WRAP_STOPS:
+        raise ValueError(f"unknown wrap outcome {_show(word)}")
+    label = word.upper()
+    if word == "confirmed" and not passed:
+        label += " (UNCHECKED)"
+    private: set[FieldPath] = set()
+    # A pass for another record, or by a weaker check, is not the same pass.
+    seen = {"checked how": how, "identity": data.get("identity") or {}}
+    checks = dict(_flatten(seen, private)) if passed else None
+    return {
+        "outcome": label,
+        "passed": passed,
+        "checks": checks,
+        "private": frozenset(private),
+        "title": _first_text(data, "action"),
+    }
+
+
+_TRANSFER_STOP = re.compile(r"(?:blocked|failed|refused)_[a-z_]+")
+
+
+def _read_transfer(data: Mapping[str, Any]) -> dict[str, Any]:
+    """A cross-app filing receipt.
+
+    ``staged_pending_human_sign`` covers two different results: a draft that was
+    saved, reopened and matched, and a form that was filled in and never saved.
+    Only the first is a pass, and the outcome always says which one it was.
+    """
+    status, tier, readback = (
+        data.get(k) for k in ("status", "authority_tier", "readback")
+    )
+    if tier not in ("read_only", "stage_draft", "commit_final"):
+        raise ValueError(f"unknown authority_tier {_show(str(tier))}")
+    if readback not in ("not_attempted", "matched", "mismatch", "unavailable"):
+        raise ValueError(f"unknown readback {_show(str(readback))}")
+    needs = {
+        "committed_final": "commit_final",
+        "staged_pending_human_sign": "stage_draft",
+    }
+    if (
+        not isinstance(status, str)
+        or status not in (*needs, "read_only")
+        and not _TRANSFER_STOP.fullmatch(status)
+    ):
+        raise ValueError(f"unknown filing status {_show(str(status))}")
+    passed = readback == "matched" and needs.get(status) == tier
+    label = status.upper()
+    if status in needs or readback != "not_attempted":
+        label += f" ({str(readback).upper()})"
+    checks = None
+    if passed:
+        checks = {
+            (("field", name),): data.get(key)
+            for name, key in (
+                ("filing", "status"),
+                ("authority tier", "authority_tier"),
+                ("readback", "readback"),
+                ("target record", "target_primary_id_sha256"),
+                ("filed document", "artifact_sha256"),
+            )
+        }
+    return {"outcome": label, "passed": passed, "checks": checks}
+
+
+def _read_comparison(
+    document: Mapping[str, Any], *, fallback_id: str, source: str
+) -> Receipt:
+    """A file from ``openadapt.diff_receipt.write_comparison``.
+
+    It holds the producer's receipt unchanged, and what the caller added to it.
+    """
+    own_id = _read_id({"task_id": document.get("task_id")})
+    if not own_id:
+        raise ValueError("a comparison needs a task_id")
+    inner = document.get("receipt")
+    private: set[FieldPath] = set()
+    state = _read_state({"reopened_record": document.get("reopened_record")}, private)
+    if inner is not None:
+        if isinstance(inner, dict) and inner.get("schema") == COMPARISON_SCHEMA:
+            raise ValueError("a comparison can't hold another comparison")
+        run = parse_receipt(inner, fallback_id=fallback_id, source=source)
+    elif state:
+        claim = document.get("agent_claim")
+        run = Receipt(
+            item_id=own_id,
+            has_own_id=True,
+            source=source,
+            outcome=NOT_DONE if claim is False else READ_BACK,
+            passed=claim is not False,
+            ungraded=True,
+        )
+    else:
+        raise ValueError("a comparison needs a receipt or a reopened_record")
+    saves = _read_saves(document)
+    return replace(
+        run,
+        item_id=own_id,
+        has_own_id=True,
+        app=_first_text(document, "app") or run.app,
+        claim=_read_claim(document) or run.claim,
+        state=run.state if state is None else state,
+        private=run.private | private,
+        saves=run.saves if saves is None else saves,
+        caller_values=state is not None,
+    )
+
+
 def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
     """Read one receipt in any supported format. Raises ValueError if it isn't one."""
     if not isinstance(document, dict):
         raise ValueError("a receipt must be a JSON object")
+    if document.get("schema") == COMPARISON_SCHEMA:
+        return _read_comparison(document, fallback_id=fallback_id, source=source)
     data: Mapping[str, Any] = document
     program_name = ""
     signed = False
@@ -582,15 +543,12 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
         raise ValueError("no outcome or status, so this is not a run receipt")
     private: set[FieldPath] = set()
     state = _read_state(data, private)
-    checks_only = state is None and signed
-    if checks_only:
-        state = _read_run_lines(data)
     own_id = _read_id(data)
-    return Receipt(
+    run = Receipt(
         item_id=own_id or fallback_id,
         has_own_id=bool(own_id),
         source=source,
-        outcome=_read_outcome(outcome),
+        outcome=read_outcome(outcome),
         title=_first_text(data, "title", "task_title", "task") or program_name,
         app=_first_text(data, "app", "application"),
         claim=_read_claim(data),
@@ -598,9 +556,14 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
         reason=_first_text(data, "reason", "reason_code"),
         state=state,
         private=frozenset(private),
-        checks_only=checks_only,
+        checks=_read_run_lines(data) if signed else None,
         saves=_read_saves(data),
     )
+    if not signed and data.get("schema") == WRAP_SCHEMA:
+        return replace(run, **_read_wrap(data))
+    if not signed and data.get("schema_version") == TRANSFER_SCHEMA:
+        return replace(run, **_read_transfer(data))
+    return run
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -796,6 +759,14 @@ def diff_state(
     return changes
 
 
+def is_accepted(run: Receipt, accepted: frozenset[str]) -> bool:
+    return bool(run.passed) or run.outcome in accepted
+
+
+def _has_values(run: Receipt | None) -> bool:
+    return run is not None and bool(run.state)
+
+
 def is_duplicate_save(
     baseline: Receipt | None, candidate: Receipt, accepted: frozenset[str]
 ) -> bool:
@@ -806,7 +777,7 @@ def is_duplicate_save(
     """
     allowed = 1
     if baseline is not None and (
-        baseline.outcome in accepted or candidate.outcome not in accepted
+        is_accepted(baseline, accepted) or not is_accepted(candidate, accepted)
     ):
         allowed = max(baseline.saves or 1, 1)
     return candidate.saves is not None and candidate.saves > allowed
@@ -820,12 +791,14 @@ def classify_alone(
     candidate: Receipt, accepted: frozenset[str], *, item_id: str, number: int
 ) -> Item:
     """Sort a run that has nothing to be compared with."""
-    ok = candidate.outcome in accepted
+    ok = is_accepted(candidate, accepted) and not candidate.ungraded
     duplicate = is_duplicate_save(None, candidate, accepted)
     category = REGRESSION if not ok else CHANGED if duplicate else UNCHANGED
     item = Item(item_id, number, category, None, candidate, fails=not ok or duplicate)
     if duplicate:
         item.notes.append(f"Duplicate save: saved {candidate.saves} times")
+    if candidate.ungraded:
+        item.notes.append("No check graded this run and there is no baseline record")
     return item
 
 
@@ -838,7 +811,7 @@ def classify(
     number: int,
 ) -> Item:
     """Sort one pair. The table is in the module docstring."""
-    was_ok = baseline is not None and baseline.outcome in accepted
+    was_ok = baseline is not None and is_accepted(baseline, accepted)
     if candidate is None:
         category = REGRESSION if was_ok else STILL_STOPPED
         item = Item(item_id, number, category, baseline, None, fails=was_ok)
@@ -852,7 +825,9 @@ def classify(
         return item
 
     # What was saved is compared the same way whatever the two outcomes are.
-    now_ok = candidate.outcome in accepted
+    # A record nobody graded only passes against another one like it.
+    lost_check = candidate.ungraded and not baseline.ungraded
+    now_ok = is_accepted(candidate, accepted) and not lost_check
     recovered = now_ok and not was_ok
     item = Item(item_id, number, UNCHANGED, baseline, candidate)
     # A place that is private in one run is private in both.
@@ -862,9 +837,16 @@ def classify(
     # A run that recovers is expected to save fields that weren't there before,
     # and to have its writes checked differently.
     broken = any(not recovered or c.before is not ABSENT for c in item.changes)
-    if recovered and baseline.checks_only and candidate.checks_only:
-        broken = False
+    if baseline.checks is not None and candidate.checks is not None:
+        rechecked = diff_state(baseline.checks, candidate.checks, private)
+        broken = broken or bool(rechecked and not recovered)
+        item.changes += rechecked
+    elif baseline.checks is not None and now_ok and not recovered:
+        item.notes.append("How the write was checked is no longer recorded")
+        broken = True
     differs = bool(item.changes)
+    if lost_check:
+        item.notes.append("No check graded this run")
 
     if is_duplicate_save(baseline, candidate, accepted):
         was = "not recorded" if before is None else _times(before)
@@ -910,6 +892,17 @@ class Report:
     accepted: frozenset[str]
     not_read: int = 0
 
+    @property
+    def not_compared(self) -> int:
+        """Accepted runs whose saved values were not compared with anything."""
+        return sum(
+            i.candidate is not None
+            and is_accepted(i.candidate, self.accepted)
+            and not (_has_values(i.candidate) and _has_values(i.baseline))
+            for i in self.items
+            if i.baseline is not None or self.single_run
+        )
+
     def of(self, category: str) -> list[Item]:
         return [i for i in self.items if i.category == category]
 
@@ -925,14 +918,53 @@ class Report:
     def ratio(self) -> str:
         changed = len(self.surfaced)
         if not changed:
-            return f"all clear ({len(self.items)} skipped)"
+            word = "checks only" if self.not_compared else "all clear"
+            return f"{word} ({len(self.items)} skipped)"
         return f"{len(self.items) / changed:.1f}x"
 
 
+def read_words(text: str) -> frozenset[str]:
+    """Outcome names from a comma-separated setting."""
+    return frozenset(read_outcome(w) for w in text.split(",") if w.strip())
+
+
+def _refuse_unknown(
+    receipts: Iterable[Receipt],
+    label: str,
+    accepted: frozenset[str],
+    stopped: frozenset[str],
+) -> None:
+    for run in receipts:
+        if run.passed is None and run.outcome not in accepted | stopped | KNOWN_STOPS:
+            raise DiffCardError(
+                f"{label} file {_show(run.source)} has the outcome "
+                f"{_show(run.outcome)}, which is not a known pass or stop. Name it "
+                "in accepted-outcomes if it is a pass, or in stopped-outcomes"
+            )
+
+
 def compare(
-    candidate: Loaded, baseline: Loaded | None, accepted: frozenset[str]
+    candidate: Loaded,
+    baseline: Loaded | None,
+    accepted: frozenset[str],
+    stopped: frozenset[str] = frozenset(),
+    allow_empty_baseline: bool = False,
 ) -> Report:
+    """Pair the runs and sort each pair. Raises DiffCardError on bad settings."""
+    if accepted & stopped:
+        raise DiffCardError("an outcome is both accepted and stopped")
+    _refuse_unknown(candidate.receipts.values(), "candidate", accepted, stopped)
     after = candidate.receipts
+    if baseline is not None:
+        runs = baseline.receipts.values()
+        _refuse_unknown(runs, "baseline", accepted, stopped)
+        if not allow_empty_baseline and not any(is_accepted(r, accepted) for r in runs):
+            found = ", ".join(sorted({_show(r.outcome) for r in runs})[:5])
+            raise DiffCardError(
+                f"no baseline run was accepted (outcomes: {found}), so a regression "
+                "could not be seen. Check accepted-outcomes, or set "
+                "allow-empty-baseline if this is expected"
+            )
     if baseline is None:
         items = [
             classify_alone(after[k], accepted, item_id=k, number=n)
@@ -1019,11 +1051,11 @@ def _split_at_private(
 
 def _is_label(name: str) -> bool:
     """``patient name`` alone is a label, not data."""
-    return bool(name) and set(_key_words(name).split("_")) <= _LABEL_WORDS
+    return bool(name) and set(_key_words(name).split("_")) <= LABEL_WORDS
 
 
 def show_outcome(run: Receipt) -> str:
-    return clip(run.outcome, 40)
+    return clip(run.outcome, 60)
 
 
 def show_reason(run: Receipt) -> str:
@@ -1152,9 +1184,11 @@ def _case_record(item: Item, run: Receipt) -> str:
 def _case_grade(run: Receipt, accepted: frozenset[str]) -> str:
     if run.grade:
         return run.grade
-    if run.outcome in accepted:
+    if run.ungraded:
+        return "none"
+    if is_accepted(run, accepted):
         return "pass"
-    return "fail" if run.outcome in ("FAILED", "FAIL") else "none"
+    return "fail" if run.outcome in ("FAILED", "FAIL", "REFUTED") else "none"
 
 
 def build_case_card(item: Item, accepted: frozenset[str]) -> dict[str, Any] | None:
@@ -1224,16 +1258,18 @@ _LABELS = {
 _MAX_FIELDS = 6
 
 
-def _row(item: Item, single_run: bool) -> str:
-    label = _LABELS[item.category]
+def result_label(item: Item, single_run: bool) -> str:
     if single_run:
-        label = "Duplicate save" if item.category == CHANGED else "Not accepted"
-    elif item.baseline is None and item.category == CHANGED:
-        label = "New run, duplicate save"
-    elif item.baseline is None and item.category == NEW_PASS:
-        label = "New run, passes"
-    elif item.candidate is None:
-        label = "Run missing"
+        return "Duplicate save" if item.category == CHANGED else "Not accepted"
+    if item.baseline is None and item.category == CHANGED:
+        return "New run, duplicate save"
+    if item.baseline is None and item.category == NEW_PASS:
+        return "New run, passes"
+    return "Run missing" if item.candidate is None else _LABELS[item.category]
+
+
+def _row(item: Item, single_run: bool) -> str:
+    label = result_label(item, single_run)
     now = md(show_outcome(item.candidate)) if item.candidate else "no run"
     if single_run:
         outcome = now
@@ -1264,18 +1300,30 @@ def _row(item: Item, single_run: bool) -> str:
 def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
     total, surfaced = len(report.items), report.surfaced
     skipped = total - len(surfaced)
-    icon = "✅" if report.status == "pass" else "❌"
+    unseen = report.not_compared
+    icon = "❌" if report.status != "pass" else "⚠️" if unseen else "✅"
     out = [f"### {icon} {md(clip(title, 200)) or 'OpenAdapt'}", ""]
     runs = "run" if total == 1 else "runs"
     need = "needs" if len(surfaced) == 1 else "need"
+    if report.single_run:
+        gap = f"{NOT_COMPARED}: there is no baseline."
+    elif unseen == total:
+        gap = f"{NOT_COMPARED}."
+    else:
+        gap = f"{NOT_COMPARED} on {unseen} of {total} {runs}."
     if surfaced:
         rest = "with no duplicate save" if report.single_run else "and unchanged"
+        advice = "." if unseen else ", so you can skip them."
+        if unseen and not report.single_run:
+            rest = "with the same outcome"
         out.append(
             f"**{len(surfaced)} of {total} {runs} {need} a look.** "
-            f"{skipped} accepted {rest}, so you can skip them."
+            f"{skipped} accepted {rest}{advice}" + (f" {gap}" if unseen else "")
         )
-    elif report.single_run:
-        out.append(f"**All clear.** {total} {runs} read, all accepted.")
+    elif unseen:
+        verb = "read, all accepted" if report.single_run else "compared"
+        same = "" if report.single_run else ", no outcome or check changed"
+        out.append(f"**{gap}** {total} {runs} {verb}{same}.")
     else:
         out.append(f"**All clear.** {total} {runs} compared, none changed.")
     out.append("")
@@ -1287,10 +1335,11 @@ def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
             ("Duplicate saves", len(report.of(CHANGED))),
         ]
     else:
-        stats = [("Runs compared", total), ("Accepted and unchanged", skipped)]
+        label = "Accepted, same outcome" if unseen else "Accepted and unchanged"
+        stats = [("Runs compared", total), (label, skipped)]
         stats += [
             ("New regressions", len(report.of(REGRESSION))),
-            ("Changed records", len(report.of(CHANGED))),
+            ("Other record changes", len(report.of(CHANGED))),
             ("Now passing", len(report.of(NEW_PASS))),
             ("Still stopped", len(report.of(STILL_STOPPED))),
         ]
@@ -1315,11 +1364,20 @@ def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
             "Only `receipt.json` or `receipt.card.json` is read there.",
             "",
         ]
+    ours = [i.candidate or i.baseline for i in report.items]
+    supplied = sum(1 for run in ours if run is not None and run.caller_values)
+    if supplied:
+        noun = "run" if supplied == 1 else "runs"
+        out += [
+            f"The caller's own reader supplied the saved values in {supplied} {noun}.",
+            "",
+        ]
     if card_count:
         noun = "case card" if card_count == 1 else "case cards"
         out += [
             f"{card_count} {noun} ready. To ask other people to rule on a run, "
-            f"read its card first, then paste it at [{COMMONS_URL}]({COMMONS_URL}).",
+            f"read its card first, then import the file at "
+            f"[{COMMONS_URL}]({COMMONS_URL}).",
             "",
         ]
     out.append(
@@ -1348,196 +1406,18 @@ def render_error(title: str, message: str) -> str:
 
 
 # --------------------------------------------------------------------------
-# Pull request comment
+# One comparison, from paths to files
 # --------------------------------------------------------------------------
 
 
-class CommentError(Exception):
-    """The comment wasn't posted. The message is safe to print."""
+@dataclass
+class Comparison:
+    report: Report
+    cards: dict[str, Any]
+    markdown: str
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # urllib would send the token on to wherever a redirect points.
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-_MAX_PAGES = 100
-_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
-
-
-def github_api_base(env: Mapping[str, str]) -> str:
-    """``https://api.github.com``, or the runner's own ``GITHUB_API_URL``."""
-    raw = env.get("GITHUB_API_URL", "").strip() or "https://api.github.com"
-    try:
-        parts = urllib.parse.urlsplit(raw)
-        parts.port  # noqa: B018 - raises ValueError on a bad port
-    except ValueError:
-        raise CommentError("GITHUB_API_URL is not a valid address") from None
-    if (
-        parts.scheme != "https"
-        or not parts.hostname
-        or parts.username is not None
-        or parts.password is not None
-        or parts.query
-        or parts.fragment
-        or re.search(r"[\s\\]", raw)
-    ):
-        raise CommentError("GITHUB_API_URL must be a plain https address")
-    return raw.rstrip("/")
-
-
-def pull_request_number(env: Mapping[str, str]) -> int | None:
-    event_path = env.get("GITHUB_EVENT_PATH", "").strip()
-    if event_path:
-        try:
-            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            event = None
-        if isinstance(event, dict):
-            pull = event.get("pull_request")
-            issue = event.get("issue")
-            if not isinstance(pull, dict) and isinstance(issue, dict):
-                pull = issue if issue.get("pull_request") else None
-            number = pull.get("number") if isinstance(pull, dict) else None
-            if isinstance(number, int) and not isinstance(number, bool) and number > 0:
-                return number
-    match = re.fullmatch(r"refs/pull/([1-9][0-9]*)/\w+", env.get("GITHUB_REF", ""))
-    return int(match[1]) if match else None
-
-
-class GitHub:
-    def __init__(
-        self,
-        base: str,
-        token: str,
-        opener: urllib.request.OpenerDirector | None = None,
-    ) -> None:
-        self._base = base
-        self._token = token
-        self._opener = opener or urllib.request.build_opener(_NoRedirect)
-
-    def call(self, method: str, path: str, body: Any = None) -> Any:
-        request = urllib.request.Request(
-            self._base + path,
-            method=method,
-            data=None if body is None else json.dumps(body).encode("utf-8"),
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {self._token}",
-                "Content-Type": "application/json",
-                "User-Agent": "openadapt-diff-card",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        )
-        try:
-            with self._opener.open(request, timeout=20) as response:
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            hint = ""
-            if exc.code in (401, 403, 404):
-                hint = "; the job needs `pull-requests: write`"
-            raise CommentError(f"GitHub answered HTTP {exc.code}{hint}") from None
-        except (OSError, ValueError) as exc:
-            name = type(exc).__name__
-            raise CommentError(f"GitHub could not be reached ({name})") from None
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise CommentError("GitHub's answer was too large")
-        try:
-            return json.loads(raw)
-        except (ValueError, RecursionError):
-            raise CommentError("GitHub's answer was not JSON") from None
-
-
-def _find_comment(api: GitHub, repo: str, number: int) -> int | None:
-    """Our earlier comment. The marker alone is not enough: anyone can type it."""
-    own_login: str | None = None
-    asked = False
-    for page in range(1, _MAX_PAGES + 1):
-        path = f"/repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
-        comments = api.call("GET", path)
-        if not isinstance(comments, list):
-            raise CommentError("GitHub's comment list was not a list")
-        for comment in comments:
-            if not isinstance(comment, dict):
-                continue
-            body, user, found = (comment.get(k) for k in ("body", "user", "id"))
-            if not isinstance(body, str) or not body.startswith(MARKER):
-                continue
-            if not isinstance(user, dict) or not isinstance(found, int):
-                continue
-            if user.get("type") == "Bot":
-                return found
-            if not asked:
-                asked = True
-                try:
-                    me = api.call("GET", "/user")
-                    own_login = me.get("login") if isinstance(me, dict) else None
-                except CommentError:
-                    pass  # The workflow token is a bot and can't read /user.
-            if own_login and user.get("login") == own_login:
-                return found
-        if len(comments) < 100:
-            return None
-    raise CommentError("the pull request has too many comments to search")
-
-
-def post_comment(
-    markdown: str,
-    token: str,
-    env: Mapping[str, str],
-    opener: urllib.request.OpenerDirector | None = None,
-) -> str:
-    """Update our comment on this pull request, or add it. Returns which."""
-    number = pull_request_number(env)
-    if number is None:
-        raise CommentError("this run is not for a pull request")
-    repo = env.get("GITHUB_REPOSITORY", "")
-    if not re.fullmatch(r"[A-Za-z0-9-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+", repo):
-        raise CommentError("GITHUB_REPOSITORY is not set to owner/name")
-    if not token or re.search(r"\s", token):
-        raise CommentError("no usable github-token")
-    api = GitHub(github_api_base(env), token, opener)
-    body = {"body": f"{MARKER}\n{markdown}"}
-    existing = _find_comment(api, repo, number)
-    if existing is not None:
-        api.call("PATCH", f"/repos/{repo}/issues/comments/{existing}", body)
-        return "updated"
-    api.call("POST", f"/repos/{repo}/issues/{number}/comments", body)
-    return "created"
-
-
-# --------------------------------------------------------------------------
-# Command line
-# --------------------------------------------------------------------------
-
-
-def _one_line(value: Any) -> str:
-    return " ".join(str(value).split())
-
-
-def _annotate(level: str, message: str) -> None:
-    text = _one_line(message).replace("%", "%25")
-    print(f"::{level} title=OpenAdapt diff card::{text}")
-
-
-def _append(env: Mapping[str, str], variable: str, text: str) -> None:
-    path = env.get(variable, "").strip()
-    if path:
-        with Path(path).open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-
-
-def _write_outputs(env: Mapping[str, str], values: Mapping[str, Any]) -> None:
-    lines = []
-    for name in OUTPUT_NAMES:
-        # Only line breaks go: a path may hold two spaces in a row.
-        value = re.sub(r"[\r\n]", "", str(values.get(name, "")))
-        lines.append(f"{name}={value}\n")
-    _append(env, "GITHUB_OUTPUT", "".join(lines))
-
-
-def _write_file(path: Path, text: str, label: str) -> None:
+def write_file(path: Path, text: str, label: str) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
@@ -1545,174 +1425,50 @@ def _write_file(path: Path, text: str, label: str) -> None:
         raise DiffCardError(f"could not write {label}: {exc.strerror}") from None
 
 
-def _flag(value: str, name: str, choices: Sequence[str] = ("true", "false")) -> str:
-    word = value.strip().lower()
-    if word not in choices:
-        raise DiffCardError(f"{name} must be one of: {', '.join(choices)}")
-    return word
-
-
-def _output_path(value: str, name: str) -> Path:
-    if not value.strip() or re.search(r"[\r\n]", value):
-        raise DiffCardError(f"{name} must be a file path")
-    path = Path(value.strip())
-    if path.is_dir():
-        raise DiffCardError(f"{name} is a folder, not a file")
-    return path
-
-
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="diff-card",
-        description="Report only the OpenAdapt runs whose outcome or record changed.",
-        allow_abbrev=False,
-    )
-    parser.add_argument("--candidate", required=True, help="Receipt file or folder.")
-    parser.add_argument("--baseline", default="", help="Receipt file or folder.")
-    parser.add_argument("--fail-on-regression", default="true", help="true or false.")
-    parser.add_argument("--accepted-outcomes", default="VERIFIED")
-    parser.add_argument(
-        "--post-pr-comment", default="false", help="true, false or required."
-    )
-    parser.add_argument("--case-cards-output", default="openadapt-case-cards.json")
-    parser.add_argument("--summary-output", default="openadapt-diff-card.md")
-    parser.add_argument("--title", default="OpenAdapt Release Diff")
-    return parser
-
-
-def _comment(
-    mode: str,
-    markdown: str,
-    env: Mapping[str, str],
-    opener: urllib.request.OpenerDirector | None,
-) -> bool:
-    """Post if asked to. False only when posting was required and failed."""
-    if mode == "false":
-        return True
-    try:
-        done = post_comment(markdown, env.get("INPUT_GITHUB_TOKEN", ""), env, opener)
-    except CommentError as exc:
-        level = "error" if mode == "required" else "warning"
-        _annotate(level, f"Pull request comment not posted: {exc}")
-        return mode != "required"
-    print(f"Pull request comment {done}.")
-    return True
-
-
-def run(
-    argv: Sequence[str] | None = None,
+def compare_paths(
+    candidate: str,
+    baseline: str,
+    *,
+    cards_path: Path,
+    summary_path: Path,
+    title: str,
+    accepted_outcomes: str = DEFAULT_ACCEPTED,
+    stopped_outcomes: str = "",
+    allow_empty_baseline: bool = False,
     env: Mapping[str, str] | None = None,
-    opener: urllib.request.OpenerDirector | None = None,
-) -> int:
-    env = os.environ if env is None else env
-    args = _parser().parse_args(argv)
-    mode = "false"
-    summary_path: Path | None = None
-    try:
-        mode = _flag(
-            args.post_pr_comment, "post-pr-comment", ("true", "false", "required")
-        )
-        gate = _flag(args.fail_on_regression, "fail-on-regression") == "true"
-        accepted = frozenset(
-            clean_text(word).upper()
-            for word in args.accepted_outcomes.split(",")
-            if word.strip()
-        )
-        if not accepted:
-            raise DiffCardError("accepted-outcomes must name at least one outcome")
-        cards_path = _output_path(args.case_cards_output, "case-cards-output")
-        summary_file = _output_path(args.summary_output, "summary-output")
-        written = frozenset({cards_path.resolve(), summary_file.resolve()})
-        if len(written) == 1:
-            raise DiffCardError("case-cards-output and summary-output are the same")
-        inputs = {
-            Path(p.strip()).resolve()
-            for p in (args.candidate, args.baseline)
-            if p.strip()
-        }
-        if written & inputs:
-            raise DiffCardError("an output path would overwrite an input")
-        summary_path = summary_file
-        if not args.candidate.strip():
-            raise DiffCardError("candidate is empty")
-
-        # Skip our own files from an earlier run, in case they sit in the folder.
-        baseline = None
-        if args.baseline.strip():
-            baseline = load_receipts(
-                args.baseline.strip(), "baseline", env=env, skip=written
-            )
-        candidate = load_receipts(
-            args.candidate.strip(), "candidate", env=env, skip=written
-        )
-        report = compare(candidate, baseline, accepted)
-        cards = build_case_cards(report)
-        count = len(cards["cards"])
-        markdown = render_markdown(report, args.title, count)
-        _write_file(
-            cards_path,
-            json.dumps(cards, indent=2, ensure_ascii=False) + "\n",
-            "case-cards-output",
-        )
-        _write_file(summary_path, markdown, "summary-output")
-    except Exception as exc:  # noqa: BLE001 - every failure must report an error status
-        # Another exception's text could quote a receipt value, so name its type only.
-        known = isinstance(exc, DiffCardError)
-        message = str(exc) if known else f"unexpected {type(exc).__name__}"
-        markdown = render_error(args.title, message)
-        shown = ""
-        if summary_path is not None:
-            try:
-                _write_file(summary_path, markdown, "summary-output")
-                shown = str(summary_path)
-            except DiffCardError:
-                pass
-        _write_outputs(env, {"status": "error", "summary-markdown-path": shown})
-        _append(env, "GITHUB_STEP_SUMMARY", markdown)
-        _annotate("error", message)
-        _comment(mode, markdown, env, opener)
-        return 1
-
-    surfaced = len(report.surfaced)
-    _write_outputs(
-        env,
-        {
-            "status": report.status,
-            "total-items": len(report.items),
-            "unchanged-verified": len(report.items) - surfaced,
-            "changed-count": surfaced,
-            "regression-count": len(report.of(REGRESSION)),
-            "changed-effect-count": len(report.of(CHANGED)),
-            "new-pass-count": len(report.of(NEW_PASS)),
-            "still-stopped-count": len(report.of(STILL_STOPPED)),
-            "review-reduction-ratio": report.ratio,
-            "case-cards-path": cards_path,
-            "summary-markdown-path": summary_path,
-        },
-    )
-    _append(env, "GITHUB_STEP_SUMMARY", markdown)
-    print(f"{report.status}: {surfaced} of {len(report.items)} runs to review.")
-    posted = _comment(
-        mode,
-        render_markdown(report, args.title, count, MAX_COMMENT_CHARS),
-        env,
-        opener,
-    )
-    if gate and report.status != "pass":
-        _annotate(
-            "error", "Runs regressed or changed what they saved. See the summary."
-        )
-        return 1
-    return 0 if posted else 1
+) -> Comparison:
+    """Compare two files or folders, then write the report and the case cards."""
+    accepted = read_words(accepted_outcomes)
+    if not accepted:
+        raise DiffCardError("accepted-outcomes must name at least one outcome")
+    # Skip our own files from an earlier run, in case they sit in the folder.
+    written = frozenset({cards_path.resolve(), summary_path.resolve()})
+    before = None
+    if baseline:
+        before = load_receipts(baseline, "baseline", env=env, skip=written)
+    after = load_receipts(candidate, "candidate", env=env, skip=written)
+    stopped = read_words(stopped_outcomes)
+    report = compare(after, before, accepted, stopped, allow_empty_baseline)
+    cards = build_case_cards(report)
+    markdown = render_markdown(report, title, len(cards["cards"]))
+    text = json.dumps(cards, indent=2, ensure_ascii=False) + "\n"
+    write_file(cards_path, text, "the case cards")
+    write_file(summary_path, markdown, "the report")
+    return Comparison(report, cards, markdown)
 
 
-def main() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8", errors="replace")
-    raise SystemExit(run())
+def headline(report: Report) -> str:
+    """The result in one line of plain text."""
+    total = len(report.items)
+    text = f"{report.status}: {len(report.surfaced)} of {total} runs to review."
+    if report.not_compared:
+        text += f" {NOT_COMPARED} on {report.not_compared} of {total}."
+    return text
 
 
-if __name__ == "__main__":
-    main()
+def check_output_paths(cards_path: Path, summary_path: Path, *inputs: str) -> None:
+    written = {cards_path.resolve(), summary_path.resolve()}
+    if len(written) == 1:
+        raise DiffCardError("case-cards-output and summary-output are the same")
+    if written & {Path(p).resolve() for p in inputs if p}:
+        raise DiffCardError("an output path would overwrite an input")

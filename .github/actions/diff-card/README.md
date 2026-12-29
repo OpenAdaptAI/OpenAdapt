@@ -10,6 +10,8 @@ It lists a run when:
 - it passes now and didn't before;
 - it was stopped before and still is.
 
+To run the same comparison on your own computer, use [`openadapt diff`](#run-it-on-your-computer).
+
 The report goes to the job summary. It can also go in one pull request comment that is updated on each push.
 
 ## Compare a release with a baseline
@@ -30,6 +32,16 @@ With no baseline, it lists every run that isn't accepted and every accepted run 
   with:
     candidate: receipts/candidate
 ```
+
+## Run it on your computer
+
+```bash
+uvx --python 3.12 openadapt@latest diff --demo     # 32 recorded runs, no setup
+openadapt diff receipts/baseline receipts/candidate
+openadapt diff init-ci                             # writes a workflow that uses this action
+```
+
+The command and the action run the same file, `diff_card.py`.
 
 ## Comment on the pull request
 
@@ -55,7 +67,7 @@ With `fail-on-regression: "true"` the step fails when:
 - a run that is not in the baseline is not accepted;
 - a saved value was changed or removed, or a value was added to a run that did not recover;
 - there is a duplicate save, a run that wasn't accepted before and still isn't saved more often than before, or an accepted run no longer saves;
-- the candidate stopped recording values or save counts that the baseline has.
+- the candidate stopped recording values or save counts that the baseline has, or how a write was checked.
 
 Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. For signed run records, a recovered run may also have its writes checked differently. If a change is intended, update the baseline.
 
@@ -70,21 +82,51 @@ A save count above 1 is a duplicate save, unless the baseline run already saved 
 
 Save counts come from the receipt. A receipt without `save_count` or `commit_count` can't show a duplicate save.
 
-Files that can't be read always fail the step with `status=error`, whatever `fail-on-regression` says. That covers malformed JSON, an empty folder, two receipts with the same ID in one folder, and links that lead outside the folder.
+### Errors
+
+These always fail the step with `status=error`, whatever `fail-on-regression` says:
+
+- files that can't be read: malformed JSON, an empty folder, two receipts with the same ID in one folder, or links that lead outside the folder;
+- an outcome that isn't in `accepted-outcomes` and isn't a stop the action knows, such as `STOPPED`, `FAILED` or `HALTED`. Name your own stops in `stopped-outcomes`;
+- a baseline in which no run was accepted, because a regression could not show up against it. This is usually a wrong name in `accepted-outcomes`. Set `allow-empty-baseline: "true"` if you expect it.
 
 ## Receipts it reads
 
-| Format | What is compared |
-| --- | --- |
-| Run receipt JSON | Outcome, saved values (`persisted_state`, `verified_fields`, or else `reopened_record` or `observed`) and number of saves (`commit_count` or `save_count`) |
-| Signed run record (`record/run/v1` envelope) | Outcome, and how each write was checked. This format holds no saved values or save counts, so those can't be compared |
-| `openadapt.receipt-card/v1` | The same as the format it holds |
+| Format | Accepted when | What is compared |
+| --- | --- | --- |
+| Run receipt JSON | Its outcome is in `accepted-outcomes` | Outcome, saved values (`persisted_state`, `verified_fields`, or else `reopened_record` or `observed`) and number of saves (`commit_count` or `save_count`) |
+| `openadapt.wrap()` receipt | `confirmed` by a check. `refuted`, `uncertain`, `blocked` and `unchecked` are not | Outcome, how it was checked, and the record named in `pinned=`. It holds no saved values |
+| Cross-app filing (`openadapt.cross-app-transfer/v1`) | `committed_final`, or `staged_pending_human_sign` for a saved draft, when the record was reopened and `readback` is `matched` | Outcome, authority tier, readback, target record and filed document. It holds no other saved values |
+| Signed run record (`record/run/v1` envelope) | Its outcome is in `accepted-outcomes` | Outcome, and how each write was checked. It holds no saved values or save counts |
+| `openadapt.receipt-card/v1` | The same as the format it holds | The same as the format it holds |
+| `openadapt.comparison/v1`, from [`write_comparison`](#add-saved-values-to-a-receipt) | The same as the receipt it holds | The same, and the saved values and save count you supplied |
+
+A filing receipt says `staged_pending_human_sign` both for a draft that was saved and reopened and for a form that was filled in and never saved. The report adds the readback to the outcome, and only the first counts as accepted.
+
+**When saved values are missing, the report says so.** If an accepted pair has no saved values on one side or both, the report reads "Saved values not compared (checks only)" and never "All clear". The step can still pass: the outcomes and checks match, and that is all it can tell.
 
 Runs are paired by `task_id`, then `item_id`, then `workflow_id`. Without one of those, they are paired by file path inside the folder. If both inputs are single files and neither has an ID, the two are paired with each other. In folders, runs with different names are never paired: one is missing and the other is new.
 
 Folders are searched all the way down. In a run folder, one that holds `receipt.json` or `receipt.card.json`, only that receipt is read. The report says how many other JSON files were left out.
 
 **Signatures are not checked.** A receipt that was edited by hand is read as it stands. Run [`verify-seal`](../verify-seal/README.md) first if the receipts come from somewhere you don't control.
+
+### Add saved values to a receipt
+
+`write_comparison` puts a receipt, your own ID for the case and what your reader saw when it opened the record again into one file. It works with `openadapt.wrap()` or with your own test suite:
+
+```python
+from openadapt.diff_receipt import write_comparison
+
+write_comparison(
+    "receipts/candidate",
+    task_id="follow-up-note",
+    receipt=safe_save.last_receipt,
+    readback={"note": note_read_from_the_app},
+)
+```
+
+The receipt is stored unchanged. Values you pass in are marked as supplied by the caller, and the report says how many runs used them. A save count is only recorded if you pass one.
 
 ## Inputs
 
@@ -93,7 +135,9 @@ Folders are searched all the way down. In a run folder, one that holds `receipt.
 | `candidate` | Yes | | Receipt JSON file, or a folder of them. |
 | `baseline` | No | `""` | Receipt JSON file or folder to compare with. Empty means a single-run audit. |
 | `fail-on-regression` | No | `true` | `false` reports without failing. |
-| `accepted-outcomes` | No | `VERIFIED` | Comma-separated outcomes that count as a pass. |
+| `accepted-outcomes` | No | `VERIFIED` | Comma-separated outcomes that count as a pass. Wrap and cross-app filing receipts have their own rules, listed above. |
+| `stopped-outcomes` | No | `""` | Comma-separated outcomes of your own that don't count as a pass. |
+| `allow-empty-baseline` | No | `false` | `true` compares even when no baseline run was accepted. |
 | `post-pr-comment` | No | `false` | `true` posts the comment and warns if it can't. `required` fails if it can't. |
 | `github-token` | No | the job's token | Used only for the comment. |
 | `case-cards-output` | No | `openadapt-case-cards.json` | Where to write the case cards. |
@@ -111,10 +155,10 @@ Folders are searched all the way down. In a run folder, one that holds `receipt.
 | `unchanged-verified` | Accepted runs with no change. |
 | `changed-count` | Runs listed for review: the sum of the next four. |
 | `regression-count` | Newly not accepted, or missing. |
-| `changed-effect-count` | Saved record or number of saves changed, or a duplicate save. |
+| `changed-effect-count` | Saved record or number of saves changed, or a duplicate save. The report calls these "Other record changes": a run that is no longer accepted counts only as a regression. |
 | `new-pass-count` | Accepted now, not before. |
 | `still-stopped-count` | Not accepted before or now. |
-| `review-reduction-ratio` | Runs compared divided by runs to review, such as `10.0x`. `all clear (10 skipped)` when nothing changed. |
+| `review-reduction-ratio` | Runs compared divided by runs to review, such as `10.0x`. When nothing changed: `all clear (10 skipped)`, or `checks only (10 skipped)` if saved values were not compared. |
 | `case-cards-path` | The case card file. Empty on error. |
 | `summary-markdown-path` | The Markdown report. |
 
@@ -143,7 +187,7 @@ Each run that fails the check is also written to `case-cards-output` as a short 
 }
 ```
 
-The page takes one card at a time, so copy a single object out of `cards`. For the first one: `jq '.cards[0]' openadapt-case-cards.json`.
+The page imports the whole file. Choose `openadapt-case-cards.json` there, then pick the card to post.
 
 `grade` is the grade in the receipt if it has one. Otherwise it is `pass` for an accepted outcome, `fail` for `FAILED` and `none` for the rest. A missing run gets no card.
 
@@ -163,7 +207,7 @@ These rules match patterns. They can't recognize a person's name or a diagnosis 
 
 ## Network and security
 
-- The script uses only the Python standard library. Nothing is installed with pip.
+- The scripts use only the Python standard library. Nothing is installed with pip.
 - It makes no network calls unless `post-pr-comment` is on. Then it calls only the GitHub API, over HTTPS, and doesn't follow redirects.
 - With `install-mode: auto`, `actions/setup-python` may download Python. Use `skip` on a runner with no internet access.
 - Case cards are only written to disk. The action never uploads them.
