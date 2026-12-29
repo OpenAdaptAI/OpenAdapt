@@ -78,6 +78,7 @@ if __package__:
         id_is_safe,
         in_words,
         loads_strict,
+        no_constants,
         parse_receipt,
         read_outcome,
         same_value,
@@ -115,6 +116,7 @@ else:  # The GitHub Action runs these files with no package around them.
         id_is_safe,
         in_words,
         loads_strict,
+        no_constants,
         parse_receipt,
         read_outcome,
         same_value,
@@ -202,7 +204,7 @@ def _check_left_out(file: Path, name: str) -> None:
     try:
         # Decoded, because JSON can spell the same schema name in several ways.
         # Objects become lists of pairs, so that a repeated key hides nothing.
-        document = json.loads(raw, object_pairs_hook=list)
+        document = json.loads(raw, object_pairs_hook=list, parse_constant=no_constants)
     except (ValueError, RecursionError):
         # A comparison is a JSON object. Text that doesn't start like one is not.
         if not raw.lstrip(b"\xef\xbb\xbf\xff\xfe\x00 \t\r\n").startswith(b"{"):
@@ -464,9 +466,7 @@ def classify(
     elif baseline.checks is not None and now_ok and not recovered:
         item.notes.append("How the write was checked is no longer recorded")
         broken = True
-    confirmed = diff_state(
-        confirmation_fields(baseline), confirmation_fields(candidate)
-    )
+    confirmed = diff_state(*confirmation_fields(baseline, candidate))
     if confirmed:
         item.changes += confirmed
         broken = broken or not recovered

@@ -155,7 +155,8 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _no_constants(name: str) -> Any:
+def no_constants(name: str) -> Any:
+    """For ``parse_constant``: Python reads NaN and Infinity, but JSON has neither."""
     raise ValueError(f"{name} is not valid JSON")
 
 
@@ -164,7 +165,7 @@ def loads_strict(raw: bytes) -> Any:
         return json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_unique_keys,
-            parse_constant=_no_constants,
+            parse_constant=no_constants,
         )
     except json.JSONDecodeError as exc:
         raise ValueError(f"not valid JSON (line {exc.lineno})") from None
@@ -349,26 +350,39 @@ def _confirmations_by_step(
     return groups
 
 
-def confirmation_fields(run: Receipt) -> dict[FieldPath, Any]:
-    """Each part of each confirmation, to compare with the other run's."""
-    groups = _confirmations_by_step(run)
-    fields: dict[FieldPath, Any] = {}
+def confirmation_fields(
+    before: Receipt, after: Receipt
+) -> tuple[dict[FieldPath, Any], dict[FieldPath, Any]]:
+    """Each part of each confirmation in two runs, named the same way in both.
+
+    A confirmation gets one number for both runs, by its step, its system and its
+    place among that system's own. So one that is new is never shown as a change
+    to another system's.
+    """
+    old, new = _confirmations_by_step(before), _confirmations_by_step(after)
+    was: dict[FieldPath, Any] = {}
+    now: dict[FieldPath, Any] = {}
     numbers: dict[int | None, int] = {}
     # By system within a step, so that their order in the receipt changes nothing.
-    for step, system in sorted(groups, key=lambda key: key[1]):
-        for one in groups[step, system]:
-            numbers[step] = number = numbers.get(step, 0) + 1
-            label = f"confirmation {number} ({_step_words(step)})"
-            for name, key in (
-                ("state", "state"),
-                ("differing fields", "differing_count"),
-                ("strength", "strength"),
-                ("read method", "read_method"),
-                # A value and not part of the name: "email" as a name is private.
-                ("system", "system_kind"),
-            ):
-                fields[(("field", label), ("key", name))] = one.get(key)
-    return fields
+    for key in sorted({**old, **new}, key=lambda key: key[1]):
+        step = key[0]
+        sides = ((was, old.get(key, [])), (now, new.get(key, [])))
+        first = numbers.get(step, 0) + 1
+        numbers[step] = numbers.get(step, 0) + max(len(found) for _, found in sides)
+        for fields, found in sides:
+            for number, one in enumerate(found, start=first):
+                label = f"confirmation {number} ({_step_words(step)})"
+                for name, part in (
+                    # First, because a short report shows only the first few parts.
+                    # A value and not part of the name: "email" as a name is private.
+                    ("system", "system_kind"),
+                    ("state", "state"),
+                    ("differing fields", "differing_count"),
+                    ("strength", "strength"),
+                    ("read method", "read_method"),
+                ):
+                    fields[(("field", label), ("key", name))] = one.get(part)
+    return was, now
 
 
 def confirmation_problems(before: Receipt, after: Receipt) -> list[str]:

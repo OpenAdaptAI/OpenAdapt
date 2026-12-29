@@ -1200,6 +1200,59 @@ def test_a_comparison_beside_a_receipt_fails_the_step(
     assert "in a run folder" in result.printed
 
 
+@pytest.mark.parametrize("key", ["outcome", "schema"])
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("place", ["", "evidence"])
+def test_a_non_json_number_beside_a_receipt_fails_the_step(
+    tmp_path: Path, go: Any, key: str, value: str, place: str
+) -> None:
+    good, bad = tmp_path / "b", tmp_path / "c"
+    for folder in (good, bad / place):
+        folder.mkdir(parents=True)
+    for folder in (good, bad):
+        receipt = json.dumps(_run(persisted_state={"a": 1}))
+        (folder / "receipt.json").write_text(receipt)
+    assert go(bad, good).out["status"] == "pass"
+    (bad / place / "other.json").write_text(f'{{"{key}": {value}}}')
+    result = go(bad, good)
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "is not valid JSON" in result.printed
+    assert "All clear" not in result.printed + result.summary
+
+
+def test_a_new_confirmation_on_the_same_step_is_shown_alone(
+    tmp_path: Path, go: Any
+) -> None:
+    def record(outcome: str, *found: tuple[str, str]) -> dict[str, Any]:
+        good = _vector("confirmation-recorded-as-intended")
+        statement = json.loads(base64.b64decode(good["payload"]))
+        statement["predicate"]["outcome"] = outcome
+        (one,) = statement["predicate"]["confirmations"]
+        statement["predicate"]["confirmations"] = [
+            {
+                **one,
+                "for_step": 4,
+                "system_kind": system,
+                "state": state,
+                "strength": reader._CONFIRMATIONS[state],
+            }
+            for system, state in found
+        ]
+        return _envelope(statement)
+
+    kept, added = ("email", "recorded_as_intended"), ("bank", "sent")
+    passing = _run("same")
+    old = _write(tmp_path / "b", record("STOPPED", kept), passing)
+    new = _write(tmp_path / "c", record("VERIFIED", kept, added), passing)
+    result = go(new, old)
+    assert (result.code, result.out["status"]) == (0, "pass")
+    shown = result.report.replace("\\", "")
+    assert "bank" in shown and "confirmation 1 (step 4)" in shown
+    for unchanged in ("email", "recorded_as_intended", "strength: read_back"):
+        assert unchanged not in shown
+    assert "confirmation 2" not in shown
+
+
 def test_a_blocked_wrap_call_shows_no_value_in_the_step(
     tmp_path: Path, go: Any
 ) -> None:

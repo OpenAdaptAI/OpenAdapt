@@ -797,6 +797,30 @@ def test_the_report_says_how_an_email_confirmation_got_worse(
     assert "(redacted)" not in run.output and "email" not in run.output
 
 
+@pytest.mark.parametrize("flip", [False, True])
+@pytest.mark.parametrize("new", ["bank", "phone"])  # Sorted before and after email.
+def test_a_new_confirmation_is_not_shown_as_a_change_to_another(
+    tmp_path: Path, diff: Any, new: str, flip: bool
+) -> None:
+    kept, added = (4, INTENDED, "email"), (4, "sent", new)
+    found = [added, kept] if flip else [kept, added]
+    for side, receipt in (
+        ("b", _steps("STOPPED", kept)),
+        ("c", _steps("VERIFIED", *found)),
+    ):
+        write_comparison(tmp_path / side, task_id="t", receipt=receipt)
+        write_comparison(tmp_path / side, task_id="same", receipt=_confirmed(GOOD))
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 0, run.text
+    number = 1 if new < "email" else 2
+    label = f"confirmation {number} (step 4)"
+    assert f"{label} system: not present -> {new}" in run.output
+    assert f"{label} state: not present -> sent" in run.output
+    assert f"confirmation {3 - number} (step 4)" not in run.text
+    for unchanged in ("email", INTENDED, "strength: read_back", "(redacted)"):
+        assert unchanged not in run.text.replace("\\", "")
+
+
 def test_the_shared_confirmation_vectors_as_plain_files(
     tmp_path: Path, diff: Any
 ) -> None:
@@ -885,7 +909,12 @@ def test_write_comparison_refuses_a_folder_that_would_not_be_read(
     assert run.code == 2 and "would not be read" in run.output
 
 
-@pytest.mark.parametrize("how", ["escaped", "large", "repeated key", "cut short"])
+CONSTANTS = ("NaN", "Infinity", "-Infinity")
+
+
+@pytest.mark.parametrize(
+    "how", ["escaped", "large", "repeated key", "cut short", *CONSTANTS]
+)
 def test_no_comparison_hides_beside_a_receipt(
     tmp_path: Path, diff: Any, how: str
 ) -> None:
@@ -901,6 +930,8 @@ def test_no_comparison_hides_beside_a_receipt(
             text += " " * dc.MAX_FILE_BYTES
         elif how == "repeated key":
             text = text.replace(name, f'{name}, "schema": "other"')
+        elif how in CONSTANTS:
+            text = text.replace(name, how)
         else:
             text = text[:-20]
         path.write_text(text, encoding="utf-8")
@@ -911,6 +942,22 @@ def test_no_comparison_hides_beside_a_receipt(
     run = diff(tmp_path / "b", tmp_path / "c")
     assert run.code == 2, run.text
     assert "in a run folder" in run.output and "All clear" not in run.text
+
+
+@pytest.mark.parametrize("key", ["outcome", "schema"])
+@pytest.mark.parametrize("value", CONSTANTS)
+def test_a_file_beside_a_receipt_may_not_hold_a_non_json_number(
+    tmp_path: Path, diff: Any, key: str, value: str
+) -> None:
+    receipt = {"task_id": "t", "outcome": "VERIFIED", "persisted_state": {"a": 1}}
+    for side in ("b", "c"):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "receipt.json").write_text(json.dumps(receipt))
+    assert diff(tmp_path / "b", tmp_path / "c").code == 0
+    (tmp_path / "c" / "other.json").write_text(f'{{"{key}": {value}}}')
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 2, run.text
+    assert "is not valid JSON" in run.output and "All clear" not in run.text
 
 
 def test_write_comparison_never_writes_a_file_too_large_to_read(
