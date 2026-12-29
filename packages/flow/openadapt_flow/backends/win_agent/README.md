@@ -32,6 +32,12 @@ reports uncertain delivery because input may already be partial. When the
 foreground cannot be read, the agent refuses before typing. Update the guest
 agent to get these checks.
 
+Key presses bind to the app last clicked, dragged in or acted on through UI
+Automation. If another process is in front, the agent sends no key and answers
+`input_focus_not_target`. A dialog of the same process is allowed. Alt+Tab,
+Alt+Esc and Windows-key chords are always sent, and clear the binding until the
+next click, drag or action.
+
 ## Security (TLS in transit + loopback default + bearer token)
 
 `/screenshot` returns a PNG of the live patient chart and the input routes drive

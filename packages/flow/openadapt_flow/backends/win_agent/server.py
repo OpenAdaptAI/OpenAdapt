@@ -409,6 +409,42 @@ def _guarded_key_chord(gui: Any, keys: list[str], guard: Any) -> None:
 #: front after it. None until a click is delivered.
 _INPUT_TARGET: dict[str, Optional[tuple[int, int]]] = {"window": None}
 
+#: The process that owns the window last clicked, dragged in or acted on:
+#: unguarded key presses must go to that app. None until one is known.
+_KEY_TARGET: dict[str, Optional[int]] = {"process": None}
+
+
+def _switches_window(keys: list[str]) -> bool:
+    """Whether Windows itself takes this chord, to change the window in front."""
+    held = set(keys)
+    return bool(held & {"win", "winleft", "winright"}) or (
+        "alt" in held and bool(held & {"tab", "esc", "escape"})
+    )
+
+
+def _require_key_target() -> None:
+    """Refuse a key press when another app is in front of the last target (#2809).
+
+    Only the process is compared: Enter often belongs to a dialog that the
+    same app has just opened, and that dialog is a different window.
+    """
+    target = _KEY_TARGET["process"]
+    if target is None:
+        return
+    foreground = _foreground_process_id()
+    if foreground is None:
+        raise AgentRequestError(
+            503,
+            "input_focus_unavailable",
+            "cannot bind keyboard input to a foreground window",
+        )
+    if foreground != target:
+        raise AgentRequestError(
+            409,
+            "input_focus_not_target",
+            "the foreground app is not the one last acted on; no key was sent",
+        )
+
 
 def _perform_input(
     payload: dict[str, Any],
@@ -468,6 +504,7 @@ def _perform_input(
             pyautogui.click(x, y, button=button)
         # The window this click focused is where the next typing belongs.
         _INPUT_TARGET["window"] = _foreground_window_identity()
+        _KEY_TARGET["process"] = _foreground_process_id()
         return _delivery_receipt(
             "physical_double_click"
             if double
@@ -494,6 +531,7 @@ def _perform_input(
         finally:
             if down_sent:
                 pyautogui.mouseUp(button="left")
+        _KEY_TARGET["process"] = _foreground_process_id()
         return _delivery_receipt("physical_drag", native=False)
 
     if action == "type_text":
@@ -583,12 +621,17 @@ def _perform_input(
         import pyautogui  # noqa: PLC0415 - Windows-only, lazy by design
 
         pyautogui.FAILSAFE = False
+        switches_window = _switches_window(keys)
+        if not callable(keyboard_guard) and not switches_window:
+            _require_key_target()
         if callable(keyboard_guard):
             _guarded_key_chord(pyautogui, keys, keyboard_guard)
         elif len(keys) == 1:
             pyautogui.press(keys[0])
         else:
             pyautogui.hotkey(*keys)
+        if switches_window:
+            _KEY_TARGET["process"] = None  # The next app is not known yet.
         return _delivery_receipt("physical_press", native=False)
 
     if set(data) != {"action", "horizontal_notches", "vertical_notches"}:
@@ -2230,7 +2273,10 @@ def _perform_uia_initialized(
     role = candidate.get("role")
     user32 = _user32_factory() if os.name == "nt" else None
     if user32 is not None:
-        _window_guard(user32, _window_handle(control), tuple(candidate["point"]))
+        hwnd = _window_handle(control)
+        _window_guard(user32, hwnd, tuple(candidate["point"]))
+        # Read before acting: the action may close the window.
+        target_process = user32.pid_of(user32.ancestor(hwnd, _GA_ROOT) or hwnd) or None
     try:
         if role in {"button", "link", "menuitem"}:
             hwnd = _control_value(control, "NativeWindowHandle", 0)
@@ -2268,6 +2314,8 @@ def _perform_uia_initialized(
         raise AgentRequestError(
             409, "native_action_failed", "native UIA action failed"
         ) from exc
+    if user32 is not None:
+        _KEY_TARGET["process"] = target_process
     return {
         "status": "ok",
         "candidate_count": 1,

@@ -90,7 +90,7 @@ def windows_agent(monkeypatch):
 
     from openadapt_flow.backends.win_agent import server
 
-    state = SimpleNamespace(foreground=(101, 202), typed="", clicks=0)
+    state = SimpleNamespace(foreground=(101, 202), typed="", clicks=0, pressed=[])
     fake = types.ModuleType("pyautogui")
 
     def click(*_args, **_kwargs):
@@ -101,10 +101,14 @@ def windows_agent(monkeypatch):
 
     fake.click = click
     fake.write = write
+    fake.press = lambda key: state.pressed.append([key])
+    fake.hotkey = lambda *keys: state.pressed.append(list(keys))
+    fake.moveTo = fake.mouseDown = fake.mouseUp = lambda *_args, **_kwargs: None
     monkeypatch.setitem(sys.modules, "pyautogui", fake)
     monkeypatch.setattr(server, "_foreground_window_identity", lambda: state.foreground)
     monkeypatch.setattr(server.time, "sleep", lambda _delay: None)
     monkeypatch.setitem(server._INPUT_TARGET, "window", None)
+    monkeypatch.setitem(server._KEY_TARGET, "process", None)
     return state
 
 
@@ -133,6 +137,66 @@ def test_windows_typing_goes_to_the_window_the_click_focused(windows_agent):
     _perform_input({"action": "type_text", "text": "Jones", "interval_s": 0})
 
     assert windows_agent.typed == "Jones"
+
+
+_CLICK = {"action": "click", "x": 10, "y": 20}
+_DRAG = {"action": "drag", "x": 1, "y": 2, "end_x": 3, "end_y": 4}
+
+
+@pytest.mark.parametrize("pointer", [_CLICK, _DRAG], ids=["click", "drag"])
+@pytest.mark.parametrize("keys", [["enter"], ["ctrl", "s"], ["alt", "f4"]])
+def test_windows_keys_never_go_to_another_app(windows_agent, pointer, keys):
+    from openadapt_flow.backends.win_agent.server import (
+        AgentRequestError,
+        _perform_input,
+    )
+
+    _perform_input(pointer)
+    windows_agent.foreground = (303, 404)  # another app took the front
+
+    with pytest.raises(AgentRequestError) as error:
+        _perform_input({"action": "press", "keys": keys})
+
+    assert error.value.code == "input_focus_not_target"
+    assert windows_agent.pressed == []
+
+
+def test_windows_keys_are_refused_when_the_foreground_is_unknown(windows_agent):
+    from openadapt_flow.backends.win_agent.server import (
+        AgentRequestError,
+        _perform_input,
+    )
+
+    _perform_input(_CLICK)
+    windows_agent.foreground = None
+
+    with pytest.raises(AgentRequestError) as error:
+        _perform_input({"action": "press", "keys": ["enter"]})
+
+    assert error.value.code == "input_focus_unavailable"
+    assert windows_agent.pressed == []
+
+
+def test_windows_keys_reach_a_dialog_the_same_app_opened(windows_agent):
+    from openadapt_flow.backends.win_agent.server import _perform_input
+
+    _perform_input(_CLICK)
+    windows_agent.foreground = (105, 202)  # a new window, the same process
+    _perform_input({"action": "press", "keys": ["enter"]})
+
+    assert windows_agent.pressed == [["enter"]]
+
+
+@pytest.mark.parametrize("switch", [["alt", "tab"], ["win", "r"]])
+def test_windows_keys_follow_a_chord_that_switches_apps(windows_agent, switch):
+    from openadapt_flow.backends.win_agent.server import _perform_input
+
+    _perform_input(_CLICK)
+    _perform_input({"action": "press", "keys": switch})
+    windows_agent.foreground = (303, 404)  # the app the chord brought up
+    _perform_input({"action": "press", "keys": ["enter"]})
+
+    assert windows_agent.pressed == [switch, ["enter"]]
 
 
 def test_the_focus_probe_refuses_with_the_real_remote_display_backend():

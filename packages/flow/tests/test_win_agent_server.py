@@ -1294,6 +1294,9 @@ class _FakeUser32:
     def window_from_point(self, x, y):
         return self.under
 
+    def pid_of(self, hwnd):
+        return 202
+
     def class_name(self, hwnd):
         return self.classes.get(hwnd, "")
 
@@ -1330,6 +1333,29 @@ def test_a_push_button_is_clicked_by_a_posted_bm_click(monkeypatch) -> None:
     assert result["receipt"]["operation"] == "win32_bm_click"
     assert user32.posted == [(0x1234, 0x00F5)]
     assert button.invocations == 0
+
+
+def test_a_key_after_a_native_click_stays_in_the_clicked_app(
+    monkeypatch, physical_keyboard
+) -> None:
+    import openadapt_flow.backends.win_agent.server as agent_server
+
+    # An earlier physical click was in another app.
+    monkeypatch.setitem(agent_server._KEY_TARGET, "process", 404)
+    pressed: list[str] = []
+    sys.modules["pyautogui"].press = pressed.append
+    user32, button = _FakeUser32(), _save_button()
+    _on_windows(monkeypatch, user32, button)
+    _act_click(_fingerprint())
+
+    _perform_input({"action": "press", "keys": ["enter"]})
+    assert pressed == ["enter"]
+
+    physical_keyboard.foreground = (303, 404)
+    with pytest.raises(AgentRequestError) as caught:
+        _perform_input({"action": "press", "keys": ["enter"]})
+    assert caught.value.code == "input_focus_not_target"
+    assert pressed == ["enter"]
 
 
 def test_a_window_that_is_not_a_push_button_is_invoked_instead(monkeypatch) -> None:
