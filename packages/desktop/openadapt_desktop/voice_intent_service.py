@@ -539,11 +539,45 @@ class VoiceIntentService:
             raise
         self._changed(proposal_id)
 
-    def only_reads(self, proposal_id: str) -> bool:
-        """Whether a waiting proposal's workflow saves nothing at all."""
+    def start_refusal(
+        self, params: Mapping[str, Any], workflow_id: str, values: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Claim ``params["proposal_id"]`` for a run, or say why it can't start.
 
+        The last check before the item exists: once this returns None the
+        proposal is gone, so nothing can start it a second time. The run starts
+        only if the proposal is still exactly what the person reviewed.
+        """
+
+        refuse = self._dispatcher._pre_action_refusal
+        try:
+            self.claim(
+                str(params["proposal_id"]),
+                workflow_id=workflow_id,
+                values=values,
+                open_record=params.get("open_record"),
+            )
+        except RecordNotConfirmed as exc:
+            return {**refuse(str(exc)), "proposal_open": True}
+        except IntentRefused as exc:
+            return refuse(str(exc))
+        except Exception as exc:
+            # The message could hold a value. Log only what kind it was.
+            logger.warning("A proposal couldn't be checked: {kind}", kind=type(exc).__name__)
+            return refuse("OpenAdapt couldn't check this proposal again, so it didn't start it.")
+        return None
+
+    def only_reads(self, proposal_id: Any) -> bool:
+        """Whether a waiting proposal's workflow saves nothing at all.
+
+        Reading the same thing again is safe, and a workflow with no inputs is
+        the same item every time. A run without a proposal is never exempt.
+        """
+
+        if proposal_id is None:
+            return False
         with self._lock:
-            item = self._proposals.get(proposal_id)
+            item = self._proposals.get(str(proposal_id))
             return item is not None and item["saves"] is False
 
     @staticmethod

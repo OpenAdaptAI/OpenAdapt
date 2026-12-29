@@ -14,7 +14,8 @@ import hashlib
 import json
 import os
 import shutil
-from collections.abc import Callable, Mapping
+import uuid
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,67 @@ def _badge(step: Any, workflow: Any) -> str | None:
     if step.identity_armed or (step.anchor is not None and step.anchor.structured_identity):
         return "record_check"
     return "check"
+
+
+def candidate_record_path(data_dir: Path, bundle_id: str) -> Path:
+    """Where the step editor records which version a candidate came from."""
+
+    return data_dir / "workflow_candidates" / f"{bundle_id}.json"
+
+
+def reserve_bundle_version(
+    dispatcher: Any, workflow_id: str
+) -> tuple[str, int, Path, dict[str, Any]]:
+    """Create an empty folder for a new version that nothing else uses.
+
+    ``mkdir`` without ``exist_ok`` is the reservation: once it succeeds, the
+    folder, its key and its records belong to the caller, who may remove them
+    if the save fails. An id that anything already uses is skipped, so a caller
+    can never remove an earlier version's files. When the protected store can't
+    say whether an id has a key, nothing is reserved and the save stops.
+    """
+
+    from openadapt_desktop.bundle_keys import bundle_key_exists
+    from openadapt_desktop.check_setup import setup_files
+
+    db = dispatcher.services.db
+    data_dir = dispatcher.config.data_dir
+    source = db.get_bundle(workflow_id)
+    if source is None:
+        raise ValueError(f"Unknown workflow {workflow_id}")
+    version = int(source.get("version") or 1) + 1
+    bundles = ensure_private_dir(data_dir / "bundles")
+    for _attempt in range(20):
+        new_id = f"{workflow_id}-v{version}-{uuid.uuid4().hex[:6]}"
+        if (
+            db.get_bundle(new_id) is not None
+            or os.path.lexists(candidate_record_path(data_dir, new_id))
+            or any(os.path.lexists(p) for p in setup_files(data_dir, new_id))
+            or bundle_key_exists(new_id)
+        ):
+            continue
+        destination = bundles / new_id
+        try:
+            os.makedirs(destination, mode=0o700, exist_ok=False)
+        except FileExistsError:
+            continue
+        return new_id, version, destination, source
+    raise ValueError("Desktop couldn't find a free name for the new version. Try again.")
+
+
+def discard_version(
+    created_dir: Path | None, created_key: str | None, carried: Iterable[Path] = ()
+) -> None:
+    """Remove what a failed save created itself, and nothing else."""
+
+    from openadapt_desktop.bundle_keys import delete_bundle_key
+    from openadapt_desktop.check_setup import drop_carried
+
+    if created_dir is not None:
+        shutil.rmtree(created_dir, ignore_errors=True)
+    if created_key is not None:
+        delete_bundle_key(created_key)
+    drop_carried(carried)
 
 
 class WorkflowPatchService:
@@ -354,9 +416,9 @@ class WorkflowPatchService:
         dispatcher = self._dispatcher
         # A folder nothing else uses. From here on this attempt owns it, and it
         # removes only what it created itself.
-        candidate_id, version, destination, row = dispatcher._reserve_bundle_version(workflow_id)
+        candidate_id, version, destination, row = reserve_bundle_version(dispatcher, workflow_id)
         encrypted = (source / "workflow.json.enc").is_file()
-        record = dispatcher._candidate_record_path(candidate_id)
+        record = candidate_record_path(dispatcher.config.data_dir, candidate_id)
         created_key = created_record = False
         try:
             copy_bundle_version(source, destination, reserved=True)
