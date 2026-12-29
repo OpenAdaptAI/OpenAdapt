@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import time
 import urllib.error
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from openadapt_desktop.private_fs import ensure_private_dir, make_private_file
+from openadapt_desktop.private_fs import PRIVATE_FILE_MODE, ensure_private_dir, make_private_file
 from openadapt_desktop.triage_service import (
     TriageService,
     _restore_scrubbed_values,
@@ -155,9 +156,42 @@ SYNTHETIC_TICKETS: tuple[dict[str, str], ...] = (
 
 
 def _write_private_text(path: Path, content: str) -> None:
+    """Atomically write ``content`` to ``path`` with 0600 permissions, refusing symlinks."""
     ensure_private_dir(path.parent)
-    path.write_text(content, encoding="utf-8")
-    make_private_file(path)
+    if path.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {path}")
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:12]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, PRIVATE_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        make_private_file(tmp_path)
+        os.replace(tmp_path, path)
+        make_private_file(path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_private_text_nofollow(path: Path, *, root: Path) -> str | None:
+    """Read UTF-8 text from ``path`` under ``root`` without following symlinks."""
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked file inside client workspace: {path}")
+    root_resolved = root.resolve()
+    resolved = path.resolve()
+    if root_resolved not in resolved.parents:
+        raise OSError(f"Path {path} escapes client workspace {root_resolved}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(resolved), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        return handle.read()
 
 
 def validate_client_id(client_id: str) -> str:
@@ -374,6 +408,10 @@ class TicketWorkbenchService:
                 if (entry / "kb").is_dir()
                 else 0
             )
+            try:
+                self._prune_decision_book(entry)
+            except OSError:
+                continue
             mem = self._load_memory(entry)
             clients.append(
                 {
@@ -484,10 +522,78 @@ class TicketWorkbenchService:
     def _save_memory(self, cdir: Path, memory: Mapping[str, Any]) -> None:
         _write_private_text(cdir / "edit_memory.json", json.dumps(dict(memory), indent=2) + "\n")
 
+    def _workspace_retention_days(self, cdir: Path) -> int:
+        meta_path = cdir / "workspace.json"
+        try:
+            raw = _read_private_text_nofollow(meta_path, root=cdir)
+            if raw is None:
+                return 30
+            meta = json.loads(raw)
+            if isinstance(meta, dict) and not isinstance(meta.get("retention_days"), bool):
+                val = int(meta.get("retention_days", 30))
+                return max(1, min(val, 3650))
+        except (OSError, ValueError, TypeError):
+            pass
+        return 30
+
+    def _prune_decision_book(
+        self, cdir: Path, *, now: float | None = None
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Purge expired or corrupt Decision Book records independently of consent."""
+        book_path = cdir / "decision_book.jsonl"
+        now_ts = time.time() if now is None else float(now)
+        raw = _read_private_text_nofollow(book_path, root=cdir)
+        if raw is None:
+            return [], 0
+        kept_lines: list[str] = []
+        kept_records: list[dict[str, Any]] = []
+        pruned = 0
+        for raw_line in raw.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+                if not isinstance(parsed, dict):
+                    pruned += 1
+                    continue
+                if float(parsed.get("expires_at", 0.0)) > now_ts:
+                    kept_lines.append(line)
+                    kept_records.append(parsed)
+                else:
+                    pruned += 1
+            except (ValueError, TypeError):
+                pruned += 1
+        if pruned > 0:
+            if kept_lines:
+                _write_private_text(book_path, "\n".join(kept_lines) + "\n")
+            else:
+                book_path.unlink(missing_ok=True)
+            memory = self._load_memory(cdir)
+            memory.setdefault("stats", {})["decision_examples_retained"] = len(kept_records)
+            self._save_memory(cdir, memory)
+        return kept_records, pruned
+
+    def list_decision_examples(self, *, client_id: str, now: float | None = None) -> dict[str, Any]:
+        """Return active, non-expired Decision Book records for ``client_id``."""
+        try:
+            slug = validate_client_id(client_id)
+            cdir = self._client_dir(slug)
+            records, pruned = self._prune_decision_book(cdir, now=now)
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "client_id": slug,
+            "examples": records,
+            "pruned_expired": pruned,
+        }
+
     def get_edit_memory(self, *, client_id: str) -> dict[str, Any]:
         try:
             cdir = self._client_dir(client_id)
-        except ValueError as exc:
+            self._prune_decision_book(cdir)
+        except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": True, **self._load_memory(cdir)}
 
@@ -762,26 +868,47 @@ class TicketWorkbenchService:
         baseline_minutes_saved: float = 6.5,
         measured_handling_seconds: float | None = None,
         retain_decision_examples: bool = False,
-        retention_days: int = 30,
+        retention_days: int | None = None,
         blind_entry: bool = False,
         input_text: str | None = None,
         provider_revision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record human approval/rejection and persist learned client-scoped rules.
 
-        When ``retain_decision_examples=True`` (explicit opt-in; off by default),
-        also writes a client-isolated Decision Book record containing the draft,
-        final human answer, optional blind-entry flag, and provider revision so
-        future candidate evaluations can replay real reviewed cases without
-        discarding the edits.
+        When ``retain_decision_examples=True`` (explicit literal boolean opt-in;
+        off by default), also writes a client-isolated Decision Book record
+        containing the draft, final human answer, optional blind-entry flag, and
+        provider revision capped by the client workspace's retention policy.
+        Expired Decision Book entries are always purged on every call.
         """
+        if not isinstance(retain_decision_examples, bool):
+            return {
+                "ok": False,
+                "error": "retain_decision_examples must be a boolean.",
+            }
+        if not isinstance(blind_entry, bool):
+            return {"ok": False, "error": "blind_entry must be a boolean."}
+        if retention_days is not None and (
+            isinstance(retention_days, bool)
+            or not isinstance(retention_days, int)
+            or retention_days < 1
+        ):
+            return {
+                "ok": False,
+                "error": "retention_days must be a positive integer.",
+            }
         try:
             slug = validate_client_id(client_id)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         cdir = self._ensure_client(slug)
+        try:
+            active_records, _ = self._prune_decision_book(cdir)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
         memory = self._load_memory(cdir)
         stats = memory.setdefault("stats", {})
+        stats["decision_examples_retained"] = len(active_records)
 
         dec = str(decision or "").strip().lower()
         if dec not in ("approved", "rejected"):
@@ -831,9 +958,11 @@ class TicketWorkbenchService:
             memory["learned_rules"] = rules[-50:]
 
         decision_example_id: str | None = None
-        if retain_decision_examples:
+        if retain_decision_examples is True:
             now = time.time()
-            ttl_days = max(1, int(retention_days))
+            workspace_cap = self._workspace_retention_days(cdir)
+            requested_days = workspace_cap if retention_days is None else retention_days
+            ttl_days = min(requested_days, workspace_cap)
             decision_example_id = f"case-{uuid.uuid4().hex[:12]}"
             record = {
                 "schema_version": "openadapt.decision-example/v1",
@@ -842,7 +971,7 @@ class TicketWorkbenchService:
                 "draft_id": str(draft_id),
                 "decision": dec,
                 "edited": edited,
-                "blind_entry": bool(blind_entry),
+                "blind_entry": blind_entry,
                 "input_digest": (
                     hashlib.sha256(input_text.encode("utf-8")).hexdigest()
                     if input_text is not None
@@ -857,20 +986,12 @@ class TicketWorkbenchService:
                 "expires_at": now + ttl_days * 86400.0,
             }
             book_path = cdir / "decision_book.jsonl"
-            existing_lines: list[str] = []
-            if book_path.is_file():
-                for raw_line in book_path.read_text(encoding="utf-8").splitlines():
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        parsed_rec = json.loads(raw_line)
-                        if float(parsed_rec.get("expires_at", 0.0)) > now:
-                            existing_lines.append(raw_line)
-                    except (ValueError, TypeError):
-                        continue
+            existing_lines = [json.dumps(rec, sort_keys=True) for rec in active_records]
             existing_lines.append(json.dumps(record, sort_keys=True))
-            _write_private_text(book_path, "\n".join(existing_lines) + "\n")
+            try:
+                _write_private_text(book_path, "\n".join(existing_lines) + "\n")
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
             stats["decision_examples_retained"] = len(existing_lines)
 
         self._save_memory(cdir, memory)
@@ -942,6 +1063,23 @@ def ticket_workbench_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[s
         )
 
     def approve_ticket_draft(**params: Any) -> dict[str, Any]:
+        raw_retain = params.get("retain_decision_examples", False)
+        if not isinstance(raw_retain, bool):
+            return {
+                "ok": False,
+                "error": "retain_decision_examples must be a boolean.",
+            }
+        raw_blind = params.get("blind_entry", False)
+        if not isinstance(raw_blind, bool):
+            return {"ok": False, "error": "blind_entry must be a boolean."}
+        raw_retention_days = params.get("retention_days")
+        if raw_retention_days is not None and (
+            isinstance(raw_retention_days, bool) or not isinstance(raw_retention_days, int)
+        ):
+            return {
+                "ok": False,
+                "error": "retention_days must be a positive integer.",
+            }
         return _svc().record_approval_and_learn(
             client_id=str(params.get("client_id") or ""),
             draft_id=str(params.get("draft_id") or ""),
@@ -954,9 +1092,9 @@ def ticket_workbench_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[s
                 if params.get("measured_handling_seconds") is not None
                 else None
             ),
-            retain_decision_examples=bool(params.get("retain_decision_examples", False)),
-            retention_days=int(params.get("retention_days") or 30),
-            blind_entry=bool(params.get("blind_entry", False)),
+            retain_decision_examples=raw_retain,
+            retention_days=raw_retention_days,
+            blind_entry=raw_blind,
             input_text=(
                 str(params["input_text"]) if params.get("input_text") is not None else None
             ),

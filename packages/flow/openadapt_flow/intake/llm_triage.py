@@ -208,6 +208,7 @@ class TriageResult:
     scrubbed_before_egress: bool = False
     raw_reasoning: str = ""
     model_digest: Optional[str] = None
+    provider_fingerprint: Optional[str] = None
     quantization: Optional[str] = None
     prompt_digest: str = ""
     schema_digest: str = ""
@@ -218,6 +219,7 @@ class TriageResult:
             "provider_mode": self.provider_mode,
             "model": self.model,
             "model_digest": self.model_digest,
+            "provider_fingerprint": self.provider_fingerprint,
             "quantization": self.quantization,
             "prompt_digest": self.prompt_digest,
             "schema_digest": self.schema_digest,
@@ -311,9 +313,20 @@ def run_hybrid_triage(
     if scrubbed_used and token_map:
         extracted = restore_scrubbed_values(extracted, token_map)
 
-    resolved_model_digest = (
-        config.model_digest or resp.get("system_fingerprint") or None
-    )
+    resolved_model_digest: Optional[str] = None
+    if config.model_digest is not None:
+        cleaned = config.model_digest.strip()
+        if cleaned:
+            raw_hex = cleaned.removeprefix("sha256:").lower()
+            if not re.match(r"^[0-9a-f]{64}$", raw_hex):
+                raise TriagePolicyError(
+                    "model_digest must be a 64-character lowercase hex SHA-256 digest "
+                    f"(optional 'sha256:' prefix), got {config.model_digest!r}"
+                )
+            resolved_model_digest = raw_hex
+
+    raw_fp = resp.get("system_fingerprint")
+    provider_fingerprint = str(raw_fp).strip() if raw_fp else None
 
     return TriageResult(
         params=extracted,
@@ -321,7 +334,8 @@ def run_hybrid_triage(
         requires_human_approval=True,
         provider_mode="local" if is_local else "byo_remote",
         model=config.model,
-        model_digest=str(resolved_model_digest) if resolved_model_digest else None,
+        model_digest=resolved_model_digest,
+        provider_fingerprint=provider_fingerprint,
         quantization=config.quantization,
         prompt_digest=prompt_digest,
         schema_digest=schema_digest,

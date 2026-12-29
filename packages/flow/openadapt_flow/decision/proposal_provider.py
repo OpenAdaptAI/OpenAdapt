@@ -15,7 +15,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import struct
 from pathlib import Path
 from typing import (
     Any,
@@ -40,6 +42,7 @@ ADAPTER_MANIFEST_SCHEMA: Literal["openadapt.adapter-manifest/v1"] = (
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,127}$")
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 
 class ManifestVerificationError(RuntimeError):
@@ -58,34 +61,135 @@ def sha256_file(path: Path, *, chunk_bytes: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def validate_safetensors_format(path: Path) -> None:
+    """Validate that ``path`` has a structurally valid safetensors header.
+
+    Safetensors stores an 8-byte little-endian uint64 header length followed by
+    a UTF-8 JSON object mapping tensor names (plus optional ``__metadata__``)
+    to dtype/shape/data_offsets entries whose byte offsets lie inside the data
+    payload. Rejects truncated files, pickle headers, or malformed JSON before
+    any loader touches the file.
+    """
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        raise ManifestVerificationError(
+            f"unable to stat adapter file {path.name!r}: {exc}"
+        ) from exc
+
+    if file_size < 10:
+        raise ManifestVerificationError(
+            f"invalid safetensors file {path.name!r}: too small ({file_size} bytes)"
+        )
+
+    with path.open("rb") as f:
+        len_bytes = f.read(8)
+        if len(len_bytes) != 8:
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: truncated header length"
+            )
+        (header_len,) = struct.unpack("<Q", len_bytes)
+        if (
+            header_len == 0
+            or header_len > _MAX_SAFETENSORS_HEADER_BYTES
+            or 8 + header_len > file_size
+        ):
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: "
+                f"header length {header_len} out of bounds for size {file_size}"
+            )
+        header_raw = f.read(header_len)
+
+    try:
+        header = json.loads(header_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ManifestVerificationError(
+            f"invalid safetensors file {path.name!r}: malformed JSON header ({exc})"
+        ) from exc
+
+    if not isinstance(header, dict):
+        raise ManifestVerificationError(
+            f"invalid safetensors file {path.name!r}: header root must be a JSON object"
+        )
+
+    payload_size = file_size - 8 - header_len
+    for tensor_name, meta in header.items():
+        if tensor_name == "__metadata__":
+            if not isinstance(meta, dict):
+                raise ManifestVerificationError(
+                    f"invalid safetensors file {path.name!r}: __metadata__ must be an object"
+                )
+            continue
+        if not isinstance(meta, dict):
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: entry {tensor_name!r} must be an object"
+            )
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in offsets)
+            or offsets[0] < 0
+            or offsets[1] < offsets[0]
+            or offsets[1] > payload_size
+        ):
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: invalid data_offsets for {tensor_name!r}"
+            )
+
+
 def verify_adapter_file_digest(
     adapter_path: Path,
     expected_sha256: str,
     *,
     allowed_root: Optional[Path] = None,
+    require_allowed_root: bool = False,
     require_safetensors: bool = True,
 ) -> str:
-    """Verify raw bytes, path containment, and file format before loading weights."""
+    """Verify raw bytes, path containment, and safetensors format before loading."""
     normalized = expected_sha256.strip().lower()
     if not _SHA256_RE.match(normalized):
         raise ManifestVerificationError(
             f"expected_sha256 must be 64 lowercase hex characters (got {expected_sha256!r})"
         )
-    resolved = adapter_path.resolve()
+    if require_allowed_root and allowed_root is None:
+        raise ManifestVerificationError(
+            "allowed_root is required for file-backed adapter verification"
+        )
+    raw_path = Path(adapter_path)
+    if raw_path.is_symlink():
+        raise ManifestVerificationError(f"refusing symlinked adapter path: {raw_path}")
+    resolved = raw_path.resolve()
     if allowed_root is not None:
-        root_resolved = allowed_root.resolve()
+        root_resolved = Path(allowed_root).resolve()
         if resolved != root_resolved and root_resolved not in resolved.parents:
             raise ManifestVerificationError(
                 f"adapter path {resolved} escapes allowlisted root {root_resolved}"
             )
     if not resolved.is_file():
         raise ManifestVerificationError(f"adapter file does not exist: {resolved}")
-    if require_safetensors and resolved.suffix.lower() != ".safetensors":
+    if require_safetensors:
+        if resolved.suffix.lower() != ".safetensors":
+            raise ManifestVerificationError(
+                f"refusing non-safetensors adapter file {resolved.name!r} "
+                "(pickle/torch.load formats are forbidden)"
+            )
+        validate_safetensors_format(resolved)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved), flags)
+    except OSError as exc:
         raise ManifestVerificationError(
-            f"refusing non-safetensors adapter file {resolved.name!r} "
-            "(pickle/torch.load formats are forbidden)"
-        )
-    actual = sha256_file(resolved)
+            f"unable to open adapter file without following symlinks: {exc}"
+        ) from exc
+    h = hashlib.sha256()
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual = h.hexdigest()
     if actual != normalized:
         raise ManifestVerificationError(
             f"adapter byte digest mismatch for {resolved.name}: "
@@ -177,6 +281,7 @@ class AdapterManifest(BaseModel):
         adapter_path: Path,
         *,
         allowed_root: Optional[Path] = None,
+        require_allowed_root: bool = False,
         require_safetensors: bool = True,
     ) -> str:
         """Verify ``adapter_path`` raw bytes match ``adapter_sha256``."""
@@ -184,6 +289,7 @@ class AdapterManifest(BaseModel):
             adapter_path,
             self.adapter_sha256,
             allowed_root=allowed_root,
+            require_allowed_root=require_allowed_root,
             require_safetensors=require_safetensors,
         )
 
@@ -207,12 +313,18 @@ class RuleProposalProvider:
         rule_fn: Callable[[ProposalRequest], Mapping[str, Any] | None],
         *,
         rule_version: str = "v1",
+        provider_digest: Optional[str] = None,
     ) -> None:
         self.provider_id = provider_id
         self._rule_fn = rule_fn
-        self.provider_digest = hashlib.sha256(
-            f"{provider_id}:{rule_version}".encode("utf-8")
-        ).hexdigest()
+        if provider_digest is not None:
+            if not _SHA256_RE.match(provider_digest):
+                raise ValueError("provider_digest must be 64 lowercase hex characters")
+            self.provider_digest = provider_digest
+        else:
+            self.provider_digest = hashlib.sha256(
+                f"{provider_id}:{rule_version}".encode("utf-8")
+            ).hexdigest()
 
     def propose(self, request: ProposalRequest) -> Proposal | Abstention:
         matched = self._rule_fn(request)
@@ -264,5 +376,6 @@ __all__ = [
     "ProposalRequest",
     "RuleProposalProvider",
     "sha256_file",
+    "validate_safetensors_format",
     "verify_adapter_file_digest",
 ]
