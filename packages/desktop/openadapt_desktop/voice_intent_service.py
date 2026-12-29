@@ -9,7 +9,12 @@ each save still waits for that person.
 
 Only a workflow a person approved can be proposed, and Flow recomputes that
 approval from the locked workflow each time. The words a person said are never
-stored, logged or returned. Proposals are kept in memory and expire.
+stored, logged or returned. Proposals are kept in memory and expire. Their
+values stay in the window: the caller gets an id and what the workflow does.
+
+When the person presses Run, :meth:`VoiceIntentService.claim` checks the
+proposal again and uses it up in one step. If the time, the workflow, its
+approval, what it may do or a value changed, nothing starts.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +69,10 @@ class IntentRefused(ValueError):
     """The request can't become a proposal."""
 
 
+class RecordNotConfirmed(IntentRefused):
+    """The person hasn't named the record this proposal is for. It stays open."""
+
+
 class IntentUnclear(ValueError):
     """The request needs one more answer. The message is the question."""
 
@@ -77,6 +87,8 @@ class _Approved:
     policy: Any
     declared: list[dict[str, Any]]
     writes: frozenset[str]
+    #: Flow's digest of exactly what was approved.
+    contract: str
 
 
 def _plain(name: str) -> str:
@@ -89,6 +101,28 @@ def _authority(raw: Any) -> str:
     if raw not in AUTHORITIES:
         raise IntentRefused("authority must be read_only, stage_draft or commit_final.")
     return str(raw)
+
+
+def _same_value(one: Any, other: Any) -> bool:
+    """Whether two values are the same input. The window sends numbers as text."""
+
+    if str(one) == str(other):
+        return True
+    if not any(isinstance(item, (int, float)) for item in (one, other)):
+        return False
+    try:
+        # Exact, not float: the window rounds a very long number, and a rounded
+        # account number is a different account.
+        return Decimal(str(one)) == Decimal(str(other))
+    except InvalidOperation:
+        return False
+
+
+def _text_digest(text: str) -> str | None:
+    """SHA-256 of a record's name, ignoring case and spacing."""
+
+    normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else None
 
 
 def _record_digest(context: Any) -> str | None:
@@ -112,9 +146,7 @@ def _record_digest(context: Any) -> str | None:
         text = context["record_text"]
         if not isinstance(text, str) or len(text) > MAX_RECORD_TEXT_CHARS:
             raise IntentRefused("record_text must be short text.")
-        normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
-        if normalized:
-            return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        return _text_digest(text)
     return None
 
 
@@ -166,6 +198,7 @@ class VoiceIntentService:
         from openadapt_flow.qualification import (
             current_certification_matches,
             qualification_action_requirements,
+            workflow_contract_sha256,
         )
         from openadapt_flow.run_gate import is_consequential
         from openadapt_flow.traversal import iter_workflow_steps
@@ -199,6 +232,7 @@ class VoiceIntentService:
             policy=policy,
             declared=qualification.declared_parameters(workflow),
             writes=frozenset(writes),
+            contract=str(workflow_contract_sha256(workflow)),
         )
 
     def _catalog(self) -> list[_Approved]:
@@ -239,6 +273,15 @@ class VoiceIntentService:
             return READ_ONLY
         return STAGE_DRAFT if pack is not None and pack.card.stop_at else COMMIT_FINAL
 
+    def _needed_now(self, approved: _Approved) -> str:
+        try:
+            pack = self._pack(approved) if approved.writes else None
+        except FlowFeatureUnavailable:
+            # Without it Desktop can't show the save is only a draft, so the
+            # workflow counts as making the final save.
+            pack = None
+        return self._needed(approved, pack)
+
     # ------------------------------------------------------------- requests
 
     def invoke_workflow(self, request: Mapping[str, Any], *, requested_by: str) -> dict[str, Any]:
@@ -266,17 +309,11 @@ class VoiceIntentService:
                 "OpenAdapt has no workflow with that id. Call list_workflows for the ids."
             )
         approved = self._load_approved(str(workflow_id), row)
-        try:
-            pack = self._pack(approved) if approved.writes else None
-        except FlowFeatureUnavailable:
-            # Without it Desktop can't show the save is only a draft, so the
-            # workflow counts as making the final save.
-            pack = None
         return self._propose(
             approved,
             request.get("params"),
             authority=authority,
-            needed=self._needed(approved, pack),
+            needed=self._needed_now(approved),
             source="agent_request",
             requested_by=requested_by,
             record=record,
@@ -357,7 +394,18 @@ class VoiceIntentService:
                 raise IntentRefused(
                     f"{_plain(str(name))} comes from a trusted source, not from a request."
                 )
-        given = {**self._dispatcher._fixed_values(approved.workflow_id), **given}
+        fixed = self._dispatcher._fixed_values(approved.workflow_id)
+        conflicts = [
+            name for name in given if name in fixed and not _same_value(given[name], fixed[name])
+        ]
+        if conflicts:
+            # The caller learns which input, never the value saved here.
+            named = ", ".join(_plain(str(name)) for name in conflicts)
+            raise IntentRefused(
+                f"Check it set one fixed value for {named}, and the request gives a different one. "
+                "Leave it out, or ask the person to change it in Check it."
+            )
+        given = {**given, **fixed}
         open_inputs = [spec for spec in approved.declared if not spec.get("secret")]
         missing = [str(spec["name"]) for spec in open_inputs if str(spec["name"]) not in given]
         try:
@@ -393,12 +441,9 @@ class VoiceIntentService:
             )
         values = self._values(approved, raw_values)
         now = self._clock()
-        shown = ", ".join(f"{_plain(name)}: {value}" for name, value in values.items())
         proposal: dict[str, Any] = {
             "proposal_id": f"proposal-{uuid.uuid4().hex}",
             "status": READY,
-            "summary": f"{approved.name}{f' ({shown})' if shown else ''}. "
-            f"This workflow {_NEEDS[needed]}. Nothing has run.",
             "workflow_id": approved.workflow_id,
             "workflow_name": approved.name,
             "params": values,
@@ -413,11 +458,119 @@ class VoiceIntentService:
         }
         with self._lock:
             self._drop_expired(now)
-            self._proposals[proposal["proposal_id"]] = {**proposal, "_until": now + PROPOSAL_TTL_S}
+            self._proposals[proposal["proposal_id"]] = {
+                **proposal,
+                "_until": now + PROPOSAL_TTL_S,
+                "_contract": approved.contract,
+            }
             while len(self._proposals) > MAX_PROPOSALS:
                 self._proposals.popitem(last=False)
-        self._dispatcher.emit("intent_proposals_changed", {"proposal_id": proposal["proposal_id"]})
-        return {"ok": True, **proposal}
+        self._changed(proposal["proposal_id"])
+        # Only what is named here leaves this computer's window. Values, the
+        # ones filled in from Check it included, stay in the review.
+        return {
+            "ok": True,
+            "status": READY,
+            "proposal_id": proposal["proposal_id"],
+            "workflow_id": approved.workflow_id,
+            "authority": needed,
+            "requires_human_click": True,
+            "expires_at": proposal["expires_at"],
+            "summary": f"This workflow {_NEEDS[needed]}. Nothing has run. "
+            "A person has to open it in OpenAdapt Desktop and start it.",
+        }
+
+    # ------------------------------------------------------------- starting
+
+    def claim(
+        self, proposal_id: str, *, workflow_id: str, values: Mapping[str, Any], open_record: Any
+    ) -> None:
+        """Check a proposal one last time and use it up, or refuse.
+
+        The whole step holds the lock, so one proposal can start one run. A
+        proposal that no longer matches is removed and needs a new request. A
+        record the person hasn't confirmed leaves it open to try again.
+        """
+
+        try:
+            with self._lock:
+                item = self._proposals.get(proposal_id)
+                if item is None or item["_until"] <= self._clock():
+                    self._proposals.pop(proposal_id, None)
+                    raise IntentRefused(
+                        "This proposal expired or was already used, so nothing started. "
+                        "Ask for it again."
+                    )
+                self._confirm_record(item["record_sha256"], open_record)
+                # Whatever happens next, this proposal is done.
+                del self._proposals[proposal_id]
+                self._recheck(item, workflow_id, values)
+                if item["_until"] <= self._clock():
+                    raise IntentRefused(
+                        "This proposal expired, so nothing started. Ask for it again."
+                    )
+        except RecordNotConfirmed:
+            raise
+        except Exception:
+            self._changed(proposal_id)
+            raise
+        self._changed(proposal_id)
+
+    def only_reads(self, proposal_id: str) -> bool:
+        """Whether a waiting proposal's workflow saves nothing at all."""
+
+        with self._lock:
+            item = self._proposals.get(proposal_id)
+            return item is not None and item["saves"] is False
+
+    @staticmethod
+    def _confirm_record(expected: str | None, open_record: Any) -> None:
+        """Compare the record the person says is open with the one requested.
+
+        Desktop can't read the record off the screen before a run. The person
+        looks at it and types its name or number here. Flow's own right-record
+        check still runs before each save.
+        """
+
+        if expected is None:
+            return
+        text = open_record if isinstance(open_record, str) else ""
+        if not text.strip() or len(text) > MAX_RECORD_TEXT_CHARS:
+            raise RecordNotConfirmed(
+                "Type the name or number of the record that is open now, as it shows on the screen."
+            )
+        if _text_digest(text) != expected:
+            raise RecordNotConfirmed(
+                "That isn't the record this was proposed for, so nothing started. "
+                "Open the right record and try again, or dismiss the proposal."
+            )
+
+    def _recheck(
+        self, item: Mapping[str, Any], workflow_id: str, values: Mapping[str, Any]
+    ) -> None:
+        changed = IntentRefused(
+            "This workflow, its approval or a value changed after this was proposed, "
+            "so nothing started. Ask for it again."
+        )
+        row = self._dispatcher.services.db.get_bundle(workflow_id)
+        if row is None or workflow_id != item["workflow_id"]:
+            raise changed
+        try:
+            approved = self._load_approved(workflow_id, row)
+            effective = self._values(approved, values)
+        except (IntentRefused, IntentUnclear):
+            raise changed from None
+        reviewed = item["params"]
+        if (
+            approved.contract != item["_contract"]
+            or self._needed_now(approved) != item["authority"]
+            or set(effective) != set(reviewed)
+            or not all(_same_value(effective[name], reviewed[name]) for name in reviewed)
+        ):
+            raise changed
+
+    def _changed(self, proposal_id: str) -> None:
+        self._dispatcher.emit("intent_proposals_changed", {"proposal_id": proposal_id})
 
     # ------------------------------------------------------------- the list
 
@@ -431,13 +584,16 @@ class VoiceIntentService:
         with self._lock:
             self._drop_expired(self._clock())
             return [
-                {key: value for key, value in item.items() if key != "_until"}
+                {key: value for key, value in item.items() if not key.startswith("_")}
                 for item in reversed(self._proposals.values())
             ]
 
     def dismiss(self, proposal_id: str) -> bool:
         with self._lock:
-            return self._proposals.pop(proposal_id, None) is not None
+            gone = self._proposals.pop(proposal_id, None) is not None
+        if gone:
+            self._changed(proposal_id)
+        return gone
 
 
 def _iso(seconds: float) -> str:

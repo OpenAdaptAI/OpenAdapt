@@ -18,13 +18,17 @@ export interface CallDetectionConfigState {
   clear_hold_s: number;
   /** Apps that may use the microphone without pausing a run. */
   voice_copilot_allowlist?: string[];
-  /** False when this build's runs can't use the list. */
+  /** False when this build's runs can't use the list or these checks. */
   voice_copilots_reach_runs?: boolean;
+  /** False when nothing can look for meeting controls on the screen. */
+  visual_call_controls_supported?: boolean;
 }
 
 interface CallTestSignal {
   adapter: string;
   active: boolean;
+  /** False when the check couldn't run or got no answer. */
+  checked?: boolean;
   status: string;
   error?: string | null;
 }
@@ -32,8 +36,34 @@ interface CallTestSignal {
 interface CallTestResult {
   ok: boolean;
   paused: boolean;
+  /** What the checks together establish. Missing counts as no coverage. */
+  coverage?: "active_call" | "verified_clear" | "incomplete_coverage" | "no_coverage";
   reasons: string[];
   signals: CallTestSignal[];
+}
+
+function testTitle(result: CallTestResult): string {
+  switch (result.coverage) {
+    case "active_call":
+      return "Active call signal detected (would pause)";
+    case "verified_clear":
+      return "All checked call signals are clear";
+    case "incomplete_coverage":
+      return result.paused
+        ? "Some call checks couldn't run (would pause)"
+        : "Some call checks couldn't run. A call could be missed";
+    default:
+      if (result.signals.length === 0) return "No call checks are turned on";
+      return result.paused
+        ? "No call check could run (would pause)"
+        : "No call check could run. A call would be missed";
+  }
+}
+
+/** Green only for a check that ran and found nothing. */
+function signalTone(signal: CallTestSignal): "ok" | "warn" | "neutral" {
+  if (signal.active || signal.error || signal.checked !== true) return "warn";
+  return signal.status === "voice_app_listening" ? "neutral" : "ok";
 }
 
 const DEFAULT_CFG: CallDetectionConfigState = {
@@ -336,6 +366,9 @@ export function CallDetectionSettingsCard() {
             id="call-visual-controls"
             type="checkbox"
             checked={cfg.visual_call_controls}
+            disabled={
+              cfg.visual_call_controls_supported === false && !cfg.visual_call_controls
+            }
             onChange={(e) =>
               setCfg({ ...cfg, visual_call_controls: e.target.checked })
             }
@@ -343,11 +376,13 @@ export function CallDetectionSettingsCard() {
           <span>
             Detect visible meeting controls in remote windows (processed locally
             in memory)
+            {cfg.visual_call_controls_supported === false &&
+              ". Not available in this version."}
           </span>
         </label>
         <Field
           label="Approved voice apps"
-          hint="Apps that listen for your voice commands without pausing runs. Active calls always still pause. Don't add a browser or an app you make calls with: its microphone would no longer count as a call."
+          hint="Apps that listen for your voice commands without pausing runs. While one listens, a call still pauses a run only if another check above is turned on, works, and sees it. Don't add a browser or an app you make calls with: its microphone would no longer count as a call."
           htmlFor="call-voice-app"
         >
           <div className="row" style={{ gap: 6 }}>
@@ -377,11 +412,11 @@ export function CallDetectionSettingsCard() {
             </Button>
           </div>
         </Field>
-        {cfg.voice_copilots_reach_runs === false && (
-          <p className="simple-sub">
-            Runs in this version of Desktop don&rsquo;t use this list yet.
-          </p>
-        )}
+        <p className="simple-sub">
+          {cfg.voice_copilots_reach_runs === false
+            ? "Runs in this version of Desktop don’t use this list or these call checks yet."
+            : "Runs use these checks only in desktop and remote-window apps, and only where auto-pause for calls is turned on under “Where it runs”. Runs in a browser don’t pause for calls."}
+        </p>
         {voiceApps.length > 0 && (
           <ul className="voice-app-list" aria-label="Approved voice apps">
             {voiceApps.map((name) => (
@@ -428,18 +463,14 @@ export function CallDetectionSettingsCard() {
       </div>
       {testResult && (
         <Callout
-          tone={testResult.paused ? "warn" : "info"}
-          title={
-            testResult.paused
-              ? "Active call signal detected (would pause)"
-              : "All checked call signals are clear"
-          }
+          tone={testResult.coverage === "verified_clear" ? "info" : "warn"}
+          title={testTitle(testResult)}
         >
           <ul>
             {testResult.signals.map((sig) => (
               <li key={sig.adapter}>
                 <strong>{sig.adapter}:</strong>{" "}
-                <Pill tone={sig.active ? "warn" : "ok"}>{sig.status}</Pill>
+                <Pill tone={signalTone(sig)}>{sig.status}</Pill>
                 {sig.error ? ` (${sig.error})` : ""}
               </li>
             ))}

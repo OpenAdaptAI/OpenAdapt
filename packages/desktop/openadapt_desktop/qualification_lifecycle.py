@@ -379,14 +379,25 @@ def retain_capability_observation(
     }
 
 
-def copy_bundle_version(source: Path, destination: Path) -> None:
-    """Publish an exact local working version without following symlinks."""
+def copy_bundle_version(source: Path, destination: Path, *, reserved: bool = False) -> None:
+    """Publish an exact local working version without following symlinks.
 
-    if destination.exists():
+    With ``reserved``, the caller already created ``destination`` for itself
+    and it must still be empty. The caller removes it if this fails.
+    """
+
+    if not reserved and destination.exists():
         raise QualificationLifecycleError("The destination workflow version already exists")
     for path in [source, *source.rglob("*")]:
         if path.is_symlink():
             raise QualificationLifecycleError("Workflow versions cannot contain symbolic links")
+    if reserved:
+        if destination.is_symlink() or any(destination.iterdir()):
+            raise QualificationLifecycleError("The reserved workflow version isn't empty")
+        # Not a rename: Windows can't move a folder onto one that exists. No
+        # database row names this folder until the copy is complete.
+        shutil.copytree(source, destination, dirs_exist_ok=True)
+        return
     staging = destination.parent / f".{destination.name}.copying"
     if staging.exists():
         raise QualificationLifecycleError("A prior version operation needs attention")

@@ -15,6 +15,14 @@ import { onlyProblemsComeToYou } from "../lib/approvalMode";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { humanizeInput, plainResult, resultCopy, sentenceCase } from "../lib/outcomes";
 import { parseItems, type ParsedItem } from "../lib/parseItems";
+import {
+  PROPOSAL_DOES,
+  proposalValues,
+  recordCode,
+  timeOfDay,
+  useExpired,
+  type IntentProposal,
+} from "../lib/proposals";
 import type {
   ApprovalModeState,
   ExecutionTarget,
@@ -73,7 +81,7 @@ export function RunIt({
   onResults,
   onRunningChange,
   onSwitchWorkflow,
-  proposedValues,
+  proposal,
 }: {
   workflowId: string;
   onCheck: (workflowId: string) => void;
@@ -81,8 +89,8 @@ export function RunIt({
   onResults: () => void;
   onRunningChange?: (running: boolean) => void;
   onSwitchWorkflow?: (workflowId: string) => void;
-  /** Values from a proposal, filled in for the person to check. Nothing starts. */
-  proposedValues?: Record<string, string>;
+  /** A run an agent proposed, for the person to check. Nothing starts by itself. */
+  proposal?: IntentProposal;
 }) {
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
@@ -101,7 +109,13 @@ export function RunIt({
   const pendingAutoFill = useRef<{
     workflowId: string;
     params: Record<string, string>;
-  } | null>(proposedValues ? { workflowId, params: proposedValues } : null);
+  } | null>(null);
+  // While a proposal is open, its values are shown as proposed and can't be
+  // edited, so what the person reads is what the engine checks and runs.
+  const [openProposal, setOpenProposal] = useState<IntentProposal | null>(proposal ?? null);
+  const [openRecord, setOpenRecord] = useState("");
+  const [proposalError, setProposalError] = useState("");
+  const expired = useExpired(openProposal);
   const [autoSelectNotice, setAutoSelectNotice] = useState("");
   const [states, setStates] = useState<ItemState[]>([]);
   const [running, setRunning] = useState(false);
@@ -157,6 +171,15 @@ export function RunIt({
 
   const declared = inputs ?? [];
   const parsed = useMemo(() => {
+    if (openProposal) {
+      // One reviewed proposal is one item, even with nothing left to fill in.
+      return {
+        items: [{ position: 0, values: proposalValues(openProposal), problems: [] as string[] }],
+        header: false,
+        error: null,
+        ignored: [],
+      };
+    }
     if (source === "one") {
       // Every input is sent, an empty field as an explicit empty value. An
       // omitted input would make the task type the value from its recording.
@@ -176,7 +199,7 @@ export function RunIt({
       };
     }
     return parseItems(pasted, declared);
-  }, [source, pasted, single, declared]);
+  }, [openProposal, source, pasted, single, declared]);
 
   const ready = parsed.items.filter((item) => item.problems.length === 0);
   const blocked = Boolean(workflow?.blocked);
@@ -188,7 +211,8 @@ export function RunIt({
     !blocked &&
     !notReady &&
     target !== null &&
-    !parsed.error;
+    !parsed.error &&
+    !(openProposal && (expired || (openProposal.record_sha256 && !openRecord.trim())));
 
   async function readFile(file: File) {
     setFileName(file.name);
@@ -203,6 +227,8 @@ export function RunIt({
     setFinished(false);
     setBatchNote("");
     setStoppedAt(null);
+    setProposalError("");
+    let recordNotConfirmed = false;
     const batchId = `batch-${Date.now().toString(36)}`;
     const next: ItemState[] = parsed.items.map((item) =>
       item.problems.length
@@ -227,6 +253,11 @@ export function RunIt({
           position: item.position,
         };
         if (deploymentConfig.trim()) params.deployment_config = deploymentConfig.trim();
+        if (openProposal) {
+          // The engine checks the proposal again and uses it up as it starts.
+          params.proposal_id = openProposal.proposal_id;
+          if (openProposal.record_sha256) params.open_record = openRecord;
+        }
         let response: RunItemResponse;
         try {
           response = await engineInvoke<RunItemResponse>(CMD.RUN_ITEM, params);
@@ -243,6 +274,11 @@ export function RunIt({
           setBatchNote(
             `OpenAdapt lost track of item ${item.position + 1} (${String(error)}). Check that record before you run more.`,
           );
+          break;
+        }
+        if (response.proposal_open) {
+          recordNotConfirmed = true;
+          setProposalError(response.error || "Check which record is open.");
           break;
         }
         if (response.pre_action_refusal || !response.item) {
@@ -299,13 +335,32 @@ export function RunIt({
       }
     } finally {
       setStates(
-        next.map((state): ItemState =>
-          state.state === "waiting" || state.state === "running" ? { state: "not_run" } : state,
-        ),
+        recordNotConfirmed
+          ? []
+          : next.map((state): ItemState =>
+              state.state === "waiting" || state.state === "running"
+                ? { state: "not_run" }
+                : state,
+            ),
       );
       setRunning(false);
-      setFinished(true);
+      setFinished(!recordNotConfirmed);
     }
+  }
+
+  /** Close the proposal and go on with its values as the person's own list. */
+  async function editValues() {
+    if (!openProposal) return;
+    setProposalError("");
+    try {
+      await engineInvoke(CMD.DISMISS_INTENT_PROPOSAL, { proposal_id: openProposal.proposal_id });
+    } catch (error) {
+      setProposalError(`OpenAdapt couldn't close the proposal: ${String(error)}`);
+      return;
+    }
+    setSource("one");
+    setSingle(proposalValues(openProposal));
+    setOpenProposal(null);
   }
 
   // A finished list never runs again as it stands: its done items are already
@@ -319,6 +374,9 @@ export function RunIt({
     setFinished(false);
     setBatchNote("");
     setStoppedAt(null);
+    setOpenProposal(null);
+    setOpenRecord("");
+    setProposalError("");
   }
 
   const done = states.filter((item) => item.state === "finished" && item.key === "done_checked").length;
@@ -378,130 +436,186 @@ export function RunIt({
       )}
 
       <section className="run-panel" aria-labelledby={`${idPrefix}-items`}>
-        <TicketWorkbenchPanel />
-        <AutoSelectWorkflowPanel
-          workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
-          currentWorkflowId={workflowId}
-          title="Find a workflow for a ticket"
-          onSelect={(matchedId, extracted) => {
-            setAutoSelectNotice("");
-            if (matchedId !== workflowId) {
-              if (onSwitchWorkflow) {
-                pendingAutoFill.current = {
-                  workflowId: matchedId,
-                  params: extracted,
-                };
-                onSwitchWorkflow(matchedId);
-              } else {
-                setAutoSelectNotice(
-                  `This request matched another workflow (${matchedId}). Open that workflow from Tasks before running.`,
-                );
-              }
-              return;
-            }
-            if (Object.keys(extracted).length > 0) {
-              setSource("one");
-              setSingle((prev) => ({ ...prev, ...extracted }));
-            }
-          }}
-        />
-        {autoSelectNotice && (
-          <Callout tone="warn" title="Switch workflow before running">
-            {autoSelectNotice}
-          </Callout>
-        )}
-        <div className="run-panel-head">
-          <h2 id={`${idPrefix}-items`}>Items</h2>
-          <SegControl options={sources} value={source} onChange={setSource} />
-        </div>
-        {Object.keys(fixed).length > 0 && (
-          <p className="input-chips">
-            <span>Same on every item:</span>
-            {Object.entries(fixed).map(([name, value]) => (
-              <span className="chip-plain" key={name}>
-                {sentenceCase(humanizeInput(name))}: {value}
-              </span>
-            ))}
-          </p>
-        )}
-        {declared.length > 0 && (
-          <p className="input-chips">
-            <span>Each item needs:</span>
-            {declared.map((input) => (
-              <span className="chip-plain" key={input.name}>
-                {sentenceCase(humanizeInput(input.name))}
-                {!input.required && <em> (optional)</em>}
-              </span>
-            ))}
-          </p>
-        )}
-
-        {source === "paste" && (
-          <Field
-            label="Paste rows from a spreadsheet or a list"
-            hint="Put the column names in the first row. For a workflow with one value, one item per line is enough."
-            htmlFor={`${idPrefix}-paste`}
-          >
-            <textarea
-              id={`${idPrefix}-paste`}
-              className="input textarea"
-              rows={7}
-              disabled={running || finished}
-              value={pasted}
-              spellCheck={false}
-              placeholder={
-                declared.length
-                  ? [
-                      declared.map((input) => input.name).join(", "),
-                      declared.map((input) => input.example ?? "…").join(", "),
-                    ].join("\n")
-                  : ""
-              }
-              onChange={(event) => setPasted(event.target.value)}
-            />
-          </Field>
-        )}
-        {source === "file" && (
-          <Field
-            label="Open a spreadsheet"
-            hint="Save the sheet as CSV first (File, Save as, CSV). The first row names the columns. The file is read here and isn't uploaded."
-            htmlFor={`${idPrefix}-file`}
-          >
-            <input
-              id={`${idPrefix}-file`}
-              className="input"
-              type="file"
-              accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values"
-              disabled={running || finished}
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) void readFile(file);
-              }}
-            />
-            {fileName && <span className="hint">Opened {fileName}</span>}
-          </Field>
-        )}
-        {source === "one" && (
-          <div className="single-form">
-            {declared.map((input) => (
+        {openProposal && (
+          <div className="proposal-review">
+            <h2 id={`${idPrefix}-items`}>What your agent proposed</h2>
+            <ul className="write-list" aria-label="Values this run will use">
+              {Object.entries(proposalValues(openProposal)).map(([name, value]) => (
+                <li key={name}>
+                  {sentenceCase(humanizeInput(name))}: <strong>{value}</strong>
+                  {name in fixed && " (same on every item)"}
+                </li>
+              ))}
+              {Object.keys(openProposal.params).length === 0 && (
+                <li>This workflow has no values to fill in.</li>
+              )}
+            </ul>
+            <p className="simple-sub">
+              {PROPOSAL_DOES[openProposal.authority]} Nothing has run.
+              {!finished && !expired && ` Expires at ${timeOfDay(openProposal.expires_at)}.`}
+            </p>
+            {openProposal.record_sha256 && !finished && (
               <Field
-                key={input.name}
-                label={sentenceCase(humanizeInput(input.name))}
-                htmlFor={`${idPrefix}-one-${input.name}`}
+                label="Which record is open now?"
+                hint={`Look at the application and type the record's name or number as it shows there. It must match the record this was proposed for (code ${recordCode(openProposal)}).`}
+                htmlFor={`${idPrefix}-open-record`}
               >
                 <input
-                  id={`${idPrefix}-one-${input.name}`}
+                  id={`${idPrefix}-open-record`}
                   className="input"
-                  disabled={running || finished}
-                  value={single[input.name] ?? ""}
-                  placeholder={input.example ?? ""}
-                  onChange={(event) =>
-                    setSingle({ ...single, [input.name]: event.target.value })
-                  }
+                  value={openRecord}
+                  disabled={running || expired}
+                  spellCheck={false}
+                  autoComplete="off"
+                  onChange={(event) => setOpenRecord(event.target.value)}
                 />
               </Field>
-            ))}
+            )}
+            {expired && !running && !finished && (
+              <Callout tone="warn" title="This proposal expired">
+                Ask your agent for it again.
+              </Callout>
+            )}
+            {proposalError && (
+              <div className="notice warn" role="alert">
+                <span>{proposalError}</span>
+              </div>
+            )}
+            {!running && !finished && Object.keys(openProposal.params).length > 0 && (
+              <Button size="sm" onClick={() => void editValues()}>
+                Close the proposal and edit the values
+              </Button>
+            )}
           </div>
+        )}
+        {!openProposal && (
+          <>
+            <TicketWorkbenchPanel />
+            <AutoSelectWorkflowPanel
+              workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
+              currentWorkflowId={workflowId}
+              title="Find a workflow for a ticket"
+              onSelect={(matchedId, extracted) => {
+                setAutoSelectNotice("");
+                if (matchedId !== workflowId) {
+                  if (onSwitchWorkflow) {
+                    pendingAutoFill.current = {
+                      workflowId: matchedId,
+                      params: extracted,
+                    };
+                    onSwitchWorkflow(matchedId);
+                  } else {
+                    setAutoSelectNotice(
+                      `This request matched another workflow (${matchedId}). Open that workflow from Tasks before running.`,
+                    );
+                  }
+                  return;
+                }
+                if (Object.keys(extracted).length > 0) {
+                  setSource("one");
+                  setSingle((prev) => ({ ...prev, ...extracted }));
+                }
+              }}
+            />
+            {autoSelectNotice && (
+              <Callout tone="warn" title="Switch workflow before running">
+                {autoSelectNotice}
+              </Callout>
+            )}
+            <div className="run-panel-head">
+              <h2 id={`${idPrefix}-items`}>Items</h2>
+              <SegControl options={sources} value={source} onChange={setSource} />
+            </div>
+            {Object.keys(fixed).length > 0 && (
+              <p className="input-chips">
+                <span>Same on every item:</span>
+                {Object.entries(fixed).map(([name, value]) => (
+                  <span className="chip-plain" key={name}>
+                    {sentenceCase(humanizeInput(name))}: {value}
+                  </span>
+                ))}
+              </p>
+            )}
+            {declared.length > 0 && (
+              <p className="input-chips">
+                <span>Each item needs:</span>
+                {declared.map((input) => (
+                  <span className="chip-plain" key={input.name}>
+                    {sentenceCase(humanizeInput(input.name))}
+                    {!input.required && <em> (optional)</em>}
+                  </span>
+                ))}
+              </p>
+            )}
+
+            {source === "paste" && (
+              <Field
+                label="Paste rows from a spreadsheet or a list"
+                hint="Put the column names in the first row. For a workflow with one value, one item per line is enough."
+                htmlFor={`${idPrefix}-paste`}
+              >
+                <textarea
+                  id={`${idPrefix}-paste`}
+                  className="input textarea"
+                  rows={7}
+                  disabled={running || finished}
+                  value={pasted}
+                  spellCheck={false}
+                  placeholder={
+                    declared.length
+                      ? [
+                          declared.map((input) => input.name).join(", "),
+                          declared.map((input) => input.example ?? "…").join(", "),
+                        ].join("\n")
+                      : ""
+                  }
+                  onChange={(event) => setPasted(event.target.value)}
+                />
+              </Field>
+            )}
+            {source === "file" && (
+              <Field
+                label="Open a spreadsheet"
+                hint="Save the sheet as CSV first (File, Save as, CSV). The first row names the columns. The file is read here and isn't uploaded."
+                htmlFor={`${idPrefix}-file`}
+              >
+                <input
+                  id={`${idPrefix}-file`}
+                  className="input"
+                  type="file"
+                  accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values"
+                  disabled={running || finished}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (file) void readFile(file);
+                  }}
+                />
+                {fileName && <span className="hint">Opened {fileName}</span>}
+              </Field>
+            )}
+            {source === "one" && (
+              <div className="single-form">
+                {declared.map((input) => (
+                  <Field
+                    key={input.name}
+                    label={sentenceCase(humanizeInput(input.name))}
+                    htmlFor={`${idPrefix}-one-${input.name}`}
+                  >
+                    <input
+                      id={`${idPrefix}-one-${input.name}`}
+                      className="input"
+                      disabled={running || finished}
+                      value={single[input.name] ?? ""}
+                      placeholder={input.example ?? ""}
+                      onChange={(event) =>
+                        setSingle({ ...single, [input.name]: event.target.value })
+                      }
+                    />
+                  </Field>
+                ))}
+              </div>
+            )}
+          </>
         )}
 
         {parsed.error && (

@@ -1,7 +1,9 @@
 """Let the person's own agent set up Check it over MCP (stdio).
 
-Run it from the agent's MCP settings while OpenAdapt Desktop is open::
+Install it once, then run it from the agent's MCP settings while OpenAdapt
+Desktop is open::
 
+    python -m pip install "openadapt-desktop[agent]"
     python -m openadapt_desktop.agent_mcp
 
 It forwards to the running Desktop engine over its loopback socket
@@ -133,8 +135,8 @@ _AUTHORITY = {
 _SURFACE_CONTEXT = {
     "type": "object",
     "description": (
-        "The record open on the screen: its visible name or number, or a SHA-256 of "
-        "it. Desktop keeps only the SHA-256."
+        "The record open on the screen: its visible name or number, or the SHA-256 of "
+        "that text in lower case with single spaces. Desktop keeps only the SHA-256."
     ),
     "properties": {
         "record_text": {"type": "string", "maxLength": 1024},
@@ -208,7 +210,10 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Propose one run of an approved workflow with exact values. Runs nothing: "
             "the person opens the proposal in the Desktop window, checks the values, "
             "starts it, and approves each save. Answers ready_for_confirmation, clarify "
-            "(ask the person the question) or refused (with the reason)."
+            "(ask the person the question) or refused (with the reason). A proposal lasts "
+            "15 minutes and starts one run. The answer never repeats the values. If "
+            "surface_context names a record, the person confirms which record is open "
+            "before it starts."
         ),
         "schema": {
             "type": "object",
@@ -231,8 +236,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Match the words a person said to one approved workflow. Pass the words "
             "exactly as heard. Runs nothing, like invoke_workflow. A command that says "
             "not to do something is refused, and an unclear one comes back as a "
-            "question. Needs surface_context, so a command can't apply to the wrong "
-            "record. Without authority, only workflows that save nothing match."
+            "question. Needs surface_context, the record the person means. They type "
+            "the record that is open before the run starts, and a different one is "
+            "refused. Without authority, only workflows that save nothing match."
         ),
         "schema": {
             "type": "object",
@@ -246,6 +252,27 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
 }
+
+
+#: The only fields an agent gets back about a request. Values stay in Desktop.
+_PROPOSAL_REPLY = (
+    "ok",
+    "status",
+    "proposal_id",
+    "workflow_id",
+    "authority",
+    "requires_human_click",
+    "expires_at",
+    "summary",
+    "question",
+    "error",
+)
+
+
+def _plain_proposal(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    return {name: result[name] for name in _PROPOSAL_REPLY if name in result}
 
 
 def handle(name: str, arguments: dict[str, Any]) -> Any:
@@ -264,7 +291,7 @@ def handle(name: str, arguments: dict[str, Any]) -> Any:
             if isinstance(item, dict)
         ]
     if name in {"invoke_workflow", "propose_voice_command"}:
-        return call_desktop(name, arguments)
+        return _plain_proposal(call_desktop(name, arguments))
     workflow_id = str(arguments.get("workflow_id") or "")
     if name == "get_check_setup":
         return _plain_setup(call_desktop("get_check_setup", {"workflow_id": workflow_id}))
@@ -316,10 +343,19 @@ def build_server() -> Any:
 
 
 def main() -> None:
-    import anyio
-    from mcp.server.stdio import stdio_server
+    try:
+        import anyio
+        from mcp.server.stdio import stdio_server
 
-    server = build_server()
+        server = build_server()
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] not in {"mcp", "anyio"}:
+            raise
+        # stdout belongs to the protocol, so this goes to stderr.
+        raise SystemExit(
+            "This needs the MCP package. Install it with: "
+            'python -m pip install "openadapt-desktop[agent]"'
+        ) from None
 
     async def run() -> None:
         async with stdio_server() as (read, write):

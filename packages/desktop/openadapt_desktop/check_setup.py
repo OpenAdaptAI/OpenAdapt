@@ -737,6 +737,15 @@ def carry_to_sealed(data_dir: Path, workflow_id: str, sealed_id: str) -> None:
     store.save(sealed_id, saved)
 
 
+def drop_carried(data_dir: Path, sealed_id: str) -> None:
+    """Remove the answers copied to a sealed version that was never saved."""
+
+    store = SetupStore(data_dir)
+    path = store._path(sealed_id)
+    path.unlink(missing_ok=True)
+    (store.root / f"{path.stem}.record-check.yaml").unlink(missing_ok=True)
+
+
 def run_checks(dispatcher: Any, workflow_id: str) -> dict[str, Any]:
     """The practice item on the recorded values, then the safety drills.
 

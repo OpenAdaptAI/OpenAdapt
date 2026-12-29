@@ -193,13 +193,63 @@ lists what the person is approving
 - **Agents.** `python -m openadapt_desktop.agent_mcp` is a stdio MCP server
   that forwards to the running Desktop's local socket. An agent can read the
   setup, answer the first two questions and run the checks. Its answers are
-  recorded as the agent's, and the window says so. It can't approve a
-  workflow or a save.
+  recorded as the agent's, and the window says so. It can also propose a run
+  of an approved workflow. It can't approve a workflow, start a run or approve
+  a save. See [Connect an agent](#connect-an-agent).
 
 Nothing here certifies or approves on its own, and no check is weaker: the
 learned binding is the form's binding with more fields matched, the record
 check runs under the Standard profile, and Flow still compares every
 environment, identity and evidence digest.
+
+## Connect an agent
+
+The server is a small Python program. It isn't part of the installed app, so
+add it to a Python 3.11 or newer environment:
+
+```bash
+python -m pip install "openadapt-desktop[agent]"
+```
+
+Open OpenAdapt Desktop. The agent then starts the server itself, with this
+command:
+
+```bash
+python -m openadapt_desktop.agent_mcp
+```
+
+In an agent that reads a JSON list of MCP servers, that is:
+
+```json
+{
+  "mcpServers": {
+    "openadapt-desktop": {
+      "command": "python",
+      "args": ["-m", "openadapt_desktop.agent_mcp"]
+    }
+  }
+}
+```
+
+Use the full path of that environment's Python if the agent doesn't start in
+it. From a checkout of this package, run `uv sync --locked --extra agent` and
+use `.venv/bin/python` (`.venv\Scripts\python.exe` on Windows).
+
+The server offers seven tools: `list_workflows`, `get_check_setup`,
+`answer_record_check`, `answer_values`, `run_checks`, `invoke_workflow` and
+`propose_voice_command`. The last two leave a proposal in Desktop:
+
+- A proposal lasts 15 minutes and starts one run. The person opens it in
+  Tasks, reads every value and presses Run. Desktop checks it again at that
+  moment. If the workflow, its approval, what it may do or a value changed,
+  nothing starts and the agent has to ask again.
+- The agent gets an id, what the workflow may do and when the proposal
+  expires. It doesn't get the values back.
+- A request that gives a different value for an input Check it keeps fixed is
+  refused.
+- If the request names a record, the person types the record that is open
+  before the run starts. Desktop compares it with the one requested. Desktop
+  can't read the record off the screen itself at that point.
 
 ## Limits
 

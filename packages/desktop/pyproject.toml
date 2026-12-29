@@ -79,6 +79,11 @@ dependencies = [
 
 [project.optional-dependencies]
 enterprise = ["boto3"]
+# ``python -m openadapt_desktop.agent_mcp``: the stdio MCP server a person's
+# own agent starts. It uses the 1.x server API. The installers don't need it.
+agent = [
+    "mcp>=1.28,<2",
+]
 full = [
     "openadapt-desktop[enterprise]",
 ]
@@ -114,6 +119,8 @@ build = [
     "onnxruntime==1.31.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
 ]
 dev = [
+    # tests/test_engine/test_agent_mcp_stdio.py starts the real server.
+    "openadapt-desktop[agent]",
     "pytest",
     "pytest-asyncio",
     "ruff",

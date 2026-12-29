@@ -188,16 +188,17 @@ def test_an_edit_makes_a_candidate_and_leaves_the_original_alone(editor: Editor)
     assert (provenance.certified, provenance.certification_status) == (False, "expired")
 
     record = json.loads(
-        (editor.config.data_dir / "workflow_candidates" / f"{result['candidate_id']}.json")
-        .read_text("utf-8")
+        (
+            editor.config.data_dir / "workflow_candidates" / f"{result['candidate_id']}.json"
+        ).read_text("utf-8")
     )
     patch = json.dumps(record["patch"], sort_keys=True, separators=(",", ":"))
     assert record["parent_id"] == "wf-1"
     assert hashlib.sha256(patch.encode()).hexdigest() == result["patch_sha256"]
     # The candidate opens in Check it like any other version.
-    assert editor.dispatcher.dispatch(
-        "get_qualification", {"workflow_id": result["candidate_id"]}
-    )["ok"]
+    assert editor.dispatcher.dispatch("get_qualification", {"workflow_id": result["candidate_id"]})[
+        "ok"
+    ]
 
 
 def _review(editor: Editor, *step_ids: str) -> None:
@@ -443,6 +444,170 @@ def test_a_failed_save_leaves_nothing_behind(
     result = editor.apply(_prune("step_004"), base=base)
     assert result["ok"] is False and "Nothing changed" in result["error"]
     assert editor.nothing_was_saved() and load_bundle_key(created[0]) is None
+
+
+class _SameName:
+    """Stands in for ``uuid4`` so the next names repeat ones already used."""
+
+    def __init__(self, *names: str) -> None:
+        self.names = list(names)
+
+    def __call__(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(hex=self.names.pop(0) if len(self.names) > 1 else self.names[0])
+
+
+def _lock(editor: Editor) -> str:
+    key = generate_bundle_key("wf-1")
+    Workflow.load(editor.bundle).save(editor.bundle, encrypt=True, key=key)
+    return key
+
+
+def test_a_name_already_in_use_never_touches_the_earlier_candidate(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openadapt_desktop import dispatch
+
+    key = _lock(editor)
+    monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName("aaaaaa"))
+    first = editor.apply(_prune("step_004"))
+    assert first["ok"], first
+    earlier = Path(editor.db.get_bundle(first["candidate_id"])["bundle_path"])
+    record = editor.config.data_dir / "workflow_candidates" / f"{first['candidate_id']}.json"
+    before, provenance = _files(earlier), record.read_bytes()
+
+    # Every free name is taken: the edit is refused and the earlier one stays.
+    refused = editor.apply(_prune("step_004"))
+    assert refused["ok"] is False
+    assert _files(earlier) == before and record.read_bytes() == provenance
+    assert load_bundle_key(first["candidate_id"]) == key
+    assert len(editor.db.list_bundles()) == 2
+
+    # One collision, then a free name: both versions exist.
+    monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName("aaaaaa", "bbbbbb"))
+    second = editor.apply(_prune("step_004"))
+    assert second["ok"] and second["candidate_id"] != first["candidate_id"]
+    assert _files(earlier) == before and record.read_bytes() == provenance
+
+
+@pytest.mark.parametrize("leftover", ["folder", "record", "key"])
+def test_a_leftover_without_a_row_is_never_reused_or_removed(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch, leftover: str
+) -> None:
+    from openadapt_desktop import dispatch
+    from openadapt_desktop.bundle_keys import store_bundle_key
+
+    _lock(editor)
+    taken = "wf-1-v2-aaaaaa"
+    folder = editor.config.data_dir / "bundles" / taken
+    record = editor.config.data_dir / "workflow_candidates" / f"{taken}.json"
+    if leftover == "folder":
+        folder.mkdir()
+        (folder / "keep.txt").write_text("mine")
+    elif leftover == "record":
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text("mine")
+    else:
+        store_bundle_key(taken, "mine")
+    monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName("aaaaaa"))
+    assert editor.apply(_prune("step_004"))["ok"] is False
+    assert len(editor.db.list_bundles()) == 1
+    if leftover == "folder":
+        assert (folder / "keep.txt").read_text() == "mine"
+    elif leftover == "record":
+        assert record.read_text() == "mine" and not folder.exists()
+    else:
+        assert load_bundle_key(taken) == "mine" and not folder.exists()
+
+
+def _whole_or_absent(editor: Editor) -> None:
+    """Every row names a folder that opens and carries its own version details."""
+
+    for row in editor.db.list_bundles():
+        assert Path(row["bundle_path"]).is_dir(), row
+        if row["bundle_id"] != "wf-1":
+            assert row["version"] == 2 and row["status"] == "qualification_pending"
+
+
+def test_a_failure_after_the_row_is_added_leaves_no_phantom_row(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adding the row and then failing to fill it in must not leave half a version."""
+
+    _lock(editor)
+    base = editor.propose()["base"]
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(editor.db, "update_bundle", broken)
+    editor.apply(_prune("step_004"), base=base)
+    _whole_or_absent(editor)
+
+
+def test_a_write_that_fails_at_commit_leaves_no_row_files_or_key(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from openadapt_desktop import bundle_keys
+
+    _lock(editor)
+    base = editor.propose()["base"]
+    real = editor.db._conn
+    copied: list[str] = []
+    copy = bundle_keys.copy_bundle_key
+
+    def remember(source: str, destination: str) -> None:
+        copied.append(destination)
+        copy(source, destination)
+
+    monkeypatch.setattr(bundle_keys, "copy_bundle_key", remember)
+
+    class FullDisk:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def commit(self) -> None:
+            if real.in_transaction:
+                raise sqlite3.OperationalError("database or disk is full")
+
+    editor.db._conn = FullDisk()
+    result = editor.apply(_prune("step_004"), base=base)
+    editor.db._conn = real
+    assert result["ok"] is False and "Nothing changed" in result["error"]
+    # The next write must not bring the failed row along.
+    editor.db.update_bundle("wf-1", steps=10)
+    assert editor.nothing_was_saved()
+    assert len(copied) == 1 and load_bundle_key(copied[0]) is None
+
+
+def test_versioning_and_sealing_never_remove_an_earlier_version(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openadapt_desktop import dispatch
+
+    initialize_qualification(
+        editor.bundle,
+        workflow_id="wf-1",
+        target_kind="web",
+        application="Sample app",
+        application_version="1.0",
+        environment_label="local-test",
+    )
+    monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName("aaaaaa"))
+    first = editor.dispatcher.dispatch("version_qualification_workflow", {"workflow_id": "wf-1"})
+    assert first["ok"], first
+    earlier = Path(editor.db.get_bundle(first["workflow_id"])["bundle_path"])
+    before = _files(earlier)
+    for command in ("version_qualification_workflow", "seal_qualification_workflow"):
+        assert editor.dispatcher.dispatch(command, {"workflow_id": "wf-1"})["ok"] is False
+        assert _files(earlier) == before
+    monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName("aaaaaa", "bbbbbb"))
+    sealed = editor.dispatcher.dispatch("seal_qualification_workflow", {"workflow_id": "wf-1"})
+    assert sealed["ok"], sealed
+    assert _files(earlier) == before
 
 
 def test_unknown_workflow_and_older_flow_are_plain(

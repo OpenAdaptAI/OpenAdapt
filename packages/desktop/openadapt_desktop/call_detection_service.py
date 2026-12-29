@@ -31,6 +31,16 @@ _ZOOM_ACTIVE = frozenset({"In_A_Meeting", "On_A_Phone_Call", "Presenting", "Shar
 MAX_VOICE_COPILOTS = 32
 MAX_VOICE_COPILOT_CHARS = 128
 
+#: What a check of the signals can say about its own coverage.
+ACTIVE_CALL = "active_call"
+VERIFIED_CLEAR = "verified_clear"
+INCOMPLETE_COVERAGE = "incomplete_coverage"
+NO_COVERAGE = "no_coverage"
+
+#: Presence answers that say the service doesn't know.
+_UNKNOWN_PRESENCE = frozenset({"", "unknown", "presenceunknown"})
+_VISUAL_UNSUPPORTED = "This version can't check for meeting controls on the screen."
+
 ProcessNamesFn = Callable[[], Sequence[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], dict[str, Any]]
 
@@ -39,6 +49,25 @@ def _default_http_get(url: str, headers: Mapping[str, str], timeout_s: float) ->
     req = urllib.request.Request(url, headers=dict(headers), method="GET")
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return dict(json.loads(resp.read().decode("utf-8")))
+
+
+def _plain_error(exc: Exception) -> str:
+    """Say what failed without the exception's text, which can hold the token."""
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"The presence service answered with HTTP {exc.code}."
+    return f"Couldn't read the presence service ({type(exc).__name__})."
+
+
+def coverage_of(signals: Sequence[Mapping[str, Any]]) -> str:
+    """How much the signals together establish. Only full coverage is clear."""
+
+    if any(signal["active"] for signal in signals):
+        return ACTIVE_CALL
+    checked = [signal for signal in signals if signal["checked"]]
+    if not checked:
+        return NO_COVERAGE
+    return VERIFIED_CLEAR if len(checked) == len(signals) else INCOMPLETE_COVERAGE
 
 
 def clean_voice_copilots(names: Any) -> list[str]:
@@ -179,6 +208,10 @@ class CallDetectionService:
         except ValueError:
             # A damaged list allows nothing, so runs pause more, not less.
             out["voice_copilot_allowlist"] = []
+        hold = out["clear_hold_s"]
+        if isinstance(hold, bool) or not isinstance(hold, (int, float)) or not 0 <= hold <= 300:
+            # A run refuses to start on a hold it can't use.
+            out["clear_hold_s"] = defaults["clear_hold_s"]
         return out
 
     def voice_copilots(self) -> list[str]:
@@ -187,21 +220,56 @@ class CallDetectionService:
         return list(self._load()["voice_copilot_allowlist"])
 
     def run_environment(self) -> dict[str, str]:
-        """What a run needs to apply the list. Older Flow ignores it and pauses."""
+        """The same signals the Settings check uses, for one run's process.
 
-        names = self.voice_copilots()
-        key = self._run_list_variable() if names else None
-        return {key: json.dumps(names)} if key else {}
-
-    @staticmethod
-    def _run_list_variable() -> str | None:
-        """How a run receives the list, or ``None`` when this Flow can't use one."""
+        Every value is set, an empty list and an empty token included, so
+        nothing the engine inherited can add an exempt app or turn on a signal
+        the person turned off. The tokens go only into the child process's
+        environment. A Flow without these settings gets none of them.
+        """
 
         try:
-            key = getattr(flow_feature("runtime.call_presence"), "VOICE_COPILOTS_ENV", None)
+            presence = flow_feature("runtime.call_presence")
         except FlowFeatureUnavailable:
-            return None
-        return str(key) if key else None
+            return {}
+        if not self._runs_use_settings(presence):
+            return {}
+        cfg = self._load()
+        graph_token, _ = self._resolve_token("graph", cfg)
+        zoom_token, _ = self._resolve_token("zoom", cfg)
+        return {
+            presence.VOICE_COPILOTS_ENV: json.dumps(cfg["voice_copilot_allowlist"]),
+            presence.CALL_SIGNALS_ENV: json.dumps(
+                {
+                    "host_audio_camera": bool(cfg["host_audio_camera"]),
+                    "graph_presence": bool(cfg["graph_presence_enabled"]),
+                    "zoom_presence": bool(cfg["zoom_presence_enabled"]),
+                    "pause_on_stale_required": bool(cfg["pause_on_stale_required"]),
+                    "clear_hold_s": cfg["clear_hold_s"],
+                },
+                sort_keys=True,
+            ),
+            presence.GRAPH_TOKEN_ENV: graph_token if cfg["graph_presence_enabled"] else "",
+            presence.ZOOM_TOKEN_ENV: zoom_token if cfg["zoom_presence_enabled"] else "",
+        }
+
+    @staticmethod
+    def _runs_use_settings(presence: Any) -> bool:
+        return all(
+            hasattr(presence, name)
+            for name in (
+                "VOICE_COPILOTS_ENV",
+                "CALL_SIGNALS_ENV",
+                "GRAPH_TOKEN_ENV",
+                "ZOOM_TOKEN_ENV",
+            )
+        )
+
+    def _settings_reach_runs(self) -> bool:
+        try:
+            return self._runs_use_settings(flow_feature("runtime.call_presence"))
+        except FlowFeatureUnavailable:
+            return False
 
     def get_config(self) -> dict[str, Any]:
         cfg = self._load()
@@ -213,7 +281,8 @@ class CallDetectionService:
             "graph_token_source": graph_src,
             "zoom_token_present": bool(zoom_tok),
             "zoom_token_source": zoom_src,
-            "voice_copilots_reach_runs": self._run_list_variable() is not None,
+            "voice_copilots_reach_runs": self._settings_reach_runs(),
+            "visual_call_controls_supported": False,
         }
 
     def set_config(
@@ -284,6 +353,7 @@ class CallDetectionService:
         signal: dict[str, Any] = {
             "adapter": "host_audio_camera",
             "active": False,
+            "checked": False,
             "status": "ready",
             "observed_at": now,
             "error": None,
@@ -312,6 +382,7 @@ class CallDetectionService:
             signal["status"] = "error"
             signal["error"] = str(exc)
             return signal
+        signal["checked"] = True
         if seen.active:
             signal["active"] = True
             signal["status"] = seen.reason
@@ -319,125 +390,131 @@ class CallDetectionService:
             signal["status"] = "voice_app_listening"
         return signal
 
-    def test_signals(self) -> dict[str, Any]:
-        """Poll all enabled call-detection signals and return status + timestamp only."""
+    def _presence_signal(
+        self,
+        *,
+        provider: str,
+        adapter: str,
+        label: str,
+        url: str,
+        field: str,
+        active_states: frozenset[str],
+        cfg: dict[str, Any],
+        now: float,
+    ) -> dict[str, Any]:
+        """Ask one presence service. Status only, and never the token."""
+
+        signal: dict[str, Any] = {
+            "adapter": adapter,
+            "active": False,
+            "checked": False,
+            "status": "error",
+            "observed_at": now,
+            "error": None,
+        }
+        token, _ = self._resolve_token(provider, cfg)
+        if not token:
+            signal["status"] = "missing_token"
+            signal["error"] = (
+                f"No {label} token saved in Desktop vault or "
+                f"environment variable {cfg[f'{provider}_token_env']}."
+            )
+            return signal
+        try:
+            data = self._http_get(
+                url, {"Authorization": f"Bearer {token}", "Accept": "application/json"}, 4.0
+            )
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            signal["error"] = _plain_error(exc)
+            return signal
+        state = str(data.get(field) or "").strip()
+        if state.lower() in _UNKNOWN_PRESENCE:
+            signal["status"] = "unknown"
+            signal["error"] = f"{label} didn't say whether you're in a call."
+            return signal
+        signal.update(status=state, checked=True, active=state in active_states)
+        return signal
+
+    def remote_signals(self) -> list[dict[str, Any]]:
+        """The presence services that are turned on. Each check is a web request."""
+
         cfg = self._load()
         now = time.time()
         signals: list[dict[str, Any]] = []
-        reasons: list[str] = []
-
-        if cfg["host_audio_camera"]:
-            host = self._host_signal(cfg["voice_copilot_allowlist"], now)
-            signals.append(host)
-            if host["active"]:
-                reasons.append(f"host_audio_camera:{host['status']}")
-
         if cfg["graph_presence_enabled"]:
-            tok, _ = self._resolve_token("graph", cfg)
-            if not tok:
-                signals.append(
-                    {
-                        "adapter": "microsoft_graph_presence",
-                        "active": False,
-                        "status": "missing_token",
-                        "observed_at": now,
-                        "error": (
-                            "No Microsoft Graph token saved in Desktop vault or "
-                            f"environment variable {cfg['graph_token_env']}."
-                        ),
-                    }
+            signals.append(
+                self._presence_signal(
+                    provider="graph",
+                    adapter="microsoft_graph_presence",
+                    label="Microsoft Graph",
+                    url=self._graph_url,
+                    field="activity",
+                    active_states=_GRAPH_ACTIVE,
+                    cfg=cfg,
+                    now=now,
                 )
-            else:
-                try:
-                    data = self._http_get(
-                        self._graph_url,
-                        {"Authorization": f"Bearer {tok}", "Accept": "application/json"},
-                        4.0,
-                    )
-                    activity = str(data.get("activity") or "unknown")
-                    active = activity in _GRAPH_ACTIVE
-                    if active:
-                        reasons.append(f"microsoft_graph_presence:{activity}")
-                    signals.append(
-                        {
-                            "adapter": "microsoft_graph_presence",
-                            "active": active,
-                            "status": activity,
-                            "observed_at": now,
-                            "error": None,
-                        }
-                    )
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-                    signals.append(
-                        {
-                            "adapter": "microsoft_graph_presence",
-                            "active": False,
-                            "status": "error",
-                            "observed_at": now,
-                            "error": str(exc),
-                        }
-                    )
-
+            )
         if cfg["zoom_presence_enabled"]:
-            tok, _ = self._resolve_token("zoom", cfg)
-            if not tok:
-                signals.append(
-                    {
-                        "adapter": "zoom_presence",
-                        "active": False,
-                        "status": "missing_token",
-                        "observed_at": now,
-                        "error": (
-                            "No Zoom token saved in Desktop vault or "
-                            f"environment variable {cfg['zoom_token_env']}."
-                        ),
-                    }
+            signals.append(
+                self._presence_signal(
+                    provider="zoom",
+                    adapter="zoom_presence",
+                    label="Zoom",
+                    url=self._zoom_url,
+                    field="status",
+                    active_states=_ZOOM_ACTIVE,
+                    cfg=cfg,
+                    now=now,
                 )
-            else:
-                try:
-                    data = self._http_get(
-                        self._zoom_url,
-                        {"Authorization": f"Bearer {tok}", "Accept": "application/json"},
-                        4.0,
-                    )
-                    status = str(data.get("status") or "unknown")
-                    active = status in _ZOOM_ACTIVE
-                    if active:
-                        reasons.append(f"zoom_presence:{status}")
-                    signals.append(
-                        {
-                            "adapter": "zoom_presence",
-                            "active": active,
-                            "status": status,
-                            "observed_at": now,
-                            "error": None,
-                        }
-                    )
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-                    signals.append(
-                        {
-                            "adapter": "zoom_presence",
-                            "active": False,
-                            "status": "error",
-                            "observed_at": now,
-                            "error": str(exc),
-                        }
-                    )
+            )
+        return signals
 
+    def pause_reasons(self, signals: Sequence[Mapping[str, Any]]) -> list[str]:
+        """Why these signals pause, by the rule a run applies.
+
+        A presence service that is turned on but can't be read pauses too,
+        unless ``pause_on_stale_required`` is off.
+        """
+
+        stale_pauses = bool(self._load()["pause_on_stale_required"])
+        reasons = []
+        for signal in signals:
+            if signal["active"]:
+                reasons.append(f"{signal['adapter']}:{signal['status']}")
+            elif (
+                stale_pauses
+                and not signal["checked"]
+                and signal["adapter"] in {"microsoft_graph_presence", "zoom_presence"}
+            ):
+                reasons.append(f"{signal['adapter']}:stale_required")
+        return reasons
+
+    def test_signals(self) -> dict[str, Any]:
+        """Check every enabled call signal, and say which ones couldn't be checked."""
+
+        cfg = self._load()
+        now = time.time()
+        signals: list[dict[str, Any]] = []
+        if cfg["host_audio_camera"]:
+            signals.append(self._host_signal(cfg["voice_copilot_allowlist"], now))
+        signals.extend(self.remote_signals())
         if cfg["visual_call_controls"]:
+            # Neither this check nor a run reads the screen for a call.
             signals.append(
                 {
                     "adapter": "local_visual_call_controls",
                     "active": False,
-                    "status": "ready",
+                    "checked": False,
+                    "status": "not_supported",
                     "observed_at": now,
-                    "error": None,
+                    "error": _VISUAL_UNSUPPORTED,
                 }
             )
-
+        reasons = self.pause_reasons(signals)
         return {
             "ok": True,
             "paused": bool(reasons),
+            "coverage": coverage_of(signals),
             "reasons": reasons,
             "signals": signals,
         }

@@ -31,6 +31,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -3723,14 +3724,43 @@ class EngineDispatcher:
         except Exception as exc:
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
-    def _new_bundle_version(self, workflow_id: str) -> tuple[str, int, Path, dict]:
+    def _candidate_record_path(self, bundle_id: str) -> Path:
+        """Where the step editor records which version a candidate came from."""
+
+        return self.config.data_dir / "workflow_candidates" / f"{bundle_id}.json"
+
+    def _reserve_bundle_version(self, workflow_id: str) -> tuple[str, int, Path, dict]:
+        """Create an empty folder for a new version that nothing else uses.
+
+        ``mkdir`` without ``exist_ok`` is the reservation: once it succeeds,
+        the folder, its key and its records belong to the caller, who may
+        remove them if the save fails. An id that anything already uses is
+        skipped, so a caller can never remove an earlier version's files.
+        """
+
+        from openadapt_desktop.bundle_keys import load_bundle_key
+
         source = self.services.db.get_bundle(workflow_id)
         if source is None:
             raise ValueError(f"Unknown workflow {workflow_id}")
         version = int(source.get("version") or 1) + 1
-        new_id = f"{workflow_id}-v{version}-{uuid.uuid4().hex[:6]}"
-        destination = self.config.data_dir / "bundles" / new_id
-        return new_id, version, destination, source
+        bundles = ensure_private_dir(self.config.data_dir / "bundles")
+        for _attempt in range(20):
+            new_id = f"{workflow_id}-v{version}-{uuid.uuid4().hex[:6]}"
+            if (
+                self.services.db.get_bundle(new_id) is not None
+                or os.path.lexists(self._candidate_record_path(new_id))
+                or os.path.lexists(self.config.data_dir / "check_setup" / f"{new_id}.json")
+                or load_bundle_key(new_id) is not None
+            ):
+                continue
+            destination = bundles / new_id
+            try:
+                os.makedirs(destination, mode=0o700, exist_ok=False)
+            except FileExistsError:
+                continue
+            return new_id, version, destination, source
+        raise ValueError("Desktop couldn't find a free name for the new version. Try again.")
 
     def _register_bundle_version(
         self,
@@ -3741,13 +3771,11 @@ class EngineDispatcher:
         source: dict,
         status: str,
     ) -> None:
+        # One write: a failure leaves no row that names a missing folder.
         self.services.db.insert_bundle(
             bundle_id,
             str(destination),
             capture_id=source.get("capture_id"),
-        )
-        self.services.db.update_bundle(
-            bundle_id,
             workflow_name=source.get("workflow_name") or "",
             version=version,
             steps=int(source.get("steps") or 0),
@@ -3764,13 +3792,18 @@ class EngineDispatcher:
         from openadapt_desktop.qualification_lifecycle import copy_bundle_version
 
         workflow_id = str(params.get("workflow_id") or "")
+        # What this attempt created, and so the only things it may remove.
+        created_dir: Path | None = None
+        created_key: str | None = None
         try:
             source_path = self._qualification_bundle_dir(workflow_id)
-            new_id, version, destination, source = self._new_bundle_version(workflow_id)
-            copy_bundle_version(source_path, destination)
+            new_id, version, destination, source = self._reserve_bundle_version(workflow_id)
+            created_dir = destination
+            copy_bundle_version(source_path, destination, reserved=True)
             encrypted = (destination / "workflow.json.enc").is_file()
             if encrypted:
                 copy_bundle_key(workflow_id, new_id)
+                created_key = new_id
             self._register_bundle_version(
                 bundle_id=new_id,
                 version=version,
@@ -3780,10 +3813,10 @@ class EngineDispatcher:
             )
             return {"ok": True, "workflow_id": new_id, "version": version}
         except Exception as exc:
-            if "destination" in locals():
-                shutil.rmtree(destination, ignore_errors=True)
-            if "new_id" in locals():
-                delete_bundle_key(new_id)
+            if created_dir is not None:
+                shutil.rmtree(created_dir, ignore_errors=True)
+            if created_key is not None:
+                delete_bundle_key(created_key)
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
     def seal_qualification_workflow(self, **params: Any) -> dict:
@@ -3792,9 +3825,14 @@ class EngineDispatcher:
         import shutil
 
         from openadapt_desktop.bundle_keys import delete_bundle_key, generate_bundle_key
+        from openadapt_desktop.check_setup import carry_to_sealed, drop_carried
         from openadapt_desktop.qualification import inspect_bundle, seal_qualification_bundle
 
         workflow_id = str(params.get("workflow_id") or "")
+        # What this attempt created, and so the only things it may remove.
+        created_dir: Path | None = None
+        created_key: str | None = None
+        carried: str | None = None
         try:
             source_path = self._qualification_bundle_dir(workflow_id)
             current = inspect_bundle(
@@ -3804,14 +3842,20 @@ class EngineDispatcher:
             )
             if current["graph"]["bundle"]["encrypted"]:
                 raise ValueError("This workflow version is already sealed and encrypted")
-            new_id, version, destination, source = self._new_bundle_version(workflow_id)
+            new_id, version, destination, source = self._reserve_bundle_version(workflow_id)
+            created_dir = destination
             key = generate_bundle_key(new_id)
+            created_key = new_id
             verified = seal_qualification_bundle(
                 source_path,
                 destination,
                 workflow_id=new_id,
                 destination_key=key,
+                reserved=True,
             )
+            # Before the row exists: once it does, the version stays.
+            carried = new_id
+            carry_to_sealed(self.config.data_dir, workflow_id, new_id)
             self._register_bundle_version(
                 bundle_id=new_id,
                 version=version,
@@ -3823,9 +3867,6 @@ class EngineDispatcher:
                     else "qualification_pending"
                 ),
             )
-            from openadapt_desktop.check_setup import carry_to_sealed
-
-            carry_to_sealed(self.config.data_dir, workflow_id, new_id)
             return {
                 "ok": True,
                 "workflow_id": new_id,
@@ -3833,10 +3874,12 @@ class EngineDispatcher:
                 "certification_current": verified.get("certification_current", False),
             }
         except Exception as exc:
-            if "destination" in locals():
-                shutil.rmtree(destination, ignore_errors=True)
-            if "new_id" in locals():
-                delete_bundle_key(new_id)
+            if created_dir is not None:
+                shutil.rmtree(created_dir, ignore_errors=True)
+            if created_key is not None:
+                delete_bundle_key(created_key)
+            if carried is not None:
+                drop_carried(self.config.data_dir, carried)
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
     def export_qualification_workflow(self, **params: Any) -> dict:
@@ -5126,6 +5169,9 @@ class EngineDispatcher:
         Refuses before Flow is invoked when the values don't match the task's
         inputs, when an earlier item of this task may have saved and nobody
         has checked the record yet, or when the same item is already done.
+
+        With ``proposal_id``, the run starts only if that proposal is still
+        exactly what the person reviewed, and starting uses it up.
         """
 
         from openadapt_desktop.item_vault import ItemVaultError
@@ -5193,7 +5239,12 @@ class EngineDispatcher:
         except ItemVaultError as exc:
             return self._pre_action_refusal(str(exc))
         done_digests = {digest, legacy_inputs_digest(workflow_id, values)}
-        if not params.get("allow_repeat") and retry_of is None:
+        # Reading the same thing again is safe, and a workflow with no inputs
+        # is the same item every time.
+        reads_only = params.get("proposal_id") is not None and self.voice_intents.only_reads(
+            str(params["proposal_id"])
+        )
+        if not params.get("allow_repeat") and retry_of is None and not reads_only:
             for row in self.services.db.list_work_items(
                 workflow_id=workflow_id,
                 statuses=tuple(COMPLETED_STATUSES),
@@ -5202,6 +5253,29 @@ class EngineDispatcher:
                     return self._pre_action_refusal(
                         "This item is already done, so OpenAdapt didn't enter it again."
                     )
+
+        if params.get("proposal_id") is not None:
+            # The last check before the item exists: from here the proposal is
+            # gone, so nothing can start it a second time.
+            from openadapt_desktop.voice_intent_service import IntentRefused, RecordNotConfirmed
+
+            try:
+                self.voice_intents.claim(
+                    str(params["proposal_id"]),
+                    workflow_id=workflow_id,
+                    values=values,
+                    open_record=params.get("open_record"),
+                )
+            except RecordNotConfirmed as exc:
+                return {**self._pre_action_refusal(str(exc)), "proposal_open": True}
+            except IntentRefused as exc:
+                return self._pre_action_refusal(str(exc))
+            except Exception as exc:
+                # The message could hold a value. Log only what kind it was.
+                logger.warning("A proposal couldn't be checked: {kind}", kind=type(exc).__name__)
+                return self._pre_action_refusal(
+                    "OpenAdapt couldn't check this proposal again, so it didn't start it."
+                )
 
         batch_id = str(params.get("batch_id") or new_id("batch"))
         try:

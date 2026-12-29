@@ -3419,6 +3419,9 @@ select.input:focus {
   justify-content: space-between;
   gap: var(--space-3);
 }
+.proposal-review {
+  margin-bottom: var(--space-3);
+}
 .proposals .row {
   margin-top: var(--space-2);
 }

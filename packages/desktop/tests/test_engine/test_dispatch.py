@@ -1037,7 +1037,7 @@ class TestLibraryCommands:
             def ensure_browser_runtime(self, _progress) -> None:
                 return None
 
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 self.replay_called = True
@@ -1159,7 +1159,7 @@ class TestLibraryCommands:
             def ensure_browser_runtime(self, _progress) -> None:
                 return None
 
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 self.replay_called = True
@@ -1480,7 +1480,7 @@ class TestLibraryCommands:
                 progress("checking", "Checking")
                 progress("ready", "Ready")
 
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 assert config is None
@@ -1544,7 +1544,7 @@ class TestLibraryCommands:
             def ensure_browser_runtime(self, _progress) -> None:
                 raise AssertionError("RDP must not provision Chromium")
 
-            def replay(self, target_bundle, out_dir, *, config):
+            def replay(self, target_bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 assert config is not None
@@ -1613,6 +1613,7 @@ class TestLibraryCommands:
                 approval_mode,
                 approval_wait_s,
                 config_sha256=None,
+                env_overrides=None,
             ):
                 from openadapt_desktop.flow_bridge import FlowResult
 
@@ -1671,7 +1672,7 @@ class TestLibraryCommands:
             def ensure_browser_runtime(self, _progress) -> None:
                 raise AssertionError("config-only RDP must not provision Chromium")
 
-            def replay(self, target_bundle, out_dir, *, config):
+            def replay(self, target_bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 calls.append((target_bundle, out_dir, config))
@@ -1774,7 +1775,7 @@ class TestLibraryCommands:
         db.insert_bundle("bnd1", str(bundle), capture_id="cap1")
 
         class Bridge:
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 return FlowResult(
@@ -1827,7 +1828,7 @@ class TestLibraryCommands:
         db.insert_bundle("bnd1", str(bundle), capture_id="cap1")
 
         class Bridge:
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 (out_dir / "report.json").write_text(json.dumps(report))
@@ -1885,7 +1886,7 @@ class TestLibraryCommands:
         db.insert_bundle("bnd1", str(bundle), capture_id="cap1")
 
         class Bridge:
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 (out_dir / "report.json").write_text(
@@ -1950,7 +1951,7 @@ class TestLibraryCommands:
         )
 
         class Bridge:
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 (out_dir / "report.json").write_text(
@@ -2123,7 +2124,7 @@ class TestLibraryCommands:
         db.insert_bundle("bnd1", str(bundle), capture_id="cap1")
 
         class Bridge:
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 raise RuntimeError("Patient Jane Doe secret endpoint")
 
         disp.services._flow_bridge = Bridge()
@@ -2154,7 +2155,7 @@ class TestLibraryCommands:
         db.insert_bundle("bnd1", str(bundle), capture_id="cap1")
 
         class Bridge:
-            def replay(self, _bundle, out_dir, *, config):
+            def replay(self, _bundle, out_dir, *, config, env_overrides=None):
                 from openadapt_desktop.flow_bridge import FlowResult
 
                 (out_dir / "report.json").write_text(

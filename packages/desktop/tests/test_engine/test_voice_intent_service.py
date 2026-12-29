@@ -168,15 +168,13 @@ def test_a_structured_request_becomes_a_waiting_proposal(desk: Desk, report: str
         surface_context=RECORD,
     )
     assert answer["status"] == "ready_for_confirmation" and answer["ok"] is True
-    assert answer["params"] == {"count": 3}
-    assert answer["authority"] == "read_only" and answer["saves"] is False
-    assert answer["requires_human_click"] is True
-    assert "show reports (count: 3)" in answer["summary"]
+    assert answer["authority"] == "read_only" and answer["requires_human_click"] is True
     assert "Nothing has run" in answer["summary"]
-    # The record's text is hashed, never kept.
-    assert len(answer["record_sha256"]) == 64 and "1042" not in json.dumps(answer)
 
     (waiting,) = desk.waiting()
+    assert waiting["params"] == {"count": 3} and waiting["saves"] is False
+    # The record's text is hashed, never kept.
+    assert len(waiting["record_sha256"]) == 64 and "1042" not in json.dumps([answer, waiting])
     assert waiting["proposal_id"] == answer["proposal_id"] and waiting["requested_by"] == "person"
     assert ("intent_proposals_changed", {"proposal_id": answer["proposal_id"]}) in desk.events
 
@@ -248,7 +246,7 @@ def test_a_request_never_gets_more_authority_than_it_asked_for(saving: Desk) -> 
 
     draft = ask("wf-draft", "stage_draft", priority="urgent")
     assert draft["status"] == "ready_for_confirmation"
-    assert draft["authority"] == "stage_draft" and draft["saves"] is True
+    assert draft["authority"] == "stage_draft" and saving.waiting()[0]["saves"] is True
     # Asking for more than the workflow does doesn't raise what it may do.
     assert ask("wf-draft", "commit_final", priority="urgent")["authority"] == "stage_draft"
 
@@ -296,9 +294,7 @@ def test_an_unapproved_workflow_is_refused(desk: Desk, report: str) -> None:
     request["workflow_id"] = "wf-open"
     assert "hasn't approved" in desk.ask("invoke_workflow", **request)["error"]
 
-    spoken = desk.ask(
-        "propose_voice_command", transcript="run show orders", surface_context=RECORD
-    )
+    spoken = desk.ask("propose_voice_command", transcript="run show orders", surface_context=RECORD)
     assert spoken["status"] == "clarify" and desk.waiting() == []
 
 
@@ -347,8 +343,9 @@ def say(desk: Desk, transcript: Any, **params: Any) -> dict:
 def test_speech_becomes_the_same_kind_of_proposal(desk: Desk, report: str) -> None:
     answer = say(desk, "Show reports count three.")
     assert answer["status"] == "ready_for_confirmation", answer
-    assert answer["workflow_id"] == report and answer["params"] == {"count": 3}
-    assert answer["source"] == "voice" and answer["requires_human_click"] is True
+    assert answer["workflow_id"] == report and answer["requires_human_click"] is True
+    (waiting,) = desk.waiting()
+    assert waiting["params"] == {"count": 3} and waiting["source"] == "voice"
 
 
 def test_spoken_saves_wait_for_a_person_and_need_authority(saving: Desk) -> None:
@@ -357,7 +354,7 @@ def test_spoken_saves_wait_for_a_person_and_need_authority(saving: Desk) -> None
     assert say(saving, words)["status"] == "refused"
     answer = say(saving, words, authority="stage_draft")
     assert answer["status"] == "ready_for_confirmation", answer
-    assert answer["authority"] == "stage_draft" and answer["saves"] is True
+    assert answer["authority"] == "stage_draft" and saving.waiting()[0]["saves"] is True
     assert [item["proposal_id"] for item in saving.waiting()] == [answer["proposal_id"]]
 
 
@@ -464,7 +461,84 @@ def test_proposals_expire_and_the_list_is_bounded(desk: Desk, report: str) -> No
     assert desk.waiting() == []
 
 
+# ----------------------------------------------------------------- fixed values
+
+
+@pytest.fixture
+def fixed(desk: Desk) -> str:
+    """An approved workflow whose region Check it keeps the same on every item."""
+
+    from openadapt_desktop.check_setup import SetupStore
+
+    desk.add(
+        "wf-fixed",
+        Step(id="read", intent="View items", action=ActionKind.WAIT),
+        specs=[ParamSpec(name="region"), ParamSpec(name="item")],
+        name="look up item",
+    )
+    store = SetupStore(desk.config.data_dir)
+    setup = store.load("wf-fixed")
+    setup["fixed_values"] = {"region": "Region-Secret-East"}
+    store.save("wf-fixed", setup)
+    return desk.approve("wf-fixed")
+
+
+def test_a_different_fixed_value_is_refused_without_saying_the_saved_one(
+    desk: Desk, fixed: str
+) -> None:
+    def ask(**params: Any) -> dict:
+        return desk.ask("invoke_workflow", workflow_id=fixed, params=params, authority="read_only")
+
+    refused = ask(item="report", region="West")
+    assert refused["status"] == "refused" and "one fixed value for region" in refused["error"]
+    assert "Secret-East" not in json.dumps(refused) and desk.waiting() == []
+
+    # Leaving it out, or giving the same value, shows the saved value for review.
+    for params in ({"item": "report"}, {"item": "report", "region": "Region-Secret-East"}):
+        answer = ask(**params)
+        assert answer["status"] == "ready_for_confirmation"
+        assert desk.waiting()[0]["params"] == {"item": "report", "region": "Region-Secret-East"}
+
+
 # ------------------------------------------------------------- socket and MCP
+
+
+REPLY_FIELDS = {
+    "ok",
+    "status",
+    "proposal_id",
+    "workflow_id",
+    "authority",
+    "requires_human_click",
+    "expires_at",
+    "summary",
+}
+
+
+def test_no_value_goes_back_to_the_agent(desk: Desk, fixed: str, running: str) -> None:
+    request = {
+        "workflow_id": fixed,
+        "params": {"item": "Item-Secret-77"},
+        "authority": "read_only",
+        "surface_context": RECORD,
+    }
+    raw = agent_mcp.call_desktop("invoke_workflow", request)
+    replied = agent_mcp.handle("invoke_workflow", request)
+    for answer in (raw, replied):
+        assert set(answer) == REPLY_FIELDS and answer["status"] == "ready_for_confirmation"
+        assert "Secret" not in json.dumps(answer)
+    # The person still sees every value that will be used.
+    assert desk.waiting()[0]["params"] == {
+        "item": "Item-Secret-77",
+        "region": "Region-Secret-East",
+    }
+
+
+def test_an_older_desktop_reply_is_trimmed_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        agent_mcp, "call_desktop", lambda *args: {"ok": True, "params": {"a": "x"}, "status": "s"}
+    )
+    assert agent_mcp.handle("invoke_workflow", {}) == {"ok": True, "status": "s"}
 
 
 @pytest.fixture

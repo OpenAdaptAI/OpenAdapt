@@ -553,6 +553,8 @@ export interface RunItemResponse {
   item?: WorkItem;
   report?: RunReport;
   pre_action_refusal?: boolean;
+  /** Nothing started and the proposal still waits: the record wasn't confirmed. */
+  proposal_open?: boolean;
   error?: string;
 }
 

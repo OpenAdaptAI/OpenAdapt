@@ -38,6 +38,7 @@ import { Stops } from "./screens/Stops";
 import { Results } from "./screens/Results";
 import { CheckIt } from "./screens/CheckIt";
 import { RunIt } from "./screens/RunIt";
+import type { IntentProposal } from "./lib/proposals";
 import { Sample } from "./screens/Sample";
 import { Advanced } from "./screens/Advanced";
 import { WorkflowLibrary } from "./screens/WorkflowLibrary";
@@ -70,7 +71,7 @@ type Route =
   | { name: "results" }
   | { name: "sample" }
   | { name: "check"; id: string; firstWorkflow?: boolean }
-  | { name: "run"; id: string; values?: Record<string, string> }
+  | { name: "run"; id: string; proposal?: IntentProposal }
   | { name: "advanced" }
   | { name: "setup" }
   | { name: "library" }
@@ -1163,7 +1164,9 @@ export default function App() {
             onSample={() => setRoute({ name: "sample" })}
             onCheck={(id) => void openCheck(id)}
             onRun={(id) => setRoute({ name: "run", id })}
-            onOpenProposal={(id, values) => setRoute({ name: "run", id, values })}
+            onOpenProposal={(proposal) =>
+              setRoute({ name: "run", id: proposal.workflow_id, proposal })
+            }
             onNeedsYou={() => setRoute({ name: "needs" })}
             onWatch={(id) => {
               if (firstWorkflowState?.workflow_id === id) {
@@ -1221,7 +1224,7 @@ export default function App() {
         {route.name === "run" && (
           <RunIt
             workflowId={route.id}
-            proposedValues={route.values}
+            proposal={route.proposal}
             onCheck={(id) => void openCheck(id)}
             onSwitchWorkflow={(id) => setRoute({ name: "run", id })}
             onNeedsYou={() => {

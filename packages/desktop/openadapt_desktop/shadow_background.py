@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from openadapt_desktop.flow_features import FlowFeatureUnavailable, flow_feature
+
 DEFAULT_EXCLUDED_APPS: tuple[str, ...] = (
     "1Password",
     "Bitwarden",
@@ -98,17 +100,24 @@ def _default_active_window() -> tuple[str, str]:
 def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
     """Return a callable that reports whether a call or meeting is active.
 
-    Combines configured multi-signal call detection (Microsoft Graph presence,
-    Zoom presence, host mic/camera) when ``data_dir`` is provided, with a
-    5-second cache so background polling does not spam presence endpoints.
+    This computer's microphone and camera are read every time, so a call that
+    just started is never missed. Only the presence services (Microsoft Graph,
+    Zoom) are cached, for 5 seconds, because each check is a web request.
     """
+    presence: Any = None
     monitor_class: Any = None
     if sys.platform == "win32":
         try:
-            mod = importlib.import_module(".".join(("openadapt_flow", "runtime", "human_yield")))
-            monitor_class = mod.Win32AudioCaptureMonitor
-        except (ImportError, AttributeError):
-            monitor_class = None
+            presence = flow_feature("runtime.call_presence")
+        except FlowFeatureUnavailable:
+            # An older Flow can still watch the microphone.
+            try:
+                mod = importlib.import_module(
+                    ".".join(("openadapt_flow", "runtime", "human_yield"))
+                )
+                monitor_class = mod.Win32AudioCaptureMonitor
+            except (ImportError, AttributeError):
+                monitor_class = None
 
     call_svc: Any = None
     if data_dir is not None:
@@ -119,23 +128,30 @@ def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
         except (ImportError, OSError):
             call_svc = None
 
-    cache: dict[str, Any] = {"ts": 0.0, "paused": False}
+    cache: dict[str, Any] = {"ts": None, "paused": False}
+
+    def _local_call() -> bool:
+        # Read the list each time, so a change in Settings applies at once.
+        allowed = call_svc.voice_copilots() if call_svc is not None else []
+        if presence is not None:
+            adapter = presence.HostAudioCameraAdapter(exempt_processes=allowed)
+            return bool(adapter.poll(time.time()).active)
+        if monitor_class is not None:
+            return bool(monitor_class(ignored_processes=allowed).active_capture_processes())
+        return False
 
     def _check() -> bool:
-        if monitor_class is not None:
-            # Read the list each time, so a change in Settings applies at once.
-            allowed = call_svc.voice_copilots() if call_svc is not None else []
-            if monitor_class(ignored_processes=allowed).active_capture_processes():
-                return True
+        if _local_call():
+            return True
         if call_svc is None:
             return False
         now = time.monotonic()
-        if now - float(cache["ts"]) >= 5.0:
+        if cache["ts"] is None or now - float(cache["ts"]) >= 5.0:
             try:
-                res = call_svc.test_signals()
-                cache["paused"] = bool(res.get("paused"))
+                cache["paused"] = bool(call_svc.pause_reasons(call_svc.remote_signals()))
             except (OSError, ValueError, RuntimeError):
-                cache["paused"] = False
+                # Not knowing is not an all-clear.
+                cache["paused"] = True
             cache["ts"] = now
         return bool(cache["paused"])
 

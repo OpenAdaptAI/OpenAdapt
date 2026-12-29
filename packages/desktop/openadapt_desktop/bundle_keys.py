@@ -79,7 +79,7 @@ def bundle_key_environment(bundle_id: str) -> dict[str, str]:
 
 
 def run_environment(bundle_id: str, data_dir: Path) -> dict[str, str]:
-    """The bundle's key plus the voice apps this run may hear without pausing."""
+    """The bundle's key plus the call checks and voice apps from Settings."""
 
     from openadapt_desktop.call_detection_service import CallDetectionService
 

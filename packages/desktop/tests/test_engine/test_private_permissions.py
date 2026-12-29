@@ -130,7 +130,7 @@ def test_replay_run_folder_is_private(tmp_path: Path) -> None:
     seen: dict[str, int] = {}
 
     class Bridge:
-        def replay(self, _bundle, out_dir, *, config):
+        def replay(self, _bundle, out_dir, *, config, env_overrides=None):
             from openadapt_desktop.flow_bridge import FlowResult
 
             seen["runs"] = _mode(out_dir.parent)

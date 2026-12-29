@@ -46,10 +46,11 @@ describe("CallDetectionSettingsCard", () => {
       .mockResolvedValueOnce({
         ok: true,
         paused: true,
+        coverage: "active_call",
         reasons: ["microsoft_graph_presence:InACall"],
         signals: [
-          { adapter: "host_audio_camera", active: false, status: "ready" },
-          { adapter: "microsoft_graph_presence", active: true, status: "InACall" },
+          { adapter: "host_audio_camera", active: false, checked: true, status: "ready" },
+          { adapter: "microsoft_graph_presence", active: true, checked: true, status: "InACall" },
         ],
       });
 
@@ -79,9 +80,11 @@ describe("CallDetectionSettingsCard", () => {
     const input = await screen.findByLabelText("Approved voice apps", { selector: "input" });
     expect(
       screen.getByText(
-        /Apps that listen for your voice commands without pausing runs\. Active calls always still pause\./,
+        /Apps that listen for your voice commands without pausing runs\. While one listens, a call still pauses a run only if another check above is turned on, works, and sees it\./,
       ),
     ).toBeTruthy();
+    expect(screen.queryByText(/always still pause/)).toBeNull();
+    expect(screen.getByText(/Runs in a browser don.t pause for calls\./)).toBeTruthy();
     // Nothing is approved until the person adds it.
     expect(screen.queryByRole("list", { name: "Approved voice apps" })).toBeNull();
 
@@ -109,6 +112,86 @@ describe("CallDetectionSettingsCard", () => {
       voice_copilots_reach_runs: false,
     });
     render(<CallDetectionSettingsCard />);
-    expect(await screen.findByText(/Runs in this version of Desktop don.t use this list yet\./)).toBeTruthy();
+    expect(await screen.findByText(/Runs in this version of Desktop don.t use this list or these call checks yet\./)).toBeTruthy();
+  });
+
+  it.each([
+    {
+      name: "an unavailable check alone",
+      result: {
+        paused: false,
+        coverage: "no_coverage",
+        signals: [
+          {
+            adapter: "host_audio_camera",
+            active: false,
+            checked: false,
+            status: "not_checked",
+            error: "Only on Windows.",
+          },
+        ],
+      },
+      title: "No call check could run. A call would be missed",
+    },
+    {
+      name: "one check that failed beside one that ran",
+      result: {
+        paused: true,
+        coverage: "incomplete_coverage",
+        signals: [
+          { adapter: "host_audio_camera", active: false, checked: true, status: "ready" },
+          {
+            adapter: "zoom_presence",
+            active: false,
+            checked: false,
+            status: "error",
+            error: "HTTP 401",
+          },
+        ],
+      },
+      title: "Some call checks couldn't run (would pause)",
+    },
+    {
+      name: "nothing turned on",
+      result: { paused: false, coverage: "no_coverage", signals: [] },
+      title: "No call checks are turned on",
+    },
+  ])("never says clear for $name", async ({ result, title }) => {
+    vi.mocked(engineInvoke).mockResolvedValue({ ok: true, reasons: [], ...result });
+    const { container } = render(<CallDetectionSettingsCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Check signals now" }));
+    expect(await screen.findByText(title)).toBeTruthy();
+    expect(screen.queryByText(/signals are clear/)).toBeNull();
+    // Green marks only a check that ran.
+    expect(container.querySelectorAll(".pill-ok")).toHaveLength(
+      result.signals.filter((signal) => signal.checked).length,
+    );
+    expect(container.querySelector(".callout.warn")).toBeTruthy();
+  });
+
+  it("says clear when every enabled check ran", async () => {
+    vi.mocked(engineInvoke).mockResolvedValue({
+      ok: true,
+      paused: false,
+      coverage: "verified_clear",
+      reasons: [],
+      signals: [{ adapter: "host_audio_camera", active: false, checked: true, status: "ready" }],
+    });
+    const { container } = render(<CallDetectionSettingsCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Check signals now" }));
+    expect(await screen.findByText("All checked call signals are clear")).toBeTruthy();
+    expect(container.querySelectorAll(".pill-ok")).toHaveLength(1);
+  });
+
+  it("doesn't offer the on-screen check when nothing can do it", async () => {
+    vi.mocked(engineTry).mockResolvedValue({
+      host_audio_camera: true,
+      visual_call_controls: false,
+      visual_call_controls_supported: false,
+    });
+    render(<CallDetectionSettingsCard />);
+    await screen.findByText(/Not available in this version\./);
+    const box = screen.getByLabelText(/Detect visible meeting controls/) as HTMLInputElement;
+    expect(box.disabled).toBe(true);
   });
 });

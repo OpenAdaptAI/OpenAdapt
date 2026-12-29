@@ -352,13 +352,17 @@ class WorkflowPatchService:
         from openadapt_desktop.qualification_lifecycle import copy_bundle_version
 
         dispatcher = self._dispatcher
-        candidate_id, version, destination, row = dispatcher._new_bundle_version(workflow_id)
+        # A folder nothing else uses. From here on this attempt owns it, and it
+        # removes only what it created itself.
+        candidate_id, version, destination, row = dispatcher._reserve_bundle_version(workflow_id)
         encrypted = (source / "workflow.json.enc").is_file()
-        record = dispatcher.config.data_dir / "workflow_candidates" / f"{candidate_id}.json"
+        record = dispatcher._candidate_record_path(candidate_id)
+        created_key = created_record = False
         try:
-            copy_bundle_version(source, destination)
+            copy_bundle_version(source, destination, reserved=True)
             if encrypted:
                 copy_bundle_key(workflow_id, candidate_id)
+                created_key = True
             _write_candidate(workflow, destination, encrypted=encrypted, key=key)
             saved = type(workflow).load(destination, key=key)
             if [step.id for step in saved.steps] != [step.id for step in workflow.steps]:
@@ -374,6 +378,7 @@ class WorkflowPatchService:
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
+            created_record = True
             dispatcher._register_bundle_version(
                 bundle_id=candidate_id,
                 version=version,
@@ -383,8 +388,9 @@ class WorkflowPatchService:
             )
         except Exception:
             shutil.rmtree(destination, ignore_errors=True)
-            record.unlink(missing_ok=True)
-            if encrypted:
+            if created_record:
+                record.unlink(missing_ok=True)
+            if created_key:
                 delete_bundle_key(candidate_id)
             raise
         return candidate_id, version
@@ -422,11 +428,17 @@ def _write_candidate(
 
 
 def _write_record(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write a new record, or leave none. An existing record is never touched."""
+
     ensure_private_dir(path.parent)
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-    make_private_file(path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+        make_private_file(path)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def workflow_patch_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, Any]]]:
