@@ -850,9 +850,12 @@ def ticket_workbench_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[s
         workflows: list[dict[str, Any]] = []
         workflow_inputs: dict[str, list[str]] = {}
         try:
-            wf_res = dispatcher.list_workflows()
-            workflows = list(wf_res.get("workflows") or [])
-        except (OSError, ValueError, RuntimeError):
+            wf_res = dispatcher.get_workflows()
+            if isinstance(wf_res, list):
+                workflows = list(wf_res)
+            elif isinstance(wf_res, Mapping):
+                workflows = list(wf_res.get("workflows") or [])
+        except (OSError, ValueError, RuntimeError, AttributeError):
             workflows = []
         return _svc().analyze_and_draft(
             client_id=str(params.get("client_id") or ""),
