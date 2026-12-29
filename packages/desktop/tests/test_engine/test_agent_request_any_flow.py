@@ -43,6 +43,19 @@ def test_an_approved_workflow_can_be_proposed_by_name(
 
     monkeypatch.setattr(flow_qualification, "current_certification_matches", lambda *a, **k: True)
     answer = dispatcher.dispatch("invoke_workflow", request)
-    db.close()
     assert answer["ok"] and answer["requires_human_click"] is True, answer
     assert answer["authority"] == "read_only"
+
+    # The person starts it once. It has no inputs, and it can't start again.
+    runs: list[dict] = []
+
+    def record(self: EngineDispatcher, params: dict, **kwargs: object) -> dict:
+        runs.append(params["_item_inputs"])
+        return {"ok": True, "outcome": "VERIFIED", "transaction_outcome": "VERIFIED", "run_id": "r"}
+
+    monkeypatch.setattr(EngineDispatcher, "_replay_or_run", record)
+    start = {"workflow_id": "wf-1", "inputs": {}, "proposal_id": answer["proposal_id"]}
+    assert dispatcher.dispatch("run_item", start)["ok"] is True
+    again = dispatcher.dispatch("run_item", {**start, "allow_repeat": True})
+    db.close()
+    assert again["pre_action_refusal"] is True and runs == [{}]
