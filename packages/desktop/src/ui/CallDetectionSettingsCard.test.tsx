@@ -72,4 +72,43 @@ describe("CallDetectionSettingsCard", () => {
       await screen.findByText(/Active call signal detected \(would pause\)/),
     ).toBeTruthy();
   });
+
+  it("adds and removes approved voice apps and saves the list", async () => {
+    vi.mocked(engineInvoke).mockResolvedValue({ ok: true });
+    render(<CallDetectionSettingsCard />);
+    const input = await screen.findByLabelText("Approved voice apps", { selector: "input" });
+    expect(
+      screen.getByText(
+        /Apps that listen for your voice commands without pausing runs\. Active calls always still pause\./,
+      ),
+    ).toBeTruthy();
+    // Nothing is approved until the person adds it.
+    expect(screen.queryByRole("list", { name: "Approved voice apps" })).toBeNull();
+
+    const add = screen.getByRole("button", { name: "Add app" });
+    expect((add as HTMLButtonElement).disabled).toBe(true);
+    for (const name of ["  notes-by-voice ", "NOTES-BY-VOICE", "desk helper"]) {
+      fireEvent.change(input, { target: { value: name } });
+      fireEvent.click(add);
+    }
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove desk helper" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save call-pause settings" }));
+    await waitFor(() =>
+      expect(engineInvoke).toHaveBeenCalledWith(
+        CMD.SET_CALL_DETECTION_CONFIG,
+        expect.objectContaining({ voice_copilot_allowlist: ["notes-by-voice"] }),
+      ),
+    );
+  });
+
+  it("says when this version's runs can't use the voice app list", async () => {
+    vi.mocked(engineTry).mockResolvedValue({
+      host_audio_camera: true,
+      voice_copilots_reach_runs: false,
+    });
+    render(<CallDetectionSettingsCard />);
+    expect(await screen.findByText(/Runs in this version of Desktop don.t use this list yet\./)).toBeTruthy();
+  });
 });

@@ -16,6 +16,10 @@ export interface CallDetectionConfigState {
   visual_call_controls: boolean;
   pause_on_stale_required: boolean;
   clear_hold_s: number;
+  /** Apps that may use the microphone without pausing a run. */
+  voice_copilot_allowlist?: string[];
+  /** False when this build's runs can't use the list. */
+  voice_copilots_reach_runs?: boolean;
 }
 
 interface CallTestSignal {
@@ -41,12 +45,14 @@ const DEFAULT_CFG: CallDetectionConfigState = {
   visual_call_controls: false,
   pause_on_stale_required: true,
   clear_hold_s: 15,
+  voice_copilot_allowlist: [],
 };
 
 export function CallDetectionSettingsCard() {
   const [cfg, setCfg] = useState<CallDetectionConfigState>(DEFAULT_CFG);
   const [graphTokenInput, setGraphTokenInput] = useState("");
   const [zoomTokenInput, setZoomTokenInput] = useState("");
+  const [voiceAppInput, setVoiceAppInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<CallTestResult | null>(null);
@@ -60,6 +66,17 @@ export function CallDetectionSettingsCard() {
       DEFAULT_CFG,
     ).then(setCfg);
   }, []);
+
+  const voiceApps = cfg.voice_copilot_allowlist ?? [];
+
+  function addVoiceApp() {
+    const name = voiceAppInput.trim();
+    if (!name) return;
+    if (!voiceApps.some((item) => item.toLowerCase() === name.toLowerCase())) {
+      setCfg({ ...cfg, voice_copilot_allowlist: [...voiceApps, name] });
+    }
+    setVoiceAppInput("");
+  }
 
   async function save() {
     setSaving(true);
@@ -77,6 +94,7 @@ export function CallDetectionSettingsCard() {
         visual_call_controls: cfg.visual_call_controls,
         pause_on_stale_required: cfg.pause_on_stale_required,
         clear_hold_s: cfg.clear_hold_s,
+        voice_copilot_allowlist: voiceApps,
       });
       if (!res.ok) {
         setError(res.error || "Could not save call-detection settings.");
@@ -327,6 +345,66 @@ export function CallDetectionSettingsCard() {
             in memory)
           </span>
         </label>
+        <Field
+          label="Approved voice apps"
+          hint="Apps that listen for your voice commands without pausing runs. Active calls always still pause. Don't add a browser or an app you make calls with: its microphone would no longer count as a call."
+          htmlFor="call-voice-app"
+        >
+          <div className="row" style={{ gap: 6 }}>
+            <input
+              id="call-voice-app"
+              className="input"
+              value={voiceAppInput}
+              maxLength={128}
+              placeholder="The app's name, such as app.exe"
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => setVoiceAppInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addVoiceApp();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              type="button"
+              disabled={!voiceAppInput.trim()}
+              onClick={addVoiceApp}
+            >
+              Add app
+            </Button>
+          </div>
+        </Field>
+        {cfg.voice_copilots_reach_runs === false && (
+          <p className="simple-sub">
+            Runs in this version of Desktop don&rsquo;t use this list yet.
+          </p>
+        )}
+        {voiceApps.length > 0 && (
+          <ul className="voice-app-list" aria-label="Approved voice apps">
+            {voiceApps.map((name) => (
+              <li key={name}>
+                <span className="mono">{name}</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  type="button"
+                  aria-label={`Remove ${name}`}
+                  onClick={() =>
+                    setCfg({
+                      ...cfg,
+                      voice_copilot_allowlist: voiceApps.filter((item) => item !== name),
+                    })
+                  }
+                >
+                  Remove
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
       <div className="row">
         <Button

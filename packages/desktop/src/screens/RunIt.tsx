@@ -73,6 +73,7 @@ export function RunIt({
   onResults,
   onRunningChange,
   onSwitchWorkflow,
+  proposedValues,
 }: {
   workflowId: string;
   onCheck: (workflowId: string) => void;
@@ -80,6 +81,8 @@ export function RunIt({
   onResults: () => void;
   onRunningChange?: (running: boolean) => void;
   onSwitchWorkflow?: (workflowId: string) => void;
+  /** Values from a proposal, filled in for the person to check. Nothing starts. */
+  proposedValues?: Record<string, string>;
 }) {
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
@@ -98,7 +101,7 @@ export function RunIt({
   const pendingAutoFill = useRef<{
     workflowId: string;
     params: Record<string, string>;
-  } | null>(null);
+  } | null>(proposedValues ? { workflowId, params: proposedValues } : null);
   const [autoSelectNotice, setAutoSelectNotice] = useState("");
   const [states, setStates] = useState<ItemState[]>([]);
   const [running, setRunning] = useState(false);

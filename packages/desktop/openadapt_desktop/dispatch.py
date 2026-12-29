@@ -1512,9 +1512,9 @@ class EngineDispatcher:
                 workflow_id=str(workflow_id),
                 case_id=str(qualification_case_id),
             )
-        from openadapt_desktop.bundle_keys import bundle_key_environment
+        from openadapt_desktop.bundle_keys import run_environment
 
-        bundle_env = bundle_key_environment(str(workflow_id))
+        bundle_env = run_environment(str(workflow_id), self.config.data_dir)
         backend = target.backend if target is not None else "configured"
         # A selected config always exists (validated above). The historical
         # governed-run default remains fail-loud when absent; a direct target

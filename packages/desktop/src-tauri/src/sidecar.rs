@@ -143,7 +143,11 @@ impl SidecarInner {
             | "propose_qualification_from_demo"
             | "run_qualification_case"
             | "certify_qualification"
-            | "seal_qualification_workflow" => WORKFLOW_COMMAND_TIMEOUT,
+            | "seal_qualification_workflow"
+            // These read a whole recording and seal a new version. A retry
+            // after an early timeout would save a second candidate.
+            | "propose_workflow_cleanup"
+            | "apply_workflow_patch" => WORKFLOW_COMMAND_TIMEOUT,
             _ => COMMAND_TIMEOUT,
         };
         match tokio::time::timeout(timeout, rx).await {

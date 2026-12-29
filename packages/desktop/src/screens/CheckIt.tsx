@@ -41,6 +41,7 @@ import type {
   Workflow,
 } from "../lib/types";
 import { ExecutionTargetForm, TARGETS } from "../ui/ExecutionTargetForm";
+import { WorkflowStepEditor } from "../ui/WorkflowStepEditor";
 import { Button, Callout, Field } from "../ui/primitives";
 import { Icon, PageHead, Status, TechnicalDetails } from "../ui/simple";
 
@@ -429,12 +430,15 @@ export function CheckIt({
   onExactChecks,
   onRun,
   onReplaced,
+  onCandidate,
 }: {
   workflowId: string;
   onExactChecks: (workflowId: string) => void;
   onRun: (workflowId: string) => void;
   /** Approving creates a sealed version with a new id. */
   onReplaced?: (workflowId: string) => void;
+  /** Editing the steps saved a new candidate to check from the start. */
+  onCandidate?: (workflowId: string) => void;
 }) {
   const idPrefix = useId();
   // The version Check it works on. It seals the workflow before the practice
@@ -1601,6 +1605,15 @@ export function CheckIt({
             )}
           </CheckSection>
         </div>
+      )}
+      {plan && onCandidate && (
+        <WorkflowStepEditor
+          key={activeId.current}
+          workflowId={activeId.current}
+          disabled={busy !== null}
+          onReview={() => onExactChecks(activeId.current)}
+          onCandidate={onCandidate}
+        />
       )}
       {plan && (
         <p className="fine-print">

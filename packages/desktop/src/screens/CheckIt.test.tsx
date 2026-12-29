@@ -753,3 +753,27 @@ it("omits policy on initial load and carries the inspected policy on approval", 
     .mock.calls.find(([command]) => command === CMD.CERTIFY_QUALIFICATION);
   expect(certifyCall?.[1]).toEqual({ workflow_id: "wf-1", policy: "clinical-write" });
 });
+
+it("opens the step editor on this version and moves to the saved candidate", async () => {
+  engine(project());
+  const onCandidate = vi.fn();
+  render(
+    <CheckIt workflowId="wf-1" onExactChecks={() => {}} onRun={() => {}} onCandidate={onCandidate} />,
+  );
+  const openEditor = await screen.findByRole("button", { name: "Edit recorded steps" });
+  vi.mocked(engineInvoke).mockImplementation(async (command) => {
+    if (command === CMD.PROPOSE_WORKFLOW_CLEANUP) {
+      return {
+        ok: true, workflow_id: "wf-1", editable: true, reason: "", has_recording: true,
+        steps: [{ id: "s0", index: 0, text: "Click Shelves", protected: false, badge: null, refusal: "" }],
+        suggestions: [], base: { schema: "patch/v1" },
+      };
+    }
+    if (command === CMD.APPLY_WORKFLOW_PATCH) return { ok: true, candidate_id: "wf-1-v2" };
+    throw new Error(`unexpected ${command}`);
+  });
+  fireEvent.click(openEditor);
+  fireEvent.click(await screen.findByRole("button", { name: "Prune step 1: Click Shelves" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save candidate & re-check" }));
+  await waitFor(() => expect(onCandidate).toHaveBeenCalledWith("wf-1-v2"));
+});

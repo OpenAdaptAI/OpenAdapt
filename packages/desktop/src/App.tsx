@@ -70,7 +70,7 @@ type Route =
   | { name: "results" }
   | { name: "sample" }
   | { name: "check"; id: string; firstWorkflow?: boolean }
-  | { name: "run"; id: string }
+  | { name: "run"; id: string; values?: Record<string, string> }
   | { name: "advanced" }
   | { name: "setup" }
   | { name: "library" }
@@ -1163,6 +1163,7 @@ export default function App() {
             onSample={() => setRoute({ name: "sample" })}
             onCheck={(id) => void openCheck(id)}
             onRun={(id) => setRoute({ name: "run", id })}
+            onOpenProposal={(id, values) => setRoute({ name: "run", id, values })}
             onNeedsYou={() => setRoute({ name: "needs" })}
             onWatch={(id) => {
               if (firstWorkflowState?.workflow_id === id) {
@@ -1205,9 +1206,11 @@ export default function App() {
         )}
         {route.name === "check" && !route.firstWorkflow && (
           <CheckIt
+            key={route.id}
             workflowId={route.id}
             onExactChecks={(id) => setRoute({ name: "qualify", id })}
             onRun={(id) => setRoute({ name: "run", id })}
+            onCandidate={(id) => setRoute({ name: "check", id })}
           />
         )}
         {route.name === "check" && route.firstWorkflow && (
@@ -1218,6 +1221,7 @@ export default function App() {
         {route.name === "run" && (
           <RunIt
             workflowId={route.id}
+            proposedValues={route.values}
             onCheck={(id) => void openCheck(id)}
             onSwitchWorkflow={(id) => setRoute({ name: "run", id })}
             onNeedsYou={() => {

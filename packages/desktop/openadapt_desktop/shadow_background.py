@@ -102,13 +102,13 @@ def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
     Zoom presence, host mic/camera) when ``data_dir`` is provided, with a
     5-second cache so background polling does not spam presence endpoints.
     """
-    win_monitor: Any = None
+    monitor_class: Any = None
     if sys.platform == "win32":
         try:
             mod = importlib.import_module(".".join(("openadapt_flow", "runtime", "human_yield")))
-            win_monitor = mod.Win32AudioCaptureMonitor()
+            monitor_class = mod.Win32AudioCaptureMonitor
         except (ImportError, AttributeError):
-            win_monitor = None
+            monitor_class = None
 
     call_svc: Any = None
     if data_dir is not None:
@@ -122,8 +122,11 @@ def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
     cache: dict[str, Any] = {"ts": 0.0, "paused": False}
 
     def _check() -> bool:
-        if win_monitor is not None and bool(win_monitor.active_capture_processes()):
-            return True
+        if monitor_class is not None:
+            # Read the list each time, so a change in Settings applies at once.
+            allowed = call_svc.voice_copilots() if call_svc is not None else []
+            if monitor_class(ignored_processes=allowed).active_capture_processes():
+                return True
         if call_svc is None:
             return False
         now = time.monotonic()

@@ -235,3 +235,18 @@ it("stops the list when nobody approved a save in time", async () => {
   expect(await screen.findByText(/Nobody approved the save for item 1 in time/)).toBeTruthy();
   expect(engineInvoke).toHaveBeenCalledTimes(1);
 });
+
+it("fills in a proposal's values and waits for the person to start", async () => {
+  engine();
+  render(
+    <RunIt
+      workflowId="wf-1"
+      proposedValues={{ member_id: "M-77" }}
+      onCheck={() => {}}
+      onNeedsYou={() => {}}
+      onResults={() => {}}
+    />,
+  );
+  expect(await screen.findByDisplayValue("M-77")).toBeTruthy();
+  expect(engineInvoke).not.toHaveBeenCalled();
+});

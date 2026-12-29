@@ -227,6 +227,14 @@ export const CMD = {
   LIST_DISCOVERY_EVENTS: "list_discovery_events",
   MINE_DISCOVERY_WORKFLOWS: "mine_discovery_workflows",
   PURGE_DISCOVERY_LOG: "purge_discovery_log",
+  // Requests from the person's agent. Each one only leaves a proposal.
+  INVOKE_WORKFLOW: "invoke_workflow",
+  PROPOSE_VOICE_COMMAND: "propose_voice_command",
+  LIST_INTENT_PROPOSALS: "list_intent_proposals",
+  DISMISS_INTENT_PROPOSAL: "dismiss_intent_proposal",
+  // The step editor. An edit saves a new candidate, never the version it edits.
+  PROPOSE_WORKFLOW_CLEANUP: "propose_workflow_cleanup",
+  APPLY_WORKFLOW_PATCH: "apply_workflow_patch",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */
@@ -258,6 +266,8 @@ export const EVT = {
   // {workflow_id, question, answered_by}: a Check it question was answered,
   // in this window or by the person's agent over the local socket.
   CHECK_SETUP: "check_setup",
+  // {proposal_id}: the person's agent left a proposal. Never carries a value.
+  INTENT_PROPOSALS_CHANGED: "intent_proposals_changed",
   // Shadow mode status (see src/lib/shadowMode.ts). Never carries an event.
   SHADOW_STATE: "shadow_state",
   // {motif_id, count, title, body, actions}: generic text only.

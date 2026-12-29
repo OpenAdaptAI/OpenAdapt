@@ -725,6 +725,8 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
     from openadapt_desktop.semantic_discovery import semantic_discovery_handlers
     from openadapt_desktop.ticket_workbench import ticket_workbench_handlers
     from openadapt_desktop.virality_ugc import virality_ugc_handlers
+    from openadapt_desktop.voice_intent_service import voice_intent_handlers
+    from openadapt_desktop.workflow_patch_service import workflow_patch_handlers
 
     return {
         "shadow_set_background": shadow_set_background,
@@ -742,4 +744,6 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         **ticket_workbench_handlers(dispatcher),
         **virality_ugc_handlers(dispatcher),
         **semantic_discovery_handlers(dispatcher),
+        **voice_intent_handlers(dispatcher),
+        **workflow_patch_handlers(dispatcher),
     }

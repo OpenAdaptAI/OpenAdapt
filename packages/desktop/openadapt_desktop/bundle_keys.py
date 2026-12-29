@@ -9,6 +9,7 @@ operation that needs it.
 from __future__ import annotations
 
 import secrets
+from pathlib import Path
 
 # Look the keyring helpers up on the module at call time. Binding them by name
 # would bypass the test suite's in-memory keyring and reach the OS keychain.
@@ -75,3 +76,11 @@ def bundle_key_environment(bundle_id: str) -> dict[str, str]:
 
     key = load_bundle_key(bundle_id)
     return {"OPENADAPT_BUNDLE_KEY": key} if key else {}
+
+
+def run_environment(bundle_id: str, data_dir: Path) -> dict[str, str]:
+    """The bundle's key plus the voice apps this run may hear without pausing."""
+
+    from openadapt_desktop.call_detection_service import CallDetectionService
+
+    return {**CallDetectionService(data_dir).run_environment(), **bundle_key_environment(bundle_id)}

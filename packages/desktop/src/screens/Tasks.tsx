@@ -8,6 +8,7 @@ import { resultCopy } from "../lib/outcomes";
 import { groupTasks, taskCounts, taskStatus, type Task } from "../lib/tasks";
 import type { ApprovalModeState, ResultsSummary, Workflow } from "../lib/types";
 import { ApprovalSwitch } from "../ui/ApprovalSwitch";
+import { IntentProposals } from "../ui/IntentProposals";
 import { Button } from "../ui/primitives";
 import {
   ChoiceButton,
@@ -22,6 +23,8 @@ export interface TaskActions {
   onSample: () => void;
   onCheck: (workflowId: string) => void;
   onRun: (workflowId: string) => void;
+  /** Open Run it with a proposal's values filled in. */
+  onOpenProposal: (workflowId: string, values: Record<string, string>) => void;
   onNeedsYou: () => void;
   onWatch: (workflowId: string) => void;
   onExactChecks: (workflowId: string) => void;
@@ -218,6 +221,8 @@ export function Tasks({
           ) : undefined
         }
       />
+
+      <IntentProposals onOpen={actions.onOpenProposal} />
 
       {workflows === null ? (
         <p className="simple-sub">Loading…</p>

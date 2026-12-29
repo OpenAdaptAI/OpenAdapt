@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
+from openadapt_desktop.flow_features import FlowFeatureUnavailable, flow_feature
 from openadapt_desktop.private_fs import ensure_private_dir, make_private_file
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -25,6 +27,11 @@ ZOOM_PRESENCE_URL = "https://api.zoom.us/v2/users/me/presence_status"
 _GRAPH_ACTIVE = frozenset({"InACall", "InAConferenceCall", "InAMeeting", "Presenting"})
 _ZOOM_ACTIVE = frozenset({"In_A_Meeting", "On_A_Phone_Call", "Presenting", "Sharing_Screen"})
 
+#: The approved voice copilots a person may list, and the longest name.
+MAX_VOICE_COPILOTS = 32
+MAX_VOICE_COPILOT_CHARS = 128
+
+ProcessNamesFn = Callable[[], Sequence[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], dict[str, Any]]
 
 
@@ -32,6 +39,36 @@ def _default_http_get(url: str, headers: Mapping[str, str], timeout_s: float) ->
     req = urllib.request.Request(url, headers=dict(headers), method="GET")
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return dict(json.loads(resp.read().decode("utf-8")))
+
+
+def clean_voice_copilots(names: Any) -> list[str]:
+    """Return the app names to allow, or raise ``ValueError`` in plain words.
+
+    Two spellings of one app (case, or a trailing ``.exe``) are one entry,
+    because that is how the microphone check compares them.
+    """
+
+    if not isinstance(names, (list, tuple)):
+        raise ValueError("Voice app names must be a list.")
+    kept: dict[str, str] = {}
+    for raw in names:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Each voice app needs a name.")
+        name = raw.strip()
+        if len(name) > MAX_VOICE_COPILOT_CHARS or not name.isprintable():
+            raise ValueError(
+                f"A voice app name can have at most {MAX_VOICE_COPILOT_CHARS} printable characters."
+            )
+        if "/" in name or "\\" in name:
+            raise ValueError("Enter the app's name, such as app.exe, not its folder path.")
+        lowered = name.lower()
+        key = lowered.removesuffix(".exe")
+        if not key:
+            raise ValueError("Each voice app needs a name.")
+        kept.setdefault(key, name)
+    if len(kept) > MAX_VOICE_COPILOTS:
+        raise ValueError(f"You can list at most {MAX_VOICE_COPILOTS} voice apps.")
+    return list(kept.values())
 
 
 def _write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -54,6 +91,8 @@ class CallDetectionService:
         http_get: HttpGetFn | None = None,
         graph_url: str = GRAPH_PRESENCE_URL,
         zoom_url: str = ZOOM_PRESENCE_URL,
+        mic_provider: ProcessNamesFn | None = None,
+        camera_provider: ProcessNamesFn | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self._config_path = self.data_dir / "call_detection.json"
@@ -61,6 +100,8 @@ class CallDetectionService:
         self._http_get: HttpGetFn = http_get or _default_http_get
         self._graph_url = graph_url
         self._zoom_url = zoom_url
+        self._mic_provider = mic_provider
+        self._camera_provider = camera_provider
 
     def _load_vault(self) -> dict[str, str]:
         if not self._vault_path.exists():
@@ -119,6 +160,7 @@ class CallDetectionService:
             "visual_call_controls": False,
             "pause_on_stale_required": True,
             "clear_hold_s": 15.0,
+            "voice_copilot_allowlist": [],
         }
         if not self._config_path.exists():
             return defaults
@@ -132,7 +174,34 @@ class CallDetectionService:
         for k in defaults:
             if k in loaded:
                 out[k] = loaded[k]
+        try:
+            out["voice_copilot_allowlist"] = clean_voice_copilots(out["voice_copilot_allowlist"])
+        except ValueError:
+            # A damaged list allows nothing, so runs pause more, not less.
+            out["voice_copilot_allowlist"] = []
         return out
+
+    def voice_copilots(self) -> list[str]:
+        """The apps that may use the microphone without counting as a call."""
+
+        return list(self._load()["voice_copilot_allowlist"])
+
+    def run_environment(self) -> dict[str, str]:
+        """What a run needs to apply the list. Older Flow ignores it and pauses."""
+
+        names = self.voice_copilots()
+        key = self._run_list_variable() if names else None
+        return {key: json.dumps(names)} if key else {}
+
+    @staticmethod
+    def _run_list_variable() -> str | None:
+        """How a run receives the list, or ``None`` when this Flow can't use one."""
+
+        try:
+            key = getattr(flow_feature("runtime.call_presence"), "VOICE_COPILOTS_ENV", None)
+        except FlowFeatureUnavailable:
+            return None
+        return str(key) if key else None
 
     def get_config(self) -> dict[str, Any]:
         cfg = self._load()
@@ -144,6 +213,7 @@ class CallDetectionService:
             "graph_token_source": graph_src,
             "zoom_token_present": bool(zoom_tok),
             "zoom_token_source": zoom_src,
+            "voice_copilots_reach_runs": self._run_list_variable() is not None,
         }
 
     def set_config(
@@ -157,8 +227,14 @@ class CallDetectionService:
         visual_call_controls: bool | None = None,
         pause_on_stale_required: bool | None = None,
         clear_hold_s: float | None = None,
+        voice_copilot_allowlist: list[str] | None = None,
     ) -> dict[str, Any]:
         cur = self._load()
+        if voice_copilot_allowlist is not None:
+            try:
+                cur["voice_copilot_allowlist"] = clean_voice_copilots(voice_copilot_allowlist)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), **self.get_config()}
         if host_audio_camera is not None:
             cur["host_audio_camera"] = bool(host_audio_camera)
         if graph_presence_enabled is not None:
@@ -202,6 +278,47 @@ class CallDetectionService:
         _write_private_json(self._config_path, cur)
         return {"ok": True, **self.get_config()}
 
+    def _host_signal(self, copilots: list[str], now: float) -> dict[str, Any]:
+        """Check this computer's microphone and camera, minus approved voice apps."""
+
+        signal: dict[str, Any] = {
+            "adapter": "host_audio_camera",
+            "active": False,
+            "status": "ready",
+            "observed_at": now,
+            "error": None,
+        }
+        if sys.platform != "win32" and self._mic_provider is None:
+            signal["status"] = "not_checked"
+            signal["error"] = "Microphone and camera checks work only on Windows."
+            return signal
+        try:
+            presence = flow_feature("runtime.call_presence")
+            # A Flow without this name can check for calls but doesn't keep every
+            # other signal pausing beside a listed app, so nothing is exempt.
+            if not hasattr(presence, "VOICE_COPILOTS_ENV"):
+                copilots = []
+            adapter = presence.HostAudioCameraAdapter(
+                mic_provider=self._mic_provider,
+                camera_provider=self._camera_provider,
+                exempt_processes=copilots,
+            )
+            seen = adapter.poll(now)
+        except FlowFeatureUnavailable as exc:
+            signal["status"] = "not_checked"
+            signal["error"] = str(exc)
+            return signal
+        except (OSError, ValueError) as exc:
+            signal["status"] = "error"
+            signal["error"] = str(exc)
+            return signal
+        if seen.active:
+            signal["active"] = True
+            signal["status"] = seen.reason
+        elif getattr(seen, "exempt_microphone_active", False):
+            signal["status"] = "voice_app_listening"
+        return signal
+
     def test_signals(self) -> dict[str, Any]:
         """Poll all enabled call-detection signals and return status + timestamp only."""
         cfg = self._load()
@@ -210,15 +327,10 @@ class CallDetectionService:
         reasons: list[str] = []
 
         if cfg["host_audio_camera"]:
-            signals.append(
-                {
-                    "adapter": "host_audio_camera",
-                    "active": False,
-                    "status": "ready",
-                    "observed_at": now,
-                    "error": None,
-                }
-            )
+            host = self._host_signal(cfg["voice_copilot_allowlist"], now)
+            signals.append(host)
+            if host["active"]:
+                reasons.append(f"host_audio_camera:{host['status']}")
 
         if cfg["graph_presence_enabled"]:
             tok, _ = self._resolve_token("graph", cfg)
@@ -354,6 +466,7 @@ def call_detection_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str
             visual_call_controls=params.get("visual_call_controls"),
             pause_on_stale_required=params.get("pause_on_stale_required"),
             clear_hold_s=params.get("clear_hold_s"),
+            voice_copilot_allowlist=params.get("voice_copilot_allowlist"),
         )
 
     def test_call_detection(**params: Any) -> dict[str, Any]:
