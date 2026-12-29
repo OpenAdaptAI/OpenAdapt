@@ -220,6 +220,13 @@ export const CMD = {
   EXPORT_SHAREABLE_WORKFLOW_PACKAGE: "export_shareable_workflow_package",
   IMPORT_SHAREABLE_WORKFLOW_PACKAGE: "import_shareable_workflow_package",
   GET_COMPATIBILITY_SNAPSHOT: "get_compatibility_snapshot",
+  // Allowlist-first RAM-only semantic & outside-VDI virtual-screen discovery
+  GET_DISCOVERY_POLICY: "get_discovery_policy",
+  SET_DISCOVERY_POLICY: "set_discovery_policy",
+  PROBE_VDI_CAPTURE: "probe_vdi_capture",
+  LIST_DISCOVERY_EVENTS: "list_discovery_events",
+  MINE_DISCOVERY_WORKFLOWS: "mine_discovery_workflows",
+  PURGE_DISCOVERY_LOG: "purge_discovery_log",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */

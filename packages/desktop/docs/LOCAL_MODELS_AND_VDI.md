@@ -44,7 +44,9 @@ On the **Run it** screen, paste an incoming support ticket or request and click 
 - Pre-fills declared input parameters and switches to the matched workflow if needed (never merges fields into a mismatched workflow).
 - Scans untrusted ticket text for prompt-injection patterns and displays a warning before anything runs.
 
-## 4. Opt-in Background Observation (Shadow Mode)
-Inside **Settings -> Shadow mode** (off by default, requires acknowledging the local consent notice):
-- Optional **Background observation** observes structural interactions (app focus, clicks, non-text key categories; never raw typed passwords or window titles) while you work and surfaces repeated patterns as drafts.
-- Can be scoped to a single host window (such as `WindowsApp` or `msrdc`), excludes password managers by default, auto-pauses during active calls, and erases its encrypted local ring buffer and key when paused/turned off or on exit.
+## 4. Opt-in Continuous Discovery (Allowlist-First + RAM-Only Templates + Outside-VDI)
+Inside **Settings -> Continuous discovery** (off by default at `L0_off`):
+- **Allowlist-first scoping:** Watches only approved work apps, domains, and remote desktop windows; everything outside the allowlist is recorded only as `out_of_scope` with no app name, pixels, or text.
+- **Sticky OS and visual secret vetoes:** Drops OS-marked password fields (`IsPassword` / `AXSecureTextField`), secure desktops, incognito windows, and VDI login/MFA/masked-dot screens (`•••••`) before extraction. Once a field is marked secret, it stays vetoed even if "Show password" is clicked.
+- **RAM-only template compiler and closed writer:** Window titles, completed fields, and PowerShell/CLI commands are processed in memory into structural templates (`Ticket <TICKET_ID> - <SUBJECT> - ConnectWise`, `Unlock-ADAccount -Identity <ARG>`) and ephemeral per-session dataflow edges (`EntraID:AuthMethods.search_user <- ConnectWise:TicketDetail.open_ticket`). Raw screenshots, keystroke logs, and field values are never written to disk, and a closed-vocabulary writer blocks any PII or secret patterns before disk write.
+- **Outside-VDI capture probe and motif mining:** Detects AVD/Windows 365 screen capture protection or Citrix App Protection (blank frames) honestly without bypassing it. When host capture is allowed, segments virtual screens and mines repeated workflows (`>= 3` occurrences) to propose a single confirming run. Users can inspect or purge the local JSONL log at any time.
