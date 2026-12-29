@@ -220,13 +220,19 @@ export const CMD = {
   EXPORT_SHAREABLE_WORKFLOW_PACKAGE: "export_shareable_workflow_package",
   IMPORT_SHAREABLE_WORKFLOW_PACKAGE: "import_shareable_workflow_package",
   GET_COMPATIBILITY_SNAPSHOT: "get_compatibility_snapshot",
-  // Allowlist-first RAM-only semantic & outside-VDI virtual-screen discovery
+  // Context-scoped closed-schema discovery & vault-delegated auth (v2)
   GET_DISCOVERY_POLICY: "get_discovery_policy",
   SET_DISCOVERY_POLICY: "set_discovery_policy",
   PROBE_VDI_CAPTURE: "probe_vdi_capture",
   LIST_DISCOVERY_EVENTS: "list_discovery_events",
   MINE_DISCOVERY_WORKFLOWS: "mine_discovery_workflows",
   PURGE_DISCOVERY_LOG: "purge_discovery_log",
+  LIST_SCOPE_CANDIDATES: "list_scope_candidates",
+  APPROVE_SCOPE_CANDIDATE: "approve_scope_candidate",
+  DENY_SCOPE_CANDIDATE: "deny_scope_candidate",
+  BUILD_AUTH_DELEGATE: "build_auth_delegate",
+  PROBE_AUTH_PROVIDER: "probe_auth_provider",
+  RUN_AUTH_DELEGATE: "run_auth_delegate",
   // Requests from the person's agent. Each one only leaves a proposal.
   INVOKE_WORKFLOW: "invoke_workflow",
   PROPOSE_VOICE_COMMAND: "propose_voice_command",

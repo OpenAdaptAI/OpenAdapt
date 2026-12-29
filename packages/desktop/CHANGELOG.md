@@ -1,6 +1,19 @@
 # CHANGELOG
 
 
+## v0.43.0 (2026-12-29)
+
+### Features
+
+- **desktop**: context-scoped discovery (exact app, browser work profile + site origin, per-client VDI isolation, 1-click scope approval), universal sensitivity firewall + vault-delegated sign-in, closed-schema structural writer (zero raw titles/commands on disk), live ShadowBackground wiring, honest VDI capture probe, and obfuscation-normalized prompt-injection + client-domain parameter validation
+
+### Bug Fixes
+
+- **desktop**: keep text codes exact, agent replies free of values, and unowned files in place
+- **desktop**: check a proposal again when it starts and undo only what a failed save created
+
+
+
 ## v0.42.0 (2026-12-29)
 
 ### Features
