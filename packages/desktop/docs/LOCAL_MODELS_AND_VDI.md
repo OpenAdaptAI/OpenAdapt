@@ -14,7 +14,17 @@ In OpenAdapt Desktop's target form (`RDP -> Local client window` or `Citrix`):
   - **Zoom presence (optional):** Checks Zoom presence (`In_Meeting`, `On_A_Phone_Call`, `Presenting`) via an environment-variable token reference.
   - **Local visual call controls:** In-memory check for active call/hang-up UI cues inside the remote desktop window without storing screenshots or reading audio.
   - **Clear-hold window:** Keeps automation paused for a configurable hold period (default 15s) after a call ends before allowing resumption.
-  Configure these signals in **Settings -> Call and meeting pause** (or via CLI `--call-presence-graph-env` / `--call-presence-zoom-env` in `openadapt-flow`).
+  Configure these signals in **Settings -> Call and meeting pause** (storing tokens directly in the local `0600` Desktop vault or referencing environment variables, or via CLI `--call-presence-graph-env` / `--call-presence-zoom-env` in `openadapt-flow`).
+
+## 5. MSP Ticket Workbench (isolated per-client KB, cited drafting, edit learning)
+On the **Run it** screen, open **Ticket workbench**:
+- **Per-client workspace isolation:** Each client (`<data_dir>/clients/<client_id>/`) has its own isolated local KB folder, draft history, and edit-learning memory. Retrieval never crosses client boundaries.
+- **Bundled Synthetic MSP Sandbox:** Click **Load synthetic MSP sandbox** to seed zero-PII IT runbooks (VPN timeout, M365 MFA reset, print spooler recovery) and sample tickets for immediate local testing.
+- **Cited drafting and edit learning:** Searches the client's local runbooks with line-range citations, drafts a client reply and internal technical notes, flags prompt-injection patterns, and holds everything for human review. Clicking **Approve and learn** saves client-scoped preferences and tracks accepted/edited drafts and estimated minutes saved.
+
+## 6. Zero-PHI Monthly Proof Reports and Shareable Workflow Packages
+- **White-labeled MSP Monthly Proof Report:** Exports a self-contained HTML + JSON summary of aggregate verified runs, approval stops, call pauses, and hours saved with a subtle OpenAdapt verification footer. Blocks any PII or secret patterns before export.
+- **Allowlist-only Shareable Workflow Packages (`.openadapt-pkg.json`):** Exports strictly structural fields (step kinds, generic UI labels, declared inputs, approval gates, verification checks) without screenshots, recordings, user paths, or scripts. Imported packages always require a supervised dry run and preserve all approval gates.
 
 ## 2. Hardware-aware local model setup (Ollama / llama.cpp / BYO API)
 In **Settings -> Local model and BYO API (triage)** (or via CLI `openadapt-desktop local-models --json`):

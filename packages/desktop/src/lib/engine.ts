@@ -204,6 +204,22 @@ export const CMD = {
   GET_CALL_DETECTION_CONFIG: "get_call_detection_config",
   SET_CALL_DETECTION_CONFIG: "set_call_detection_config",
   TEST_CALL_DETECTION: "test_call_detection",
+  SET_PRESENCE_TOKEN: "set_presence_token",
+  CLEAR_PRESENCE_TOKEN: "clear_presence_token",
+  // MSP isolated client workspaces, local KB RAG, cited ticket drafting, edit learning
+  LIST_MSP_CLIENTS: "list_msp_clients",
+  CREATE_MSP_CLIENT: "create_msp_client",
+  SEED_SYNTHETIC_TICKET_SANDBOX: "seed_synthetic_ticket_sandbox",
+  UPSERT_CLIENT_KB_DOC: "upsert_client_kb_doc",
+  LIST_CLIENT_KB_DOCS: "list_client_kb_docs",
+  DRAFT_TICKET_RESPONSE: "draft_ticket_response",
+  APPROVE_TICKET_DRAFT: "approve_ticket_draft",
+  GET_CLIENT_EDIT_MEMORY: "get_client_edit_memory",
+  // Zero-PHI MSP monthly proof reports, shareable workflow packages, compat snapshots
+  EXPORT_MSP_MONTHLY_REPORT: "export_msp_monthly_report",
+  EXPORT_SHAREABLE_WORKFLOW_PACKAGE: "export_shareable_workflow_package",
+  IMPORT_SHAREABLE_WORKFLOW_PACKAGE: "import_shareable_workflow_package",
+  GET_COMPATIBILITY_SNAPSHOT: "get_compatibility_snapshot",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */

@@ -722,6 +722,8 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         return _model_manager().import_catalog(catalog)
 
     from openadapt_desktop.call_detection_service import call_detection_handlers
+    from openadapt_desktop.ticket_workbench import ticket_workbench_handlers
+    from openadapt_desktop.virality_ugc import virality_ugc_handlers
 
     return {
         "shadow_set_background": shadow_set_background,
@@ -736,4 +738,6 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         "cancel_model_download": cancel_model_download,
         "import_model_catalog": import_model_catalog,
         **call_detection_handlers(dispatcher),
+        **ticket_workbench_handlers(dispatcher),
+        **virality_ugc_handlers(dispatcher),
     }

@@ -1,13 +1,21 @@
 # CHANGELOG
 
 
-## v0.39.0 (2026-12-28)
+## v0.40.0 (2026-12-28)
 
 ### Features
 
 - **telemetry**: send usage stats to OpenAdapt's ingest address and pin runners
 - **telemetry**: turn usage stats on by default, with one-command opt-out
 - **desktop**: widen usage stats to setup, screens, runs and sign-in
+
+
+
+## v0.39.0 (2026-12-28)
+
+### Features
+
+- **desktop**: MSP Ticket Workbench (per-client KB RAG, cited drafting, edit learning), in-app presence vault, and zero-PHI UGC reports/packages
 
 
 
