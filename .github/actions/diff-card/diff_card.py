@@ -302,6 +302,8 @@ class Receipt:
     reason: str = ""
     # None means the receipt recorded no saved values, which is not the same as {}.
     state: Mapping[FieldPath, Any] | None = None
+    # True when ``state`` says how each write was checked, not what was saved.
+    checks_only: bool = False
     saves: int | None = None
 
 
@@ -354,7 +356,7 @@ def _flatten(value: Any, path: FieldPath = ()) -> Iterator[tuple[FieldPath, Any]
         for index, inner in enumerate(value, start=1):
             name = inner.get("field") if isinstance(inner, dict) else None
             if isinstance(name, str) and "value" in inner and len(inner) == 2:
-                yield (*path, name), inner["value"]
+                yield from _flatten(inner["value"], (*path, name))
             else:
                 yield from _flatten(inner, (*path, str(index)))
     elif path:
@@ -376,8 +378,16 @@ def _read_state(data: Mapping[str, Any]) -> dict[FieldPath, Any] | None:
         value = data[key]
         if not isinstance(value, (dict, list)):
             value = {"record": value}
-        for path, leaf in _flatten(value):
-            if path in state and not same_value(state[path], leaf):
+        fields: dict[FieldPath, Any] = {}
+        for name, leaf in _flatten(value):
+            # A list can name one field twice. Keep both, or a change is lost.
+            path, count = name, 1
+            while path in fields:
+                count += 1
+                path = (*name, str(count))
+            fields[path] = leaf
+        for path, leaf in fields.items():
+            while path in state and not same_value(state[path], leaf):
                 path = (key, *path)
             state[path] = leaf
     return state
@@ -510,7 +520,8 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
     if not outcome:
         raise ValueError("no outcome or status, so this is not a run receipt")
     state = _read_state(data)
-    if state is None and signed:
+    checks_only = state is None and signed
+    if checks_only:
         state = _read_run_lines(data)
     own_id = _read_id(data)
     return Receipt(
@@ -524,6 +535,7 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
         grade=_read_grade(data),
         reason=_first_text(data, "reason", "reason_code"),
         state=state,
+        checks_only=checks_only,
         saves=_read_saves(data),
     )
 
@@ -779,8 +791,11 @@ def classify(
     item = Item(item_id, number, UNCHANGED, baseline, candidate)
     item.changes = diff_state(baseline.state, candidate.state)
     before, after = baseline.saves, candidate.saves
-    # A run that recovers is expected to save fields that weren't there before.
+    # A run that recovers is expected to save fields that weren't there before,
+    # and to have its writes checked differently.
     broken = any(not recovered or c.before is not ABSENT for c in item.changes)
+    if recovered and baseline.checks_only and candidate.checks_only:
+        broken = False
     differs = bool(item.changes)
 
     if is_duplicate_save(baseline, candidate, accepted):

@@ -721,6 +721,50 @@ def test_a_line_break_can_not_add_an_output(tmp_path: Path, newline: str) -> Non
     assert "case-cards-path=a  bstatus=pass" in lines
 
 
+def _fields(*pairs: tuple[str, Any]) -> dict[str, Any]:
+    return _run(verified_fields=[{"field": f, "value": v} for f, v in pairs])
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        [("t", 1), ("t", 9), ("t", 3)],
+        [("t", 1), ("t", 2)],
+        [("t", 1), ("t", 2), ("t", 3), ("t", 3)],
+    ],
+)
+def test_a_repeated_field_name_never_hides_a_change(
+    tmp_path: Path, go: Any, after: Any
+) -> None:
+    before = _fields(("t", 1), ("t", 2), ("t", 3))
+    result = go(_write(tmp_path / "c", _fields(*after)), _write(tmp_path / "b", before))
+    assert (result.code, result.out["changed-effect-count"]) == (1, "1")
+    assert len(_pair(before, _fields(*after)).changes) == 1
+    assert _pair(before, before).category == "unchanged_verified"
+
+
+def test_private_names_inside_a_field_value_are_hidden(tmp_path: Path, go: Any) -> None:
+    result = go(
+        _write(tmp_path / "c", _fields(("contact", {"patient_name": "Bob Ray"}))),
+        _write(tmp_path / "b", _fields(("contact", {"patient_name": "Ann Lee"}))),
+    )
+    assert result.code == 1 and "contact patient name:" in result.summary
+    everything = result.summary + json.dumps(result.cards)
+    assert "Ann" not in everything and "Bob" not in everything
+
+
+def test_a_signed_run_that_recovers_passes() -> None:
+    # A signed record holds how writes were checked, which a recovery changes.
+    item = _pair(_vector("valid-stopped"), _vector("valid"))
+    assert (item.category, item.fails) == ("new_pass", False)
+    statement = json.loads(base64.b64decode(_vector("valid")["payload"]))
+    statement["predicate"]["outcome"] = STOP
+    statement["predicate"]["lines"][0]["strength"] = "same_screen"
+    item = _pair(_envelope(statement), _vector("valid"))
+    assert (item.category, item.fails) == ("new_pass", False)
+    assert len(item.changes) == 1
+
+
 # --- Personal data and secrets ------------------------------------------------
 
 # Built from parts so that secret scanners don't take them for real keys.

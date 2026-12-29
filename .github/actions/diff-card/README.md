@@ -57,7 +57,7 @@ With `fail-on-regression: "true"` the step fails when:
 - there is a duplicate save, a run that wasn't accepted before and still isn't saved more often than before, or an accepted run no longer saves;
 - the candidate stopped recording values or save counts that the baseline has.
 
-Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. If a change is intended, update the baseline.
+Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. For signed run records, a recovered run may also have its writes checked differently. If a change is intended, update the baseline.
 
 A run that saves fewer times with the same values is listed but doesn't fail the step.
 
