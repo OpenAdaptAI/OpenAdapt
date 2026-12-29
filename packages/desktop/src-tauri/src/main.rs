@@ -74,6 +74,11 @@ fn detect_workstation_mode() -> WorkstationMode {
 
 fn main() {
     let workstation_mode = detect_workstation_mode();
+    if workstation_mode.is_runner() {
+        // The engine inherits this. Started with `--mode`, it would otherwise
+        // not know it is a runner that may contact only pinned addresses.
+        std::env::set_var("OPENADAPT_WORKSTATION_MODE", "workstation-runner");
+    }
     let engine = Arc::new(SidecarInner::default());
     let engine_for_exit = engine.clone();
     let pairing_links = Arc::new(pairing::PairingLinkState::default());

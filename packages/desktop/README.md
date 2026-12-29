@@ -294,27 +294,32 @@ reviewers are in
 
 ## Usage stats and update checks
 
-**Usage stats are off until you say yes.** On first launch Desktop asks
-once whether to share anonymous usage stats. Nothing is sent before you pick
-**Share**, and **No thanks** is saved the same way. Change it any time in
-**Settings → Usage stats**.
+**Anonymous usage stats are on by default.** On first launch Desktop shows a
+notice with **Got it**, **Turn off** and **Inspect what's sent**. Change it any
+time in **Settings → Usage stats**, which also lists the last 10 events, or run
+`openadapt telemetry off`. Turning them off deletes the install ID and the
+listed events.
 
-When it's on, Desktop sends these events to PostHog: `app_opened`,
-`recording_started`, `recording_stopped`, `recording_failed`,
-`replay_started`, `replay_stopped`, `replay_failed`, `teach_started`,
-`teach_completed`, and `update_check`. Each one carries only:
+The answer also covers the `openadapt` command, the recorder, the tray and
+`openadapt.wrap` on this computer.
+
+While they're on, Desktop reports that something happened: the app opened or
+closed, a setup step, a screen or a setting key changed, a permission is on or
+off, and a recording, compile, run, check, fix, sign-in or update check started
+or ended. Each event carries only:
 
 - a random install id, made on this computer (not your hostname, username,
-  or hardware)
-- `app_version`, `os`, and `arch`
-- `internal`, true on CI and developer machines
-- short fixed values such as `surface`, `mode`, `outcome`, `error_code`, and
-  `update_available`
+  or hardware), and a random id for this session
+- the version, operating system, processor type, Python version, how it was
+  installed, and yes/no facts such as whether it's a CI machine
+- fixed words, counts, durations, yes/no answers, and the class name of a known
+  error
 
-It never sends screen content, keystrokes, file paths, task text, workflow
-names, item values, or error messages. PostHog is asked not to create a person
-profile or look up a location. The full list is in
-[`openadapt_desktop/telemetry.py`](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/packages/desktop/openadapt_desktop/telemetry.py).
+It never sends screen content, keystrokes, window titles, file paths, task
+text, workflow names, item values, setting values, or error messages.
+Events go to `https://app.openadapt.ai/api/telemetry/ingest`.
+[Usage stats](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/docs/design/telemetry-design.md)
+lists every event and every allowed value.
 
 **Update checks are on by default.** Once a day Desktop asks GitHub's public
 release list whether a newer `openadapt-desktop-vX.Y.Z` release exists, and
@@ -323,24 +328,33 @@ install id, version, or account. Installing stays manual. Turn it off in
 **Settings → Version and updates**.
 
 **Release notes by email are optional and off by default.** The first-launch
-question has a **Get release notes by email** box. Only if you tick it, type an
+notice has a **Get release notes by email** box. Only if you tick it, type an
 address, and press **Subscribe** does Desktop post that address to the
 website's signup form (`https://openadapt.ai/form.html`, form `newsletter`,
 `source=desktop`). Nothing else goes with it, and the address isn't stored on
 this computer.
 
 Both choices are saved in the `[privacy]` table of `~/.openadapt/config.toml`.
-Environment variables win over the file:
+A policy file from IT wins over everything, and environment variables win over
+the saved choice:
 
 | Variable | Effect |
 | --- | --- |
-| `DO_NOT_TRACK=1` | Usage stats off; the first-launch question isn't asked |
-| `OPENADAPT_TELEMETRY=0` | Same as above (established Flow/subprocess opt-out) |
+| `DO_NOT_TRACK=1` | Usage stats off; the first-launch notice isn't shown |
+| `OPENADAPT_TELEMETRY=0` | Same as above |
 | `OPENADAPT_TELEMETRY_ENABLED=false` | Same as above |
-| `OPENADAPT_TELEMETRY_ENABLED=true` | Usage stats on without asking (managed installs) |
+| `OPENADAPT_TELEMETRY=1`, `OPENADAPT_TELEMETRY_ENABLED=true` | Usage stats on, without the notice |
+| `OPENADAPT_WORKSTATION_MODE=workstation-runner` | Usage stats go only to the control plane set for the runner, or to OpenAdapt if none is set. The last two rows don't apply |
 | `OPENADAPT_UPDATE_CHECK=false` | Update check off |
 | `OPENADAPT_EMAIL_SIGNUP=false` | The release-notes signup sends nothing |
-| `OPENADAPT_POSTHOG_KEY`, `OPENADAPT_POSTHOG_HOST` | Send usage stats to another PostHog project |
+| `OPENADAPT_TELEMETRY_ENDPOINT` | Send usage stats to another HTTPS address |
+| `OPENADAPT_POSTHOG_KEY`, `OPENADAPT_POSTHOG_HOST` | Send usage stats to a PostHog project |
+
+For zero egress on managed computers, IT can deploy `policy.toml` with
+`usage_stats = "off"` under `[privacy]`. Desktop then shows the switch as
+locked. The
+[usage stats page](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/docs/design/telemetry-design.md#organizations)
+lists the file's path on each system and the full order of rules.
 
 ## More documentation
 

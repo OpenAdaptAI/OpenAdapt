@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from openadapt import _wrap_telemetry
 from openadapt.transducer_concurrency import SharedWorkLease, WorkLeaseHooks
 from openadapt.transducer_fact_ledger import (
     FactLedgerHooks,
@@ -4708,6 +4709,7 @@ class SimplexTransducer:
             state = self.get_state(run_id, task_id)
             self._v3.after_step(state, observation, task, action)
             self._facts.after_step(state, observation, action)
+        _wrap_telemetry.transducer_turn(self, observation, task, action)
         return action
 
     def _act_supervised(

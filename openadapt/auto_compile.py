@@ -186,6 +186,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Protocol
 
+from openadapt import _wrap_telemetry
 from openadapt.transducer_concurrency import (
     BoundedSettleAndReconcile,
     ClaimDecision,
@@ -2075,6 +2076,7 @@ class AutoCompiler:
         )
 
     # -- entry point --------------------------------------------------------
+    @_wrap_telemetry.auto_run
     def run(self, driver: Any, params: Mapping[str, Any]) -> AutoRunResult:
         """Run 2..N when a program is cached for this workflow, else Run 1."""
         try:

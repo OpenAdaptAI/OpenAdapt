@@ -19,6 +19,8 @@ import tempfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from openadapt_capture import telemetry
+
 
 def _find_wormhole() -> str | None:
     """Find the wormhole executable path.
@@ -164,6 +166,7 @@ def send(
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         opt_out: dict | None = None
+        redactions = 0
         if unscrubbed:
             folder = recording_path
             opt_out = _record_opt_out(recording_path, str(reason).strip())
@@ -178,7 +181,7 @@ def send(
                 print("  Nothing was sent. To send the raw recording anyway, run")
                 print("  capture share send PATH --unscrubbed --reason '...'")
                 return None
-            _print_scrub_summary(folder)
+            redactions = _print_scrub_summary(folder)
 
         zip_path = tmp / f"{folder.name}.zip"
         print(f"Compressing {folder.name}...")
@@ -186,6 +189,11 @@ def send(
 
         size_mb = zip_path.stat().st_size / (1024 * 1024)
         print(f"Compressed to {size_mb:.1f} MB")
+
+        def report(outcome: str) -> None:
+            telemetry.recording_exported(
+                outcome, zip_path, scrubbed=not unscrubbed, redactions=redactions
+            )
 
         print("Sending via Magic Wormhole...")
         print("(Keep this window open until transfer completes)")
@@ -196,20 +204,25 @@ def send(
                 [wormhole_path, "send", str(zip_path)],
                 check=True,
             )
+            report("completed")
             return "sent"
         except FileNotFoundError:
+            report("failed")
             print(f"'wormhole' command not found at: {wormhole_path}")
             print(f"Try: {sys.executable} -m pip install magic-wormhole")
             return None
         except subprocess.CalledProcessError as e:
             print(f"Wormhole send failed: {e}")
+            report("failed")
             return None
         except KeyboardInterrupt:
+            report("cancelled")
             print("\nCancelled")
             return None
 
 
-def _print_scrub_summary(folder: Path) -> None:
+def _print_scrub_summary(folder: Path) -> int:
+    """Print what was scrubbed and return how many items that was."""
     import json
 
     from openadapt_capture.share_scrub import MANIFEST_NAME
@@ -223,6 +236,7 @@ def _print_scrub_summary(folder: Path) -> None:
     for item in manifest["withheld"]:
         print(f"  withheld {item['path']} ({item['reason']})")
     print("Scrubbing is automatic and can miss data. Review before sharing further.")
+    return counts["text_values"] + counts["images"]
 
 
 def receive(code: str, output_dir: str = ".") -> Path | None:

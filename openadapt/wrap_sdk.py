@@ -44,6 +44,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, TypeVar
 
+from openadapt import _wrap_telemetry
 from openadapt.wrap_contract import (
     GUARD_OPTIONS,
     TRANSDUCER_OPTIONS,
@@ -1676,6 +1677,7 @@ class _CallableGuard:
 
     def _emit_receipt(self, receipt: WrapReceipt) -> WrapReceipt:
         self.last_receipt = receipt
+        _wrap_telemetry.receipt(receipt)
         if self.on_receipt is not None:
             self.on_receipt(receipt)
         return receipt
@@ -2333,6 +2335,8 @@ def _build_wrapped_callable(
             "async check callable requires wrapping an async coroutine function"
         )
     assigned = tuple(a for a in functools.WRAPPER_ASSIGNMENTS if hasattr(fn, a))
+    # Only an agent object's methods pass a receipt callback.
+    usage_path = "proxy" if on_receipt is not None else "callable"
 
     def _attach_wrapper_attrs(wrapper: Any, guard: _CallableGuard) -> Any:
         if not hasattr(fn, "__name__"):
@@ -2356,7 +2360,8 @@ def _build_wrapped_callable(
 
         @functools.wraps(fn, assigned=assigned)
         async def _async_wrapped(*args: Any, **kwargs: Any) -> Any:
-            return await guard.call_async(*args, **kwargs)
+            with _wrap_telemetry.Run(fn, usage_path):
+                return await guard.call_async(*args, **kwargs)
 
         def _update_async_receipt(receipt: WrapReceipt | None) -> None:
             _async_wrapped.last_receipt = receipt  # type: ignore[attr-defined]
@@ -2384,7 +2389,8 @@ def _build_wrapped_callable(
 
     @functools.wraps(fn, assigned=assigned)
     def _sync_wrapped(*args: Any, **kwargs: Any) -> Any:
-        return guard.call_sync(*args, **kwargs)
+        with _wrap_telemetry.Run(fn, usage_path):
+            return guard.call_sync(*args, **kwargs)
 
     def _update_sync_receipt(receipt: WrapReceipt | None) -> None:
         _sync_wrapped.last_receipt = receipt  # type: ignore[attr-defined]
@@ -2656,6 +2662,7 @@ def wrap(
                 "these wrap() options don't apply with auto_compile: "
                 + ", ".join(unused)
             )
+        _wrap_telemetry.initialized(target, "auto_compile", checks=True)
         return _auto_compile_bridge(
             target, auto_compile, signing_key=signing_key, work_lease=work_lease
         )
@@ -2738,6 +2745,11 @@ def wrap(
         if _check_path(obj):
             from openadapt.simplex_transducer import SimplexTransducer
 
+            _wrap_telemetry.initialized(
+                obj,
+                "transducer",
+                checks=bool(rung3_verifier or rung2_verifier or reopen_executor),
+            )
             return SimplexTransducer(
                 obj,
                 config=supervisor_config,
@@ -2767,7 +2779,13 @@ def wrap(
                 work_lease=work_lease,
                 require_work_identity=require_work_identity,
             )
-        if callable(obj) and not inspect.isclass(obj):
+        is_callable = callable(obj) and not inspect.isclass(obj)
+        _wrap_telemetry.initialized(
+            obj,
+            "callable" if is_callable else "proxy",
+            checks=resolved_check is not None or contract_bridge is not None,
+        )
+        if is_callable:
             action_name = (
                 name
                 or getattr(obj, "__qualname__", None)

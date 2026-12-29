@@ -23,7 +23,9 @@ import { UpdateNotice, UsageStatsPrompt } from "./PrivacyNotices";
 
 const UNANSWERED: PrivacySettings = {
   usage_stats: null,
-  ask_usage_stats: true,
+  usage_stats_enabled: true,
+  show_usage_stats_notice: true,
+  usage_stats_managed_by: null,
   usage_stats_managed_by_env: false,
   update_check: true,
   update_check_managed_by_env: false,
@@ -51,44 +53,77 @@ afterEach(() => {
   events.handlers.clear();
 });
 
-it("asks about usage stats before anything is saved, and saves Share", async () => {
+const TITLE = "Anonymous usage stats are on";
+
+it("says usage stats are on, and Got it keeps them on", async () => {
   vi.mocked(engineTry).mockResolvedValue(UNANSWERED);
   vi.mocked(engineInvoke).mockResolvedValue({ ok: true });
   render(<UsageStatsPrompt engineUp />);
 
-  expect(await screen.findByText("Help improve OpenAdapt")).toBeTruthy();
-  expect(screen.getByText(/No screen content, keystrokes, file paths, or task text/)).toBeTruthy();
+  expect(await screen.findByText(TITLE)).toBeTruthy();
+  expect(
+    screen.getByText(
+      "OpenAdapt sends anonymous counts of which features are used and whether they work (app version, OS, random install ID). Never recordings, screenshots, keystrokes, window titles, file paths, or task text.",
+    ),
+  ).toBeTruthy();
   expect(engineInvoke).not.toHaveBeenCalled();
 
-  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  fireEvent.click(screen.getByRole("button", { name: "Got it" }));
   await waitFor(() =>
     expect(engineInvoke).toHaveBeenCalledWith(CMD.SET_USAGE_STATS, { share: true }),
   );
-  await waitFor(() => expect(screen.queryByText("Help improve OpenAdapt")).toBeNull());
+  await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
 });
 
-it("saves No thanks", async () => {
+it("turns usage stats off from the notice", async () => {
   vi.mocked(engineTry).mockResolvedValue(UNANSWERED);
   vi.mocked(engineInvoke).mockResolvedValue({ ok: true });
   render(<UsageStatsPrompt engineUp />);
 
-  fireEvent.click(await screen.findByRole("button", { name: "No thanks" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Turn off" }));
   await waitFor(() =>
     expect(engineInvoke).toHaveBeenCalledWith(CMD.SET_USAGE_STATS, { share: false }),
   );
+  await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
 });
 
-it("doesn't ask once answered, when the environment decides, or with no engine", async () => {
-  vi.mocked(engineTry).mockResolvedValue({ ...UNANSWERED, ask_usage_stats: false });
+it("keeps the notice up when the choice isn't saved", async () => {
+  vi.mocked(engineTry).mockResolvedValue(UNANSWERED);
+  vi.mocked(engineInvoke).mockRejectedValue(new Error("engine down"));
+  render(<UsageStatsPrompt engineUp />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Turn off" }));
+  expect(await screen.findByText(/Your choice wasn't saved/)).toBeTruthy();
+  expect(screen.getByText(TITLE)).toBeTruthy();
+});
+
+it("shows what was sent, read only when opened", async () => {
+  const sent = { event: "app_opened", api_key: "[redacted]", properties: { os: "macos" } };
+  vi.mocked(engineTry).mockImplementation((async (cmd: string) =>
+    cmd === CMD.GET_RECENT_TELEMETRY_EVENTS ? { events: [sent] } : UNANSWERED) as typeof engineTry);
+  render(<UsageStatsPrompt engineUp />);
+
+  const summary = await screen.findByText("Inspect what's sent");
+  expect(engineTry).not.toHaveBeenCalledWith(CMD.GET_RECENT_TELEMETRY_EVENTS, {}, null);
+
+  const drawer = summary.closest("details") as HTMLDetailsElement;
+  drawer.open = true;
+  fireEvent(drawer, new Event("toggle"));
+  const shown = await screen.findByLabelText("Recent usage events");
+  expect(JSON.parse(shown.textContent ?? "")).toEqual([sent]);
+});
+
+it("stays quiet once answered, when a rule decides, or with no engine", async () => {
+  vi.mocked(engineTry).mockResolvedValue({ ...UNANSWERED, show_usage_stats_notice: false });
   render(<UsageStatsPrompt engineUp />);
   await waitFor(() => expect(engineTry).toHaveBeenCalled());
-  expect(screen.queryByText("Help improve OpenAdapt")).toBeNull();
+  expect(screen.queryByText(TITLE)).toBeNull();
   cleanup();
 
   vi.mocked(engineTry).mockResolvedValue(null);
   render(<UsageStatsPrompt engineUp={false} />);
   await waitFor(() => expect(engineTry).toHaveBeenCalledTimes(2));
-  expect(screen.queryByText("Help improve OpenAdapt")).toBeNull();
+  expect(screen.queryByText(TITLE)).toBeNull();
 });
 
 it("shows an available update with a download link, and can be dismissed", async () => {

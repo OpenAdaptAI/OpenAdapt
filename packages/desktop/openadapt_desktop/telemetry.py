@@ -1,52 +1,56 @@
-"""Anonymous usage stats for OpenAdapt Desktop, sent only after consent.
+"""Anonymous usage stats for OpenAdapt Desktop, on unless turned off.
 
-Nothing is sent until the person answers "Share" in the first-launch question
-(or in Settings). The answer is stored in ``[privacy].usage_stats`` of
+The first-launch notice says so and offers **Turn off**; Settings has the same
+switch. The answer is stored in ``[privacy].usage_stats`` of
 ``~/.openadapt/config.toml`` (see :mod:`openadapt_desktop.privacy_settings`).
-``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` (or other falsy values), or
-``OPENADAPT_TELEMETRY_ENABLED=false`` always turns it off.
+A ``policy.toml`` from IT, ``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` or
+``OPENADAPT_TELEMETRY_ENABLED=false`` turns it off whatever was saved. A managed
+workstation runner reports only to the control plane its operator pinned, or to
+OpenAdapt when none is pinned.
 
 What an event carries is closed: an event name from :data:`ALLOWED_EVENTS`,
-a random install id (a UUID made on this computer, not derived from the
-hostname, username, or hardware), ``app_version``, ``os``, ``arch``, an
-``internal`` flag for CI and developer machines, and a few short enum
-properties from :data:`ALLOWED_PROPERTIES`. Screen content, keystrokes, file
-paths, task text, workflow names, and errors' text are never sent. PostHog is
-asked not to build a person profile or look up a location from the IP.
+the install facts in :func:`base_properties` (versions, operating system,
+random ids made on this computer, and yes/no flags), and the few properties
+:mod:`openadapt_desktop._telemetry_core` lists for that event, each limited to
+fixed words, whole numbers, or yes/no. Screen content, keystrokes, file paths,
+task text, workflow names, and errors' text are never sent.
 
-The PostHog project key below is a public, write-only ingestion key (the same
-one the openadapt.ai website ships to every browser). It can send events but
-cannot read any data. ``OPENADAPT_POSTHOG_KEY`` and ``OPENADAPT_POSTHOG_HOST``
-override it for self-hosted or test projects.
+Events go to OpenAdapt's own ingest address (:func:`core.endpoint`).
+``OPENADAPT_TELEMETRY_ENDPOINT`` names another one, and ``OPENADAPT_POSTHOG_KEY``
+or ``OPENADAPT_POSTHOG_HOST`` sends them to a PostHog project instead. The
+embedded PostHog key is public and write-only: it can't read any data.
+
+Which command sends which event is in :mod:`openadapt_desktop.telemetry_hooks`.
+Like the shared module, both use only the standard library, and neither may
+import the recorder: runner-only builds ship them without it.
 """
 
 from __future__ import annotations
 
-import os
-import platform
-import re
-import threading
-import uuid
+import logging
 from typing import Any, Callable
 
 from openadapt_desktop import __version__, privacy_settings
+from openadapt_desktop import _telemetry_core as core
 
-try:
-    from loguru import logger
-except ImportError:  # pragma: no cover - desktop runtime always has loguru
-    import logging
+logger = logging.getLogger("openadapt_desktop.telemetry")
 
-    logger = logging.getLogger("openadapt_desktop.telemetry")
-
-#: Public, write-only PostHog project key. The single place to change it.
-POSTHOG_PROJECT_KEY = "phc_935iWKc6O7u6DCp2eFAmK5WmCwv35QXMa6LulTJ3uqh"
-POSTHOG_HOST = "https://us.i.posthog.com"
+#: Public, write-only PostHog project key, kept in the shared module.
+POSTHOG_PROJECT_KEY = core.POSTHOG_PROJECT_KEY
 #: Seconds before a capture request is abandoned.
-TIMEOUT_S = 3.0
+TIMEOUT_S = core.TIMEOUT_S
 
 ALLOWED_EVENTS = frozenset(
     {
         "app_opened",
+        "app_closed",
+        "session_heartbeat",
+        "onboarding_step_viewed",
+        "onboarding_step_completed",
+        "onboarding_completed",
+        "permission_check_result",
+        "view_navigated",
+        "settings_changed",
         "recording_started",
         "recording_stopped",
         "recording_failed",
@@ -55,121 +59,70 @@ ALLOWED_EVENTS = frozenset(
         "replay_failed",
         "teach_started",
         "teach_completed",
+        "workflow_created",
+        "workflow_compiled",
+        "workflow_run_started",
+        "workflow_run_succeeded",
+        "workflow_run_failed",
+        "verify_check_completed",
+        "cloud_signin_started",
+        "cloud_signin_completed",
+        "cloud_signin_failed",
         "update_check",
+        "update_clicked",
+        "crash_recovered",
     }
 )
 
-#: Per-event properties a caller may add. Strings must be short enum tokens.
-ALLOWED_PROPERTIES = frozenset({"surface", "mode", "outcome", "error_code", "update_available"})
+#: Every property a caller may add. Each event allows only its own few.
+ALLOWED_PROPERTIES = frozenset().union(*(core.EVENTS[event] for event in ALLOWED_EVENTS))
 
-_TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-
-_ARCH_ALIASES = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}
-
-
-def os_name() -> str:
-    return {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(
-        platform.system(), "other"
-    )
-
-
-def arch_name() -> str:
-    machine = platform.machine().lower()
-    return _ARCH_ALIASES.get(machine, machine if _TOKEN.match(machine or "") else "other")
-
-
-def is_internal_usage() -> bool:
-    for var in ("OPENADAPT_INTERNAL", "OPENADAPT_DEV"):
-        if (os.environ.get(var) or "").strip().lower() in {"1", "true", "yes", "on"}:
-            return True
-    return any(os.environ.get(var) for var in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL"))
+os_name = core.os_name
+arch_name = core.arch_name
+is_internal_usage = core.is_internal
+install_id = core.install_id
+endpoint = core.endpoint
 
 
 def telemetry_enabled() -> bool:
-    """True only after consent and when nothing in the environment says no."""
+    """Whether usage stats are on right now."""
     try:
         return privacy_settings.usage_stats_enabled()
     except Exception:
         return False
 
 
-def install_id() -> str:
-    """A random id for this install, made once and kept on this computer."""
-    path = privacy_settings.state_dir() / "telemetry_id"
-    try:
-        if path.exists():
-            value = path.read_text().strip()
-            if re.fullmatch(r"[0-9a-f]{32}", value):
-                return value
-        path.parent.mkdir(parents=True, exist_ok=True)
-        value = uuid.uuid4().hex
-        path.write_text(value)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
-        return value
-    except OSError:
-        return uuid.uuid4().hex
-
-
 def base_properties() -> dict[str, Any]:
     return {
-        "app_version": __version__,
-        "os": os_name(),
-        "arch": arch_name(),
+        **core.context("desktop", "openadapt-desktop", __version__),
+        # The name this flag had before the other packages shared it.
         "internal": is_internal_usage(),
-        "package": "openadapt-desktop",
     }
 
 
-def sanitize(properties: dict[str, Any] | None) -> dict[str, Any]:
+def sanitize(properties: dict[str, Any] | None, event: str | None = None) -> dict[str, Any]:
     """Base properties plus only the allowed, closed caller properties."""
-    out = base_properties()
-    for key, value in (properties or {}).items():
-        if key not in ALLOWED_PROPERTIES or value is None:
-            continue
-        if isinstance(value, bool | int | float):
-            out[key] = value
-        elif isinstance(value, str) and _TOKEN.match(value):
-            out[key] = value
-    return out
-
-
-def endpoint() -> tuple[str, str] | None:
-    key = (os.environ.get("OPENADAPT_POSTHOG_KEY") or "").strip() or POSTHOG_PROJECT_KEY
-    host = (os.environ.get("OPENADAPT_POSTHOG_HOST") or "").strip() or POSTHOG_HOST
-    if not key.startswith("phc_") or not host.startswith("https://"):
-        return None
-    return key, host.rstrip("/")
+    return {**base_properties(), **core.sanitize(properties, event=event)}
 
 
 def build_payload(event: str, properties: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    resolved = endpoint()
-    if resolved is None:
+    to = endpoint()
+    if to is None or event not in ALLOWED_EVENTS:
         return None
-    key, _host = resolved
-    return {
-        "api_key": key,
-        "event": event,
-        "distinct_id": install_id(),
-        "properties": {
-            **sanitize(properties),
-            "$lib": "openadapt-desktop",
-            "$process_person_profile": False,
-            "$geoip_disable": True,
-        },
-    }
+    return _payload(to, event, properties)
+
+
+def _payload(to: core.Endpoint, event: str, properties: dict[str, Any] | None) -> dict[str, Any]:
+    return core.request_body(to, event, sanitize(properties, event), "openadapt-desktop")
 
 
 def _post(url: str, payload: dict[str, Any]) -> None:
-    import httpx
-
-    httpx.post(url, json=payload, timeout=TIMEOUT_S)
+    core._post(url, payload)
 
 
 def _start(target: Callable[[], None]) -> None:
-    threading.Thread(target=target, name="oa-telemetry", daemon=True).start()
+    # A daemon thread the session can wait a moment for when the app closes.
+    core._start(target)
 
 
 def capture(event: str, properties: dict[str, Any] | None = None) -> bool:
@@ -180,20 +133,28 @@ def capture(event: str, properties: dict[str, Any] | None = None) -> bool:
     try:
         if event not in ALLOWED_EVENTS or not telemetry_enabled():
             return False
-        payload = build_payload(event, properties)
-        resolved = endpoint()
-        if payload is None or resolved is None:
+        to = endpoint()
+        if to is None:
             return False
-        url = f"{resolved[1]}/capture/"
-
-        def _send() -> None:
-            try:
-                _post(url, payload)
-            except Exception:
-                logger.debug("Usage stats event {} not sent", event)
-
-        _start(_send)
+        payload = _payload(to, event, properties)
+        _start(lambda: core.deliver(to.url, payload, _post))
         return True
     except Exception:
-        logger.debug("Usage stats event {} skipped", event)
+        logger.debug("Usage stats event %s skipped", event)
         return False
+
+
+def set_sharing(share: Any) -> dict[str, Any]:
+    """Save the answer from the notice or Settings, and return the settings."""
+    if not isinstance(share, bool):
+        return {"ok": False, "error": "share must be true or false"}
+    was_enabled = telemetry_enabled()
+    try:
+        privacy_settings.set_usage_stats(share)
+    except Exception as exc:
+        return {"ok": False, "error": f"The choice was not saved: {exc}"}
+    if share and not was_enabled:
+        # Counts this session only when its launch wasn't. "Got it" on the
+        # first-launch notice changes nothing that was sent, so it adds none.
+        capture("app_opened", {"surface": "consent"})
+    return {"ok": True, **privacy_settings.status()}

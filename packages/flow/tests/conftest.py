@@ -251,3 +251,9 @@ def pytest_configure(config: pytest.Config) -> None:
         from tests import headless_guard
 
         config.pluginmanager.register(headless_guard, "openadapt-headless")
+
+
+@pytest.fixture(autouse=True)
+def _no_usage_stats(monkeypatch):
+    """Keep tests that run the launcher or its SDK from sending usage stats."""
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
