@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.39.2 (2026-12-28)
+
+### Bug Fixes
+
+- harden capability runtime, workstation guard/control/profile, and desktop/tray P0s
+
+
+
 ## v0.39.1 (2026-12-28)
 
 - Maintenance release.
