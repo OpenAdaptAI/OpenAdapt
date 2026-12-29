@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -336,6 +338,52 @@ def test_only_an_unavailable_host_check_is_no_coverage(tmp_path: Path, monkeypat
     result = CallDetectionService(tmp_path).test_signals()
     assert result["coverage"] == "no_coverage" and result["paused"] is False
     assert result["signals"][0]["checked"] is False
+
+
+def _denied_windows(monkeypatch: Any) -> None:
+    """Windows with every registry key refused."""
+
+    from openadapt_desktop import call_detection_service as module
+
+    def refuse(*args: Any) -> None:
+        raise PermissionError("access denied")
+
+    registry = types.SimpleNamespace(HKEY_CURRENT_USER=object(), OpenKey=refuse)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(module.sys, "platform", "win32")
+
+
+def test_a_denied_windows_probe_is_never_clear(tmp_path: Path, monkeypatch: Any) -> None:
+    pytest.importorskip("openadapt_flow.runtime.call_presence")
+    _denied_windows(monkeypatch)
+    svc = CallDetectionService(tmp_path, http_get=lambda *args: {"activity": "Available"})
+    alone = svc.test_signals()
+    assert alone["coverage"] == "no_coverage" and alone["paused"] is False
+    (host,) = alone["signals"]
+    assert host["checked"] is False and host["status"] == "error"
+    assert "microphone" in host["error"] and "camera" in host["error"]
+
+    svc.set_presence_token(provider="graph", token="the-graph-token")
+    svc.set_config(graph_presence_enabled=True)
+    assert svc.test_signals()["coverage"] == "incomplete_coverage"
+
+
+def test_a_flow_that_cannot_report_a_denied_probe_is_not_trusted(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from openadapt_desktop import call_detection_service as module
+
+    class OlderAdapter:
+        def __init__(self, **kwargs: Any) -> None: ...
+
+        def poll(self, now: float) -> Any:
+            return types.SimpleNamespace(active=False, reason="host_audio_camera_idle", error=None)
+
+    older = types.SimpleNamespace(HostAudioCameraAdapter=OlderAdapter)
+    monkeypatch.setattr(module.sys, "platform", "win32")
+    monkeypatch.setattr(module, "flow_feature", lambda name: older)
+    result = CallDetectionService(tmp_path).test_signals()
+    assert result["coverage"] == "no_coverage" and result["signals"][0]["checked"] is False
 
 
 def test_background_observation_sees_a_new_camera_at_once(tmp_path: Path, monkeypatch: Any) -> None:

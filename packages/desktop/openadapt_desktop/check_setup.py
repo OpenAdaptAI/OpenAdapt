@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -359,7 +359,7 @@ class SetupStore:
         ensure_private_dir(self.root)
         path = self._path(workflow_id)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_text(_setup_text(data), encoding="utf-8")
         make_private_file(tmp)
         os.replace(tmp, path)
 
@@ -379,17 +379,34 @@ class SetupStore:
         """Write the read as a deployment settings file Flow loads for runs."""
 
         ensure_private_dir(self.root)
-        path = self.root / f"{self._path(workflow_id).stem}.record-check.yaml"
+        path = self._record_check_path(workflow_id)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            "# Written by OpenAdapt Desktop when a person (or their agent) said\n"
-            "# yes to the record check Check it learned from the recording.\n"
-            + yaml.safe_dump({"effects": dict(effects)}, sort_keys=False),
-            encoding="utf-8",
-        )
+        tmp.write_text(_record_check_text(effects), encoding="utf-8")
         make_private_file(tmp)
         os.replace(tmp, path)
         return path
+
+    def _record_check_path(self, workflow_id: str) -> Path:
+        return self.root / f"{self._path(workflow_id).stem}.record-check.yaml"
+
+
+def setup_files(data_dir: Path, workflow_id: str) -> tuple[Path, Path]:
+    """Every file one version's setup can use: its answers and its record check."""
+
+    root = SetupStore(data_dir).root
+    return root / f"{workflow_id}.json", root / f"{workflow_id}.record-check.yaml"
+
+
+def _setup_text(data: Mapping[str, Any]) -> str:
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
+
+
+def _record_check_text(effects: Mapping[str, Any]) -> str:
+    return (
+        "# Written by OpenAdapt Desktop when a person (or their agent) said\n"
+        "# yes to the record check Check it learned from the recording.\n"
+        + yaml.safe_dump({"effects": dict(effects)}, sort_keys=False)
+    )
 
 
 def answer_entry(answered_by: str, **extra: Any) -> dict[str, Any]:
@@ -722,28 +739,49 @@ def answer_values(
     return get_check_setup(dispatcher, workflow_id)
 
 
-def carry_to_sealed(data_dir: Path, workflow_id: str, sealed_id: str) -> None:
-    """Approving seals a new version; its answers come with it."""
+def carry_to_sealed(data_dir: Path, workflow_id: str, sealed_id: str) -> list[Path]:
+    """Approving seals a new version; its answers come with it.
+
+    Returns the files this call created, which are the only ones the caller may
+    remove if the version is never saved. Each one is created new, both before
+    either is filled in: a file that is already there is left alone and stops
+    the save. A failure here removes what this call created.
+    """
 
     store = SetupStore(data_dir)
     saved = store.load(workflow_id)
     if not saved["answers"] and not saved["fixed_values"]:
-        return
+        return []
+    contents: dict[Path, str] = {}
     config = store.record_check_config(workflow_id)
     if config is not None:
         effects = (yaml.safe_load(config.read_text("utf-8")) or {}).get("effects") or {}
-        saved["record_check_config"] = str(store.write_record_check_config(sealed_id, effects))
+        record_check = store._record_check_path(sealed_id)
+        contents[record_check] = _record_check_text(effects)
+        saved["record_check_config"] = str(record_check)
     saved["sealed_from"] = workflow_id
-    store.save(sealed_id, saved)
+    contents[store._path(sealed_id)] = _setup_text(saved)
+
+    ensure_private_dir(store.root)
+    created: list[Path] = []
+    try:
+        for path in contents:
+            os.close(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600))
+            created.append(path)
+        for path, text in contents.items():
+            path.write_text(text, encoding="utf-8")
+            make_private_file(path)
+    except Exception:
+        drop_carried(created)
+        raise
+    return created
 
 
-def drop_carried(data_dir: Path, sealed_id: str) -> None:
-    """Remove the answers copied to a sealed version that was never saved."""
+def drop_carried(created: Sequence[Path]) -> None:
+    """Remove the files ``carry_to_sealed`` created for a version never saved."""
 
-    store = SetupStore(data_dir)
-    path = store._path(sealed_id)
-    path.unlink(missing_ok=True)
-    (store.root / f"{path.stem}.record-check.yaml").unlink(missing_ok=True)
+    for path in created:
+        path.unlink(missing_ok=True)
 
 
 def run_checks(dispatcher: Any, workflow_id: str) -> dict[str, Any]:

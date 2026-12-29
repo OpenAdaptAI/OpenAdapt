@@ -211,6 +211,12 @@ def _strict_get(kr, account: str) -> tuple[bool, str | None]:
         return False, None
 
 
+def entry_exists(account: str) -> bool | None:
+    """Whether the store holds ``account``, or ``None`` when it can't be read."""
+    readable, value = _strict_get(_keyring(), account)
+    return value is not None if readable else None
+
+
 def _apply_exact(kr, account: str, value: str | None) -> bool:
     """Set or remove one entry and verify its exact resulting value."""
     try:

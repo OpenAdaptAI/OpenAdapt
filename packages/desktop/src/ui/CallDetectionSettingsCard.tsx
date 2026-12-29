@@ -1,5 +1,5 @@
 // Settings card for configuring multi-signal call and meeting pause detection.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { Button, Callout, Card, CardHead, Field, Pill } from "./primitives";
 
@@ -86,6 +86,7 @@ export function CallDetectionSettingsCard() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<CallTestResult | null>(null);
+  const checkId = useRef(0);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,19 +98,32 @@ export function CallDetectionSettingsCard() {
     ).then(setCfg);
   }, []);
 
+  // A result describes the settings it was checked with. Dropping it also
+  // drops the answer of a check that is still running.
+  function clearCheck() {
+    checkId.current += 1;
+    setTestResult(null);
+  }
+
+  function changeCfg(next: CallDetectionConfigState) {
+    clearCheck();
+    setCfg(next);
+  }
+
   const voiceApps = cfg.voice_copilot_allowlist ?? [];
 
   function addVoiceApp() {
     const name = voiceAppInput.trim();
     if (!name) return;
     if (!voiceApps.some((item) => item.toLowerCase() === name.toLowerCase())) {
-      setCfg({ ...cfg, voice_copilot_allowlist: [...voiceApps, name] });
+      changeCfg({ ...cfg, voice_copilot_allowlist: [...voiceApps, name] });
     }
     setVoiceAppInput("");
   }
 
   async function save() {
     setSaving(true);
+    clearCheck();
     setError(null);
     setMessage(null);
     try {
@@ -130,7 +144,7 @@ export function CallDetectionSettingsCard() {
         setError(res.error || "Could not save call-detection settings.");
         return;
       }
-      setCfg(res);
+      changeCfg(res);
       setMessage("Saved call-detection settings.");
     } catch (err) {
       setError(`Could not save call-detection settings: ${String(err)}`);
@@ -141,6 +155,7 @@ export function CallDetectionSettingsCard() {
 
   async function saveVaultToken(provider: "graph" | "zoom", token: string) {
     setSaving(true);
+    clearCheck();
     setError(null);
     setMessage(null);
     try {
@@ -151,7 +166,7 @@ export function CallDetectionSettingsCard() {
         setError(res.error || "Could not store token in local vault.");
         return;
       }
-      setCfg(res);
+      changeCfg(res);
       if (provider === "graph") setGraphTokenInput("");
       if (provider === "zoom") setZoomTokenInput("");
       setMessage(
@@ -166,6 +181,7 @@ export function CallDetectionSettingsCard() {
 
   async function clearVaultToken(provider: "graph" | "zoom") {
     setSaving(true);
+    clearCheck();
     setError(null);
     setMessage(null);
     try {
@@ -173,7 +189,7 @@ export function CallDetectionSettingsCard() {
         CallDetectionConfigState & { ok: boolean; error?: string }
       >(CMD.CLEAR_PRESENCE_TOKEN, { provider });
       if (res.ok) {
-        setCfg(res);
+        changeCfg(res);
         setMessage(
           `Cleared ${provider === "graph" ? "Microsoft Graph" : "Zoom"} token from local vault.`,
         );
@@ -188,13 +204,18 @@ export function CallDetectionSettingsCard() {
   async function testSignals() {
     setTesting(true);
     setError(null);
+    clearCheck();
+    const id = checkId.current;
     try {
       const res = await engineInvoke<CallTestResult>(
         CMD.TEST_CALL_DETECTION,
         {},
       );
-      setTestResult(res);
+      if (id !== checkId.current) return;
+      if (res.ok) setTestResult(res);
+      else setError("Signal check failed.");
     } catch (err) {
+      setTestResult(null);
       setError(`Signal check failed: ${String(err)}`);
     } finally {
       setTesting(false);
@@ -214,7 +235,7 @@ export function CallDetectionSettingsCard() {
             type="checkbox"
             checked={cfg.host_audio_camera}
             onChange={(e) =>
-              setCfg({ ...cfg, host_audio_camera: e.target.checked })
+              changeCfg({ ...cfg, host_audio_camera: e.target.checked })
             }
           />
           <span>
@@ -228,7 +249,7 @@ export function CallDetectionSettingsCard() {
             type="checkbox"
             checked={cfg.graph_presence_enabled}
             onChange={(e) =>
-              setCfg({ ...cfg, graph_presence_enabled: e.target.checked })
+              changeCfg({ ...cfg, graph_presence_enabled: e.target.checked })
             }
           />
           <span>
@@ -286,7 +307,7 @@ export function CallDetectionSettingsCard() {
                 className="input"
                 value={cfg.graph_token_env}
                 onChange={(e) =>
-                  setCfg({ ...cfg, graph_token_env: e.target.value })
+                  changeCfg({ ...cfg, graph_token_env: e.target.value })
                 }
                 spellCheck={false}
               />
@@ -299,7 +320,7 @@ export function CallDetectionSettingsCard() {
             type="checkbox"
             checked={cfg.zoom_presence_enabled}
             onChange={(e) =>
-              setCfg({ ...cfg, zoom_presence_enabled: e.target.checked })
+              changeCfg({ ...cfg, zoom_presence_enabled: e.target.checked })
             }
           />
           <span>Zoom presence status (catches Zoom meetings and phone calls)</span>
@@ -354,7 +375,7 @@ export function CallDetectionSettingsCard() {
                 className="input"
                 value={cfg.zoom_token_env}
                 onChange={(e) =>
-                  setCfg({ ...cfg, zoom_token_env: e.target.value })
+                  changeCfg({ ...cfg, zoom_token_env: e.target.value })
                 }
                 spellCheck={false}
               />
@@ -370,7 +391,7 @@ export function CallDetectionSettingsCard() {
               cfg.visual_call_controls_supported === false && !cfg.visual_call_controls
             }
             onChange={(e) =>
-              setCfg({ ...cfg, visual_call_controls: e.target.checked })
+              changeCfg({ ...cfg, visual_call_controls: e.target.checked })
             }
           />
           <span>
@@ -428,7 +449,7 @@ export function CallDetectionSettingsCard() {
                   type="button"
                   aria-label={`Remove ${name}`}
                   onClick={() =>
-                    setCfg({
+                    changeCfg({
                       ...cfg,
                       voice_copilot_allowlist: voiceApps.filter((item) => item !== name),
                     })

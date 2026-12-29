@@ -610,6 +610,159 @@ def test_versioning_and_sealing_never_remove_an_earlier_version(
     assert _files(earlier) == before
 
 
+def _ready_to_seal(editor: Editor) -> None:
+    initialize_qualification(
+        editor.bundle,
+        workflow_id="wf-1",
+        target_kind="web",
+        application="Sample app",
+        application_version="1.0",
+        environment_label="local-test",
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["apply_workflow_patch", "version_qualification_workflow", "seal_qualification_workflow"],
+)
+def test_a_key_that_cannot_be_read_is_not_treated_as_absent(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch, fake_keyring: Any, command: str
+) -> None:
+    """A forced collision with a stored key whose lookup fails, then a failed insert."""
+
+    from openadapt_desktop import dispatch
+    from openadapt_desktop.bundle_keys import store_bundle_key
+
+    if command == "seal_qualification_workflow":
+        _ready_to_seal(editor)
+    else:
+        _lock(editor)
+    base = editor.propose()["base"]
+    taken = "wf-1-v2-aaaaaa"
+    store_bundle_key(taken, "an earlier version's key")
+    before = dict(fake_keyring._store)
+    monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName("aaaaaa"))
+    read = fake_keyring.get_password
+
+    # Only this entry can't be read, so the source workflow still opens.
+    def locked(service: str, account: str) -> str | None:
+        if taken in account:
+            raise RuntimeError("the keychain is locked")
+        return read(service, account)
+
+    def broken(**kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(fake_keyring, "get_password", locked)
+    monkeypatch.setattr(editor.dispatcher, "_register_bundle_version", broken)
+    if command == "apply_workflow_patch":
+        result = editor.apply(_prune("step_004"), base=base)
+    else:
+        result = editor.dispatcher.dispatch(command, {"workflow_id": "wf-1"})
+        assert "couldn't be read" in result["error"], result
+    assert result["ok"] is False
+    assert fake_keyring._store == before
+    assert editor.nothing_was_saved()
+
+
+def test_a_key_that_appears_after_the_check_is_kept(fake_keyring: Any) -> None:
+    from openadapt_desktop.bundle_keys import BundleKeyError, copy_bundle_key, store_bundle_key
+
+    store_bundle_key("wf-1", "source")
+    store_bundle_key("wf-2", "mine")
+    for save in (lambda: copy_bundle_key("wf-1", "wf-2"), lambda: generate_bundle_key("wf-2")):
+        with pytest.raises(BundleKeyError, match="already uses"):
+            save()
+    assert load_bundle_key("wf-2") == "mine"
+
+
+def _setup(editor: Editor, *, record_check: bool) -> Path:
+    """Answers for wf-1, and the folder they are kept in."""
+
+    from openadapt_desktop.check_setup import SetupStore
+
+    store = SetupStore(editor.config.data_dir)
+    saved = {**store.load("wf-1"), "fixed_values": {"note": "Reviewed"}}
+    if record_check:
+        saved["record_check_config"] = str(
+            store.write_record_check_config("wf-1", {"kind": "rest", "records_path": "/api"})
+        )
+    store.save("wf-1", saved)
+    return store.root
+
+
+def test_a_leftover_record_check_is_never_reused_or_removed(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openadapt_desktop import dispatch
+
+    _ready_to_seal(editor)
+    leftover = editor.config.data_dir / "check_setup" / "wf-1-v2-aaaaaa.record-check.yaml"
+    leftover.parent.mkdir(parents=True, exist_ok=True)
+    leftover.write_text("mine")
+
+    def broken(**kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    # Every name collides, and then one is free but the insert fails.
+    for names in (("aaaaaa",), ("aaaaaa", "bbbbbb")):
+        monkeypatch.setattr(dispatch.uuid, "uuid4", _SameName(*names))
+        with monkeypatch.context() as patch:
+            patch.setattr(editor.dispatcher, "_register_bundle_version", broken)
+            result = editor.dispatcher.dispatch(
+                "seal_qualification_workflow", {"workflow_id": "wf-1"}
+            )
+        assert result["ok"] is False
+        assert leftover.read_text() == "mine"
+        assert [path.name for path in leftover.parent.iterdir()] == [leftover.name]
+        assert editor.nothing_was_saved()
+
+
+@pytest.mark.parametrize("name", ["{id}.json", "{id}.record-check.yaml"])
+def test_a_setup_file_that_appears_during_the_save_is_kept(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Only the files this attempt created go away when it fails."""
+
+    from openadapt_desktop import qualification
+
+    _ready_to_seal(editor)
+    root = _setup(editor, record_check=True)
+    before = {path.name for path in root.iterdir()}
+    seal = qualification.seal_qualification_bundle
+    appeared: list[Path] = []
+
+    def appear(*args: Any, **kwargs: Any) -> Any:
+        appeared.append(root / name.format(id=kwargs["workflow_id"]))
+        appeared[0].write_text("mine")
+        return seal(*args, **kwargs)
+
+    monkeypatch.setattr(qualification, "seal_qualification_bundle", appear)
+    result = editor.dispatcher.dispatch("seal_qualification_workflow", {"workflow_id": "wf-1"})
+    assert result["ok"] is False
+    assert appeared[0].read_text() == "mine"
+    assert {path.name for path in root.iterdir()} == before | {appeared[0].name}
+    assert editor.nothing_was_saved()
+
+
+def test_a_failed_seal_removes_the_setup_it_carried(
+    editor: Editor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ready_to_seal(editor)
+    root = _setup(editor, record_check=True)
+    before = _files(root)
+    carried: list[int] = []
+
+    def broken(**kwargs: Any) -> None:
+        carried.append(len(list(root.iterdir())))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(editor.dispatcher, "_register_bundle_version", broken)
+    result = editor.dispatcher.dispatch("seal_qualification_workflow", {"workflow_id": "wf-1"})
+    assert result["ok"] is False and carried == [len(before) + 2]
+    assert _files(root) == before and editor.nothing_was_saved()
+
+
 def test_unknown_workflow_and_older_flow_are_plain(
     editor: Editor, monkeypatch: pytest.MonkeyPatch
 ) -> None:

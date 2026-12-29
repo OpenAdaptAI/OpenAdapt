@@ -450,10 +450,14 @@ export function RunIt({
                 <li>This workflow has no values to fill in.</li>
               )}
             </ul>
-            <p className="simple-sub">
-              {PROPOSAL_DOES[openProposal.authority]} Nothing has run.
-              {!finished && !expired && ` Expires at ${timeOfDay(openProposal.expires_at)}.`}
-            </p>
+            {/* Only while it waits for a start. After that, the run's own
+                status and summary say what happened. */}
+            {!running && !finished && (
+              <p className="simple-sub">
+                {PROPOSAL_DOES[openProposal.authority]} Nothing has run.
+                {!expired && ` Expires at ${timeOfDay(openProposal.expires_at)}.`}
+              </p>
+            )}
             {openProposal.record_sha256 && !finished && (
               <Field
                 label="Which record is open now?"

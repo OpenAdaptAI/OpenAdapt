@@ -3735,10 +3735,13 @@ class EngineDispatcher:
         ``mkdir`` without ``exist_ok`` is the reservation: once it succeeds,
         the folder, its key and its records belong to the caller, who may
         remove them if the save fails. An id that anything already uses is
-        skipped, so a caller can never remove an earlier version's files.
+        skipped, so a caller can never remove an earlier version's files. When
+        the protected store can't say whether an id has a key, nothing is
+        reserved and the save stops.
         """
 
-        from openadapt_desktop.bundle_keys import load_bundle_key
+        from openadapt_desktop.bundle_keys import bundle_key_exists
+        from openadapt_desktop.check_setup import setup_files
 
         source = self.services.db.get_bundle(workflow_id)
         if source is None:
@@ -3750,8 +3753,8 @@ class EngineDispatcher:
             if (
                 self.services.db.get_bundle(new_id) is not None
                 or os.path.lexists(self._candidate_record_path(new_id))
-                or os.path.lexists(self.config.data_dir / "check_setup" / f"{new_id}.json")
-                or load_bundle_key(new_id) is not None
+                or any(os.path.lexists(p) for p in setup_files(self.config.data_dir, new_id))
+                or bundle_key_exists(new_id)
             ):
                 continue
             destination = bundles / new_id
@@ -3832,7 +3835,7 @@ class EngineDispatcher:
         # What this attempt created, and so the only things it may remove.
         created_dir: Path | None = None
         created_key: str | None = None
-        carried: str | None = None
+        carried: list[Path] = []
         try:
             source_path = self._qualification_bundle_dir(workflow_id)
             current = inspect_bundle(
@@ -3854,8 +3857,7 @@ class EngineDispatcher:
                 reserved=True,
             )
             # Before the row exists: once it does, the version stays.
-            carried = new_id
-            carry_to_sealed(self.config.data_dir, workflow_id, new_id)
+            carried = carry_to_sealed(self.config.data_dir, workflow_id, new_id)
             self._register_bundle_version(
                 bundle_id=new_id,
                 version=version,
@@ -3878,8 +3880,7 @@ class EngineDispatcher:
                 shutil.rmtree(created_dir, ignore_errors=True)
             if created_key is not None:
                 delete_bundle_key(created_key)
-            if carried is not None:
-                drop_carried(self.config.data_dir, carried)
+            drop_carried(carried)
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
     def export_qualification_workflow(self, **params: Any) -> dict:

@@ -46,11 +46,34 @@ def store_bundle_key(bundle_id: str, key: str) -> None:
         )
 
 
+def bundle_key_exists(bundle_id: str) -> bool:
+    """Whether a key is stored for ``bundle_id``. Raises when that can't be read.
+
+    A read that fails is not an absent key: saving over it, or removing it
+    after a failed save, could lock a person out of an earlier workflow.
+    """
+
+    exists = _store.entry_exists(_account(bundle_id))
+    if exists is None:
+        raise BundleKeyError(
+            "This computer's protected credential store couldn't be read, so nothing was saved."
+        )
+    return exists
+
+
+def _store_new_bundle_key(bundle_id: str, key: str) -> None:
+    """Persist a key for a new version, and never replace one already there."""
+
+    if bundle_key_exists(bundle_id):
+        raise BundleKeyError("Another workflow version already uses this key name.")
+    store_bundle_key(bundle_id, key)
+
+
 def generate_bundle_key(bundle_id: str) -> str:
     """Create and persist a high-entropy passphrase for a new sealed artifact."""
 
     key = secrets.token_urlsafe(48)
-    store_bundle_key(bundle_id, key)
+    _store_new_bundle_key(bundle_id, key)
     return key
 
 
@@ -62,7 +85,7 @@ def copy_bundle_key(source_bundle_id: str, destination_bundle_id: str) -> None:
         raise BundleKeyError(
             "The encrypted source workflow key is unavailable on this computer."
         )
-    store_bundle_key(destination_bundle_id, key)
+    _store_new_bundle_key(destination_bundle_id, key)
 
 
 def delete_bundle_key(bundle_id: str) -> None:

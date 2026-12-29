@@ -263,16 +263,38 @@ _PROPOSAL_REPLY = (
     "authority",
     "requires_human_click",
     "expires_at",
-    "summary",
-    "question",
-    "error",
 )
+_READY = "ready_for_confirmation"
+_DOES = {
+    "read_only": "only reads",
+    "stage_draft": "saves a draft",
+    "commit_final": "makes a final save",
+}
 
 
-def _plain_proposal(result: Any) -> Any:
+def _plain_proposal(result: Any) -> dict[str, Any]:
+    """The reply an agent gets, with a summary written here.
+
+    Desktop and this server can be different versions, and an older Desktop
+    puts the values in its own summary. So that text is never passed on.
+    """
+
     if not isinstance(result, dict):
-        return result
-    return {name: result[name] for name in _PROPOSAL_REPLY if name in result}
+        return {"ok": False, "error": "OpenAdapt Desktop gave an answer this server can't read."}
+    reply = {name: result[name] for name in _PROPOSAL_REPLY if name in result}
+    status = result.get("status")
+    if status == _READY:
+        does = _DOES.get(str(result.get("authority")))
+        reply["summary"] = (
+            f"This workflow {does}. " if does else ""
+        ) + "Nothing has run. A person has to open it in OpenAdapt Desktop and start it."
+        return reply
+    # The reason or the question is the answer here, and there is no proposal.
+    reply["summary"] = "OpenAdapt proposed nothing. Nothing has run."
+    for name in ("question", "error"):
+        if name in result:
+            reply[name] = result[name]
+    return reply
 
 
 def handle(name: str, arguments: dict[str, Any]) -> Any:

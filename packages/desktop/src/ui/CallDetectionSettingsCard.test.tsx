@@ -183,6 +183,65 @@ describe("CallDetectionSettingsCard", () => {
     expect(container.querySelectorAll(".pill-ok")).toHaveLength(1);
   });
 
+  describe("after a check that was clear", () => {
+    const CLEAR = {
+      ok: true,
+      paused: false,
+      coverage: "verified_clear",
+      reasons: [],
+      signals: [{ adapter: "host_audio_camera", active: false, checked: true, status: "ready" }],
+    };
+    const clear = () => screen.queryByText("All checked call signals are clear");
+    const check = () => screen.getByRole("button", { name: "Check signals now" });
+
+    beforeEach(async () => {
+      vi.mocked(engineInvoke).mockResolvedValueOnce(CLEAR);
+      render(<CallDetectionSettingsCard />);
+      fireEvent.click(await screen.findByRole("button", { name: "Check signals now" }));
+      await waitFor(() => expect(clear()).toBeTruthy());
+    });
+
+    it("drops that result when the next check starts and when it fails", async () => {
+      let fail: (reason: Error) => void = () => {};
+      vi.mocked(engineInvoke).mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+      );
+      fireEvent.click(check());
+      expect(clear()).toBeNull();
+      fail(new Error("no answer"));
+      expect(await screen.findByText(/Signal check failed/)).toBeTruthy();
+      expect(clear()).toBeNull();
+    });
+
+    it("treats an answer that isn't ok as a failed check", async () => {
+      vi.mocked(engineInvoke).mockResolvedValueOnce({ ...CLEAR, ok: false });
+      fireEvent.click(check());
+      expect(await screen.findByText(/Signal check failed/)).toBeTruthy();
+      expect(clear()).toBeNull();
+    });
+
+    it("drops that result when a setting changes", () => {
+      fireEvent.click(screen.getByLabelText(/Microsoft Teams presence via Microsoft Graph/));
+      expect(clear()).toBeNull();
+    });
+
+    it("ignores a check that was running when a setting changed", async () => {
+      let answer: (result: unknown) => void = () => {};
+      vi.mocked(engineInvoke).mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      fireEvent.click(check());
+      fireEvent.click(screen.getByLabelText(/Zoom presence status/));
+      answer(CLEAR);
+      await waitFor(() => expect((check() as HTMLButtonElement).disabled).toBe(false));
+      expect(clear()).toBeNull();
+    });
+  });
+
   it("doesn't offer the on-screen check when nothing can do it", async () => {
     vi.mocked(engineTry).mockResolvedValue({
       host_audio_camera: true,

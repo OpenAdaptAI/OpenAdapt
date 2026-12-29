@@ -381,3 +381,53 @@ it("closes the proposal before its values can be edited", async () => {
     proposal_id: "proposal-1",
   });
 });
+
+it.each([
+  {
+    name: "a checked save",
+    answer: item(0, "VERIFIED", "VERIFIED", "done_checked", false),
+    says: /All done and checked/,
+  },
+  {
+    name: "a save that may have gone through",
+    answer: { ok: false, pre_action_refusal: true, error: "The save may have gone through." },
+    says: /may have gone through/,
+  },
+])("says nothing has run only until the run starts: $name", async ({ answer, says }) => {
+  engine();
+  let finish: (result: unknown) => void = () => {};
+  vi.mocked(engineInvoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  open();
+  const button = await runButton();
+  expect(screen.getByText(/Nothing has run/)).toBeTruthy();
+
+  fireEvent.click(button);
+  expect(await screen.findByText(/^Running:/)).toBeTruthy();
+  expect(screen.queryByText(/Nothing has run/)).toBeNull();
+
+  finish(answer);
+  expect((await screen.findAllByText(says)).length).toBeGreaterThan(0);
+  expect(await screen.findByRole("button", { name: "Start a new list" })).toBeTruthy();
+  expect(screen.queryByText(/Nothing has run/)).toBeNull();
+});
+
+it("says nothing has run again when the record wasn't confirmed", async () => {
+  engine();
+  vi.mocked(engineInvoke).mockResolvedValueOnce({
+    ok: false,
+    pre_action_refusal: true,
+    proposal_open: true,
+    error: "That isn't the record this was proposed for, so nothing started.",
+  });
+  open({ record_sha256: "a1b2c3d4".padEnd(64, "0") });
+  fireEvent.change(await screen.findByLabelText("Which record is open now?"), {
+    target: { value: "Order 7" },
+  });
+  fireEvent.click(await runButton());
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.getByText(/Nothing has run/)).toBeTruthy();
+});

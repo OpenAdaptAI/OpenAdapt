@@ -534,11 +534,41 @@ def test_no_value_goes_back_to_the_agent(desk: Desk, fixed: str, running: str) -
     }
 
 
-def test_an_older_desktop_reply_is_trimmed_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        agent_mcp, "call_desktop", lambda *args: {"ok": True, "params": {"a": "x"}, "status": "s"}
-    )
-    assert agent_mcp.handle("invoke_workflow", {}) == {"ok": True, "status": "s"}
+@pytest.mark.parametrize("status", ["ready_for_confirmation", "something_new"])
+@pytest.mark.parametrize("command", ["invoke_workflow", "propose_voice_command"])
+def test_an_older_desktop_reply_never_passes_on_a_value(
+    monkeypatch: pytest.MonkeyPatch, command: str, status: str
+) -> None:
+    """An earlier engine put every value in ``summary`` as well."""
+
+    older = {
+        "ok": True,
+        "status": status,
+        "proposal_id": "proposal-1",
+        "workflow_id": "wf-1",
+        "workflow_name": "look up item",
+        "authority": "read_only",
+        "requires_human_click": True,
+        "expires_at": "2026-12-29T12:00:00+00:00",
+        "params": {"item": "Item-Secret-77", "region": "Region-Secret-East"},
+        "summary": "look up item (item: Item-Secret-77, region: Region-Secret-East). "
+        "This workflow only reads. Nothing has run.",
+    }
+    monkeypatch.setattr(agent_mcp, "call_desktop", lambda *args: older)
+    reply = agent_mcp.handle(command, {})
+    assert "Item-Secret-77" not in json.dumps(reply)
+    assert "Region-Secret-East" not in json.dumps(reply)
+    assert set(reply) == REPLY_FIELDS and "Nothing has run." in reply["summary"]
+    if status == "ready_for_confirmation":
+        assert "only reads" in reply["summary"] and reply["proposal_id"] == "proposal-1"
+
+
+def test_a_refusal_or_question_still_reaches_the_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    for status, name in (("refused", "error"), ("clarify", "question")):
+        answer = {"ok": status != "refused", "status": status, name: "Why.", "summary": "Raw."}
+        monkeypatch.setattr(agent_mcp, "call_desktop", lambda *args, answer=answer: answer)
+        reply = agent_mcp.handle("invoke_workflow", {})
+        assert reply[name] == "Why." and "Raw." not in json.dumps(reply)
 
 
 @pytest.fixture

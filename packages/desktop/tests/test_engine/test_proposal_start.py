@@ -180,9 +180,50 @@ def test_values_other_than_the_reviewed_ones_start_nothing(desk: Desk, inputs: d
 
 
 def test_a_number_the_window_rounded_is_a_different_value() -> None:
-    assert module._same_value(3, "3") and module._same_value(3.0, "3")
-    assert not module._same_value(12345678901234567890, "12345678901234567000")
-    assert not module._same_value("007", "7") and not module._same_value(3, "x")
+    def same(one: Any, other: Any) -> bool:
+        return module._same_value(one, other, "number")
+
+    assert same(3, "3") and same(3.0, "3")
+    assert not same(12345678901234567890, "12345678901234567000")
+    assert not same("007", "7") and not same(3, "x")
+
+
+@pytest.mark.parametrize("kind", ["string", "enum", "date", "boolean", "entity_ref", None])
+def test_only_a_number_field_compares_as_a_number(kind: str | None) -> None:
+    assert module._same_value(7, "007", "number")
+    assert not module._same_value(7, "007", kind) and not module._same_value("007", 7, kind)
+    assert module._same_value(7, "7", kind)
+
+
+def test_a_number_is_not_a_fixed_text_code_when_proposed(desk: Desk) -> None:
+    fix(desk, region="007")
+    refused = desk.ask(
+        "invoke_workflow",
+        workflow_id="wf-1",
+        params={"count": 3, "region": 7},
+        authority="read_only",
+    )
+    assert refused["status"] == "refused" and "one fixed value for region" in refused["error"]
+    assert "007" not in json.dumps(refused) and desk.waiting() == []
+    assert propose(desk, params={"count": 3, "region": "007"})["params"]["region"] == "007"
+
+
+@pytest.mark.parametrize("fixed", [True, False], ids=["fixed", "open"])
+def test_a_number_is_not_a_reviewed_text_code_at_the_start(desk: Desk, fixed: bool) -> None:
+    fix(desk, **({"region": "007"} if fixed else {}))
+    proposal = propose(desk, params={"count": 3, "region": "007"})
+    refused = start(desk, proposal, inputs={"count": "3", "region": 7})
+    assert refused["pre_action_refusal"] is True and "changed after" in refused["error"], refused
+    assert desk.runs == []
+
+
+def test_a_number_given_for_a_text_field_is_reviewed_and_run_as_text(desk: Desk) -> None:
+    fix(desk)
+    proposal = propose(desk, params={"count": 3, "region": 7.0})
+    # The window would show the number 7.0 as 7.
+    assert proposal["params"] == {"region": "7.0", "count": 3}
+    assert start(desk, proposal)["ok"] is True
+    assert desk.runs == [{"region": "7.0", "count": "3"}]
 
 
 def test_the_person_confirms_the_record_that_is_open(desk: Desk) -> None:

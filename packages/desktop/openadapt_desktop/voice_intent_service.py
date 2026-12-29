@@ -103,11 +103,21 @@ def _authority(raw: Any) -> str:
     return str(raw)
 
 
-def _same_value(one: Any, other: Any) -> bool:
-    """Whether two values are the same input. The window sends numbers as text."""
+#: The declared types whose values are compared as numbers.
+_NUMERIC_TYPES = frozenset({"number", "int", "integer", "float", "decimal"})
+
+
+def _same_value(one: Any, other: Any, kind: Any) -> bool:
+    """Whether two values are the same input of the declared type ``kind``.
+
+    The window sends numbers as text, so a number field compares as a number.
+    Every other field compares as text: ``007`` and ``7`` are different codes.
+    """
 
     if str(one) == str(other):
         return True
+    if kind not in _NUMERIC_TYPES:
+        return False
     if not any(isinstance(item, (int, float)) for item in (one, other)):
         return False
     try:
@@ -394,9 +404,22 @@ class VoiceIntentService:
                 raise IntentRefused(
                     f"{_plain(str(name))} comes from a trusted source, not from a request."
                 )
+        kinds = {str(spec["name"]): spec.get("type") for spec in approved.declared}
+        for name, value in given.items():
+            # A number for a text field is the text the person will review, so
+            # the window can't send back another spelling of it.
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and name in kinds
+                and kinds[name] not in _NUMERIC_TYPES
+            ):
+                given[name] = str(value)
         fixed = self._dispatcher._fixed_values(approved.workflow_id)
         conflicts = [
-            name for name in given if name in fixed and not _same_value(given[name], fixed[name])
+            name
+            for name in given
+            if name in fixed and not _same_value(given[name], fixed[name], kinds.get(name))
         ]
         if conflicts:
             # The caller learns which input, never the value saved here.
@@ -561,11 +584,14 @@ class VoiceIntentService:
         except (IntentRefused, IntentUnclear):
             raise changed from None
         reviewed = item["params"]
+        kinds = {str(spec["name"]): spec.get("type") for spec in approved.declared}
         if (
             approved.contract != item["_contract"]
             or self._needed_now(approved) != item["authority"]
             or set(effective) != set(reviewed)
-            or not all(_same_value(effective[name], reviewed[name]) for name in reviewed)
+            or not all(
+                _same_value(effective[name], reviewed[name], kinds.get(name)) for name in reviewed
+            )
         ):
             raise changed
 

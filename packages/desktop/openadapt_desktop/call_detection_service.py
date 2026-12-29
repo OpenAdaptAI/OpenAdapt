@@ -382,11 +382,23 @@ class CallDetectionService:
             signal["status"] = "error"
             signal["error"] = str(exc)
             return signal
-        signal["checked"] = True
         if seen.active:
             signal["active"] = True
+            signal["checked"] = True
             signal["status"] = seen.reason
-        elif getattr(seen, "exempt_microphone_active", False):
+            return signal
+        available = getattr(seen, "available", None)
+        if available is None and self._mic_provider is None:
+            # This Flow reports a refused read as an empty list.
+            signal["status"] = "not_checked"
+            signal["error"] = "This version can't tell whether Windows allowed the check."
+            return signal
+        if available is False:
+            signal["status"] = "error"
+            signal["error"] = seen.error
+            return signal
+        signal["checked"] = True
+        if getattr(seen, "exempt_microphone_active", False):
             signal["status"] = "voice_app_listening"
         return signal
 
