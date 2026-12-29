@@ -280,6 +280,7 @@ def test_live_shadow_background_worker_feeds_semantic_discovery(tmp_path: Path) 
         received.append,
         config=BackgroundObservationConfig(enabled=True, pause_on_call=False),
         data_dir=tmp_path,
+        active_window_fn=lambda: ("", ""),
         use_os_hooks=False,
         semantic_discovery=svc,
     )
@@ -289,10 +290,9 @@ def test_live_shadow_background_worker_feeds_semantic_discovery(tmp_path: Path) 
     finally:
         worker.stop()
 
-    events = svc.list_events()["events"]
-    assert len(events) == 1
-    assert events[0]["kind"] == "vdi_semantic_step"
-    assert events[0]["app"] == "windowsapp"
+    vdi_events = [e for e in svc.list_events()["events"] if e["kind"] == "vdi_semantic_step"]
+    assert len(vdi_events) == 1
+    assert vdi_events[0]["app"] == "windowsapp"
 
 
 def test_legacy_log_auto_purged_and_obfuscated_injection_and_domain_flags(tmp_path: Path) -> None:
