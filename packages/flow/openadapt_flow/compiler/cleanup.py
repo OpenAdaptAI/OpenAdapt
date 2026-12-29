@@ -19,6 +19,7 @@ CleanupKind = Literal[
     "tab_backtrack",
     "narrated_mistake_candidate",
     "protected_read_only_check",
+    "undone_detour",
 ]
 
 
@@ -30,7 +31,11 @@ class CleanupProposal:
 
     @property
     def advisory_only(self) -> bool:
-        return self.kind in ("protected_read_only_check", "narrated_mistake_candidate")
+        return self.kind in (
+            "protected_read_only_check",
+            "narrated_mistake_candidate",
+            "undone_detour",
+        )
 
 
 _SAFETY = re.compile(
@@ -265,7 +270,7 @@ def analyze(src: Path, events: list[Event]) -> tuple[list[CleanupProposal], set[
 
 def propose_cleanup(recording: Path | str) -> list[CleanupProposal]:
     """Inspect a recording in memory. No frames or typed values enter the result."""
-    from openadapt_flow.compiler.distill import _load
+    from openadapt_flow.compiler.distill import _load, _plan
 
     src = Path(recording)
-    return analyze(src, _load(src))[0]
+    return _plan(src, _load(src))[1]

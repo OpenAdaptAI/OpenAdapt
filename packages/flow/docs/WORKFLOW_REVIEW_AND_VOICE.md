@@ -7,6 +7,11 @@ Each suggestion names the original event numbers. Inspect those events and
 the frames on either side. A return to the starting screen can mean that
 someone checked a record. A spoken correction is a reason to look again.
 
+`distill_recording` keeps a detour that showed another screen and lists it
+as `undone_detour`, even when its clicks have no label. It still removes
+steps that showed nothing new, a replaced list choice and a refused save
+that was corrected.
+
 Use the original compilation for edits. For example, suppose the operator
 entered a date, selected the field contents and entered the correct date.
 After confirming that the first entry did not save anything, remove only

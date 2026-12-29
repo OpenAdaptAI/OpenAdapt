@@ -142,8 +142,8 @@ def test_anthropic_trajectory_miss_admit_hit_and_halt(
     assert not jit.admitted
     candidate = miss.candidate
     assert candidate is not None
-    dropped = candidate["distilled"]["dropped"]
-    assert [d["rule"] for d in dropped] == ["dead_end", "dead_end"]
+    # The detour showed another screen, so it is kept for the reviewer.
+    assert candidate["distilled"]["dropped"] == []
     assert [p["name"] for p in candidate["params"]["lifted"]] == ["note"]
     assert candidate["effects"] and not any(
         e["needs_operator_confirmation"] for e in candidate["effects"]

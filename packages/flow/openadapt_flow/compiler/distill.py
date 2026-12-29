@@ -27,9 +27,12 @@ list box (role ``combobox``), and the Enter after it, is dropped when the
 next step types into the same list again. Only literal text is dropped this
 way, never a parameter.
 
-The last rule drops a dead end: a run of two or more steps that ends where it
+The last rule finds a dead end: a run of two or more steps that ends where it
 started. An agent opens the wrong menu and presses Escape, or clicks into a
-field and then clicks away. The run is dropped only when all of these hold:
+field and then clicks away. A run that showed another screen on the way may be
+a check someone read, such as an allergy list opened and closed. It is kept and
+listed as an ``undone_detour`` proposal, as is a scroll and its return. Only a
+run that showed nothing new is dropped, and only when all of these hold:
 
 * the frame after its last step matches the frame before its first step,
   apart from a caret and repaint noise of up to 2 levels per channel (a
@@ -407,29 +410,33 @@ def _load(recording_dir: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in lines if line.strip()]
 
 
-def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> DistillReport:
-    """Write a copy of ``recording_dir`` without no-effect steps.
+def _plan(
+    src: Path, events: list[dict[str, Any]]
+) -> tuple[dict[int, str], list[CleanupProposal]]:
+    """The positions to drop, by rule, and the suggestions for a reviewer."""
 
-    Args:
-        recording_dir: A Recorder output directory (``events.jsonl``,
-            ``frames/``, ``meta.json``).
-        out_dir: Where to write the distilled recording. Must not exist.
-
-    Returns:
-        The report, also written to ``out_dir/distill.json``.
-    """
-
-    src = Path(recording_dir)
-    dst = Path(out_dir)
-    if dst.exists():
-        raise FileExistsError(dst)
-    events = _load(src)
     proposals, protected = analyze(src, events)
     frames = src / "frames"
     dropped: dict[int, str] = {}
 
     def frame(i: int, side: str) -> Optional[np.ndarray]:
         return _pixels(frames / f"{i:04d}_{side}.png")
+
+    def showed_another_screen(span: list[int]) -> bool:
+        start = frame(events[span[0]]["i"], "before")
+        return not all(
+            frames_unchanged(
+                start, frame(events[j]["i"], "after"), tolerance=_REPAINT_NOISE
+            )
+            for j in span
+        )
+
+    def keep_for_review(span: list[int]) -> None:
+        """Someone may have read what this span showed. Only a person can tell."""
+        protected.update(span)
+        proposals.append(
+            CleanupProposal("undone_detour", tuple(events[j]["i"] for j in span))
+        )
 
     # Rule 1: a scroll undone by the next scroll, with the screen back where it started.
     for pos in range(len(events) - 1):
@@ -443,7 +450,10 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
         ):
             continue
         if frames_unchanged(frame(a["i"], "before"), frame(b["i"], "after")):
-            dropped[pos] = dropped[pos + 1] = "scroll_undone"
+            if showed_another_screen([pos, pos + 1]):
+                keep_for_review([pos, pos + 1])
+            else:
+                dropped[pos] = dropped[pos + 1] = "scroll_undone"
 
     # Rule 2: a list selection replaced by the next selection in the same list.
     # Typing into a list box (role combobox) selects an option; typing again
@@ -521,9 +531,11 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
         if end is None:
             pos += 1
             continue
-        for j in run:
-            if j <= end:
-                dropped[j] = "dead_end"
+        span = [j for j in run if j <= end]
+        if showed_another_screen(span):
+            keep_for_review(span)
+        else:
+            dropped.update((j, "dead_end") for j in span)
         pos = end + 1
 
     # Rule 4: a step whose own frames show no effect.
@@ -537,6 +549,29 @@ def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> Distill
             continue
         if frames_unchanged(frame(event["i"], "before"), frame(event["i"], "after")):
             dropped[pos] = "no_visible_effect"
+
+    return dropped, proposals
+
+
+def distill_recording(recording_dir: Path | str, out_dir: Path | str) -> DistillReport:
+    """Write a copy of ``recording_dir`` without no-effect steps.
+
+    Args:
+        recording_dir: A Recorder output directory (``events.jsonl``,
+            ``frames/``, ``meta.json``).
+        out_dir: Where to write the distilled recording. Must not exist.
+
+    Returns:
+        The report, also written to ``out_dir/distill.json``.
+    """
+
+    src = Path(recording_dir)
+    dst = Path(out_dir)
+    if dst.exists():
+        raise FileExistsError(dst)
+    events = _load(src)
+    dropped, proposals = _plan(src, events)
+    frames = src / "frames"
 
     from contextlib import nullcontext
 

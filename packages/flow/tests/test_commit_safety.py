@@ -38,6 +38,13 @@ from tests.test_risk import _click_step
         "Commit",
         "Send Rx",
         "Place order",
+        "Place orders",
+        "Submit orders",
+        "ePrescribe",
+        "Wire",
+        "Wire funds",
+        "Wire transfer",
+        "Send wire",
     ],
 )
 def test_commit_waits_for_its_own_answer(tmp_path, label):
@@ -64,14 +71,22 @@ def test_commit_waits_for_its_own_answer(tmp_path, label):
     assert len(store.requests()) == 1
 
 
-@pytest.mark.parametrize("label", ["Orders", "Pending", "Sign in", "Postal code"])
+@pytest.mark.parametrize(
+    "label", ["Orders", "Pending", "Sign in", "Postal code", "Wireless"]
+)
 def test_navigation_does_not_match_a_commit(label):
     assert not is_write_shaped(label)
 
 
 @pytest.mark.parametrize(
     "alert",
-    ["Allergy alert", "Wrong-patient warning", "Wrong patient", "Duplicate order"],
+    [
+        "Allergy alert",
+        "Wrong-patient warning",
+        "Wrong patient",
+        "Duplicate order",
+        "Critical alert",
+    ],
 )
 @pytest.mark.parametrize("structured", [True, False])
 def test_default_guard_stops_banner_before_delivery(tmp_path, alert, structured):
@@ -157,7 +172,7 @@ def test_custom_rules_cannot_hide_a_warning():
     from openadapt_flow.runtime.clinic_hooks import check_clinical_modal_on_frame
 
     observed = check_clinical_modal_on_frame(
-        "Allergy: synthetic warning", policy_pack=ModalPolicyPack(())
+        "Allergy warning: synthetic", policy_pack=ModalPolicyPack(())
     )
     assert observed.should_halt and not observed.can_dismiss
 
@@ -180,3 +195,17 @@ def test_a_timeout_cannot_hide_a_warning_or_authorize_a_save(extra):
     _, refusal = run_clinical_modal_guard(replayer, step, _FAKE_PNG_1, result)
     assert refusal and result.safety_halt
     assert backend.clicks == backend.dismissed_modals == []
+
+
+def test_an_allergy_field_on_a_record_header_is_not_an_alert():
+    """The text of a normal screen, as benchmark/ophth_vdi_preflight draws it."""
+    from openadapt_flow.clinical_modals import ModalSnapshot
+    from openadapt_flow.runtime.clinic_hooks import check_clinical_modal_on_frame
+
+    header = "Patient: Test Record | Age: 61 | Sex: F | Allergy: {} | Visit notes"
+    for value in ("None", "Penicillin"):
+        assert not check_clinical_modal_on_frame(header.format(value)).should_halt
+    # The same words in an open dialog still stop the run.
+    dialog = ModalSnapshot(title="", body="Allergy: Penicillin", buttons=("OK",))
+    observed = check_clinical_modal_on_frame(dialog, allow_dismiss_benign=True)
+    assert observed.should_halt and not observed.can_dismiss

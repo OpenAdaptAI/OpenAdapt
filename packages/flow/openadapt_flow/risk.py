@@ -313,15 +313,16 @@ _PER_SAVE_STEMS = (
     r"file[\s_-]+to[\s_-]+(?:the[\s_-]+)?chart",
     r"route[\s_-]+to",
     r"(?:co[\-_]?|e[\-_]?)?sign(?![\s\-_]*(?:in|on|out|up)\b)",
-    r"prescribe",
+    r"(?:e[\-_]?)?prescribe",
     r"dispense",
     r"authori[sz]e",
     r"approve",
     r"finali[sz]e",
     r"post[\s_-]+charge",
-    r"submit[\s_-]+order",
+    r"(?:submit|place)[\s_-]+orders?",
     r"commit",
     r"send[\s_-]+rx",
+    r"wire",  # a funds transfer; "Wireless" does not match
 )
 _PER_SAVE_RE = re.compile(r"\b(?:" + "|".join(_PER_SAVE_STEMS) + r")\b", re.IGNORECASE)
 

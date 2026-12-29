@@ -259,7 +259,13 @@ def _norm_text(value: Any) -> str:
 
 
 def runtime_clinical_modal_policy_pack() -> ModalPolicyPack:
-    """Return the runtime clinical modal pack with highest-priority safety halts."""
+    """Return the runtime clinical modal pack with highest-priority safety halts.
+
+    These terms are matched against the text of the whole screen, so each must
+    name an alert. A field label such as "Allergy: None" is on ordinary record
+    headers and must not stop a run. An open dialog that only says
+    "Allergy: ..." still halts as an unclassified dialog.
+    """
     base = default_clinical_modal_policy_pack()
     clinical_safety_rule = ModalRule(
         rule_id="clinical.safety_halt_priority",
@@ -279,8 +285,9 @@ def runtime_clinical_modal_policy_pack() -> ModalPolicyPack:
             "wrong patient",
             "wrong-patient",
             "allergy-alert",
-            "allergy:",
             "allergy detected",
+            "critical alert",
+            "critical-alert",
             "patient mismatch",
             "chart mismatch",
             "contraindication",
