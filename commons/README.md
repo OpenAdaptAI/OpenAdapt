@@ -1,8 +1,18 @@
 # OpenAdapt Commons
 
-This directory holds starter kits, reference fixtures, signed public receipts, raw no-code task drops, and community task submissions for OpenAdapt Commons.
+OpenAdapt Commons is a public record of desktop and web agent runs paired with fresh-session reopen evidence and a three-way verdict (`verified`, `wrong`, or `undecided`).
 
-## Maturity tiers
+## Primary contribution path (zero code)
+
+The default unit of contribution is **a real agent run + reopen evidence + verdict**, not a hand-written Python fixture:
+
+1. **Import a run with zero Python** using `scripts/commons_run_importer.py` (supports public benchmark trajectories such as OSWorld, `openadapt.case-card/v1` bundles from `openadapt.wrap` / `diff-card` / `/commons/case`, or live web portal reopens).
+2. **Verify against a reusable declarative operation contract** (`commons/contracts/*.json` via `scripts/commons_operation_verifier.py`) covering `create_record`, `update_field`, `approve_or_transition`, `export_file`, and `send_or_submit`. Adding a new web portal (proprietary SaaS or open-source ERP) requires only a declarative `portal_maps` selector entry, not custom verifier code.
+3. **Route uncertainty to Second Opinion**: any run that is `undecided` (e.g., screenshot-only without fresh-session field readback) or where the reopen check disagrees with the agent's claim exports directly to `openadapt.case-card/v1` for blind human review on [openadapt.ai/commons/second-opinion](https://openadapt.ai/commons/second-opinion).
+
+See [`commons/contracts/supplier_invoice_draft_bill.json`](contracts/supplier_invoice_draft_bill.json) and [`commons/harnesses/cross_app_invoice_reopen/`](harnesses/cross_app_invoice_reopen/) for the cross-app reference harness (supplier invoice PDF -> live Odoo-style and ERPNext-style web portals, verified by an independent fresh session reopening the saved record with zero app-specific verifier code).
+
+## Legacy maturity tiers (hand-written fixture PRs)
 
 Every task carries an explicit maturity tier:
 
