@@ -14,6 +14,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -759,8 +760,21 @@ class TicketWorkbenchService:
         final_reply: str,
         learned_rule: str | None = None,
         baseline_minutes_saved: float = 6.5,
+        measured_handling_seconds: float | None = None,
+        retain_decision_examples: bool = False,
+        retention_days: int = 30,
+        blind_entry: bool = False,
+        input_text: str | None = None,
+        provider_revision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record human approval/rejection and persist learned client-scoped rules."""
+        """Record human approval/rejection and persist learned client-scoped rules.
+
+        When ``retain_decision_examples=True`` (explicit opt-in; off by default),
+        also writes a client-isolated Decision Book record containing the draft,
+        final human answer, optional blind-entry flag, and provider revision so
+        future candidate evaluations can replay real reviewed cases without
+        discarding the edits.
+        """
         try:
             slug = validate_client_id(client_id)
         except ValueError as exc:
@@ -774,18 +788,27 @@ class TicketWorkbenchService:
             return {"ok": False, "error": "decision must be 'approved' or 'rejected'."}
 
         edited = original_reply.strip() != final_reply.strip()
+        time_saved_basis = "none"
         if dec == "rejected":
             stats["rejected"] = int(stats.get("rejected", 0)) + 1
-        elif edited:
-            stats["accepted_with_edits"] = int(stats.get("accepted_with_edits", 0)) + 1
-            stats["estimated_minutes_saved"] = round(
-                float(stats.get("estimated_minutes_saved", 0.0)) + float(baseline_minutes_saved), 2
-            )
         else:
-            stats["accepted_unchanged"] = int(stats.get("accepted_unchanged", 0)) + 1
-            stats["estimated_minutes_saved"] = round(
-                float(stats.get("estimated_minutes_saved", 0.0)) + float(baseline_minutes_saved), 2
-            )
+            key = "accepted_with_edits" if edited else "accepted_unchanged"
+            stats[key] = int(stats.get(key, 0)) + 1
+            if measured_handling_seconds is not None and measured_handling_seconds >= 0.0:
+                stats["measured_reviews"] = int(stats.get("measured_reviews", 0)) + 1
+                stats["measured_handling_seconds_total"] = round(
+                    float(stats.get("measured_handling_seconds_total", 0.0))
+                    + float(measured_handling_seconds),
+                    2,
+                )
+                time_saved_basis = "measured"
+            else:
+                stats["estimated_minutes_saved"] = round(
+                    float(stats.get("estimated_minutes_saved", 0.0))
+                    + float(baseline_minutes_saved),
+                    2,
+                )
+                time_saved_basis = "estimated"
 
         rule_text = str(learned_rule or "").strip()
         if not rule_text and dec == "approved" and edited:
@@ -807,6 +830,49 @@ class TicketWorkbenchService:
             )
             memory["learned_rules"] = rules[-50:]
 
+        decision_example_id: str | None = None
+        if retain_decision_examples:
+            now = time.time()
+            ttl_days = max(1, int(retention_days))
+            decision_example_id = f"case-{uuid.uuid4().hex[:12]}"
+            record = {
+                "schema_version": "openadapt.decision-example/v1",
+                "example_id": decision_example_id,
+                "client_id": slug,
+                "draft_id": str(draft_id),
+                "decision": dec,
+                "edited": edited,
+                "blind_entry": bool(blind_entry),
+                "input_digest": (
+                    hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+                    if input_text is not None
+                    else None
+                ),
+                "input_text": input_text,
+                "proposed_output": original_reply,
+                "reviewed_output": final_reply,
+                "provider_revision": dict(provider_revision or {}),
+                "measured_handling_seconds": measured_handling_seconds,
+                "recorded_at": now,
+                "expires_at": now + ttl_days * 86400.0,
+            }
+            book_path = cdir / "decision_book.jsonl"
+            existing_lines: list[str] = []
+            if book_path.is_file():
+                for raw_line in book_path.read_text(encoding="utf-8").splitlines():
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        parsed_rec = json.loads(raw_line)
+                        if float(parsed_rec.get("expires_at", 0.0)) > now:
+                            existing_lines.append(raw_line)
+                    except (ValueError, TypeError):
+                        continue
+            existing_lines.append(json.dumps(record, sort_keys=True))
+            _write_private_text(book_path, "\n".join(existing_lines) + "\n")
+            stats["decision_examples_retained"] = len(existing_lines)
+
         self._save_memory(cdir, memory)
         return {
             "ok": True,
@@ -816,6 +882,8 @@ class TicketWorkbenchService:
             "learned_rule_saved": rule_text or None,
             "stats": stats,
             "learned_rule_count": len(memory.get("learned_rules", [])),
+            "time_saved_basis": time_saved_basis,
+            "decision_example_id": decision_example_id,
         }
 
 
@@ -881,6 +949,22 @@ def ticket_workbench_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[s
             original_reply=str(params.get("original_reply") or ""),
             final_reply=str(params.get("final_reply") or ""),
             learned_rule=params.get("learned_rule"),
+            measured_handling_seconds=(
+                float(params["measured_handling_seconds"])
+                if params.get("measured_handling_seconds") is not None
+                else None
+            ),
+            retain_decision_examples=bool(params.get("retain_decision_examples", False)),
+            retention_days=int(params.get("retention_days") or 30),
+            blind_entry=bool(params.get("blind_entry", False)),
+            input_text=(
+                str(params["input_text"]) if params.get("input_text") is not None else None
+            ),
+            provider_revision=(
+                params.get("provider_revision")
+                if isinstance(params.get("provider_revision"), Mapping)
+                else None
+            ),
         )
 
     def get_client_edit_memory(**params: Any) -> dict[str, Any]:

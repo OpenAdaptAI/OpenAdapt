@@ -93,11 +93,9 @@ def hmac_field_value(
 class AdapterSpec(BaseModel):
     """Declarative specification for one hot-swappable LoRA veto adapter.
 
-    Note: ``sha256`` is currently validated for format only (metadata-only /
-    unenforced in this control-plane module). Any weight loader wired to this
-    registry MUST verify ``sha256`` against the adapter bytes before load,
-    accept only ``.safetensors`` (never ``torch.load``/pickle), and restrict
-    ``adapter_uri`` to an allowlisted root.
+    Use :meth:`verify_adapter_artifact` before loading any weight file to
+    enforce raw-byte SHA-256 verification, ``.safetensors`` format restriction
+    (never ``torch.load``/pickle), and allowlisted root containment.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -139,6 +137,23 @@ class AdapterSpec(BaseModel):
         elif self.tenant_id is not None:
             raise ValueError("Public adapter must not bind a private tenant_id.")
         return self
+
+    def verify_adapter_artifact(
+        self,
+        adapter_path: Path,
+        *,
+        allowed_root: Path | None = None,
+        require_safetensors: bool = True,
+    ) -> str:
+        """Verify raw bytes of ``adapter_path`` match ``self.sha256`` before load."""
+        from openadapt_flow.decision.proposal_provider import verify_adapter_file_digest
+
+        return verify_adapter_file_digest(
+            adapter_path,
+            self.sha256,
+            allowed_root=allowed_root,
+            require_safetensors=require_safetensors,
+        )
 
 
 def _validate_sha256_hex(value: str, field_name: str) -> str:
