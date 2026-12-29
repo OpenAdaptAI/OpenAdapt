@@ -18,6 +18,8 @@ from tempfile import TemporaryDirectory
 WIDTH = 640
 HEIGHT = 480
 BLOCK = 40  # The banner is a grid of coloured squares with 40-pixel sides.
+SOURCE = "banner.png"
+EXPORT = "output/banner.png"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -69,25 +71,48 @@ def _unfilter(kind: int, line: bytearray, above: bytes) -> bytes:
     return bytes(line)
 
 
-def read_png(path: Path) -> dict:
-    """Return the size and pixels of an 8-bit RGB PNG. Raise ValueError otherwise."""
-    data = path.read_bytes()
+def _split_png(data: bytes) -> list[tuple[bytes, bytes]]:
+    """Return each chunk's type and data. Raise ValueError if the file is damaged."""
     if not data.startswith(PNG_SIGNATURE):
         raise ValueError("not a PNG file")
-    header, packed, at = b"", b"", len(PNG_SIGNATURE)
+    chunks: list[tuple[bytes, bytes]] = []
+    at = len(PNG_SIGNATURE)
     while at < len(data):
         length = int.from_bytes(data[at : at + 4], "big")
         kind = data[at + 4 : at + 8]
         body = data[at + 8 : at + 8 + length]
-        if kind == b"IHDR":
-            header = body
-        elif kind == b"IDAT":
-            packed += body
-        at += length + 12
+        end = at + length + 12
+        if data[at:end] != _chunk(kind, body):
+            raise ValueError("damaged PNG chunk")
+        chunks.append((kind, body))
+        at = end
+    return chunks
+
+
+def _check_order(kinds: list[bytes]) -> None:
+    """Raise ValueError unless the PNG is complete, in order and opaque."""
+    if kinds[:1] != [b"IHDR"] or kinds.count(b"IHDR") != 1:
+        raise ValueError("PNG must start with one IHDR")
+    if kinds[-1] != b"IEND" or kinds.count(b"IEND") != 1:
+        raise ValueError("PNG must finish with one IEND")
+    first, count = kinds.index(b"IDAT"), kinds.count(b"IDAT")
+    if kinds[first : first + count] != [b"IDAT"] * count:
+        raise ValueError("PNG pixel data must not be interrupted")
+    if b"tRNS" in kinds:
+        raise ValueError("PNG must not have transparency")
+
+
+def read_png(path: Path) -> dict:
+    """Return the size and pixels of an 8-bit RGB PNG. Raise ValueError otherwise."""
+    data = path.read_bytes()
+    chunks = _split_png(data)
+    _check_order([kind for kind, _ in chunks])
+    header = chunks[0][1]
+    packed = b"".join(body for kind, body in chunks if kind == b"IDAT")
     if len(header) != 13:
         raise ValueError("incomplete PNG")
-    width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", header)
-    if (depth, color, interlace) != (8, 2, 0):
+    width, height, *settings = struct.unpack(">IIBBBBB", header)
+    if settings != [8, 2, 0, 0, 0]:
         raise ValueError("not an 8-bit, non-interlaced RGB PNG")
     try:
         raw = zlib.decompress(packed)
@@ -112,6 +137,25 @@ def read_png(path: Path) -> dict:
     }
 
 
+def is_allowed(action: dict) -> bool:
+    """Accept only a crop or scale inside the banner, saved to an expected file."""
+    numbers = [action.get(name) for name in ("x", "y", "width", "height")]
+    if any(type(number) is not int for number in numbers):
+        return False
+    x, y, width, height = numbers
+    return (
+        action.get("mode") in ("crop", "scale")
+        and action.get("output", EXPORT) in (EXPORT, SOURCE)
+        and 0 <= x < x + width <= WIDTH
+        and 0 <= y < y + height <= HEIGHT
+    )
+
+
+def _script_string(path: Path) -> str:
+    """Quote a path for Script-Fu, so its characters cannot end the string."""
+    return json.dumps(path.as_posix(), ensure_ascii=False)
+
+
 @functools.cache
 def _gimp_profile() -> TemporaryDirectory[str]:
     """One temporary GIMP profile per run, because its first start is slow."""
@@ -130,8 +174,8 @@ def edit_in_gimp(source: Path, output: Path, action: dict) -> str:
         edit = f"(gimp-image-scale image {size})"
     script = (
         "(let* ((image (car (gimp-file-load RUN-NONINTERACTIVE"
-        f' "{source.as_posix()}")))) {edit}'
-        f' (gimp-file-save RUN-NONINTERACTIVE image "{output.as_posix()}"))'
+        f" {_script_string(source)})))) {edit}"
+        f" (gimp-file-save RUN-NONINTERACTIVE image {_script_string(output)}))"
     )
     command = [
         gimp,
@@ -206,15 +250,20 @@ class GimpBannerTarget:
         self.sandbox = TemporaryDirectory(prefix="oa_gimp_banner_")
         self.root = Path(self.sandbox.name)
         (self.root / "output").mkdir()
-        write_png(self.root / "banner.png", draw_banner(seed))
+        write_png(self.root / SOURCE, draw_banner(seed))
         return {"folder": str(self.root), "seed": seed}, {}
 
     def read(self) -> dict | None:
         return read_in_second_process(self.root)
 
     def act(self, action: dict) -> tuple[dict | None, bool, dict]:
-        source = self.root / "banner.png"
-        output = self.root / action.get("output", "output/banner.png")
+        if not is_allowed(action):
+            return self.read(), True, {"backend": "rejected"}
+        source = self.root / SOURCE
+        name = action.get("output", EXPORT)
+        output = self.root / name
+        if output.resolve() != self.root.resolve() / name:
+            return self.read(), True, {"backend": "rejected"}
         try:
             backend = edit_in_gimp(source, output, action)
         except (OSError, subprocess.SubprocessError):
@@ -239,7 +288,7 @@ WRONG_ACTIONS = [
     # The crop has the wrong size.
     {**CROP, "width": 300},
     # The result is saved over the original.
-    {**CROP, "output": "banner.png"},
+    {**CROP, "output": SOURCE},
 ]
 
 
