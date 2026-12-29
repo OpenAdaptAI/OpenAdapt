@@ -31,7 +31,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import threading
 import time
 import urllib.error
@@ -39,7 +38,12 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
-from openadapt_flow.runtime.human_yield import Win32AudioCaptureMonitor
+from openadapt_flow.runtime.human_yield import (
+    CaptureProbeError,
+    Win32AudioCaptureMonitor,
+    capture_probe_failure,
+    query_windows_capture_apps,
+)
 
 SignalConfidence = Literal["high", "medium", "low"]
 
@@ -89,6 +93,9 @@ class CallSignal:
     stale: bool = False
     error: str | None = None
     exempt_microphone_active: bool = False
+    #: False when the check couldn't see everything it looks at. ``active``
+    #: false then means "not known", never "no call".
+    available: bool = True
 
     def to_audit_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +108,7 @@ class CallSignal:
             "stale": self.stale,
             "error": self.error,
             "exempt_microphone_active": self.exempt_microphone_active,
+            "available": self.available,
         }
 
 
@@ -300,41 +308,7 @@ class ZoomPresenceAdapter:
 
 def _query_windows_active_camera_processes() -> list[str]:
     """Return active webcam capture process names on Windows (empty elsewhere)."""
-    if sys.platform != "win32":
-        return []
-    try:
-        import winreg
-    except ImportError:
-        return []
-    base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
-    active: list[str] = []
-
-    def _scan(subpath: str) -> None:
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, subpath)
-        except OSError:
-            return
-        with key:
-            idx = 0
-            while True:
-                try:
-                    name = winreg.EnumKey(key, idx)
-                except OSError:
-                    break
-                idx += 1
-                child_path = f"{subpath}\\{name}"
-                try:
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, child_path) as child:
-                        start_ts, _ = winreg.QueryValueEx(child, "LastUsedTimeStart")
-                        stop_ts, _ = winreg.QueryValueEx(child, "LastUsedTimeStop")
-                        if int(start_ts) > 0 and int(stop_ts) == 0:
-                            active.append(name.split("#")[-1])
-                except OSError:
-                    continue
-
-    _scan(base)
-    _scan(f"{base}\\NonPackaged")
-    return active
+    return query_windows_capture_apps("webcam", "camera")
 
 
 class HostAudioCameraAdapter:
@@ -368,7 +342,15 @@ class HostAudioCameraAdapter:
             probe_fn=lambda: all_mics,
             ignored_processes=self._exempt_processes,
         ).active_capture_processes()
-        cam_procs = list(self._camera_provider())
+        errors = [self._all_mics.probe_error] if self._all_mics.probe_error else []
+        try:
+            cam_procs = list(self._camera_provider())
+        except CaptureProbeError as exc:
+            cam_procs = exc.active
+            errors.append(str(exc))
+        except OSError as exc:
+            cam_procs = []
+            errors.append(capture_probe_failure("camera", exc))
         active = bool(mic_procs or cam_procs)
         parts: list[str] = []
         if mic_procs:
@@ -379,10 +361,13 @@ class HostAudioCameraAdapter:
             adapter=self.name,
             active=active,
             confidence="high",
-            reason=";".join(parts) if parts else "host_audio_camera_idle",
+            reason=";".join(parts)
+            or ("host_probe_unavailable" if errors else "host_audio_camera_idle"),
             observed_at=now,
             required=self.required,
-            stale=False,
+            stale=bool(errors) and not active,
+            error=" ".join(errors) or None,
+            available=not errors,
             exempt_microphone_active=len(mic_procs) < len(all_mics),
         )
 

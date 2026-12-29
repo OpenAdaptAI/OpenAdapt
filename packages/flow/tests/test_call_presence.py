@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
+import sys
 import threading
 from typing import Any
+
+import pytest
 
 from openadapt_flow.runtime.call_presence import (
     CalendarBusyAdapter,
@@ -346,3 +350,114 @@ def test_a_failed_presence_check_never_repeats_the_token():
     for adapter in (MicrosoftGraphPresenceAdapter, ZoomPresenceAdapter):
         signal = adapter(token_provider=lambda: "secret-token", http_get=broken).poll(0)
         assert signal.stale and "secret-token" not in json.dumps(signal.to_audit_dict())
+
+
+class _Winreg:
+    """The registry calls the probe uses, over ``{path: values or error}``."""
+
+    HKEY_CURRENT_USER = object()
+
+    def __init__(self, keys: dict[str, Any]) -> None:
+        self.keys = keys
+
+    def OpenKey(self, _root: Any, path: str) -> Any:
+        path = path.split("ConsentStore\\")[-1]
+        found = self.keys.get(path, self.keys.get("*", FileNotFoundError("no key")))
+        if isinstance(found, Exception):
+            raise found
+        return contextlib.nullcontext((path, found))
+
+    def EnumKey(self, key: Any, index: int) -> str:
+        prefix = key[0] + "\\"
+        names = [
+            path.removeprefix(prefix)
+            for path in self.keys
+            if path.startswith(prefix) and "\\" not in path.removeprefix(prefix)
+        ]
+        if index >= len(names):
+            raise OSError("no more data")
+        return names[index]
+
+    def QueryValueEx(self, key: Any, name: str) -> tuple[int, int]:
+        if name not in key[1]:
+            raise FileNotFoundError(name)
+        return key[1][name], 11
+
+
+def _windows(monkeypatch: Any, keys: dict[str, Any]) -> None:
+    from openadapt_flow.runtime import human_yield
+
+    monkeypatch.setitem(sys.modules, "winreg", _Winreg(keys))
+    monkeypatch.setattr(human_yield.sys, "platform", "win32")
+
+
+_IN_USE = {"LastUsedTimeStart": 5, "LastUsedTimeStop": 0}
+_USED = {"LastUsedTimeStart": 5, "LastUsedTimeStop": 6}
+_DENIED = PermissionError("access denied")
+_QUIET = {
+    "microphone": {},
+    "microphone\\NonPackaged": {},
+    "microphone\\NonPackaged\\C:#Apps#old.exe": _USED,
+    "microphone\\never.used": {},
+    "webcam": {},
+}
+
+
+def test_a_windows_probe_that_reads_everything_is_clear(monkeypatch):
+    _windows(monkeypatch, _QUIET)
+    signal = HostAudioCameraAdapter().poll(1.0)
+    assert signal.active is False and signal.available is True
+    assert signal.stale is False and signal.error is None
+
+    _windows(
+        monkeypatch, {**_QUIET, "webcam\\NonPackaged": {}, "webcam\\Caller": _IN_USE}
+    )
+    assert HostAudioCameraAdapter().poll(1.0).reason == "camera:Caller"
+
+
+@pytest.mark.parametrize(
+    "denied",
+    [
+        {"*": _DENIED},
+        {**_QUIET, "microphone": _DENIED},
+        {**_QUIET, "microphone\\NonPackaged": _DENIED},
+        {**_QUIET, "microphone\\Caller": _DENIED},
+        {**_QUIET, "webcam": _DENIED},
+    ],
+    ids=["everything", "microphone", "desktop_apps", "one_app", "camera"],
+)
+def test_a_denied_windows_probe_is_unavailable_not_idle(monkeypatch, denied):
+    _windows(monkeypatch, denied)
+    signal = HostAudioCameraAdapter().poll(1.0)
+    assert signal.active is False
+    assert signal.available is False and signal.stale is True
+    assert signal.reason == "host_probe_unavailable"
+    assert "PermissionError" in signal.error and "access denied" not in signal.error
+    assert signal.to_audit_dict()["available"] is False
+    # The plain list still answers, so a run doesn't stop on a refused read.
+    assert Win32AudioCaptureMonitor().active_capture_processes() == []
+
+
+def test_a_call_that_was_seen_wins_over_a_denied_read(monkeypatch):
+    _windows(
+        monkeypatch,
+        {
+            **_QUIET,
+            "microphone\\Hidden": _DENIED,
+            "microphone\\NonPackaged\\C:#Apps#caller.exe": _IN_USE,
+            "webcam": _DENIED,
+        },
+    )
+    signal = HostAudioCameraAdapter(required=True).poll(1.0)
+    assert signal.active is True and signal.reason == "mic:caller.exe"
+    assert signal.available is False and signal.stale is False
+
+
+def test_a_probe_that_raises_does_not_escape():
+    def refuse():
+        raise PermissionError("access denied")
+
+    signal = HostAudioCameraAdapter(
+        mic_provider=lambda: [], camera_provider=refuse
+    ).poll(1.0)
+    assert signal.active is False and signal.available is False
