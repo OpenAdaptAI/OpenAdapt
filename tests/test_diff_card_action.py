@@ -35,6 +35,7 @@ _spec.loader.exec_module(act)
 sys.path[:] = _path
 dc = act.dc
 scrub = sys.modules["diff_scrub"]
+reader = sys.modules["diff_read"]
 
 ACCEPTED = frozenset({"VERIFIED"})
 
@@ -57,7 +58,7 @@ def _vector(name: str) -> dict[str, Any]:
 def _envelope(statement: Any) -> dict[str, Any]:
     raw = statement if isinstance(statement, bytes) else json.dumps(statement).encode()
     return {
-        "payloadType": dc.PAYLOAD_TYPE,
+        "payloadType": reader.PAYLOAD_TYPE,
         "payload": base64.b64encode(raw).decode(),
         "signatures": [],
     }
@@ -144,7 +145,7 @@ def test_a_public_card_takes_its_outcome_from_the_envelope() -> None:
 
 def test_a_flat_receipt_card_is_read() -> None:
     card = {
-        "schema": dc.CARD_SCHEMA,
+        "schema": reader.CARD_SCHEMA,
         "item_id": 7,
         "status": "stopped",
         "application": "Calc",
@@ -167,8 +168,8 @@ def test_a_flat_receipt_card_is_read() -> None:
         _envelope(b"not json"),
         _envelope([1]),
         _envelope({"predicateType": "https://example.test/other", "predicate": {}}),
-        _envelope({"predicateType": dc.PREDICATE_TYPE}),
-        {"schema": dc.CARD_SCHEMA, "envelope": "x", "outcome": "VERIFIED"},
+        _envelope({"predicateType": reader.PREDICATE_TYPE}),
+        {"schema": reader.CARD_SCHEMA, "envelope": "x", "outcome": "VERIFIED"},
         {"task_id": "t"},
         {"outcome": True},
         _run(save_count=-1),
@@ -1616,11 +1617,11 @@ def test_the_scripts_import_only_the_standard_library() -> None:
                 assert node.level == 0
                 names.add((node.module or "").split(".")[0])
     # The package's copy imports openadapt.diff_scrub; the action's never does.
-    ours = {"diff_card", "diff_scrub", "openadapt"}
+    ours = {"diff_card", "diff_read", "diff_scrub", "openadapt"}
     assert names - ours <= sys.stdlib_module_names
 
 
-@pytest.mark.parametrize("name", ["diff_card.py", "diff_scrub.py"])
+@pytest.mark.parametrize("name", ["diff_card.py", "diff_read.py", "diff_scrub.py"])
 def test_the_package_and_the_action_share_one_comparison(name: str) -> None:
     packaged = ROOT / "openadapt" / name
     assert packaged.read_bytes() == (ACTION_DIR / name).read_bytes(), (

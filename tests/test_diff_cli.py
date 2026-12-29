@@ -24,7 +24,7 @@ import yaml
 from click.testing import CliRunner
 
 import openadapt
-from openadapt import cli, diff_cli
+from openadapt import cli, diff_cli, diff_read
 from openadapt import diff_card as dc
 from openadapt.diff_receipt import write_comparison
 
@@ -187,7 +187,7 @@ def test_the_receipt_is_kept_as_it_was_written(tmp_path: Path) -> None:
     assert openadapt.WrapReceipt(
         **{k: v for k, v in body["receipt"].items() if k != "signed"}
     ).verify(allow_digest_only=True)
-    assert body["source"]["receipt_format"] == dc.WRAP_SCHEMA
+    assert body["source"]["receipt_format"] == diff_read.WRAP_SCHEMA
     assert len(body["source"]["receipt_sha256"]) == 64
     assert "save_count" not in body and "reopened_record" not in body
     assert "agent_claim" not in body
@@ -547,7 +547,7 @@ def test_bad_arguments_and_unreadable_input(tmp_path: Path, diff: Any) -> None:
         assert diff(*args).code == 2, args
 
 
-@pytest.mark.parametrize("name", ["diff_card.py", "diff_scrub.py"])
+@pytest.mark.parametrize("name", ["diff_card.py", "diff_read.py", "diff_scrub.py"])
 def test_the_command_and_the_action_compare_the_same_way(name: str) -> None:
     action = ROOT / ".github" / "actions" / "diff-card" / name
     assert (ROOT / "openadapt" / name).read_bytes() == action.read_bytes()

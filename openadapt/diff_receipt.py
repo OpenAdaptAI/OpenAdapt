@@ -33,7 +33,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from openadapt.diff_card import (
+from openadapt.diff_read import (
     COMPARISON_SCHEMA,
     PAYLOAD_TYPE,
     PREDICATE_TYPE,
