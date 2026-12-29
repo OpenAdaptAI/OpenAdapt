@@ -91,7 +91,8 @@ These always fail the step with `status=error`, whatever `fail-on-regression` sa
 
 - files that can't be read: malformed JSON, an empty folder, two receipts with the same ID in one folder, or links that lead outside the folder;
 - an outcome that isn't in `accepted-outcomes` and isn't a stop the action knows, such as `STOPPED`, `FAILED` or `HALTED`. Name your own stops in `stopped-outcomes`;
-- a comparison whose `save_count` disagrees with the receipt it holds, or a comparison left beside a `receipt.json`, where it would not be read;
+- a receipt whose `commit_count` and `save_count` disagree, or a comparison whose `save_count` disagrees with the receipt it holds;
+- a comparison left beside a `receipt.json`, where it would not be read, or another JSON file there that could be one: it is larger than 5 MB, can't be opened, or starts like a JSON object and isn't valid JSON;
 - a baseline in which no run was accepted, because a regression could not show up against it. This is usually a wrong name in `accepted-outcomes`. Set `allow-empty-baseline: "true"` if you expect it.
 
 ## Receipts it reads
@@ -113,7 +114,7 @@ A filing receipt says `staged_pending_human_sign` both for a draft that was save
 
 Runs are paired by `task_id`, then `item_id`, then `workflow_id`. Without one of those, they are paired by file path inside the folder. If both inputs are single files and neither has an ID, the two are paired with each other. In folders, runs with different names are never paired: one is missing and the other is new.
 
-Folders are searched all the way down. In a run folder, one that holds `receipt.json` or `receipt.card.json`, only that receipt is compared. The report says how many other JSON files were left out. A file from `write_comparison` among them is an error.
+Folders are searched all the way down. In a run folder, one that holds `receipt.json` or `receipt.card.json`, only that receipt is compared. The report says how many other JSON files were left out. A file from `write_comparison` among them is an error, and so is one that can't be read to rule that out.
 
 **Signatures are not checked.** A receipt that was edited by hand is read as it stands. Run [`verify-seal`](../verify-seal/README.md) first if the receipts come from somewhere you don't control.
 
@@ -132,7 +133,7 @@ write_comparison(
 )
 ```
 
-The receipt is stored unchanged. Values you pass in are marked as supplied by the caller, and the report says how many runs used them. A save count is only recorded if you pass one, and it must agree with the receipt's. `write_comparison` refuses a `task_id` that is already in the folder under any file name, and a folder that holds a `receipt.json`.
+The receipt is stored unchanged. Values you pass in are marked as supplied by the caller, and the report says how many runs used them. A save count is only recorded if you pass one, and it must agree with the receipt's. `write_comparison` refuses a `task_id` that is already in the folder under any file name, a folder that holds a `receipt.json`, and a file over 5 MB, which could not be compared.
 
 ## Inputs
 

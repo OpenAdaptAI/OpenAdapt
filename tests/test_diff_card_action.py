@@ -1136,6 +1136,70 @@ def test_a_worse_confirmation_fails_the_step(tmp_path: Path, go: Any) -> None:
         assert "confirmation 1" in result.summary
 
 
+def test_a_new_confirmation_never_hides_a_weaker_one(tmp_path: Path, go: Any) -> None:
+    def record(outcome: str, *states: tuple[int, str]) -> dict[str, Any]:
+        good = _vector("confirmation-recorded-as-intended")
+        statement = json.loads(base64.b64decode(good["payload"]))
+        statement["predicate"]["outcome"] = outcome
+        (one,) = statement["predicate"]["confirmations"]
+        statement["predicate"]["confirmations"] = [
+            {
+                **one,
+                "for_step": step,
+                "state": state,
+                "strength": reader._CONFIRMATIONS[state],
+                "differing_count": int(state == "recorded_differently"),
+            }
+            for step, state in states
+        ]
+        return _envelope(statement)
+
+    good, wrong = "recorded_as_intended", "recorded_differently"
+    for number, (before, after) in enumerate(
+        (
+            ([(4, good)], [(2, good), (4, "sent")]),
+            ([(4, wrong)], [(4, wrong)]),
+            ([(4, wrong)], []),
+        )
+    ):
+        passing = _run("same")
+        old = _write(tmp_path / f"b{number}", record("STOPPED", *before), passing)
+        new = _write(tmp_path / f"c{number}", record("VERIFIED", *after), passing)
+        result = go(new, old)
+        assert (result.code, result.out["status"]) == (1, "regressions"), number
+
+
+def test_two_save_counts_that_disagree_fail_the_step(tmp_path: Path, go: Any) -> None:
+    good = _write(tmp_path / "b", _run(commit_count=1, save_count=1))
+    assert go(good, good).code == 0
+    result = go(_write(tmp_path / "c", _run(commit_count=1, save_count=0)), good)
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "save counts disagree" in result.printed
+
+
+@pytest.mark.parametrize("how", ["escaped", "large"])
+@pytest.mark.parametrize("place", ["", "evidence"])
+def test_a_comparison_beside_a_receipt_fails_the_step(
+    tmp_path: Path, go: Any, how: str, place: str
+) -> None:
+    text = json.dumps(
+        {"schema": reader.COMPARISON_SCHEMA, "task_id": "t", "receipt": _run()}
+    )
+    if how == "escaped":
+        text = text.replace("comparison/v1", "comparison\\/v1")
+        assert json.loads(text)["schema"] == reader.COMPARISON_SCHEMA
+    else:
+        text += " " * dc.MAX_FILE_BYTES
+    folder = tmp_path / "c"
+    (folder / place).mkdir(parents=True)
+    (folder / "receipt.json").write_text(json.dumps(_run()))
+    assert go(folder, folder).code == 0
+    (folder / place / "t.json").write_text(text)
+    result = go(folder, folder)
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "in a run folder" in result.printed
+
+
 def test_a_blocked_wrap_call_shows_no_value_in_the_step(
     tmp_path: Path, go: Any
 ) -> None:

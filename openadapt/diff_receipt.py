@@ -33,7 +33,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from openadapt.diff_card import RUN_RECEIPT_NAMES, read_bytes
+from openadapt.diff_card import MAX_FILE_BYTES, RUN_RECEIPT_NAMES, read_bytes
 from openadapt.diff_read import (
     COMPARISON_SCHEMA,
     PAYLOAD_TYPE,
@@ -178,7 +178,8 @@ def write_comparison(
 
     Raises ``ValueError`` if ``task_id`` is already in the folder under any file
     name, if the folder holds a ``receipt.json``, which would keep this file from
-    being compared, or if the receipt was altered.
+    being compared, if the receipt was altered or holds two save counts that
+    disagree, or if the file would be too large for ``openadapt diff`` to read.
     """
     if isinstance(task_id, bool) or not isinstance(task_id, (str, int)):
         raise TypeError("task_id must be text or a whole number")
@@ -246,6 +247,12 @@ def write_comparison(
         body["receipt"] = document
     # Read it back the way the comparison will, so that a bad receipt fails here.
     parse_receipt(body, fallback_id=key, source="receipt")
+    raw = (json.dumps(body, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(raw) > MAX_FILE_BYTES:
+        raise ValueError(
+            f"the file would be larger than {MAX_FILE_BYTES // 1024**2} MB, which "
+            "openadapt diff can't read. Pass a smaller receipt or readback"
+        )
 
     folder = Path(output_dir)
     _check_folder(folder, key)
@@ -253,11 +260,10 @@ def write_comparison(
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:40] or "run"
     name = f"{slug}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}.json"
     path = folder / name
-    text = json.dumps(body, indent=2, ensure_ascii=False) + "\n"
     try:
         # "x" refuses an existing file even when two processes get here at once.
-        with path.open("x", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+        with path.open("xb") as handle:
+            handle.write(raw)
     except FileExistsError:
         raise _taken(folder, key) from None
     return path

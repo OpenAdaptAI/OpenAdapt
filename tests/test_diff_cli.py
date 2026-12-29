@@ -619,6 +619,30 @@ def test_a_save_count_that_contradicts_the_receipt_is_refused(
     assert run.code == 1 and "Duplicate save" in run.output
 
 
+def test_two_producer_counts_that_disagree_are_refused(
+    tmp_path: Path, diff: Any
+) -> None:
+    both = {"commit_count": 1, "save_count": 1}
+    readback = {"readback": {"room": "4"}}
+    before = _compared(tmp_path / "b", both, save_count=1, **readback)
+    assert diff(before, before).code == 0
+    for counts in ({"save_count": 0}, {"commit_count": 0}):
+        for options in ({}, {"save_count": 1}):
+            with pytest.raises(ValueError, match="save counts disagree"):
+                _compared(tmp_path / "c", {**both, **counts}, **options, **readback)
+    assert not (tmp_path / "c").exists()
+    # Nor is such a file read when something else wrote it, alone or held.
+    (path,) = before.glob("*.json")
+    body = json.loads(path.read_text("utf-8"))
+    body["receipt"]["save_count"] = 0
+    for name, document in (("held", body), ("alone", body["receipt"])):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / path.name).write_text(json.dumps(document))
+        run = diff(before, tmp_path / name)
+        assert run.code == 2, name
+        assert "commit_count is 1 but save_count is 0" in run.output
+
+
 def _confirmed(name: str, outcome: str = "VERIFIED", **change: Any) -> dict[str, Any]:
     """A shared vector, with its outcome or its confirmation changed if asked."""
     raw = (VECTORS / f"confirmation-{name}.json").read_text("utf-8")
@@ -680,6 +704,87 @@ def test_a_worse_confirmation_always_fails(
         assert "confirmation 1 (step 4)" in run.output
 
 
+def _steps(outcome: str, *found: tuple[Any, ...]) -> dict[str, Any]:
+    """A vector with one confirmation for each (step, state, system)."""
+    document = _confirmed(GOOD)
+    statement = json.loads(base64.b64decode(document["payload"]))
+    predicate = statement["predicate"]
+    (pattern,) = predicate["confirmations"]
+    predicate["outcome"] = outcome
+    predicate["confirmations"] = [
+        {
+            **pattern,
+            "for_step": step,
+            "state": state,
+            "strength": diff_read._CONFIRMATIONS[state],
+            "differing_count": int(state == "recorded_differently"),
+            "system_kind": system[0] if system else "ehr",
+        }
+        for step, state, *system in found
+    ]
+    payload = base64.b64encode(json.dumps(statement).encode()).decode()
+    return {**document, "payload": payload}
+
+
+INTENDED, DIFFERENT = "recorded_as_intended", "recorded_differently"
+WEAKER, MISSING = "weaker than before (step 4)", "is missing (step 4)"
+DIFFERS = "record differs (step 4)"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "note"),
+    [
+        # A new confirmation on another step hides nothing, wherever it is listed.
+        ([(4, INTENDED)], [(2, INTENDED), (4, "sent")], WEAKER),
+        ([(4, INTENDED)], [(4, "sent"), (2, INTENDED)], WEAKER),
+        ([(4, INTENDED)], [(2, INTENDED)], MISSING),
+        ([(4, INTENDED)], [(2, INTENDED), (4, INTENDED)], None),
+        ([(2, "sent"), (4, INTENDED)], [(4, INTENDED), (2, "sent")], None),
+        # A wrong record that stays wrong shows no change, and is still wrong.
+        ([(4, DIFFERENT)], [(4, DIFFERENT)], DIFFERS),
+        ([(4, DIFFERENT)], [(2, INTENDED), (4, DIFFERENT)], DIFFERS),
+        ([(4, DIFFERENT)], [], MISSING),
+        # Only a read-back can say that it was put right.
+        ([(4, DIFFERENT)], [(4, "sent")], WEAKER),
+        ([(4, DIFFERENT)], [(4, INTENDED)], None),
+        # One step can have a confirmation from each of two systems, or two alike.
+        (
+            [(4, INTENDED, "ehr"), (4, "sent", "email")],
+            [(4, "sent", "ehr"), (4, INTENDED, "email")],
+            WEAKER,
+        ),
+        ([(4, INTENDED)], [(4, INTENDED), (4, "sent")], WEAKER),
+        ([(None, INTENDED)], [(4, INTENDED), (None, "sent")], "before (no step)"),
+    ],
+)
+def test_a_recovery_is_checked_step_by_step(
+    tmp_path: Path, diff: Any, before: Any, after: Any, note: str | None
+) -> None:
+    for side, receipt in (
+        ("b", _steps("STOPPED", *before)),
+        ("c", _steps("VERIFIED", *after)),
+    ):
+        write_comparison(tmp_path / side, task_id="t", receipt=receipt)
+        write_comparison(tmp_path / side, task_id="same", receipt=_confirmed(GOOD))
+    run = diff(tmp_path / "b", tmp_path / "c")
+    if note is None:
+        assert run.code == 0, run.text
+        assert "Now passes" in run.report
+    else:
+        assert run.code == 1, run.text
+        assert note in run.output and note in run.report.replace("\\", "")
+        assert "| Now passes" not in run.report.split("| Run |")[-1]
+
+
+def test_the_order_of_confirmations_is_not_a_change(tmp_path: Path, diff: Any) -> None:
+    pair = [(2, "sent"), (4, INTENDED), (4, "sent", "email")]
+    for side, found in (("b", pair), ("c", pair[::-1])):
+        receipt = _steps("VERIFIED", *found)
+        write_comparison(tmp_path / side, task_id="t", receipt=receipt)
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 0 and "0 of 1 runs to review" in run.output
+
+
 def test_the_shared_confirmation_vectors_as_plain_files(
     tmp_path: Path, diff: Any
 ) -> None:
@@ -700,6 +805,9 @@ def test_the_shared_confirmation_vectors_as_plain_files(
         {"differing_count": 1},
         {"differing_count": True},
         {"strength": "none"},
+        {"for_step": True},
+        {"for_step": "4"},
+        {"system_kind": None},
     ],
 )
 def test_a_confirmation_that_makes_no_sense_is_an_error(change: Any) -> None:
@@ -763,6 +871,54 @@ def test_write_comparison_refuses_a_folder_that_would_not_be_read(
         good.save(tmp_path / side / "receipt.json")
     run = diff(tmp_path / "b", tmp_path / "c")
     assert run.code == 2 and "would not be read" in run.output
+
+
+@pytest.mark.parametrize("how", ["escaped", "large", "repeated key", "cut short"])
+def test_no_comparison_hides_beside_a_receipt(
+    tmp_path: Path, diff: Any, how: str
+) -> None:
+    good = _wrapped()
+    for side, receipt in (("b", good), ("c", _wrapped(ok=False))):
+        path = write_comparison(tmp_path / side, task_id="t", receipt=receipt)
+        text = path.read_text("utf-8")
+        name = f'"{diff_read.COMPARISON_SCHEMA}"'
+        assert text.count(name) == 1
+        if how == "escaped":
+            text = text.replace(name, name.replace("/", "\\/"))
+        elif how == "large":
+            text += " " * dc.MAX_FILE_BYTES
+        elif how == "repeated key":
+            text = text.replace(name, f'{name}, "schema": "other"')
+        else:
+            text = text[:-20]
+        path.write_text(text, encoding="utf-8")
+    if how == "escaped":  # It is still a comparison like any other.
+        assert diff(tmp_path / "b", tmp_path / "c").code == 1
+    for side in ("b", "c"):
+        good.save(tmp_path / side / "receipt.json")
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 2, run.text
+    assert "in a run folder" in run.output and "All clear" not in run.text
+
+
+def test_write_comparison_never_writes_a_file_too_large_to_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two bytes for each letter: the limit is on the file, not on its characters.
+    with pytest.raises(ValueError, match="larger than 5 MB"):
+        big = {"note": "\u00e9" * (dc.MAX_FILE_BYTES // 2)}
+        write_comparison(tmp_path / "o", task_id="t", receipt=_wrapped(), readback=big)
+    assert not (tmp_path / "o").exists()
+    # A file of exactly the limit can be written and read. One byte more can't.
+    receipt = _wrapped()
+    size = write_comparison(tmp_path / "a", task_id="t", receipt=receipt).stat().st_size
+    for module in ("openadapt.diff_receipt", "openadapt.diff_card"):
+        monkeypatch.setattr(f"{module}.MAX_FILE_BYTES", size)
+    write_comparison(tmp_path / "b", task_id="t", receipt=receipt)
+    assert len(dc.load_receipts(str(tmp_path / "b"), "candidate").receipts) == 1
+    monkeypatch.setattr("openadapt.diff_receipt.MAX_FILE_BYTES", size - 1)
+    with pytest.raises(ValueError, match="larger than"):
+        write_comparison(tmp_path / "c", task_id="t", receipt=receipt)
 
 
 def test_a_task_id_is_found_under_any_file_name(tmp_path: Path) -> None:

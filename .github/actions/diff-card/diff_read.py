@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import binascii
 import enum
-import itertools
 import json
 import re
 from collections.abc import Iterator, Mapping
@@ -288,15 +287,15 @@ def _read_run_lines(predicate: Mapping[str, Any]) -> dict[FieldPath, Any] | None
     return state
 
 
-# What a confirmation in a signed run record can say, worst first, and the
-# strength that goes with it. ``openadapt_types.receipt`` has the same rules.
+# What a confirmation in a signed run record can say, and the strength that goes
+# with it. ``openadapt_types.receipt`` has the same rules.
 _CONFIRMATIONS = {
     "recorded_differently": "read_back",
     "sent": "none",
     "acknowledged": "acknowledgment",
     "recorded_as_intended": "read_back",
 }
-_CONFIRMATION_ORDER = tuple(_CONFIRMATIONS)
+_STRENGTH_ORDER = ("none", "acknowledgment", "read_back")
 
 
 def _read_confirmations(predicate: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
@@ -313,45 +312,82 @@ def _read_confirmations(predicate: Mapping[str, Any]) -> tuple[Mapping[str, Any]
             raise ValueError(f"unknown confirmation state {show_name(str(state))}")
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError("a confirmation has no whole number as differing_count")
-        differs = state == _CONFIRMATION_ORDER[0]
+        step = one.get("for_step")
+        if step is not None and (
+            isinstance(step, bool) or not isinstance(step, int) or step < 0
+        ):
+            raise ValueError("a confirmation's for_step is not a whole number")
+        if not isinstance(one.get("system_kind"), str):
+            raise ValueError("a confirmation has no system_kind")
+        differs = state == "recorded_differently"
         if differs != (count > 0) or one.get("strength") != _CONFIRMATIONS[state]:
             raise ValueError(f"a {state} confirmation contradicts itself")
     return tuple(found)
 
 
+def _step_words(step: int | None) -> str:
+    return "no step" if step is None else f"step {step}"
+
+
+def _confirmations_by_step(
+    run: Receipt,
+) -> dict[tuple[int | None, str], list[Mapping[str, Any]]]:
+    """The confirmations of each step by each system, weakest first.
+
+    Their order in the receipt means nothing, so nothing is matched by it.
+    """
+
+    def order(one: Mapping[str, Any]) -> tuple[int, str, int, str]:
+        strength = _STRENGTH_ORDER.index(one["strength"])
+        method = str(one.get("read_method"))
+        return strength, one["state"], one["differing_count"], method
+
+    groups: dict[tuple[int | None, str], list[Mapping[str, Any]]] = {}
+    for one in sorted(run.confirmations, key=order):
+        key = (one.get("for_step"), one["system_kind"])
+        groups.setdefault(key, []).append(one)
+    return groups
+
+
 def confirmation_fields(run: Receipt) -> dict[FieldPath, Any]:
     """Each part of each confirmation, to compare with the other run's."""
     fields: dict[FieldPath, Any] = {}
-    for number, one in enumerate(run.confirmations, start=1):
-        step = one.get("for_step")
-        where = "no step" if step is None else f"step {step}"
-        for name, key in (
-            ("state", "state"),
-            ("differing fields", "differing_count"),
-            ("strength", "strength"),
-            ("read method", "read_method"),
-            ("system", "system_kind"),
-        ):
-            path = (("field", f"confirmation {number} ({where})"), ("key", name))
-            fields[path] = one.get(key)
+    for (step, system), group in _confirmations_by_step(run).items():
+        for number, one in enumerate(group, start=1):
+            label = f"confirmation {number} ({_step_words(step)})"
+            for name, key in (
+                ("state", "state"),
+                ("differing fields", "differing_count"),
+                ("strength", "strength"),
+                ("read method", "read_method"),
+            ):
+                path = (("field", label), ("key", system), ("key", name))
+                fields[path] = one.get(key)
     return fields
 
 
-def confirmation_got_worse(before: Receipt, after: Receipt) -> bool:
-    """A confirmation is gone or weaker, or now says the record differs.
+def confirmation_problems(before: Receipt, after: Receipt) -> list[str]:
+    """Why the confirmations of a run that now passes do not support that pass.
 
     A run that recovers may gain a confirmation or a better one. It may not lose
-    one, and it did not recover if the other party recorded something else.
+    one or have a weaker one for the same step, and it did not recover while the
+    other party's system holds something else, whether or not that is new.
     """
-
-    def rank(one: Mapping[str, Any] | None) -> float:
-        # A missing one is better than a wrong record and worse than all others.
-        return 0.5 if one is None else _CONFIRMATION_ORDER.index(one["state"])
-
-    pairs = itertools.zip_longest(before.confirmations, after.confirmations)
-    return any(
-        rank(new) < rank(old) or (rank(new) == 0 and new != old) for old, new in pairs
-    )
+    old, new = _confirmations_by_step(before), _confirmations_by_step(after)
+    problems = []
+    for key in {**old, **new}:
+        was, now = old.get(key, []), new.get(key, [])
+        where = _step_words(key[0])
+        if any(one["differing_count"] for one in now):
+            problems.append(f"The other party's record differs ({where})")
+        elif len(now) < len(was):
+            problems.append(f"A confirmation is missing ({where})")
+        elif any(
+            _STRENGTH_ORDER.index(b["strength"]) < _STRENGTH_ORDER.index(a["strength"])
+            for a, b in zip(was, now, strict=False)
+        ):
+            problems.append(f"A confirmation is weaker than before ({where})")
+    return problems
 
 
 def _first_text(data: Mapping[str, Any], *keys: str) -> str:
@@ -373,15 +409,19 @@ def _read_id(data: Mapping[str, Any]) -> str:
 
 
 def _read_saves(data: Mapping[str, Any]) -> int | None:
-    counts = []
+    """The save count. Two that disagree are an error, so neither hides the other."""
+    counts: dict[str, int] = {}
     for key in ("commit_count", "save_count"):
         value = data.get(key)
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{key} must be a whole number, 0 or more")
-        counts.append(value)
-    return max(counts) if counts else None
+        counts[key] = value
+    if len(set(counts.values())) > 1:
+        both = " but ".join(f"{key} is {value}" for key, value in counts.items())
+        raise ValueError(f"the save counts disagree: {both}")
+    return next(iter(counts.values()), None)
 
 
 def _read_claim(data: Mapping[str, Any]) -> str:

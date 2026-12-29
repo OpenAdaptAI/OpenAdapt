@@ -73,7 +73,7 @@ if __package__:
         Receipt,
         caller_path,
         confirmation_fields,
-        confirmation_got_worse,
+        confirmation_problems,
         describe_state,
         id_is_safe,
         in_words,
@@ -110,7 +110,7 @@ else:  # The GitHub Action runs these files with no package around them.
         Receipt,
         caller_path,
         confirmation_fields,
-        confirmation_got_worse,
+        confirmation_problems,
         describe_state,
         id_is_safe,
         in_words,
@@ -184,14 +184,39 @@ def _checked_root(path_text: str, label: str, env: Mapping[str, str]) -> Path:
     return path
 
 
-def _is_comparison(path: Path) -> bool:
+def _check_left_out(file: Path, name: str) -> None:
+    """Refuse a file beside a receipt that is, or could be, a comparison.
+
+    It would not be compared, and the result it holds would go unseen.
+    """
+    advice = "Keep it apart from receipt.json"
     try:
-        raw = read_bytes(path)
-        # Most files beside a receipt are evidence, so look before parsing one.
-        document = loads_strict(raw) if COMPARISON_SCHEMA.encode() in raw else None
-    except (OSError, ValueError):
-        return False
-    return isinstance(document, dict) and document.get("schema") == COMPARISON_SCHEMA
+        raw = read_bytes(file)
+    except (OSError, ValueError) as exc:
+        # An OSError quotes the full path, which may be private.
+        detail = str(exc) if isinstance(exc, ValueError) else "can't be opened"
+        raise DiffCardError(
+            f"{show_name(name)} in a run folder can't be read ({detail}), so it could "
+            f"be a comparison that would be missed. {advice}"
+        ) from None
+    try:
+        # Decoded, because JSON can spell the same schema name in several ways.
+        # Objects become lists of pairs, so that a repeated key hides nothing.
+        document = json.loads(raw, object_pairs_hook=list)
+    except (ValueError, RecursionError):
+        # A comparison is a JSON object. Text that doesn't start like one is not.
+        if not raw.lstrip(b"\xef\xbb\xbf\xff\xfe\x00 \t\r\n").startswith(b"{"):
+            return
+        raise DiffCardError(
+            f"{show_name(name)} in a run folder is not valid JSON, so it could be a "
+            f"damaged comparison that would be missed. {advice}"
+        ) from None
+    # A pair is a tuple. The items of a JSON list never are.
+    if isinstance(document, list) and ("schema", COMPARISON_SCHEMA) in document:
+        raise DiffCardError(
+            f"{show_name(name)} is a comparison in a run folder, where it "
+            f"would not be read. {advice}"
+        )
 
 
 def _find_files(
@@ -226,12 +251,8 @@ def _find_files(
         receipt = named[0] if named else None
         if receipt is not None or in_run_folder:
             for file in files:
-                if file != receipt and _is_comparison(file):
-                    name = file.relative_to(root).as_posix()
-                    raise DiffCardError(
-                        f"{show_name(name)} is a comparison in a run folder, where it "
-                        "would not be read. Keep it apart from receipt.json"
-                    )
+                if file != receipt:
+                    _check_left_out(file, file.relative_to(root).as_posix())
         if receipt is not None:
             relative = folder.relative_to(root).as_posix()
             found.append((receipt, "receipt" if relative == "." else relative))
@@ -448,7 +469,12 @@ def classify(
     )
     if confirmed:
         item.changes += confirmed
-        broken = broken or not recovered or confirmation_got_worse(baseline, candidate)
+        broken = broken or not recovered
+    if recovered:
+        # Always, because a confirmation that was wrong and still is has no change.
+        problems = confirmation_problems(baseline, candidate)
+        item.notes += problems
+        broken = broken or bool(problems)
     differs = bool(item.changes)
     if lost_check:
         item.notes.append("No check graded this run")
