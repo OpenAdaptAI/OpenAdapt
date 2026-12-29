@@ -805,7 +805,7 @@ def test_nothing_below_a_private_name_is_shown(
 
 def _described_shapes() -> dict[str, Any]:
     """Records that name a private field in a value. Each takes the private value."""
-    row = {"field": "patient_name", "source": "screen"}
+    row = {"field": "patient_name", "source": "FixtureScreen"}
     return {
         "extra key in a list": lambda v: [{**row, "value": v}],
         "extra key in a nested list": lambda v: {"rows": [{**row, "value": v}]},
@@ -817,6 +817,12 @@ def _described_shapes() -> dict[str, Any]:
         "alone with an extra key": lambda v: {**row, "value": v},
         "alone and nested": lambda v: {"form": {"field": "dob", "value": v}},
         "capital keys": lambda v: {"form": {"Field": "Patient Name", "Value": v}},
+        "a label with a colon": lambda v: [
+            {**row, "field": "Patient Name:", "value": v}
+        ],
+        "a label with a star": lambda v: {"field": "Last Name *", "value": v},
+        "a key with a colon": lambda v: {"form": {"Last Name:": v}},
+        "a label with a slash": lambda v: {"field": "patient/name", "value": v},
         "in a field entry": lambda v: [
             {"field": "form", "value": {"field": "patient_name", "value": v}}
         ],
@@ -838,7 +844,7 @@ def _assert_hidden(result: Any) -> None:
     assert "(redacted)" in card["record"] and card["scrubbed"] is True
     assert "(redacted)" in result.summary.replace("\\", "")
     shown = result.summary + result.report + result.printed + json.dumps(card)
-    for value in ("Ann", "Bob"):
+    for value in ("Ann", "Bob", "FixtureScreen"):
         assert value not in shown, value
 
 
@@ -861,11 +867,12 @@ def test_an_object_that_names_a_private_field_is_hidden(
 
 
 @pytest.mark.parametrize("described_first", [True, False])
+@pytest.mark.parametrize("other", [{"value": "Ann"}, ["Ann"], "Ann"])
 def test_a_place_that_is_private_in_one_run_is_private_in_both(
-    tmp_path: Path, go: Any, described_first: bool
+    tmp_path: Path, go: Any, described_first: bool, other: Any
 ) -> None:
     folders = [
-        _write(tmp_path / "x", _run(observed={"form": {"value": "Ann"}})),
+        _write(tmp_path / "x", _run(observed={"form": other})),
         _write(
             tmp_path / "y",
             _run(observed={"form": {"field": "patient_name", "value": "Bob"}}),

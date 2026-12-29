@@ -370,9 +370,13 @@ def _key_words(key: str) -> str:
 
 
 def _private_part(name: str) -> int:
-    """Which dotted part of a name is the first private one, from 1. 0 if none is."""
+    """Which dotted part of a name is the first private one, from 1. 0 if none is.
+
+    Punctuation is ignored, so the screen label ``Patient Name:`` is private too.
+    """
     for at, part in enumerate(name.split("."), start=1):
-        if _PRIVATE_KEY_NAME.fullmatch(_key_words(part)):
+        words = re.sub(r"[\W_]+", "_", _key_words(part)).strip("_")
+        if _PRIVATE_KEY_NAME.fullmatch(words):
             return at
     return 0
 
@@ -1003,7 +1007,8 @@ def _split_at_private(
             head = (*path[:at], (kind, ".".join(parts[:end])))
             rest = tuple(("key", p) for p in parts[end:])
             return head, (*rest, *path[at + 1 :])
-    return None
+    # A plain value can stand where the other run has a private object.
+    return (path, ()) if path[start:] in private else None
 
 
 def _is_label(name: str) -> bool:
