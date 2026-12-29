@@ -33,7 +33,9 @@ def test_closing_the_main_window_hides_it_instead_of_destroying_it() -> None:
 def test_a_second_launch_shows_the_running_apps_window() -> None:
     main = _source("main.rs")
     start = main.index("tauri_plugin_single_instance::init(")
-    handler = main[start : main.index("}))", start)]
+    end = re.search(r"\}\s*,?\s*\)\)", main[start:])
+    assert end is not None
+    handler = main[start : start + end.start()]
     assert "window::show_main(app)" in handler
 
 
