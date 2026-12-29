@@ -590,6 +590,9 @@ def test_a_save_count_that_contradicts_the_receipt_is_refused(
     (tmp_path / "c").mkdir()
     (tmp_path / "c" / "t.json").write_text(json.dumps(body))
     assert diff(before, tmp_path / "c").code == 2
+    # The caller's count doesn't stand in for one the receipt no longer has.
+    lost = diff(before, _compared(tmp_path / "e", {}, save_count=1))
+    assert lost.code == 1 and "no longer holds a save count" in lost.output
     # With no count from the caller, the producer's own count is compared.
     after = _compared(tmp_path / "d", {"save_count": 2})
     run = diff(before, after)

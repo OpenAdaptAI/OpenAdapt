@@ -135,6 +135,8 @@ class Receipt:
     # What another party's system said about each handoff, in a signed run record.
     confirmations: tuple[Mapping[str, Any], ...] = ()
     saves: int | None = None
+    # The count in the producer's own receipt, whatever the caller supplied.
+    producer_saves: int | None = None
     # For a format with its own outcome words: does this one count as a pass?
     # None leaves it to the accepted outcomes.
     passed: bool | None = None
@@ -640,6 +642,7 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
         checks=_read_run_lines(data) if signed else None,
         confirmations=_read_confirmations(data) if signed else (),
         saves=_read_saves(data),
+        producer_saves=_read_saves(data),
     )
     if not signed and data.get("schema") == WRAP_SCHEMA:
         return replace(run, **_read_wrap(data))

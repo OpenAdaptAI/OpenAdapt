@@ -470,6 +470,11 @@ def classify(
         broken = broken or (after > before and not recovered)
         broken = broken or (after == 0 and now_ok)
 
+    if after is not None and baseline.producer_saves is not None:
+        if candidate.producer_saves is None:
+            item.notes.append("The receipt no longer holds a save count")
+            broken = True
+
     for was, now, whose in (
         (baseline.state, candidate.state, "Saved values"),
         (baseline.caller_state, candidate.caller_state, "The caller's saved values"),
