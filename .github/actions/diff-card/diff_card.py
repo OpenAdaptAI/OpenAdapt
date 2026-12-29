@@ -11,8 +11,9 @@ Standard library only, and no network calls. It reads receipts; it does not
 check their signatures (``.github/actions/verify-seal`` does).
 
 How a pair is sorted. "Accepted" means the outcome is a pass for that kind of
-receipt (``_WRAP_STOPS``, ``_read_transfer``) or is named in the accepted
-outcomes. ``*`` marks the ones that fail the check:
+receipt (``_read_wrap`` and ``_read_transfer`` in ``diff_read.py``), or for any
+other kind that it is named in the accepted outcomes. ``*`` marks the ones that
+fail the check:
 
 =============  =============  ==================================================
 Baseline       Candidate      Category
@@ -35,6 +36,11 @@ missing        accepted       ``new_pass``, or ``changed_effect`` ``*`` on a
 missing        not accepted   ``new_regression`` ``*``
 =============  =============  ==================================================
 
+The saved values are those the producer recorded and those the caller's reader
+saw, compared separately. A change in how a write was checked, or in what another
+party's system confirmed, fails like a changed value. A recovered run may have
+been checked differently, but fails if a confirmation is lost, weaker or wrong.
+
 With no baseline at all, an accepted run that saved more than once is
 ``changed_effect`` and a run that isn't accepted is ``new_regression``. Both fail.
 
@@ -49,20 +55,25 @@ import json
 import os
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 if __package__:
     from openadapt.diff_read import (
         ABSENT,
+        COMPARISON_SCHEMA,
         DEFAULT_ACCEPTED,
+        FAILED_OUTCOMES,
         KNOWN_STOPS,
         NOTHING_PRIVATE,
         DiffCardError,
         FieldPath,
         PrivatePaths,
         Receipt,
+        caller_path,
+        confirmation_fields,
+        confirmation_got_worse,
         describe_state,
         id_is_safe,
         in_words,
@@ -70,6 +81,7 @@ if __package__:
         parse_receipt,
         read_outcome,
         same_value,
+        saved_values,
         show_field,
         show_name,
         show_outcome,
@@ -87,13 +99,18 @@ if __package__:
 else:  # The GitHub Action runs these files with no package around them.
     from diff_read import (
         ABSENT,
+        COMPARISON_SCHEMA,
         DEFAULT_ACCEPTED,
+        FAILED_OUTCOMES,
         KNOWN_STOPS,
         NOTHING_PRIVATE,
         DiffCardError,
         FieldPath,
         PrivatePaths,
         Receipt,
+        caller_path,
+        confirmation_fields,
+        confirmation_got_worse,
         describe_state,
         id_is_safe,
         in_words,
@@ -101,6 +118,7 @@ else:  # The GitHub Action runs these files with no package around them.
         parse_receipt,
         read_outcome,
         same_value,
+        saved_values,
         show_field,
         show_name,
         show_outcome,
@@ -121,6 +139,8 @@ COMMONS_URL = "https://openadapt.ai/commons/case"
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_FILES = 10_000
+# A folder with one of these is a run folder: nothing else in it is a receipt.
+RUN_RECEIPT_NAMES = ("receipt.json", "receipt.card.json")
 # GitHub refuses a job summary over 1 MiB.
 MAX_SUMMARY_CHARS = 240_000
 
@@ -164,6 +184,16 @@ def _checked_root(path_text: str, label: str, env: Mapping[str, str]) -> Path:
     return path
 
 
+def _is_comparison(path: Path) -> bool:
+    try:
+        raw = read_bytes(path)
+        # Most files beside a receipt are evidence, so look before parsing one.
+        document = loads_strict(raw) if COMPARISON_SCHEMA.encode() in raw else None
+    except (OSError, ValueError):
+        return False
+    return isinstance(document, dict) and document.get("schema") == COMPARISON_SCHEMA
+
+
 def _find_files(
     root: Path, skip: frozenset[Path]
 ) -> tuple[list[tuple[Path, str]], int]:
@@ -192,7 +222,16 @@ def _find_files(
             elif entry.suffix.lower() == ".json" and entry.resolve() not in skip:
                 files.append(entry)
         by_name = {f.name: f for f in files}
-        receipt = by_name.get("receipt.json") or by_name.get("receipt.card.json")
+        named = [by_name[n] for n in RUN_RECEIPT_NAMES if n in by_name]
+        receipt = named[0] if named else None
+        if receipt is not None or in_run_folder:
+            for file in files:
+                if file != receipt and _is_comparison(file):
+                    name = file.relative_to(root).as_posix()
+                    raise DiffCardError(
+                        f"{show_name(name)} is a comparison in a run folder, where it "
+                        "would not be read. Keep it apart from receipt.json"
+                    )
         if receipt is not None:
             relative = folder.relative_to(root).as_posix()
             found.append((receipt, "receipt" if relative == "." else relative))
@@ -212,7 +251,7 @@ def _find_files(
     return found, not_read
 
 
-def _read_bytes(path: Path) -> bytes:
+def read_bytes(path: Path) -> bytes:
     if not path.is_file():
         raise ValueError("not a regular file")
     with path.open("rb") as handle:
@@ -247,7 +286,7 @@ def load_receipts(
         source = file.relative_to(base).as_posix()
         try:
             receipt = parse_receipt(
-                loads_strict(_read_bytes(file)), fallback_id=fallback_id, source=source
+                loads_strict(read_bytes(file)), fallback_id=fallback_id, source=source
             )
         except (ValueError, RecursionError) as exc:
             detail = str(exc) or "nested too deeply"
@@ -306,11 +345,19 @@ def diff_state(
 
 
 def is_accepted(run: Receipt, accepted: frozenset[str]) -> bool:
-    return bool(run.passed) or run.outcome in accepted
+    """The producer's own yes or no if it gave one, else the settings.
+
+    A name in the accepted outcomes never turns a producer's no into a pass.
+    """
+    return run.outcome in accepted if run.passed is None else run.passed
 
 
-def _has_values(run: Receipt | None) -> bool:
-    return run is not None and bool(run.state)
+def _values_compared(before: Receipt | None, after: Receipt) -> bool:
+    """Both runs have saved values from the same source."""
+    return before is not None and (
+        bool(before.state and after.state)
+        or bool(before.caller_state and after.caller_state)
+    )
 
 
 def is_duplicate_save(
@@ -378,7 +425,13 @@ def classify(
     item = Item(item_id, number, UNCHANGED, baseline, candidate)
     # A place that is private in one run is private in both.
     private = baseline.private | candidate.private
+    # What the producer recorded and what the caller read are compared one by one,
+    # so that neither can hide a change in the other.
     item.changes = diff_state(baseline.state, candidate.state, private)
+    seen = diff_state(baseline.caller_state, candidate.caller_state, private)
+    if baseline.state is not None or candidate.state is not None:
+        seen = [replace(change, path=caller_path(change.path)) for change in seen]
+    item.changes += seen
     before, after = baseline.saves, candidate.saves
     # A run that recovers is expected to save fields that weren't there before,
     # and to have its writes checked differently.
@@ -390,6 +443,12 @@ def classify(
     elif baseline.checks is not None and now_ok and not recovered:
         item.notes.append("How the write was checked is no longer recorded")
         broken = True
+    confirmed = diff_state(
+        confirmation_fields(baseline), confirmation_fields(candidate)
+    )
+    if confirmed:
+        item.changes += confirmed
+        broken = broken or not recovered or confirmation_got_worse(baseline, candidate)
     differs = bool(item.changes)
     if lost_check:
         item.notes.append("No check graded this run")
@@ -411,12 +470,16 @@ def classify(
         broken = broken or (after > before and not recovered)
         broken = broken or (after == 0 and now_ok)
 
-    if baseline.state is not None and candidate.state is None:
-        item.notes.append("Saved values are no longer recorded")
-        broken = True
-    elif baseline.state is None and candidate.state is not None:
-        item.notes.append("Saved values are recorded for the first time")
-        differs = True
+    for was, now, whose in (
+        (baseline.state, candidate.state, "Saved values"),
+        (baseline.caller_state, candidate.caller_state, "The caller's saved values"),
+    ):
+        if was is not None and now is None:
+            item.notes.append(f"{whose} are no longer recorded")
+            broken = True
+        elif was is None and now is not None:
+            item.notes.append(f"{whose} are recorded for the first time")
+            differs = True
 
     if was_ok and not now_ok:
         item.category, item.fails = REGRESSION, True
@@ -444,7 +507,7 @@ class Report:
         return sum(
             i.candidate is not None
             and is_accepted(i.candidate, self.accepted)
-            and not (_has_values(i.candidate) and _has_values(i.baseline))
+            and not _values_compared(i.baseline, i.candidate)
             for i in self.items
             if i.baseline is not None or self.single_run
         )
@@ -457,16 +520,27 @@ class Report:
         return [i for category in SURFACED for i in self.of(category)]
 
     @property
+    def regressed(self) -> bool:
+        return any(i.fails for i in self.items)
+
+    @property
     def status(self) -> str:
-        return "regressions" if any(i.fails for i in self.items) else "pass"
+        return "regressions" if self.regressed else "pass"
+
+    @property
+    def same_label(self) -> str:
+        """What can be said of the accepted runs that are not listed."""
+        if self.not_compared:
+            return "Accepted, same outcome"
+        return "Accepted and unchanged"
 
     @property
     def ratio(self) -> str:
         changed = len(self.surfaced)
-        if not changed:
-            word = "checks only" if self.not_compared else "all clear"
-            return f"{word} ({len(self.items)} skipped)"
-        return f"{len(self.items) / changed:.1f}x"
+        if changed:
+            return f"{len(self.items) / changed:.1f}x"
+        word = "checks only" if self.not_compared else "all clear"
+        return f"{word} ({len(self.items)} skipped)"
 
 
 def read_words(text: str) -> frozenset[str]:
@@ -578,11 +652,13 @@ def _case_record(item: Item, run: Receipt) -> str:
         parts.append(f"{name}: was {before}, now {after}.")
     if item.category == REGRESSION and run.reason:
         parts.append(f"Reason: {show_reason(run)}.")
-    if not item.changes:
-        if run.state:
-            parts.append(f"Saved record: {describe_state(run.state, run.private)}.")
-        elif run.state is None:
-            parts.append("No saved values were recorded.")
+    if item.changes:
+        return " ".join(parts)
+    values = saved_values(run)
+    if values:
+        parts.append(f"Saved record: {describe_state(values, run.private)}.")
+    elif run.state is None and run.caller_state is None:
+        parts.append("No saved values were recorded.")
     return " ".join(parts)
 
 
@@ -593,7 +669,7 @@ def _case_grade(run: Receipt, accepted: frozenset[str]) -> str:
         return "none"
     if is_accepted(run, accepted):
         return "pass"
-    return "fail" if run.outcome in ("FAILED", "FAIL", "REFUTED") else "none"
+    return "fail" if run.outcome in FAILED_OUTCOMES else "none"
 
 
 def build_case_card(item: Item, accepted: frozenset[str]) -> dict[str, Any] | None:
@@ -601,7 +677,8 @@ def build_case_card(item: Item, accepted: frozenset[str]) -> dict[str, Any] | No
     run = item.candidate
     if run is None:
         return None
-    hidden = False
+    # The record quotes a reason only for a regression.
+    hidden = run.reason_hidden and item.category == REGRESSION
     title = run.title
     if not title:
         if id_is_safe(item.item_id):
@@ -694,10 +771,10 @@ def _row(item: Item, single_run: bool) -> str:
     if run is not None:
         if run.reason and item.category in (REGRESSION, STILL_STOPPED):
             details.append(f"Reason: {md(show_reason(run))}")
-        if single_run and run.state:
-            details.append(
-                f"Saved record: {md(clip(describe_state(run.state, run.private), 300))}"
-            )
+        values = saved_values(run) if single_run else {}
+        if values:
+            record = clip(describe_state(values, run.private), 300)
+            details.append(f"Saved record: {md(record)}")
     cell = "<br>".join(details) or "No saved values changed"
     return f"| {md(display_id(item))} | {label} | {outcome} | {cell} |"
 
@@ -706,7 +783,7 @@ def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
     total, surfaced = len(report.items), report.surfaced
     skipped = total - len(surfaced)
     unseen = report.not_compared
-    icon = "❌" if report.status != "pass" else "⚠️" if unseen else "✅"
+    icon = "❌" if report.regressed else "⚠️" if unseen else "✅"
     out = [f"### {icon} {md(clip(title, 200)) or 'OpenAdapt'}", ""]
     runs = "run" if total == 1 else "runs"
     need = "needs" if len(surfaced) == 1 else "need"
@@ -740,8 +817,7 @@ def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
             ("Duplicate saves", len(report.of(CHANGED))),
         ]
     else:
-        label = "Accepted, same outcome" if unseen else "Accepted and unchanged"
-        stats = [("Runs compared", total), (label, skipped)]
+        stats = [("Runs compared", total), (report.same_label, skipped)]
         stats += [
             ("New regressions", len(report.of(REGRESSION))),
             ("Other record changes", len(report.of(CHANGED))),
@@ -770,7 +846,9 @@ def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
             "",
         ]
     ours = [i.candidate or i.baseline for i in report.items]
-    supplied = sum(1 for run in ours if run is not None and run.caller_values)
+    supplied = sum(
+        1 for run in ours if run is not None and run.caller_state is not None
+    )
     if supplied:
         noun = "run" if supplied == 1 else "runs"
         out += [

@@ -23,6 +23,8 @@ The report goes to the job summary. It can also go in one pull request comment t
     candidate: receipts/candidate
 ```
 
+`@main` can change without notice. Before you rely on the check, replace `main` with the full commit SHA of the OpenAdapt release you use.
+
 ## Audit one set of runs
 
 With no baseline, it lists every run that isn't accepted and every accepted run that saved more than once.
@@ -41,7 +43,7 @@ openadapt diff receipts/baseline receipts/candidate
 openadapt diff init-ci                             # writes a workflow that uses this action
 ```
 
-The command and the action run the same file, `diff_card.py`.
+The command and the action run the same files: `diff_card.py`, `diff_read.py` and `diff_scrub.py`.
 
 ## Comment on the pull request
 
@@ -67,9 +69,10 @@ With `fail-on-regression: "true"` the step fails when:
 - a run that is not in the baseline is not accepted;
 - a saved value was changed or removed, or a value was added to a run that did not recover;
 - there is a duplicate save, a run that wasn't accepted before and still isn't saved more often than before, or an accepted run no longer saves;
-- the candidate stopped recording values or save counts that the baseline has, or how a write was checked.
+- the candidate stopped recording values or save counts that the baseline has, or how a write was checked;
+- a confirmation in a signed run record changed or is gone, such as `recorded_as_intended` to `sent`, or more fields differ.
 
-Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. For signed run records, a recovered run may also have its writes checked differently. If a change is intended, update the baseline.
+Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. For signed run records, a recovered run may also have its writes checked differently, and may gain a confirmation from another party's system or a better one. It still fails if a confirmation is lost or weaker, or says the record differs. If a change is intended, update the baseline.
 
 A run that saves fewer times with the same values is listed but doesn't fail the step, with two exceptions. An accepted run fails if it:
 
@@ -88,6 +91,7 @@ These always fail the step with `status=error`, whatever `fail-on-regression` sa
 
 - files that can't be read: malformed JSON, an empty folder, two receipts with the same ID in one folder, or links that lead outside the folder;
 - an outcome that isn't in `accepted-outcomes` and isn't a stop the action knows, such as `STOPPED`, `FAILED` or `HALTED`. Name your own stops in `stopped-outcomes`;
+- a comparison whose `save_count` disagrees with the receipt it holds, or a comparison left beside a `receipt.json`, where it would not be read;
 - a baseline in which no run was accepted, because a regression could not show up against it. This is usually a wrong name in `accepted-outcomes`. Set `allow-empty-baseline: "true"` if you expect it.
 
 ## Receipts it reads
@@ -95,11 +99,13 @@ These always fail the step with `status=error`, whatever `fail-on-regression` sa
 | Format | Accepted when | What is compared |
 | --- | --- | --- |
 | Run receipt JSON | Its outcome is in `accepted-outcomes` | Outcome, saved values (`persisted_state`, `verified_fields`, or else `reopened_record` or `observed`) and number of saves (`commit_count` or `save_count`) |
-| `openadapt.wrap()` receipt | `confirmed` by a check. `refuted`, `uncertain`, `blocked` and `unchecked` are not | Outcome, how it was checked, and the record named in `pinned=`. It holds no saved values |
+| `openadapt.wrap()` receipt | `confirmed` by a check. `refuted`, `uncertain`, `blocked` and `unchecked` are not | Outcome, how it was checked, the record named in `pinned=` or `identity_keys=`, and whether the operator or the caller named it. It holds no saved values |
 | Cross-app filing (`openadapt.cross-app-transfer/v1`) | `committed_final`, or `staged_pending_human_sign` for a saved draft, when the record was reopened and `readback` is `matched` | Outcome, authority tier, readback, target record and filed document. It holds no other saved values |
-| Signed run record (`record/run/v1` envelope) | Its outcome is in `accepted-outcomes` | Outcome, and how each write was checked. It holds no saved values or save counts |
+| Signed run record (`record/run/v1` envelope) | Its outcome is in `accepted-outcomes` | Outcome, how each write was checked, and each confirmation: its state, strength, number of differing fields, read method and system. It holds no saved values or save counts |
 | `openadapt.receipt-card/v1` | The same as the format it holds | The same as the format it holds |
-| `openadapt.comparison/v1`, from [`write_comparison`](#add-saved-values-to-a-receipt) | The same as the receipt it holds | The same, and the saved values and save count you supplied |
+| `openadapt.comparison/v1`, from [`write_comparison`](#add-saved-values-to-a-receipt) | The same as the receipt it holds | The same, and the saved values and save count you supplied. Your values are compared as well as the receipt's own, never instead of them |
+
+A wrap or filing receipt says itself whether it passed. Naming its outcome in `accepted-outcomes` never turns a refusal into a pass.
 
 A filing receipt says `staged_pending_human_sign` both for a draft that was saved and reopened and for a form that was filled in and never saved. The report adds the readback to the outcome, and only the first counts as accepted.
 
@@ -126,7 +132,7 @@ write_comparison(
 )
 ```
 
-The receipt is stored unchanged. Values you pass in are marked as supplied by the caller, and the report says how many runs used them. A save count is only recorded if you pass one.
+The receipt is stored unchanged. Values you pass in are marked as supplied by the caller, and the report says how many runs used them. A save count is only recorded if you pass one, and it must agree with the receipt's. `write_comparison` refuses a `task_id` that is already in the folder under any file name, and a folder that holds a `receipt.json`.
 
 ## Inputs
 
@@ -199,6 +205,8 @@ These are cut out of the cards, the report and the comment:
 - social security numbers, dates, and any run of 7 or more digits;
 - file paths;
 - passwords, API tokens and long strings that look like keys;
+- the reason in an `openadapt.wrap()` receipt, which can quote the values that didn't match. A fixed explanation is shown instead;
+- quoted text and IDs such as `AB-104` in any other reason;
 - values in fields with names such as `patient_name`, `dob` or `address`, and everything nested inside them.
 
 Cards also drop HTML and code marks. If the text would still be refused by the page, the whole field is replaced. `scrubbed` is `true` on any card where something was removed.

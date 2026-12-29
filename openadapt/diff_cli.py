@@ -50,6 +50,9 @@ jobs:
           echo "Replace this step with the command that writes @CANDIDATE@"
           exit 1
 
+      # @main can change without notice. Before you rely on this check, replace
+      # "main" with the full commit SHA of the OpenAdapt release you use, as the
+      # other steps do. Look for it at https://github.com/OpenAdaptAI/OpenAdapt/tags
       - name: Compare the runs
         uses: OpenAdaptAI/OpenAdapt/.github/actions/diff-card@main
         with:
@@ -187,7 +190,7 @@ def compare(
     )
     _print_result(result.report)
     _print_files(folder, len(result.cards["cards"]))
-    if fail_on_regression and result.report.status != "pass":
+    if fail_on_regression and result.report.regressed:
         raise click.exceptions.Exit(1)
 
 
@@ -233,9 +236,8 @@ def _describe(item: dc.Item, single_run: bool) -> str:
 def _print_result(report: dc.Report) -> None:
     click.echo(dc.headline(report))
     same = len(report.items) - len(report.surfaced)
-    word = "same outcome" if report.not_compared else "unchanged"
     if not report.single_run:
-        click.echo(f"  {same} accepted, {word}")
+        click.echo(f"  {report.same_label}: {same}")
     listed = report.surfaced
     for item in listed[:MAX_LISTED]:
         click.echo(_describe(item, report.single_run))

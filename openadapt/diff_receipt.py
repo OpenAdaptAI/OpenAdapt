@@ -33,6 +33,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from openadapt.diff_card import RUN_RECEIPT_NAMES, read_bytes
 from openadapt.diff_read import (
     COMPARISON_SCHEMA,
     PAYLOAD_TYPE,
@@ -97,12 +98,42 @@ def _check_contract(
         raise ValueError("contract_receipt only goes with an openadapt.wrap receipt")
     if receipt.get("contract_receipt_sha256") != digest:
         raise ValueError("contract_receipt is not the one this wrap receipt names")
-    from openadapt.wrap_sdk import wrap_receipt_word
+    from openadapt.wrap_sdk import WrapOutcome, wrap_receipt_word
 
     word = wrap_receipt_word(receipt, contract)
-    if receipt.get("outcome") == "confirmed" and word == "RECORDED":
+    if receipt.get("outcome") == WrapOutcome.CONFIRMED.value and word == "RECORDED":
         raise ValueError("contract_receipt does not support the outcome 'confirmed'")
     return {"sha256": digest, "word": word}
+
+
+def _taken(folder: Path, key: str) -> ValueError:
+    return ValueError(
+        f"task_id {key!r} is already in {folder}. Use each task_id once per "
+        "folder, and a new folder for each version of the agent"
+    )
+
+
+def _check_folder(folder: Path, key: str) -> None:
+    """Refuse a folder in which the comparison would miss or mix up this file."""
+    entries = sorted(folder.iterdir()) if folder.is_dir() else []
+    for entry in entries:
+        if entry.name in RUN_RECEIPT_NAMES:
+            raise ValueError(
+                f"{folder} holds a {entry.name}, so no other file in it would be "
+                "compared. Write to a folder of its own"
+            )
+    for entry in entries:
+        if entry.suffix.lower() != ".json":
+            continue
+        try:
+            document = loads_strict(read_bytes(entry))
+            other = parse_receipt(document, fallback_id=entry.stem, source=entry.name)
+        except (OSError, ValueError, RecursionError):
+            # Another process may still be writing it. If it stays unreadable,
+            # the comparison stops with an error that names it.
+            continue
+        if other.item_id == key:
+            raise _taken(folder, key)
 
 
 def write_comparison(
@@ -131,20 +162,23 @@ def write_comparison(
         the wrap receipt names.
     ``readback``
         What your own reader saw when it opened the saved record again, as a
-        mapping or a list, or a function that returns one. Read the app the way
+        mapping or a list, or a function that returns one. It is compared as well
+        as any saved values in the receipt, not instead of them. Read the app the way
         a person would, after the save. Without it, a wrap receipt can only be
         compared by outcome and by how it was checked.
     ``claim``
         What the agent said about the run.
     ``save_count``
         How many times the record was saved, if your app or harness counted it.
-        It is never worked out from the number of calls.
+        It is never worked out from the number of calls. It must agree with the
+        count in the receipt, if there is one.
 
     With only a ``readback``, no check graded the run. It is compared with a
     baseline run of the same kind and is never accepted on its own.
 
-    Raises ``ValueError`` if ``task_id`` is already in the folder, or if the
-    receipt was altered.
+    Raises ``ValueError`` if ``task_id`` is already in the folder under any file
+    name, if the folder holds a ``receipt.json``, which would keep this file from
+    being compared, or if the receipt was altered.
     """
     if isinstance(task_id, bool) or not isinstance(task_id, (str, int)):
         raise TypeError("task_id must be text or a whole number")
@@ -214,6 +248,7 @@ def write_comparison(
     parse_receipt(body, fallback_id=key, source="receipt")
 
     folder = Path(output_dir)
+    _check_folder(folder, key)
     folder.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:40] or "run"
     name = f"{slug}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}.json"
@@ -224,8 +259,5 @@ def write_comparison(
         with path.open("x", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
     except FileExistsError:
-        raise ValueError(
-            f"task_id {key!r} is already in {folder}. Use each task_id once per "
-            "folder, and a new folder for each version of the agent"
-        ) from None
+        raise _taken(folder, key) from None
     return path

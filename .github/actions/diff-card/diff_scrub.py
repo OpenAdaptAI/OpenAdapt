@@ -159,6 +159,25 @@ def scrub_text(raw: Any, *, keep_long_words: bool = False) -> tuple[str, bool]:
     return text, text != before
 
 
+# A reason often quotes the value that was wrong, or the record it belongs to.
+_REASON_VALUES = (
+    re.compile(r"(?<!\w)(['\"`])(?!\s).*?\1(?!\w)"),
+    re.compile("[\u2018\u201c].*?[\u2019\u201d](?!\\w)"),
+    _ascii(r"\b[A-Za-z]+[-#:]?\d[\w-]*|\b\d+-\w[\w-]*"),
+)
+
+
+def scrub_reason(raw: Any, *, keep_long_words: bool = False) -> tuple[str, bool]:
+    """``scrub_text``, and quoted values and IDs such as AB-104 are cut out too."""
+    text = clean_text(raw)
+    before = text
+    # Links and paths first, while they are still in one piece.
+    text, _ = scrub_text(text, keep_long_words=keep_long_words)
+    for pattern in _REASON_VALUES:
+        text = pattern.sub(REDACTED, text)
+    return text, text != before
+
+
 def _utf16_length(text: str) -> int:
     return len(text) + sum(1 for ch in text if ord(ch) > 0xFFFF)
 

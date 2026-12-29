@@ -7,6 +7,7 @@ The signed run records are the shared vectors. None of them is typed in here.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -453,6 +454,312 @@ def test_signed_run_records(tmp_path: Path, diff: Any) -> None:
     assert stopped.code == 1 and "VERIFIED -> STOPPED" in stopped.output
 
 
+# --- What a comparison must never hide ----------------------------------------
+
+
+def _blocked(supplied: str = "PT-999", **options: Any) -> Any:
+    """The receipt of a real call that the operator's pin stopped."""
+    ran: list[str] = []
+    safe = openadapt.wrap(
+        lambda patient_id, note: ran.append(patient_id),
+        pinned={"patient_id": "PT-104"},
+        check=lambda out, *a, **k: True,
+        **options,
+    )
+    with pytest.raises(openadapt.WrapBlockedError):
+        safe(patient_id=supplied, note="A")
+    assert not ran and safe.last_receipt.outcome == "blocked"
+    return safe.last_receipt
+
+
+@pytest.mark.parametrize("added", [False, True], ids=["receipt", "comparison"])
+def test_a_blocked_call_never_shows_the_values_that_differed(
+    tmp_path: Path, diff: Any, added: bool
+) -> None:
+    blocked = _blocked()
+    # The receipt itself does hold both, so this is worth testing.
+    assert "PT-104" in blocked.reason and "PT-999" in blocked.reason
+    if added:
+        for side, receipt in (("b", _wrapped()), ("c", blocked)):
+            write_comparison(tmp_path / side, task_id="note", receipt=receipt)
+    else:
+        _saved(tmp_path / "b", _wrapped())
+        _saved(tmp_path / "c", blocked)
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 1 and "CONFIRMED -> BLOCKED" in run.output
+    (card,) = run.cards
+    for text in (run.output, run.report, json.dumps(card)):
+        assert "104" not in text and "999" not in text
+    why = "Reason: a value did not match the one the operator pinned"
+    assert why in run.report and why in card["record"]
+    assert card["scrubbed"] is True
+    # Read on its own, the blocked run says as little.
+    alone = diff("--candidate", tmp_path / "c")
+    assert "104" not in alone.text and "999" not in alone.text
+
+
+@pytest.mark.parametrize("word", ["refuted", "uncertain", "blocked", "unchecked"])
+def test_no_wrap_reason_is_quoted(word: str) -> None:
+    # An exception message or a request key can hold a value as well.
+    reason = "action raised KeyError: Ann Lee 104"
+    receipt = {**_wrapped().to_dict(), "outcome": word, "reason": reason}
+    run = diff_read.parse_receipt(receipt, fallback_id="t", source="t.json")
+    shown = diff_read.show_reason(run)
+    assert shown and "Ann" not in shown and "104" not in shown
+    assert "redacted" not in shown and run.reason_hidden
+
+
+def test_values_are_cut_out_of_any_other_reason(tmp_path: Path, diff: Any) -> None:
+    for side, extra in (
+        ("b", {"outcome": "VERIFIED"}),
+        (
+            "c",
+            {
+                "outcome": "STOPPED",
+                "reason": "patient PT-104 didn't match 'Ann O'Neil' or \"Bo\"",
+            },
+        ),
+    ):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "r.json").write_text(json.dumps({"task_id": "t", **extra}))
+    run = diff(tmp_path / "b", tmp_path / "c")
+    (card,) = run.cards
+    for text in (run.report, card["record"]):
+        assert "didn't match" in text
+        assert not re.search(r"104|Ann|Neil|Bo\b", text)
+    assert card["scrubbed"] is True
+
+
+def _compared(folder: Path, receipt: dict[str, Any], **options: Any) -> Path:
+    write_comparison(
+        folder, task_id="t", receipt={"outcome": "VERIFIED", **receipt}, **options
+    )
+    return folder
+
+
+def test_a_readback_never_hides_what_the_producer_recorded(
+    tmp_path: Path, diff: Any
+) -> None:
+    room = {"readback": {"room": "4"}}
+    before = _compared(tmp_path / "b", {"persisted_state": {"total": 5}}, **room)
+    after = _compared(tmp_path / "c", {"persisted_state": {"total": 6}}, **room)
+    run = diff(before, after)
+    assert run.code == 1 and "total: 5 -> 6" in run.output
+    assert "All clear" not in run.report
+    same = diff(before, before)
+    assert same.code == 0 and "All clear" in same.report
+    # The same field name in both places is two values, not one.
+    first = _compared(
+        tmp_path / "d", {"persisted_state": {"total": 5}}, readback={"total": 5}
+    )
+    second = _compared(
+        tmp_path / "e", {"persisted_state": {"total": 5}}, readback={"total": 7}
+    )
+    run = diff(first, second)
+    assert run.code == 1 and "caller readback total: 5 -> 7" in run.output
+    # Losing either one fails too.
+    bare = _compared(tmp_path / "f", {"persisted_state": {"total": 5}})
+    lost = diff(first, bare)
+    assert lost.code == 1 and "no longer recorded" in lost.output
+    assert diff(before, _compared(tmp_path / "g", {}, **room)).code == 1
+
+
+def test_a_private_field_is_hidden_in_both_places(tmp_path: Path, diff: Any) -> None:
+    for side, name in (("b", "Ann"), ("c", "Bea")):
+        _compared(
+            tmp_path / side,
+            {"persisted_state": {"patient_name": name}},
+            readback={"patient_name": name},
+        )
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 1
+    assert not re.search("Ann|Bea", run.text + json.dumps(run.cards))
+
+
+def test_a_save_count_that_contradicts_the_receipt_is_refused(
+    tmp_path: Path, diff: Any
+) -> None:
+    before = _compared(tmp_path / "b", {"save_count": 1}, save_count=1)
+    with pytest.raises(ValueError, match="save_count"):
+        _compared(tmp_path / "c", {"save_count": 2}, save_count=1)
+    assert not (tmp_path / "c").exists()
+    # A file that write_comparison didn't write is refused as well.
+    (path,) = before.glob("*.json")
+    body = json.loads(path.read_text("utf-8"))
+    body["receipt"]["save_count"] = 2
+    (tmp_path / "c").mkdir()
+    (tmp_path / "c" / "t.json").write_text(json.dumps(body))
+    assert diff(before, tmp_path / "c").code == 2
+    # With no count from the caller, the producer's own count is compared.
+    after = _compared(tmp_path / "d", {"save_count": 2})
+    run = diff(before, after)
+    assert run.code == 1 and "Duplicate save" in run.output
+
+
+def _confirmed(name: str, outcome: str = "VERIFIED", **change: Any) -> dict[str, Any]:
+    """A shared vector, with its outcome or its confirmation changed if asked."""
+    raw = (VECTORS / f"confirmation-{name}.json").read_text("utf-8")
+    document = json.loads(raw)["document"]
+    if outcome == "VERIFIED" and not change:
+        return document
+    statement = json.loads(base64.b64decode(document["payload"]))
+    predicate = statement["predicate"]
+    predicate["outcome"] = outcome
+    predicate["confirmations"][0].update(change)
+    if change.get("state", "") is None:
+        del predicate["confirmations"]
+    payload = base64.b64encode(json.dumps(statement).encode()).decode()
+    return {**document, "payload": payload}
+
+
+GOOD, WRONG = "recorded-as-intended", "recorded-differently"
+
+
+@pytest.mark.parametrize("readback", [None, {"room": "4"}], ids=["alone", "readback"])
+@pytest.mark.parametrize(
+    ("before", "after", "code"),
+    [
+        (_confirmed(GOOD), _confirmed(GOOD), 0),
+        (_confirmed(GOOD), _confirmed(WRONG), 1),
+        (_confirmed(GOOD), _confirmed("sent"), 1),
+        (_confirmed(GOOD), _confirmed("acknowledged"), 1),
+        (_confirmed("acknowledged"), _confirmed("sent"), 1),
+        (_confirmed(GOOD), _confirmed(GOOD, state=None), 1),
+        (_confirmed(WRONG), _confirmed(WRONG, differing_count=2), 1),
+        # A recovery doesn't excuse a weaker confirmation, or a wrong record.
+        (_confirmed(GOOD, "STOPPED"), _confirmed(WRONG), 1),
+        (_confirmed(GOOD, "STOPPED"), _confirmed("sent"), 1),
+        (_confirmed(GOOD, "STOPPED"), _confirmed(GOOD, state=None), 1),
+        (_confirmed(GOOD, "STOPPED", state=None), _confirmed(WRONG), 1),
+        # It may well come with a better one.
+        (_confirmed("sent", "STOPPED"), _confirmed(GOOD), 0),
+        (_confirmed(GOOD, "STOPPED", state=None), _confirmed(GOOD), 0),
+        # A run that stays stopped is compared too.
+        (_confirmed(GOOD, "STOPPED"), _confirmed(WRONG, "STOPPED"), 1),
+    ],
+)
+def test_a_worse_confirmation_always_fails(
+    tmp_path: Path,
+    diff: Any,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    code: int,
+    readback: Any,
+) -> None:
+    for side, receipt in (("b", before), ("c", after)):
+        write_comparison(
+            tmp_path / side, task_id="t", receipt=receipt, readback=readback
+        )
+    run = diff(tmp_path / "b", tmp_path / "c", "--allow-empty-baseline")
+    assert run.code == code, run.text
+    if code:
+        assert "All clear" not in run.report
+        assert "confirmation 1 (step 4)" in run.output
+
+
+def test_the_shared_confirmation_vectors_as_plain_files(
+    tmp_path: Path, diff: Any
+) -> None:
+    for name in (GOOD, WRONG, "sent"):
+        (tmp_path / f"{name}.json").write_text(json.dumps(_confirmed(name)))
+    run = diff(tmp_path / f"{GOOD}.json", tmp_path / f"{WRONG}.json")
+    assert run.code == 1
+    assert "state: recorded_as_intended -> recorded_differently" in run.output
+    assert "differing fields: 0 -> 1" in run.output
+    run = diff(tmp_path / f"{GOOD}.json", tmp_path / "sent.json")
+    assert run.code == 1 and "strength: read_back -> none" in run.output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "probably"},
+        {"differing_count": 1},
+        {"differing_count": True},
+        {"strength": "none"},
+    ],
+)
+def test_a_confirmation_that_makes_no_sense_is_an_error(change: Any) -> None:
+    with pytest.raises(ValueError, match="confirmation"):
+        diff_read.parse_receipt(_confirmed(GOOD, **change), fallback_id="t", source="t")
+
+
+@pytest.mark.parametrize("make", [lambda: _wrapped(ok=False), _blocked])
+def test_a_producers_no_is_never_an_accepted_outcome(
+    tmp_path: Path, diff: Any, make: Callable[[], Any]
+) -> None:
+    receipt = make()
+    named = f"--accepted-outcomes=VERIFIED,{receipt.outcome.upper()}"
+    base, bad = _saved(tmp_path / "b", _wrapped()), _saved(tmp_path / "c", receipt)
+    assert diff("--candidate", bad, named).code == 1
+    assert diff(base, bad, named).code == 1
+    # Nor is it a baseline to compare with.
+    assert diff(bad, bad, named).code == 2
+
+
+def test_a_refused_filing_is_never_an_accepted_outcome(
+    filings: Path, diff: Any
+) -> None:
+    named = "--accepted-outcomes=BLOCKED_POLICY"
+    assert diff("--candidate", filings / "policy", named).code == 1
+
+
+def test_an_operator_pin_and_a_callers_value_are_not_the_same_pass(
+    tmp_path: Path, diff: Any
+) -> None:
+    pinned = _wrapped()
+    safe = openadapt.wrap(
+        lambda patient_id, note: {"saved": True},
+        identity_keys=["patient_id"],
+        check=lambda out, *a, **k: True,
+    )
+    safe(patient_id="PT-104", note="A")
+    given = safe.last_receipt
+    assert dict(pinned.identity) == dict(given.identity)
+    assert given.outcome == pinned.outcome and given.checked_how == pinned.checked_how
+    run = diff(_saved(tmp_path / "b", pinned), _saved(tmp_path / "c", given))
+    assert run.code == 1
+    assert "identity value 1 set by: operator -> caller" in run.output
+    assert "PT-104" not in run.text
+
+
+def test_write_comparison_refuses_a_folder_that_would_not_be_read(
+    tmp_path: Path, diff: Any
+) -> None:
+    good, bad = _wrapped(), _wrapped(ok=False)
+    for name in ("receipt.json", "receipt.card.json"):
+        folder = tmp_path / name.replace(".", "-")
+        folder.mkdir()
+        good.save(folder / name)
+        with pytest.raises(ValueError, match=re.escape(name)):
+            write_comparison(folder, task_id="t", receipt=bad)
+        assert [p.name for p in folder.iterdir()] == [name]
+    # The other way round, the receipt arrives second. The comparison says so.
+    for side, receipt in (("b", good), ("c", bad)):
+        write_comparison(tmp_path / side, task_id="t", receipt=receipt)
+        good.save(tmp_path / side / "receipt.json")
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 2 and "would not be read" in run.output
+
+
+def test_a_task_id_is_found_under_any_file_name(tmp_path: Path) -> None:
+    receipt = _wrapped()
+    first = write_comparison(tmp_path, task_id="note-1", receipt=receipt)
+    renamed = first.rename(tmp_path / "old.json")
+    with pytest.raises(ValueError, match="already in"):
+        write_comparison(tmp_path, task_id="note-1", receipt=receipt)
+    # A receipt with no ID of its own goes by its file name.
+    (tmp_path / "plain.json").write_text('{"outcome": "VERIFIED"}')
+    with pytest.raises(ValueError, match="already in"):
+        write_comparison(tmp_path, task_id="plain", receipt=receipt)
+    assert {p.name for p in tmp_path.iterdir()} == {renamed.name, "plain.json"}
+    # A file that can't be read is the comparison's error to report.
+    (tmp_path / "broken.json").write_text("{")
+    write_comparison(tmp_path, task_id="note-2", receipt=receipt)
+    with pytest.raises(dc.DiffCardError, match="broken.json"):
+        dc.load_receipts(str(tmp_path), "candidate")
+
+
 # --- The demo -----------------------------------------------------------------
 
 
@@ -571,7 +878,11 @@ def test_init_ci_writes_a_working_workflow(
     assert workflow["permissions"] == {"contents": "read"}
     steps = workflow["jobs"]["diff"]["steps"]
     compare, keep = steps[-2:]
-    assert compare["uses"] == "OpenAdaptAI/OpenAdapt/.github/actions/diff-card@main"
+    uses = "OpenAdaptAI/OpenAdapt/.github/actions/diff-card@"
+    assert compare["uses"] == f"{uses}main"
+    # Next to the line it is about, how to stop that from changing underneath.
+    note = path.read_text("utf-8").split(f"uses: {uses}")[0].splitlines()[-5:]
+    assert "commit SHA" in " ".join(n for n in note if n.lstrip().startswith("#"))
     action = yaml.safe_load(
         (ROOT / ".github" / "actions" / "diff-card" / "action.yml").read_text("utf-8")
     )

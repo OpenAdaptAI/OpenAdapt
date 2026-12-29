@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import enum
+import itertools
 import json
 import re
 from collections.abc import Iterator, Mapping
@@ -23,6 +25,7 @@ if __package__:
         REDACTED,
         clean_text,
         clip,
+        scrub_reason,
         scrub_text,
     )
 else:  # The GitHub Action runs these files with no package around them.
@@ -32,6 +35,7 @@ else:  # The GitHub Action runs these files with no package around them.
         REDACTED,
         clean_text,
         clip,
+        scrub_reason,
         scrub_text,
     )
 
@@ -42,14 +46,43 @@ TRANSFER_SCHEMA = "openadapt.cross-app-transfer/v1"
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 PREDICATE_TYPE = "https://openadapt.ai/record/run/v1"
 
-DEFAULT_ACCEPTED = "VERIFIED"
-# Outcomes OpenAdapt's own tools use for a run that must not count as a pass.
-# Anything that is in neither set is an error, never a silent stop.
-KNOWN_STOPS = frozenset(
-    "STOPPED FAILED FAIL UNKNOWN HALTED HALT BLOCKED REFUSED REFUTED UNCERTAIN"
-    " UNCHECKED ERROR DUPLICATE UNCONFIRMED_WRITE COMPLETED_UNVERIFIED"
-    " RECONCILIATION_REQUIRED BLOCKED_PRECOMMIT HALTED_BEFORE_EFFECT"
-    " REJECTED_POLICY ROLLED_BACK ROLLED_BACK_VERIFIED".split()
+
+class RunOutcome(enum.Enum):
+    """The outcome words OpenAdapt's own tools write in a run receipt.
+
+    Only the first is a pass unless the settings say otherwise, so a word added
+    here is a stop. A word that is not here is an error, never a silent stop.
+    """
+
+    VERIFIED = enum.auto()
+    STOPPED = enum.auto()
+    FAILED = enum.auto()
+    FAIL = enum.auto()
+    UNKNOWN = enum.auto()
+    HALTED = enum.auto()
+    HALT = enum.auto()
+    BLOCKED = enum.auto()
+    REFUSED = enum.auto()
+    REFUTED = enum.auto()
+    UNCERTAIN = enum.auto()
+    UNCHECKED = enum.auto()
+    ERROR = enum.auto()
+    DUPLICATE = enum.auto()
+    UNCONFIRMED_WRITE = enum.auto()
+    COMPLETED_UNVERIFIED = enum.auto()
+    RECONCILIATION_REQUIRED = enum.auto()
+    BLOCKED_PRECOMMIT = enum.auto()
+    HALTED_BEFORE_EFFECT = enum.auto()
+    REJECTED_POLICY = enum.auto()
+    ROLLED_BACK = enum.auto()
+    ROLLED_BACK_VERIFIED = enum.auto()
+
+
+DEFAULT_ACCEPTED = RunOutcome.VERIFIED.name
+KNOWN_STOPS = frozenset(o.name for o in RunOutcome) - {DEFAULT_ACCEPTED}
+# The stops that say the result was wrong, not only that there is none.
+FAILED_OUTCOMES = frozenset(
+    o.name for o in (RunOutcome.FAILED, RunOutcome.FAIL, RunOutcome.REFUTED)
 )
 # A run whose record was reopened by the caller's reader, with no other check.
 READ_BACK = "READ_BACK"
@@ -91,20 +124,25 @@ class Receipt:
     claim: str = ""
     grade: str = ""
     reason: str = ""
+    # True when ``reason`` is our own wording, because the producer's was left out.
+    reason_hidden: bool = False
     # None means the receipt recorded no saved values, which is not the same as {}.
     state: Mapping[FieldPath, Any] | None = None
     # The parts of ``state`` that must not be shown, whatever their own names are.
     private: PrivatePaths = NOTHING_PRIVATE
     # How each write was checked. This is not what was saved.
     checks: Mapping[FieldPath, Any] | None = None
+    # What another party's system said about each handoff, in a signed run record.
+    confirmations: tuple[Mapping[str, Any], ...] = ()
     saves: int | None = None
     # For a format with its own outcome words: does this one count as a pass?
     # None leaves it to the accepted outcomes.
     passed: bool | None = None
     # No check graded this run. Its record can only be compared with another's.
     ungraded: bool = False
-    # The saved values came from the caller's own reader.
-    caller_values: bool = False
+    # What the caller's own reader saw. It is kept apart from ``state``, so that it
+    # never stands in for what the producer recorded.
+    caller_state: Mapping[FieldPath, Any] | None = None
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -248,6 +286,72 @@ def _read_run_lines(predicate: Mapping[str, Any]) -> dict[FieldPath, Any] | None
     return state
 
 
+# What a confirmation in a signed run record can say, worst first, and the
+# strength that goes with it. ``openadapt_types.receipt`` has the same rules.
+_CONFIRMATIONS = {
+    "recorded_differently": "read_back",
+    "sent": "none",
+    "acknowledged": "acknowledgment",
+    "recorded_as_intended": "read_back",
+}
+_CONFIRMATION_ORDER = tuple(_CONFIRMATIONS)
+
+
+def _read_confirmations(predicate: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    found = predicate.get("confirmations")
+    if found is None:
+        return ()
+    if not isinstance(found, list):
+        raise ValueError("the confirmations in the run record are not a list")
+    for one in found:
+        if not isinstance(one, dict):
+            raise ValueError("a confirmation in the run record is not an object")
+        state, count = one.get("state"), one.get("differing_count")
+        if not isinstance(state, str) or state not in _CONFIRMATIONS:
+            raise ValueError(f"unknown confirmation state {show_name(str(state))}")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("a confirmation has no whole number as differing_count")
+        differs = state == _CONFIRMATION_ORDER[0]
+        if differs != (count > 0) or one.get("strength") != _CONFIRMATIONS[state]:
+            raise ValueError(f"a {state} confirmation contradicts itself")
+    return tuple(found)
+
+
+def confirmation_fields(run: Receipt) -> dict[FieldPath, Any]:
+    """Each part of each confirmation, to compare with the other run's."""
+    fields: dict[FieldPath, Any] = {}
+    for number, one in enumerate(run.confirmations, start=1):
+        step = one.get("for_step")
+        where = "no step" if step is None else f"step {step}"
+        for name, key in (
+            ("state", "state"),
+            ("differing fields", "differing_count"),
+            ("strength", "strength"),
+            ("read method", "read_method"),
+            ("system", "system_kind"),
+        ):
+            path = (("field", f"confirmation {number} ({where})"), ("key", name))
+            fields[path] = one.get(key)
+    return fields
+
+
+def confirmation_got_worse(before: Receipt, after: Receipt) -> bool:
+    """A confirmation is gone or weaker, or now says the record differs.
+
+    A run that recovers may gain a confirmation or a better one. It may not lose
+    one, and it did not recover if the other party recorded something else.
+    """
+
+    def rank(one: Mapping[str, Any] | None) -> float:
+        # A missing one is better than a wrong record and worse than all others.
+        return 0.5 if one is None else _CONFIRMATION_ORDER.index(one["state"])
+
+    pairs = itertools.zip_longest(before.confirmations, after.confirmations)
+    return any(
+        rank(new) < rank(old) or (rank(new) == 0 and new != old) for old, new in pairs
+    )
+
+
 def _first_text(data: Mapping[str, Any], *keys: str) -> str:
     for key in keys:
         value = data.get(key)
@@ -293,19 +397,22 @@ def _read_claim(data: Mapping[str, Any]) -> str:
     return ""
 
 
+_GRADES = {
+    "pass": "pass",
+    "passed": "pass",
+    "fail": "fail",
+    "failed": "fail",
+    "none": "none",
+}
+
+
 def _read_grade(data: Mapping[str, Any]) -> str:
     for key in ("grade", "auto_grade", "official_verdict", "pass"):
         value = data.get(key)
         if isinstance(value, bool):
             return "pass" if value else "fail"
-        if isinstance(value, str):
-            word = value.strip().lower()
-            if word in ("pass", "passed"):
-                return "pass"
-            if word in ("fail", "failed"):
-                return "fail"
-            if word == "none":
-                return "none"
+        if isinstance(value, str) and value.strip().lower() in _GRADES:
+            return _GRADES[value.strip().lower()]
     return ""
 
 
@@ -333,23 +440,56 @@ def _open_envelope(envelope: Mapping[str, Any]) -> Mapping[str, Any]:
     return predicate
 
 
-# ``openadapt.wrap()`` outcomes other than "confirmed". None of them is a pass.
-_WRAP_STOPS = frozenset({"refuted", "uncertain", "blocked", "unchecked", "error"})
+# Every ``openadapt.wrap()`` outcome: whether it can be a pass, and what to say
+# in place of the receipt's own reason. That text is never shown, because it
+# quotes the values that didn't match, request keys and exception messages.
+_WRAP_OUTCOMES = {
+    "confirmed": (True, "the check confirmed the write"),
+    "refuted": (False, "the check after the write did not pass"),
+    "uncertain": (False, "it is not known whether the write went through"),
+    "blocked": (False, "the call was blocked"),
+    "unchecked": (False, "no check looked at the result"),
+    "error": (False, "the call ended in an error"),
+}
+# Reasons for a refused call that can be told apart without quoting anything.
+_WRAP_REFUSALS = (
+    (
+        re.compile(r"pinned key .* mismatch: ", re.S),
+        "a value did not match the one the operator pinned",
+    ),
+    (
+        re.compile(r"required identity key .* is missing or empty", re.S),
+        "a value that names the record was missing",
+    ),
+)
 
 
 def _read_wrap(data: Mapping[str, Any]) -> dict[str, Any]:
     """A receipt from ``openadapt.wrap()``. It holds no saved values."""
     word = _first_text(data, "outcome")
     how = _first_text(data, "checked_how") or "unchecked"
-    passed = word == "confirmed" and how != "unchecked"
-    if word != "confirmed" and word not in _WRAP_STOPS:
+    if word not in _WRAP_OUTCOMES:
         raise ValueError(f"unknown wrap outcome {show_name(word)}")
+    can_pass, explanation = _WRAP_OUTCOMES[word]
+    passed = can_pass and how != "unchecked"
     label = word.upper()
-    if word == "confirmed" and not passed:
+    if can_pass and not passed:
         label += " (UNCHECKED)"
+    reason = _first_text(data, "reason")
+    for pattern, text in _WRAP_REFUSALS:
+        if pattern.match(reason):
+            explanation = text
     private: set[FieldPath] = set()
-    # A pass for another record, or by a weaker check, is not the same pass.
-    seen = {"checked how": how, "identity": data.get("identity") or {}}
+    # A pass for another record, by a weaker check, or for a record that the
+    # caller named and not the operator, is not the same pass.
+    identity = data.get("identity") or {}
+    declared = data.get("declared_by") or {}
+    if not isinstance(identity, dict) or not isinstance(declared, dict):
+        raise ValueError("identity and declared_by must be objects")
+    seen: dict[str, Any] = {"checked how": how, "identity": identity}
+    # Numbered, because a value under a name such as patient_id is never shown.
+    for number, name in enumerate(sorted({*identity, *declared}), start=1):
+        seen[f"identity value {number} set by"] = declared.get(name, "not recorded")
     checks = dict(_flatten(seen, private)) if passed else None
     return {
         "outcome": label,
@@ -357,6 +497,8 @@ def _read_wrap(data: Mapping[str, Any]) -> dict[str, Any]:
         "checks": checks,
         "private": frozenset(private),
         "title": _first_text(data, "action"),
+        "reason": explanation if reason else "",
+        "reason_hidden": bool(reason),
     }
 
 
@@ -412,6 +554,8 @@ def _read_comparison(
     """A file from ``openadapt.diff_receipt.write_comparison``.
 
     It holds the producer's receipt unchanged, and what the caller added to it.
+    What the caller saw is compared as well as what the producer recorded, never
+    instead of it. Two save counts that disagree are an error.
     """
     own_id = _read_id({"task_id": document.get("task_id")})
     if not own_id:
@@ -436,16 +580,19 @@ def _read_comparison(
     else:
         raise ValueError("a comparison needs a receipt or a reopened_record")
     saves = _read_saves(document)
+    if saves is not None and run.saves is not None and saves != run.saves:
+        raise ValueError(
+            f"save_count is {saves}, but the receipt it holds says {run.saves}"
+        )
     return replace(
         run,
         item_id=own_id,
         has_own_id=True,
         app=_first_text(document, "app") or run.app,
         claim=_read_claim(document) or run.claim,
-        state=run.state if state is None else state,
         private=run.private | private,
         saves=run.saves if saves is None else saves,
-        caller_values=state is not None,
+        caller_state=state,
     )
 
 
@@ -491,6 +638,7 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
         state=state,
         private=frozenset(private),
         checks=_read_run_lines(data) if signed else None,
+        confirmations=_read_confirmations(data) if signed else (),
         saves=_read_saves(data),
     )
     if not signed and data.get("schema") == WRAP_SCHEMA:
@@ -596,7 +744,7 @@ def show_outcome(run: Receipt) -> str:
 def show_reason(run: Receipt) -> str:
     """The reason, with a code such as ``save_button_missing`` put into words."""
     # Scrub first: splitting an address or a path into words would hide it.
-    text, _ = scrub_text(run.reason, keep_long_words=is_slug(run.reason))
+    text, _ = scrub_reason(run.reason, keep_long_words=is_slug(run.reason))
     if re.fullmatch(r"\w+", text):
         text, _ = scrub_text(in_words(text))
     return clip(text, 200)
@@ -671,3 +819,17 @@ def describe_state(state: Mapping[FieldPath, Any], private: PrivatePaths) -> str
         f"{show_field(p, private)}: {show_value(p, v, private=private)}"
         for p, v in state.items()
     )
+
+
+_CALLER_STEP: PathStep = ("source", "caller readback")
+
+
+def caller_path(path: FieldPath) -> FieldPath:
+    """Tells the caller's value from the producer's when a run has both."""
+    return (_CALLER_STEP, *path)
+
+
+def saved_values(run: Receipt) -> dict[FieldPath, Any]:
+    """All the saved values of one run, the caller's as well as the producer's."""
+    own, seen = dict(run.state or {}), dict(run.caller_state or {})
+    return own | {caller_path(p): v for p, v in seen.items()} if own else seen
