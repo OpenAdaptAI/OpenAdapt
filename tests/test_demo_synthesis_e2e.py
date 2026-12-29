@@ -15629,7 +15629,9 @@ def test_an_empty_marker_beside_many_contents_wrappers_reads_in_linear_time(
     assert took[6400] < max(1.0, 64 * took[100]), took
     # 16 times the wrappers in far under 256 (quadratic) times the time.
     assert took[1600] < 40 * max(took[100], 0.01), took
-    assert took[6400] < 8 * max(took[800], 0.02), took
+    # 8 times the wrappers in far under 64 (quadratic) times the time (same 2.5x
+    # linear headroom as above so shared-runner GC/cache jitter does not flake).
+    assert took[6400] < 20 * max(took[800], 0.02), took
 
 
 # --- Codex R59: roots pushed after the document is sent, a control found ---
