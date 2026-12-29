@@ -6,22 +6,31 @@ on, and then only to the GitHub API. This script reads receipts; it does not
 check their signatures (``.github/actions/verify-seal`` does).
 
 How a pair is sorted, where "accepted" means the outcome is in
-``--accepted-outcomes``:
+``--accepted-outcomes``. ``*`` marks the ones that fail the check:
 
 =============  =============  ==================================================
 Baseline       Candidate      Category
 =============  =============  ==================================================
 accepted       accepted       ``unchanged_verified``, or ``changed_effect`` when
-                              the saved values or the save count differ
-accepted       not accepted   ``new_regression``
-accepted       missing        ``new_regression``
-not accepted   accepted       ``new_pass`` (``changed_effect`` on a double save)
+                              the saved values or the save count differ (``*``
+                              unless it only saved fewer times, or recorded
+                              values for the first time)
+accepted       not accepted   ``new_regression`` ``*``
+accepted       missing        ``new_regression`` ``*``
+not accepted   accepted       ``new_pass``, or ``changed_effect`` ``*`` when a
+                              recorded value or save count changed or was lost,
+                              or on a duplicate save
 not accepted   not accepted   ``still_stopped``, or ``changed_effect`` when the
-                              saved values differ or it saved more often
+                              saved values or the save count differ (``*`` as in
+                              the first row)
 not accepted   missing        ``still_stopped``
-missing        accepted       ``new_pass``
-missing        not accepted   ``new_regression``
+missing        accepted       ``new_pass``, or ``changed_effect`` ``*`` on a
+                              duplicate save
+missing        not accepted   ``new_regression`` ``*``
 =============  =============  ==================================================
+
+With no baseline at all, an accepted run that saved more than once is
+``changed_effect`` and a run that isn't accepted is ``new_regression``. Both fail.
 """
 
 from __future__ import annotations
@@ -300,6 +309,8 @@ class Receipt:
 class Loaded:
     receipts: dict[str, Receipt]
     not_read: int = 0
+    # True when the input was one file, not a folder.
+    single_file: bool = False
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -634,7 +645,7 @@ def load_receipts(
                 f"have the same ID {_show(receipt.item_id)}"
             )
         receipts[receipt.item_id] = receipt
-    return Loaded(receipts, not_read)
+    return Loaded(receipts, not_read, single_file=not root.is_dir())
 
 
 # --------------------------------------------------------------------------
@@ -651,11 +662,24 @@ ABSENT = _Absent()
 
 
 def same_value(left: Any, right: Any) -> bool:
-    """Exact match. ``1`` and ``"1"`` differ, ``1`` and ``true`` differ, 1 == 1.0."""
+    """Exact JSON match, applied at every depth.
+
+    ``1`` and ``"1"`` differ, and so do ``1`` and ``true``. Numbers compare by
+    value, so ``1`` equals ``1.0`` and ``0.0`` equals ``-0.0``. NaN equals NaN,
+    so that a record always matches itself.
+    """
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            same_value(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            same_value(a, b) for a, b in zip(left, right, strict=True)
+        )
     if isinstance(left, bool) or isinstance(right, bool):
         return left is right
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return left == right
+        return left == right or (left != left and right != right)
     return type(left) is type(right) and left == right
 
 
@@ -682,8 +706,10 @@ class Item:
 def diff_state(
     before: Mapping[FieldPath, Any] | None, after: Mapping[FieldPath, Any] | None
 ) -> list[FieldChange]:
-    if before is None or after is None:
+    """Every field that differs. A record that is gone has lost all its fields."""
+    if before is None:
         return []
+    after = after or {}
     changes = []
     for path in [*before, *(p for p in after if p not in before)]:
         left, right = before.get(path, ABSENT), after.get(path, ABSENT)
@@ -692,15 +718,37 @@ def diff_state(
     return changes
 
 
-def is_duplicate_save(baseline: Receipt | None, candidate: Receipt) -> bool:
-    """The candidate saved more than once, and more often than the baseline.
+def is_duplicate_save(
+    baseline: Receipt | None, candidate: Receipt, accepted: frozenset[str]
+) -> bool:
+    """The candidate saved more than once, and more often than the baseline allows.
 
-    A baseline that saved nothing, or didn't record a count, is taken as one
-    save: a stopped run that now saves once is a recovery, not a duplicate.
+    With no baseline run, or no count in it, one save is allowed. A baseline that
+    wasn't accepted doesn't excuse an accepted run that saved twice.
     """
-    if candidate.saves is None:
-        return False
-    return candidate.saves > max((baseline.saves if baseline else None) or 1, 1)
+    allowed = 1
+    if baseline is not None and (
+        baseline.outcome in accepted or candidate.outcome not in accepted
+    ):
+        allowed = max(baseline.saves or 1, 1)
+    return candidate.saves is not None and candidate.saves > allowed
+
+
+def _times(count: int) -> str:
+    return "once" if count == 1 else f"{count} times"
+
+
+def classify_alone(
+    candidate: Receipt, accepted: frozenset[str], *, item_id: str, number: int
+) -> Item:
+    """Sort a run that has nothing to be compared with."""
+    ok = candidate.outcome in accepted
+    duplicate = is_duplicate_save(None, candidate, accepted)
+    category = REGRESSION if not ok else CHANGED if duplicate else UNCHANGED
+    item = Item(item_id, number, category, None, candidate, fails=not ok or duplicate)
+    if duplicate:
+        item.notes.append(f"Duplicate save: saved {candidate.saves} times")
+    return item
 
 
 def classify(
@@ -712,60 +760,63 @@ def classify(
     number: int,
 ) -> Item:
     """Sort one pair. The table is in the module docstring."""
-    item = Item(item_id, number, UNCHANGED, baseline, candidate)
     was_ok = baseline is not None and baseline.outcome in accepted
     if candidate is None:
-        item.category = REGRESSION if was_ok else STILL_STOPPED
-        item.fails = was_ok
+        category = REGRESSION if was_ok else STILL_STOPPED
+        item = Item(item_id, number, category, baseline, None, fails=was_ok)
         item.notes.append("No candidate run")
         return item
-    now_ok = candidate.outcome in accepted
     if baseline is None:
-        item.category = NEW_PASS if now_ok else REGRESSION
-        item.fails = not now_ok
-        item.notes.append("Not in the baseline")
-        if candidate.saves is not None and candidate.saves > 1:
-            item.notes.append(f"Saved {candidate.saves} times")
+        item = classify_alone(candidate, accepted, item_id=item_id, number=number)
+        if item.category == UNCHANGED:
+            item.category = NEW_PASS
+        item.notes.insert(0, "Not in the baseline")
         return item
 
+    # What was saved is compared the same way whatever the two outcomes are.
+    now_ok = candidate.outcome in accepted
+    recovered = now_ok and not was_ok
+    item = Item(item_id, number, UNCHANGED, baseline, candidate)
     item.changes = diff_state(baseline.state, candidate.state)
-    duplicate = is_duplicate_save(baseline, candidate)
     before, after = baseline.saves, candidate.saves
-    if duplicate:
-        times = "once" if before == 1 else f"{before} times"
-        was = "not recorded" if before is None else times
+    # A run that recovers is expected to save fields that weren't there before.
+    broken = any(not recovered or c.before is not ABSENT for c in item.changes)
+    differs = bool(item.changes)
+
+    if is_duplicate_save(baseline, candidate, accepted):
+        was = "not recorded" if before is None else _times(before)
         item.notes.append(f"Duplicate save: saved {after} times (baseline: {was})")
+        broken = True
+    elif before is None and after is not None:
+        item.notes.append(f"Save count is recorded for the first time: {after}")
+    elif before is not None and after is None:
+        item.notes.append("Save count is no longer recorded")
+        broken = True
+    elif before is not None and after is not None and before != after:
+        item.notes.append(f"Save count went from {before} to {after}")
+        differs = True
+        # Fewer saves with the same record is a fix, unless an accepted run has
+        # none left. A first save is what a recovery is for.
+        broken = broken or (after > before and not recovered)
+        broken = broken or (after == 0 and now_ok)
+
+    if baseline.state is not None and candidate.state is None:
+        item.notes.append("Saved values are no longer recorded")
+        broken = True
+    elif baseline.state is None and candidate.state is not None:
+        item.notes.append("Saved values are recorded for the first time")
+        differs = True
 
     if was_ok and not now_ok:
         item.category, item.fails = REGRESSION, True
-    elif not was_ok and now_ok:
-        item.category = CHANGED if duplicate else NEW_PASS
-        item.fails = duplicate
-    elif not was_ok:
-        more = before is not None and after is not None and after > before
-        if more and not duplicate:
-            item.notes.append(f"Save count went from {before} to {after}")
-        item.fails = duplicate or more or bool(item.changes)
-        item.category = CHANGED if item.fails else STILL_STOPPED
-    else:
-        item.fails = duplicate or bool(item.changes)
-        surfaced = item.fails
-        if before != after and before is not None and not duplicate:
-            surfaced = True
-            if after is None:
-                item.notes.append("Save count is no longer recorded")
-                item.fails = True
-            else:
-                item.notes.append(f"Save count went from {before} to {after}")
-                # Fewer saves with the same record is a fix, unless none is left.
-                item.fails = item.fails or after == 0 or after > before
-        if baseline.state is not None and candidate.state is None:
-            item.notes.append("Saved values are no longer recorded")
-            item.fails = surfaced = True
-        elif baseline.state is None and candidate.state is not None:
-            item.notes.append("Saved values are recorded for the first time")
-            surfaced = True
-        item.category = CHANGED if surfaced else UNCHANGED
+        return item
+    item.fails = broken
+    if broken or (differs and not recovered):
+        item.category = CHANGED
+    elif recovered:
+        item.category = NEW_PASS
+    elif not now_ok:
+        item.category = STILL_STOPPED
     return item
 
 
@@ -800,21 +851,19 @@ def compare(
 ) -> Report:
     after = candidate.receipts
     if baseline is None:
-        items = []
-        for number, key in enumerate(sorted(after), start=1):
-            run = after[key]
-            ok = run.outcome in accepted
-            category = UNCHANGED if ok else REGRESSION
-            items.append(Item(key, number, category, None, run, fails=not ok))
+        items = [
+            classify_alone(after[k], accepted, item_id=k, number=n)
+            for n, k in enumerate(sorted(after), start=1)
+        ]
         return Report(items, True, accepted, candidate.not_read)
 
     before = baseline.receipts
-    if len(before) == len(after) == 1:
-        # baseline.json and candidate.json name no task, so pair them.
+    if baseline.single_file and candidate.single_file:
+        # baseline.json and candidate.json name no task, so pair them. In a
+        # folder the file name does say which run it is, so never do it there.
         (old,), (new,) = before.values(), after.values()
-        if not (old.has_own_id and new.has_own_id):
-            key = new.item_id if new.has_own_id else old.item_id
-            before, after = {key: old}, {key: new}
+        if not old.has_own_id and not new.has_own_id:
+            before, after = {old.item_id: old}, {old.item_id: new}
     items = [
         classify(before.get(k), after.get(k), accepted, item_id=k, number=n)
         for n, k in enumerate(sorted({*before, *after}), start=1)
@@ -1029,8 +1078,12 @@ _MAX_FIELDS = 6
 
 
 def _row(item: Item, single_run: bool) -> str:
-    label = "Not accepted" if single_run else _LABELS[item.category]
-    if item.baseline is None and item.category == NEW_PASS:
+    label = _LABELS[item.category]
+    if single_run:
+        label = "Duplicate save" if item.category == CHANGED else "Not accepted"
+    elif item.baseline is None and item.category == CHANGED:
+        label = "New run, duplicate save"
+    elif item.baseline is None and item.category == NEW_PASS:
         label = "New run, passes"
     elif item.candidate is None:
         label = "Run missing"
@@ -1048,8 +1101,8 @@ def _row(item: Item, single_run: bool) -> str:
     if len(item.changes) > _MAX_FIELDS:
         details.append(f"{len(item.changes) - _MAX_FIELDS} more fields changed")
     run = item.candidate
-    if run is not None and item.category in (REGRESSION, STILL_STOPPED):
-        if run.reason:
+    if run is not None:
+        if run.reason and item.category in (REGRESSION, STILL_STOPPED):
             details.append(f"Reason: {md(show_reason(run))}")
         if single_run and run.state:
             details.append(f"Saved record: {md(clip(describe_state(run.state), 300))}")
@@ -1063,24 +1116,25 @@ def _render(report: Report, title: str, card_count: int, max_rows: int) -> str:
     icon = "✅" if report.status == "pass" else "❌"
     out = [f"### {icon} {md(clip(title, 200)) or 'OpenAdapt'}", ""]
     runs = "run" if total == 1 else "runs"
-    if report.single_run:
-        out.append(
-            f"**{len(surfaced)} of {total} {runs} not accepted.**"
-            if surfaced
-            else f"**All clear.** {total} {runs} read, all accepted."
-        )
-    elif surfaced:
-        need = "needs" if len(surfaced) == 1 else "need"
+    need = "needs" if len(surfaced) == 1 else "need"
+    if surfaced:
+        rest = "with no duplicate save" if report.single_run else "and unchanged"
         out.append(
             f"**{len(surfaced)} of {total} {runs} {need} a look.** "
-            f"{skipped} accepted and unchanged, so you can skip them."
+            f"{skipped} accepted {rest}, so you can skip them."
         )
+    elif report.single_run:
+        out.append(f"**All clear.** {total} {runs} read, all accepted.")
     else:
         out.append(f"**All clear.** {total} {runs} compared, none changed.")
     out.append("")
     if report.single_run:
-        stats = [("Runs read", total), ("Accepted", skipped)]
-        stats.append(("Not accepted", len(surfaced)))
+        stats = [
+            ("Runs read", total),
+            ("Accepted", skipped),
+            ("Not accepted", len(report.of(REGRESSION))),
+            ("Duplicate saves", len(report.of(CHANGED))),
+        ]
     else:
         stats = [("Runs compared", total), ("Accepted and unchanged", skipped)]
         stats += [
@@ -1324,7 +1378,11 @@ def _append(env: Mapping[str, str], variable: str, text: str) -> None:
 
 
 def _write_outputs(env: Mapping[str, str], values: Mapping[str, Any]) -> None:
-    lines = [f"{name}={_one_line(values.get(name, ''))}\n" for name in OUTPUT_NAMES]
+    lines = []
+    for name in OUTPUT_NAMES:
+        # Only line breaks go: a path may hold two spaces in a row.
+        value = re.sub(r"[\r\n]", "", str(values.get(name, "")))
+        lines.append(f"{name}={value}\n")
     _append(env, "GITHUB_OUTPUT", "".join(lines))
 
 

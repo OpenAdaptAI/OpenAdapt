@@ -68,7 +68,7 @@ outputs:
     description: "Runs that were accepted, or are new, and are not accepted now."
     value: ${{ steps.diff.outputs.regression-count }}
   changed-effect-count:
-    description: "Runs whose saved record or number of saves changed."
+    description: "Runs whose saved record or number of saves changed, or that saved more than once."
     value: ${{ steps.diff.outputs.changed-effect-count }}
   new-pass-count:
     description: "Runs that are accepted now and were not before."

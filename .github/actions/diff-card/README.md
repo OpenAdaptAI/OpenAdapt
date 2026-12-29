@@ -5,7 +5,8 @@ Compares two sets of [OpenAdapt](https://github.com/OpenAdaptAI/OpenAdapt) run r
 It lists a run when:
 
 - it was accepted and now isn't, or it is missing;
-- it saved different values, or saved more than once;
+- it saved different values, or a different number of times;
+- it is accepted but [saved more than once](#duplicate-saves);
 - it passes now and didn't before;
 - it was stopped before and still is.
 
@@ -22,7 +23,7 @@ The report goes to the job summary. It can also go in one pull request comment t
 
 ## Audit one set of runs
 
-With no baseline, every run that isn't accepted is listed.
+With no baseline, it lists every run that isn't accepted and every accepted run that saved more than once.
 
 ```yaml
 - uses: OpenAdaptAI/OpenAdapt/.github/actions/diff-card@main
@@ -52,11 +53,19 @@ With `fail-on-regression: "true"` the step fails when:
 
 - a run that was accepted is not accepted now, or is missing;
 - a run that is not in the baseline is not accepted;
-- a saved value was changed, added or removed;
-- a run saved more often than before, or an accepted run no longer saves;
+- a saved value was changed or removed, or a value was added to a run that did not recover;
+- there is a duplicate save, a run that wasn't accepted before and still isn't saved more often than before, or an accepted run no longer saves;
 - the candidate stopped recording values or save counts that the baseline has.
 
-If a changed value is intended, update the baseline. A run that saves fewer times with the same values is listed but doesn't fail the step. In a single-run audit, any run that isn't accepted fails it.
+Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. If a change is intended, update the baseline.
+
+A run that saves fewer times with the same values is listed but doesn't fail the step.
+
+### Duplicate saves
+
+A save count above 1 is a duplicate save, unless the baseline run already saved that many times. If the baseline run wasn't accepted, that doesn't excuse a candidate that is. A baseline run with no save count is taken as one save. The same rule applies to runs that aren't in the baseline and to an audit with no baseline: an accepted run there fails if it saved more than once.
+
+Save counts come from the receipt. A receipt without `save_count` or `commit_count` can't show a duplicate save.
 
 Files that can't be read always fail the step with `status=error`, whatever `fail-on-regression` says. That covers malformed JSON, an empty folder, two receipts with the same ID in one folder, and links that lead outside the folder.
 
@@ -68,7 +77,7 @@ Files that can't be read always fail the step with `status=error`, whatever `fai
 | Signed run record (`record/run/v1` envelope) | Outcome, and how each write was checked. This format holds no saved values or save counts, so those can't be compared |
 | `openadapt.receipt-card/v1` | The same as the format it holds |
 
-Runs are paired by `task_id`, then `item_id`, then `workflow_id`. Without one of those, they are paired by file path inside the folder. Two single files with no ID are paired with each other.
+Runs are paired by `task_id`, then `item_id`, then `workflow_id`. Without one of those, they are paired by file path inside the folder. If both inputs are single files and neither has an ID, the two are paired with each other. In folders, runs with different names are never paired: one is missing and the other is new.
 
 Folders are searched all the way down. In a run folder, one that holds `receipt.json` or `receipt.card.json`, only that receipt is read. The report says how many other JSON files were left out.
 
@@ -99,7 +108,7 @@ Folders are searched all the way down. In a run folder, one that holds `receipt.
 | `unchanged-verified` | Accepted runs with no change. |
 | `changed-count` | Runs listed for review: the sum of the next four. |
 | `regression-count` | Newly not accepted, or missing. |
-| `changed-effect-count` | Saved record or number of saves changed. |
+| `changed-effect-count` | Saved record or number of saves changed, or a duplicate save. |
 | `new-pass-count` | Accepted now, not before. |
 | `still-stopped-count` | Not accepted before or now. |
 | `review-reduction-ratio` | Runs compared divided by runs to review, such as `10.0x`. `all clear (10 skipped)` when nothing changed. |

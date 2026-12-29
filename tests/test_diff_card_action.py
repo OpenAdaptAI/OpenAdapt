@@ -290,6 +290,7 @@ def test_a_root_link_out_of_the_workspace_is_refused(tmp_path: Path) -> None:
 # --- Sorting pairs ------------------------------------------------------------
 
 OK, STOP = "VERIFIED", "STOPPED"
+CHANGED, NEW = "changed_effect", "new_pass"
 
 
 @pytest.mark.parametrize(
@@ -513,6 +514,211 @@ def test_an_unexpected_failure_still_reports_an_error(
     result = go(_write(tmp_path / "c", _run()))
     assert (result.code, result.out["status"]) == (1, "error")
     assert "KeyError" in result.summary and "a value" not in result.summary
+
+
+# --- Regressions found in review ----------------------------------------------
+
+
+def _file(path: Path, run: Any) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(run), encoding="utf-8")
+    return path
+
+
+def test_folders_never_pair_runs_with_different_names(tmp_path: Path, go: Any) -> None:
+    before = _file(tmp_path / "baseline" / "alpha.json", {"outcome": OK})
+    after = _file(tmp_path / "candidate" / "beta.json", {"outcome": OK})
+    result = go(after.parent, before.parent)
+    assert (result.code, result.out["status"]) == (1, "regressions")
+    counts = [result.out[k] for k in ("total-items", "regression-count")]
+    assert counts == ["2", "1"] and result.out["new-pass-count"] == "1"
+    assert "| alpha | Run missing |" in result.summary
+    assert "| beta | New run, passes |" in result.summary
+    # A folder on either side is enough to rule pairing out.
+    assert go(after, before.parent).out["total-items"] == "2"
+    assert go(after.parent, before).out["total-items"] == "2"
+    assert go(after, before).out["total-items"] == "1"
+
+
+def test_a_file_with_an_id_is_not_paired_with_one_without(
+    tmp_path: Path, go: Any
+) -> None:
+    named = _file(tmp_path / "alpha.json", _run("a"))
+    bare = _file(tmp_path / "beta.json", {"outcome": OK})
+    for candidate, baseline in ((named, bare), (bare, named)):
+        result = go(candidate, baseline)
+        assert (result.code, result.out["total-items"]) == (1, "2")
+
+
+@pytest.mark.parametrize("outcome", [STOP, OK])
+def test_a_stopped_run_can_not_lose_its_saved_data(
+    tmp_path: Path, go: Any, outcome: str
+) -> None:
+    before = {"outcome": STOP, "save_count": 1, "persisted_state": {"total": 5}}
+    result = go(
+        _file(tmp_path / "c" / "a.json", {"outcome": outcome}).parent,
+        _file(tmp_path / "b" / "a.json", before).parent,
+    )
+    assert (result.code, result.out["changed-effect-count"]) == (1, "1")
+    assert "Saved values are no longer recorded" in result.summary
+    assert "Save count is no longer recorded" in result.summary
+    assert "total: 5 → not present" in result.summary
+    assert "No saved values changed" not in result.summary
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "category", "fails"),
+    [
+        # Stopped, now accepted.
+        ({"persisted_state": {"a": 1}}, {"persisted_state": {"a": 2}}, CHANGED, True),
+        ({"persisted_state": {"a": 1}}, {"persisted_state": {}}, CHANGED, True),
+        ({"persisted_state": {}}, {}, CHANGED, True),
+        ({"persisted_state": {"a": 1}}, {"persisted_state": {"a": 1}}, NEW, False),
+        ({"persisted_state": {}}, {"persisted_state": {"a": 1}}, NEW, False),
+        ({"save_count": 1}, {"save_count": 0}, CHANGED, True),
+        ({"save_count": 1}, {}, CHANGED, True),
+        ({"save_count": 1}, {"save_count": 1}, NEW, False),
+        ({"save_count": 0}, {"save_count": 0}, NEW, False),
+        ({"save_count": 2}, {"save_count": 1}, NEW, False),
+        # A stopped baseline does not excuse an accepted run that saved twice.
+        ({"save_count": 2}, {"save_count": 2}, CHANGED, True),
+        ({"save_count": 3}, {"save_count": 2}, CHANGED, True),
+    ],
+)
+def test_a_recovered_run_is_still_checked_for_what_it_saved(
+    before: Any, after: Any, category: str, fails: bool
+) -> None:
+    item = _pair(_run(outcome=STOP, **before), _run(**after))
+    assert (item.category, item.fails) == (category, fails)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "category", "fails"),
+    [
+        ({"save_count": 1}, {}, CHANGED, True),
+        ({"save_count": 1}, {"save_count": 0}, CHANGED, False),
+        ({"save_count": 2}, {"save_count": 2}, "still_stopped", False),
+        ({"persisted_state": {}}, {}, CHANGED, True),
+        ({}, {"persisted_state": {"a": 1}}, CHANGED, False),
+    ],
+)
+def test_a_run_that_stays_stopped_is_checked_too(
+    before: Any, after: Any, category: str, fails: bool
+) -> None:
+    item = _pair(_run(outcome=STOP, **before), _run(outcome=STOP, **after))
+    assert (item.category, item.fails) == (category, fails)
+
+
+def test_a_new_regression_shows_what_it_no_longer_saved() -> None:
+    before = _run(save_count=1, persisted_state={"a": 1})
+    item = _pair(before, _run(outcome=STOP))
+    assert item.category == "new_regression" and len(item.changes) == 1
+    assert "Save count is no longer recorded" in item.notes
+
+
+def _nest(value: Any, depth: int) -> Any:
+    for level in range(depth):
+        value = [value] if level % 2 else {"k": value}
+    return value
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2, 5])
+def test_values_are_compared_strictly_at_any_depth(depth: int) -> None:
+    def same(left: Any, right: Any) -> bool:
+        return dc.same_value(_nest(left, depth), _nest(right, depth))
+
+    nan = float("nan")
+    for left, right in (
+        (1, True),
+        (0, False),
+        (1.0, True),
+        (1, "1"),
+        (None, False),
+        (None, 0),
+        ([], {}),
+        ([1, 2], [2, 1]),
+        ([1], [1, 1]),
+        ({"a": 1}, {"b": 1}),
+        ({"a": None}, {}),
+        (nan, 0.0),
+    ):
+        assert not same(left, right) and not same(right, left), (left, right)
+    for left, right in (
+        (1, 1.0),
+        (0, -0.0),
+        (nan, float("nan")),
+        (True, True),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+    ):
+        assert same(left, right), (left, right)
+
+
+def test_a_nested_number_that_became_a_boolean_is_a_change(
+    tmp_path: Path, go: Any
+) -> None:
+    def run(value: Any) -> Any:
+        return _run(verified_fields=[{"field": "config", "value": value}])
+
+    result = go(
+        _write(tmp_path / "c", run({"enabled": True})),
+        _write(tmp_path / "b", run({"enabled": 1})),
+    )
+    assert (result.code, result.out["changed-effect-count"]) == (1, "1")
+
+
+def test_a_new_run_that_saved_twice_fails(tmp_path: Path, go: Any) -> None:
+    base = _write(tmp_path / "b", _run("a"))
+    result = go(_write(tmp_path / "c", _run("a"), _run("n", save_count=2)), base)
+    assert (result.code, result.out["changed-effect-count"]) == (1, "1")
+    assert result.out["new-pass-count"] == "0"
+    assert "| n | New run, duplicate save |" in result.summary
+    assert "Duplicate save: saved 2 times" in result.summary
+    assert result.cards["cards"][0]["record"].startswith("Duplicate save: saved 2")
+    once = go(_write(tmp_path / "d", _run("a"), _run("n", save_count=1)), base)
+    assert (once.code, once.out["new-pass-count"]) == (0, "1")
+
+
+def test_a_single_run_audit_flags_duplicate_saves(tmp_path: Path, go: Any) -> None:
+    folder = _write(
+        tmp_path / "c",
+        _run("once", save_count=1),
+        _run("twice", save_count=2),
+        _run("halted", STOP, save_count=2),
+    )
+    result = go(folder)
+    assert (result.code, result.out["status"]) == (1, "regressions")
+    assert result.out["changed-effect-count"] == result.out["regression-count"] == "1"
+    assert result.out["unchanged-verified"] == "1"
+    assert "**2 of 3 runs need a look.**" in result.summary
+    assert "| twice | Duplicate save |" in result.summary
+    assert "| halted | Not accepted |" in result.summary
+    assert result.summary.count("Duplicate save: saved 2 times") == 2
+    assert "| Not accepted | 1 |" in result.summary
+    assert "| Duplicate saves | 1 |" in result.summary
+    lenient = go(folder, None, "--fail-on-regression=false")
+    assert (lenient.code, lenient.out["status"]) == (0, "regressions")
+
+
+def test_output_paths_keep_their_spaces(tmp_path: Path, go: Any) -> None:
+    cards, report = tmp_path / "run  1.json", tmp_path / "my   report.md"
+    args = [f"--case-cards-output={cards}", f"--summary-output={report}"]
+    result = go(_write(tmp_path / "c", _run()), None, *args)
+    assert result.out["case-cards-path"] == str(cards) and cards.is_file()
+    assert result.out["summary-markdown-path"] == str(report) and report.is_file()
+    failed = go(tmp_path / "nope", None, *args)
+    assert failed.out["summary-markdown-path"] == str(report)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+def test_a_line_break_can_not_add_an_output(tmp_path: Path, newline: str) -> None:
+    with pytest.raises(dc.DiffCardError):
+        dc._output_path(f"a{newline}status=pass", "summary-output")
+    out = tmp_path / "output"
+    values = {"case-cards-path": f"a  b{newline}status=pass"}
+    dc._write_outputs({"GITHUB_OUTPUT": str(out)}, values)
+    lines = re.split(r"[\r\n]+", out.read_bytes().decode().rstrip("\n"))
+    assert len(lines) == len(dc.OUTPUT_NAMES)
+    assert "case-cards-path=a  bstatus=pass" in lines
 
 
 # --- Personal data and secrets ------------------------------------------------
