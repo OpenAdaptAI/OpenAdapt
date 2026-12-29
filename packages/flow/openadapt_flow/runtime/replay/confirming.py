@@ -1205,6 +1205,7 @@ class Confirming(_Base):
         """
         self._pc_page_scale = _uniform_page_scale(step, result)
         self._pc_scaled_match = False
+        self._pc_resolved_box = self._resolved_target_box(step, result)
         try:
             ok, frame_png = self._poll_postconditions(
                 step, frame_png, bundle_dir, start_state
@@ -1225,6 +1226,7 @@ class Confirming(_Base):
                 self._note_page_scale(result)
         finally:
             self._pc_page_scale = None
+            self._pc_resolved_box = None
         if (
             failed_pcs
             and self.state_verifier is not None
@@ -1234,6 +1236,50 @@ class Confirming(_Base):
         self._stamp_duplicate_check(result, failed_pcs)
         failed = [self._describe_postcondition(pc) for pc in failed_pcs]
         return not failed_pcs, frame_png, failed
+
+    @staticmethod
+    def _resolved_target_box(
+        step: Any, result: Optional[StepResult]
+    ) -> Optional[tuple[int, int, int, int]]:
+        """Derive the live target bounding box for anchor-relative postconditions."""
+        resolution = getattr(result, "resolution", None)
+        if resolution is None:
+            return None
+        handle = getattr(resolution, "structural_handle", None)
+        handle_region = getattr(handle, "region", None) if handle is not None else None
+        if handle_region is not None and len(handle_region) == 4:
+            x, y, w, h = (int(round(float(v))) for v in handle_region)
+            if w > 0 and h > 0:
+                return (x, y, w, h)
+        anchor = getattr(step, "anchor", None)
+        point = getattr(resolution, "point", None)
+        if anchor is None or point is None:
+            return None
+        anchor_region = getattr(anchor, "region", None)
+        click_point = getattr(anchor, "click_point", None)
+        if anchor_region is None or len(anchor_region) != 4:
+            return None
+        try:
+            lx, ly = float(point[0]), float(point[1])
+            arx, ary, arw, arh = (float(v) for v in anchor_region)
+            if click_point is not None and len(click_point) == 2:
+                acx, acy = float(click_point[0]), float(click_point[1])
+                box = (
+                    int(round(lx + (arx - acx))),
+                    int(round(ly + (ary - acy))),
+                    int(round(arw)),
+                    int(round(arh)),
+                )
+            else:
+                box = (
+                    int(round(lx - arw / 2.0)),
+                    int(round(ly - arh / 2.0)),
+                    int(round(arw)),
+                    int(round(arh)),
+                )
+        except (TypeError, ValueError):
+            return None
+        return box if box[2] > 0 and box[3] > 0 else None
 
     def _note_page_scale(self, result: Optional[StepResult]) -> None:
         """Record on ``result`` the page scale a passing check needed."""
@@ -2091,7 +2137,21 @@ class Confirming(_Base):
         if kind == "region_stable":
             if pc.region is None or pc.phash is None:
                 return True
-            region = tuple(pc.region)
+            raw_region = tuple(pc.region)
+            if getattr(pc, "anchor_relative", False):
+                from openadapt_flow.vision.settle import resolve_postcondition_region
+
+                try:
+                    region = resolve_postcondition_region(
+                        raw_region,
+                        resolved_box=getattr(self, "_pc_resolved_box", None),
+                        frame_size=_frame_viewport(frame_png),
+                        anchor_relative=True,
+                    )
+                except ValueError:
+                    return False
+            else:
+                region = raw_region
             # Template check first: real apps re-layout by a few pixels
             # between runs (auto-scrolling panes, variable banner heights),
             # which the exact-position phash cannot tolerate — accept the
