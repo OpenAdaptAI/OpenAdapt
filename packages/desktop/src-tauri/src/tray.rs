@@ -244,7 +244,10 @@ mod tests {
 
     #[test]
     fn runner_tray_menu_has_runner_controls_and_zero_recording_items() {
-        let labels: Vec<&str> = RUNNER_MENU_SPEC.iter().map(|(_, label, _)| *label).collect();
+        let labels: Vec<&str> = RUNNER_MENU_SPEC
+            .iter()
+            .map(|(_, label, _)| *label)
+            .collect();
         assert_eq!(
             labels,
             vec![
@@ -259,7 +262,10 @@ mod tests {
         assert!(!RUNNER_MENU_SPEC[0].2, "status line must not be clickable");
         for &(_, label, _) in RUNNER_MENU_SPEC {
             let lower = label.to_ascii_lowercase();
-            assert!(!lower.contains("record"), "unexpected recording item: {label}");
+            assert!(
+                !lower.contains("record"),
+                "unexpected recording item: {label}"
+            );
             assert!(!lower.contains("shadow"), "unexpected shadow item: {label}");
         }
     }

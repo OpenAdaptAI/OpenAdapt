@@ -51,7 +51,11 @@ where
             }
         } else if s == "--mode" {
             if let Some(next) = iter.next() {
-                if next.as_ref().trim().eq_ignore_ascii_case("workstation-runner") {
+                if next
+                    .as_ref()
+                    .trim()
+                    .eq_ignore_ascii_case("workstation-runner")
+                {
                     return WorkstationMode::WorkstationRunner;
                 }
             }
@@ -102,13 +106,15 @@ fn main() {
     let mut builder = tauri::Builder::default()
         // Must be first: on Windows/Linux it forwards a second process's
         // statically configured deep link into the deep-link plugin event.
-        .plugin(tauri_plugin_single_instance::init(move |app, _argv, _cwd| {
-            // A second launch brings the running app's window to the front
-            // in authoring-studio mode (runner mode stays tray-only).
-            if !workstation_mode.is_runner() {
-                window::show_main(app);
-            }
-        }))
+        .plugin(tauri_plugin_single_instance::init(
+            move |app, _argv, _cwd| {
+                // A second launch brings the running app's window to the front
+                // in authoring-studio mode (runner mode stays tray-only).
+                if !workstation_mode.is_runner() {
+                    window::show_main(app);
+                }
+            },
+        ))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init());
