@@ -51,6 +51,12 @@ def click(name, role="button"):
     )
 
 
+def test_recording_digest_uses_the_same_root_as_the_file_listing(tmp_path):
+    rec = _recording(tmp_path, [(click("Reports"), A, B)])
+    alias = rec / ".." / rec.name
+    assert recording_sha256(alias) == recording_sha256(rec)
+
+
 def test_messy_recording_to_candidate(tmp_path):
     rec = _recording(
         tmp_path,

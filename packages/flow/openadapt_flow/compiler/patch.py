@@ -113,7 +113,9 @@ PatchOp = Annotated[
 
 def recording_sha256(recording: Path) -> str:
     """Bind names and file contents, including the original frames and sidecars."""
-    root = recording.absolute()
+    # Match sealed_set.list_files, which resolves the parent (including
+    # /tmp on macOS) and keeps the recording entry's own name.
+    root = recording.parent.resolve() / recording.name
     if not sealed_set.is_file(root / "events.jsonl"):
         raise ValueError("Recording has no trace")
     files = [
