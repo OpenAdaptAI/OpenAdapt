@@ -524,27 +524,35 @@ class TicketWorkbenchService:
 
     def _workspace_retention_days(self, cdir: Path) -> int:
         meta_path = cdir / "workspace.json"
+        raw = _read_private_text_nofollow(meta_path, root=cdir)
+        if raw is None:
+            raise ValueError("Client workspace policy is missing; refusing retention.")
         try:
-            raw = _read_private_text_nofollow(meta_path, root=cdir)
-            if raw is None:
-                return 30
             meta = json.loads(raw)
-            if isinstance(meta, dict) and not isinstance(meta.get("retention_days"), bool):
-                val = int(meta.get("retention_days", 30))
-                return max(1, min(val, 3650))
-        except (OSError, ValueError, TypeError):
-            pass
-        return 30
+        except ValueError as exc:
+            raise ValueError(
+                f"Client workspace policy is unreadable; refusing retention: {exc}"
+            ) from exc
+        if not isinstance(meta, dict):
+            raise ValueError("Client workspace policy must be a JSON object.")
+        raw_days = meta.get("retention_days")
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int) or raw_days < 1:
+            raise ValueError(
+                "Client workspace policy has invalid retention_days; refusing retention."
+            )
+        return min(raw_days, 3650)
 
     def _prune_decision_book(
         self, cdir: Path, *, now: float | None = None
     ) -> tuple[list[dict[str, Any]], int]:
-        """Purge expired or corrupt Decision Book records independently of consent."""
+        """Purge expired or corrupt Decision Book records under current workspace policy."""
         book_path = cdir / "decision_book.jsonl"
         now_ts = time.time() if now is None else float(now)
         raw = _read_private_text_nofollow(book_path, root=cdir)
         if raw is None:
             return [], 0
+        workspace_cap = self._workspace_retention_days(cdir)
+        cap_seconds = workspace_cap * 86400.0
         kept_lines: list[str] = []
         kept_records: list[dict[str, Any]] = []
         pruned = 0
@@ -557,7 +565,10 @@ class TicketWorkbenchService:
                 if not isinstance(parsed, dict):
                     pruned += 1
                     continue
-                if float(parsed.get("expires_at", 0.0)) > now_ts:
+                expires_at = float(parsed.get("expires_at", 0.0))
+                recorded_at = float(parsed.get("recorded_at", 0.0))
+                effective_expiry = min(expires_at, recorded_at + cap_seconds)
+                if effective_expiry > now_ts:
                     kept_lines.append(line)
                     kept_records.append(parsed)
                 else:
@@ -904,7 +915,7 @@ class TicketWorkbenchService:
         cdir = self._ensure_client(slug)
         try:
             active_records, _ = self._prune_decision_book(cdir)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
         memory = self._load_memory(cdir)
         stats = memory.setdefault("stats", {})
@@ -960,7 +971,10 @@ class TicketWorkbenchService:
         decision_example_id: str | None = None
         if retain_decision_examples is True:
             now = time.time()
-            workspace_cap = self._workspace_retention_days(cdir)
+            try:
+                workspace_cap = self._workspace_retention_days(cdir)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
             requested_days = workspace_cap if retention_days is None else retention_days
             ttl_days = min(requested_days, workspace_cap)
             decision_example_id = f"case-{uuid.uuid4().hex[:12]}"

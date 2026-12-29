@@ -160,6 +160,44 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     assert not book_path.exists()
     assert r_no_opt["stats"]["decision_examples_retained"] == 0
 
+    # Shortening workspace policy from 30 days to 1 day immediately purges day-2 records
+    svc.create_client(client_id="shrink-msp", retention_days=30)
+    r_30 = svc.record_approval_and_learn(
+        client_id="shrink-msp",
+        draft_id="d-30",
+        decision="approved",
+        original_reply="draft",
+        final_reply="final",
+        retain_decision_examples=True,
+        input_text="ticket body",
+    )
+    assert r_30["ok"] is True
+    shrink_book = tmp_path / "clients" / "shrink-msp" / "decision_book.jsonl"
+    rec_30 = json.loads(shrink_book.read_text(encoding="utf-8").strip())
+    rec_30["recorded_at"] = time.time() - 2 * 86400.0
+    rec_30["expires_at"] = rec_30["recorded_at"] + 30 * 86400.0
+    shrink_book.write_text(json.dumps(rec_30) + "\n", encoding="utf-8")
+    svc.create_client(client_id="shrink-msp", retention_days=1)
+    listed_shrunk = svc.list_decision_examples(client_id="shrink-msp")
+    assert listed_shrunk["ok"] is True
+    assert listed_shrunk["examples"] == []
+    assert listed_shrunk["pruned_expired"] == 1
+    assert not shrink_book.exists()
+
+    # Corrupted workspace.json must refuse retention instead of defaulting to 30 days
+    meta_path = tmp_path / "clients" / "shrink-msp" / "workspace.json"
+    meta_path.write_text("{corrupt-json", encoding="utf-8")
+    r_corrupt = svc.record_approval_and_learn(
+        client_id="shrink-msp",
+        draft_id="d-corrupt",
+        decision="approved",
+        original_reply="draft",
+        final_reply="final",
+        retain_decision_examples=True,
+    )
+    assert r_corrupt["ok"] is False
+    assert not shrink_book.exists()
+
     # Symlinked decision_book.jsonl inside workspace must be refused
     outside = tmp_path / "outside.txt"
     outside.write_text("secret\n", encoding="utf-8")

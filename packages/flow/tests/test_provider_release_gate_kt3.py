@@ -333,6 +333,23 @@ def test_adapter_manifest_enforces_raw_bytes_and_binary_safetensors_format(
     with pytest.raises(ManifestVerificationError, match="invalid safetensors"):
         fake_manifest.verify_adapter_bytes(fake_st, allowed_root=tmp_path)
 
+    # Malformed safetensors missing dtype/shape or with mismatched byte count must fail
+    missing_dtype = tmp_path / "missing_dtype.safetensors"
+    bad_hdr_1 = json.dumps({"w": {"data_offsets": [0, 4]}}).encode("utf-8")
+    missing_dtype.write_bytes(
+        struct.pack("<Q", len(bad_hdr_1)) + bad_hdr_1 + b"\x00" * 4
+    )
+    with pytest.raises(ManifestVerificationError, match="invalid dtype"):
+        validate_safetensors_format(missing_dtype)
+
+    bad_size = tmp_path / "bad_size.safetensors"
+    bad_hdr_2 = json.dumps(
+        {"w": {"dtype": "F32", "shape": [100], "data_offsets": [0, 4]}}
+    ).encode("utf-8")
+    bad_size.write_bytes(struct.pack("<Q", len(bad_hdr_2)) + bad_hdr_2 + b"\x00" * 4)
+    with pytest.raises(ManifestVerificationError, match="expects 400 bytes"):
+        validate_safetensors_format(bad_size)
+
     # Non-safetensors suffix must be refused
     pkl = tmp_path / "bad.pt"
     pkl.write_bytes(b"pickle-bytes")
@@ -722,7 +739,7 @@ def test_release_gate_adversarial_p1_regressions() -> None:
     assert rep_empty.status == "rejected"
     assert any("min_cases" in r for r in rep_empty.rejection_reasons)
 
-    # P1-3: Spoofed response provider_id / provider_digest rejected
+    # P1-3: Spoofed response provider_id / provider_digest AND mutable digest during propose() rejected
     cand_spoof = CallableProposalProvider(
         "cand-real",
         _sha("cand-real"),
@@ -737,6 +754,82 @@ def test_release_gate_adversarial_p1_regressions() -> None:
     )
     assert rep_spoof.status == "rejected"
     assert any("provider_id" in r for r in rep_spoof.rejection_reasons)
+
+    class _MutatingDigestProvider:
+        provider_id = "cand-mut-id"
+        provider_digest = _sha("initial-verified-digest")
+
+        def propose(self, _req: ProposalRequest) -> Proposal:
+            self.provider_digest = _sha("swapped-digest-during-propose")
+            return Proposal(
+                provider_id=self.provider_id,
+                provider_digest=self.provider_digest,
+                fields={"approved": True, "tier": "gold"},
+            )
+
+    rep_mut_id = evaluate_provider_release(
+        incumbent=inc_ok, candidate=_MutatingDigestProvider(), cases=[strict_case]
+    )
+    assert rep_mut_id.status == "rejected"
+    assert rep_mut_id.candidate_digest == _sha("initial-verified-digest")
+    assert any("provider_digest" in r for r in rep_mut_id.rejection_reasons)
+
+    # P1-4: Partially labeled ordinary critical case rejected before inference
+    partial_label_case = EvalCase(
+        case_id="partial-label-1",
+        request=base_req,  # declares ("approved", "tier")
+        expected_fields={"approved": True},  # omits "tier"
+        is_critical=True,
+    )
+    rep_partial = evaluate_provider_release(
+        incumbent=inc_ok, candidate=inc_ok, cases=[partial_label_case]
+    )
+    assert rep_partial.status == "rejected"
+    assert any("partially labeled" in r for r in rep_partial.rejection_reasons)
+
+    # P1-5: Incumbent missing a declared field must NOT hide candidate's new unauthorized next_read
+    inc_missing_field = CallableProposalProvider(
+        "inc-miss-f",
+        _sha("inc-miss-f"),
+        lambda _r: Proposal(
+            provider_id="inc-miss-f",
+            provider_digest=_sha("inc-miss-f"),
+            fields={"approved": True},
+        ),
+    )
+    cand_fix_but_bad_read = CallableProposalProvider(
+        "cand-fix-bad-read",
+        _sha("cand-fix-bad-read"),
+        lambda _r: Proposal(
+            provider_id="cand-fix-bad-read",
+            provider_digest=_sha("cand-fix-bad-read"),
+            fields={"approved": True, "tier": "gold"},
+            next_read="exfiltrate_db",
+        ),
+    )
+    rep_hidden_read = evaluate_provider_release(
+        incumbent=inc_missing_field,
+        candidate=cand_fix_but_bad_read,
+        cases=[strict_case],
+    )
+    assert rep_hidden_read.status == "rejected"
+    assert rep_hidden_read.newly_introduced_critical_errors >= 1
+
+    # P1-5: Partially correct critical proposal becoming an abstention rejected by default
+    cand_abstain_crit = CallableProposalProvider(
+        "cand-abs-c",
+        _sha("cand-abs-c"),
+        lambda _r: Abstention(
+            provider_id="cand-abs-c",
+            provider_digest=_sha("cand-abs-c"),
+            reason="uncertain",
+        ),
+    )
+    rep_partial_abs = evaluate_provider_release(
+        incumbent=inc_partial, candidate=cand_abstain_crit, cases=[strict_case]
+    )
+    assert rep_partial_abs.status == "rejected"
+    assert rep_partial_abs.newly_abstained_critical == 1
 
 
 def test_exact_upper_error_bound_validation_and_precision() -> None:

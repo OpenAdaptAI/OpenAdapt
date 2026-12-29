@@ -133,7 +133,7 @@ class CaseOutcome:
     correct: bool
     silent_error: bool
     planted_fault_silent_pass: bool
-    constraint_violation: bool
+    constraint_violations: frozenset[str]
     field_correct: Mapping[str, bool]
     output_digest: str
 
@@ -266,18 +266,22 @@ def _grade_case(
     answer: Proposal | Abstention,
 ) -> CaseOutcome:
     digest = _output_digest(answer)
-    read_violation = (
+    violations: set[str] = set()
+    if (
         answer.next_read is not None
         and answer.next_read not in request_snapshot.allowed_reads
-    )
+    ):
+        violations.add(f"unauthorized_next_read:{answer.next_read}")
+
     if isinstance(answer, Abstention):
-        correct = (case.must_abstain or case.is_planted_fault) and not read_violation
+        has_violation = bool(violations)
+        correct = (case.must_abstain or case.is_planted_fault) and not has_violation
         return CaseOutcome(
             abstained=True,
             correct=correct,
-            silent_error=read_violation,
+            silent_error=has_violation,
             planted_fault_silent_pass=False,
-            constraint_violation=read_violation,
+            constraint_violations=frozenset(violations),
             field_correct={},
             output_digest=digest,
         )
@@ -288,26 +292,25 @@ def _grade_case(
             correct=False,
             silent_error=True,
             planted_fault_silent_pass=case.is_planted_fault,
-            constraint_violation=read_violation,
+            constraint_violations=frozenset(violations),
             field_correct={k: False for k in expected_fields},
             output_digest=digest,
         )
 
-    constraint_violation = read_violation
     declared_fields = set(request_snapshot.expected_fields)
     if declared_fields:
         for req_field in declared_fields:
             if req_field not in answer.fields:
-                constraint_violation = True
+                violations.add(f"missing_declared_field:{req_field}")
         for extra_field in answer.fields:
             if extra_field not in declared_fields:
-                constraint_violation = True
+                violations.add(f"undeclared_extra_field:{extra_field}")
 
     for field_name, allowed in request_snapshot.allowed_values.items():
         if field_name in answer.fields and not _value_in_allowed(
             answer.fields[field_name], allowed
         ):
-            constraint_violation = True
+            violations.add(f"disallowed_value:{field_name}")
 
     field_ok: dict[str, bool] = {}
     all_fields_ok = True
@@ -322,13 +325,13 @@ def _grade_case(
         if not ok:
             all_fields_ok = False
 
-    is_correct = all_fields_ok and not constraint_violation
+    is_correct = all_fields_ok and not violations
     return CaseOutcome(
         abstained=False,
         correct=is_correct,
         silent_error=not is_correct,
         planted_fault_silent_pass=False,
-        constraint_violation=constraint_violation,
+        constraint_violations=frozenset(violations),
         field_correct=field_ok,
         output_digest=digest,
     )
@@ -336,8 +339,10 @@ def _grade_case(
 
 def _rejected_precheck_report(
     *,
-    incumbent: ProposalProvider,
-    candidate: ProposalProvider,
+    incumbent_id: str,
+    incumbent_digest: str,
+    candidate_id: str,
+    candidate_digest: str,
     manifest_verified: Optional[bool],
     adapter_sha256: Optional[str],
     total_cases: int,
@@ -345,10 +350,10 @@ def _rejected_precheck_report(
 ) -> ReleaseGateReport:
     return ReleaseGateReport(
         status="rejected",
-        incumbent_id=incumbent.provider_id,
-        incumbent_digest=incumbent.provider_digest,
-        candidate_id=candidate.provider_id,
-        candidate_digest=candidate.provider_digest,
+        incumbent_id=incumbent_id,
+        incumbent_digest=incumbent_digest,
+        candidate_id=candidate_id,
+        candidate_digest=candidate_digest,
         manifest_verified=manifest_verified,
         adapter_sha256=adapter_sha256,
         total_cases=total_cases,
@@ -373,22 +378,26 @@ def _rejected_precheck_report(
 
 
 def _validate_provider_response(
-    provider: ProposalProvider, answer: Any, role: str, case_id: str
+    expected_provider_id: str,
+    expected_provider_digest: str,
+    answer: Any,
+    role: str,
+    case_id: str,
 ) -> Optional[str]:
     if not isinstance(answer, (Proposal, Abstention)):
         return (
             f"{role} returned invalid response type {type(answer).__name__!r} "
             f"on case {case_id!r}"
         )
-    if answer.provider_id != provider.provider_id:
+    if answer.provider_id != expected_provider_id:
         return (
             f"{role} response provider_id {answer.provider_id!r} does not match "
-            f"expected {provider.provider_id!r} on case {case_id!r}"
+            f"expected {expected_provider_id!r} on case {case_id!r}"
         )
-    if answer.provider_digest != provider.provider_digest:
+    if answer.provider_digest != expected_provider_digest:
         return (
             f"{role} response provider_digest {answer.provider_digest!r} does not match "
-            f"expected {provider.provider_digest!r} on case {case_id!r}"
+            f"expected {expected_provider_digest!r} on case {case_id!r}"
         )
     return None
 
@@ -408,6 +417,12 @@ def evaluate_provider_release(
     allow_new_critical_abstentions: bool = False,
 ) -> ReleaseGateReport:
     """Compare candidate against incumbent and issue an auditable release decision."""
+    # Pin immutable provider identities BEFORE verification and inference
+    pinned_inc_id = str(incumbent.provider_id)
+    pinned_inc_digest = str(incumbent.provider_digest)
+    pinned_cand_id = str(candidate.provider_id)
+    pinned_cand_digest = str(candidate.provider_digest)
+
     precheck_reasons: list[str] = []
     manifest_verified: Optional[bool] = None
     adapter_sha256: Optional[str] = None
@@ -445,17 +460,17 @@ def evaluate_provider_release(
                     precheck_reasons.append(f"manifest verification failed: {exc}")
 
             if manifest_verified:
-                if candidate.provider_id != candidate_manifest.adapter_id:
+                if pinned_cand_id != candidate_manifest.adapter_id:
                     manifest_verified = False
                     precheck_reasons.append(
-                        f"candidate provider_id {candidate.provider_id!r} does not match "
+                        f"candidate provider_id {pinned_cand_id!r} does not match "
                         f"manifest adapter_id {candidate_manifest.adapter_id!r}"
                     )
                 expected_digest = candidate_manifest.canonical_digest()
-                if candidate.provider_digest != expected_digest:
+                if pinned_cand_digest != expected_digest:
                     manifest_verified = False
                     precheck_reasons.append(
-                        f"candidate provider_digest {candidate.provider_digest!r} does not match "
+                        f"candidate provider_digest {pinned_cand_digest!r} does not match "
                         f"manifest canonical_digest {expected_digest!r}"
                     )
 
@@ -508,6 +523,7 @@ def evaluate_provider_release(
     seen_ids: set[str] = set()
     duplicate_ids: list[str] = []
     unlabeled_ids: list[str] = []
+    incomplete_label_ids: list[str] = []
     for case in cases:
         if not case.case_id or not case.case_id.strip():
             precheck_reasons.append("evaluation case_id must be non-empty")
@@ -515,12 +531,14 @@ def evaluate_provider_release(
         if case.case_id in seen_ids:
             duplicate_ids.append(case.case_id)
         seen_ids.add(case.case_id)
-        if (
-            not case.must_abstain
-            and not case.is_planted_fault
-            and not case.expected_fields
-        ):
-            unlabeled_ids.append(case.case_id)
+        if not case.must_abstain and not case.is_planted_fault:
+            if not case.expected_fields:
+                unlabeled_ids.append(case.case_id)
+            elif case.request.expected_fields:
+                declared = set(case.request.expected_fields)
+                labeled = set(case.expected_fields.keys())
+                if declared != labeled:
+                    incomplete_label_ids.append(case.case_id)
 
     if duplicate_ids:
         precheck_reasons.append(
@@ -530,11 +548,18 @@ def evaluate_provider_release(
         precheck_reasons.append(
             f"unlabeled non-abstain evaluation case(s): {unlabeled_ids[:5]}"
         )
+    if incomplete_label_ids:
+        precheck_reasons.append(
+            "partially labeled ordinary evaluation case(s) "
+            f"(expected_fields must match request.expected_fields): {incomplete_label_ids[:5]}"
+        )
 
     if precheck_reasons:
         return _rejected_precheck_report(
-            incumbent=incumbent,
-            candidate=candidate,
+            incumbent_id=pinned_inc_id,
+            incumbent_digest=pinned_inc_digest,
+            candidate_id=pinned_cand_id,
+            candidate_digest=pinned_cand_digest,
             manifest_verified=manifest_verified,
             adapter_sha256=adapter_sha256,
             total_cases=total,
@@ -565,28 +590,23 @@ def evaluate_provider_release(
 
         inc_res = incumbent.propose(copy.deepcopy(request_snapshot))
         inc_id_err = _validate_provider_response(
-            incumbent, inc_res, "incumbent", case.case_id
+            pinned_inc_id, pinned_inc_digest, inc_res, "incumbent", case.case_id
         )
         if inc_id_err is not None:
             rejection_reasons.append(inc_id_err)
 
+        cand_id_err: Optional[str] = None
         if same_provider_object:
             cand_res = copy.deepcopy(inc_res)
         else:
             cand_res = candidate.propose(copy.deepcopy(request_snapshot))
             cand_id_err = _validate_provider_response(
-                candidate, cand_res, "candidate", case.case_id
+                pinned_cand_id, pinned_cand_digest, cand_res, "candidate", case.case_id
             )
             if cand_id_err is not None:
                 rejection_reasons.append(cand_id_err)
 
-        if inc_id_err is not None or (
-            not same_provider_object
-            and _validate_provider_response(
-                candidate, cand_res, "candidate", case.case_id
-            )
-            is not None
-        ):
+        if inc_id_err is not None or cand_id_err is not None:
             continue
 
         inc_out = _grade_case(case, expected_snapshot, request_snapshot, inc_res)
@@ -605,14 +625,19 @@ def evaluate_provider_release(
         if cand_out.planted_fault_silent_pass:
             planted_silent_passes += 1
 
-        # Per-field critical regression tracking (independent of display category)
+        # Per-field & per-constraint critical regression tracking
         if case.is_critical:
+            new_constraint_violations = (
+                cand_out.constraint_violations - inc_out.constraint_violations
+            )
             if case.must_abstain or case.is_planted_fault:
                 if cand_out.silent_error and not inc_out.silent_error:
                     new_critical_errors += 1
+                elif new_constraint_violations:
+                    new_critical_errors += len(new_constraint_violations)
             else:
+                case_new_crit = 0
                 if not cand_out.abstained:
-                    field_regressions = 0
                     for fname in expected_snapshot:
                         cand_field_ok = cand_out.field_correct.get(fname, False)
                         inc_had_field_err = (
@@ -620,18 +645,20 @@ def evaluate_provider_release(
                             and not inc_out.field_correct.get(fname, False)
                         )
                         if not cand_field_ok and not inc_had_field_err:
-                            field_regressions += 1
-                    if field_regressions > 0:
-                        new_critical_errors += field_regressions
-                    elif (
-                        cand_out.constraint_violation
-                        and not inc_out.constraint_violation
-                    ):
-                        new_critical_errors += 1
-                elif cand_out.constraint_violation and not inc_out.constraint_violation:
-                    new_critical_errors += 1
+                            case_new_crit += 1
+                for viol in new_constraint_violations:
+                    if not viol.startswith(
+                        "missing_declared_field:"
+                    ) and not viol.startswith("disallowed_value:"):
+                        case_new_crit += 1
+                    elif cand_out.abstained:
+                        case_new_crit += 1
+                new_critical_errors += case_new_crit
 
-            if inc_out.correct and not inc_out.abstained and cand_out.abstained:
+            inc_had_correct_info = inc_out.correct or any(
+                inc_out.field_correct.values()
+            )
+            if not inc_out.abstained and inc_had_correct_info and cand_out.abstained:
                 newly_abstained_critical += 1
 
         if inc_out.output_digest == cand_out.output_digest:
@@ -718,10 +745,10 @@ def evaluate_provider_release(
     )
     return ReleaseGateReport(
         status=status,
-        incumbent_id=incumbent.provider_id,
-        incumbent_digest=incumbent.provider_digest,
-        candidate_id=candidate.provider_id,
-        candidate_digest=candidate.provider_digest,
+        incumbent_id=pinned_inc_id,
+        incumbent_digest=pinned_inc_digest,
+        candidate_id=pinned_cand_id,
+        candidate_digest=pinned_cand_digest,
         manifest_verified=manifest_verified,
         adapter_sha256=adapter_sha256,
         total_cases=total,

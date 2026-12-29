@@ -61,14 +61,33 @@ def sha256_file(path: Path, *, chunk_bytes: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
-def validate_safetensors_format(path: Path) -> None:
-    """Validate that ``path`` has a structurally valid safetensors header.
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
 
-    Safetensors stores an 8-byte little-endian uint64 header length followed by
-    a UTF-8 JSON object mapping tensor names (plus optional ``__metadata__``)
-    to dtype/shape/data_offsets entries whose byte offsets lie inside the data
-    payload. Rejects truncated files, pickle headers, or malformed JSON before
-    any loader touches the file.
+
+def validate_safetensors_format(path: Path) -> None:
+    """Validate that ``path`` has a structurally valid safetensors header and layout.
+
+    Enforces the safetensors binary specification: 8-byte little-endian uint64
+    header length, UTF-8 JSON object mapping tensor names (plus optional
+    ``__metadata__``) to valid ``dtype``, ``shape``, and ``data_offsets`` whose
+    byte length matches ``prod(shape) * dtype_size``, with non-overlapping
+    spans covering the exact payload size.
     """
     try:
         file_size = path.stat().st_size
@@ -113,6 +132,7 @@ def validate_safetensors_format(path: Path) -> None:
         )
 
     payload_size = file_size - 8 - header_len
+    spans: list[tuple[int, int, str]] = []
     for tensor_name, meta in header.items():
         if tensor_name == "__metadata__":
             if not isinstance(meta, dict):
@@ -123,6 +143,19 @@ def validate_safetensors_format(path: Path) -> None:
         if not isinstance(meta, dict):
             raise ManifestVerificationError(
                 f"invalid safetensors file {path.name!r}: entry {tensor_name!r} must be an object"
+            )
+        dtype = meta.get("dtype")
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: invalid dtype {dtype!r} for {tensor_name!r}"
+            )
+        shape = meta.get("shape")
+        if not isinstance(shape, list) or not all(
+            isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0
+            for dim in shape
+        ):
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: invalid shape {shape!r} for {tensor_name!r}"
             )
         offsets = meta.get("data_offsets")
         if (
@@ -136,6 +169,34 @@ def validate_safetensors_format(path: Path) -> None:
             raise ManifestVerificationError(
                 f"invalid safetensors file {path.name!r}: invalid data_offsets for {tensor_name!r}"
             )
+        expected_nbytes = math.prod(shape) * _SAFETENSORS_DTYPE_BYTES[dtype]
+        actual_nbytes = offsets[1] - offsets[0]
+        if actual_nbytes != expected_nbytes:
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: tensor {tensor_name!r} "
+                f"expects {expected_nbytes} bytes for dtype={dtype} shape={shape}, "
+                f"got {actual_nbytes}"
+            )
+        spans.append((offsets[0], offsets[1], tensor_name))
+
+    if not spans:
+        raise ManifestVerificationError(
+            f"invalid safetensors file {path.name!r}: header defines no tensors"
+        )
+    spans.sort(key=lambda s: (s[0], s[1]))
+    cursor = 0
+    for start, end, tensor_name in spans:
+        if start != cursor:
+            raise ManifestVerificationError(
+                f"invalid safetensors file {path.name!r}: non-contiguous or overlapping "
+                f"offsets at tensor {tensor_name!r} (expected start {cursor}, got {start})"
+            )
+        cursor = end
+    if cursor != payload_size:
+        raise ManifestVerificationError(
+            f"invalid safetensors file {path.name!r}: payload size mismatch "
+            f"(tensors end at {cursor}, payload is {payload_size} bytes)"
+        )
 
 
 def verify_adapter_file_digest(
