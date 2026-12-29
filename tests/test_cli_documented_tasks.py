@@ -76,7 +76,7 @@ def test_wrap_help_is_discovered_as_an_actual_launcher_command():
     assert "telemetry" in names
     assert cli.main.commands["telemetry"] is cli.telemetry
     assert "telemetry" not in choices
-    assert len(names) == 21
+    assert len(names) == 22
 
 
 def test_review_brief_comes_from_the_unmodified_canonical_generator():

@@ -111,30 +111,29 @@ def _words(text: str) -> frozenset[str]:
 # names become "other" (commands) or are left out (flags).
 _COMMAND_NAMES = _words(
     """
-    accept add add-case add-requalification admit admit-local agent allow anchor
-    answer api apply approve approve-batch approve-sanitized approver approver-grant
-    archive at-rest attach attach-seal audit author authorize batch bench benchmark
-    bind bind-record-checks boot-check browser-accessibility business-decision
-    business-decisions calibrate campaign canary canary-record cancel capture
-    certify check cleanup clear-hold close cohort-receipt collect compare compile
-    compile-agent compose confirm confirm-surfaces connect connector console
-    countersign create decide declare decline deferred demo demo-record deploy
-    disable disallow disambiguate disclose doctor dossier down draft drills
-    egress-audit eligibility emit-mcp emit-skill enable encrypt enroll entities
-    estimate eval evict exceptions explain export file fleet flight flow for-each
-    from-demo gate guard handoff health hooks import induce init inspect install
-    intake item-approval jit judgment-cases kernel key keygen keys known-ids label
-    learn ledger lint list local-seal login mark materialize-approved mcpify
-    mock narration no-outbound notices off on onboard pf plan policy pool prepare probe
-    process profile proof propose propose-qualification proxy public pull purge push
-    qualify quickstart readiness receipt reconcile record recovery redact-report
-    register reject release repair replay report report-break report-run research
-    resolve restart restore resume revert review review-sanitized roles rollback
-    rotate-token route run run-case sample sanitize scaffold-verifier schema seal
-    sections send serve serve-execute serve-reward service services set-effect
-    set-identity set-risk settle setup shadow show shred sign sign-policy
-    silent-saves simulate skill stage standard-changes start status stop submit
-    summary support-bundle teach teach-authorization teach-branch telemetry test timestamp
+    accept add add-case add-requalification admit admit-local agent allow anchor answer
+    api apply approve approve-batch approve-sanitized approver approver-grant archive
+    at-rest attach attach-seal audit author authorize batch bench benchmark bind
+    bind-record-checks boot-check browser-accessibility business-decision
+    business-decisions calibrate campaign canary canary-record cancel capture certify
+    check cleanup clear-hold close cohort-receipt collect compare compile compile-agent
+    compose confirm confirm-surfaces connect connector console countersign create decide
+    declare decline deferred demo demo-record deploy diff disable disallow disambiguate
+    disclose doctor dossier down draft drills egress-audit eligibility emit-mcp
+    emit-skill enable encrypt enroll entities estimate eval evict exceptions explain
+    export file fleet flight flow for-each from-demo gate guard handoff health hooks
+    import induce init init-ci inspect install intake item-approval jit judgment-cases
+    kernel key keygen keys known-ids label learn ledger lint list local-seal login mark
+    materialize-approved mcpify mock narration no-outbound notices off on onboard pf
+    plan policy pool prepare probe process profile proof propose propose-qualification
+    proxy public pull purge push qualify quickstart readiness receipt reconcile record
+    recovery redact-report register reject release repair replay report report-break
+    report-run research resolve restart restore resume revert review review-sanitized
+    roles rollback rotate-token route run run-case sample sanitize scaffold-verifier
+    schema seal sections send serve serve-execute serve-reward service services
+    set-effect set-identity set-risk settle setup shadow show shred sign sign-policy
+    silent-saves simulate skill stage standard-changes start status stop submit summary
+    support-bundle teach teach-authorization teach-branch telemetry test timestamp
     timestamp-baseline train triage trust trust-runner tutorial undo uninstall up
     validate-hosted variants verify verify-run version view visualize watch workflow
     wrap wrap-dispatch
@@ -143,30 +142,31 @@ _COMMAND_NAMES = _words(
 
 _FLAG_NAMES = _words(
     """
-    actor-role agent agent-request allow-actions allow-model-grounding
-    allow-plaintext-token allow-surface-override allow-test-key allow-trusted-code
-    allow-unencrypted allow-unenforced-egress allow-unsigned alpha-max api-actuator
-    app approve-unverified-writes arl attend attest-non-phi audio audit-sample
-    authorization authorize-uncertain-retry auto-approve backend benchmark break-it
-    browser by calendar capture capture-network check checkpoint client cohort-id
-    complete-read config contracts count delta demo demo-app destination-kind
-    device-name dir disable display-base dry-run durable duration enable event-uid
-    exclude-already-sampled explain fault-gate force found guard guided headed
-    headless held-out help hold host human-yield i-accept-unscrubbed image input
-    install-browser interactive interactive-record json key-dir ledger ledger-row
-    limit linux-allow-physical-input list local-grounding max-samples min-samples model
-    more name narration-model no-audio no-auto-repair no-break no-browser
-    no-confirm-params no-egress-block no-encrypt no-hold no-input no-ledger-row
-    no-open no-receipt no-restart no-revert no-save no-scrub no-teach no-video
-    observe-only once open out output overwrite own owner pagination-complete
-    pagination-incomplete pairing path pause-on-call pixel-verify-enabled platform
-    pool-name port print-service probe-baseline probe-reads production public-key
-    rate rdp-host reason receipts receipts-dir recording recurrence refresh-trust
-    remote-decisions report require-approval reset revert roll-back runtime
-    sample-rate secret-ref seed self-repair server show-browser since
-    start state state-dir status stop-before-effect storage strict strict-templates
-    task tasks title token trusted-host undo uri url verbose verify version video watch
-    with-check workers worklist write yes
+    accepted-outcomes actor-role agent agent-request allow-actions allow-model-grounding
+    allow-empty-baseline allow-plaintext-token allow-surface-override allow-test-key
+    allow-trusted-code allow-unencrypted allow-unenforced-egress allow-unsigned
+    alpha-max api-actuator app approve-unverified-writes arl attend attest-non-phi audio
+    audit-sample authorization authorize-uncertain-retry auto-approve backend baseline
+    benchmark break-it browser by calendar candidate capture capture-network check
+    checkpoint client cohort-id complete-read config contracts count delta demo demo-app
+    destination-kind device-name dir disable display-base dry-run durable duration
+    enable event-uid exclude-already-sampled explain fail-on-regression fault-gate force
+    found guard guided headed headless held-out help hold host human-yield
+    i-accept-unscrubbed image input install-browser interactive interactive-record json
+    key-dir ledger ledger-row limit linux-allow-physical-input list local-grounding
+    max-samples min-samples model more name narration-model no-audio no-auto-repair
+    no-break no-browser no-confirm-params no-egress-block no-encrypt
+    no-fail-on-regression no-hold no-input no-ledger-row no-open no-receipt no-restart
+    no-revert no-save no-scrub no-teach no-video observe-only once open out out-dir
+    output overwrite own owner pagination-complete pagination-incomplete pairing path
+    pause-on-call pixel-verify-enabled platform pool-name port print-service
+    probe-baseline probe-reads production public-key rate rdp-host reason receipts
+    receipts-dir recording recurrence refresh-trust remote-decisions report
+    require-approval reset revert roll-back runtime sample-rate secret-ref seed
+    self-repair server show-browser since start state state-dir status
+    stop-before-effect stopped-outcomes storage strict strict-templates task tasks title
+    token trusted-host undo uri url verbose verify version video watch with-check
+    workers worklist write yes
     """
 )
 
