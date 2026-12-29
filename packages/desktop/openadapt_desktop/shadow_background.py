@@ -171,6 +171,7 @@ class BackgroundObservationWorker:
         call_active_fn: CallActiveFn | None = None,
         clock: Callable[[], float] = time.time,
         use_os_hooks: bool = True,
+        semantic_discovery: Any | None = None,
     ) -> None:
         self._on_event = on_event
         self._config = config or BackgroundObservationConfig()
@@ -178,6 +179,14 @@ class BackgroundObservationWorker:
         self._call_active_fn: CallActiveFn = call_active_fn or _default_call_active_fn(data_dir)
         self._clock = clock
         self._use_os_hooks = use_os_hooks
+        self._semantic_discovery = semantic_discovery
+        if self._semantic_discovery is None and data_dir is not None:
+            try:
+                from openadapt_desktop.semantic_discovery import SemanticDiscoveryService
+
+                self._semantic_discovery = SemanticDiscoveryService(data_dir, clock=clock)
+            except (ImportError, OSError):
+                self._semantic_discovery = None
 
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
@@ -273,6 +282,22 @@ class BackgroundObservationWorker:
                 payload["y"] = int(y)
             self._events_observed += 1
         self._on_event(payload)
+        if self._semantic_discovery is not None:
+            try:
+                policy = self._semantic_discovery.get_policy()
+                if policy.get("tier") != "L0_off":
+                    vdi_names = {
+                        str(v).strip().lower() for v in policy.get("allowlist_vdi_windows", [])
+                    }
+                    is_vdi = win_owner.strip().lower() in vdi_names
+                    self._semantic_discovery.observe_event(
+                        app_owner=win_owner,
+                        action_kind=kind,
+                        window_title=win_title,
+                        is_vdi_window=is_vdi,
+                    )
+            except (OSError, ValueError, RuntimeError):
+                pass
         return True
 
     def _poll_loop(self) -> None:
