@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -75,7 +76,14 @@ def _observe(cmd: str, result: Any = None, *, engine: _Engine | None = None, **p
 
 
 def _assert_private(usage) -> None:
-    text = json.dumps(usage.sent).lower()
+    stripped = []
+    for payload in usage.sent:
+        distinct_id = payload.get("distinct_id")
+        if distinct_id is not None:
+            assert isinstance(distinct_id, str)
+            uuid.UUID(distinct_id)
+        stripped.append({k: v for k, v in payload.items() if k != "distinct_id"})
+    text = json.dumps(stripped).lower()
     for private in ("jane", "roe", "clinic", "oai_ingest", "1234", "chart"):
         assert private not in text
 
@@ -341,3 +349,41 @@ def test_the_session_counts_active_minutes_in_a_range(usage) -> None:
     session.close(wait=False)
     assert usage.names() == ["app_opened", "session_heartbeat", "app_closed"]
     assert usage.last()["active_minutes_bucket"] == "0-1"
+
+
+def test_private_check_ignores_random_hex_uuid_collisions() -> None:
+    """A random UUID distinct_id containing '1234' passes; leaking '1234' in properties fails."""
+    clean = SimpleNamespace(
+        sent=[
+            {
+                "event": "workflow_run_succeeded",
+                "distinct_id": "795ac23671234df79d07bc7e474e2686",
+                "properties": {"outcome": "VERIFIED"},
+            }
+        ]
+    )
+    _assert_private(clean)
+
+    leaked_prop = SimpleNamespace(
+        sent=[
+            {
+                "event": "workflow_run_succeeded",
+                "distinct_id": "795ac23671234df79d07bc7e474e2686",
+                "properties": {"host": "https://app.clinic.example/patients/1234"},
+            }
+        ]
+    )
+    with pytest.raises(AssertionError):
+        _assert_private(leaked_prop)
+
+    bad_id = SimpleNamespace(
+        sent=[
+            {
+                "event": "workflow_run_succeeded",
+                "distinct_id": "jane-roe-1234",
+                "properties": {"outcome": "VERIFIED"},
+            }
+        ]
+    )
+    with pytest.raises(ValueError):
+        _assert_private(bad_id)

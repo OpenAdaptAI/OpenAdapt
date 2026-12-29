@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,7 +31,14 @@ def _home(monkeypatch, tmp_path) -> None:
 
 
 def _clean(usage) -> None:
-    text = json.dumps(usage.sent)
+    stripped = []
+    for payload in usage.sent:
+        distinct_id = payload.get("distinct_id")
+        if distinct_id is not None:
+            assert isinstance(distinct_id, str)
+            uuid.UUID(distinct_id)
+        stripped.append({k: v for k, v in payload.items() if k != "distinct_id"})
+    text = json.dumps(stripped)
     for private in ("Jane", "Roe", "99812", "save_allergy", "chart", "penicillin"):
         assert private not in text
 

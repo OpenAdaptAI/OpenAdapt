@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,7 +90,14 @@ def _finished(folder: Path, **changed):
 
 
 def _assert_private(usage, folder: Path) -> None:
-    text = json.dumps(usage.sent)
+    stripped = []
+    for payload in usage.sent:
+        distinct_id = payload.get("distinct_id")
+        if distinct_id is not None:
+            assert isinstance(distinct_id, str)
+            uuid.UUID(distinct_id)
+        stripped.append({k: v for k, v in payload.items() if k != "distinct_id"})
+    text = json.dumps(stripped)
     for private in ("Jane", "Roe", "Chrome", "chart", "4242", str(folder), folder.name):
         assert private not in text
 
