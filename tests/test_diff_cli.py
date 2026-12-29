@@ -498,6 +498,26 @@ def test_a_blocked_call_never_shows_the_values_that_differed(
     assert "104" not in alone.text and "999" not in alone.text
 
 
+@pytest.mark.parametrize("key", ["record", "case", "visit"])
+def test_no_identity_value_is_shown_whatever_its_name(
+    tmp_path: Path, diff: Any, key: str
+) -> None:
+    for side, value in (("b", "PT-104"), ("c", "PT-999")):
+        safe = openadapt.wrap(
+            lambda note: {"saved": True},
+            pinned={key: value},
+            check=lambda out, *a, **k: True,
+        )
+        safe(note="A")
+        assert safe.last_receipt.outcome == "confirmed"
+        _saved(tmp_path / side, safe.last_receipt)
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 1 and "identity" in run.output
+    (card,) = run.cards
+    assert not re.search("104|999", run.text + json.dumps(card))
+    assert card["scrubbed"] is True
+
+
 @pytest.mark.parametrize("word", ["refuted", "uncertain", "blocked", "unchecked"])
 def test_no_wrap_reason_is_quoted(word: str) -> None:
     # An exception message or a request key can hold a value as well.

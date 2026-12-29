@@ -481,7 +481,8 @@ def _read_wrap(data: Mapping[str, Any]) -> dict[str, Any]:
     for pattern, text in _WRAP_REFUSALS:
         if pattern.match(reason):
             explanation = text
-    private: set[FieldPath] = set()
+    # All of it names the record, whatever the operator called the key.
+    private: set[FieldPath] = {(("field", "identity"),)}
     # A pass for another record, by a weaker check, or for a record that the
     # caller named and not the operator, is not the same pass.
     identity = data.get("identity") or {}
@@ -489,7 +490,7 @@ def _read_wrap(data: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(identity, dict) or not isinstance(declared, dict):
         raise ValueError("identity and declared_by must be objects")
     seen: dict[str, Any] = {"checked how": how, "identity": identity}
-    # Numbered, because a value under a name such as patient_id is never shown.
+    # Numbered, because nothing under identity is shown, its names included.
     for number, name in enumerate(sorted({*identity, *declared}), start=1):
         seen[f"identity value {number} set by"] = declared.get(name, "not recorded")
     checks = dict(_flatten(seen, private)) if passed else None

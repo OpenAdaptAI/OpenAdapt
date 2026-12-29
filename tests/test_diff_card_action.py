@@ -1126,6 +1126,42 @@ def test_a_signed_run_that_recovers_passes() -> None:
     assert len(item.changes) == 1
 
 
+def test_a_worse_confirmation_fails_the_step(tmp_path: Path, go: Any) -> None:
+    good = _write(tmp_path / "b", _vector("confirmation-recorded-as-intended"))
+    assert go(good, good).code == 0
+    for name in ("recorded-differently", "sent"):
+        worse = _write(tmp_path / name, _vector(f"confirmation-{name}"))
+        result = go(worse, good)
+        assert (result.code, result.out["status"]) == (1, "regressions")
+        assert "confirmation 1" in result.summary
+
+
+def test_a_blocked_wrap_call_shows_no_value_in_the_step(
+    tmp_path: Path, go: Any
+) -> None:
+    import openadapt
+
+    receipts = []
+    safe = openadapt.wrap(
+        lambda patient_id: True,
+        pinned={"patient_id": "PT-104"},
+        check=lambda out, *a, **k: True,
+    )
+    for value in ("PT-104", "PT-999"):
+        try:
+            safe(patient_id=value)
+        except openadapt.WrapBlockedError:
+            pass
+        receipts.append(safe.last_receipt.to_dict())
+    good, blocked = (_write(tmp_path / f"r{n}", r) for n, r in enumerate(receipts))
+    for named in ("VERIFIED", "VERIFIED,BLOCKED"):
+        result = go(blocked, good, f"--accepted-outcomes={named}")
+        assert result.out["status"] == "regressions"
+        shown = result.summary + result.report + json.dumps(result.cards)
+        assert not re.search("104|999", shown + result.printed)
+        assert result.cards["cards"][0]["scrubbed"] is True
+
+
 # --- Personal data and secrets ------------------------------------------------
 
 # Built from parts so that secret scanners don't take them for real keys.

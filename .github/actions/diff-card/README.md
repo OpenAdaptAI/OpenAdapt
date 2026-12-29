@@ -113,7 +113,7 @@ A filing receipt says `staged_pending_human_sign` both for a draft that was save
 
 Runs are paired by `task_id`, then `item_id`, then `workflow_id`. Without one of those, they are paired by file path inside the folder. If both inputs are single files and neither has an ID, the two are paired with each other. In folders, runs with different names are never paired: one is missing and the other is new.
 
-Folders are searched all the way down. In a run folder, one that holds `receipt.json` or `receipt.card.json`, only that receipt is read. The report says how many other JSON files were left out.
+Folders are searched all the way down. In a run folder, one that holds `receipt.json` or `receipt.card.json`, only that receipt is compared. The report says how many other JSON files were left out. A file from `write_comparison` among them is an error.
 
 **Signatures are not checked.** A receipt that was edited by hand is read as it stands. Run [`verify-seal`](../verify-seal/README.md) first if the receipts come from somewhere you don't control.
 
@@ -206,6 +206,7 @@ These are cut out of the cards, the report and the comment:
 - file paths;
 - passwords, API tokens and long strings that look like keys;
 - the reason in an `openadapt.wrap()` receipt, which can quote the values that didn't match. A fixed explanation is shown instead;
+- the names and values in a wrap receipt's `identity`. The report says that one changed, not what it was;
 - quoted text and IDs such as `AB-104` in any other reason;
 - values in fields with names such as `patient_name`, `dob` or `address`, and everything nested inside them.
 
