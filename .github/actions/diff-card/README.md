@@ -59,7 +59,10 @@ With `fail-on-regression: "true"` the step fails when:
 
 Saved values and save counts are compared on every pair, whatever the outcomes are. A run that was stopped and is now accepted has recovered: values it adds and its first save are expected, but a recorded value that changed or went missing still fails. For signed run records, a recovered run may also have its writes checked differently. If a change is intended, update the baseline.
 
-A run that saves fewer times with the same values is listed but doesn't fail the step.
+A run that saves fewer times with the same values is listed but doesn't fail the step, with two exceptions. An accepted run fails if it:
+
+- no longer saves at all, such as `VERIFIED` with 1 save to `VERIFIED` with 0;
+- wasn't accepted before and still saved more than once, such as `STOPPED` with 3 saves to `VERIFIED` with 2.
 
 ### Duplicate saves
 
@@ -117,6 +120,8 @@ Folders are searched all the way down. In a run folder, one that holds `receipt.
 
 On error, the counts are empty.
 
+The two paths keep consecutive spaces as they are. Line breaks are stripped from every output, so a value can't add an output of its own. A path input with a line break in it is refused.
+
 ## Case cards
 
 Each run that fails the check is also written to `case-cards-output` as a short card. You can post a card at [openadapt.ai/commons/case](https://openadapt.ai/commons/case) to ask other people whether they would accept the run.
@@ -150,7 +155,7 @@ These are cut out of the cards, the report and the comment:
 - social security numbers, dates, and any run of 7 or more digits;
 - file paths;
 - passwords, API tokens and long strings that look like keys;
-- values in fields with names such as `patient_name`, `dob` or `address`.
+- values in fields with names such as `patient_name`, `dob` or `address`, and everything nested inside them.
 
 Cards also drop HTML and code marks. If the text would still be refused by the page, the whole field is replaced. `scrubbed` is `true` on any card where something was removed.
 

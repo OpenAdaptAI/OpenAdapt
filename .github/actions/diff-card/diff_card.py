@@ -286,7 +286,15 @@ def refuse_or_scrub_text(raw: Any, limit: int) -> tuple[str, bool]:
 # Reading receipts
 # --------------------------------------------------------------------------
 
-FieldPath = tuple[str, ...]
+# One step into a saved record. The kind keeps apart steps that look the same:
+#   ("field", name)   a named field: a top-level key, or a {"field", "value"} entry
+#   ("occ", n)        the nth entry with that name in one list, from the second on
+#   ("key", name)     a key of a nested object
+#   ("index", n)      a position in a list, from 0
+#   ("source", name)  the part of the receipt, when two parts disagree on a field
+PathStep = tuple[str, "str | int"]
+FieldPath = tuple[PathStep, ...]
+_NAMED_STEPS = ("field", "key", "source")
 
 
 @dataclass(frozen=True)
@@ -349,16 +357,26 @@ def _show(name: str) -> str:
 
 
 def _flatten(value: Any, path: FieldPath = ()) -> Iterator[tuple[FieldPath, Any]]:
+    """Every value in a record with the path to it. No two paths are the same."""
     if isinstance(value, dict) and value:
+        # At the top, {"a": 1} and [{"field": "a", "value": 1}] say the same thing.
+        kind = "key" if path else "field"
         for key, inner in value.items():
-            yield from _flatten(inner, (*path, key))
+            yield from _flatten(inner, (*path, (kind, key)))
     elif isinstance(value, list) and value:
-        for index, inner in enumerate(value, start=1):
+        seen: dict[str, int] = {}
+        for index, inner in enumerate(value):
             name = inner.get("field") if isinstance(inner, dict) else None
             if isinstance(name, str) and "value" in inner and len(inner) == 2:
-                yield from _flatten(inner["value"], (*path, name))
+                # A list can name one field twice. Number the entry before going
+                # into it, so that its parts can't be mixed up with another's.
+                seen[name] = count = seen.get(name, 0) + 1
+                step: FieldPath = (("field", name),)
+                if count > 1:
+                    step += (("occ", count),)
+                yield from _flatten(inner["value"], (*path, *step))
             else:
-                yield from _flatten(inner, (*path, str(index)))
+                yield from _flatten(inner, (*path, ("index", index)))
     elif path:
         yield path, value
 
@@ -378,17 +396,9 @@ def _read_state(data: Mapping[str, Any]) -> dict[FieldPath, Any] | None:
         value = data[key]
         if not isinstance(value, (dict, list)):
             value = {"record": value}
-        fields: dict[FieldPath, Any] = {}
-        for name, leaf in _flatten(value):
-            # A list can name one field twice. Keep both, or a change is lost.
-            path, count = name, 1
-            while path in fields:
-                count += 1
-                path = (*name, str(count))
-            fields[path] = leaf
-        for path, leaf in fields.items():
-            while path in state and not same_value(state[path], leaf):
-                path = (key, *path)
+        for path, leaf in _flatten(value):
+            if path in state and not same_value(state[path], leaf):
+                path = (("source", key), *path)
             state[path] = leaf
     return state
 
@@ -408,7 +418,7 @@ def _read_run_lines(predicate: Mapping[str, Any]) -> dict[FieldPath, Any] | None
             names = ", ".join(str(s).replace("_", " ") for s in skipped)
             check += f", not checked: {names}"
         name = f"write {index} (step {line.get('step')})"
-        state[(name,)] = check
+        state[(("field", name),)] = check
     return state
 
 
@@ -928,8 +938,27 @@ def _key_words(key: str) -> str:
     return re.sub(r"[\s-]+", "_", name).lower()
 
 
-def _key_is_private(path: FieldPath) -> bool:
-    return bool(_PRIVATE_KEY_NAME.fullmatch(_key_words(path[-1].split(".")[-1])))
+def _split_at_private(path: FieldPath) -> tuple[FieldPath, FieldPath] | None:
+    """The path down to its first private name, and the rest. None if it has none.
+
+    Everything below a private name is private too, at any depth. A name with
+    dots in it, such as ``contact.email``, is checked part by part.
+    """
+    for at, (kind, name) in enumerate(path):
+        if kind not in _NAMED_STEPS:
+            continue
+        parts = str(name).split(".")
+        for end, part in enumerate(parts, start=1):
+            if _PRIVATE_KEY_NAME.fullmatch(_key_words(part)):
+                head = (*path[:at], (kind, ".".join(parts[:end])))
+                rest = tuple(("key", p) for p in parts[end:])
+                return head, (*rest, *path[at + 1 :])
+    return None
+
+
+def _is_label(name: str) -> bool:
+    """``patient name`` alone is a label, not data."""
+    return bool(name) and set(_key_words(name).split("_")) <= _LABEL_WORDS
 
 
 def show_outcome(run: Receipt) -> str:
@@ -945,18 +974,50 @@ def show_reason(run: Receipt) -> str:
     return clip(text, 200)
 
 
+def _show_step(kind: str, value: str | int) -> str:
+    # config[0] is a list position, "config 0" a key and "config #2" a repeat.
+    if kind == "index":
+        return f"[{value}]"
+    if kind == "occ":
+        return f" #{value}"
+    return f" {clean_text(_words(str(value)))}"
+
+
+def _field_words(path: FieldPath) -> str:
+    names = [i for i, (kind, _) in enumerate(path) if kind in _NAMED_STEPS]
+    if names:
+        last = names[-1]
+        label = str(path[last][1])
+        if _is_label(label):
+            # The label is safe to show. The keys above it may not be.
+            parent = f"{_field_words(path[:last])} " if last else ""
+            after = "".join(_show_step(*step) for step in path[last + 1 :])
+            return parent + _key_words(label).replace("_", " ") + after
+        # Check the names without the positions, which could split up a number.
+        name = " ".join(str(path[i][1]) for i in names)
+        words, scrubbed = scrub_text(_words(name))
+        if scrubbed or not words or scrub_text(name, keep_long_words=_is_slug(name))[1]:
+            return f"a {REDACTED} field"
+    text = "".join(_show_step(*step) for step in path)
+    return re.sub(r" +", " ", text).strip()
+
+
 def show_field(path: FieldPath) -> str:
     """A field name in words, so a long snake_case name isn't taken for a key."""
-    name = " ".join(path)
-    label = _key_words(path[-1])
-    if label and set(label.split("_")) <= _LABEL_WORDS:
-        # "patient name" alone is a label, not data. The keys above it may not be.
-        parent = f"{show_field(path[:-1])} " if len(path) > 1 else ""
-        return clip(parent + label.replace("_", " "), 60)
-    if scrub_text(name, keep_long_words=_is_slug(name))[1]:
-        return f"a {REDACTED} field"
-    words, scrubbed = scrub_text(_words(name))
-    return f"a {REDACTED} field" if scrubbed or not words else clip(words, 60)
+    split = _split_at_private(path)
+    if split is None:
+        return clip(_field_words(path), 60)
+    head, rest = split
+    text = _field_words(head)
+    for kind, value in rest:
+        # A key below a private name can be data: {"patient": {"Ann Lee": 1}}.
+        if kind in _NAMED_STEPS and not _is_label(str(value)):
+            text += f" {REDACTED}"
+        elif kind in _NAMED_STEPS:
+            text += " " + _key_words(str(value)).replace("_", " ")
+        else:
+            text += _show_step(kind, value)
+    return clip(text, 60)
 
 
 def show_value(path: FieldPath, value: Any, limit: int = 120) -> str:
@@ -964,7 +1025,7 @@ def show_value(path: FieldPath, value: Any, limit: int = 120) -> str:
         return "not present"
     if value == "" and isinstance(value, str):
         return "empty"
-    if _key_is_private(path):
+    if _split_at_private(path) is not None:
         return REDACTED
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return clip(scrub_text(text)[0], limit) or "empty"

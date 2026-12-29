@@ -126,7 +126,7 @@ def test_signed_run_records_are_read_from_the_payload() -> None:
     run = dc.parse_receipt(_vector("valid"), fallback_id="a", source="a.json")
     assert (run.outcome, run.item_id, run.has_own_id) == ("VERIFIED", "a", False)
     assert run.state is not None and len(run.state) == 2
-    assert "confirmed, read back" in run.state[("write 1 (step 2)",)]
+    assert "confirmed, read back" in run.state[(("field", "write 1 (step 2)"),)]
     assert run.saves is None
     stopped = dc.parse_receipt(_vector("valid-stopped"), fallback_id="a", source="a")
     assert stopped.outcome == "STOPPED"
@@ -151,7 +151,7 @@ def test_a_flat_receipt_card_is_read() -> None:
     run = dc.parse_receipt(card, fallback_id="x", source="x.json")
     assert (run.item_id, run.outcome, run.app, run.saves) == ("7", "STOPPED", "Calc", 0)
     assert run.claim == "The task is done."
-    assert run.state == {("record",): "Total is blank"}
+    assert run.state == {(("field", "record"),): "Total is blank"}
 
 
 @pytest.mark.parametrize(
@@ -360,7 +360,7 @@ def test_two_sources_for_one_field_are_both_kept() -> None:
     both = _run(persisted_state={"a": 1}, verified_fields={"a": 2})
     item = _pair(both, _run(persisted_state={"a": 1}, verified_fields={"a": 3}))
     assert [(c.path, c.before, c.after) for c in item.changes] == [
-        (("verified_fields", "a"), 2, 3)
+        ((("source", "verified_fields"), ("field", "a")), 2, 3)
     ]
 
 
@@ -368,7 +368,9 @@ def test_nested_and_listed_fields_are_compared_one_by_one() -> None:
     before = {"bill": {"lines": [{"field": "total", "value": 5}, {"q": 1}]}, "x.y": 1}
     after = {"bill": {"lines": [{"field": "total", "value": 6}, {"q": 1}]}, "x.y": 1}
     item = _pair(_run(persisted_state=before), _run(persisted_state=after))
-    assert [c.path for c in item.changes] == [("bill", "lines", "total")]
+    assert [c.path for c in item.changes] == [
+        (("field", "bill"), ("key", "lines"), ("field", "total"))
+    ]
 
 
 def test_a_signed_pair_compares_how_each_write_was_checked() -> None:
@@ -753,6 +755,121 @@ def test_private_names_inside_a_field_value_are_hidden(tmp_path: Path, go: Any) 
     assert "Ann" not in everything and "Bob" not in everything
 
 
+def _private_pairs() -> dict[str, tuple[Any, Any]]:
+    red, blue = "FixtureRed", "FixtureBlue"
+
+    def names(*values: Any) -> Any:
+        return _fields(*(("patient_name", v) for v in values))
+
+    def state(make: Any) -> tuple[Any, Any]:
+        return _run(persisted_state=make(red)), _run(persisted_state=make(blue))
+
+    return {
+        "repeated": (names("X", red), names("X", blue)),
+        "list": (names(["Alice", "Bob"]), names(["Alice", red])),
+        "list in a repeat": (names("X", ["Alice", red]), names("X", ["Alice", blue])),
+        "deep": (names({"a": [{"b": red}]}), names({"a": [{"b": blue}]})),
+        "added repeat": (names("Alice"), names("Alice", "Bob")),
+        "private parent": state(lambda v: {"patient": {"note": [v, "Alice"]}}),
+        "dotted parent": state(lambda v: {"contact.patient_name.x": v}),
+        "value as a key": state(lambda v: {"patient": {v: "Alice"}}),
+        "value as a dotted key": state(lambda v: {f"patient.{v}": "Alice"}),
+        "records in a list": state(
+            lambda v: {"rows": [{"field": "dob", "value": {"y": [v]}}]}
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", list(_private_pairs()))
+def test_nothing_below_a_private_name_is_shown(
+    tmp_path: Path, go: Any, case: str
+) -> None:
+    before, after = _private_pairs()[case]
+    base = _write(tmp_path / "b", before)
+    stopped = _write(tmp_path / "s", {**after, "outcome": STOP})
+    claimed = {**after, "agent_claim": after.get("verified_fields") or after}
+    for result in (
+        go(_write(tmp_path / "c", after), base),
+        go(_write(tmp_path / "d", claimed), base),
+        # With no baseline, the whole saved record is shown.
+        go(stopped),
+    ):
+        assert result.code == 1
+        (card,) = result.cards["cards"]
+        assert "(redacted)" in card["record"] and card["scrubbed"] is True
+        assert "redacted" in result.summary
+        shown = result.summary + result.report + result.printed + json.dumps(card)
+        for value in ("FixtureRed", "FixtureBlue", "Alice", "Bob"):
+            assert value not in shown, value
+
+
+@pytest.mark.parametrize("extra", [[], [("line", {"sku": "C", "qty": 1})]])
+def test_a_quantity_can_not_move_between_repeated_items(
+    tmp_path: Path, go: Any, extra: Any
+) -> None:
+    before = [("line", {"sku": "A", "qty": 2}), ("line", {"sku": "B"}), *extra]
+    after = [("line", {"sku": "A"}), ("line", {"sku": "B", "qty": 2}), *extra]
+    base = _write(tmp_path / "b", _fields(*before))
+    result = go(_write(tmp_path / "c", _fields(*after)), base)
+    assert (result.code, result.out["changed-effect-count"]) == (1, "1")
+    assert "line qty: 2 → not present" in result.summary
+    assert "line #\u200b2 qty: not present → 2" in result.summary
+    record = result.cards["cards"][0]["record"]
+    assert "line #2 qty: was not present, now 2." in record
+    assert go(base, base).code == 0
+
+
+def test_a_recovered_run_may_add_a_second_entry() -> None:
+    before = {**_fields(("line", {"sku": "A"})), "outcome": STOP}
+    item = _pair(before, _fields(("line", {"sku": "A"}), ("line", {"sku": "B"})))
+    assert (item.category, item.fails) == ("new_pass", False)
+
+
+@pytest.mark.parametrize("where", ["value", "nested", "repeat", "state"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ([1], {"0": 1}),
+        ([1], {"1": 1}),
+        ([], {}),
+        ([5, 6], [{"field": "1", "value": 5}, 6]),
+        ({"a": 1}, [{"field": "a", "value": 1}]),
+        ({"a": {"2": 1}}, [{"field": "a", "value": 0}, {"field": "a", "value": 1}]),
+    ],
+)
+def test_a_list_and_an_object_are_never_the_same(
+    tmp_path: Path, go: Any, where: str, before: Any, after: Any
+) -> None:
+    def run(value: Any) -> Any:
+        return {
+            "value": _fields(("config", value)),
+            "nested": _fields(("config", {"a": [value]})),
+            "repeat": _fields(("config", 0), ("config", value)),
+            "state": _run(persisted_state={"config": value}),
+        }[where]
+
+    folders = _write(tmp_path / "b", run(before)), _write(tmp_path / "c", run(after))
+    for baseline, candidate in (folders, folders[::-1]):
+        result = go(candidate, baseline)
+        assert (result.code, result.out["changed-effect-count"]) == (1, "1")
+        assert go(baseline, baseline).code == 0
+
+
+def test_list_positions_and_keys_are_shown_differently(tmp_path: Path, go: Any) -> None:
+    result = go(
+        _write(tmp_path / "c", _fields(("config", {"0": 1}))),
+        _write(tmp_path / "b", _fields(("config", [1]))),
+    )
+    assert "config\\[0\\]: 1 → not present" in result.summary
+    assert "config 0: not present → 1" in result.summary
+    record = result.cards["cards"][0]["record"]
+    assert "config[0]: was 1, now not present. config 0: was not present" in record
+
+
+def test_a_field_reads_the_same_as_a_key_or_a_list_entry() -> None:
+    assert not _pair(_run(verified_fields={"a": 1}), _fields(("a", 1))).changes
+
+
 def test_a_signed_run_that_recovers_passes() -> None:
     # A signed record holds how writes were checked, which a recovery changes.
     item = _pair(_vector("valid-stopped"), _vector("valid"))
@@ -883,7 +1000,7 @@ def test_private_field_names_hide_their_values(tmp_path: Path, go: Any) -> None:
     )
     everything = result.summary + json.dumps(result.cards)
     assert "Ann" not in everything and "Bob" not in everything
-    assert dc.show_value(("product_name",), "Lamp") == "Lamp"
+    assert dc.show_value((("field", "product_name"),), "Lamp") == "Lamp"
     assert "patient name:" in result.summary
     assert "A private field: was (redacted)" in result.cards["cards"][0]["record"]
     assert result.cards["cards"][0]["scrubbed"] is True
@@ -903,7 +1020,7 @@ def test_private_field_names_hide_their_values(tmp_path: Path, go: Any) -> None:
 def test_a_private_label_does_not_carry_its_parent_keys(
     path: tuple[str, ...], shown: str
 ) -> None:
-    assert dc.show_field(path) == shown
+    assert dc.show_field(tuple(("key", name) for name in path)) == shown
 
 
 def test_every_card_fits_the_limits_and_passes_the_site_rules() -> None:
@@ -1010,9 +1127,9 @@ def test_a_long_report_keeps_regressions_and_says_what_is_missing() -> None:
 
 
 def test_values_that_look_alike_are_told_apart() -> None:
-    change = dc.FieldChange(("total",), 1, "1")
+    change = dc.FieldChange((("field", "total"),), 1, "1")
     assert dc.show_pair(change) == ("1 (number)", "1 (text)")
-    change = dc.FieldChange(("a",), "word " * 50 + "x", "word " * 50 + "y")
+    change = dc.FieldChange((("field", "a"),), "word " * 50 + "x", "word " * 50 + "y")
     assert dc.show_pair(change)[1].endswith("(differs in the part not shown)")
 
 
