@@ -141,7 +141,9 @@ def test_reconcile_preserves_raw_rows_and_detects_all_mismatch_kinds() -> None:
     assert DiscrepancyKind.AMBIGUOUS_MATCH in kinds
 
 
-def test_disposition_session_blocks_until_sources_complete_and_all_adjudicated() -> None:
+def test_disposition_session_blocks_until_sources_complete_and_all_adjudicated() -> (
+    None
+):
     # 1. Incomplete source ALWAYS blocks finalization even if all rows are adjudicated.
     snap_ok = SourceSnapshot(
         source_id="erp",

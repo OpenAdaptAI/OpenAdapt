@@ -311,7 +311,9 @@ def reconcile_collections(
 
         # 3. Cross-row attribute comparisons (never auto-merged or substituted).
         if len(all_rows) > 1:
-            quantities = _distinct_normalized([r.quantity_or_strength for r in all_rows])
+            quantities = _distinct_normalized(
+                [r.quantity_or_strength for r in all_rows]
+            )
             if len(quantities) > 1:
                 discrepancies.append(
                     Discrepancy(
@@ -442,7 +444,9 @@ class DispositionSession:
         norm_key = canonical_key.strip().casefold()
         group = self._groups_by_norm_key.get(norm_key)
         if group is None:
-            raise KeyError(f"unknown canonical_key {canonical_key!r} in reconciliation diff")
+            raise KeyError(
+                f"unknown canonical_key {canonical_key!r} in reconciliation diff"
+            )
 
         clean_row_id: str | None = None
         if row_id is not None:
@@ -483,7 +487,8 @@ class DispositionSession:
             norm_key = group.canonical_key.strip().casefold()
             has_group_decision = norm_key in self._group_decisions
             has_duplicates = any(
-                d.kind == DiscrepancyKind.DUPLICATE_IN_SOURCE for d in group.discrepancies
+                d.kind == DiscrepancyKind.DUPLICATE_IN_SOURCE
+                for d in group.discrepancies
             )
 
             if has_duplicates:

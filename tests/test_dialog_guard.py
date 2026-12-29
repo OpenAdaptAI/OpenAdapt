@@ -107,7 +107,9 @@ def test_attach_playwright_page_halts_without_accept_or_dismiss(
     assert exc_info.value.event == recorded[0]
 
 
-def test_check_interstitials_allows_benign_allowlisted_and_halts_on_unexpected_or_critical() -> None:
+def test_check_interstitials_allows_benign_allowlisted_and_halts_on_unexpected_or_critical() -> (
+    None
+):
     guard = DialogGuard(
         allowed_overlay_ids=("session-help-tooltip",),
         clock=lambda: _NOW,

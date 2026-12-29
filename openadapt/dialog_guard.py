@@ -107,11 +107,10 @@ def _utc_now() -> datetime:
 
 def _classify_overlay_type(overlay: Mapping[str, str]) -> DialogType:
     raw = (
-        overlay.get("dialog_type")
-        or overlay.get("type")
-        or overlay.get("role")
-        or ""
-    ).strip().lower()
+        (overlay.get("dialog_type") or overlay.get("type") or overlay.get("role") or "")
+        .strip()
+        .lower()
+    )
     if raw in _PLAYWRIGHT_DIALOG_MAP:
         return DialogType(_PLAYWRIGHT_DIALOG_MAP[raw])
     if raw in {"modal", "modal_overlay", "dialog", "alertdialog"}:
@@ -196,7 +195,9 @@ class DialogGuard:
         surface = source_surface or getattr(page, "url", None) or "playwright_page"
 
         def _on_dialog(dialog: Any) -> None:
-            raw_type = str(getattr(dialog, "type", "unknown") or "unknown").strip().lower()
+            raw_type = (
+                str(getattr(dialog, "type", "unknown") or "unknown").strip().lower()
+            )
             mapped = _PLAYWRIGHT_DIALOG_MAP.get(raw_type)
             dialog_type = (
                 DialogType(mapped)
@@ -238,14 +239,12 @@ class DialogGuard:
 
             if is_critical or not is_allowed:
                 dialog_type = _classify_overlay_type(overlay)
-                message = (
-                    str(
-                        overlay.get("message")
-                        or overlay.get("text")
-                        or overlay.get("title")
-                        or overlay_id
-                        or "unexpected interstitial overlay detected"
-                    )
+                message = str(
+                    overlay.get("message")
+                    or overlay.get("text")
+                    or overlay.get("title")
+                    or overlay_id
+                    or "unexpected interstitial overlay detected"
                 )
                 surface = str(
                     overlay.get("source_surface")

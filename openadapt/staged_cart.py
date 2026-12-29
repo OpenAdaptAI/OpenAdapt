@@ -389,7 +389,9 @@ def stage_cart(
 ) -> StagedCartPlan:
     """Validate inputs and produce a deterministic, policy-enforced ``StagedCartPlan``."""
     active_policy = policy if policy is not None else CartPolicy()
-    current_time = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    current_time = (
+        now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    )
 
     # 1. Exact typed entity identity validation (never substring matching).
     if request.expected_entity_id is not None and not _exact_normalized_equal(
@@ -400,11 +402,8 @@ def stage_cart(
             f"entity_id {request.entity_id!r} does not exactly match "
             f"expected_entity_id {request.expected_entity_id!r}",
         )
-    if (
-        request.expected_secondary_entity_id is not None
-        and not _exact_normalized_equal(
-            request.secondary_entity_id, request.expected_secondary_entity_id
-        )
+    if request.expected_secondary_entity_id is not None and not _exact_normalized_equal(
+        request.secondary_entity_id, request.expected_secondary_entity_id
     ):
         raise StagedCartValidationError(
             "secondary_entity_id_mismatch",
@@ -423,7 +422,10 @@ def stage_cart(
 
     validated_variables: dict[str, Any] = {}
     for var in template.variables:
-        if var.name not in request.filled_variables or request.filled_variables[var.name] is None:
+        if (
+            var.name not in request.filled_variables
+            or request.filled_variables[var.name] is None
+        ):
             if var.required:
                 raise StagedCartValidationError(
                     "missing_required_variable",
@@ -470,7 +472,10 @@ def stage_cart(
                         f"Item {item.item_id!r} ({item.label}) is prohibited from automated "
                         f"staging and requires manual decision."
                     ),
-                    details={"item_id": item.item_id, "risk_tier": item.risk_tier.value},
+                    details={
+                        "item_id": item.item_id,
+                        "risk_tier": item.risk_tier.value,
+                    },
                 )
             )
             continue
@@ -498,7 +503,10 @@ def stage_cart(
                             f"Constrained item {item.item_id!r} ({item.label}) is not "
                             f"allowlisted by tenant CartPolicy and requires manual decision."
                         ),
-                        details={"item_id": item.item_id, "risk_tier": item.risk_tier.value},
+                        details={
+                            "item_id": item.item_id,
+                            "risk_tier": item.risk_tier.value,
+                        },
                     )
                 )
                 continue
@@ -712,7 +720,9 @@ def verify_staged_cart_readback(
             )
         elif missing_ids:
             reason_code = "missing_items"
-            detail = f"Partial staging detected: missing expected item(s) {missing_ids!r}."
+            detail = (
+                f"Partial staging detected: missing expected item(s) {missing_ids!r}."
+            )
         elif extra_ids:
             reason_code = "extra_items"
             detail = f"Unexpected extra item(s) detected in cart: {extra_ids!r}."

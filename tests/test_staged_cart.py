@@ -22,7 +22,9 @@ from openadapt.staged_cart import (
 _NOW = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
 
 
-def _sample_template(*, last_reviewed_iso: str = "2026-05-01T00:00:00Z") -> TemplateDefinition:
+def _sample_template(
+    *, last_reviewed_iso: str = "2026-05-01T00:00:00Z"
+) -> TemplateDefinition:
     return TemplateDefinition(
         template_id="tpl-po-standard",
         name="Standard Purchase Order Bundle",
@@ -189,14 +191,19 @@ def test_stage_cart_never_silently_omits_prohibited_or_unapproved_items() -> Non
         assert "NOT STAGED" in excluded.display_notice
 
     assert excluded_by_id["line-prohibited-1"].reason == "prohibited_auto_stage"
-    assert excluded_by_id["line-constrained-1"].reason == "constrained_preapproved_not_allowed"
+    assert (
+        excluded_by_id["line-constrained-1"].reason
+        == "constrained_preapproved_not_allowed"
+    )
     assert (
         excluded_by_id["line-std-prechecked"].reason
         == "default_prechecked_requires_explicit_approval"
     )
 
 
-def test_stage_cart_allows_constrained_and_prechecked_when_explicitly_permitted() -> None:
+def test_stage_cart_allows_constrained_and_prechecked_when_explicitly_permitted() -> (
+    None
+):
     tpl = _sample_template()
     policy = CartPolicy(
         allow_constrained_preapproved=True,
