@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -869,6 +870,26 @@ def _derive_pack_keys(
     }
 
 
+def _entity_id_matches(expected: str, actual: str) -> bool:
+    """Return True iff *expected* matches *actual* as an exact normalized value or token.
+
+    Prevents partial substring matches such as ``"123"`` matching ``"12345"``,
+    ``"123.45"``, ``"123-45"``, or ``"Ann"`` matching ``"Anne"``.
+    """
+    expected_norm = expected.strip().casefold()
+    actual_norm = actual.strip().casefold()
+    if not expected_norm or not actual_norm:
+        return False
+    if expected_norm == actual_norm:
+        return True
+    prefix_guard = r"(?<!\d\.)" if expected_norm[0].isdigit() else ""
+    suffix_guard = r"(?!\.\d)" if expected_norm[-1].isdigit() else ""
+    pattern = (
+        rf"(?<![\w-]){prefix_guard}{re.escape(expected_norm)}{suffix_guard}(?![\w-])"
+    )
+    return re.search(pattern, actual_norm) is not None
+
+
 def _check_mutation_preconditions(
     ctx: _RunContext, pre_steps: Sequence[dict[str, Any]], entity_id: str
 ) -> None:
@@ -884,9 +905,10 @@ def _check_mutation_preconditions(
         _enforce_scope(ctx, "mutation", path_override=ov)
         _run_non_mutating_step(ctx, step)
         ctx.steps_executed.append(str(step["id"]))
-    if entity_id not in _call_driver(
+    observed_identity = _call_driver(
         ctx.driver.read_text, op.identity_selector, max_chars=mc
-    ):
+    )
+    if not _entity_id_matches(entity_id, observed_identity):
         raise WrapBlockedError(
             f"Identity mismatch at {op.identity_selector!r}", code="identity_mismatch"
         )
