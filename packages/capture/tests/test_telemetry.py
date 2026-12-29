@@ -89,14 +89,21 @@ def _finished(folder: Path, **changed):
     return SimpleNamespace(**{**facts, **changed})
 
 
+def _assert_uuid4_hex(value: object) -> None:
+    assert isinstance(value, str)
+    parsed = uuid.UUID(value)
+    assert parsed.version == 4 and value == parsed.hex
+
+
 def _assert_private(usage, folder: Path) -> None:
     stripped = []
     for payload in usage.sent:
-        distinct_id = payload.get("distinct_id")
-        if distinct_id is not None:
-            assert isinstance(distinct_id, str)
-            uuid.UUID(distinct_id)
-        stripped.append({k: v for k, v in payload.items() if k != "distinct_id"})
+        _assert_uuid4_hex(payload.get("distinct_id"))
+        props = dict(payload.get("properties") or {})
+        _assert_uuid4_hex(props.pop("session_id", None))
+        stripped.append(
+            {**{k: v for k, v in payload.items() if k != "distinct_id"}, "properties": props}
+        )
     text = json.dumps(stripped)
     for private in ("Jane", "Roe", "Chrome", "chart", "4242", str(folder), folder.name):
         assert private not in text

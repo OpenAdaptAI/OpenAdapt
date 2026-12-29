@@ -75,14 +75,21 @@ def _observe(cmd: str, result: Any = None, *, engine: _Engine | None = None, **p
     return telemetry_hooks.observe(engine, cmd, {**PRIVATE, **params}, handler)
 
 
+def _assert_uuid4_hex(value: Any) -> None:
+    assert isinstance(value, str)
+    parsed = uuid.UUID(value)
+    assert parsed.version == 4 and value == parsed.hex
+
+
 def _assert_private(usage) -> None:
     stripped = []
     for payload in usage.sent:
-        distinct_id = payload.get("distinct_id")
-        if distinct_id is not None:
-            assert isinstance(distinct_id, str)
-            uuid.UUID(distinct_id)
-        stripped.append({k: v for k, v in payload.items() if k != "distinct_id"})
+        _assert_uuid4_hex(payload.get("distinct_id"))
+        props = dict(payload.get("properties") or {})
+        _assert_uuid4_hex(props.pop("session_id", None))
+        stripped.append(
+            {**{k: v for k, v in payload.items() if k != "distinct_id"}, "properties": props}
+        )
     text = json.dumps(stripped).lower()
     for private in ("jane", "roe", "clinic", "oai_ingest", "1234", "chart"):
         assert private not in text
@@ -351,39 +358,54 @@ def test_the_session_counts_active_minutes_in_a_range(usage) -> None:
     assert usage.last()["active_minutes_bucket"] == "0-1"
 
 
-def test_private_check_ignores_random_hex_uuid_collisions() -> None:
-    """A random UUID distinct_id containing '1234' passes; leaking '1234' in properties fails."""
-    clean = SimpleNamespace(
-        sent=[
-            {
-                "event": "workflow_run_succeeded",
-                "distinct_id": "795ac23671234df79d07bc7e474e2686",
-                "properties": {"outcome": "VERIFIED"},
-            }
-        ]
-    )
-    _assert_private(clean)
+def test_private_check_ignores_random_hex_uuid_collisions(usage, monkeypatch) -> None:
+    """Random UUIDv4 distinct_id and session_id containing '1234' pass; leaks or non-v4 IDs fail."""
+    colliding_id = "795ac23671234df79d07bc7e474e2686"
+    usage.share()
+    monkeypatch.setattr(core, "_session", None)
+    monkeypatch.setattr(core.uuid, "uuid4", lambda: uuid.UUID(colliding_id))
+    _observe("run_workflow", {"outcome": "VERIFIED"})
+    assert usage.sent[0]["distinct_id"] == colliding_id
+    assert usage.sent[0]["properties"]["session_id"] == colliding_id
+    _assert_private(usage)
 
     leaked_prop = SimpleNamespace(
         sent=[
             {
                 "event": "workflow_run_succeeded",
-                "distinct_id": "795ac23671234df79d07bc7e474e2686",
-                "properties": {"host": "https://app.clinic.example/patients/1234"},
+                "distinct_id": colliding_id,
+                "properties": {
+                    "session_id": colliding_id,
+                    "host": "https://app.clinic.example/patients/1234",
+                },
             }
         ]
     )
     with pytest.raises(AssertionError):
         _assert_private(leaked_prop)
 
-    bad_id = SimpleNamespace(
-        sent=[
-            {
-                "event": "workflow_run_succeeded",
-                "distinct_id": "jane-roe-1234",
-                "properties": {"outcome": "VERIFIED"},
-            }
-        ]
-    )
-    with pytest.raises(ValueError):
-        _assert_private(bad_id)
+    for bad_payload in (
+        {
+            "event": "workflow_run_succeeded",
+            "distinct_id": "jane-roe-1234",
+            "properties": {"session_id": colliding_id},
+        },
+        {
+            "event": "workflow_run_succeeded",
+            "distinct_id": "00000000000000000000000000001234",
+            "properties": {"session_id": colliding_id},
+        },
+        {
+            "event": "workflow_run_succeeded",
+            "distinct_id": colliding_id,
+            "properties": {"session_id": "jane-roe-1234"},
+        },
+        {
+            "event": "workflow_run_succeeded",
+            "distinct_id": colliding_id,
+            "properties": {"session_id": "00000000000000000000000000001234"},
+        },
+        {"event": "workflow_run_succeeded", "distinct_id": colliding_id, "properties": {}},
+    ):
+        with pytest.raises((AssertionError, ValueError)):
+            _assert_private(SimpleNamespace(sent=[bad_payload]))
