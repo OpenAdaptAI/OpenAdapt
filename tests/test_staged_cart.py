@@ -344,3 +344,132 @@ def test_verify_staged_cart_readback_n_of_n_and_escalation() -> None:
         assert esc.verified is False
         assert esc.hold_required is True
         assert esc.retry_allowed is False
+
+
+def test_idempotency_key_distinguishes_secondary_entity_id() -> None:
+    tpl = _sample_template()
+    base_kwargs = {
+        "tenant_id": "tenant-acme",
+        "entity_id": "PO-123",
+        "filled_variables": {"cost_center": "CC-100", "delivery_date": "2026-07-01"},
+        "selected_item_ids": ["line-std-1"],
+        "window_key": "2026-06-15",
+    }
+    plan_sub_a = stage_cart(
+        tpl,
+        StagedCartRequest(secondary_entity_id="SUB-001", **base_kwargs),
+        now=_NOW,
+    )
+    plan_sub_b = stage_cart(
+        tpl,
+        StagedCartRequest(secondary_entity_id="SUB-002", **base_kwargs),
+        now=_NOW,
+    )
+    plan_sub_a_norm = stage_cart(
+        tpl,
+        StagedCartRequest(secondary_entity_id="  sub-001  ", **base_kwargs),
+        now=_NOW,
+    )
+
+    assert plan_sub_a.idempotency_key != plan_sub_b.idempotency_key
+    assert plan_sub_a.idempotency_key == plan_sub_a_norm.idempotency_key
+
+
+def test_verify_staged_cart_readback_parameter_verification() -> None:
+    tpl = TemplateDefinition(
+        template_id="tpl-param-check",
+        name="Parameterized Staging Bundle",
+        version="1.0.0",
+        last_reviewed_iso="2026-05-01T00:00:00Z",
+        variables=[
+            DeclaredVariable(
+                name="cost_center",
+                prompt="Cost center code",
+                required=True,
+                allowed_values=["CC-100", "CC-200"],
+            ),
+            DeclaredVariable(
+                name="unit_count",
+                prompt="Unit count",
+                required=True,
+                value_type="integer",
+            ),
+        ],
+        items=[
+            TemplateItem(
+                item_id="line-1",
+                label="Configured Hardware Kit",
+                category="hardware",
+                risk_tier=ItemRiskTier.STANDARD,
+                parameters={
+                    "cost_center": "{cost_center}",
+                    "quantity": "{unit_count}",
+                    "tier": "standard",
+                },
+                consumed_variables=["cost_center", "unit_count"],
+            ),
+        ],
+    )
+    plan = stage_cart(
+        tpl,
+        StagedCartRequest(
+            tenant_id="tenant-acme",
+            entity_id="PO-555",
+            secondary_entity_id="SUB-10",
+            filled_variables={"cost_center": "CC-100", "unit_count": 5},
+            selected_item_ids=["line-1"],
+            window_key="2026-06-15",
+        ),
+        now=_NOW,
+    )
+
+    # Matching parameters (including substituted variables) pass.
+    ok = verify_staged_cart_readback(
+        plan,
+        observed_items=[
+            {
+                "item_id": "line-1",
+                "parameters": {
+                    "cost_center": "CC-100",
+                    "quantity": 5,
+                    "tier": "standard",
+                },
+            }
+        ],
+        observed_cart_status="staged",
+    )
+    assert ok.status == "verified"
+    assert ok.verified is True
+    assert ok.parameter_mismatches == []
+
+    # Backwards compatibility: dict without 'parameters' still passes.
+    ok_no_params = verify_staged_cart_readback(
+        plan,
+        observed_items=[{"item_id": "line-1"}],
+        observed_cart_status="staged",
+    )
+    assert ok_no_params.status == "verified"
+    assert ok_no_params.verified is True
+
+    # Mismatched parameter fails closed with hold_required=True and retry_allowed=False.
+    bad = verify_staged_cart_readback(
+        plan,
+        observed_items=[
+            {
+                "item_id": "line-1",
+                "parameters": {
+                    "cost_center": "CC-100",
+                    "quantity": 50,
+                    "tier": "standard",
+                },
+            }
+        ],
+        observed_cart_status="staged",
+    )
+    assert bad.status == "mismatch"
+    assert bad.verified is False
+    assert bad.reason_code == "parameter_mismatch"
+    assert bad.hold_required is True
+    assert bad.retry_allowed is False
+    assert len(bad.parameter_mismatches) == 1
+    assert "line-1.quantity" in bad.parameter_mismatches[0]

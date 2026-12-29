@@ -8,8 +8,10 @@ envelopes wrapping Flow IR bundles on top of ``WorkstationProfile``,
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
+import math
 import re
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -32,10 +34,22 @@ from openadapt.capability_runtime import (
     PolicyGate,
     ProposedAction,
 )
+from openadapt.collection_disposition import DispositionSession
 from openadapt.desktop_native_adapter import (
     ActionRiskAssessment,
     ActionRiskClass,
     ActionRiskClassifier,
+)
+from openadapt.dialog_guard import DialogGuard, DialogHardHaltError
+from openadapt.dispatch_journal import (
+    DispatchJournal,
+    EntityHoldActiveError,
+    generate_boot_id,
+)
+from openadapt.staged_cart import (
+    CartReadbackResult,
+    StagedCartPlan,
+    verify_staged_cart_readback,
 )
 from openadapt.workflow_pack import (
     DEFAULT_MAX_READ_CHARS,
@@ -61,6 +75,7 @@ from openadapt.workstation_profile import (
     ProfileVerificationError,
     SignedWorkstationProfile,
     WorkstationProfile,
+    canonical_json_bytes,
     verify_workstation_profile,
 )
 from openadapt.wrap_sdk import WrapBlockedError
@@ -151,7 +166,7 @@ def _call_driver(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     """Contain any driver exception (e.g. Playwright TimeoutError) as SurfaceDriverError."""
     try:
         return fn(*args, **kwargs)
-    except (WrapBlockedError, SurfaceDriverError):
+    except (WrapBlockedError, SurfaceDriverError, DialogHardHaltError):
         raise
     except Exception as exc:
         raise SurfaceDriverError(
@@ -325,9 +340,28 @@ class PlaywrightSurfaceDriver:
     """Governed SurfaceDriver wrapping a live Playwright ``Page`` (never in-page reload)."""
 
     def __init__(
-        self, page: Page, *, app_name: str = "chromium", timeout_ms: int = 10000
+        self,
+        page: Page,
+        *,
+        app_name: str = "chromium",
+        timeout_ms: int = 10000,
+        dialog_guard: DialogGuard | None = None,
     ) -> None:
-        self._page, self._app_name, self._timeout_ms = page, app_name, timeout_ms
+        self._page = page
+        self._app_name = app_name
+        self._timeout_ms = timeout_ms
+        self._dialog_guard = dialog_guard if dialog_guard is not None else DialogGuard()
+        self._attach_dialog_guard(page, source_surface=app_name)
+
+    @property
+    def dialog_guard(self) -> DialogGuard:
+        return self._dialog_guard
+
+    def _attach_dialog_guard(self, page: Any, *, source_surface: str) -> None:
+        if callable(getattr(page, "on", None)):
+            self._dialog_guard.attach_playwright_page(
+                page, source_surface=source_surface
+            )
 
     def surface_kind(self) -> str:
         return "web"
@@ -369,15 +403,19 @@ class PlaywrightSurfaceDriver:
         return _require_not_truncated(text, max_chars, f"field {selector!r}")
 
     def navigate(self, path: str) -> None:
+        self._dialog_guard.assert_clear()
         target = path if "://" in path else f"{self.current_origin()}{path}"
         self._page.goto(target, wait_until="domcontentloaded", timeout=self._timeout_ms)
+        self._dialog_guard.assert_clear()
 
     def read_text(
         self, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
     ) -> str:
+        self._dialog_guard.assert_clear()
         return self._read_page_text(self._page, selector, max_chars=max_chars)
 
     def read_control_label(self, selector: str, *, max_chars: int = 256) -> str:
+        self._dialog_guard.assert_clear()
         loc = self._single_locator(self._page, selector)
         raw = loc.evaluate(
             "el => (el.getAttribute('aria-label') || el.innerText || el.textContent "
@@ -392,20 +430,57 @@ class PlaywrightSurfaceDriver:
         return _require_not_truncated(raw, max_chars, f"label {selector!r}")
 
     def fill_text(self, selector: str, value: str) -> None:
+        self._dialog_guard.assert_clear()
         self._single_locator(self._page, selector).fill(value, timeout=self._timeout_ms)
+        self._dialog_guard.assert_clear()
 
     def click(self, selector: str) -> None:
+        self._dialog_guard.assert_clear()
         self._single_locator(self._page, selector).click(timeout=self._timeout_ms)
+        self._dialog_guard.assert_clear()
 
     def readback_fresh_get(
         self, path: str, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
     ) -> str:
+        self._dialog_guard.assert_clear()
         target = path if "://" in path else f"{self.current_origin()}{path}"
+        context = getattr(self._page, "context", None)
+        browser = getattr(context, "browser", None) if context is not None else None
+        if browser is not None and callable(getattr(browser, "new_context", None)):
+            ctx_kwargs: dict[str, Any] = {"service_workers": "block"}
+            storage_state_fn = getattr(context, "storage_state", None)
+            if callable(storage_state_fn):
+                ctx_kwargs["storage_state"] = storage_state_fn()
+            fresh_context = browser.new_context(**ctx_kwargs)
+            try:
+                fresh_page = fresh_context.new_page()
+                try:
+                    self._attach_dialog_guard(
+                        fresh_page, source_surface=f"{self._app_name}:readback"
+                    )
+                    fresh_page.goto(
+                        target,
+                        wait_until="domcontentloaded",
+                        timeout=self._timeout_ms,
+                    )
+                    self._dialog_guard.assert_clear()
+                    return self._read_page_text(
+                        fresh_page, selector, max_chars=max_chars
+                    )
+                finally:
+                    fresh_page.close()
+            finally:
+                fresh_context.close()
+
         fresh_page = self._page.context.new_page()
         try:
+            self._attach_dialog_guard(
+                fresh_page, source_surface=f"{self._app_name}:readback"
+            )
             fresh_page.goto(
                 target, wait_until="domcontentloaded", timeout=self._timeout_ms
             )
+            self._dialog_guard.assert_clear()
             return self._read_page_text(fresh_page, selector, max_chars=max_chars)
         finally:
             fresh_page.close()
@@ -426,6 +501,7 @@ class PackExecutionResult:
     reads: dict[str, str] = field(default_factory=dict)
     receipt: CapabilityReceipt | None = None
     steps_executed: tuple[str, ...] = ()
+    staged_cart_readback: CartReadbackResult | None = None
 
 
 def _build_operation_action_policy(
@@ -586,15 +662,55 @@ def _decode_and_extract_steps(
     return tuple(validated)
 
 
+def _is_json_value(value: Any) -> bool:
+    if value is None or isinstance(value, (str, bool, int)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, (list, tuple)):
+        return all(_is_json_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return all(isinstance(k, str) and _is_json_value(v) for k, v in value.items())
+    return False
+
+
+def _validate_json_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    validated: dict[str, Any] = {}
+    for key, value in params.items():
+        if not isinstance(key, str) or not _is_json_value(value):
+            raise WrapBlockedError(
+                f"Parameter {key!r} must be JSON-serializable",
+                code="invalid_param_type",
+            )
+        validated[key] = value
+    return validated
+
+
 def _param_str(params: Mapping[str, Any], name: str) -> str:
     if name not in params:
         raise WrapBlockedError(f"Missing parameter: {name!r}", code="missing_param")
     val = params[name]
-    if not isinstance(val, str):
-        raise WrapBlockedError(
-            f"Parameter {name!r} must be a string", code="invalid_param_type"
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise WrapBlockedError(
+                f"Parameter {name!r} must be a finite number",
+                code="invalid_param_type",
+            )
+        return str(val)
+    if isinstance(val, (list, tuple, Mapping)) and _is_json_value(val):
+        return json.dumps(
+            val, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
-    return val
+    raise WrapBlockedError(
+        f"Parameter {name!r} must be a JSON-serializable value",
+        code="invalid_param_type",
+    )
 
 
 def _step_val(
@@ -639,11 +755,15 @@ class _RunContext:
     steps_executed: list[str]
     reads: dict[str, str]
     mutating_steps: tuple[dict[str, Any], ...] = ()
+    dialog_guard: DialogGuard | None = None
+    staged_cart_readback: CartReadbackResult | None = None
 
 
 def _enforce_scope(
     ctx: _RunContext, action_kind: str, path_override: str | None = None
 ) -> None:
+    if ctx.dialog_guard is not None:
+        ctx.dialog_guard.assert_clear()
     if ctx.control_runtime is not None and ctx.control_runtime.panic_latched:
         ctx.abort_event.set()
         raise WrapBlockedError(
@@ -803,6 +923,8 @@ class _WorkflowPackActuator:
             )
         for step in ctx.mutating_steps:
             _enforce_scope(ctx, "mutation")
+            if ctx.dialog_guard is not None:
+                ctx.dialog_guard.assert_clear()
             act = step["action"]
             if act == "fill":
                 sel = str(step.get("selector") or "")
@@ -826,6 +948,8 @@ class _WorkflowPackActuator:
                 _call_driver(ctx.driver.click, sel)
             else:
                 _run_non_mutating_step(ctx, step)
+            if ctx.dialog_guard is not None:
+                ctx.dialog_guard.assert_clear()
             ctx.steps_executed.append(str(step["id"]))
         return ActuatorOutcome(
             self.actuator_id, self.kind, {"steps_executed": list(ctx.steps_executed)}
@@ -1007,6 +1131,10 @@ class WorkflowPackExecutor:
         reconciliation_pending_probe: Callable[[], bool] | None = None,
         local_datetime_fn: Callable[[], datetime] | None = None,
         clock: Callable[[], datetime] | None = None,
+        dialog_guard: DialogGuard | None = None,
+        dispatch_journal: DispatchJournal | None = None,
+        owner_boot_id: str | None = None,
+        lease_epoch: int = 1,
     ) -> None:
         self._signed_profile = signed_profile
         self._profile_trusted_keys = profile_trusted_keys
@@ -1029,6 +1157,10 @@ class WorkflowPackExecutor:
             "dt": local_datetime_fn,
         }
         self._clock = clock
+        self._dialog_guard = dialog_guard
+        self._dispatch_journal = dispatch_journal
+        self._owner_boot_id = owner_boot_id or generate_boot_id()
+        self._lease_epoch = lease_epoch
         self._guard_cache: tuple[str, int, WorkstationGuard] | None = None
         existing = getattr(self._runtime.router, "_actuators", {}).get(_ACTUATOR_ID)
         if isinstance(existing, _WorkflowPackActuator):
@@ -1036,6 +1168,12 @@ class WorkflowPackExecutor:
         else:
             self._actuator = _WorkflowPackActuator()
             self._runtime.router.register(self._actuator)
+
+    def _effective_dialog_guard(self) -> DialogGuard | None:
+        if self._dialog_guard is not None:
+            return self._dialog_guard
+        driver_guard = getattr(self._driver, "dialog_guard", None)
+        return driver_guard if isinstance(driver_guard, DialogGuard) else None
 
     def _active_guards(
         self, profile: WorkstationProfile
@@ -1183,15 +1321,28 @@ class WorkflowPackExecutor:
                 psha,
                 op.flow_bundle_sha256,
             )
+        try:
+            validated_params = _validate_json_params(params or {})
+        except WrapBlockedError as exc:
+            return PackExecutionResult(
+                "blocked",
+                str(getattr(exc, "code", "") or "invalid_param_type"),
+                str(exc),
+                operation_name,
+                pack.pack_id,
+                psha,
+                op.flow_bundle_sha256,
+            )
         ctx = _RunContext(
             op,
-            dict(params or {}),
+            validated_params,
             self._driver,
             self._active_guards(profile),
             self._control_runtime,
             self._runtime.abort_event,
             [],
             {},
+            dialog_guard=self._effective_dialog_guard(),
         )
         for step in steps:
             try:
@@ -1266,6 +1417,17 @@ class WorkflowPackExecutor:
         device_grant_verified: bool,
         flow_bundle: Mapping[str, Any] | str | bytes | None = None,
         min_pack_serial: int = 1,
+        dispatch_journal: DispatchJournal | None = None,
+        disposition_session: DispositionSession | None = None,
+        staged_cart_plan: StagedCartPlan | None = None,
+        staged_cart_readback_provider: Callable[
+            [StagedCartPlan, Mapping[str, Any]],
+            tuple[Sequence[str | Mapping[str, Any]], str],
+        ]
+        | None = None,
+        secondary_entity_id: str | None = None,
+        pre_state_sha256: str | None = None,
+        expected_post_state_sha256: str | None = None,
     ) -> PackExecutionResult:
         """Execute a confirmed mutating Flow IR operation through CapabilityRuntime."""
         if device_grant_verified is not True:
@@ -1288,6 +1450,57 @@ class WorkflowPackExecutor:
             return exc.result
 
         fsha = op.flow_bundle_sha256
+        try:
+            validated_params = _validate_json_params(params)
+        except WrapBlockedError as exc:
+            return PackExecutionResult(
+                "blocked",
+                str(getattr(exc, "code", "") or "invalid_param_type"),
+                str(exc),
+                operation_name,
+                pack.pack_id,
+                psha,
+                fsha,
+            )
+
+        if disposition_session is not None:
+            if callable(getattr(disposition_session, "check_finalization", None)):
+                fin_check = disposition_session.check_finalization()
+                can_fin = bool(fin_check.can_finalize)
+                reasons = list(fin_check.blocking_reasons)
+            else:
+                raw_fin = disposition_session.can_finalize()
+                if isinstance(raw_fin, tuple):
+                    can_fin = bool(raw_fin[0])
+                    reasons = list(raw_fin[1])
+                else:
+                    can_fin = bool(getattr(raw_fin, "can_finalize", raw_fin))
+                    reasons = list(getattr(raw_fin, "blocking_reasons", []))
+            if not can_fin:
+                return PackExecutionResult(
+                    "blocked",
+                    "disposition_not_finalized",
+                    "; ".join(reasons) or "disposition session cannot be finalized",
+                    operation_name,
+                    pack.pack_id,
+                    psha,
+                    fsha,
+                )
+
+        if staged_cart_plan is not None and not _entity_id_matches(
+            entity_id, staged_cart_plan.entity_id
+        ):
+            return PackExecutionResult(
+                "blocked",
+                "staged_cart_entity_mismatch",
+                f"staged_cart_plan.entity_id {staged_cart_plan.entity_id!r} "
+                f"does not match entity_id {entity_id!r}",
+                operation_name,
+                pack.pack_id,
+                psha,
+                fsha,
+            )
+
         if (
             not op.first_mutation_step_id
             or not op.identity_selector
@@ -1339,9 +1552,10 @@ class WorkflowPackExecutor:
                 fsha,
             )
 
+        dialog_guard = self._effective_dialog_guard()
         ctx = _RunContext(
             op,
-            dict(params),
+            validated_params,
             self._driver,
             self._active_guards(profile),
             self._control_runtime,
@@ -1349,9 +1563,10 @@ class WorkflowPackExecutor:
             [],
             {},
             mut_steps,
+            dialog_guard=dialog_guard,
         )
 
-        # Check WorkstationGuard BEFORE consuming the single-use approval nonce.
+        # Check WorkstationGuard & DialogGuard BEFORE consuming approval nonce.
         try:
             first_ov = (
                 _step_val(pre_steps[0], ctx.params, "path_param", "path")
@@ -1406,6 +1621,86 @@ class WorkflowPackExecutor:
             request_id=request_id,
             params=ctx.params,
         )
+
+        journal = (
+            dispatch_journal if dispatch_journal is not None else self._dispatch_journal
+        )
+        journal_started = False
+        if journal is not None:
+            intent_digest = hashlib.sha256(canonical_json_bytes(intent)).hexdigest()
+            pre_digest = pre_state_sha256 or (
+                str(ctx.params["prior_state_sha256"])
+                if isinstance(ctx.params.get("prior_state_sha256"), str)
+                and ctx.params["prior_state_sha256"].strip()
+                else compute_text_sha256(f"pre:{tenant_id}:{entity_id}:{request_id}")
+            )
+            post_digest = expected_post_state_sha256 or (
+                str(ctx.params["expected_post_state_sha256"])
+                if isinstance(ctx.params.get("expected_post_state_sha256"), str)
+                and ctx.params["expected_post_state_sha256"].strip()
+                else compute_text_sha256(f"post:{intent_digest}")
+            )
+            sec_id = (
+                secondary_entity_id
+                if secondary_entity_id is not None
+                else (
+                    staged_cart_plan.secondary_entity_id
+                    if staged_cart_plan is not None
+                    else None
+                )
+            )
+            try:
+                journal.begin_dispatch(
+                    operation_id=request_id,
+                    tenant_id=tenant_id,
+                    entity_id=entity_id,
+                    secondary_entity_id=sec_id,
+                    intent_sha256=intent_digest,
+                    pre_state_sha256=pre_digest,
+                    expected_post_state_sha256=post_digest,
+                    owner_boot_id=self._owner_boot_id,
+                    lease_epoch=self._lease_epoch,
+                )
+                journal_started = True
+            except EntityHoldActiveError as exc:
+                if self._control_runtime is not None:
+                    self._control_runtime.complete_mutation(request_id)
+                return PackExecutionResult(
+                    "needs_reconciliation",
+                    "entity_hold_active",
+                    str(exc),
+                    operation_name,
+                    pack.pack_id,
+                    psha,
+                    fsha,
+                )
+
+        def _independent_verifier(_outcome: ActuatorOutcome) -> bool:
+            if not _verify_mutation_readback(ctx, entity_id, self._api_readback):
+                return False
+            if staged_cart_plan is not None:
+                if staged_cart_readback_provider is not None:
+                    obs_items, obs_status = staged_cart_readback_provider(
+                        staged_cart_plan, ctx.params
+                    )
+                elif (
+                    "observed_staged_items" in ctx.params
+                    and "observed_cart_status" in ctx.params
+                ):
+                    obs_items = ctx.params["observed_staged_items"]
+                    obs_status = str(ctx.params["observed_cart_status"])
+                else:
+                    return False
+                cart_rb = verify_staged_cart_readback(
+                    staged_cart_plan,
+                    observed_items=obs_items,
+                    observed_cart_status=obs_status,
+                )
+                ctx.staged_cart_readback = cart_rb
+                if not cart_rb.verified:
+                    return False
+            return True
+
         self._actuator.set_context(ctx)
         try:
             receipt = self._runtime.execute(
@@ -1415,16 +1710,47 @@ class WorkflowPackExecutor:
                 precondition_check=lambda: _check_mutation_preconditions(
                     ctx, pre_steps, entity_id
                 ),
-                independent_verifier=lambda _o: _verify_mutation_readback(
-                    ctx, entity_id, self._api_readback
-                ),
+                independent_verifier=_independent_verifier,
                 signed_approval=approval_envelope,
                 trusted_approval_key=approval_trusted_key,
                 preferred_actuator_id=_ACTUATOR_ID,
                 tenant_id=tenant_id,
             )
+        except BaseException as exc:
+            if journal is not None and journal_started:
+                journal.mark_uncertain(
+                    request_id, reason=f"{type(exc).__name__}: {exc}"
+                )
+            raise
         finally:
             self._actuator.set_context(None)
+
+        if dialog_guard is not None and dialog_guard.halted:
+            if journal is not None and journal_started:
+                journal.mark_uncertain(request_id, reason="dialog_hard_halt")
+            if self._control_runtime is not None:
+                self._control_runtime.set_last_error_code("dialog_hard_halt")
+            dialog_guard.assert_clear()
+
+        if journal is not None and journal_started:
+            if receipt.status == "confirmed":
+                journal.settle_terminal(
+                    request_id,
+                    confirmed=True,
+                    receipt_sha256=receipt.receipt_sha256
+                    or compute_text_sha256(f"confirmed:{request_id}"),
+                )
+            elif receipt.status in {"blocked_policy", "blocked_precondition"}:
+                journal.settle_terminal(
+                    request_id,
+                    confirmed=False,
+                    receipt_sha256=receipt.receipt_sha256
+                    or compute_text_sha256(f"rejected:{request_id}:{receipt.detail}"),
+                )
+            else:
+                journal.mark_uncertain(
+                    request_id, reason=receipt.detail or receipt.status
+                )
 
         if self._control_runtime is not None:
             if receipt.status == "needs_reconciliation":
@@ -1455,6 +1781,7 @@ class WorkflowPackExecutor:
             dict(ctx.reads),
             receipt,
             tuple(ctx.steps_executed),
+            ctx.staged_cart_readback,
         )
 
 

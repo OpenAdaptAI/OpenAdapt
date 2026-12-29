@@ -298,6 +298,7 @@ class CartReadbackResult(BaseModel):
     missing_item_ids: list[str] = Field(default_factory=list)
     extra_item_ids: list[str] = Field(default_factory=list)
     duplicate_item_ids: list[str] = Field(default_factory=list)
+    parameter_mismatches: list[str] = Field(default_factory=list)
 
 
 def _exact_normalized_equal(left: str, right: str) -> bool:
@@ -362,6 +363,7 @@ def _compute_idempotency_key(
     *,
     tenant_id: str,
     entity_id: str,
+    secondary_entity_id: str,
     template_id: str,
     template_version: str,
     filled_variables: Mapping[str, Any],
@@ -371,6 +373,7 @@ def _compute_idempotency_key(
     payload = {
         "tenant_id": tenant_id,
         "entity_id": entity_id,
+        "secondary_entity_id": secondary_entity_id.strip().casefold(),
         "template_id": template_id,
         "template_version": template_version,
         "filled_variables": dict(filled_variables),
@@ -610,6 +613,7 @@ def stage_cart(
     idempotency_key = _compute_idempotency_key(
         tenant_id=request.tenant_id,
         entity_id=request.entity_id,
+        secondary_entity_id=request.secondary_entity_id,
         template_id=template.template_id,
         template_version=template.version,
         filled_variables=validated_variables,
@@ -634,15 +638,61 @@ def stage_cart(
     )
 
 
-def _extract_observed_item_ids(
+def _resolve_template_value(value: Any, filled_variables: Mapping[str, Any]) -> Any:
+    """Substitute ``{var}`` / ``{{var}}`` placeholders using ``filled_variables``."""
+    if isinstance(value, str):
+        for var_name, var_val in filled_variables.items():
+            if value == f"{{{var_name}}}" or value == f"{{{{{var_name}}}}}":
+                return var_val
+        resolved = value
+        for var_name, var_val in filled_variables.items():
+            resolved = resolved.replace(f"{{{{{var_name}}}}}", str(var_val))
+            resolved = resolved.replace(f"{{{var_name}}}", str(var_val))
+        return resolved
+    if isinstance(value, Mapping):
+        return {
+            k: _resolve_template_value(v, filled_variables) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_resolve_template_value(elem, filled_variables) for elem in value]
+    return value
+
+
+def _strict_param_equal(expected: Any, observed: Any) -> bool:
+    """Compare parameter values strictly without Python ``True == 1`` conflation."""
+    if isinstance(expected, bool) or isinstance(observed, bool):
+        return type(expected) is type(observed) and expected == observed
+    if isinstance(expected, Mapping) and isinstance(observed, Mapping):
+        if set(expected.keys()) != set(observed.keys()):
+            return False
+        return all(
+            _strict_param_equal(expected[k], observed[k]) for k in expected.keys()
+        )
+    if isinstance(expected, list) and isinstance(observed, list):
+        if len(expected) != len(observed):
+            return False
+        return all(_strict_param_equal(e, o) for e, o in zip(expected, observed))
+    return bool(expected == observed)
+
+
+def _extract_observed_items(
     observed_items: Sequence[str | Mapping[str, Any]],
-) -> list[str]:
-    result: list[str] = []
+) -> tuple[list[str], list[tuple[str, Mapping[str, Any]]]]:
+    item_ids: list[str] = []
+    items_with_params: list[tuple[str, Mapping[str, Any]]] = []
     for entry in observed_items:
         if isinstance(entry, str):
             item_id = entry.strip()
         elif isinstance(entry, Mapping) and isinstance(entry.get("item_id"), str):
             item_id = entry["item_id"].strip()
+            if "parameters" in entry and entry["parameters"] is not None:
+                raw_params = entry["parameters"]
+                if not isinstance(raw_params, Mapping):
+                    raise StagedCartValidationError(
+                        "invalid_observed_parameters",
+                        f"observed item {item_id!r} parameters must be a mapping",
+                    )
+                items_with_params.append((item_id, raw_params))
         else:
             raise StagedCartValidationError(
                 "invalid_observed_item",
@@ -653,8 +703,39 @@ def _extract_observed_item_ids(
                 "empty_observed_item_id",
                 "observed item_id must be non-empty",
             )
-        result.append(item_id)
-    return result
+        item_ids.append(item_id)
+    return item_ids, items_with_params
+
+
+def _compare_item_parameters(
+    expected_plan: StagedCartPlan,
+    items_with_params: Sequence[tuple[str, Mapping[str, Any]]],
+) -> list[str]:
+    expected_by_id = {item.item_id: item for item in expected_plan.staged_items}
+    mismatches: list[str] = []
+    for item_id, observed_params in items_with_params:
+        expected_item = expected_by_id.get(item_id)
+        if expected_item is None:
+            continue
+        expected_params = _resolve_template_value(
+            expected_item.parameters, expected_plan.filled_variables
+        )
+        all_keys = sorted(set(expected_params.keys()) | set(observed_params.keys()))
+        for key in all_keys:
+            if key not in observed_params:
+                mismatches.append(
+                    f"{item_id}.{key}: missing (expected={expected_params[key]!r})"
+                )
+            elif key not in expected_params:
+                mismatches.append(
+                    f"{item_id}.{key}: unexpected (observed={observed_params[key]!r})"
+                )
+            elif not _strict_param_equal(expected_params[key], observed_params[key]):
+                mismatches.append(
+                    f"{item_id}.{key}: expected={expected_params[key]!r}, "
+                    f"observed={observed_params[key]!r}"
+                )
+    return mismatches
 
 
 def verify_staged_cart_readback(
@@ -673,16 +754,18 @@ def verify_staged_cart_readback(
     - Extra / unexpectedly auto-checked items.
     - Substituted items (both missing and extra).
     - Duplicate observed items.
+    - Any parameter mismatch when ``observed_items`` entries include ``parameters``.
     """
     expected_ids = sorted(item.item_id for item in expected_plan.staged_items)
     expected_set = set(expected_ids)
 
-    observed_list = _extract_observed_item_ids(observed_items)
+    observed_list, items_with_params = _extract_observed_items(observed_items)
     observed_counts = Counter(observed_list)
     observed_set = set(observed_counts)
     duplicate_ids = sorted(k for k, count in observed_counts.items() if count > 1)
     missing_ids = sorted(expected_set - observed_set)
     extra_ids = sorted(observed_set - expected_set)
+    param_mismatches = _compare_item_parameters(expected_plan, items_with_params)
 
     normalized_status = observed_cart_status.strip().casefold()
     allowed_normalized = {s.strip().casefold() for s in allowed_inactive_statuses}
@@ -709,6 +792,7 @@ def verify_staged_cart_readback(
             missing_item_ids=missing_ids,
             extra_item_ids=extra_ids,
             duplicate_item_ids=duplicate_ids,
+            parameter_mismatches=param_mismatches,
         )
 
     if missing_ids or extra_ids or duplicate_ids:
@@ -743,6 +827,23 @@ def verify_staged_cart_readback(
             missing_item_ids=missing_ids,
             extra_item_ids=extra_ids,
             duplicate_item_ids=duplicate_ids,
+            parameter_mismatches=param_mismatches,
+        )
+
+    if param_mismatches:
+        return CartReadbackResult(
+            status="mismatch",
+            verified=False,
+            hold_required=True,
+            retry_allowed=False,
+            reason_code="parameter_mismatch",
+            detail=(
+                f"Staged item parameter mismatch(es) detected: {param_mismatches!r}."
+            ),
+            observed_cart_status=observed_cart_status,
+            expected_item_ids=expected_ids,
+            observed_item_ids=observed_list,
+            parameter_mismatches=param_mismatches,
         )
 
     return CartReadbackResult(
