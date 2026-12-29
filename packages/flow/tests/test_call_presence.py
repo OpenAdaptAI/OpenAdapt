@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
+import sys
 import threading
 from typing import Any
+
+import pytest
 
 from openadapt_flow.runtime.call_presence import (
     CalendarBusyAdapter,
@@ -16,7 +20,10 @@ from openadapt_flow.runtime.call_presence import (
     MicrosoftGraphPresenceAdapter,
     ZoomPresenceAdapter,
 )
-from openadapt_flow.runtime.human_yield import HumanYieldMonitor
+from openadapt_flow.runtime.human_yield import (
+    HumanYieldMonitor,
+    Win32AudioCaptureMonitor,
+)
 
 
 def test_live_graph_and_zoom_presence_http_adapters() -> None:
@@ -190,3 +197,267 @@ def test_missing_dictation_observation_pauses():
 
     ctrl = EnterpriseCallPauseController(adapters=[], dictation_busy=unavailable)
     assert ctrl.evaluate().reasons == ("dictation_busy",)
+
+
+def test_a_listening_copilot_never_hides_a_call_another_signal_sees():
+    mic = ["DictationHelper.exe"]
+    frame = [""]
+    calendar = [False]
+    ctrl = EnterpriseCallPauseController(
+        adapters=[
+            HostAudioCameraAdapter(
+                mic_provider=lambda: mic,
+                camera_provider=lambda: [],
+                exempt_processes=["dictationhelper"],
+            ),
+            LocalVisualCallControlAdapter(lambda: frame[0]),
+            CalendarBusyAdapter(lambda: calendar[0], confidence="low"),
+        ],
+        policy=CallPausePolicy(clear_hold_s=0.0),
+        clock=lambda: 100.0,
+    )
+    assert not ctrl.evaluate().paused
+    # One medium signal alone would not pause; beside a copilot it does.
+    frame[0] = "Meeting 04:12 Mute Leave"
+    assert ctrl.evaluate().paused
+    frame[0] = ""
+    calendar[0] = True
+    assert ctrl.evaluate().paused
+    # Without the copilot the ordinary combining rule is unchanged.
+    mic.clear()
+    assert not ctrl.evaluate().paused
+
+
+def test_voice_copilots_reach_a_run_from_the_environment(monkeypatch):
+    from openadapt_flow.runtime import call_presence
+
+    for bad in ("", "not json", '"app.exe"', "[1]", "{}"):
+        monkeypatch.setenv(call_presence.VOICE_COPILOTS_ENV, bad)
+        assert call_presence.voice_copilots_from_env() == ()
+    monkeypatch.delenv(call_presence.VOICE_COPILOTS_ENV)
+    assert call_presence.voice_copilots_from_env() == ()
+
+    monkeypatch.setenv(call_presence.VOICE_COPILOTS_ENV, '["dictationhelper"]')
+    monkeypatch.setattr(
+        Win32AudioCaptureMonitor,
+        "active_capture_processes",
+        lambda self: self._filter(
+            self._probe_fn() if self._probe_fn else ["DictationHelper.exe", *others]
+        ),
+    )
+    monkeypatch.setattr(
+        call_presence, "_query_windows_active_camera_processes", lambda: []
+    )
+    others: list[str] = []
+    ctrl = EnterpriseCallPauseController.from_env(
+        policy=CallPausePolicy(clear_hold_s=0.0)
+    )
+    assert not ctrl.evaluate().paused
+    others.append("OtherCaller.exe")
+    assert ctrl.evaluate().paused
+
+
+def test_the_environment_list_follows_the_same_rules_as_desktop(monkeypatch):
+    from openadapt_flow.runtime import call_presence
+
+    def read(names: Any) -> tuple[str, ...]:
+        monkeypatch.setenv(call_presence.VOICE_COPILOTS_ENV, json.dumps(names))
+        return call_presence.voice_copilots_from_env()
+
+    assert read(["  Dictation.exe ", "dictation", "Scribe"]) == (
+        "Dictation.exe",
+        "Scribe",
+    )
+    assert len(read([f"app{i}" for i in range(32)])) == 32
+    assert read(["x" * 128]) == ("x" * 128,)
+    for bad in (
+        [f"app{i}" for i in range(33)],
+        ["ok", "x" * 129],
+        ["ok", "a\nb"],
+        ["ok", "/Apps/a"],
+        ["ok", "C:\\Apps\\a.exe"],
+        ["ok", "  "],
+        ["ok", ".exe"],
+    ):
+        assert read(bad) == (), bad
+
+
+def _signals(**change: Any) -> str:
+    return json.dumps(
+        {
+            "host_audio_camera": False,
+            "graph_presence": False,
+            "zoom_presence": False,
+            "pause_on_stale_required": True,
+            "clear_hold_s": 0,
+            **change,
+        }
+    )
+
+
+def test_a_run_checks_exactly_the_signals_its_caller_turned_on(monkeypatch):
+    from openadapt_flow.runtime import call_presence
+
+    monkeypatch.setenv(call_presence.GRAPH_TOKEN_ENV, "graph-token")
+    monkeypatch.setenv(call_presence.ZOOM_TOKEN_ENV, "zoom-token")
+    monkeypatch.setenv(call_presence.CALL_SIGNALS_ENV, _signals(graph_presence=True))
+    answer = {"activity": "InACall"}
+    monkeypatch.setattr(
+        call_presence, "_default_http_get_json", lambda *args: dict(answer)
+    )
+    ctrl = EnterpriseCallPauseController.from_env()
+    assert [adapter.name for adapter in ctrl.adapters] == ["microsoft_graph_presence"]
+    assert ctrl.evaluate().paused
+    answer["activity"] = "Available"
+    assert not ctrl.evaluate().paused
+    # An answer that doesn't say is not an all-clear.
+    answer["activity"] = "PresenceUnknown"
+    assert ctrl.evaluate().reasons == ("microsoft_graph_presence:stale_required",)
+
+    # Turned on without a token: the check can't run, so the run pauses.
+    monkeypatch.setenv(call_presence.GRAPH_TOKEN_ENV, "")
+    assert EnterpriseCallPauseController.from_env().evaluate().paused
+    monkeypatch.setenv(
+        call_presence.CALL_SIGNALS_ENV,
+        _signals(graph_presence=True, pause_on_stale_required=False),
+    )
+    assert not EnterpriseCallPauseController.from_env().evaluate().paused
+
+
+def test_an_invalid_signal_setting_stops_the_run(monkeypatch):
+    import pytest
+
+    from openadapt_flow.runtime import call_presence
+
+    for bad in (
+        "nope",
+        "[]",
+        "{}",
+        _signals(extra=True),
+        _signals(graph_presence="yes"),
+        _signals(clear_hold_s=301),
+        _signals(clear_hold_s=True),
+    ):
+        monkeypatch.setenv(call_presence.CALL_SIGNALS_ENV, bad)
+        with pytest.raises(ValueError, match="valid call-signal setting"):
+            EnterpriseCallPauseController.from_env()
+
+
+def test_a_failed_presence_check_never_repeats_the_token():
+    def broken(url: str, headers: Any, timeout_s: float) -> dict[str, Any]:
+        raise ValueError(f"Invalid header value {headers['Authorization']!r}")
+
+    for adapter in (MicrosoftGraphPresenceAdapter, ZoomPresenceAdapter):
+        signal = adapter(token_provider=lambda: "secret-token", http_get=broken).poll(0)
+        assert signal.stale and "secret-token" not in json.dumps(signal.to_audit_dict())
+
+
+class _Winreg:
+    """The registry calls the probe uses, over ``{path: values or error}``."""
+
+    HKEY_CURRENT_USER = object()
+
+    def __init__(self, keys: dict[str, Any]) -> None:
+        self.keys = keys
+
+    def OpenKey(self, _root: Any, path: str) -> Any:
+        path = path.split("ConsentStore\\")[-1]
+        found = self.keys.get(path, self.keys.get("*", FileNotFoundError("no key")))
+        if isinstance(found, Exception):
+            raise found
+        return contextlib.nullcontext((path, found))
+
+    def EnumKey(self, key: Any, index: int) -> str:
+        prefix = key[0] + "\\"
+        names = [
+            path.removeprefix(prefix)
+            for path in self.keys
+            if path.startswith(prefix) and "\\" not in path.removeprefix(prefix)
+        ]
+        if index >= len(names):
+            raise OSError("no more data")
+        return names[index]
+
+    def QueryValueEx(self, key: Any, name: str) -> tuple[int, int]:
+        if name not in key[1]:
+            raise FileNotFoundError(name)
+        return key[1][name], 11
+
+
+def _windows(monkeypatch: Any, keys: dict[str, Any]) -> None:
+    from openadapt_flow.runtime import human_yield
+
+    monkeypatch.setitem(sys.modules, "winreg", _Winreg(keys))
+    monkeypatch.setattr(human_yield.sys, "platform", "win32")
+
+
+_IN_USE = {"LastUsedTimeStart": 5, "LastUsedTimeStop": 0}
+_USED = {"LastUsedTimeStart": 5, "LastUsedTimeStop": 6}
+_DENIED = PermissionError("access denied")
+_QUIET = {
+    "microphone": {},
+    "microphone\\NonPackaged": {},
+    "microphone\\NonPackaged\\C:#Apps#old.exe": _USED,
+    "microphone\\never.used": {},
+    "webcam": {},
+}
+
+
+def test_a_windows_probe_that_reads_everything_is_clear(monkeypatch):
+    _windows(monkeypatch, _QUIET)
+    signal = HostAudioCameraAdapter().poll(1.0)
+    assert signal.active is False and signal.available is True
+    assert signal.stale is False and signal.error is None
+
+    _windows(
+        monkeypatch, {**_QUIET, "webcam\\NonPackaged": {}, "webcam\\Caller": _IN_USE}
+    )
+    assert HostAudioCameraAdapter().poll(1.0).reason == "camera:Caller"
+
+
+@pytest.mark.parametrize(
+    "denied",
+    [
+        {"*": _DENIED},
+        {**_QUIET, "microphone": _DENIED},
+        {**_QUIET, "microphone\\NonPackaged": _DENIED},
+        {**_QUIET, "microphone\\Caller": _DENIED},
+        {**_QUIET, "webcam": _DENIED},
+    ],
+    ids=["everything", "microphone", "desktop_apps", "one_app", "camera"],
+)
+def test_a_denied_windows_probe_is_unavailable_not_idle(monkeypatch, denied):
+    _windows(monkeypatch, denied)
+    signal = HostAudioCameraAdapter().poll(1.0)
+    assert signal.active is False
+    assert signal.available is False and signal.stale is True
+    assert signal.reason == "host_probe_unavailable"
+    assert "PermissionError" in signal.error and "access denied" not in signal.error
+    assert signal.to_audit_dict()["available"] is False
+    # The plain list still answers, so a run doesn't stop on a refused read.
+    assert Win32AudioCaptureMonitor().active_capture_processes() == []
+
+
+def test_a_call_that_was_seen_wins_over_a_denied_read(monkeypatch):
+    _windows(
+        monkeypatch,
+        {
+            **_QUIET,
+            "microphone\\Hidden": _DENIED,
+            "microphone\\NonPackaged\\C:#Apps#caller.exe": _IN_USE,
+            "webcam": _DENIED,
+        },
+    )
+    signal = HostAudioCameraAdapter(required=True).poll(1.0)
+    assert signal.active is True and signal.reason == "mic:caller.exe"
+    assert signal.available is False and signal.stale is False
+
+
+def test_a_probe_that_raises_does_not_escape():
+    def refuse():
+        raise PermissionError("access denied")
+
+    signal = HostAudioCameraAdapter(
+        mic_provider=lambda: [], camera_provider=refuse
+    ).poll(1.0)
+    assert signal.active is False and signal.available is False

@@ -488,6 +488,9 @@ class Win32AudioCaptureMonitor:
             if monitored_processes is not None
             else None
         )
+        #: Why the last read couldn't see every app, or ``None``. An empty list
+        #: beside a reason means "not known", not "no app is listening".
+        self.probe_error: str | None = None
 
     def _filter(self, raw_processes: Iterable[str]) -> list[str]:
         active: list[str] = []
@@ -505,17 +508,39 @@ class Win32AudioCaptureMonitor:
         return active
 
     def active_capture_processes(self) -> list[str]:
-        if self._probe_fn is not None:
-            return self._filter(self._probe_fn())
-        if sys.platform != "win32":
+        self.probe_error = None
+        try:
+            if self._probe_fn is not None:
+                return self._filter(self._probe_fn())
+            if sys.platform != "win32":
+                return []
+            return self._filter(_query_windows_active_mic_processes())
+        except CaptureProbeError as exc:
+            self.probe_error = str(exc)
+            return self._filter(exc.active)
+        except OSError as exc:
+            self.probe_error = capture_probe_failure("microphone", exc)
             return []
-        return self._filter(_query_windows_active_mic_processes())
 
 
-def _query_windows_active_mic_processes() -> list[
-    str
-]:  # pragma: no cover - Windows only
-    """Query Windows registry CapabilityAccessManager + WASAPI fallback for active mic use.
+class CaptureProbeError(OSError):
+    """Windows refused part of a microphone or camera check.
+
+    ``active`` holds the apps that were still seen, so a call that was visible
+    keeps pausing the run.
+    """
+
+    def __init__(self, message: str, active: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.active = list(active)
+
+
+def capture_probe_failure(device: str, exc: Exception) -> str:
+    return f"Couldn't read which apps use the {device} ({type(exc).__name__})."
+
+
+def _query_windows_active_mic_processes() -> list[str]:
+    """Query Windows registry CapabilityAccessManager for active mic use.
 
     Windows 10/11 maintains live per-process microphone usage timestamps under
     ``HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone``
@@ -525,15 +550,29 @@ def _query_windows_active_mic_processes() -> list[
     (Zoom, Chrome/Edge Meet, Webex, Slack, softphones) reliably without COM
     apartment conflicts on worker threads.
     """
+    return query_windows_capture_apps("microphone", "microphone")
+
+
+def query_windows_capture_apps(capability: str, device: str) -> list[str]:
+    """Apps using one ``ConsentStore`` capability now (empty off Windows).
+
+    A key that isn't there means no app used the device. A key Windows won't
+    open means nobody knows, so that raises :class:`CaptureProbeError` with
+    the apps that could still be read.
+    """
     if sys.platform != "win32":
         return []
-    import winreg  # type: ignore[import-not-found]
+    try:
+        import winreg
+    except ImportError as exc:
+        raise CaptureProbeError(capture_probe_failure(device, exc)) from exc
 
-    active: list[str] = []
     base = (
         r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager"
-        r"\ConsentStore\microphone"
+        rf"\ConsentStore\{capability}"
     )
+    active: list[str] = []
+    refused: list[OSError] = []
 
     def _scan_key(subpath: str) -> None:
         try:
@@ -542,8 +581,10 @@ def _query_windows_active_mic_processes() -> list[
                 while True:
                     try:
                         name = winreg.EnumKey(key, idx)
+                    except PermissionError:
+                        raise
                     except OSError:
-                        break
+                        break  # no more keys
                     idx += 1
                     child_path = f"{subpath}\\{name}"
                     if name == "NonPackaged":
@@ -557,12 +598,18 @@ def _query_windows_active_mic_processes() -> list[
                                 # NonPackaged keys use '#' in place of '\'
                                 clean = name.replace("#", "\\").rsplit("\\", 1)[-1]
                                 active.append(clean)
-                    except OSError:
-                        continue
-        except OSError:
+                    except FileNotFoundError:
+                        continue  # the app never used it, or was just removed
+                    except OSError as exc:
+                        refused.append(exc)
+        except FileNotFoundError:
             return
+        except OSError as exc:
+            refused.append(exc)
 
     _scan_key(base)
+    if refused:
+        raise CaptureProbeError(capture_probe_failure(device, refused[0]), active)
     return active
 
 

@@ -20,6 +20,7 @@ function actions(): TaskActions {
     onSample: vi.fn(),
     onCheck: vi.fn(),
     onRun: vi.fn(),
+    onOpenProposal: vi.fn(),
     onNeedsYou: vi.fn(),
     onWatch: vi.fn(),
     onExactChecks: vi.fn(),

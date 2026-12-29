@@ -9,6 +9,7 @@ operation that needs it.
 from __future__ import annotations
 
 import secrets
+from pathlib import Path
 
 # Look the keyring helpers up on the module at call time. Binding them by name
 # would bypass the test suite's in-memory keyring and reach the OS keychain.
@@ -45,11 +46,34 @@ def store_bundle_key(bundle_id: str, key: str) -> None:
         )
 
 
+def bundle_key_exists(bundle_id: str) -> bool:
+    """Whether a key is stored for ``bundle_id``. Raises when that can't be read.
+
+    A read that fails is not an absent key: saving over it, or removing it
+    after a failed save, could lock a person out of an earlier workflow.
+    """
+
+    exists = _store.entry_exists(_account(bundle_id))
+    if exists is None:
+        raise BundleKeyError(
+            "This computer's protected credential store couldn't be read, so nothing was saved."
+        )
+    return exists
+
+
+def _store_new_bundle_key(bundle_id: str, key: str) -> None:
+    """Persist a key for a new version, and never replace one already there."""
+
+    if bundle_key_exists(bundle_id):
+        raise BundleKeyError("Another workflow version already uses this key name.")
+    store_bundle_key(bundle_id, key)
+
+
 def generate_bundle_key(bundle_id: str) -> str:
     """Create and persist a high-entropy passphrase for a new sealed artifact."""
 
     key = secrets.token_urlsafe(48)
-    store_bundle_key(bundle_id, key)
+    _store_new_bundle_key(bundle_id, key)
     return key
 
 
@@ -61,7 +85,7 @@ def copy_bundle_key(source_bundle_id: str, destination_bundle_id: str) -> None:
         raise BundleKeyError(
             "The encrypted source workflow key is unavailable on this computer."
         )
-    store_bundle_key(destination_bundle_id, key)
+    _store_new_bundle_key(destination_bundle_id, key)
 
 
 def delete_bundle_key(bundle_id: str) -> None:
@@ -75,3 +99,11 @@ def bundle_key_environment(bundle_id: str) -> dict[str, str]:
 
     key = load_bundle_key(bundle_id)
     return {"OPENADAPT_BUNDLE_KEY": key} if key else {}
+
+
+def run_environment(bundle_id: str, data_dir: Path) -> dict[str, str]:
+    """The bundle's key plus the call checks and voice apps from Settings."""
+
+    from openadapt_desktop.call_detection_service import CallDetectionService
+
+    return {**CallDetectionService(data_dir).run_environment(), **bundle_key_environment(bundle_id)}
