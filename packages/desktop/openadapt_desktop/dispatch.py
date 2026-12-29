@@ -6351,8 +6351,6 @@ class EngineDispatcher:
     def runner_resume(self, **params: Any) -> dict:
         return self._runner_service().resume()
 
-    # ------------------------------------------- mobile decision portal
-
     def _portal_service(self) -> Any:
         """Lazily build the runner-local decision portal service."""
         if self.services.portal is None:
