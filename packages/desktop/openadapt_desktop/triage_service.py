@@ -722,6 +722,7 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         return _model_manager().import_catalog(catalog)
 
     from openadapt_desktop.call_detection_service import call_detection_handlers
+    from openadapt_desktop.semantic_discovery import semantic_discovery_handlers
     from openadapt_desktop.ticket_workbench import ticket_workbench_handlers
     from openadapt_desktop.virality_ugc import virality_ugc_handlers
 
@@ -740,4 +741,5 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         **call_detection_handlers(dispatcher),
         **ticket_workbench_handlers(dispatcher),
         **virality_ugc_handlers(dispatcher),
+        **semantic_discovery_handlers(dispatcher),
     }

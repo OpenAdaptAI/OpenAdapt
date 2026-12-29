@@ -1,6 +1,12 @@
 # CHANGELOG
 
 
+## v0.41.0 (2026-12-29)
+
+- Maintenance release.
+
+
+
 ## v0.40.0 (2026-12-28)
 
 ### Features
