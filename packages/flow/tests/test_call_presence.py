@@ -251,3 +251,98 @@ def test_voice_copilots_reach_a_run_from_the_environment(monkeypatch):
     assert not ctrl.evaluate().paused
     others.append("OtherCaller.exe")
     assert ctrl.evaluate().paused
+
+
+def test_the_environment_list_follows_the_same_rules_as_desktop(monkeypatch):
+    from openadapt_flow.runtime import call_presence
+
+    def read(names: Any) -> tuple[str, ...]:
+        monkeypatch.setenv(call_presence.VOICE_COPILOTS_ENV, json.dumps(names))
+        return call_presence.voice_copilots_from_env()
+
+    assert read(["  Dictation.exe ", "dictation", "Scribe"]) == (
+        "Dictation.exe",
+        "Scribe",
+    )
+    assert len(read([f"app{i}" for i in range(32)])) == 32
+    assert read(["x" * 128]) == ("x" * 128,)
+    for bad in (
+        [f"app{i}" for i in range(33)],
+        ["ok", "x" * 129],
+        ["ok", "a\nb"],
+        ["ok", "/Apps/a"],
+        ["ok", "C:\\Apps\\a.exe"],
+        ["ok", "  "],
+        ["ok", ".exe"],
+    ):
+        assert read(bad) == (), bad
+
+
+def _signals(**change: Any) -> str:
+    return json.dumps(
+        {
+            "host_audio_camera": False,
+            "graph_presence": False,
+            "zoom_presence": False,
+            "pause_on_stale_required": True,
+            "clear_hold_s": 0,
+            **change,
+        }
+    )
+
+
+def test_a_run_checks_exactly_the_signals_its_caller_turned_on(monkeypatch):
+    from openadapt_flow.runtime import call_presence
+
+    monkeypatch.setenv(call_presence.GRAPH_TOKEN_ENV, "graph-token")
+    monkeypatch.setenv(call_presence.ZOOM_TOKEN_ENV, "zoom-token")
+    monkeypatch.setenv(call_presence.CALL_SIGNALS_ENV, _signals(graph_presence=True))
+    answer = {"activity": "InACall"}
+    monkeypatch.setattr(
+        call_presence, "_default_http_get_json", lambda *args: dict(answer)
+    )
+    ctrl = EnterpriseCallPauseController.from_env()
+    assert [adapter.name for adapter in ctrl.adapters] == ["microsoft_graph_presence"]
+    assert ctrl.evaluate().paused
+    answer["activity"] = "Available"
+    assert not ctrl.evaluate().paused
+    # An answer that doesn't say is not an all-clear.
+    answer["activity"] = "PresenceUnknown"
+    assert ctrl.evaluate().reasons == ("microsoft_graph_presence:stale_required",)
+
+    # Turned on without a token: the check can't run, so the run pauses.
+    monkeypatch.setenv(call_presence.GRAPH_TOKEN_ENV, "")
+    assert EnterpriseCallPauseController.from_env().evaluate().paused
+    monkeypatch.setenv(
+        call_presence.CALL_SIGNALS_ENV,
+        _signals(graph_presence=True, pause_on_stale_required=False),
+    )
+    assert not EnterpriseCallPauseController.from_env().evaluate().paused
+
+
+def test_an_invalid_signal_setting_stops_the_run(monkeypatch):
+    import pytest
+
+    from openadapt_flow.runtime import call_presence
+
+    for bad in (
+        "nope",
+        "[]",
+        "{}",
+        _signals(extra=True),
+        _signals(graph_presence="yes"),
+        _signals(clear_hold_s=301),
+        _signals(clear_hold_s=True),
+    ):
+        monkeypatch.setenv(call_presence.CALL_SIGNALS_ENV, bad)
+        with pytest.raises(ValueError, match="valid call-signal setting"):
+            EnterpriseCallPauseController.from_env()
+
+
+def test_a_failed_presence_check_never_repeats_the_token():
+    def broken(url: str, headers: Any, timeout_s: float) -> dict[str, Any]:
+        raise ValueError(f"Invalid header value {headers['Authorization']!r}")
+
+    for adapter in (MicrosoftGraphPresenceAdapter, ZoomPresenceAdapter):
+        signal = adapter(token_provider=lambda: "secret-token", http_get=broken).poll(0)
+        assert signal.stale and "secret-token" not in json.dumps(signal.to_audit_dict())

@@ -127,4 +127,15 @@ For a microphone shared with a copilot, pass exact process names to
 The exemption leaves camera activity and other call signals in force. While
 an exempt app is listening, one other active signal is enough to pause. A
 run started from the command line reads the names from
-`OPENADAPT_VOICE_COPILOTS`, a JSON list. A bad value exempts nothing.
+`OPENADAPT_VOICE_COPILOTS`, a JSON list of at most 32 names. Each name has
+at most 128 printable characters and is never a path. A bad value exempts
+nothing.
+
+A program that starts runs can also set `OPENADAPT_CALL_SIGNALS`, a JSON
+object with `host_audio_camera`, `graph_presence`, `zoom_presence`,
+`pause_on_stale_required` (all booleans) and `clear_hold_s` (0 to 300). The
+run then checks exactly those signals. The tokens stay in
+`OPENADAPT_GRAPH_ACCESS_TOKEN` and `OPENADAPT_ZOOM_ACCESS_TOKEN`. With
+`pause_on_stale_required`, a service that is turned on but can't be read
+pauses the run. An invalid value stops the run before it starts. The command
+line doesn't install the calendar or on-screen meeting checks.
