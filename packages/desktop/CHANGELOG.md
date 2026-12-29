@@ -1,6 +1,16 @@
 # CHANGELOG
 
 
+## v0.42.0 (2026-12-29)
+
+### Features
+
+- **desktop**: edit recorded steps, review runs an agent proposes, and approve voice apps
+  - An agent on this computer can propose a run of an approved workflow. A person checks the values and starts it.
+  - Step edits, spoken commands and the approved voice app list need a newer OpenAdapt Flow than the 2.4.1 in these installers. Until then an installed copy says step edits and spoken commands aren't available, and the voice app list has no effect.
+
+
+
 ## v0.41.0 (2026-12-29)
 
 - Maintenance release.
