@@ -175,6 +175,15 @@ def configure_engine_logging(level: str) -> None:
     logger.add(sys.stderr, level=level, format=ENGINE_LOG_FORMAT, diagnose=False)
 
 
+def _close_usage_session() -> None:
+    try:
+        from openadapt_desktop.telemetry_hooks import session
+
+        session.close()
+    except Exception:
+        logger.debug("Telemetry app_closed skipped")
+
+
 def main() -> None:
     """Initialize the engine and start the appropriate mode."""
     from openadapt_desktop.private_fs import apply_private_umask
@@ -213,9 +222,9 @@ def main() -> None:
     logger.info("OpenAdapt Desktop Engine starting (v{version})", version=ENGINE_VERSION)
     logger.info("Storage mode: {mode}", mode=config.storage_mode)
     try:
-        from openadapt_desktop.telemetry import capture as telemetry_capture
+        from openadapt_desktop.telemetry_hooks import session
 
-        telemetry_capture("app_opened", {"surface": "engine"})
+        session.open()
     except Exception:
         logger.debug("Telemetry app_opened skipped")
 
@@ -296,6 +305,7 @@ def main() -> None:
         except Exception as exc:
             logger.warning("Chrome profiles didn't close cleanly: {}", type(exc).__name__)
         db.close()
+        _close_usage_session()
         logger.info("Engine stopped")
 
 

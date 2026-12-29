@@ -1,4 +1,4 @@
-"""Usage-stats consent and update-check settings for OpenAdapt Desktop.
+"""Usage-stats and update-check settings for OpenAdapt Desktop.
 
 Both settings live in the ``[privacy]`` table of the engine's non-secret
 config file (``~/.openadapt/config.toml``, overridable with
@@ -7,17 +7,17 @@ config file (``~/.openadapt/config.toml``, overridable with
 .. code-block:: toml
 
     [privacy]
-    usage_stats = "share"   # or "off"; absent until the person answers
+    usage_stats = "share"   # or "off"; absent means on
     update_check = true     # absent means on
 
-Environment variables always win over the file:
+Usage stats are on unless something turns them off. The order is the one in
+:mod:`openadapt_desktop._telemetry_core`, shared by every OpenAdapt package:
+this computer's ``policy.toml``, then ``DO_NOT_TRACK``, ``OPENADAPT_TELEMETRY``
+and ``OPENADAPT_TELEMETRY_ENABLED``, then the nearest ``pyproject.toml`` and
+the saved answer (here or in ``telemetry.json``). Settings can change only the saved answer, so
+:func:`usage_stats_managed_by` names any other rule that decides.
 
-* ``DO_NOT_TRACK=1``, ``OPENADAPT_TELEMETRY=0`` (or other falsy values), or
-  ``OPENADAPT_TELEMETRY_ENABLED=false`` turns usage stats off and suppresses
-  the first-launch question.
-* ``OPENADAPT_TELEMETRY_ENABLED=true`` turns usage stats on without asking
-  (for managed installs that decide centrally).
-* ``OPENADAPT_UPDATE_CHECK=false`` turns the update check off.
+``OPENADAPT_UPDATE_CHECK=false`` turns the update check off.
 """
 
 from __future__ import annotations
@@ -27,17 +27,14 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-try:
-    from loguru import logger
-except ImportError:  # pragma: no cover - desktop runtime always has loguru
-    import logging
-
-    logger = logging.getLogger("openadapt_desktop.privacy_settings")
+from openadapt_desktop import _telemetry_core as core
 
 UsageStats = Literal["share", "off"]
 
-_TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
+
+#: What :func:`core.telemetry_status` names when the saved answer decides.
+_SAVED_ANSWER = frozenset({"default", "config.toml", "telemetry.json"})
 
 
 def _env(name: str) -> str:
@@ -45,9 +42,7 @@ def _env(name: str) -> str:
 
 
 def config_path() -> Path:
-    from openadapt_desktop.config import _config_toml_path
-
-    return _config_toml_path()
+    return core.config_path()
 
 
 def state_dir() -> Path:
@@ -85,42 +80,31 @@ def _write_privacy_key(key: str, value: Any) -> None:
     path.write_text(_dumps_toml(data))
 
 
-def usage_stats_env_override() -> UsageStats | None:
-    """What the environment decides for usage stats, if anything."""
-    if _env("DO_NOT_TRACK") in _TRUTHY:
-        return "off"
-    # Established Flow/subprocess opt-out; falsy disables even with saved Share.
-    if _env("OPENADAPT_TELEMETRY") in _FALSY:
-        return "off"
-    enabled = _env("OPENADAPT_TELEMETRY_ENABLED")
-    if enabled in _FALSY:
-        return "off"
-    if enabled in _TRUTHY:
-        return "share"
-    return None
-
-
 def stored_usage_stats() -> UsageStats | None:
+    """The saved answer, or None while the person hasn't given one."""
     value = _read_privacy().get("usage_stats")
     return value if value in ("share", "off") else None
 
 
-def usage_stats_choice() -> UsageStats | None:
-    """The effective choice: environment first, then the saved answer."""
-    return usage_stats_env_override() or stored_usage_stats()
-
-
 def usage_stats_enabled() -> bool:
-    return usage_stats_choice() == "share"
+    return core.telemetry_status().enabled
 
 
-def should_ask_about_usage_stats() -> bool:
-    """True only before the person has answered and nothing in the env decides."""
-    return usage_stats_choice() is None
+def usage_stats_managed_by() -> str | None:
+    """The rule that decides over the saved answer, or None when Settings does."""
+    source = core.telemetry_status().source
+    return None if source in _SAVED_ANSWER else source
+
+
+def show_usage_stats_notice() -> bool:
+    """True until the person answers, while usage stats are on by default."""
+    enabled, source = core.telemetry_status()
+    return enabled and source == "default" and stored_usage_stats() is None
 
 
 def set_usage_stats(share: bool) -> None:
-    _write_privacy_key("usage_stats", "share" if share else "off")
+    """Save the answer. Turning off also deletes this computer's install id."""
+    core.set_telemetry_enabled(share)
 
 
 def update_check_env_disabled() -> bool:
@@ -140,11 +124,13 @@ def set_update_check(enabled: bool) -> None:
 
 def status() -> dict[str, Any]:
     """The settings as the Desktop window reads them."""
-    env_choice = usage_stats_env_override()
+    managed_by = usage_stats_managed_by()
     return {
-        "usage_stats": usage_stats_choice(),
-        "ask_usage_stats": should_ask_about_usage_stats(),
-        "usage_stats_managed_by_env": env_choice is not None,
+        "usage_stats": stored_usage_stats(),
+        "usage_stats_enabled": usage_stats_enabled(),
+        "show_usage_stats_notice": show_usage_stats_notice(),
+        "usage_stats_managed_by": managed_by,
+        "usage_stats_managed_by_env": (managed_by or "").startswith("env:"),
         "update_check": update_check_enabled(),
         "update_check_managed_by_env": update_check_env_disabled(),
     }

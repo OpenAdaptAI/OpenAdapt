@@ -39,6 +39,9 @@ from typing import Callable, Optional
 
 import click
 
+from openadapt import _cli_telemetry
+from openadapt._wrap_telemetry import seal_check
+from openadapt.telemetry_commands import telemetry
 from openadapt.version import __version__
 
 
@@ -51,6 +54,11 @@ class _FlowAliasCommand(click.Command):
 
 class _FlowFirstGroup(click.Group):
     """Present task names while retaining every original Click command."""
+
+    def main(self, *args, **kwargs):
+        # Usage stats: on unless turned off (`openadapt telemetry off`).
+        with _cli_telemetry.invocation(args[0] if args else kwargs.get("args")):
+            return super().main(*args, **kwargs)
 
     def list_commands(self, ctx):
         from openadapt.cli_tasks import TASKS
@@ -78,6 +86,9 @@ class _FlowFirstGroup(click.Group):
             code = getattr(exc, "exit_code", getattr(exc, "code", None))
             if code == 0 and ctx.meta.get("alias_help"):
                 click.echo("\n" + ctx.meta["alias_help"])
+            raise
+        except BaseException as exc:
+            _cli_telemetry.failed(exc)
             raise
 
     def get_command(self, ctx, name):
@@ -196,6 +207,8 @@ class _FlowFirstGroup(click.Group):
             # openadapt elsewhere on PATH has.
             _warn_about_launcher_conflicts()
         resolved = super().resolve_command(ctx, args)
+        if not ctx.resilient_parsing:
+            _cli_telemetry.resolved(resolved[1], args)
         if args == raw and not ctx.resilient_parsing:
             alias_notice(raw, ctx.command_path)
         return resolved
@@ -3676,16 +3689,20 @@ def _verify_receipts(argv: list[str], agent: Callable[[list[str]], int]) -> int:
         return 1
 
     try:
-        return verify_path(
+        return seal_check(
             target,
-            keys=keys,
-            extra=rest,
-            say=click.echo,
-            invoke_flow=_invoke_flow,
-            invoke_agent=agent,
-            legacy_folder=_verify_sealed_runs,
-            legacy_link=_verify_seal_link,
-            is_link=_is_seal_link,
+            _is_seal_link(target),
+            lambda: verify_path(
+                target,
+                keys=keys,
+                extra=rest,
+                say=click.echo,
+                invoke_flow=_invoke_flow,
+                invoke_agent=agent,
+                legacy_folder=_verify_sealed_runs,
+                legacy_link=_verify_seal_link,
+                is_link=_is_seal_link,
+            ),
         )
     except ImportError:
         click.echo(
@@ -3734,9 +3751,17 @@ def seal(command_ctx: click.Context) -> None:
     if args[:1] == ["claim"]:
         sys.exit(_claim_seals(args[1:]))
     if len(args) >= 2 and args[0] == "verify" and _is_seal_link(args[1]):
-        sys.exit(_verify_seal_link(args[1], args[2:]))
+        sys.exit(
+            seal_check(args[1], True, lambda: _verify_seal_link(args[1], args[2:]))
+        )
     if len(args) >= 2 and args[0] == "verify" and Path(args[1]).is_dir():
-        sys.exit(_verify_sealed_runs(Path(args[1]), args[2:]))
+        sys.exit(
+            seal_check(
+                args[1],
+                False,
+                lambda: _verify_sealed_runs(Path(args[1]), args[2:]),
+            )
+        )
     agent_main = _optional_engine_entrypoint(
         command_ctx, ("openadapt_agent.seal_cli", "openadapt_agent.cli")
     )
@@ -3744,7 +3769,11 @@ def seal(command_ctx: click.Context) -> None:
         click.echo("Error: this openadapt-agent cannot check Seals.", err=True)
         click.echo("Upgrade with: pip install --upgrade openadapt-agent", err=True)
         sys.exit(1)
-    sys.exit(int(agent_main(["seal", *command_ctx.args]) or 0))
+    if len(args) >= 2 and args[0] == "verify":
+        sys.exit(
+            seal_check(args[1], False, lambda: int(agent_main(["seal", *args]) or 0))
+        )
+    sys.exit(int(agent_main(["seal", *args]) or 0))
 
 
 def _seal_view_parser() -> argparse.ArgumentParser:
@@ -5307,6 +5336,9 @@ def doctor(backend: str | None, install_browser: bool, recording: bool):
             "[MISSING], or use a host that supports each [UNSUPPORTED] surface, "
             "and then run this command again."
         )
+
+
+main.add_command(telemetry)
 
 
 if __name__ == "__main__":

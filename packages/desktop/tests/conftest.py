@@ -266,3 +266,9 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.write_line(f"subprocesses that forked pytest: {len(_FORKS)}")
         for command in _FORKS:
             terminalreporter.write_line(f"  forked: {command[:200]}")
+
+
+@pytest.fixture(autouse=True)
+def _no_usage_stats(monkeypatch):
+    """Keep tests from sending usage stats, which are on by default."""
+    monkeypatch.setenv("DO_NOT_TRACK", "1")

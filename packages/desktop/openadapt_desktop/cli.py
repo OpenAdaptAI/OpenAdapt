@@ -103,6 +103,9 @@ def cmd_record(args: argparse.Namespace, engine: types.SimpleNamespace) -> None:
     recovered = controller.recover()
     if recovered:
         print(f"Recovered {len(recovered)} incomplete session(s)")
+        from openadapt_desktop.telemetry import capture as telemetry_capture
+
+        telemetry_capture("crash_recovered", {"count": len(recovered)})
 
     task = getattr(args, "task", None) or ""
     capture_id = controller.start(quality=args.quality, task_description=task)

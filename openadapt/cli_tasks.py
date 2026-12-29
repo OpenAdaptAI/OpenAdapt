@@ -30,6 +30,7 @@ LAUNCHER_TASKS = {
     "wrap": "Run an agent task, then reuse its checked compiled tool",
     "test": "Test an agent on real apps with planted faults, for CI",
     "audit": "Sample verified runs for statistical compliance spot-checks",
+    "telemetry": "See, inspect, or turn off anonymous usage stats",
 }
 TASKS.update(LAUNCHER_TASKS)
 

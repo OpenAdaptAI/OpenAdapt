@@ -2842,3 +2842,15 @@ def test_reopen_url_malformed_ipv4_and_bracketed_host_redacted(tmp_path, app, ke
     res = compiler.run(bad_bracket, {**_params(1), "member_id": "SECRET-99"})
     assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
     assert "SECRET-99" not in res.reason and "SECRET-99" not in res.receipt.reason
+
+
+def test_usage_stats_carry_the_outcome_and_no_values(tmp_path, app, key, usage):
+    usage.share()
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(FakeDriver(app), _params(1)).verified
+    run = usage.props("wrap_run_completed")
+    assert (run["wrap_path"], run["outcome"]) == ("auto_compile", "verified")
+    assert run["reopen_checked"] is True
+    sent = json.dumps(usage.sent)
+    for private in ("Lovelace", "ada1@", "M-0001", "new-member", "members"):
+        assert private not in sent

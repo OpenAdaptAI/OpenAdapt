@@ -44,7 +44,7 @@ import psutil
 from loguru import logger
 from tqdm import tqdm
 
-from openadapt_capture import platform, utils, video, window
+from openadapt_capture import platform, telemetry, utils, video, window
 from openadapt_capture.authentication import (
     AuthenticationBoundaryError,
     AuthenticationHandoff,
@@ -4510,6 +4510,7 @@ class Recorder:
                             self._ready_event.set()
                             self._ready_or_stopped_event.set()
                             self._transition_control("recording")
+                            telemetry.recording_started(self)
                         elif msg.get("type") == "record.stopping":
                             self._transition_control("finalizing")
                         elif msg.get("type") == "record.stopped":
@@ -4596,6 +4597,7 @@ class Recorder:
             self._stopped_event.set()
             self._ready_or_stopped_event.set()
             self._finalized_event.set()
+            telemetry.recording_finished(self)
 
     def __enter__(self) -> "Recorder":
         if sys.platform == "darwin" and (
@@ -4620,10 +4622,7 @@ class Recorder:
                 raise
 
         # Start status drain thread
-        self._status_thread = threading.Thread(
-            target=self._drain_status_pipe,
-            daemon=True,
-        )
+        self._status_thread = threading.Thread(target=self._drain_status_pipe, daemon=True)
         self._record_thread = threading.Thread(target=self._run_record)
         try:
             self._status_thread.start()
