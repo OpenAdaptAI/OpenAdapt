@@ -882,6 +882,76 @@ def test_a_place_that_is_private_in_one_run_is_private_in_both(
     _assert_hidden(go(candidate, baseline))
 
 
+@pytest.mark.parametrize("named_first", [True, False])
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize(
+    "where", ["persisted_state", "verified_fields", "reopened_record", "observed"]
+)
+def test_a_private_row_that_gains_or_loses_its_name_stays_hidden(
+    tmp_path: Path,
+    go: Any,
+    pr_env: dict[str, str],
+    where: str,
+    nested: bool,
+    named_first: bool,
+) -> None:
+    def folder(name: str, row: Any) -> Path:
+        # The row before it has a name too, so places and repeats don't line up.
+        rows = [{"field": "total", "value": 5}, row]
+        return _write(
+            tmp_path / name, _run(**{where: {"rows": rows} if nested else rows})
+        )
+
+    named = folder("n", {"field": "patient_name", "value": "FixtureRed"})
+    unnamed = folder("u", {"value": "FixtureRed"})
+    baseline, candidate = (named, unnamed) if named_first else (unnamed, named)
+    fake = FakeGitHub()
+    args = (candidate, baseline, "--post-pr-comment=true")
+    result = go(*args, env=pr_env, opener=fake.opener())
+    _assert_hidden(result)
+    assert "\\[1\\] value: " in result.summary
+    [(_, _, comment)] = fake.writes()
+    assert "redacted" in comment["body"]
+    card = json.dumps(result.cards)
+    for shown in (result.summary, result.report, result.printed, comment["body"], card):
+        assert "FixtureRed" not in shown
+
+
+@pytest.mark.parametrize("private_first", [True, False])
+@pytest.mark.parametrize("quantities", [(2, 3), (3, 2)])
+def test_a_private_entry_does_not_hide_the_next_one_with_its_name(
+    tmp_path: Path, go: Any, private_first: bool, quantities: tuple[int, int]
+) -> None:
+    def run(name: str, qty: int, outcome: str = "VERIFIED") -> Any:
+        entries = [
+            ("line", {"field": "patient_name", "value": name}),
+            ("line", {"qty": qty}),
+        ]
+        fields = _fields(*(entries if private_first else entries[::-1]))
+        return {**fields, "outcome": outcome}
+
+    old, new = quantities
+    same = _write(tmp_path / "b", run("FixtureRed", old))
+    results = [
+        go(_write(tmp_path / "c", run("FixtureRed", new)), same),
+        go(_write(tmp_path / "d", run("FixtureBlue", new)), same),
+        # With no baseline, the whole saved record is shown.
+        go(_write(tmp_path / "s", run("FixtureRed", new, STOP))),
+    ]
+    in_table = "line #\u200b2 qty" if private_first else "line qty"
+    in_card = "line #2 qty" if private_first else "line qty"
+    for result in results[:2]:
+        assert f"{in_table}: {old} → {new}" in result.summary
+        record = result.cards["cards"][0]["record"]
+        assert f"{in_card}: was {old}, now {new}." in record
+    assert f"{in_card}: {new}" in results[2].cards["cards"][0]["record"]
+    for result in results[1:]:
+        _assert_hidden(result)
+    for result in results:
+        shown = result.summary + result.report + result.printed
+        assert "Fixture" not in shown + json.dumps(result.cards)
+
+
 def test_a_private_object_stays_hidden_when_two_sources_disagree(
     tmp_path: Path, go: Any
 ) -> None:

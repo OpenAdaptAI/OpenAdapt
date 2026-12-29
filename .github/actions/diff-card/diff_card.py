@@ -397,6 +397,7 @@ def _flatten(
     """Every value in a record with the path to it. No two paths are the same.
 
     The path to each object that describes a private field is added to ``private``.
+    A list entry that is compared by its name has its place in the list added too.
     """
     if isinstance(value, dict) and value:
         if _describes_private(value):
@@ -416,6 +417,10 @@ def _flatten(
                 step: FieldPath = (("field", name),)
                 if count > 1:
                     step += (("occ", count),)
+                if _private_part(name):
+                    # The other run may have this row without its name, and then
+                    # only its place in the list says that it is private.
+                    private |= {(*path, *step), (*path, ("index", index))}
                 yield from _flatten(inner["value"], private, (*path, *step))
             else:
                 yield from _flatten(inner, private, (*path, ("index", index)))
@@ -997,7 +1002,8 @@ def _split_at_private(
     # The part of the receipt goes in front only when two parts disagree.
     start = 1 if path and path[0][0] == "source" else 0
     for at, (kind, name) in enumerate(path):
-        if at >= start and path[start:at] in private:
+        # "line #2" is next to the first "line", not inside it.
+        if at >= start and kind != "occ" and path[start:at] in private:
             return path[:at], path[at:]
         if kind not in _NAMED_STEPS:
             continue
