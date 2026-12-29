@@ -31,6 +31,7 @@ import { ApproverKeyCard } from "../ui/ApproverKey";
 import { OsWarning } from "../ui/OsWarning";
 import { RecentUsageEvents } from "../ui/PrivacyNotices";
 import { CallDetectionSettingsCard } from "../ui/CallDetectionSettingsCard";
+import { DiscoverySettingsCard } from "../ui/DiscoverySettingsCard";
 import { ShadowModeCard } from "../ui/ShadowMode";
 import { TriageSettingsCard } from "../ui/TriageSettingsCard";
 import {
@@ -315,6 +316,7 @@ export function Settings({
       />
 
       <ShadowModeCard />
+      <DiscoverySettingsCard />
       <TriageSettingsCard />
       <CallDetectionSettingsCard />
 
