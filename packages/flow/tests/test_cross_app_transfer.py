@@ -30,6 +30,7 @@ from openadapt_flow.cross_app_transfer import (
     verify_cross_app_entity_match,
     verify_receipt,
 )
+from openadapt_flow.verdict import FailClosed
 
 NOW = datetime(2026, 5, 12, 10, tzinfo=UTC)
 EXPORT = b"synthetic report"
@@ -573,18 +574,30 @@ def test_missing_verifier_blocks_before_writing(case: Case) -> None:
         ("read_active_entity", "blocked_entity_mismatch"),
         ("fill_form", "failed_write"),
         ("save_draft", "failed_write"),
+        ("click", "blocked_approval"),
+        ("reopen", "failed_readback"),
     ],
 )
+@pytest.mark.parametrize("error", [RuntimeError, FailClosed])
 def test_adapter_error_fails_closed(
-    case: Case, operation: str, expected: str, monkeypatch: pytest.MonkeyPatch
+    case: Case,
+    operation: str,
+    expected: str,
+    error: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fail(*args: object) -> None:
-        raise RuntimeError("Jane Doe 00042197")
+        raise error("Jane Doe 00042197")
 
-    monkeypatch.setattr(case.target, operation, fail)
+    if operation == "reopen":
+        case.runner = replace(case.runner, reopen_verifier=fail)
+    else:
+        owner = case if operation == "click" else case.target
+        monkeypatch.setattr(owner, operation, fail)
     receipt = case.run()
     assert receipt.status == expected
     assert "00042197" not in receipt.to_json()
+    assert receipt.verify(case.receipts.public_key())
     assert not case.reopened
 
 

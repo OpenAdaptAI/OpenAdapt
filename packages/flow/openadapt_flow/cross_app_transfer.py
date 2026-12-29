@@ -29,7 +29,7 @@ from pydantic import (
     ValidationError,
 )
 
-from openadapt_flow.verdict import Observed, observe
+from openadapt_flow.verdict import FailClosed, Observed, observe
 
 _VERSION: Final = "openadapt.cross-app-transfer/v1"
 _Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -288,7 +288,11 @@ def _primary_hash(entity: EntityIdentity | None) -> str | None:
 
 def _read(fn: Callable[[], object]) -> object:
     """Keep adapter errors and incomplete results out of the receipt."""
-    observation = observe(fn)
+    try:
+        observation = observe(fn)
+    except FailClosed:
+        # A save may already have landed. The caller still needs a receipt.
+        return None
     if isinstance(observation, Observed) and observation.complete:
         return observation.value
     return None
