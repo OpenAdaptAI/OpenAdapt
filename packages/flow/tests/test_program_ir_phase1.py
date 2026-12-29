@@ -24,6 +24,7 @@ from openadapt_flow.ir import (
     Step,
     Workflow,
 )
+from openadapt_flow.qualification import workflow_contract_sha256
 from openadapt_flow.runtime.replayer import Replayer
 from tests.test_replayer import FakeBackend, FakeVision, Match, click_step, make_png
 
@@ -118,6 +119,21 @@ def test_worked_example_roundtrips_through_bundle_save_load(bundle):
     w = loaded.steps[1].wait_until
     assert w.kind is PredicateKind.TEXT_PRESENT and w.text == "Save Encounter"
     assert w.timeout_s == 2.0
+
+
+def test_unset_voice_and_intake_preserve_param_spec_contract() -> None:
+    workflow = Workflow(
+        name="typed-input",
+        created_at="2026-01-01T00:00:00+00:00",
+        param_specs={"note": ParamSpec(name="note")},
+    )
+    spec = workflow.model_dump(mode="json")["param_specs"]["note"]
+    assert "voice" not in spec
+    assert "intake_field" not in spec
+    # Digest from 240900e2, before voice constraints were added.
+    assert workflow_contract_sha256(workflow) == (
+        "ee20e3577dace1d4bdfb07fe59afa475e625ac4359b8e63eb8d0df794cf3c2c5"
+    )
 
 
 # -- typed params supplied / defaulted at replay -----------------------------

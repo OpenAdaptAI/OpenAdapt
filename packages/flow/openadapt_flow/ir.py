@@ -1293,14 +1293,13 @@ class VoiceConstraints(BaseModel):
 class ParamSpec(BaseModel):
     """A typed input alongside the legacy Workflow.params defaults (RFC §2.2).
 
-    The example is also the replay default. Optional voice constraints are
-    part of the qualified workflow. A declared intake field requires trusted
-    provenance for the supplied value (#1890).
+    The example is the replay default. Qualification covers voice constraints.
+    A declared intake field requires trusted provenance for its value (#1890).
     """
 
     name: str
     type: ParamKind = ParamKind.STRING
-    voice: VoiceConstraints | None = Field(default=None, exclude_if=lambda v: v is None)
+    voice: VoiceConstraints | None = None
     example: Optional[Union[str, bool, int, float]] = Field(
         default=None,
         description="Recorded demo value; also the replay default when the "
@@ -1312,13 +1311,21 @@ class ParamSpec(BaseModel):
     )
     intake_field: Optional[str] = Field(
         default=None,
-        exclude_if=lambda v: v is None,
         description=(
             "Intake field name this parameter may be filled from. When set, "
             "a taught-tool call must match the registered intake provenance "
             "for that field, or it is refused."
         ),
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize_compatible(self, handler: Any) -> dict[str, Any]:
+        """Preserve existing contract digests on Pydantic versions before 2.12."""
+        data: dict[str, Any] = handler(self)
+        for key in ("voice", "intake_field"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
+        return data
 
 
 class PredicateKind(str, Enum):
