@@ -803,6 +803,107 @@ def test_nothing_below_a_private_name_is_shown(
             assert value not in shown, value
 
 
+def _described_shapes() -> dict[str, Any]:
+    """Records that name a private field in a value. Each takes the private value."""
+    row = {"field": "patient_name", "source": "screen"}
+    return {
+        "extra key in a list": lambda v: [{**row, "value": v}],
+        "extra key in a nested list": lambda v: {"rows": [{**row, "value": v}]},
+        "listed under name": lambda v: [{"name": "patient_name", "value": v}],
+        "listed under key": lambda v: [{"key": "patient_name", "value": v}],
+        "alone": lambda v: {"field": "patient_name", "value": v},
+        "alone under name": lambda v: {"name": "firstName", "value": v},
+        "alone under key": lambda v: {"key": "contact.email", "value": v},
+        "alone with an extra key": lambda v: {**row, "value": v},
+        "alone and nested": lambda v: {"form": {"field": "dob", "value": v}},
+        "capital keys": lambda v: {"form": {"Field": "Patient Name", "Value": v}},
+        "in a field entry": lambda v: [
+            {"field": "form", "value": {"field": "patient_name", "value": v}}
+        ],
+        "in a list in a field entry": lambda v: [
+            {"field": "form", "value": [{**row, "value": v}]}
+        ],
+        "in another value": lambda v: {"value": {"value": {**row, "value": v}}},
+        "sibling": lambda v: {"form": {**row, "shown_as": v}},
+        "sibling before the name": lambda v: {"form": {"shown_as": v, **row}},
+        "below a sibling": lambda v: {"form": {**row, "seen": [{"as": [v]}]}},
+        "below the value": lambda v: {"form": {**row, "value": {"a": [{"b": v}]}}},
+        "a key below the value": lambda v: {"form": {**row, "value": {v: 1}}},
+    }
+
+
+def _assert_hidden(result: Any) -> None:
+    assert result.code == 1
+    (card,) = result.cards["cards"]
+    assert "(redacted)" in card["record"] and card["scrubbed"] is True
+    assert "(redacted)" in result.summary.replace("\\", "")
+    shown = result.summary + result.report + result.printed + json.dumps(card)
+    for value in ("Ann", "Bob"):
+        assert value not in shown, value
+
+
+@pytest.mark.parametrize("where", ["persisted_state", "verified_fields", "observed"])
+@pytest.mark.parametrize("shape", list(_described_shapes()))
+def test_an_object_that_names_a_private_field_is_hidden(
+    tmp_path: Path, go: Any, shape: str, where: str
+) -> None:
+    make = _described_shapes()[shape]
+    base = _write(tmp_path / "b", _run(**{where: make("Ann")}))
+    changed = _run(**{where: make("Bob")})
+    claimed = {**changed, "agent_claim": make("Ann")}
+    _assert_hidden(go(_write(tmp_path / "c", changed), base))
+    result = go(_write(tmp_path / "d", claimed), base)
+    _assert_hidden(result)
+    assert "(redacted)" in result.cards["cards"][0]["claim"]
+    # With no baseline, the whole saved record is shown.
+    _assert_hidden(go(_write(tmp_path / "s", {**changed, "outcome": STOP})))
+    assert go(base, base).code == 0
+
+
+@pytest.mark.parametrize("described_first", [True, False])
+def test_a_place_that_is_private_in_one_run_is_private_in_both(
+    tmp_path: Path, go: Any, described_first: bool
+) -> None:
+    folders = [
+        _write(tmp_path / "x", _run(observed={"form": {"value": "Ann"}})),
+        _write(
+            tmp_path / "y",
+            _run(observed={"form": {"field": "patient_name", "value": "Bob"}}),
+        ),
+    ]
+    baseline, candidate = folders[::-1] if described_first else folders
+    _assert_hidden(go(candidate, baseline))
+
+
+def test_a_private_object_stays_hidden_when_two_sources_disagree(
+    tmp_path: Path, go: Any
+) -> None:
+    def run(value: str) -> Any:
+        row = {"field": "patient_name", "source": "screen"}
+        return _run(
+            persisted_state={"form": {**row, "value": "Ann"}},
+            verified_fields={"form": {**row, "value": value}},
+        )
+
+    base = _write(tmp_path / "b", run("Bob"))
+    _assert_hidden(go(_write(tmp_path / "c", run("Bob Ann")), base))
+
+
+def test_an_object_that_names_an_ordinary_field_is_still_shown(
+    tmp_path: Path, go: Any
+) -> None:
+    def run(total: int, name: str) -> Any:
+        total_row = {"field": "total", "value": total, "source": "screen"}
+        name_row = {"field": "patient_name", "value": name, "source": "screen"}
+        return _run(verified_fields=[total_row, name_row])
+
+    base = _write(tmp_path / "b", run(5, "Ann"))
+    result = go(_write(tmp_path / "c", run(6, "Bob")), base)
+    _assert_hidden(result)
+    assert "\\[0\\] value: 5 → 6" in result.summary
+    assert "\\[1\\] value: \\(redacted\\) → \\(redacted\\)" in result.summary
+
+
 @pytest.mark.parametrize("extra", [[], [("line", {"sku": "C", "qty": 1})]])
 def test_a_quantity_can_not_move_between_repeated_items(
     tmp_path: Path, go: Any, extra: Any

@@ -295,6 +295,11 @@ def refuse_or_scrub_text(raw: Any, limit: int) -> tuple[str, bool]:
 PathStep = tuple[str, "str | int"]
 FieldPath = tuple[PathStep, ...]
 _NAMED_STEPS = ("field", "key", "source")
+# The objects in a record that say they hold a private field. All in them is private.
+PrivatePaths = frozenset[FieldPath]
+_NOTHING_PRIVATE: PrivatePaths = frozenset()
+# {"field": "patient_name", "value": ...} names its own field with one of these.
+_DESCRIPTOR_KEYS = frozenset({"field", "name", "key"})
 
 
 @dataclass(frozen=True)
@@ -310,6 +315,8 @@ class Receipt:
     reason: str = ""
     # None means the receipt recorded no saved values, which is not the same as {}.
     state: Mapping[FieldPath, Any] | None = None
+    # The parts of ``state`` that must not be shown, whatever their own names are.
+    private: PrivatePaths = _NOTHING_PRIVATE
     # True when ``state`` says how each write was checked, not what was saved.
     checks_only: bool = False
     saves: int | None = None
@@ -356,13 +363,44 @@ def _show(name: str) -> str:
     return repr(clip(scrub_text(name, keep_long_words=_is_slug(name))[0], 120))
 
 
-def _flatten(value: Any, path: FieldPath = ()) -> Iterator[tuple[FieldPath, Any]]:
-    """Every value in a record with the path to it. No two paths are the same."""
+def _key_words(key: str) -> str:
+    """``firstName`` and ``First Name`` both become ``first_name``."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+    return re.sub(r"[\s-]+", "_", name).lower()
+
+
+def _private_part(name: str) -> int:
+    """Which dotted part of a name is the first private one, from 1. 0 if none is."""
+    for at, part in enumerate(name.split("."), start=1):
+        if _PRIVATE_KEY_NAME.fullmatch(_key_words(part)):
+            return at
+    return 0
+
+
+def _describes_private(value: Mapping[str, Any]) -> bool:
+    """True for ``{"field": "patient_name", ...}``, whatever else is in it."""
+    return any(
+        isinstance(inner, str)
+        and _key_words(key) in _DESCRIPTOR_KEYS
+        and _private_part(inner) > 0
+        for key, inner in value.items()
+    )
+
+
+def _flatten(
+    value: Any, private: set[FieldPath], path: FieldPath = ()
+) -> Iterator[tuple[FieldPath, Any]]:
+    """Every value in a record with the path to it. No two paths are the same.
+
+    The path to each object that describes a private field is added to ``private``.
+    """
     if isinstance(value, dict) and value:
+        if _describes_private(value):
+            private.add(path)
         # At the top, {"a": 1} and [{"field": "a", "value": 1}] say the same thing.
         kind = "key" if path else "field"
         for key, inner in value.items():
-            yield from _flatten(inner, (*path, (kind, key)))
+            yield from _flatten(inner, private, (*path, (kind, key)))
     elif isinstance(value, list) and value:
         seen: dict[str, int] = {}
         for index, inner in enumerate(value):
@@ -374,14 +412,16 @@ def _flatten(value: Any, path: FieldPath = ()) -> Iterator[tuple[FieldPath, Any]
                 step: FieldPath = (("field", name),)
                 if count > 1:
                     step += (("occ", count),)
-                yield from _flatten(inner["value"], (*path, *step))
+                yield from _flatten(inner["value"], private, (*path, *step))
             else:
-                yield from _flatten(inner, (*path, ("index", index)))
+                yield from _flatten(inner, private, (*path, ("index", index)))
     elif path:
         yield path, value
 
 
-def _read_state(data: Mapping[str, Any]) -> dict[FieldPath, Any] | None:
+def _read_state(
+    data: Mapping[str, Any], private: set[FieldPath]
+) -> dict[FieldPath, Any] | None:
     present = [
         k for k in ("persisted_state", "verified_fields") if data.get(k) is not None
     ]
@@ -396,7 +436,7 @@ def _read_state(data: Mapping[str, Any]) -> dict[FieldPath, Any] | None:
         value = data[key]
         if not isinstance(value, (dict, list)):
             value = {"record": value}
-        for path, leaf in _flatten(value):
+        for path, leaf in _flatten(value, private):
             if path in state and not same_value(state[path], leaf):
                 path = (("source", key), *path)
             state[path] = leaf
@@ -460,7 +500,9 @@ def _read_claim(data: Mapping[str, Any]) -> str:
         if isinstance(value, bool):
             return "The task is done." if value else "The task is not done."
         if isinstance(value, (dict, list)):
-            return describe_state(dict(_flatten(value)))
+            private: set[FieldPath] = set()
+            state = dict(_flatten(value, private))
+            return describe_state(state, frozenset(private))
         return str(value)
     return ""
 
@@ -529,7 +571,8 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
     outcome = _first_text(data, "outcome") or _first_text(data, "status")
     if not outcome:
         raise ValueError("no outcome or status, so this is not a run receipt")
-    state = _read_state(data)
+    private: set[FieldPath] = set()
+    state = _read_state(data, private)
     checks_only = state is None and signed
     if checks_only:
         state = _read_run_lines(data)
@@ -545,6 +588,7 @@ def parse_receipt(document: Any, *, fallback_id: str, source: str) -> Receipt:
         grade=_read_grade(data),
         reason=_first_text(data, "reason", "reason_code"),
         state=state,
+        private=frozenset(private),
         checks_only=checks_only,
         saves=_read_saves(data),
     )
@@ -710,6 +754,7 @@ class FieldChange:
     path: FieldPath
     before: Any
     after: Any
+    private: PrivatePaths = _NOTHING_PRIVATE
 
 
 @dataclass
@@ -726,7 +771,9 @@ class Item:
 
 
 def diff_state(
-    before: Mapping[FieldPath, Any] | None, after: Mapping[FieldPath, Any] | None
+    before: Mapping[FieldPath, Any] | None,
+    after: Mapping[FieldPath, Any] | None,
+    private: PrivatePaths = _NOTHING_PRIVATE,
 ) -> list[FieldChange]:
     """Every field that differs. A record that is gone has lost all its fields."""
     if before is None:
@@ -736,7 +783,7 @@ def diff_state(
     for path in [*before, *(p for p in after if p not in before)]:
         left, right = before.get(path, ABSENT), after.get(path, ABSENT)
         if left is ABSENT or right is ABSENT or not same_value(left, right):
-            changes.append(FieldChange(path, left, right))
+            changes.append(FieldChange(path, left, right, private))
     return changes
 
 
@@ -799,7 +846,9 @@ def classify(
     now_ok = candidate.outcome in accepted
     recovered = now_ok and not was_ok
     item = Item(item_id, number, UNCHANGED, baseline, candidate)
-    item.changes = diff_state(baseline.state, candidate.state)
+    # A place that is private in one run is private in both.
+    private = baseline.private | candidate.private
+    item.changes = diff_state(baseline.state, candidate.state, private)
     before, after = baseline.saves, candidate.saves
     # A run that recovers is expected to save fields that weren't there before,
     # and to have its writes checked differently.
@@ -932,27 +981,28 @@ def display_id(item: Item) -> str:
     return f"item {item.number} (ID hidden)"
 
 
-def _key_words(key: str) -> str:
-    """``firstName`` and ``First Name`` both become ``first_name``."""
-    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
-    return re.sub(r"[\s-]+", "_", name).lower()
-
-
-def _split_at_private(path: FieldPath) -> tuple[FieldPath, FieldPath] | None:
+def _split_at_private(
+    path: FieldPath, private: PrivatePaths = _NOTHING_PRIVATE
+) -> tuple[FieldPath, FieldPath] | None:
     """The path down to its first private name, and the rest. None if it has none.
 
-    Everything below a private name is private too, at any depth. A name with
-    dots in it, such as ``contact.email``, is checked part by part.
+    Everything below a private name is private too, at any depth, and so is
+    everything in an object listed in ``private``. A name with dots in it, such
+    as ``contact.email``, is checked part by part.
     """
+    # The part of the receipt goes in front only when two parts disagree.
+    start = 1 if path and path[0][0] == "source" else 0
     for at, (kind, name) in enumerate(path):
+        if at >= start and path[start:at] in private:
+            return path[:at], path[at:]
         if kind not in _NAMED_STEPS:
             continue
-        parts = str(name).split(".")
-        for end, part in enumerate(parts, start=1):
-            if _PRIVATE_KEY_NAME.fullmatch(_key_words(part)):
-                head = (*path[:at], (kind, ".".join(parts[:end])))
-                rest = tuple(("key", p) for p in parts[end:])
-                return head, (*rest, *path[at + 1 :])
+        end = _private_part(str(name))
+        if end:
+            parts = str(name).split(".")
+            head = (*path[:at], (kind, ".".join(parts[:end])))
+            rest = tuple(("key", p) for p in parts[end:])
+            return head, (*rest, *path[at + 1 :])
     return None
 
 
@@ -1002,38 +1052,45 @@ def _field_words(path: FieldPath) -> str:
     return re.sub(r" +", " ", text).strip()
 
 
-def show_field(path: FieldPath) -> str:
+def show_field(path: FieldPath, private: PrivatePaths = _NOTHING_PRIVATE) -> str:
     """A field name in words, so a long snake_case name isn't taken for a key."""
-    split = _split_at_private(path)
+    split = _split_at_private(path, private)
     if split is None:
         return clip(_field_words(path), 60)
     head, rest = split
     text = _field_words(head)
     for kind, value in rest:
         # A key below a private name can be data: {"patient": {"Ann Lee": 1}}.
-        if kind in _NAMED_STEPS and not _is_label(str(value)):
+        if kind in _NAMED_STEPS and value in ("field", "key", "value"):
+            text += f" {value}"  # How the record is laid out, not data.
+        elif kind in _NAMED_STEPS and not _is_label(str(value)):
             text += f" {REDACTED}"
         elif kind in _NAMED_STEPS:
             text += " " + _key_words(str(value)).replace("_", " ")
         else:
             text += _show_step(kind, value)
-    return clip(text, 60)
+    return clip(text.strip(), 60)
 
 
-def show_value(path: FieldPath, value: Any, limit: int = 120) -> str:
+def show_value(
+    path: FieldPath,
+    value: Any,
+    limit: int = 120,
+    private: PrivatePaths = _NOTHING_PRIVATE,
+) -> str:
     if value is ABSENT:
         return "not present"
     if value == "" and isinstance(value, str):
         return "empty"
-    if _split_at_private(path) is not None:
+    if _split_at_private(path, private) is not None:
         return REDACTED
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return clip(scrub_text(text)[0], limit) or "empty"
 
 
 def show_pair(change: FieldChange, limit: int = 120) -> tuple[str, str]:
-    before = show_value(change.path, change.before, limit)
-    after = show_value(change.path, change.after, limit)
+    before = show_value(change.path, change.before, limit, change.private)
+    after = show_value(change.path, change.after, limit, change.private)
     if before == after:
         kinds = [type(v).__name__ for v in (change.before, change.after)]
         if kinds[0] != kinds[1]:
@@ -1047,8 +1104,11 @@ def show_pair(change: FieldChange, limit: int = 120) -> tuple[str, str]:
     return before, after
 
 
-def describe_state(state: Mapping[FieldPath, Any]) -> str:
-    return "; ".join(f"{show_field(p)}: {show_value(p, v)}" for p, v in state.items())
+def describe_state(state: Mapping[FieldPath, Any], private: PrivatePaths) -> str:
+    return "; ".join(
+        f"{show_field(p, private)}: {show_value(p, v, private=private)}"
+        for p, v in state.items()
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1064,7 +1124,7 @@ def _case_record(item: Item, run: Receipt) -> str:
     parts += [f"{note}." for note in item.notes if note != "Not in the baseline"]
     for change in item.changes:
         before, after = show_pair(change, 60)
-        name = show_field(change.path)
+        name = show_field(change.path, change.private)
         if scrub_text(name)[1]:
             name = "A private field"  # The site refuses "patient name" as text.
         parts.append(f"{name}: was {before}, now {after}.")
@@ -1072,7 +1132,7 @@ def _case_record(item: Item, run: Receipt) -> str:
         parts.append(f"Reason: {show_reason(run)}.")
     if not item.changes:
         if run.state:
-            parts.append(f"Saved record: {describe_state(run.state)}.")
+            parts.append(f"Saved record: {describe_state(run.state, run.private)}.")
         elif run.state is None:
             parts.append("No saved values were recorded.")
     return " ".join(parts)
@@ -1173,7 +1233,9 @@ def _row(item: Item, single_run: bool) -> str:
     details = [md(note) for note in item.notes]
     for change in item.changes[:_MAX_FIELDS]:
         before, after = show_pair(change)
-        details.append(f"{md(show_field(change.path))}: {md(before)} → {md(after)}")
+        details.append(
+            f"{md(show_field(change.path, change.private))}: {md(before)} → {md(after)}"
+        )
     if len(item.changes) > _MAX_FIELDS:
         details.append(f"{len(item.changes) - _MAX_FIELDS} more fields changed")
     run = item.candidate
@@ -1181,7 +1243,9 @@ def _row(item: Item, single_run: bool) -> str:
         if run.reason and item.category in (REGRESSION, STILL_STOPPED):
             details.append(f"Reason: {md(show_reason(run))}")
         if single_run and run.state:
-            details.append(f"Saved record: {md(clip(describe_state(run.state), 300))}")
+            details.append(
+                f"Saved record: {md(clip(describe_state(run.state, run.private), 300))}"
+            )
     cell = "<br>".join(details) or "No saved values changed"
     return f"| {md(display_id(item))} | {label} | {outcome} | {cell} |"
 
