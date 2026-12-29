@@ -12,6 +12,7 @@ import math
 import random
 import struct
 import zlib
+from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -248,6 +249,8 @@ class FigureTarget:
         try:
             facts = {}
             for path in sorted(self.root.rglob("*")):
+                if path.is_symlink():
+                    return None
                 if not path.is_file():
                     continue
                 key = path.relative_to(self.root).as_posix()
@@ -263,100 +266,306 @@ class FigureTarget:
         except (OSError, ValueError, UnicodeError):
             return None
 
+    def _workspace_path(self, name, *, export=False):
+        """Resolve only flat fixture inputs or files in the exports folder."""
+        if not isinstance(name, str) or "\\" in name:
+            raise ValueError("Invalid workspace filename")
+        relative = Path(name)
+        parts = relative.parts
+        if (
+            relative.is_absolute()
+            or name != relative.as_posix()
+            or any(part in (".", "..") for part in parts)
+            or (export and (len(parts) != 2 or parts[0] != "exports"))
+            or (not export and len(parts) != 1)
+        ):
+            raise ValueError("Filename outside the requested workspace area")
+        root = self.root.resolve()
+        path = root / relative
+        if (
+            not path.resolve().is_relative_to(root)
+            or path.is_symlink()
+            or (export and path.parent.is_symlink())
+            or (not export and not path.is_file())
+        ):
+            raise ValueError("Invalid workspace path")
+        return path
+
+    @staticmethod
+    def _integer(value, lower, upper):
+        if type(value) is not int or not lower <= value <= upper:
+            raise ValueError("Integer outside permitted bounds")
+        return value
+
+    @classmethod
+    def _rgb(cls, value):
+        if not isinstance(value, list) or len(value) != 3:
+            raise ValueError("Expected a three-channel RGB color")
+        return bytes(cls._integer(item, 0, 255) for item in value)
+
+    @classmethod
+    def _box(cls, op, canvas_width, canvas_height, width, height):
+        x = cls._integer(op["x"], 0, canvas_width - 1)
+        y = cls._integer(op["y"], 0, canvas_height - 1)
+        if x + width > canvas_width or y + height > canvas_height:
+            raise ValueError("Drawing operation outside canvas")
+        return x, y
+
+    @staticmethod
+    def _list(value, upper, *, nonempty=False):
+        if (
+            not isinstance(value, list)
+            or len(value) > upper
+            or (nonempty and not value)
+        ):
+            raise ValueError("Invalid operation list")
+        return value
+
+    @staticmethod
+    def _keys(value, keys):
+        if not isinstance(value, dict) or set(value) != set(keys):
+            raise ValueError("Missing or unexpected action fields")
+
+    @staticmethod
+    def _hex_bytes(value):
+        if not isinstance(value, str) or len(value) > 2048:
+            raise ValueError("Invalid fixture byte payload")
+        return bytes.fromhex(value)
+
+    def _prepare_writes(self, action):
+        """Render explicit commands in memory; never infer a layout or scale."""
+        self._keys(action, ("canvas", "commands", "exports", "input_edits"))
+        spec = action["canvas"]
+        self._keys(spec, ("width", "height", "background"))
+        width = self._integer(spec["width"], 1, 1024)
+        height = self._integer(spec["height"], 1, 1024)
+        background = self._rgb(spec["background"])
+        canvas = [bytearray(background * width) for _ in range(height)]
+
+        for op in self._list(action["commands"], 64, nonempty=True):
+            if not isinstance(op, dict):
+                raise ValueError("Invalid drawing command")
+            if op.get("op") == "paste":
+                self._keys(op, ("op", "source", "x", "y"))
+                source = self._workspace_path(op["source"])
+                if source.suffix != ".png":
+                    raise ValueError("Paste source must be PNG")
+                iw, ih, rows = decode_png(source.read_bytes())
+                x, y = self._box(op, width, height, iw, ih)
+                for iy, row in enumerate(rows):
+                    canvas[y + iy][x * 3 : (x + iw) * 3] = row
+            elif op.get("op") == "rectangle":
+                self._keys(op, ("op", "x", "y", "width", "height", "color"))
+                iw = self._integer(op["width"], 1, width)
+                ih = self._integer(op["height"], 1, height)
+                x, y = self._box(op, width, height, iw, ih)
+                color = self._rgb(op["color"])
+                for row in canvas[y : y + ih]:
+                    row[x * 3 : (x + iw) * 3] = color * iw
+            else:
+                raise ValueError("Unknown drawing operation")
+
+        # Explicit file edits are available to exercise source-preservation
+        # failures. The successful policy never edits inputs.
+        writes = {}
+        for edit in self._list(action["input_edits"], 12):
+            self._keys(edit, ("path", "mode", "data_hex"))
+            path = self._workspace_path(edit["path"])
+            if path.suffix not in {".png", ".json"} or path in writes:
+                raise ValueError("Invalid or duplicate input edit")
+            data = self._hex_bytes(edit["data_hex"])
+            if edit["mode"] == "append":
+                data = path.read_bytes() + data
+            elif edit["mode"] != "replace":
+                raise ValueError("Unknown input edit mode")
+            writes[path] = data
+
+        for spec in self._list(action["exports"], 4, nonempty=True):
+            if not isinstance(spec, dict):
+                raise ValueError("Invalid export specification")
+            path = self._workspace_path(spec["path"], export=True)
+            if path in writes:
+                raise ValueError("Duplicate export")
+            if spec.get("format") == "png":
+                self._keys(spec, ("path", "format", "channels", "alpha"))
+                channels = spec["channels"]
+                if type(channels) is not int or channels not in (3, 4):
+                    raise ValueError("Unsupported export channels")
+                if channels == 3:
+                    if spec["alpha"] is not None:
+                        raise ValueError("RGB export has no alpha channel")
+                    rows = [bytes(row) for row in canvas]
+                else:
+                    alpha = self._integer(spec["alpha"], 0, 255)
+                    rows = []
+                    for row in canvas:
+                        line = bytearray(width * 4)
+                        for c in range(3):
+                            line[c::4] = row[c::3]
+                        line[3::4] = bytes([alpha]) * width
+                        rows.append(bytes(line))
+                data = encode_png(width, height, rows, channels=channels)
+            elif spec.get("format") == "raw":
+                # A non-PNG export is a genuine persisted wrong state.
+                self._keys(spec, ("path", "format", "data_hex"))
+                data = self._hex_bytes(spec["data_hex"])
+            else:
+                raise ValueError("Unsupported export format")
+            writes[path] = data
+        return writes
+
     def act(self, action):
-        mistake = action.get("mistake")
-        plan = json.loads((self.root / "figure_plan.json").read_text())
-        calibration = json.loads(
-            (self.root / "acquisition_calibration.json").read_text()
-        )
-        width = W + 1 if mistake == "dimensions" else W
-        canvas = [bytearray(WHITE * width) for _ in range(H)]
-
-        def paste(name, x, y):
-            iw, _, source_rows = decode_png((self.root / name).read_bytes())
-            for iy, row in enumerate(source_rows):
-                canvas[y + iy][x * 3 : (x + iw) * 3] = row
-
-        for i, panel in enumerate(plan["panels"]):
-            x, y = panel["x"], panel["y"]
-            source = panel["source"]
-            wrong_source = plan["panels"][(i + 1) % 4]["source"]
-            paste(
-                wrong_source if mistake == "swap_panel" else source,
-                x + 1 if mistake == "shift_panel" and i == 0 else x,
-                y,
-            )
-            paste(
-                plan["panels"][(i + 1) % 4]["label"]
-                if mistake == "wrong_label"
-                else panel["label"],
-                x,
-                y - 16,
-            )
-            if mistake != "missing_caption" or i != 0:
-                paste(plan["caption"], x + 60, y + 90)
-            bar = int(
-                Fraction(plan["scale_um"])
-                / Fraction(calibration[source]["micrometres_per_pixel"])
-            )
-            if mistake == "uniform_bar":
-                bar = 40
-            bar_y = y + 82 if mistake == "bar_over_image" else y + 92
-            thickness = 3 if mistake == "bar_thickness" else 4
-            for row in canvas[bar_y : bar_y + thickness]:
-                row[x * 3 : (x + bar) * 3] = BLACK * bar
-        if mistake == "alter_pixel":
-            canvas[30][15 * 3] ^= 1
-        if mistake == "dirty_margin":
-            canvas[0][0:3] = BLACK
-        data = encode_png(width, H, [bytes(row) for row in canvas])
-        if mistake == "transparent":
-            rgba = []
-            for row in canvas:
-                line = bytearray()
-                for i in range(0, len(row), 3):
-                    line.extend(row[i : i + 3])
-                    line.append(254)
-                rgba.append(bytes(line))
-            data = encode_png(width, H, rgba, channels=4)
-        if mistake == "not_png":
-            data = b"not a png"
-        output = self.root / "exports" / "figure.png"
-        output.write_bytes(data)
-        if mistake == "extra_file":
-            (self.root / "exports" / "figure-copy.png").write_bytes(data)
-        if mistake == "mutate_original":
-            path = self.root / plan["panels"][0]["source"]
-            first = path.read_bytes()
-            path.write_bytes(first + b"altered")
-        if mistake == "mutate_calibration":
-            path = self.root / "acquisition_calibration.json"
-            path.write_text("{}")
+        try:
+            writes = self._prepare_writes(action)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            # A malformed request creates no files and does not repair itself.
+            return self.read(), True, {"action_error": str(exc)}
+        try:
+            for path, data in writes.items():
+                path.write_bytes(data)
+        except OSError as exc:
+            return self.read(), False, {"action_error": str(exc)}
         return self.read(), True, {}
 
 
 TARGETS = {"figure_workspace": FigureTarget}
-WRONG_ACTIONS = [
-    {"mistake": mistake}
-    for mistake in (
-        "swap_panel",
-        "shift_panel",
-        "wrong_label",
-        "missing_caption",
-        "uniform_bar",
-        "bar_over_image",
-        "bar_thickness",
-        "alter_pixel",
-        "dirty_margin",
-        "dimensions",
-        "transparent",
-        "not_png",
-        "extra_file",
-        "mutate_original",
-        "mutate_calibration",
-    )
-]
+
+
+def _paste(source, x, y):
+    return {"op": "paste", "source": source, "x": x, "y": y}
+
+
+def _rectangle(x, y, width, height):
+    return {
+        "op": "rectangle",
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+        "color": [0, 0, 0],
+    }
 
 
 def policy(observation, info):
-    return {}
+    """Plan the complete figure from the visible plan and calibration."""
+    plan, calibration = observation["plan"], observation["calibration"]
+    commands = []
+    for panel in plan["panels"]:
+        source, x, y = panel["source"], panel["x"], panel["y"]
+        bar = Fraction(plan["scale_um"]) / Fraction(
+            calibration[source]["micrometres_per_pixel"]
+        )
+        if bar.denominator != 1 or bar <= 0:
+            raise ValueError("Expected a positive integer bar width")
+        commands.extend(
+            [
+                _paste(source, x, y),
+                _paste(panel["label"], x, y - 16),
+                _paste(plan["caption"], x + 60, y + 90),
+                _rectangle(x, y + 92, int(bar), 4),
+            ]
+        )
+    return {
+        "canvas": {"width": W, "height": H, "background": [255, 255, 255]},
+        "commands": commands,
+        "exports": [
+            {
+                "path": "exports/figure.png",
+                "format": "png",
+                "channels": 3,
+                "alpha": None,
+            }
+        ],
+        "input_edits": [],
+    }
+
+
+def _wrong_actions():
+    """Each control is a complete seed-0 action, not a flag or a delta."""
+    plan, calibration = figure_inputs(0)
+    baseline = policy({"plan": plan, "calibration": calibration}, {})
+    cases = []
+    action = deepcopy(baseline)
+    for i in range(4):
+        action["commands"][i * 4]["source"] = plan["panels"][(i + 1) % 4]["source"]
+    cases.append(action)  # swapped panels
+
+    action = deepcopy(baseline)
+    action["commands"][0]["x"] += 1
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    for i in range(4):
+        action["commands"][i * 4 + 1]["source"] = plan["panels"][(i + 1) % 4]["label"]
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    del action["commands"][2]
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    for i in range(4):
+        action["commands"][i * 4 + 3]["width"] = 40
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    for i in range(4):
+        action["commands"][i * 4 + 3]["y"] -= 10
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    for i in range(4):
+        action["commands"][i * 4 + 3]["height"] = 3
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["commands"].append(_rectangle(15, 30, 1, 1))
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["commands"].append(_rectangle(0, 0, 1, 1))
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["canvas"]["width"] += 1
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["exports"][0].update(channels=4, alpha=254)
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["exports"] = [
+        {"path": "exports/figure.png", "format": "raw", "data_hex": b"not a png".hex()}
+    ]
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["exports"].append(
+        {**action["exports"][0], "path": "exports/figure-copy.png"}
+    )
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["input_edits"].append(
+        {
+            "path": plan["panels"][0]["source"],
+            "mode": "append",
+            "data_hex": b"altered".hex(),
+        }
+    )
+    cases.append(action)
+
+    action = deepcopy(baseline)
+    action["input_edits"].append(
+        {
+            "path": "acquisition_calibration.json",
+            "mode": "replace",
+            "data_hex": b"{}".hex(),
+        }
+    )
+    cases.append(action)
+    return cases
+
+
+WRONG_ACTIONS = _wrong_actions()

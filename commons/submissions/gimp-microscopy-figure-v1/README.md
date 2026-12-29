@@ -18,6 +18,23 @@ microscopy, identifying information, biological measurement, patient data,
 or scientific claim is involved. Source images are generated deterministically
 with simulated colored spots, for this benchmark only.
 
+## Fixture action contract
+
+The baseline policy reads the visible plan and calibration and returns one
+explicit action. The action supplies the canvas dimensions and RGB background,
+an ordered list of native-resolution PNG paste commands and filled rectangles
+(including positions and bar widths), plus the requested export path and
+format. The renderer applies those commands without reading the acquisition
+plan or deriving the calibration itself. A missing or malformed action makes
+no changes; an incomplete but well-formed action produces only the requested
+operations, which the independent verifier can reject.
+
+All input paths are local fixture files, export paths are confined to the
+exports folder, and drawing bounds are validated before any files are written.
+The fifteen negative controls are complete seed-0 action payloads producing
+distinct persisted wrong states, rather than flags that instruct the target to
+generate a precomputed solution or failure.
+
 ## Verification
 
 The verifier reads the persisted PNG pixels, checks every source rectangle
