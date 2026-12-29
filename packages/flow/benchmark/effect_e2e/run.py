@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
+
 from benchmark.effect_e2e import ground_truth
 from benchmark.effect_e2e.record_service import (
     BANNER_READ_CONTRACT,
@@ -217,6 +218,10 @@ class _NullBackend:
     @property
     def viewport(self):
         return _VIEWPORT
+
+    def read_modal(self) -> None:
+        """This synthetic surface has no dialogs."""
+        return None
 
     def screenshot(self) -> bytes:
         return _PNG

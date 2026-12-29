@@ -153,6 +153,10 @@ class ResultExecutor:
                 self.frame = buffer.getvalue()
                 self.guarded_keyboard_point = None
 
+            def read_modal(self) -> None:
+                """This synthetic surface has no dialogs."""
+                return None
+
             def screenshot(self):
                 return self.frame
 

@@ -7,7 +7,10 @@
       "compare the last {count} ekgs from {date_range}"
     ],
     "parameters": {
-      "count": {"type": "number"},
+      "count": {
+        "type": "number",
+        "voice": {"minimum": 1, "maximum": 10, "range_prompt": "How many results should I compare"}
+      },
       "date_range": {"type": "string", "required": false}
     }
   },
@@ -18,10 +21,9 @@
       "pend a {priority} {lead_type} ekg for {indication}"
     ],
     "parameters": {
-      "priority": {"type": "enum", "choices": ["routine", "stat"]},
+      "priority": {"type": "enum", "choices": ["routine", "stat"], "voice": {"stop_at": "pend"}},
       "lead_type": {"type": "enum", "choices": ["12-lead"]},
       "indication": {"type": "enum", "choices": ["chest pain", "palpitations"]}
-    },
-    "stop_at": "pend"
+    }
   }
 }

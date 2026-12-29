@@ -39,6 +39,44 @@ the new action classifications and qualify the draft on a test copy before
 promotion. An on-screen text check still needs independent evidence when
 the policy requires a saved record to be read back.
 
+## Review a learned program
+
+A JIT draft keeps possible detours. Its `candidate["cleanup"]` lists
+removable spans for review, using step IDs from the compiled recording.
+Each proposal includes a digest of that recording. Inspect the frames,
+the event sequence and the record snapshots. Keep any check that might
+matter, including a visit to an Allergies tab.
+
+If a named reviewer identifies a mistake, pass the complete proposal as
+`approve_detour` to `jit.confirm_params`, with `confirm=True`. Only a
+proposed agent span with unchanged record snapshots is eligible. The
+patch linter still protects identity, alerts, guards and read-back steps.
+An unlabelled click needs the reviewer's explicit decision. The recording
+and the IDs of all remaining steps stay intact. Review the resulting
+steps and run a new canary before admission.
+
+## Test commit clicks on an isolated copy
+
+The trusted harness can supply a
+`openadapt_flow.runtime.test_copy.TestCopyApprovalGate` through
+`QualifyHooks(test_copy_approval=gate)` or
+`compile_agent(..., test_copy_approval=gate)`. It takes two local checks.
+
+* `is_live_environment()` must return exactly `False` before reset, on
+  opening the session and before each commit.
+* `verify_isolated_copy(backend)` must verify the actual session against
+  the isolated system the harness reset. Check the instance and its
+  data store. A local address alone cannot establish isolation.
+
+A reset hook must raise on failure and return `None` or `True` on success.
+Each reset permits one Standard qualification case or one attended draft
+canary. A changed or unreadable environment stops the save. Alert,
+identity and read-back checks still run. The step records
+`test_copy_approved` separately from human decisions. The gate cannot
+approve a voice command, an API call, a certified replay or a cache hit.
+Keep it out of live deployments. Live commit clicks require a person to
+approve each save.
+
 ## Offer a local voice command
 
 Build a pack from a currently qualified workflow and its trusted policy.
@@ -74,8 +112,14 @@ Pass the binding to `Replayer(voice_binding=binding, ...)` and the same
 parameters to `run`. The binding expires after 60 seconds. A changed record,
 input or qualification stops the run. For writes, connect an `each_item`
 approval gate to a human click on each save request. Speech cannot approve
-the request. A pack with `stop_at="pend"` admits a single Pend click and
-cannot sign.
+the request. Voice cannot sign.
+
+Declare inclusive `voice.minimum` and `voice.maximum` bounds on each
+numeric `ParamSpec`. A parameter can declare `voice.stop_at` to name
+the only permitted save control. All declarations must agree. The
+workflow must have one write, a click whose observed labels match that
+target exactly. Per-save commit controls require this metadata. Changing
+the constraints invalidates the pack and requires fresh qualification.
 
 For a microphone shared with a copilot, pass exact process names to
 `EnterpriseCallPauseController.from_env(exempt_processes=...)`. Supply a

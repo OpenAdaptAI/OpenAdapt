@@ -538,6 +538,27 @@ def _plan(
             dropped.update((j, "dead_end") for j in span)
         pos = end + 1
 
+    # A click away from a newly focused field can restore the old frame.
+    # Keep the focus (it may carry identity) and ask about the click away.
+    for pos, event in enumerate(events):
+        if (
+            pos
+            and pos not in protected
+            and pos not in dropped
+            and event.get("kind") == "click"
+            and not _target_labels(event)
+            and _dead_end_member(event)
+            and _sor_unchanged(event)
+            and (events[pos - 1].get("structural") or {}).get("role") == "textbox"
+            and _same_structure(events[pos - 1], event)
+            and frames_unchanged(
+                frame(events[pos - 1]["i"], "before"),
+                frame(event["i"], "after"),
+                tolerance=_REPAINT_NOISE,
+            )
+        ):
+            keep_for_review([pos])
+
     # Rule 4: a step whose own frames show no effect.
     for pos, event in enumerate(events):
         if pos in protected or pos in dropped or not _dead_end_member(event):

@@ -1373,6 +1373,16 @@ def delivery_refusal(
     voice = replayer.voice_binding
     voice_write = voice is not None and voice.is_write(step)
     if requires_per_save_approval(step) or voice_write:
+        from openadapt_flow.runtime.test_copy import IsolationCheckError, _Trial
+
+        trial = getattr(replayer, "_test_copy_trial", None)
+        if type(trial) is _Trial and not api and not voice_write:
+            try:
+                if trial.permits(replayer, step.id):
+                    result.test_copy_approved = True
+                    return None
+            except IsolationCheckError as exc:
+                return str(exc)
         gate = replayer.approval_gate
         if (
             gate is None

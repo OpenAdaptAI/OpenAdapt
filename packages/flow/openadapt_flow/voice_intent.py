@@ -17,14 +17,14 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openadapt_flow.ir import ParamKind, Step, Workflow
+from openadapt_flow.ir import ParamKind, Step, VoiceConstraints, Workflow
 from openadapt_flow.policy import Policy, load_policy
 from openadapt_flow.qualification import (
     current_certification_matches,
     qualification_action_requirements,
     workflow_contract_sha256,
 )
-from openadapt_flow.risk import step_text
+from openadapt_flow.risk import requires_per_save_approval, step_text
 from openadapt_flow.run_gate import is_consequential
 from openadapt_flow.runtime.authorization import RuntimeParamScalar
 from openadapt_flow.traversal import iter_workflow_steps
@@ -67,6 +67,7 @@ class VoiceSlot:
     kind: str
     choices: tuple[str, ...]
     required: bool
+    constraints: VoiceConstraints | None
 
     def parse(self, value: str) -> str | int | bool:
         if self.kind == "number":
@@ -76,8 +77,17 @@ class VoiceSlot:
                 number = int(value)
             else:
                 raise ValueError("Which whole number should I use?")
-            if self.name == "count" and not 1 <= number <= 10:
-                raise ValueError("How many results should I compare, from 1 to 10?")
+            limits = self.constraints
+            if limits is None or limits.minimum is None or limits.maximum is None:
+                raise ValueError("Which approved whole-number range should I use?")
+            if not limits.minimum <= number <= limits.maximum:
+                prompt = (
+                    limits.range_prompt
+                    or f"Which {self.name.replace('_', ' ')} should I use"
+                )
+                raise ValueError(
+                    f"{prompt}, from {limits.minimum} to {limits.maximum}?"
+                )
             return number
         if self.kind == "boolean" and value in {"true", "false"}:
             return value == "true"
@@ -111,7 +121,7 @@ class ConfirmationCard:
     title: str
     fields: tuple[str, ...]
     approval_mode: Approval
-    stop_at: Literal["pend"] | None = None
+    stop_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -141,7 +151,7 @@ def build_voice_pack(
     *,
     policy: Policy | None = None,
     aliases: Sequence[str] = (),
-    stop_at: Literal["pend"] | None = None,
+    stop_at: str | None = None,
 ) -> VoicePack:
     """Generate a card and grammar from the current qualification and typed inputs.
 
@@ -166,10 +176,20 @@ def build_voice_pack(
     if any(_SIGN.search(_normalize(step_text(s))) for s in steps if s.id in writes):
         raise ValueError("Voice cannot sign")
     commits = [s for s in steps if s.id in writes]
-    if any(re.search(r"\bpend\b", _normalize(step_text(s))) for s in commits):
-        stop_at = "pend"
-    if stop_at is not None:
-        if stop_at != "pend" or len(commits) != 1 or workflow.program:
+    stops = {
+        _normalize(spec.voice.stop_at)
+        for spec in workflow.param_specs.values()
+        if spec.voice and spec.voice.stop_at is not None
+    }
+    if len(stops) > 1 or "" in stops:
+        raise ValueError("Conflicting or empty voice stop targets")
+    target = next(iter(stops), None)
+    if stop_at is not None and _normalize(stop_at) != target:
+        raise ValueError("Stop target differs from the qualified schema")
+    if target is None and any(requires_per_save_approval(s) for s in commits):
+        raise ValueError("A commit control needs a qualified voice stop target")
+    if target is not None:
+        if len(commits) != 1 or workflow.program:
             raise ValueError("Expected a single draft save")
         save = commits[0]
         anchor = save.anchor
@@ -179,8 +199,8 @@ def build_voice_pack(
             else []
         )
         names = {_normalize(name) for name in labels if name}
-        if names != {"pend"} or save.api_binding or save.action.value != "click":
-            raise ValueError("The only write must be a Pend click")
+        if names != {target} or save.api_binding or save.action.value != "click":
+            raise ValueError("The only write must click the declared stop target")
     slots = []
     for name in sorted(set(workflow.params) | set(workflow.param_specs)):
         spec = workflow.param_specs.get(name)
@@ -189,6 +209,11 @@ def build_voice_pack(
         ):
             raise ValueError("Speech cannot supply identity or trusted intake fields")
         kind = spec.type.value if spec else "string"
+        constraints = spec.voice if spec else None
+        if (kind == "number") != (
+            constraints is not None and constraints.minimum is not None
+        ):
+            raise ValueError("Only numeric voice parameters need an explicit range")
         if name == "date_range" and kind == "string":
             kind = "date_range"
         slots.append(
@@ -200,6 +225,7 @@ def build_voice_pack(
                 or spec.required
                 or spec.example is not None
                 or name in workflow.params,
+                constraints,
             )
         )
     title = workflow.name.replace("_", " ").strip()
@@ -223,7 +249,7 @@ def build_voice_pack(
         ):
             raise ValueError("A phrase must bind every required slot exactly once")
     card = ConfirmationCard(
-        title, names_by_slot, "explicit_click" if writes else "glanceable", stop_at
+        title, names_by_slot, "explicit_click" if writes else "glanceable", target
     )
     return VoicePack(
         workflow,
@@ -266,7 +292,7 @@ class VoiceIntent(_Frozen):
     expected_patient_banner_hash: str | None = Field(
         default=None, pattern="^[a-f0-9]{64}$"
     )
-    stop_at: Literal["pend"] | None = None
+    stop_at: str | None = Field(default=None, pattern=r"\S", max_length=128)
 
     @model_validator(mode="after")
     def _consistent(self) -> VoiceIntent:

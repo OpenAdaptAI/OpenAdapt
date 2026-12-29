@@ -310,6 +310,7 @@ if TYPE_CHECKING:
         PipelinedReadback,
         ReadbackPipeline,
     )
+    from openadapt_flow.runtime.test_copy import _Trial
     from openadapt_flow.transaction import IdempotencyLedger
     from openadapt_flow.voice_intent import VoiceBinding
 
@@ -945,6 +946,7 @@ class Replayer(
             if not isinstance(approval_gate, ApprovalGate):
                 raise ValueError("approval_gate must be an approval_mode ApprovalGate")
         self.approval_gate = approval_gate
+        self._test_copy_trial: _Trial | None = None
         from openadapt_flow.runtime.preparation import disable_api_for_dry_run
 
         disable_api_for_dry_run(self, approval_gate)

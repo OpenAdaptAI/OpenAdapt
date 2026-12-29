@@ -110,6 +110,8 @@ RECORDER_FIELDS = (
     "agent_principal_id",
     "dialect",
     "credential_withholding",
+    "cleanup",
+    "cleanup_review",
     # What the agent was allowed to do and who signed it. Absent (None) on
     # drafts from before teach authorizations, which still verify.
     "teach_scope",
@@ -947,6 +949,7 @@ def confirm_params(
     confirm: object = None,
     key_dir: Optional[Path] = None,
     idempotency_key: Optional[str | Sequence[str]] = None,
+    approve_detour: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A named person confirms which typed values become the task's parameters.
 
@@ -988,6 +991,20 @@ def confirm_params(
     name, _ = resolve_actor(principal_id, program, key_dir=key_dir)
     if not _confirm_ok(confirm):
         raise AdmissionError("confirm_params accepts confirm empty, ok, yes, or True")
+    if approve_detour is not None:
+        from openadapt_flow.compiler.patch import recording_sha256
+
+        check_principal(principal_id, program, key_dir=key_dir)
+        if confirm is not True or candidate.get("cleanup_review"):
+            raise AdmissionError(
+                "Detour removal needs a fresh explicit human confirmation"
+            )
+        # Check before parameter confirmation can write a new bundle, then
+        # recheck the actual proposal against the recompiled steps below.
+        if approve_detour not in candidate.get("cleanup", []) or approve_detour[
+            "recording_sha256"
+        ] != recording_sha256(Path(candidate["compiled_recording"])):
+            raise AdmissionError("Expected an unchanged proposed detour")
     task_params = _task_params(candidate, program)
     if sorted(accept_params) != task_params:
         raise AdmissionError(
@@ -1037,6 +1054,27 @@ def confirm_params(
         raise AdmissionError(
             f"the program's parameters {sorted(workflow.params)} do not match "
             f"the task's {task_params}"
+        )
+    if approve_detour is not None:
+        from openadapt_flow.jit.cleanup import reviewed_draft
+
+        reviewed = reviewed_draft(workflow, candidate, approve_detour)
+        candidate["cleanup_review"] = {
+            "principal_id": name,
+            "before": _digest(workflow),
+            "removed": approve_detour["steps"],
+            "recording_sha256": approve_detour["recording_sha256"],
+            "reviewed_at": _now(),
+        }
+        reviewed.save(bundle)
+        workflow = _load_workflow(bundle)
+        candidate = sign_recorder(program, candidate, key_dir=key_dir)
+        _write(program / CANDIDATE_FILE, candidate)
+        _event(
+            program,
+            "detour_removed",
+            digest=_digest(workflow),
+            **candidate["cleanup_review"],
         )
     key_params = _key_params(idempotency_key)
     if key_params and _set_idempotency_key(

@@ -47,7 +47,7 @@ def catalog(monkeypatch):
         specs = {k: ParamSpec(name=k, **v) for k, v in data.pop("parameters").items()}
         step = (
             _click_step("Click Pend", "Pend")
-            if "stop_at" in data
+            if any(spec.voice and spec.voice.stop_at for spec in specs.values())
             else Step(id="read", action=ActionKind.WAIT, intent="View reports")
         )
         workflow = Workflow(name=name, steps=[step], param_specs=specs)
@@ -240,7 +240,11 @@ def test_synthetic_nonclinical_workflow(catalog):
     wf = Workflow(
         name="show_invoices",
         steps=[Step(id="open", action=ActionKind.WAIT, intent="View")],
-        param_specs={"count": ParamSpec(name="count", type="number")},
+        param_specs={
+            "count": ParamSpec(
+                name="count", type="number", voice={"minimum": 2, "maximum": 20}
+            )
+        },
     )
     init_project(wf, environment=_environment())
     pack = build_voice_pack(wf)
@@ -298,3 +302,49 @@ def test_replay_rechecks_banner_after_person_answers(
         assert reason in report.results[0].error
     else:
         assert any(a[0] == "click" for a in backend.actions), report.results[0].error
+
+
+def test_voice_limits_and_stop_are_bound_to_the_qualified_schema(catalog):
+    wf = Workflow(
+        name="queue_batch",
+        steps=[_click_step("Click Queue", "Queue")],
+        param_specs={
+            "units": ParamSpec(
+                name="units",
+                type="number",
+                voice={"minimum": 12, "maximum": 32, "stop_at": "Queue"},
+            )
+        },
+    )
+    wf.steps[0].risk = "irreversible"
+    init_project(wf, environment=_environment())
+    pack = build_voice_pack(wf)
+    for n in (12, 32):
+        intent = parse(f"queue batch units {n}", [pack])
+        assert intent.stop_at == "queue" and intent.params == {"units": n}
+        assert intent.approval_mode == "explicit_click"
+    for n in (11, 33):
+        assert parse(f"queue batch units {n}", [pack]).status == "needs_clarification"
+    with pytest.raises(ValueError, match="differs"):
+        build_voice_pack(wf, stop_at="pend")
+    wf.param_specs["units"] = ParamSpec(
+        name="units",
+        type="number",
+        voice={"minimum": 1, "maximum": 9, "stop_at": "Archive"},
+    )
+    assert not pack.current(wf)
+    with pytest.raises(ValueError, match="only write"):
+        build_voice_pack(wf)
+
+
+def test_missing_or_conflicting_voice_metadata_refuses(catalog):
+    wf = catalog[1].workflow.model_copy(deep=True)
+    wf.param_specs["priority"].voice = None
+    with pytest.raises(ValueError, match="stop target"):
+        build_voice_pack(wf)
+    wf = catalog[0].workflow.model_copy(deep=True)
+    wf.param_specs["count"].voice = None
+    with pytest.raises(ValueError, match="range"):
+        build_voice_pack(wf)
+    with pytest.raises(ValueError, match="range"):
+        ParamSpec(name="size", type="number", voice={"minimum": 9, "maximum": 1})
