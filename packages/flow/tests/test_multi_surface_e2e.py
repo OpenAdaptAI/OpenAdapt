@@ -202,7 +202,12 @@ def bundle(app_url: str, browser: object, tmp_path_factory) -> tuple[Path, Workf
 
 
 def _replay(
-    browser: object, url: str, bundle_dir: Path, run_dir: Path
+    browser: object,
+    url: str,
+    bundle_dir: Path,
+    run_dir: Path,
+    *,
+    approval_count: int = 1,
 ) -> tuple[object, object]:
     page = _fresh_page(browser, url)
     from tests.test_approval_mode_each_item import synthetic_approval_gate
@@ -210,7 +215,7 @@ def _replay(
     report = Replayer(
         PlaywrightBackend(page),
         poll_interval_s=0.05,
-        approval_gate=synthetic_approval_gate(run_dir, 1),
+        approval_gate=synthetic_approval_gate(run_dir, approval_count),
     ).run(Workflow.load(bundle_dir), bundle_dir=bundle_dir, run_dir=run_dir)
     return report, page
 

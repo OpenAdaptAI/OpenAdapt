@@ -111,7 +111,9 @@ def test_expected_close_counts_as_delivered(app_url, browser, tmp_path, racing_c
         s.id == workflow.steps[CLOSING_STEP].id for s in workflow.steps
     ]
     assert workflow.steps[CLOSING_STEP].action is ActionKind.CLICK
-    report, page = _e2e._replay(browser, url, tmp_path / "bundle", tmp_path / "run")
+    report, page = _e2e._replay(
+        browser, url, tmp_path / "bundle", tmp_path / "run", approval_count=2
+    )
     try:
         assert report.success, _e2e._summary(report)
         closing = report.results[CLOSING_STEP]
@@ -128,7 +130,9 @@ def test_unexpected_close_stays_uncertain(app_url, browser, tmp_path, racing_clo
     # The same bundle, but the closing click is not declared to close.
     workflow.steps[CLOSING_STEP].closes_surface = False
     workflow.save(bundle)
-    report, page = _e2e._replay(browser, url, bundle, tmp_path / "run")
+    report, page = _e2e._replay(
+        browser, url, bundle, tmp_path / "run", approval_count=2
+    )
     try:
         closing = report.results[CLOSING_STEP]
         assert closing.delivery_uncertainty is not None

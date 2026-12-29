@@ -23,17 +23,16 @@ cheaply against its collected results.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterator
 
 import pytest
 import requests
 
 from benchmark.harness.mockloan.demo import record_disbursement_demo
-from openadapt_flow.mockloan.fault_server import serve as fault_serve
 from benchmark.lending_fault_model import faults as F
 from openadapt_flow.backends.playwright_backend import PlaywrightBackend
 from openadapt_flow.compiler import compile_recording
 from openadapt_flow.ir import Workflow
+from openadapt_flow.mockloan.fault_server import serve as fault_serve
 from openadapt_flow.runtime import Replayer
 
 from .conftest import VIEWPORT
@@ -44,10 +43,16 @@ PARAMS = {"memo": F.MEMO_TEXT}
 
 
 def _replay(browser, bundle_dir, base_url, query, run_dir, *, use_structural):
+    from tests.test_approval_mode_each_item import synthetic_approval_gate
+
     page = browser.new_page(viewport=VIEWPORT, device_scale_factor=1)
     try:
         page.goto(f"{base_url}{query}")
-        return Replayer(PlaywrightBackend(page), use_structural=use_structural).run(
+        return Replayer(
+            PlaywrightBackend(page),
+            use_structural=use_structural,
+            approval_gate=synthetic_approval_gate(run_dir, 1),
+        ).run(
             Workflow.load(bundle_dir),
             params=dict(PARAMS),
             bundle_dir=Path(bundle_dir),
@@ -58,13 +63,22 @@ def _replay(browser, bundle_dir, base_url, query, run_dir, *, use_structural):
 
 
 @pytest.fixture(scope="module")
-def study(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict]:
+def _study_results() -> dict:
+    """Share only the results. The synthetic approver is scoped to one test."""
+    return {}
+
+
+@pytest.fixture
+def study(tmp_path_factory: pytest.TempPathFactory, approver, _study_results) -> dict:
     """Run the whole MockLoan browser study once inside ONE Playwright context.
 
     Returns a dict with per-fault ``(report_success, records, outcome)`` under
     the screen-only (template-isolated) replayer, the off-state pin, and the
     resolution-ladder outcomes.
     """
+    if _study_results:
+        return _study_results
+
     from playwright.sync_api import sync_playwright
 
     url, _db, stop = fault_serve(port=0)
@@ -142,7 +156,8 @@ def study(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict]:
                 browser.close()
     finally:
         stop()
-    yield out
+    _study_results.update(out)
+    return _study_results
 
 
 def test_off_state_pinned(study: dict) -> None:

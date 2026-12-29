@@ -50,7 +50,8 @@ def _assert_shape(workflow: Workflow) -> None:
 
 
 def _replay_ok(browser, url: str, bundle_dir: Path, run_dir: Path) -> None:
-    report, page = _e2e._replay(browser, url, bundle_dir, run_dir)
+    # "Accept Terms" and "Approve And Close" each need their own answer.
+    report, page = _e2e._replay(browser, url, bundle_dir, run_dir, approval_count=2)
     try:
         assert report.success, _e2e._summary(report)
         assert report.model_calls == 0
