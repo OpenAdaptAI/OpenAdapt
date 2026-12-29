@@ -351,18 +351,23 @@ def _confirmations_by_step(
 
 def confirmation_fields(run: Receipt) -> dict[FieldPath, Any]:
     """Each part of each confirmation, to compare with the other run's."""
+    groups = _confirmations_by_step(run)
     fields: dict[FieldPath, Any] = {}
-    for (step, system), group in _confirmations_by_step(run).items():
-        for number, one in enumerate(group, start=1):
+    numbers: dict[int | None, int] = {}
+    # By system within a step, so that their order in the receipt changes nothing.
+    for step, system in sorted(groups, key=lambda key: key[1]):
+        for one in groups[step, system]:
+            numbers[step] = number = numbers.get(step, 0) + 1
             label = f"confirmation {number} ({_step_words(step)})"
             for name, key in (
                 ("state", "state"),
                 ("differing fields", "differing_count"),
                 ("strength", "strength"),
                 ("read method", "read_method"),
+                # A value and not part of the name: "email" as a name is private.
+                ("system", "system_kind"),
             ):
-                path = (("field", label), ("key", system), ("key", name))
-                fields[path] = one.get(key)
+                fields[(("field", label), ("key", name))] = one.get(key)
     return fields
 
 

@@ -785,6 +785,18 @@ def test_the_order_of_confirmations_is_not_a_change(tmp_path: Path, diff: Any) -
     assert run.code == 0 and "0 of 1 runs to review" in run.output
 
 
+def test_the_report_says_how_an_email_confirmation_got_worse(
+    tmp_path: Path, diff: Any
+) -> None:
+    for side, state in (("b", INTENDED), ("c", "sent")):
+        receipt = _steps("VERIFIED", (4, state, "email"))
+        write_comparison(tmp_path / side, task_id="t", receipt=receipt)
+    run = diff(tmp_path / "b", tmp_path / "c")
+    assert run.code == 1
+    assert "confirmation 1 (step 4) strength: read_back -> none" in run.output
+    assert "(redacted)" not in run.output and "email" not in run.output
+
+
 def test_the_shared_confirmation_vectors_as_plain_files(
     tmp_path: Path, diff: Any
 ) -> None:
