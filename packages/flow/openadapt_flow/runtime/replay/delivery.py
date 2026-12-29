@@ -718,6 +718,12 @@ class ConsequentialDelivery(_Base):
                     f"'{step.id}' ({step.intent}): {detail}",
                 )
 
+            _, alert = _clinic_hooks.run_clinical_modal_guard(
+                self, step, fresh_png, result, before_delivery=True
+            )
+            if alert:
+                return resolution, matched_region, fresh_png, alert
+
             try:
                 fresh_resolution, fresh_region, error = self._resolve_step(
                     step,

@@ -119,6 +119,10 @@ class FakeBackend:
     def viewport(self):
         return self._viewport
 
+    def read_modal(self) -> None:
+        """This synthetic surface has no dialogs."""
+        return None
+
     def screenshot(self):
         return self._frame
 

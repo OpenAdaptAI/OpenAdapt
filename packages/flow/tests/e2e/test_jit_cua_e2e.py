@@ -5,7 +5,7 @@ the agent, against MockMed served through its transactional system of record
 (``GET /api/db``). It asserts:
 
 * a cache miss runs the agent once and returns a DRAFT that waits for a
-  person; the dead end in the trajectory is pruned and the typed input is
+  person; the detour stays until explicit review and the typed input is
   proposed as a parameter;
 * the draft never admits itself, a second run does not re-run the agent, and
   admission refuses until a named person reviewed it and its canary passed;
@@ -142,8 +142,12 @@ def test_anthropic_trajectory_miss_admit_hit_and_halt(
     assert not jit.admitted
     candidate = miss.candidate
     assert candidate is not None
-    dropped = candidate["distilled"]["dropped"]
-    assert [d["rule"] for d in dropped] == ["dead_end", "dead_end"]
+    assert candidate["distilled"]["dropped"] == []
+    assert (
+        candidate["distilled"]["steps_in"] == candidate["distilled"]["steps_out"] == 8
+    )
+    [proposal] = candidate["cleanup"]
+    assert proposal["steps"] == ["step_003"]
     assert [p["name"] for p in candidate["params"]["lifted"]] == ["note"]
     assert candidate["effects"] and not any(
         e["needs_operator_confirmation"] for e in candidate["effects"]
@@ -165,9 +169,34 @@ def test_anthropic_trajectory_miss_admit_hit_and_halt(
         jit.review(principal_id="e2e-reviewer", reviewed_steps=[], confirm="ok")
     # Confirming the parameter recompiles the program, and returns the steps
     # of the result. Those are the steps the review asks for, first time.
+    with pytest.raises(AdmissionError, match="explicit human confirmation"):
+        jit.confirm_params(
+            principal_id="e2e-reviewer", accept_params=["note"], approve_detour=proposal
+        )
+    with pytest.raises(AdmissionError, match="unchanged proposed detour"):
+        jit.confirm_params(
+            principal_id="e2e-reviewer",
+            accept_params=["note"],
+            approve_detour={**proposal, "steps": ["step_002", "step_003"]},
+            confirm=True,
+        )
+    with pytest.raises(AdmissionError, match="unchanged proposed detour"):
+        jit.confirm_params(
+            principal_id="e2e-reviewer",
+            accept_params=["note"],
+            approve_detour={**proposal, "recording_sha256": "a" * 64},
+            confirm=True,
+        )
     confirmed = jit.confirm_params(
-        principal_id="e2e-reviewer", accept_params=["note"], confirm="ok"
+        principal_id="e2e-reviewer",
+        accept_params=["note"],
+        approve_detour=proposal,
+        confirm=True,
     )
+    assert confirmed["steps"] == [f"step_{i:03}" for i in range(8) if i != 3]
+    review = jit.candidate()["cleanup_review"]
+    assert review["principal_id"] == "e2e-reviewer"
+    assert review["removed"] == ["step_003"] and review["before"] != confirmed["digest"]
     assert confirmed["steps"] == [s["id"] for s in jit.status()["steps"]]
     jit.review(
         principal_id="e2e-reviewer", reviewed_steps=confirmed["steps"], confirm="ok"
@@ -251,3 +280,53 @@ def test_snapshot_refs_produce_no_candidate(mockmed: str, tmp_path: Path) -> Non
     assert "snapshot ref" in (result.detail or "")
     assert jit.candidate() is None and not jit.admitted
     assert list(jit.task_dir.glob("refused-*"))
+
+
+def test_pend_only_on_the_verified_canary_copy(mockmed, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from openadapt_flow.runtime.test_copy import TestCopyApprovalGate
+
+    agent = RecordedTrajectoryAgent.from_file(FIXTURES / "playwright_mcp_add_note.json")
+    jit = _jit(mockmed, agent, tmp_path / "cache")
+
+    def reset():
+        _http_json(f"{mockmed}/api/reset", method="POST", body={})
+        assert _records(mockmed) == []
+
+    jit.app = replace(
+        jit.app, reset=reset, setup=lambda page: page.evaluate("LABEL_SAVE = 'Pend'")
+    )
+    assert jit.run(note=DEMO_NOTE).status == "needs_human_admit"
+    confirmed = jit.confirm_params(
+        principal_id="e2e-reviewer", accept_params=["note"], confirm=True
+    )
+    jit.review(
+        principal_id="e2e-reviewer", reviewed_steps=confirmed["steps"], confirm=True
+    )
+    # A reset callback and a loopback address alone confer no approval.
+    blocked = jit.canary(principal_id="e2e-operator", note=NEW_NOTE)
+    assert blocked.status == "HALTED", blocked.detail
+    assert "per-save approval" in blocked.report.results[-1].error
+    assert _records(mockmed) == []
+
+    checked = []
+
+    def isolated(backend):
+        checked.append(backend)
+        return backend.page.evaluate("location.origin") == mockmed
+
+    jit.test_copy_approval = TestCopyApprovalGate(
+        is_live_environment=lambda: False, verify_isolated_copy=isolated
+    )
+    canary = jit.canary(principal_id="e2e-operator", note=NEW_NOTE)
+    assert canary.status == "VERIFIED", canary.halt_reason or canary.detail
+    assert len(checked) >= 2 and checked[0] is checked[-1]
+    assert [r["note"] for r in _records(mockmed)] == [NEW_NOTE]
+    jit.admit_with_key(_ci_key(tmp_path / "admission-keys", monkeypatch))
+    # An ordinary cache hit can never reuse the canary's approval.
+    hit = jit.run(note=NEW_NOTE)
+    assert (
+        hit.status == "HALTED" and "per-save approval" in hit.report.results[-1].error
+    )
+    assert _records(mockmed) == []

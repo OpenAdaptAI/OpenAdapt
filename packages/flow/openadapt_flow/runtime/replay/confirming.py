@@ -272,6 +272,14 @@ class Confirming(_Base):
             result.safety_halt = True
             return False, readiness_error, before_png
 
+        has_interstitials = workflow is not None and bool(workflow.interstitials)
+        before_png, modal_error = _clinic_hooks.run_clinical_modal_guard(
+            self, step, before_png, result, before_interstitial=has_interstitials
+        )
+        if modal_error is not None:
+            result.safety_halt = True
+            return False, modal_error, before_png
+
         # (2) Interstitials: dismiss a KNOWN overlay, or HALT gracefully.
         before_png, interstitial_error = self._handle_interstitials(
             step,
@@ -289,12 +297,13 @@ class Confirming(_Base):
             result.safety_halt = True
             return False, interstitial_error, before_png
 
-        before_png, modal_error = _clinic_hooks.run_clinical_modal_guard(
-            self, step, before_png, result
-        )
-        if modal_error is not None:
-            result.safety_halt = True
-            return False, modal_error, before_png
+        if has_interstitials or result.interstitial_actions:
+            before_png, modal_error = _clinic_hooks.run_clinical_modal_guard(
+                self, step, before_png, result
+            )
+            if modal_error is not None:
+                result.safety_halt = True
+                return False, modal_error, before_png
 
         # Guard (precondition) on the entry frame.
         guard_holds = step.guard is None or self._predicate_holds(

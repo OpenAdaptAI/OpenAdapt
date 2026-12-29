@@ -58,6 +58,10 @@ class _Backend:
     def viewport(self) -> tuple[int, int]:
         return (320, 200)
 
+    def read_modal(self) -> None:
+        """This synthetic surface has no dialogs."""
+        return None
+
     def screenshot(self) -> bytes:
         return _png()
 

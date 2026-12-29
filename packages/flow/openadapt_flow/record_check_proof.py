@@ -256,6 +256,7 @@ def prove_live(
         Workflow,
     )
     from openadapt_flow.runtime.actuators import ApiActuator
+    from openadapt_flow.runtime.clinic_hooks import ClinicHooksConfig
     from openadapt_flow.runtime.replayer import Replayer
 
     origin, sqlite_path, stop, handle = fx.serve()
@@ -309,6 +310,11 @@ def prove_live(
                 effect_verifier=verifier,
                 api_actuator=ApiActuator(origin, timeout_s=ACTUATOR_TIMEOUT_S),
                 poll_interval_s=0.01,
+                # The proof writes to a planted-fault fixture and has no screen
+                # to read an alert from.
+                clinic_hooks=ClinicHooksConfig(
+                    check_clinical_modals=False, synthetic_fixture=True
+                ),
             ).run(workflow, bundle_dir=run_dir / "bundle", run_dir=run_dir / "out")
             after = fx.snapshot(handle)
             correct, fault_class = fx.judge(before, after, values)

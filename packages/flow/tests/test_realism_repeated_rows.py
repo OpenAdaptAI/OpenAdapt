@@ -34,7 +34,7 @@ from tests.test_realism_browser import (  # noqa: E402
     _summary,
 )
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 SAME = ("John Smith", "Follow-up", "Dr Lee")
 ROWS = {
@@ -221,8 +221,14 @@ def _record(app_url, browser, root: Path, layout: str, order: str, chart: str) -
 
 
 def _replay(browser, url: str, bundle: Path, run_dir: Path, params=None):
+    from tests.test_approval_mode_each_item import synthetic_approval_gate
+
     page = _page(browser, url)
-    report = Replayer(PlaywrightBackend(page), poll_interval_s=0.05).run(
+    report = Replayer(
+        PlaywrightBackend(page),
+        poll_interval_s=0.05,
+        approval_gate=synthetic_approval_gate(run_dir, 1),
+    ).run(
         Workflow.load(bundle), params=params or {}, bundle_dir=bundle, run_dir=run_dir
     )
     return report, page

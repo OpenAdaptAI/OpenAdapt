@@ -136,7 +136,7 @@ def _recording(
     rec: Path,
     app: App,
     *,
-    label: str = "Authorize Release",
+    label: str = "Blue triangle",
     read_back: Optional[str] = None,
     frame_origin: Optional[str] = None,
     write_url: Optional[str] = None,

@@ -305,9 +305,39 @@ def application_risk_rules_from_data(value: object) -> tuple[ApplicationRiskRule
 # patient"), never as the session's own "Sign out".
 #
 # Deliberately EXCLUDED to avoid noisy false positives on navigation chrome:
-# bare "post"/"order"/"book"/"complete" (collide with "Posts"/"Orders"/
+# bare "post"/"book"/"complete" (collide with "Posts"/
 # "Bookings"/"Completed" tabs).
+_PER_SAVE_STEMS = (
+    r"order",  # "Orders" is still a navigation label.
+    r"pend",
+    r"file[\s_-]+to[\s_-]+(?:the[\s_-]+)?chart",
+    r"route[\s_-]+to",
+    r"(?:co[\-_]?|e[\-_]?)?sign(?![\s\-_]*(?:in|on|out|up)\b)",
+    r"(?:e[\-_]?)?prescribe",
+    r"dispense",
+    r"authori[sz]e",
+    r"approve",
+    r"finali[sz]e",
+    r"post[\s_-]+charge",
+    r"(?:submit|place)[\s_-]+orders?",
+    r"commit",
+    r"send[\s_-]+rx",
+    r"wire",  # a funds transfer; "Wireless" does not match
+)
+_PER_SAVE_RE = re.compile(r"\b(?:" + "|".join(_PER_SAVE_STEMS) + r")\b", re.IGNORECASE)
+
+
+def requires_per_save_approval(step: Step) -> bool:
+    """These commit controls always need a fresh human decision."""
+    return step.action in {
+        ActionKind.CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.RIGHT_CLICK,
+    } and bool(_PER_SAVE_RE.search(step_text(step)))
+
+
 _WRITE_STEMS: tuple[str, ...] = (
+    *_PER_SAVE_STEMS,
     r"sav(?:e|es|ing)",
     r"submit(?:s|ted|ting)?",
     r"confirm(?:s|ed|ing)?",
@@ -584,6 +614,7 @@ def confirmation_opener_step_ids(steps: Iterable[Step]) -> tuple[tuple[str, str]
             and confirm.action in _POINTER_ACTIONS
             and opener.risk == "irreversible"
             and confirm.risk == "irreversible"
+            and not requires_per_save_approval(opener)
             and not opener.effects
             and opener.api_binding is None
             and not _is_icon_only_pointer(opener)

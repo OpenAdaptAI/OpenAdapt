@@ -32,7 +32,7 @@ from openadapt_flow.runtime.replayer import Replayer  # noqa: E402
 from tests._attached_chromium import owned_chromium, resize_tab_viewport  # noqa: E402
 from tests.test_browser_attach import _chromium_executable  # noqa: E402
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 app_url = _e2e.app_url
 
@@ -158,15 +158,20 @@ def test_cdp_attached_bundle_replays_in_the_same_browser(
 ) -> None:
     from playwright.sync_api import sync_playwright
 
+    from tests.test_approval_mode_each_item import synthetic_approval_gate
+
     bundle_dir, _workflow = attached_bundle
+    run_dir = tmp_path / "run"
     url = app_url + "/"
     _reset_person_browser(endpoint, url)
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(endpoint)
         page = browser.contexts[0].pages[0]
-        report = Replayer(PlaywrightBackend(page), poll_interval_s=0.05).run(
-            Workflow.load(bundle_dir), bundle_dir=bundle_dir, run_dir=tmp_path / "run"
-        )
+        report = Replayer(
+            PlaywrightBackend(page),
+            poll_interval_s=0.05,
+            approval_gate=synthetic_approval_gate(run_dir, 1),
+        ).run(Workflow.load(bundle_dir), bundle_dir=bundle_dir, run_dir=run_dir)
         assert report.success, _e2e._summary(report)
         assert report.model_calls == 0
         assert [r.surface for r in report.results] == [s for _, s in SHAPE]

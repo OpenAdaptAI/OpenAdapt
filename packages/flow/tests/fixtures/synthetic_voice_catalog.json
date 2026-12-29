@@ -1,0 +1,29 @@
+{
+  "ekg_compare_prior": {
+    "aliases": [
+      "pull the last {count} ekgs and compare pr and qtc",
+      "pull the last {count} ekgs for this patient and compare pr and qtc",
+      "compare the last {count} ekgs",
+      "compare the last {count} ekgs from {date_range}"
+    ],
+    "parameters": {
+      "count": {
+        "type": "number",
+        "voice": {"minimum": 1, "maximum": 10, "range_prompt": "How many results should I compare"}
+      },
+      "date_range": {"type": "string", "required": false}
+    }
+  },
+  "ekg_pend_order": {
+    "aliases": [
+      "order a {priority} {lead_type} ekg for {indication}",
+      "order a {priority} {lead_type} ekg for {indication} for the open patient",
+      "pend a {priority} {lead_type} ekg for {indication}"
+    ],
+    "parameters": {
+      "priority": {"type": "enum", "choices": ["routine", "stat"], "voice": {"stop_at": "pend"}},
+      "lead_type": {"type": "enum", "choices": ["12-lead"]},
+      "indication": {"type": "enum", "choices": ["chest pain", "palpitations"]}
+    }
+  }
+}

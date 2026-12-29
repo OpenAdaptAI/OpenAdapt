@@ -18,6 +18,13 @@ from openadapt_flow.runtime.replayer import Replayer
 from tests.test_replayer import FakeVision, Match, make_png
 
 
+def _page_vision(page):
+    """Keep template matches scripted but inspect the actual page for alerts."""
+    vision = FakeVision()
+    vision.ocr = lambda _png, **_: [page.locator("body").inner_text()]
+    return vision
+
+
 def _visual_case(tmp_path, page):
     box = page.locator("#target").bounding_box()
     assert box is not None
@@ -31,7 +38,7 @@ def _visual_case(tmp_path, page):
         int(round(box["width"])),
         int(round(box["height"])),
     )
-    vision = FakeVision()
+    vision = _page_vision(page)
     vision.template_results = [
         Match(point=point, region=region, confidence=0.99),
         Match(point=point, region=region, confidence=0.99),
@@ -68,7 +75,7 @@ def _focused_keyboard_case(tmp_path, page, action):
         int(round(box["width"])),
         int(round(box["height"])),
     )
-    vision = FakeVision()
+    vision = _page_vision(page)
     vision.template_results = [
         Match(point=point, region=region, confidence=0.99)
         for _ in range(3 if action is ActionKind.TYPE else 2)

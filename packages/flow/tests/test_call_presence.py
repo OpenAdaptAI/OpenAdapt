@@ -142,3 +142,51 @@ def test_stale_required_signal_pauses_safely_and_plugs_into_human_yield_monitor(
     with pytest.raises(HumanYieldInterrupt):
         monitor.check_or_raise()
     assert monitor.is_yielded() is True
+
+
+def test_only_an_explicitly_named_microphone_is_exempt():
+    now = [100.0]
+    mic = ["ChartVoice.exe"]
+    camera: list[str] = []
+    busy = [False]
+    assert (
+        HostAudioCameraAdapter(mic_provider=lambda: mic, camera_provider=lambda: [])
+        .poll(0)
+        .active
+    )
+    ctrl = EnterpriseCallPauseController(
+        adapters=[
+            HostAudioCameraAdapter(
+                mic_provider=lambda: mic,
+                camera_provider=lambda: camera,
+                exempt_processes=["chartvoice", "Chart Voice"],
+            )
+        ],
+        clock=lambda: now[0],
+        dictation_busy=lambda: busy[0],
+    )
+    assert not ctrl.evaluate().paused
+    busy[0] = True
+    assert ctrl.active_capture_processes() == ["dictation_busy"]
+    busy[0] = False
+    assert not ctrl.evaluate().paused
+    mic.append("Teams.exe")
+    assert ctrl.evaluate().reasons == ("host_audio_camera:mic:Teams.exe",)
+    mic.pop()
+    now[0] += 5
+    assert ctrl.evaluate().reasons == ("clear_hold_window",)
+    now[0] += 11
+    assert not ctrl.evaluate().paused
+    camera.append("ChartVoice.exe")
+    assert ctrl.evaluate().paused
+    camera.clear()
+    mic.append("ChartVoiceHelper.exe")
+    assert "ChartVoiceHelper.exe" in ctrl.evaluate().reasons[0]
+
+
+def test_missing_dictation_observation_pauses():
+    def unavailable():
+        raise OSError
+
+    ctrl = EnterpriseCallPauseController(adapters=[], dictation_busy=unavailable)
+    assert ctrl.evaluate().reasons == ("dictation_busy",)

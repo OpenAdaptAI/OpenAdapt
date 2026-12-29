@@ -270,7 +270,7 @@ def _query_windows_active_camera_processes() -> list[str]:
     if sys.platform != "win32":
         return []
     try:
-        import winreg  # type: ignore[import-not-found]
+        import winreg
     except ImportError:
         return []
     base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
@@ -314,25 +314,21 @@ class HostAudioCameraAdapter:
         *,
         mic_provider: Callable[[], Sequence[str]] | None = None,
         camera_provider: Callable[[], Sequence[str]] | None = None,
+        exempt_processes: Sequence[str] = (),
         required: bool = False,
     ) -> None:
-        self._mic_monitor = Win32AudioCaptureMonitor() if mic_provider is None else None
-        self._mic_provider = mic_provider
+        # Only the microphone can be shared with an explicitly named copilot.
+        self._mic_monitor = Win32AudioCaptureMonitor(
+            probe_fn=(lambda: list(mic_provider())) if mic_provider else None,
+            ignored_processes=exempt_processes,
+        )
         self._camera_provider = (
             camera_provider or _query_windows_active_camera_processes
         )
         self.required = required
 
     def poll(self, now: float) -> CallSignal:
-        mic_procs = list(
-            self._mic_provider()
-            if self._mic_provider is not None
-            else (
-                self._mic_monitor.active_capture_processes()
-                if self._mic_monitor is not None
-                else []
-            )
-        )
+        mic_procs = self._mic_monitor.active_capture_processes()
         cam_procs = list(self._camera_provider())
         active = bool(mic_procs or cam_procs)
         parts: list[str] = []
@@ -438,6 +434,7 @@ class EnterpriseCallPauseController:
     adapters: list[CallSignalAdapter] = field(default_factory=list)
     policy: CallPausePolicy = field(default_factory=CallPausePolicy)
     clock: Callable[[], float] = time.time
+    dictation_busy: Callable[[], bool] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _last_active_at: float | None = field(default=None, repr=False)
     _last_decision: CallPauseDecision | None = field(default=None, repr=False)
@@ -447,11 +444,13 @@ class EnterpriseCallPauseController:
         cls,
         *,
         include_host_audio_camera: bool = True,
+        exempt_processes: Sequence[str] = (),
+        dictation_busy: Callable[[], bool] | None = None,
         policy: CallPausePolicy | None = None,
     ) -> "EnterpriseCallPauseController":
         adapters: list[CallSignalAdapter] = []
         if include_host_audio_camera:
-            adapters.append(HostAudioCameraAdapter())
+            adapters.append(HostAudioCameraAdapter(exempt_processes=exempt_processes))
         if os.environ.get("OPENADAPT_GRAPH_ACCESS_TOKEN"):
             adapters.append(
                 MicrosoftGraphPresenceAdapter(
@@ -468,7 +467,20 @@ class EnterpriseCallPauseController:
                     ),
                 )
             )
-        return cls(adapters=adapters, policy=policy or CallPausePolicy())
+        return cls(
+            adapters=adapters,
+            policy=policy or CallPausePolicy(),
+            dictation_busy=dictation_busy,
+        )
+
+    def _dictation_state(self) -> Literal["busy", "free", "unknown"]:
+        if self.dictation_busy is None:
+            return "free"
+        try:
+            busy = self.dictation_busy()
+        except Exception:
+            return "unknown"
+        return "free" if busy is False else "busy"
 
     def evaluate(self) -> CallPauseDecision:
         """Poll all adapters and compute the aggregated pause decision."""
@@ -497,6 +509,10 @@ class EnterpriseCallPauseController:
         elif medium_active:
             reasons.extend(medium_active)
 
+        # Dictation owns keyboard focus only while actively entering text.
+        # It must neither start nor shorten the hold after a real call.
+        busy = self._dictation_state() != "free"
+
         with self._lock:
             holding_until: float | None = None
             if reasons:
@@ -512,6 +528,10 @@ class EnterpriseCallPauseController:
                 paused = True
             else:
                 paused = False
+
+            if busy:
+                reasons.append("dictation_busy")
+                paused = True
 
             decision = CallPauseDecision(
                 paused=paused,
