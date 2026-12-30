@@ -1,0 +1,25 @@
+# Optional full-container CI harness for running the exact same
+# commons/contracts/supplier_invoice_draft_bill.json contract against
+# containerized Odoo 17 + Postgres.
+#
+# Note: The shared operation verifier (scripts/commons_operation_verifier.py)
+# does NOT require Docker or open-source apps — it runs identically against
+# proprietary SaaS portals (Salesforce, Epic, Workday, NetSuite, carrier portals)
+# using declarative portal_maps. This compose file is for open-source CI only.
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_DB=postgres
+      - POSTGRES_PASSWORD=odoo
+      - POSTGRES_USER=odoo
+  odoo:
+    image: odoo:17.0
+    depends_on:
+      - db
+    ports:
+      - "8069:8069"
+    environment:
+      - HOST=db
+      - USER=odoo
+      - PASSWORD=odoo
