@@ -265,3 +265,189 @@ def test_stop_requested_inside_preflight_refuses_without_deadlock(pair):
         bridge.dispatch("click", {"x": 1, "y": 2})
     assert not calls and source.closed.is_set()
     assert bridge.dispatch("stop_observation")["status"] == "stopped"
+
+
+def test_modal_sampled_inside_click_interrupts_post_delivery_wait():
+    source = Source()
+    with_stream = LiveObservation(
+        TARGET,
+        source,
+        guard=lambda: TARGET,
+        classify=lambda im: "modal" if im.getpixel((0, 0)) == (255, 0, 0) else "ready",
+        max_age=1.5,
+    ).start()
+    try:
+        source.send()
+
+        class Local:
+            def click(self, **kw):
+                source.send("red")
+                assert with_stream.wait(after=baseline).phase == "modal"
+                return {"status": "ok"}
+
+        bridge = AuthoringBridge(
+            Local(), live=LiveTools(with_stream, preflight=lambda *_: True)
+        )
+        baseline = with_stream.wait()
+        bridge.dispatch("observe_current")
+        bridge.dispatch("click", {"x": 2, "y": 3})
+        result = bridge.dispatch("wait_for_stable_state")
+        assert result["status"] == "modal"
+        assert result["changed_since_input"]
+        with pytest.raises(BridgeError):
+            bridge.dispatch("click", {"x": 2, "y": 3})
+    finally:
+        with_stream.stop()
+
+
+@pytest.mark.parametrize(
+    "method,arguments", [("click", {"x": 2, "y": 3}), ("type", {"text": "draft"})]
+)
+def test_already_queued_input_cannot_rebind_to_concurrent_observation(
+    pair, method, arguments
+):
+    source, stream = pair
+    owner = _BackendOwnerThread()
+    entered, release = threading.Event(), threading.Event()
+    calls, checks = [], []
+
+    class Local:
+        def click(self, **kw):
+            calls.append(kw)
+
+        def type_agent(self, **kw):
+            calls.append(kw)
+
+    live = LiveTools(stream, preflight=lambda *args: checks.append(args) or True)
+    bridge = AuthoringBridge(ThreadOwnedSession(owner, Local()), live=live)
+    source.send()
+    first = bridge.dispatch("observe_current")
+
+    def blocked():
+        entered.set()
+        assert release.wait(3)
+
+    blocker, _, _ = _thread_call(lambda: owner.call(blocked))
+    assert entered.wait(1)
+    delivery, result, done = _thread_call(lambda: bridge.dispatch(method, arguments))
+    try:
+        deadline = time.monotonic() + 1
+        while owner._jobs.empty() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not owner._jobs.empty()
+        sent = source.send("green")
+        stream.wait(since=sent)
+        newer = bridge.dispatch("observe_current")
+        assert newer["revision"] != first["revision"]
+    finally:
+        release.set()
+        delivery.join(3)
+        blocker.join(3)
+        owner.stop()
+    assert done.is_set() and isinstance(result[0], BridgeError)
+    assert calls == checks == []
+
+
+def test_modal_committed_during_final_guard_refuses_click():
+    source = Source()
+    calls = []
+    trigger = threading.Event()
+    on_owner = threading.current_thread()
+    check_count = 0
+
+    def guard():
+        nonlocal check_count
+        if trigger.is_set() and threading.current_thread() is on_owner:
+            check_count += 1
+            # Trigger on the final unlocked guard in validate, after
+            # the first locked evidence check. Never block the worker.
+            if check_count == 3:
+                source.send("red")
+                assert source.closed.wait(1)
+        return TARGET
+
+    stream = LiveObservation(
+        TARGET,
+        source,
+        guard=guard,
+        classify=lambda im: "modal" if im.getpixel((0, 0)) == (255, 0, 0) else "ready",
+        max_age=1.5,
+    ).start()
+    try:
+        source.send()
+
+        def preflight(*_):
+            trigger.set()
+            return True
+
+        class Local:
+            def click(self, **kw):
+                calls.append(kw)
+
+        bridge = AuthoringBridge(Local(), live=LiveTools(stream, preflight=preflight))
+        bridge.dispatch("observe_current")
+        with pytest.raises(BridgeError):
+            bridge.dispatch("click", {"x": 2, "y": 3})
+        assert source.closed.is_set()
+        assert not calls
+    finally:
+        stream.stop()
+
+
+def test_stop_requested_inside_observation_guard_refuses_without_deadlock():
+    source = Source()
+    trigger = threading.Event()
+    attempt_thread = []
+
+    def guard():
+        if trigger.is_set() and threading.current_thread() is attempt_thread[0]:
+            live.stop()
+        return TARGET
+
+    stream = LiveObservation(
+        TARGET,
+        source,
+        guard=guard,
+        classify=lambda _: "ready",
+        max_age=1.5,
+    ).start()
+    live = LiveTools(stream, preflight=lambda *_: True)
+    try:
+        source.send()
+        stream.wait()
+
+        def attempt():
+            attempt_thread.append(threading.current_thread())
+            trigger.set()
+            return live.dispatch("observe_current")
+
+        thread, result, done = _thread_call(attempt)
+        assert done.wait(1), "a synchronous Stop in the guard must not deadlock"
+        thread.join(1)
+        assert isinstance(result[0], BridgeError)
+        assert source.closed.is_set()
+        assert live.dispatch("stop_observation")["status"] == "stopped"
+    finally:
+        stream.stop()
+
+
+def test_preflight_timeout_is_never_retried(pair):
+    source, stream = pair
+    calls, checks = [], []
+
+    class Local:
+        def click(self, **kw):
+            calls.append(kw)
+
+    def preflight(*args):
+        checks.append(args)
+        if len(checks) == 1:
+            raise TimeoutError("uncertain host authorization")
+        return True
+
+    bridge = AuthoringBridge(Local(), live=LiveTools(stream, preflight=preflight))
+    source.send()
+    bridge.dispatch("observe_current")
+    with pytest.raises(BridgeError):
+        bridge.dispatch("click", {"x": 2, "y": 3})
+    assert len(checks) == 1 and not calls

@@ -306,7 +306,10 @@ class LiveObservation:
             if self._guard() == self.surface:
                 return
         except Exception:
-            pass
+            # An exception from an operator guard is a terminal refusal.
+            # Do not leak the host error or carry on after a failed proof.
+            self._invalidate("target lost")
+            raise Lost("target lost") from None
         self._invalidate("target lost")
         raise Lost("target lost")
 
@@ -337,6 +340,14 @@ class LiveObservation:
             )
 
     def _run(self) -> None:
+        try:
+            self._capture_loop()
+        except Lost as exc:
+            self._invalidate(str(exc) or "capture lost")
+        finally:
+            self._release()
+
+    def _capture_loop(self) -> None:
         key: tuple[bytes | None, Phase] | None = None
         revision = 0
         baseline: Image | None = None
@@ -383,7 +394,10 @@ class LiveObservation:
                     if self._failure:
                         return
                     commit_now = time.monotonic()
-                    if commit_now >= captured + self._age:
+                    # A complete modal is a terminal safety event, not
+                    # an actionable freshness claim. Never discard one just
+                    # because local classification consumed the frame budget.
+                    if phase != "modal" and commit_now >= captured + self._age:
                         self._pending = False
                         self._frame = self._latest = self._pixels = None
                         key = None
@@ -423,12 +437,13 @@ class LiveObservation:
                         # Latch the interstitial until stop, even if it disappears.
                         return
                 del pixels, image
-        except Lost as exc:
-            self._invalidate(str(exc) or "capture lost")
+        except Lost:
+            raise
         except Exception:
-            self._invalidate("capture lost")
-        finally:
-            self._release()
+            # Normalize unknown source/classifier errors to a terminal loss.
+            # The owning worker handles Lost, invalidates state and releases
+            # capture. No exception details (possibly local data) escape.
+            raise Lost("capture lost") from None
 
     def _release(self) -> None:
         with self._condition:
@@ -501,9 +516,15 @@ class LiveObservation:
                 if not self._started_flag:
                     raise Lost("session not started")
                 now = time.monotonic()
+                frame = self._frame
+                if not self._pending and frame is not None and frame.phase == "modal":
+                    # A modal may have appeared *during* delivery or an earlier
+                    # wait. Report the latched interruption even after the
+                    # post-delivery cutoff, without making it fresh or usable.
+                    assert self._latest is not None
+                    return self._latest
                 if now >= deadline:
                     raise Expired("no fresh observation")
-                frame = self._frame
                 settled = not quiet
                 if (
                     quiet
@@ -526,13 +547,6 @@ class LiveObservation:
                     )
                     settled = frame.captured_at >= quiet_from + quiet
                 if not self._pending and frame is not None:
-                    if frame.phase == "modal":
-                        if frame.captured_at < since:
-                            raise Expired(
-                                "modal observation expired; dismiss and renew the session"
-                            )
-                        assert self._latest is not None
-                        return self._latest
                     if (
                         now < frame.expires_at
                         and frame.captured_at >= since
@@ -589,12 +603,13 @@ class LiveObservation:
             if after.phase == "modal":
                 return
 
-    def _validate_locked(self, obs: Observation) -> None:
+    def _validate_locked(self, obs: Observation, *, wait_pending: bool = True) -> None:
         if self._failure:
             raise Lost(self._failure)
         if not self._started_flag:
             raise Lost("session not started")
-        self._wait_pending_locked(obs.expires_at)
+        if wait_pending:
+            self._wait_pending_locked(obs.expires_at)
         if self._failure:
             raise Lost(self._failure)
         if (
@@ -609,7 +624,15 @@ class LiveObservation:
         self._check()
         with self._condition:
             self._validate_locked(obs)
+        # The host guard is intentionally outside the condition: it may
+        # itself cause a new frame to commit, latch a modal, or request Stop.
+        # Therefore validate the exact state once more *after* the final
+        # guard, without waiting on a pending capture. For input, this final
+        # locked check is the admission boundary on the backend owner thread.
+        # Capture stays able to latch an interstitial during entered delivery.
         self._check()
+        with self._condition:
+            self._validate_locked(obs, wait_pending=False)
         return obs
 
     def inspect(self, obs: Observation, local: Callable[[Image], T]) -> T:

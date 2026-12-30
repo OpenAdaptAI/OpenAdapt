@@ -178,3 +178,61 @@ def test_unbounded_tolerance_is_rejected(tolerance):
             ),
             remote_display_lsb_tolerance=tolerance,
         )
+
+
+def test_modal_that_expires_during_classification_is_still_latched():
+    import threading
+
+    source = Source()
+    entered, unblock = threading.Event(), threading.Event()
+
+    def classify(image):
+        if image.getpixel((0, 0)) == (255, 0, 0):
+            entered.set()
+            assert unblock.wait(2)
+            return "modal"
+        return "ready"
+
+    stream = LiveObservation(
+        SURFACE, source, guard=lambda: SURFACE, classify=classify, max_age=0.1
+    ).start()
+    try:
+        source.send()
+        first = stream.wait()
+        source.send(color="red")
+        assert entered.wait(1)
+        time.sleep(0.15)
+        cutoff = time.monotonic()
+        unblock.set()
+        modal = stream.wait(since=cutoff, quiet=0.01, timeout=0.5)
+        assert modal.phase == "modal" and modal.captured_at < cutoff
+        assert modal.revision > first.revision
+        with pytest.raises(Expired):
+            stream.validate(modal)
+        assert stream.wait(since=time.monotonic()) == modal
+    finally:
+        unblock.set()
+        stream.stop()
+
+
+def test_unexpected_classifier_error_terminates_capture_without_details():
+    source = Source()
+
+    def classify(_):
+        raise RuntimeError("local synthetic screen detail")
+
+    stream = LiveObservation(
+        SURFACE,
+        source,
+        guard=lambda: SURFACE,
+        classify=classify,
+    ).start()
+    try:
+        source.send()
+        with pytest.raises(Lost, match="^capture lost$"):
+            stream.wait()
+        # The underlying error cannot permit a later observation.
+        with pytest.raises(Lost, match="^capture lost$"):
+            stream.wait()
+    finally:
+        stream.stop()

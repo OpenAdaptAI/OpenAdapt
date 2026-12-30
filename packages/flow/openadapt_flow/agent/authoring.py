@@ -91,6 +91,10 @@ AUTHORING_LOCAL_TOOLS = (
     "bind_status",
 )
 AUTHORING_TOOLS = AUTHORING_PROBE_TOOLS + AUTHORING_LOCAL_TOOLS
+
+# These lifecycle commands end capture before they reach the backend owner.
+# They are authoring tool names, not execution outcome values.
+_CAPTURE_END_TOOLS = frozenset({"pause_for_input", "stop_record", "halt"})
 #: Listed only when the operator starts the server with --authoring-screens.
 AUTHORING_SCREEN_TOOL = "screen"
 #: Who decides whether the agent sees screens: the operator, at server start.
@@ -416,11 +420,13 @@ class ThreadOwnedSession:
 
     def deliver_live(self, live: LiveTools, method: str, kwargs: dict[str, Any]) -> Any:
         """Queue validation and delivery together, not validation before queuing."""
+        expected = live.bind_input()
         return self._owner.call(
             live.deliver,
             method,
             kwargs,
             lambda: _invoke(self._session, method, retry_node=False, **kwargs),
+            expected=expected,
         )
 
     def close(self) -> None:
@@ -1607,7 +1613,7 @@ class AuthoringBridge:
             if name in TOOLS:
                 _require_object(arguments, set())
                 return self.live.dispatch(name)
-            if name in {"pause_for_input", "stop_record", "halt"}:
+            if name in _CAPTURE_END_TOOLS:
                 self.live.stop()
         if name == AUTHORING_SCREEN_TOOL and self._screens != "off":
             _require_object(arguments, set())

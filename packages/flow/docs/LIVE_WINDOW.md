@@ -9,7 +9,7 @@ classifier, change the policy, request pixels or restart a stopped session.
 
 | Tool | Result |
 | --- | --- |
-| `observe_current` | Latest complete, fresh observation |
+| `observe_current` | Latest complete observation within its freshness bound (or latched modal) |
 | `wait_for_change` | Next meaningful revision since the last live result |
 | `wait_for_stable_state` | A ready observation after 100 ms without a meaningful change |
 | `stop_observation` | Release capture, clear pixels and refuse further live input |
@@ -23,7 +23,7 @@ A quiet interval alone cannot establish that a destination loaded.
 Frame results include an opaque generation bound locally to the authorized
 process, session and context, monotonic sequence and revision, capture and
 expiry times in workstation monotonic seconds, completeness, viewport, scale,
-SHA-256 of the unmasked RGB bytes and an optional proposed control rectangle
+per-session HMAC-SHA256 of the exact RGB bytes and an optional proposed control rectangle
 in window pixels. A new complete sample may advance sequence without changing
 revision. A remote client cannot compare workstation time to its own clock.
 Keep these results inside the approved local trust boundary. No image,
@@ -97,6 +97,14 @@ structural control exists. After a separately permitted action call
 `wait_for_change` and `wait_for_stable_state` as appropriate. Live tools
 stamp the freshness cutoff after the backend delivery returns (even if an
 exception makes delivery uncertain), and expose `changed_since_input`.
+A queued input is bound to the revision observed at submission; a later
+observation cannot change its target. A complete modal is latched even if its
+classification outlasts the freshness budget or it was captured during
+delivery. The original timestamp and expiry are retained. It is an
+interruption, not fresh input evidence. A host preflight error (including
+timeout) refuses the action without retry. The final locked evidence check
+follows the host guard and is the input admission boundary on the backend
+owner thread. Capture can still latch a modal during an entered action.
 Queued inputs are refused after Stop; an entered input may finish before Stop
 acknowledges. Do not treat Stop as undo. Check the expected
 destination separately. A Save still needs independent readback. Never retry
