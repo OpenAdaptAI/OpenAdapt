@@ -2016,7 +2016,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.changed_from and not targets:
         # A change to the guides directly under commons/ needs no submission, and
         # neither does a no-code pack, which a maintainer compiles later.
-        others = [rel for rel in commons_changed if not is_commons_doc(rel) and (REPO_ROOT / rel).exists()]
+        others = [rel for rel in commons_changed if not is_commons_doc(rel)]
         in_packs = tuple(
             pack.relative_to(REPO_ROOT).as_posix() + "/" for pack in raw_packs
         )
@@ -2027,6 +2027,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_only = bool(others) and all(
             rel.startswith(in_packs)
             or (contracts_valid and rel.startswith("commons/contracts/") and rel.endswith(".json"))
+            or (contracts_valid and rel.startswith("commons/harnesses/") and not (REPO_ROOT / rel).exists())
             for rel in others
         )
         if not raw_only and (

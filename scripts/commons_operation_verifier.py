@@ -26,6 +26,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
@@ -136,15 +137,18 @@ def validate_contract(contract: Any) -> list[str]:
                 if not isinstance(pmap, dict):
                     errors.append(f"portal_maps[{pname!r}] must be a dict")
                     continue
+                is_pw = pmap.get("reopen_backend") == "playwright"
                 fsels = pmap.get("field_selectors") or {}
                 if not isinstance(fsels, dict) or not fsels:
                     errors.append(f"portal_maps[{pname!r}].field_selectors must be a non-empty dict")
                 else:
                     for fname, sel in fsels.items():
-                        if not isinstance(sel, str) or not is_supported_selector(sel):
+                        if not isinstance(sel, str) or not sel.strip() or (not is_pw and not is_supported_selector(sel)):
                             errors.append(f"Unsupported field selector for {pname}.{fname}: {sel!r}")
                 esels = pmap.get("error_selectors") or []
-                if not isinstance(esels, list) or not all(isinstance(s, str) and is_supported_selector(s) for s in esels):
+                if not isinstance(esels, list) or not all(
+                    isinstance(s, str) and s.strip() and (is_pw or is_supported_selector(s)) for s in esels
+                ):
                     errors.append(f"portal_maps[{pname!r}].error_selectors must be a list of supported selectors")
 
     return errors
@@ -435,10 +439,16 @@ def read_playwright_portal_reopen(
     portal_map: dict[str, Any],
     *,
     storage_state: str | Path | None = None,
-    timeout_ms: int = 15000,
+    auth: dict[str, str] | None = None,
+    timeout_ms: int = 20000,
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
-    """Open a real fresh Chromium browser context via Playwright to reopen a JS-rendered web portal."""
+    """Open a real fresh Chromium browser context via Playwright to reopen a JS-rendered web portal.
+
+    Supports either pre-saved `storage_state` or interactive fresh-session login via `auth`:
+      {"login_url": ..., "username_selector": ..., "password_selector": ...,
+       "submit_selector": ..., "username": ..., "password": ..., "post_login_selector": ...}
+    """
     ok, err = _validate_target_url(url, allow_loopback=allow_loopback)
     if not ok:
         return {
@@ -475,8 +485,44 @@ def read_playwright_portal_reopen(
         context = browser.new_context(**ctx_kwargs)
         page = context.new_page()
         try:
-            resp = page.goto(url, wait_until="networkidle", timeout=timeout_ms)
-            status = resp.status if resp else 0
+            if auth:
+                login_url = auth["login_url"]
+                lok, lerr = _validate_target_url(login_url, allow_loopback=allow_loopback)
+                if not lok:
+                    return {
+                        "verification_backend": "live_fresh_session",
+                        "_in_process_capture": True,
+                        "reopen_url": url,
+                        "record_found": None,
+                        "observation_error": f"Blocked login_url: {lerr}",
+                        "fields": {},
+                        "visible_errors": [],
+                        "app_version": "playwright-chromium",
+                        "page_sha256": None,
+                    }
+                page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                page.fill(auth["username_selector"], auth["username"])
+                page.fill(auth["password_selector"], auth["password"])
+                page.click(auth["submit_selector"])
+                post_url = auth.get("post_login_url")
+                post_sel = auth.get("post_login_selector")
+                if post_url:
+                    page.wait_for_url(post_url, timeout=timeout_ms)
+                elif post_sel:
+                    page.wait_for_selector(post_sel, timeout=timeout_ms)
+                else:
+                    page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            wait_sel = portal_map.get("wait_for_selector")
+            if wait_sel:
+                try:
+                    page.wait_for_selector(wait_sel, timeout=timeout_ms)
+                    page.wait_for_timeout(800)
+                except Exception:
+                    pass
+            # Playwright returns resp=None on same-document hash-fragment SPA navigations (e.g. Odoo /web#id=...)
+            status = resp.status if resp is not None else 200
             if status in (404, 410):
                 return {
                     "verification_backend": "live_fresh_session",
@@ -513,7 +559,18 @@ def read_playwright_portal_reopen(
                     val = loc.input_value() if tag in ("input", "textarea", "select") else loc.inner_text()
                     extracted[canonical_name] = " ".join(val.split()).strip()
                 elif count > 1:
-                    ambiguous_fields.append(f"{canonical_name} ({count} elements matched {selector})")
+                    # Check if exactly one matching element is visible (common in SPA views with cached routes)
+                    vis_vals = []
+                    for idx in range(count):
+                        item = loc.nth(idx)
+                        if item.is_visible():
+                            tag = item.evaluate("el => el.tagName.toLowerCase()")
+                            val = item.input_value() if tag in ("input", "textarea", "select") else item.inner_text()
+                            vis_vals.append(" ".join(val.split()).strip())
+                    if len(vis_vals) == 1:
+                        extracted[canonical_name] = vis_vals[0]
+                    elif len(vis_vals) > 1:
+                        ambiguous_fields.append(f"{canonical_name} ({len(vis_vals)} visible elements matched {selector})")
 
             visible_errors: list[str] = []
             for err_sel in portal_map.get("error_selectors") or [".error", ".alert-danger"]:
@@ -545,9 +602,15 @@ def read_playwright_portal_reopen(
 
 
 def extract_pdf_text(pdf_bytes: bytes) -> str:
-    """Extract text from real PDFs (including FlateDecode compressed streams) via pypdf."""
+    """Extract text from real PDFs (including FlateDecode compressed streams).
+
+    Uses pypdf when available and falls back to pure-stdlib zlib FlateDecode
+    decompression so compressed PDFs work in zero-dependency CI environments.
+    """
     if not pdf_bytes.startswith(b"%PDF-"):
         raise ValueError("Not a valid PDF header")
+    if b"%%EOF" not in pdf_bytes:
+        raise ValueError("Malformed PDF: missing %%EOF marker")
     try:
         from pypdf import PdfReader
 
@@ -557,12 +620,20 @@ def extract_pdf_text(pdf_bytes: bytes) -> str:
         parts = [(page.extract_text() or "") for page in reader.pages]
         return "\n".join(parts).strip()
     except ImportError:
-        # Fallback only if pypdf is unavailable in minimal environments
-        raw = pdf_bytes.decode("latin-1", errors="ignore")
-        if "/FlateDecode" in raw:
-            raise ValueError("pypdf is required to extract FlateDecode compressed PDFs")
-        chunks = re.findall(r"\(([^()]*)\)\s*Tj", raw)
-        return "\n".join(chunks)
+        pass
+
+    # Pure-stdlib PDF stream extractor (supports both uncompressed and FlateDecode streams)
+    texts: list[str] = []
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, flags=re.S):
+        stream_data = m.group(1)
+        try:
+            decoded = zlib.decompress(stream_data)
+        except zlib.error:
+            decoded = stream_data
+        raw = decoded.decode("latin-1", errors="ignore")
+        for chunk in re.findall(r"\(([^()]*)\)\s*Tj", raw):
+            texts.append(chunk.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\"))
+    return "\n".join(texts).strip()
 
 
 def inspect_file_artifact(path: str | Path) -> dict[str, Any]:

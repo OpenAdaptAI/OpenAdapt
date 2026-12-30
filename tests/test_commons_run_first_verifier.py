@@ -213,19 +213,36 @@ class TestCommonsRunFirstHardening(unittest.TestCase):
             self.assertTrue(v.needs_second_opinion)
 
     def test_p0_flatedecode_pdf_and_csv_json_exports(self) -> None:
-        from pypdf import PdfReader, PdfWriter
+        import zlib
 
         with TemporaryDirectory() as tmp:
-            # 1. FlateDecode compressed PDF (via pypdf)
-            raw_pdf = build_synthetic_invoice_pdf()
-            reader = PdfReader(io.BytesIO(raw_pdf))
-            writer = PdfWriter()
-            for page in reader.pages:
-                writer.add_page(page)
-                writer.pages[-1].compress_content_streams()
+            # 1. FlateDecode compressed PDF built with pure stdlib zlib (works in CI without pypdf)
+            stream_plain = (
+                b"BT /F1 12 Tf 50 750 Td (Northwind Lab Supplies Inc.) Tj "
+                b"0 -18 Td (INV-2026-8841) Tj ET"
+            )
+            stream_comp = zlib.compress(stream_plain)
+            objs = [
+                b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+                b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+                b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+                f"4 0 obj << /Filter /FlateDecode /Length {len(stream_comp)} >> stream\n".encode("latin-1")
+                + stream_comp
+                + b"\nendstream endobj\n",
+                b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            ]
+            pdf_buf = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for o in objs:
+                offs.append(len(pdf_buf))
+                pdf_buf.extend(o)
+            xref = len(pdf_buf)
+            pdf_buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("latin-1"))
+            for off in offs[1:]:
+                pdf_buf.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+            pdf_buf.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("latin-1"))
             compressed_path = Path(tmp) / "compressed_invoice.pdf"
-            with compressed_path.open("wb") as fh:
-                writer.write(fh)
+            compressed_path.write_bytes(bytes(pdf_buf))
 
             info = inspect_file_artifact(compressed_path)
             self.assertNotIn("parse_error", info)
