@@ -81,20 +81,28 @@ class WindowFrames:
         ):
             raise WindowCaptureError("lost or moved window")
 
+    def request_fresh(self) -> None:
+        """Ask the observation reader for new pixels; never renew old proof."""
+        if self._stream is not None and not self._closed.is_set():
+            self._stream.request_fresh()
+
     def read(self) -> tuple[int, float, Image]:
-        """Block for new complete pixels. A timeout or loss ends the session."""
+        """Block for fresh complete pixels, not idle stream callbacks."""
         if self._stream is None and self._sequence and self._closed.wait(0.1):
             raise WindowCaptureError("closed")
         self._check()
         if self._stream is not None:
-            image = self._stream.capture(self.window)
+            image = self._stream.capture(self.window, refresh_check=self._check)
             captured = _display_seconds(image.info["openadapt_pixel_display_time"])
-            self._sequence = image.info["openadapt_stream_sequence"]
+            refreshed_after = image.info.get("openadapt_stream_refreshed_after")
+            if refreshed_after is not None and not captured >= refreshed_after:
+                raise WindowCaptureError("refresh did not return new exact-window pixels")
         else:
             captured = time.monotonic()
             image = capture_window(self.window)
-            self._sequence += 1
         self._check()
+        # Source-wide monotonic sequence, even across SCK stream generations.
+        self._sequence += 1
         return self._sequence, captured, image
 
     def close(self) -> None:

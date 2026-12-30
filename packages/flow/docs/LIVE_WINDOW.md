@@ -44,8 +44,8 @@ thread. Marshal thread-affine operations to their owner.
   geometry, scale, viewport, connection, record context, lock state, Stop and
   takeover. Return the actual current Surface or None on uncertainty. Latch
   invalidations even across a quick return to the original screen. Wire
-  lock, reconnect, context and takeover notifications directly to
-  `stream.stop()` too. Never return a constant cached selection.
+  lock, reconnect, context and takeover notifications to the owning
+  `LiveTools.stop()` (or `stream.stop()` for observation-only hosts). Never return a constant cached selection.
 * `host.classify(image)` runs on each complete sample. Use cheap local
   structural signals or reviewed pixel anchors to distinguish a ready
   destination, loading and modal states. Raise on uncertainty. A window
@@ -74,12 +74,13 @@ def serve_window(host, *, screenshot=False):
         host.surface, source, guard=host.live_surface,
         classify=host.classify, contract=host.reviewed_mask,
     ).start()
+    tools = LiveTools(stream, preflight=host.check_input,
+                      template=host.local_anchor_png)
     try:
-        tools = LiveTools(stream, preflight=host.check_input,
-                          template=host.local_anchor_png)
         serve(authoring=AuthoringBridge(host.pinned_session, live=tools))
     finally:
-        stream.stop()
+        # Stop serializes acknowledgement with any already-entered input.
+        tools.stop()
 ```
 
 Set the mask and template to None if unused. Warm up local grounding on
@@ -93,24 +94,29 @@ receipt checks, approvals or reconciliation rules change.
 
 A local client can call `observe` first, then use `observe_current` when no
 structural control exists. After a separately permitted action call
-`wait_for_change` and, if loading, `wait_for_stable_state`. Check the expected
+`wait_for_change` and `wait_for_stable_state` as appropriate. Live tools
+stamp the freshness cutoff after the backend delivery returns (even if an
+exception makes delivery uncertain), and expose `changed_since_input`.
+Queued inputs are refused after Stop; an entered input may finish before Stop
+acknowledges. Do not treat Stop as undo. Check the expected
 destination separately. A Save still needs independent readback. Never retry
 a possibly delivered write on timeout.
 
 In Python, `before = stream.wait()` gives a private cursor. Pass
-`after=before, since=action_start, quiet=0.1, timeout=2` to `stream.wait`
-using a monotonic action start. Or iterate `stream.changes(before, timeout=2)`.
+`after=before, since=delivery_finished, quiet=0.1, timeout=2` to `stream.wait`
+using a monotonic timestamp captured after delivery returns. A quiet result
+requires independent matching post-cutoff samples separated by the quiet interval. Or iterate `stream.changes(before, timeout=2)`.
 Consumers coalesce to the latest frame. Use `stream.locate(obs, template_png)`
 for Flow template matching or `stream.inspect(obs, local_callback)` for trusted
 local analysis on a copy. Crop in that callback, return proposals only, never
-retain or transmit the image. Superseded results are rejected. The classifier
+retain or transmit the image. Superseded results are rejected. Frame evidence is a per-session HMAC-SHA256 of the exact captured pixels, including masked regions; comparison masks do not change evidence. A deliberately opt-in remote-display comparison tolerance can ignore at most one LSB per unmasked channel against a fixed revision baseline, never the exact evidence or governed execution verification. Default is exact. The classifier
 and local callback are trusted in-process code with no sandbox.
 
 ## Providers
 
 | Platform | Selection | Limits |
 | --- | --- | --- |
-| macOS with ScreenCaptureKit and PyObjC | WindowFrames default | Persistent exact-window stream, cursor hidden, complete samples only. Idle cannot renew freshness. A long static screen may time out and require reauthorization. Hardware validation pending. |
+| macOS with ScreenCaptureKit and PyObjC | WindowFrames default | Persistent exact-window stream, cursor hidden, complete samples only. Idle cannot renew freshness. Static expiry is recoverable: on demand request a fresh complete sample from the same authorized window; no idle or reused timestamp renews freshness. Hardware validation pending. |
 | macOS compatibility | Explicit screenshot=True | Existing exact-window provider chain, no desktop fallback |
 | Windows | Explicit screenshot=True | Existing occlusion-checked window rectangle, requires a visible unobstructed target. No native streaming qualification. |
 | Linux X11 | Explicit screenshot=True | XComposite and EWMH required. Tested on a private Xvfb server. Native Wayland refused. |

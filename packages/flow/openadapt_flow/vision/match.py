@@ -10,7 +10,6 @@ a ``search_region`` restricts the search.
 
 from __future__ import annotations
 
-import functools
 import math
 from typing import TYPE_CHECKING, Optional
 
@@ -54,19 +53,9 @@ def _decode_gray(png: bytes) -> np.ndarray:
     img = imgops.decode_gray(png)
     if img is None:
         raise ValueError("could not decode PNG bytes")
+    # Keep decoded pixels scoped to the caller; do not cache chart crops or
+    # their encoded bytes across calls or observation sessions.
     return img
-
-
-@functools.lru_cache(maxsize=64)
-def _decode_gray_cached(png: bytes, use_cv: bool) -> np.ndarray:
-    """Decode and cache immutable grayscale template bytes per backend mode."""
-    img = _decode_gray(png)
-    img.setflags(write=False)
-    return img
-
-
-def _decode_template_gray(png: bytes) -> np.ndarray:
-    return _decode_gray_cached(png, imgops.use_opencv())
 
 
 def _clamp_region(region: Region, width: int, height: int) -> Optional[Region]:
@@ -149,9 +138,6 @@ def _peaks_above(
 # caller's independent hash/semantic checks decide.
 STRUCTURAL_MIN_EDGE_PIXELS = 16
 DEFAULT_TEMPLATE_SCALES: tuple[float, ...] = (0.85, 1.0, 1.18)
-# Near-exact native-scale normalized correlation score at which checking
-# resized scales (0.85, 1.18) cannot meaningfully improve the match.
-_EXACT_SCALE_SHORT_CIRCUIT = 0.995
 
 
 def _find_template_arrays(
@@ -178,13 +164,11 @@ def _find_template_arrays(
     hh, hw = haystack.shape[:2]
     th0, tw0 = template.shape[:2]
 
-    ordered_scales = (
-        (1.0, *(s for s in scales if s != 1.0)) if 1.0 in scales else scales
-    )
-
+    # Always search all requested scales in caller order. A near-perfect
+    # native-scale decoy can lose to an exact resized target on another row.
     # score, x, y, w, h, result map of the winning scale
     best: tuple[float, int, int, int, int, np.ndarray] | None = None
-    for scale in ordered_scales:
+    for scale in scales:
         tw = max(1, int(round(tw0 * scale)))
         th = max(1, int(round(th0 * scale)))
         if tw > hw or th > hh:
@@ -197,8 +181,6 @@ def _find_template_arrays(
         _, max_val, _, max_loc = imgops.min_max_loc(result)
         if best is None or max_val > best[0]:
             best = (float(max_val), max_loc[0], max_loc[1], tw, th, result)
-        if scale == 1.0 and max_val >= _EXACT_SCALE_SHORT_CIRCUIT:
-            break
 
     if best is None or best[0] < threshold:
         return None
@@ -326,7 +308,7 @@ def find_template(
     """
     return _find_template_arrays(
         _decode_gray(screen_png),
-        _decode_template_gray(template_png),
+        _decode_gray(template_png),
         search_region=search_region,
         scales=scales,
         threshold=threshold,
@@ -361,7 +343,7 @@ def find_template_image(
             inner_prefer = (prefer_near[0] - off_x, prefer_near[1] - off_y)
     found = _find_template_arrays(
         imgops.pil_to_gray(cropped),
-        _decode_template_gray(template_png),
+        _decode_gray(template_png),
         search_region=inner_region,
         scales=scales,
         threshold=threshold,

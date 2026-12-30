@@ -19,14 +19,25 @@ The baseline calls Flow's `wait_settled_result` with its default screenshot
 interval and perceptual hash, retrying if still loading. The event source
 blocks on a condition until a new synthetic frame is due. It supplies RGB
 directly and uses a reviewed volatile rectangle and 100 ms quiet interval.
-Both use the same machine and alternating order with one discarded warmup
+The hardened fixture supplies a real additional synthetic sample on demand and stamps the cutoff after action delivery/commit. Both use the same machine and alternating order with one discarded warmup
 pair. Each trial has two action latencies. The second includes readback.
 The five safety probes run separately from timing. They inject a modal,
 takeover, movement, stale timestamp and out-of-order sequence. The baseline
 fixture explicitly checks target and ordering for these injections since
 the screenshot settle API alone has no such metadata.
 
-## Results
+## Historical exploratory results (before review hardening)
+
+The fixture is 320×160 synthetic RGB, not physical macOS ScreenCaptureKit,
+Citrix or RDP. It cannot establish production capture, codec, LLM decision,
+or EHR input latency. Since review, the shared governed matcher again searches
+all required scales (no near-perfect early exit), retains no globally cached
+template pixels, and a quiet observation requires independent post-delivery
+samples. Historical timing tables below predate those safety fixes; rerun the
+benchmark with this head before quoting a new performance result. The
+1080p ingest/locate microbenchmark is closer to full-window computational cost,
+but its historical matcher speedup includes the removed heuristic and cache,
+and is not a hardware or clinical workflow benchmark.
 
 Tested c82a9271ff0391523769111a1838060e14023b74 on Linux x86-64,
 Intel Xeon @ 2.30 GHz, four vCPUs, Python 3.12.16, Pillow 13.0.0, NumPy 2.6.0,
@@ -82,3 +93,17 @@ measured 546.24 / 579.32 ms end-to-end and 46.94 / 74.68 ms CPU for events
 (reduced to 534.95 / 563.69 ms and 29.29 / 32.30 ms CPU in c82a9271). No
 freshness or verification gate was relaxed. Treat these as exploratory
 results. Hardware qualification and repeated cold-start testing remain open.
+
+### Review-hardening smoke (local Intel Mac, 10 pairs)
+
+With exhaustive scales restored, a post-delivery freshness cutoff and two
+real post-cutoff quiet samples, the 320×160 synthetic fixture passed **10/10**
+pairs and every injected stale/reordered/moved/takeover/modal case on both
+paths. Median/p95 action latency was 268.56/330.69 ms (screenshot settle) and
+262.57/311.58 ms (events); median end-to-end 643.82 vs 650.85 ms. This small
+smoke was run alongside other local regression work and is **not** a controlled
+re-estimate of the historical speedup. In particular, the slower static
+replay path now waits for affirmative second-frame evidence rather than
+assuming quietness; keep that safety requirement. Rebenchmark production-size
+SCK/Citrix/RDP windows separately with repeated paired cold/warm measurements,
+full destination/identity checks and independent readback.

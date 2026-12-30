@@ -414,6 +414,15 @@ class ThreadOwnedSession:
     def __delattr__(self, name: str) -> None:
         self._owner.call(delattr, self._session, name)
 
+    def deliver_live(self, live: LiveTools, method: str, kwargs: dict[str, Any]) -> Any:
+        """Queue validation and delivery together, not validation before queuing."""
+        return self._owner.call(
+            live.deliver,
+            method,
+            kwargs,
+            lambda: _invoke(self._session, method, retry_node=False, **kwargs),
+        )
+
     def close(self) -> None:
         """Close the browser on its owner thread, then stop that thread."""
 
@@ -1233,7 +1242,9 @@ def _accepts_keyword(func: Callable[..., Any], name: str) -> bool:
     )
 
 
-def _invoke(session: object, method: str, **kwargs: Any) -> Any:
+def _invoke(
+    session: object, method: str, *, retry_node: bool = True, **kwargs: Any
+) -> Any:
     func = getattr(session, method, None)
     aliases = {
         "type_agent": ("type_text", "type"),
@@ -1253,6 +1264,8 @@ def _invoke(session: object, method: str, **kwargs: Any) -> Any:
     try:
         return func(**kwargs) if kwargs else func()
     except TypeError:
+        if not retry_node:
+            raise
         if "node_id" in kwargs:
             retry = dict(kwargs)
             retry.pop("node_id", None)
@@ -1594,8 +1607,8 @@ class AuthoringBridge:
             if name in TOOLS:
                 _require_object(arguments, set())
                 return self.live.dispatch(name)
-            if name in {"pause_for_input", "stop_record"}:
-                self.live.stream.stop()
+            if name in {"pause_for_input", "stop_record", "halt"}:
+                self.live.stop()
         if name == AUTHORING_SCREEN_TOOL and self._screens != "off":
             _require_object(arguments, set())
             return self._screen()
@@ -1703,6 +1716,14 @@ class AuthoringBridge:
 
     def _call(self, method: str, **kwargs: Any) -> Any:
         try:
+            if self.live and method in {"click", "type_agent"}:
+                if isinstance(self.session, ThreadOwnedSession):
+                    return self.session.deliver_live(self.live, method, kwargs)
+                return self.live.deliver(
+                    method,
+                    kwargs,
+                    lambda: _invoke(self.session, method, retry_node=False, **kwargs),
+                )
             return _invoke(self.session, method, **kwargs)
         except AuthoringError:
             raise
@@ -1815,8 +1836,6 @@ class AuthoringBridge:
         if has_point:
             kwargs["x"] = x
             kwargs["y"] = y
-        if self.live:
-            self.live.before_input("click", kwargs)
         raw = self._call("click", **kwargs)
         if isinstance(raw, Mapping) and raw.get("error") in {
             "stale_node",
@@ -1850,7 +1869,7 @@ class AuthoringBridge:
             raw = self._call("halt")
         finally:
             if self.live:
-                self.live.stream.stop()
+                self.live.stop()
         result = _public_result(raw)
         result.setdefault("status", "halted")
         if result.get("status") == "ok":
@@ -1875,8 +1894,6 @@ class AuthoringBridge:
             if not isinstance(node_id, str) or not node_id:
                 raise AuthoringError("node_id must be a string")
             kwargs["node_id"] = node_id
-        if self.live:
-            self.live.before_input("type_agent", kwargs)
         raw = self._call("type_agent", **kwargs)
         result = _public_result(raw)
         result.pop("text", None)

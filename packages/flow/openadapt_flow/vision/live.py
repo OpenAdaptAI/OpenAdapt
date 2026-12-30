@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import math
+import secrets
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol, TypeVar
 
@@ -20,7 +23,7 @@ T = TypeVar("T")
 Bounds = tuple[float, float, float, float]
 Phase = Literal["ready", "loading", "modal"]
 
-_GUARD_POLL_SLICE_S = 0.25
+_REFRESH_INTERVAL_S = 0.1
 
 
 def _is_strict_int(value: object) -> bool:
@@ -197,6 +200,7 @@ class Observation:
     sequence: int
     captured_at: float
     expires_at: float
+    # Compatibility field name; value is a per-session HMAC, never an unkeyed hash.
     evidence_sha256: str
     revision: int
     phase: Phase
@@ -210,6 +214,11 @@ class _Frame:
     expires_at: float
     revision: int
     phase: Phase
+    evidence: str
+
+
+class Expired(TimeoutError):
+    """An observation is stale or superseded; fresh evidence may be requested."""
 
 
 class Lost(RuntimeError):
@@ -228,6 +237,7 @@ class LiveObservation:
         classify: Callable[[Image], Phase],
         contract: RemoteFrameContract | None = None,
         max_age: float = 0.5,
+        remote_display_lsb_tolerance: int = 0,
     ):
         if source.binding != (
             surface.window_id,
@@ -238,6 +248,15 @@ class LiveObservation:
             raise ValueError("source does not match authorization")
         if not _is_finite_number(max_age) or not 0 < max_age <= 2:
             raise ValueError("invalid freshness bound")
+        if (
+            not _is_strict_int(remote_display_lsb_tolerance)
+            or remote_display_lsb_tolerance not in (0, 1)
+            or (remote_display_lsb_tolerance and contract is None)
+        ):
+            raise ValueError(
+                "remote display tolerance requires a frame contract and at most one LSB"
+            )
+        self._remote_display_lsb_tolerance = remote_display_lsb_tolerance
         if contract:
             contract.require_geometry(surface.size)
         self.surface = surface
@@ -256,7 +275,11 @@ class LiveObservation:
         self._latest: Observation | None = None
         self._pixels: Image | None = None
         self._pending = False
-        self._changed = 0.0
+        self._matched_from = 0.0
+        # Only timestamps, not frame data. A bounded history lets any caller
+        # choose its own cutoff without treating that cutoff as a capture.
+        self._matching_stamps: deque[float] = deque(maxlen=512)
+        self._evidence_key = secrets.token_bytes(32)
         self._started = 0.0
         self._started_flag = False
         self._failure = ""
@@ -297,9 +320,26 @@ class LiveObservation:
             digest.update(view[start:end])
         return digest.digest()
 
+    def _comparison_matches(self, baseline: Image, pixels: Image) -> bool:
+        # Only opt-in advisory revision matching may ignore codec noise.
+        # A per-channel ceiling (not an average) prevents any unmasked
+        # meaningful local change from being diluted by the rest of the frame.
+        from PIL import ImageChops
+
+        tolerance = self._remote_display_lsb_tolerance
+        with ImageChops.difference(baseline, pixels) as difference:
+            raw = memoryview(difference.tobytes())
+            if self._comparison_slices is None:
+                return max(raw, default=0) <= tolerance
+            return all(
+                max(raw[start:end]) <= tolerance
+                for start, end in self._comparison_slices
+            )
+
     def _run(self) -> None:
         key: tuple[bytes | None, Phase] | None = None
         revision = 0
+        baseline: Image | None = None
         sequence, stamp = 0, self._started
         try:
             while True:
@@ -328,12 +368,15 @@ class LiveObservation:
                 if phase not in ("ready", "loading", "modal"):
                     raise Lost("unknown phase")
                 raw = pixels.tobytes()
-                if phase == "modal":
-                    modal_digest = hashlib.sha256(raw).hexdigest()
-                    comparison: bytes | None = None
-                else:
-                    modal_digest = ""
-                    comparison = self._comparison_digest(raw)
+                evidence = hmac.digest(self._evidence_key, raw, "sha256").hex()
+                comparison = None if phase == "modal" else self._comparison_digest(raw)
+                same = key == (comparison, phase) or (
+                    self._remote_display_lsb_tolerance
+                    and baseline is not None
+                    and key is not None
+                    and key[1] == phase
+                    and self._comparison_matches(baseline, pixels)
+                )
                 del raw
                 self._check()
                 with self._condition:
@@ -341,14 +384,24 @@ class LiveObservation:
                         return
                     commit_now = time.monotonic()
                     if commit_now >= captured + self._age:
-                        raise Lost("stale frame")
-                    if phase == "modal" or key != (comparison, phase):
+                        self._pending = False
+                        self._frame = self._latest = self._pixels = None
+                        key = None
+                        baseline = None
+                        self._condition.notify_all()
+                        continue
+                    if phase == "modal" or not same:
                         revision += 1
-                        self._changed = commit_now
+                        self._matched_from = captured
+                        self._matching_stamps.clear()
                         key = (comparison, phase)
+                        baseline = (
+                            pixels if self._remote_display_lsb_tolerance else None
+                        )
+                    self._matching_stamps.append(captured)
                     self._pending = False
                     self._frame = _Frame(
-                        seq, captured, captured + self._age, revision, phase
+                        seq, captured, captured + self._age, revision, phase, evidence
                     )
                     if phase == "modal":
                         self._latest = Observation(
@@ -357,7 +410,7 @@ class LiveObservation:
                             seq,
                             captured,
                             captured + self._age,
-                            modal_digest,
+                            evidence,
                             revision,
                             phase,
                         )
@@ -406,6 +459,7 @@ class LiveObservation:
             and frame.revision == obs.revision
             and frame.phase == obs.phase
             and frame.sequence >= obs.sequence
+            and hmac.compare_digest(frame.evidence, obs.evidence_sha256)
         )
 
     def _wait_pending_locked(self, deadline: float) -> None:
@@ -437,10 +491,10 @@ class LiveObservation:
         if after and after.generation != self._generation:
             raise Lost("wrong stream")
         deadline = time.monotonic() + timeout
+        last_refresh = 0.0
         while True:
             self._check()
-            pixels_to_hash: Image | None = None
-            frame_to_hash: _Frame | None = None
+            refresh = False
             with self._condition:
                 if self._failure:
                     raise Lost(self._failure)
@@ -448,56 +502,78 @@ class LiveObservation:
                     raise Lost("session not started")
                 now = time.monotonic()
                 if now >= deadline:
-                    raise TimeoutError
-                wake = deadline
+                    raise Expired("no fresh observation")
                 frame = self._frame
+                settled = not quiet
+                if (
+                    quiet
+                    and not self._pending
+                    and frame is not None
+                    and frame.phase == "ready"
+                    and frame.captured_at >= since
+                ):
+                    # Both ends of the quiet interval must be actual
+                    # matching captures at or after this caller's cutoff.
+                    # The first revision timestamp handles arbitrarily old
+                    # cutoffs; the bounded history covers more recent ones.
+                    quiet_from = (
+                        self._matched_from
+                        if self._matched_from >= since
+                        else next(
+                            (t for t in self._matching_stamps if t >= since),
+                            frame.captured_at,
+                        )
+                    )
+                    settled = frame.captured_at >= quiet_from + quiet
                 if not self._pending and frame is not None:
                     if frame.phase == "modal":
+                        if frame.captured_at < since:
+                            raise Expired(
+                                "modal observation expired; dismiss and renew the session"
+                            )
                         assert self._latest is not None
                         return self._latest
                     if (
                         now < frame.expires_at
                         and frame.captured_at >= since
                         and (after is None or frame.revision > after.revision)
+                        and settled
                     ):
-                        ready_at = max(self._changed, since) + quiet
-                        if not quiet or (frame.phase == "ready" and now >= ready_at):
-                            if self._latest is not None:
-                                return self._latest
-                            assert self._pixels is not None
-                            pixels_to_hash = self._pixels
-                            frame_to_hash = frame
-                        elif frame.phase == "ready":
-                            wake = min(wake, ready_at)
-                if pixels_to_hash is None:
-                    sleep_s = min(wake - now, _GUARD_POLL_SLICE_S)
-                    if sleep_s > 0:
-                        self._condition.wait(sleep_s)
-                    continue
-            assert frame_to_hash is not None
-            digest = hashlib.sha256(pixels_to_hash.tobytes()).hexdigest()
-            del pixels_to_hash
-            self._check()
-            with self._condition:
-                if self._failure:
-                    raise Lost(self._failure)
+                        if self._latest is None:
+                            self._latest = Observation(
+                                self.surface,
+                                self._generation,
+                                frame.sequence,
+                                frame.captured_at,
+                                frame.expires_at,
+                                frame.evidence,
+                                frame.revision,
+                                frame.phase,
+                            )
+                        return self._latest
+                request_fresh = getattr(self._source, "request_fresh", None)
                 if (
                     not self._pending
-                    and self._frame == frame_to_hash
-                    and time.monotonic() < frame_to_hash.expires_at
+                    and callable(request_fresh)
+                    and (
+                        frame is None
+                        or now >= frame.expires_at
+                        or frame.captured_at < since
+                        or (quiet and frame.phase == "ready" and not settled)
+                    )
+                    and now - last_refresh >= _REFRESH_INTERVAL_S
                 ):
-                    if self._latest is None:
-                        self._latest = Observation(
-                            self.surface,
-                            self._generation,
-                            frame_to_hash.sequence,
-                            frame_to_hash.captured_at,
-                            frame_to_hash.expires_at,
-                            digest,
-                            frame_to_hash.revision,
-                            frame_to_hash.phase,
-                        )
-                    return self._latest
+                    refresh = True
+                    last_refresh = now
+                if not refresh:
+                    self._condition.wait(min(deadline - now, _REFRESH_INTERVAL_S))
+            if refresh and callable(request_fresh):
+                # Source owns capture; request only wakes exact-window sampling.
+                try:
+                    request_fresh()
+                except Exception as exc:
+                    self._invalidate("capture refresh failed")
+                    raise Lost("capture refresh failed") from exc
 
     def changes(self, after: Observation, *, timeout: float) -> Iterator[Observation]:
         """Subscribe with a private cursor and one overall time budget."""
@@ -513,33 +589,43 @@ class LiveObservation:
             if after.phase == "modal":
                 return
 
+    def _validate_locked(self, obs: Observation) -> None:
+        if self._failure:
+            raise Lost(self._failure)
+        if not self._started_flag:
+            raise Lost("session not started")
+        self._wait_pending_locked(obs.expires_at)
+        if self._failure:
+            raise Lost(self._failure)
+        if (
+            self._pending
+            or not self._same_state(self._frame, obs)
+            or time.monotonic() >= obs.expires_at
+        ):
+            raise Expired("expired observation")
+
+    def validate(self, obs: Observation) -> Observation:
+        """Check exact evidence and surface immediately before delivery."""
+        self._check()
+        with self._condition:
+            self._validate_locked(obs)
+        self._check()
+        return obs
+
     def inspect(self, obs: Observation, local: Callable[[Image], T]) -> T:
-        """Run trusted local analysis on a copy, discard superseded proposals."""
+        """Analyze the exact observed pixels and reject stale proposals."""
         self._check()
         with self._condition:
-            if not self._started_flag:
-                raise Lost("session not started")
-            self._wait_pending_locked(obs.expires_at)
-            if (
-                self._failure
-                or self._pending
-                or not self._same_state(self._frame, obs)
-                or self._pixels is None
-                or time.monotonic() >= obs.expires_at
-            ):
-                raise Lost("expired observation")
+            self._validate_locked(obs)
+            if self._pixels is None:
+                raise Expired("observation has no inspectable pixels")
             image = self._pixels.copy()
-        result = local(image)
         self._check()
-        with self._condition:
-            self._wait_pending_locked(obs.expires_at)
-            if (
-                self._failure
-                or self._pending
-                or not self._same_state(self._frame, obs)
-                or time.monotonic() >= obs.expires_at
-            ):
-                raise Lost("expired observation")
+        try:
+            result = local(image)
+        finally:
+            image.close()
+        self.validate(obs)
         return result
 
     def locate(

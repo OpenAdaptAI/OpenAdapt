@@ -112,6 +112,13 @@ class Fixture:
                 image,
             )
 
+    def request_fresh(self):
+        # A static synthetic screen still needs a real second sample for
+        # stability. Do not fabricate a timestamp or reuse old pixels.
+        with self.condition:
+            self.next = min(self.next, clock() + 0.1)
+            self.condition.notify_all()
+
     def close(self):
         with self.condition:
             self.closed = True
@@ -154,10 +161,9 @@ def trial(i, live, path):
             if expected == 4:
                 db.execute("insert into state values (?)", (i,))
                 db.commit()
+            delivered_at = clock() if expected else start
             if stream:
-                last = stream.wait(
-                    after=last, since=t if expected else start, quiet=0.1
-                )
+                last = stream.wait(after=last, since=delivered_at, quiet=0.1)
                 position = stream.inspect(
                     last, lambda image: verify(image, expected, f.position)
                 )

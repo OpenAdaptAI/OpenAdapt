@@ -1451,6 +1451,7 @@ class _MacOSScreenCaptureKitStream:
 
     def __init__(self, *, frame_rate: float | None = None, complete_only: bool = False) -> None:
         self._complete_only = complete_only
+        self._refresh_requested = False
         self._condition = threading.Condition()
         self._capture_lock = threading.RLock()
         self._stream = None
@@ -1502,6 +1503,13 @@ class _MacOSScreenCaptureKitStream:
                     "ScreenCaptureKit frame has no explicit status"
                 )
             status = int(status_value)
+            if self._complete_only and status in (
+                int(ScreenCaptureKit.SCFrameStatusIdle),
+                int(ScreenCaptureKit.SCFrameStatusStarted),
+            ):
+                # These callbacks carry no new pixel evidence. In particular,
+                # an idle callback may omit the display timestamp altogether.
+                return
             display_time_value = attachment.get(
                 ScreenCaptureKit.SCStreamFrameInfoDisplayTime
             )
@@ -1536,6 +1544,10 @@ class _MacOSScreenCaptureKitStream:
             if self._complete_only and error is None:
                 # Idle must neither refresh nor overwrite an unread complete frame.
                 if image is None:
+                    return
+                if display_time is None:
+                    self._error = WindowCaptureError("ScreenCaptureKit frame has no display time")
+                    self._condition.notify_all()
                     return
                 if self._last_display_time is not None and display_time <= self._last_display_time:
                     self._error = WindowCaptureError("non-increasing display time")
@@ -1668,13 +1680,26 @@ class _MacOSScreenCaptureKitStream:
             self._stop_stream(suppress_errors=True, deadline=deadline)
             raise
 
+    def request_fresh(self) -> None:
+        """Wake the single observation reader without accepting idle pixels."""
+        with self._condition:
+            if self._complete_only and not self._closed:
+                self._refresh_requested = True
+                self._condition.notify_all()
+
     def capture(
         self,
         window: TargetWindow,
         *,
         deadline: float | None = None,
+        refresh_check: Callable[[], None] | None = None,
     ) -> "Image.Image":
-        """Return the next complete or proven-idle frame from the stream."""
+        """Return the next complete or proven-idle frame from the stream.
+
+        For a complete-only observation reader, desktop silence after the
+        first frame is not failure. An explicit refresh asks a new stream
+        generation for its initial complete sample of the same window.
+        """
         try:
             import ScreenCaptureKit
         except ImportError as exc:
@@ -1703,54 +1728,76 @@ class _MacOSScreenCaptureKitStream:
             ):
                 self._stop_stream(suppress_errors=False, deadline=deadline)
                 self._start(window, deadline=deadline)
-            with self._condition:
-                while (
-                    (
-                        self._sequence <= self._delivered_sequence
-                        or self._last_complete_image is None
-                        or self._last_status not in usable_statuses
-                    )
-                    and self._error is None
-                ):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise WindowCaptureUnavailableError(
-                            "ScreenCaptureKit timed out waiting for an exact-window frame"
+            refreshed_after = None
+            while True:
+                refresh = False
+                with self._condition:
+                    while (
+                        (
+                            self._sequence <= self._delivered_sequence
+                            or self._last_complete_image is None
+                            or self._last_status not in usable_statuses
                         )
-                    self._condition.wait(remaining)
-                captured_error = self._error
-                if captured_error is None:
-                    self._delivered_sequence = self._sequence
-                    if self._complete_only:
-                        image = self._last_complete_image
-                        self._last_complete_image = None
-                    else:
-                        image = self._last_complete_image.copy()
-                    image.info["openadapt_capture_source"] = (
-                        "macos-screencapturekit-stream"
-                    )
-                    image.info["openadapt_frame_status"] = (
-                        "complete"
-                        if self._last_status
-                        == int(ScreenCaptureKit.SCFrameStatusComplete)
-                        else "idle"
-                    )
-                    image.info["openadapt_frame_display_time"] = (
-                        self._last_display_time
-                    )
-                    image.info["openadapt_pixel_display_time"] = (
-                        self._last_complete_display_time
-                    )
-                    image.info["openadapt_stream_sequence"] = self._sequence
-                    image.info["openadapt_stream_generation"] = self._generation
-            if captured_error is not None:
-                if self._closed:
-                    self._stop_stream(
-                        suppress_errors=True,
-                        deadline=time.monotonic() + _MACOS_CAPTURE_TIMEOUT_SECONDS,
-                    )
-                raise captured_error
-            return image
+                        and self._error is None
+                    ):
+                        if refresh_check is not None and self._delivered_sequence:
+                            if self._refresh_requested:
+                                refresh = True
+                                break
+                            self._condition.wait()
+                            continue
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise WindowCaptureUnavailableError(
+                                "ScreenCaptureKit timed out waiting for an exact-window frame"
+                            )
+                        self._condition.wait(remaining)
+                    captured_error = self._error
+                    if captured_error is None and not refresh:
+                        self._refresh_requested = False
+                        self._delivered_sequence = self._sequence
+                        if self._complete_only:
+                            image = self._last_complete_image
+                            self._last_complete_image = None
+                        else:
+                            image = self._last_complete_image.copy()
+                        image.info["openadapt_capture_source"] = (
+                            "macos-screencapturekit-stream"
+                        )
+                        image.info["openadapt_frame_status"] = (
+                            "complete"
+                            if self._last_status
+                            == int(ScreenCaptureKit.SCFrameStatusComplete)
+                            else "idle"
+                        )
+                        image.info["openadapt_frame_display_time"] = (
+                            self._last_display_time
+                        )
+                        image.info["openadapt_pixel_display_time"] = (
+                            self._last_complete_display_time
+                        )
+                        if refreshed_after is not None:
+                            image.info["openadapt_stream_refreshed_after"] = refreshed_after
+                        image.info["openadapt_stream_sequence"] = self._sequence
+                        image.info["openadapt_stream_generation"] = self._generation
+                if refresh:
+                    # Bound restart and first capture, not the idle interval.
+                    # Do not switch providers, window IDs, or process bindings.
+                    assert refresh_check is not None
+                    deadline = time.monotonic() + _MACOS_SCK_ATTEMPT_TIMEOUT_SECONDS
+                    self._stop_stream(suppress_errors=False, deadline=deadline)
+                    refresh_check()
+                    refreshed_after = time.monotonic()
+                    self._start(window, deadline=deadline)
+                    continue
+                if captured_error is not None:
+                    if self._closed:
+                        self._stop_stream(
+                            suppress_errors=True,
+                            deadline=time.monotonic() + _MACOS_CAPTURE_TIMEOUT_SECONDS,
+                        )
+                    raise captured_error
+                return image
 
     def _stop_stream(
         self,

@@ -13,7 +13,7 @@ from openadapt_flow.agent.authoring import AuthoringBridge
 from openadapt_flow.agent.bridge import BridgeError
 from openadapt_flow.agent.live import TOOLS, LiveTools
 from openadapt_flow.remote_frame_contract import RemoteFrameContract
-from openadapt_flow.vision.live import LiveObservation, Lost, Surface
+from openadapt_flow.vision.live import Expired, LiveObservation, Lost, Surface
 
 TARGET = Surface(
     7, 19, 100, "private-session", "context", (0, 0, 32, 16), 2, (0, 0, 64, 32)
@@ -90,9 +90,13 @@ def test_noise_loading_and_stable(pair):
     with pytest.raises(TimeoutError):
         session.wait(quiet=0.01, timeout=0.02)
     source.send("green")
+    first_ready = session.wait(after=loading)
+    time.sleep(0.015)
+    source.send("green")
     final = session.wait(after=loading, quiet=0.01)
+    assert final.sequence > first_ready.sequence
     assert final.phase == "ready" and final.revision == 3
-    with pytest.raises(Lost):
+    with pytest.raises(Expired):
         session.inspect(obs, lambda _: True)
     with pytest.raises(Lost):
         session.wait(after=replace(final, generation="other"))
@@ -256,7 +260,7 @@ def test_expiry_and_incomplete_status(pair, monkeypatch):
     first = session.wait()
     with monkeypatch.context() as temp:
         temp.setattr(time, "monotonic", lambda: first.expires_at)
-        with pytest.raises(Lost):
+        with pytest.raises(Expired):
             session.inspect(first, lambda _: True)
     bad = Image.new("RGB", TARGET.size)
     bad.info["openadapt_frame_status"] = "idle"
@@ -298,7 +302,7 @@ def test_latched_modal_stays_latched_after_expiry(pair, monkeypatch):
         session.wait(timeout=0.05)
 
 
-def test_inspect_and_before_input_allow_unchanged_and_volatile_frames(pair):
+def test_inspect_rejects_volatile_frames_and_input_can_recheck(pair):
     source, session = pair
     source.send("white")
     obs = session.wait()
@@ -311,15 +315,18 @@ def test_inspect_and_before_input_allow_unchanged_and_volatile_frames(pair):
         time.sleep(0.02)
         return image.getpixel((0, 0))
 
-    assert session.inspect(obs, during_inspect) == (255, 255, 255)
+    with pytest.raises(Expired):
+        session.inspect(obs, during_inspect)
+    exact = session.wait(since=source.value[1])
+    assert exact.revision == obs.revision
 
     def during_inspect_real_change(image):
         source.send("green")
         time.sleep(0.02)
         return True
 
-    with pytest.raises(Lost):
-        session.inspect(obs, during_inspect_real_change)
+    with pytest.raises(Expired):
+        session.inspect(exact, during_inspect_real_change)
 
     # Now verify LiveTools.before_input survives a volatile-only poll tick.
     latest = session.wait()
@@ -397,7 +404,10 @@ def test_find_template_image_matches_find_template_and_contract_modes():
 
     region = (40, 10, 40, 40)
     m_png = find_template(
-        scr_buf.getvalue(), tpl_buf.getvalue(), search_region=region, prefer_near=(50, 19)
+        scr_buf.getvalue(),
+        tpl_buf.getvalue(),
+        search_region=region,
+        prefer_near=(50, 19),
     )
     m_img = find_template_image(
         image, tpl_buf.getvalue(), search_region=region, prefer_near=(50, 19)
@@ -411,4 +421,3 @@ def test_find_template_image_matches_find_template_and_contract_modes():
     )
     assert contract.comparison_image(image.convert("L")).mode == "RGB"
     assert contract.comparison_image(image.convert("RGBA")).mode == "RGB"
-

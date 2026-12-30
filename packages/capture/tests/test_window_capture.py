@@ -3242,3 +3242,85 @@ def test_live_stream_does_not_refresh_idle_or_reorder(monkeypatch):
     assert stream._last_complete_image is first_image
     stream.close()
     assert stream._last_complete_image is None
+
+
+def test_complete_only_stream_missing_timestamp_fails_without_overwriting(monkeypatch):
+    attachment = {"status": 0, "display_time": 100}
+    _fake_screencapturekit_modules(monkeypatch, attachment)
+    monkeypatch.setattr(
+        window_capture_module,
+        "_pil_image_from_sample_buffer",
+        lambda _sample: Image.new("RGB", (20, 10)),
+    )
+    stream = window_capture_module._MacOSScreenCaptureKitStream(complete_only=True)
+    stream._receive_sample(0, object(), 0)
+    original = stream._last_complete_image
+    attachment.clear()
+    attachment["status"] = 1
+    stream._receive_sample(0, object(), 0)
+    assert stream._error is None
+    assert stream._sequence == 1 and stream._last_display_time == 100
+    assert stream._last_complete_image is original
+    attachment["status"] = 0
+    stream._receive_sample(0, object(), 0)
+    assert isinstance(stream._error, WindowCaptureError)
+    assert "no display time" in str(stream._error)
+    assert stream._last_display_time == 100
+    assert stream._last_complete_image is original
+    stream.close()
+
+
+def test_complete_only_stream_refreshes_exact_window_on_demand(monkeypatch):
+    _fake_screencapturekit_modules(monkeypatch, {"status": 0, "display_time": 100})
+    stream = window_capture_module._MacOSScreenCaptureKitStream(complete_only=True)
+    window = TargetWindow(2, "app", "", 3, (0, 0, 20, 10), process_start_time=1)
+    first = Image.new("RGB", (20, 10))
+    second = Image.new("RGB", (20, 10), "blue")
+    restarts = []
+    checked = []
+    stream._stream = object()
+    stream._window_id = window.window_id
+    stream._bounds_size = window.bounds[2:]
+    stream._sequence = stream._delivered_sequence = 1
+
+    def stop(**kwargs):
+        assert kwargs["suppress_errors"] is False
+        stream._stream = None
+
+    def start(selected, **_kwargs):
+        assert selected is window
+        assert checked == [window.identity]
+        restarts.append(selected)
+        stream._generation += 1
+        stream._stream = object()
+        stream._sequence = 1
+        stream._delivered_sequence = 0
+        stream._last_complete_image = second
+        stream._last_complete_display_time = stream._last_display_time = 200
+        stream._last_status = 0
+
+    monkeypatch.setattr(stream, "_stop_stream", stop)
+    monkeypatch.setattr(stream, "_start", start)
+    # An idle callback cannot repay freshness with pixels from the last read.
+    stream._last_complete_image = first
+    sys.modules["CoreMedia"].CMSampleBufferGetSampleAttachmentsArray = (
+        lambda *_args: [{"status": 1}]
+    )
+    stream._receive_sample(0, object(), 0)
+    assert stream._last_complete_image is first
+    assert not restarts and stream._sequence == 1
+
+    # A past initial deadline does not kill an already-established static
+    # stream. Only an explicit refresh creates another generation.
+    stream.request_fresh()
+    image = stream.capture(
+        window,
+        deadline=time.monotonic() - 1,
+        refresh_check=lambda: checked.append(window.identity),
+    )
+    assert restarts == [window]
+    assert image is second and image is not first
+    assert image.info["openadapt_pixel_display_time"] == 200
+    assert image.info["openadapt_stream_generation"] == 1
+    assert image.info["openadapt_stream_refreshed_after"] <= time.monotonic()
+    assert stream._last_complete_image is None

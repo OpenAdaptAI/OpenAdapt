@@ -579,7 +579,7 @@ async def _run_stdio(
         await _serve_stdio_server(server)
     finally:
         if authoring is not None and authoring.live is not None:
-            authoring.live.stream.stop()
+            authoring.live.stop()
 
 
 async def _serve_stdio_server(server: Server) -> None:
