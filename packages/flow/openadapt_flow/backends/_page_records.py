@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
 
 from openadapt_flow.backend import StructuralResolutionRefused
 from openadapt_flow.backends._page_records_js import PAGE_RECORDS_JS
+
+if TYPE_CHECKING:
+    from openadapt_flow.ir import (
+        ActionDeliveryReceipt,
+        StructuralHandle,
+        StructuralLocator,
+    )
 
 
 def _route(url: str) -> tuple[str, str, Optional[int], str]:
@@ -52,6 +59,24 @@ class PageRecords:
 
     def _resolve_scope(self, frame_path: tuple[str, ...]) -> Optional[Any]:
         raise NotImplementedError
+
+    if TYPE_CHECKING:
+
+        @property
+        def form_submit_guard_armed(self) -> bool: ...
+        def locate_structural(
+            self, locator: StructuralLocator
+        ) -> Optional[StructuralHandle]: ...
+        def act_structural(
+            self,
+            locator: StructuralLocator,
+            handle: StructuralHandle,
+            *,
+            double: bool = False,
+            before_dispatch: Optional[Callable[[], None]] = None,
+            remaining_ms: Optional[Callable[[], int]] = None,
+        ) -> ActionDeliveryReceipt: ...
+        def cancel_pending_structural_guards(self) -> None: ...
 
     def _chain(self, path: tuple[str, ...]) -> list[Any]:
         chain = [self.page.main_frame]
@@ -226,6 +251,10 @@ class PageRecords:
         """Use the engine's one-shot DOM target lease, not stale coordinates."""
         from openadapt_flow.ir import StructuralLocator
 
+        if not self.form_submit_guard_armed:
+            raise StructuralResolutionRefused(
+                "next-page control has no armed write fence"
+            )
         control = self.page_control(role, name, frame_path)
         if control != {"count": 1, "enabled": True}:
             raise StructuralResolutionRefused("next-page control changed")
@@ -238,11 +267,22 @@ class PageRecords:
         try:
             before_click()
             self.verify_page_records_scope(frame_path)
+
+            def fenced_dispatch() -> None:
+                if not self.form_submit_guard_armed:
+                    raise StructuralResolutionRefused("next-page write fence was lost")
+                before_dispatch()
+
+            def fenced_timeout() -> int:
+                if not self.form_submit_guard_armed:
+                    raise StructuralResolutionRefused("next-page write fence was lost")
+                return remaining_ms()
+
             self.act_structural(
                 locator,
                 handle,
-                before_dispatch=before_dispatch,
-                remaining_ms=remaining_ms,
+                before_dispatch=fenced_dispatch,
+                remaining_ms=fenced_timeout,
             )
         finally:
             self.cancel_pending_structural_guards()

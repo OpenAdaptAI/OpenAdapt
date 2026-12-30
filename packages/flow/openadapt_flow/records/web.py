@@ -456,7 +456,11 @@ class WebPager:
 
         try:
             with fence() as report:
-                if report is None or report.refusal is not None:
+                if (
+                    report is None
+                    or getattr(report, "refusal", True) is not None
+                    or not isinstance(getattr(report, "attempts", None), list)
+                ):
                     raise ExtractHalt("pager_unusable", "the write fence was not armed")
                 # Binding and actionability resolution happen INSIDE the fence.
                 # The backend re-proves the same target before delivering.
@@ -602,7 +606,7 @@ def extract_records(
                         f"the page says {reader.total} rows and {len(rows)} were read",
                     )
                 completeness = "counted"
-            reader.check_active()
+            reader.verify_page()
             backend.verify_page_records_scope(spec.frame_path)
             reader.check_active()
             return ExtractResult(
