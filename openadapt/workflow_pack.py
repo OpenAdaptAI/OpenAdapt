@@ -58,7 +58,9 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 ActionKind = Literal["read_only", "mutation"]
-TargetSurface = Literal["web", "windows_uia", "macos_ax", "citrix", "rdp", "api"]
+TargetSurface = Literal[
+    "web", "windows_uia", "macos_ax", "remote_display", "citrix", "rdp", "api"
+]
 ReadbackMode = Literal["fresh_get_separate_context", "independent_api", "none"]
 WatermarkKind = Literal["pack", "profile"]
 

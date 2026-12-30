@@ -689,6 +689,7 @@ class RunnerService:
         rng: random.Random | None = None,
         workstation_guard: Any = None,
         workstation_profile_id: str | None = None,
+        runner_transport: Any = None,
     ) -> None:
         self.config = config
         self.services = services
@@ -697,6 +698,8 @@ class RunnerService:
         self._rng = rng or random.Random()
         self._workstation_guard = workstation_guard
         self._workstation_profile_id = workstation_profile_id
+        self._runner_transport = runner_transport
+        self._transport_enrollment: Any = None
         self._last_guard_denial: str | None = None
         self.journal = RunnerJournal(config.data_dir / "runner" / "observations")
         self.runner_config = config.data_dir / "runner.toml"
@@ -841,7 +844,10 @@ class RunnerService:
         )
 
     def _connect(self) -> tuple[Any, Any, dict[str, Any]]:
-        if self.config.storage_mode == "air-gapped":
+        if (
+            self.config.storage_mode == "air-gapped"
+            and getattr(self._runner_transport, "transport_mode", None) != "offline_policy"
+        ):
             raise RunnerTransportError(
                 "The hosted runner is unavailable while storage mode is air-gapped."
             )
@@ -928,7 +934,71 @@ class RunnerService:
             "guard_active": self._workstation_guard is not None,
             "profile_id": self._workstation_profile_id,
             "last_guard_denial": self._last_guard_denial,
+            "transport_mode": getattr(self._runner_transport, "transport_mode", "openadapt_cloud"),
+            "transport_origin": getattr(self._runner_transport, "origin", self.config.hosted_host),
         }
+
+    def _ensure_transport_enrolled(self) -> Any:
+        if self._runner_transport is None:
+            raise RunnerTransportError("No pluggable RunnerTransport is attached.")
+        if self._transport_enrollment is not None:
+            return self._transport_enrollment
+        from openadapt.runner_transport import EnrollmentRequest
+
+        from openadapt_desktop import __version__
+
+        req = EnrollmentRequest(
+            runner_name=_platform.node() or "desktop-runner",
+            platform=_platform_name(),
+            agent_version=__version__,
+            engine_version=_flow_version(),
+            profile_id=self._workstation_profile_id,
+            capabilities=_capabilities(),
+        )
+        self._transport_enrollment = self._runner_transport.enroll(req)
+        return self._transport_enrollment
+
+    def poll_transport_jobs(self, *, max_jobs: int = 1) -> tuple[Any, ...]:
+        """Poll queued jobs through the attached ``RunnerTransport``."""
+        from openadapt.runner_transport import PollJobsRequest
+
+        enrollment = self._ensure_transport_enrolled()
+        rev = self._runner_transport.check_revocation(runner_id=enrollment.runner_id)
+        if rev.revoked:
+            self.pause()
+            raise RunnerTransportError(f"Runner revoked: {rev.reason or rev.revoked_ids}")
+        return tuple(
+            self._runner_transport.poll_jobs(
+                PollJobsRequest(
+                    runner_session_id=enrollment.runner_session_id,
+                    max_jobs=max_jobs,
+                    wait_seconds=DEFAULT_WAIT_S,
+                    lease_seconds=DEFAULT_LEASE_S,
+                )
+            )
+        )
+
+    def submit_transport_receipt(self, submission: Any) -> Any:
+        """Submit a terminal execution receipt through the attached ``RunnerTransport``."""
+        self._ensure_transport_enrolled()
+        return self._runner_transport.post_receipt(submission)
+
+    def transport_heartbeat(self, *, active_run_id: str | None = None) -> Any:
+        """Send a liveness heartbeat through the attached ``RunnerTransport``."""
+        from openadapt.runner_transport import HeartbeatRequest
+
+        enrollment = self._ensure_transport_enrolled()
+        resp = self._runner_transport.heartbeat(
+            HeartbeatRequest(
+                runner_id=enrollment.runner_id,
+                runner_session_id=enrollment.runner_session_id,
+                state=self._state,
+                active_run_id=active_run_id,
+            )
+        )
+        if resp.revoked:
+            self.pause()
+        return resp
 
     def enable(self) -> dict[str, Any]:
         if self._thread and self._thread.is_alive() and self._stop.is_set():
@@ -938,7 +1008,10 @@ class RunnerService:
             )
             return self.status()
         self.config.runner_enabled = True
-        if self.config.storage_mode == "air-gapped":
+        if (
+            self.config.storage_mode == "air-gapped"
+            and getattr(self._runner_transport, "transport_mode", None) != "offline_policy"
+        ):
             self.config.runner_enabled = False
             self._set_error("The hosted runner is unavailable while storage mode is air-gapped.")
             return self.status()
