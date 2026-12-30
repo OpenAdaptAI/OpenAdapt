@@ -315,15 +315,15 @@ def test_passed_checks_and_approval_never_reach_the_candidate(editor: Editor) ->
 def test_the_readable_copy_lists_the_candidates_steps(editor: Editor) -> None:
     from openadapt_flow.compiler.codegen import render_workflow_py
 
-    parent = (editor.bundle / "workflow.py").read_text()
+    parent = (editor.bundle / "workflow.py").read_text(encoding="utf-8")
     answer = editor.apply(_prune("step_000"))
     assert answer["ok"], answer
     row = editor.db.get_bundle(answer["candidate_id"])
     candidate = Path(row["bundle_path"])
-    rendered = (candidate / "workflow.py").read_text()
+    rendered = (candidate / "workflow.py").read_text(encoding="utf-8")
     assert rendered == render_workflow_py(Workflow.load(candidate))
     assert rendered != parent
-    assert (editor.bundle / "workflow.py").read_text() == parent
+    assert (editor.bundle / "workflow.py").read_text(encoding="utf-8") == parent
 
 
 @pytest.mark.parametrize(

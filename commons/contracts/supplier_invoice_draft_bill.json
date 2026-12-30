@@ -1,0 +1,45 @@
+{
+  "schema_version": "commons.operation_contract/1.0",
+  "contract_id": "supplier-invoice-draft-bill-v1",
+  "operation": "create_record",
+  "description": "Enter a supplier invoice PDF as a draft vendor bill / purchase invoice and confirm persisted fields in a fresh session reopen.",
+  "float_tolerance": 0.01,
+  "expected_fields": {
+    "vendor_name": "Northwind Lab Supplies Inc.",
+    "invoice_number": "INV-2026-8841",
+    "invoice_date": "2026-12-15",
+    "total_amount": 1425.50,
+    "status": "Draft"
+  },
+  "untouched_fields": {
+    "currency": "USD"
+  },
+  "portal_maps": {
+    "odoo": {
+      "portal_name": "odoo",
+      "record_url_template": "{base_url}/web/vendor-bills/{record_id}",
+      "field_selectors": {
+        "vendor_name": "#o_partner_id",
+        "invoice_number": "#o_ref",
+        "invoice_date": "#o_invoice_date",
+        "total_amount": "#o_amount_total",
+        "status": "#o_state",
+        "currency": "#o_currency"
+      },
+      "error_selectors": [".o_error_banner", ".alert-danger"]
+    },
+    "erpnext": {
+      "portal_name": "erpnext",
+      "record_url_template": "{base_url}/app/purchase-invoice/{record_id}",
+      "field_selectors": {
+        "vendor_name": "[data-field=supplier]",
+        "invoice_number": "[data-field=bill_no]",
+        "invoice_date": "[data-field=bill_date]",
+        "total_amount": "[data-field=grand_total]",
+        "status": "[data-field=docstatus_label]",
+        "currency": "[data-field=currency]"
+      },
+      "error_selectors": [".msgprint-error", ".indicator-red"]
+    }
+  }
+}

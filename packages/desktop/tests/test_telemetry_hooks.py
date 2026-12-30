@@ -20,7 +20,7 @@ PRIVATE = {
     "task_description": "Update the chart for Jane Roe",
     "workflow_id": "jane-roe-chart",
     "bundle": "/Users/jane.roe/bundles/chart",
-    "host": "https://app.clinic.example/patients/1234",
+    "host": "https://app.clinic.example/patients/pt9z8y7x",
     "token": "oai_ingest_ABCDEF",
     "account": {"email": "jane.roe@clinic.example"},
     "error": "could not find Jane Roe",
@@ -91,7 +91,7 @@ def _assert_private(usage) -> None:
             {**{k: v for k, v in payload.items() if k != "distinct_id"}, "properties": props}
         )
     text = json.dumps(stripped).lower()
-    for private in ("jane", "roe", "clinic", "oai_ingest", "1234", "chart"):
+    for private in ("jane", "roe", "clinic", "oai_ingest", "pt9z8y7x", "chart"):
         assert private not in text
 
 

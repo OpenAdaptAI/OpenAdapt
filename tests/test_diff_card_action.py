@@ -23,15 +23,19 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION_DIR = ROOT / ".github" / "actions" / "diff-card"
-SCRIPT = ACTION_DIR / "diff_card.py"
+SCRIPT = ACTION_DIR / "action.py"
 VECTORS = ROOT / "packages" / "types" / "tests" / "vectors" / "record-run-v1"
 
+# The script adds its own folder to sys.path. Take it off again for other tests.
 _spec = importlib.util.spec_from_file_location("diff_card_action", SCRIPT)
 assert _spec and _spec.loader
-dc = importlib.util.module_from_spec(_spec)
-# dataclasses look the module up in sys.modules while the class is built.
-sys.modules[_spec.name] = dc
-_spec.loader.exec_module(dc)
+act = importlib.util.module_from_spec(_spec)
+_path = list(sys.path)
+_spec.loader.exec_module(act)
+sys.path[:] = _path
+dc = act.dc
+scrub = sys.modules["diff_scrub"]
+reader = sys.modules["diff_read"]
 
 ACCEPTED = frozenset({"VERIFIED"})
 
@@ -54,7 +58,7 @@ def _vector(name: str) -> dict[str, Any]:
 def _envelope(statement: Any) -> dict[str, Any]:
     raw = statement if isinstance(statement, bytes) else json.dumps(statement).encode()
     return {
-        "payloadType": dc.PAYLOAD_TYPE,
+        "payloadType": reader.PAYLOAD_TYPE,
         "payload": base64.b64encode(raw).decode(),
         "signatures": [],
     }
@@ -90,7 +94,7 @@ def go(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Any:
         out.mkdir(exist_ok=True)
         for name in ("output", "summary"):
             (out / name).unlink(missing_ok=True)
-        code = dc.run(
+        code = act.run(
             [
                 f"--candidate={candidate}",
                 f"--baseline={baseline or ''}",
@@ -125,8 +129,9 @@ def _pair(before: Any, after: Any) -> Any:
 def test_signed_run_records_are_read_from_the_payload() -> None:
     run = dc.parse_receipt(_vector("valid"), fallback_id="a", source="a.json")
     assert (run.outcome, run.item_id, run.has_own_id) == ("VERIFIED", "a", False)
-    assert run.state is not None and len(run.state) == 2
-    assert "confirmed, read back" in run.state[(("field", "write 1 (step 2)"),)]
+    assert run.state is None  # How a write was checked is not what was saved.
+    assert run.checks is not None and len(run.checks) == 2
+    assert "confirmed, read back" in run.checks[(("field", "write 1 (step 2)"),)]
     assert run.saves is None
     stopped = dc.parse_receipt(_vector("valid-stopped"), fallback_id="a", source="a")
     assert stopped.outcome == "STOPPED"
@@ -140,7 +145,7 @@ def test_a_public_card_takes_its_outcome_from_the_envelope() -> None:
 
 def test_a_flat_receipt_card_is_read() -> None:
     card = {
-        "schema": dc.CARD_SCHEMA,
+        "schema": reader.CARD_SCHEMA,
         "item_id": 7,
         "status": "stopped",
         "application": "Calc",
@@ -163,8 +168,8 @@ def test_a_flat_receipt_card_is_read() -> None:
         _envelope(b"not json"),
         _envelope([1]),
         _envelope({"predicateType": "https://example.test/other", "predicate": {}}),
-        _envelope({"predicateType": dc.PREDICATE_TYPE}),
-        {"schema": dc.CARD_SCHEMA, "envelope": "x", "outcome": "VERIFIED"},
+        _envelope({"predicateType": reader.PREDICATE_TYPE}),
+        {"schema": reader.CARD_SCHEMA, "envelope": "x", "outcome": "VERIFIED"},
         {"task_id": "t"},
         {"outcome": True},
         _run(save_count=-1),
@@ -217,7 +222,7 @@ def test_malformed_files_report_an_error(
     (folder / "bad.json").write_text(text)
     result = go(folder, None, "--fail-on-regression=false")
     assert (result.code, result.out["status"]) == (1, "error")
-    assert set(result.out) == set(dc.OUTPUT_NAMES)
+    assert set(result.out) == set(act.OUTPUT_NAMES)
     assert result.out["total-items"] == result.out["case-cards-path"] == ""
     assert expected in result.summary and expected in result.printed
 
@@ -409,10 +414,10 @@ def test_only_changed_runs_are_listed_and_counts_add_up(
     result = go(_write(tmp_path / "c", *after), _write(tmp_path / "b", *before))
     assert result.code == 1
     out = result.out
-    assert tuple(out) == dc.OUTPUT_NAMES
+    assert tuple(out) == act.OUTPUT_NAMES
     assert out["status"] == "regressions"
     assert (out["total-items"], out["unchanged-verified"]) == ("10", "5")
-    counts = [out[k] for k in dc.OUTPUT_NAMES[3:8]]
+    counts = [out[k] for k in act.OUTPUT_NAMES[3:8]]
     assert counts == ["5", "1", "2", "1", "1"]
     assert out["review-reduction-ratio"] == "2.0x"
     assert result.summary == result.report
@@ -436,7 +441,10 @@ def test_ratio_when_one_of_ten_changed(tmp_path: Path, go: Any) -> None:
 
 
 def test_all_clear(tmp_path: Path, go: Any) -> None:
-    folder = _write(tmp_path / "c", _run("a"), _run("b"))
+    saved = {"total": 5}
+    folder = _write(
+        tmp_path / "c", _run("a", observed=saved), _run("b", observed=saved)
+    )
     result = go(folder, folder)
     assert (result.code, result.out["status"]) == (0, "pass")
     assert result.out["review-reduction-ratio"] == "all clear (2 skipped)"
@@ -518,6 +526,63 @@ def test_an_unexpected_failure_still_reports_an_error(
     assert "KeyError" in result.summary and "a value" not in result.summary
 
 
+def test_an_unknown_outcome_is_an_error_not_a_stop(tmp_path: Path, go: Any) -> None:
+    before = _write(tmp_path / "b", _run("a"), _run("b", "DONE"))
+    after = _write(tmp_path / "c", _run("a"), _run("b", "TIMEOUT"))
+    result = go(after, before, "--fail-on-regression=false")
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "'TIMEOUT'" in result.printed and "stopped-outcomes" in result.printed
+    named = ["--accepted-outcomes=verified,done", "--stopped-outcomes=timeout"]
+    result = go(after, before, *named)
+    assert (result.code, result.out["regression-count"]) == (1, "1")
+    both = go(after, before, *named, "--accepted-outcomes=done,timeout")
+    assert both.out["status"] == "error" and "both" in both.printed
+
+
+def test_a_baseline_with_no_accepted_run_is_an_error(tmp_path: Path, go: Any) -> None:
+    before = _write(tmp_path / "b", _run("a", "STOPPED"))
+    after = _write(tmp_path / "c", _run("a", "FAILED"))
+    result = go(after, before, "--fail-on-regression=false")
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "no baseline run was accepted" in result.printed
+    allowed = go(after, before, "--allow-empty-baseline=true")
+    assert (allowed.code, allowed.out["still-stopped-count"]) == (0, "1")
+
+
+def test_all_clear_needs_saved_values_on_both_sides(tmp_path: Path, go: Any) -> None:
+    saved = {"persisted_state": {"total": 5}}
+    bare = _write(tmp_path / "bare", _run("a"), _run("b"))
+    result = go(bare, bare)
+    assert (result.code, result.out["status"]) == (0, "pass")
+    assert result.out["review-reduction-ratio"] == "checks only (2 skipped)"
+    for text in (result.summary, result.printed):
+        assert dc.NOT_COMPARED in text and "all clear" not in text.lower()
+
+    mixed = _write(tmp_path / "mixed", _run("a", **saved), _run("b"))
+    result = go(mixed, mixed)
+    assert f"{dc.NOT_COMPARED} on 1 of 2 runs." in result.summary
+    assert "all clear" not in result.summary.lower()
+    # An empty record on both sides shows nothing either.
+    empty = _write(tmp_path / "empty", _run("a", persisted_state={}))
+    assert dc.NOT_COMPARED in go(empty, empty).summary
+    # Neither does an audit, which has nothing to compare with.
+    audit = go(_write(tmp_path / "audit", _run("a", **saved)))
+    assert audit.code == 0 and "All clear" not in audit.summary
+    # A list of changes says so too, and doesn't tell anyone to skip the rest.
+    worse = _write(tmp_path / "worse", _run("a", **saved), _run("b", STOP), _run("c"))
+    base = _write(tmp_path / "base", _run("a", **saved), _run("b"), _run("c"))
+    text = go(worse, base).summary
+    assert dc.NOT_COMPARED in text and "you can skip them" not in text
+
+
+def test_the_result_table_adds_up(tmp_path: Path, go: Any) -> None:
+    before = _write(tmp_path / "b", _run("a"), _run("b", save_count=1), _run("c", STOP))
+    after = _write(tmp_path / "c", _run("a", STOP), _run("b", save_count=2), _run("c"))
+    text = go(after, before).summary
+    assert "| New regressions | 1 |" in text and "Changed records" not in text
+    assert "| Other record changes | 1 |" in text and "| Now passing | 1 |" in text
+
+
 # --- Regressions found in review ----------------------------------------------
 
 
@@ -560,6 +625,7 @@ def test_a_stopped_run_can_not_lose_its_saved_data(
     result = go(
         _file(tmp_path / "c" / "a.json", {"outcome": outcome}).parent,
         _file(tmp_path / "b" / "a.json", before).parent,
+        "--allow-empty-baseline=true",
     )
     assert (result.code, result.out["changed-effect-count"]) == (1, "1")
     assert "Saved values are no longer recorded" in result.summary
@@ -714,12 +780,12 @@ def test_output_paths_keep_their_spaces(tmp_path: Path, go: Any) -> None:
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
 def test_a_line_break_can_not_add_an_output(tmp_path: Path, newline: str) -> None:
     with pytest.raises(dc.DiffCardError):
-        dc._output_path(f"a{newline}status=pass", "summary-output")
+        act._output_path(f"a{newline}status=pass", "summary-output")
     out = tmp_path / "output"
     values = {"case-cards-path": f"a  b{newline}status=pass"}
-    dc._write_outputs({"GITHUB_OUTPUT": str(out)}, values)
+    act._write_outputs({"GITHUB_OUTPUT": str(out)}, values)
     lines = re.split(r"[\r\n]+", out.read_bytes().decode().rstrip("\n"))
-    assert len(lines) == len(dc.OUTPUT_NAMES)
+    assert len(lines) == len(act.OUTPUT_NAMES)
     assert "case-cards-path=a  bstatus=pass" in lines
 
 
@@ -1060,6 +1126,159 @@ def test_a_signed_run_that_recovers_passes() -> None:
     assert len(item.changes) == 1
 
 
+def test_a_worse_confirmation_fails_the_step(tmp_path: Path, go: Any) -> None:
+    good = _write(tmp_path / "b", _vector("confirmation-recorded-as-intended"))
+    assert go(good, good).code == 0
+    for name in ("recorded-differently", "sent"):
+        worse = _write(tmp_path / name, _vector(f"confirmation-{name}"))
+        result = go(worse, good)
+        assert (result.code, result.out["status"]) == (1, "regressions")
+        assert "confirmation 1" in result.summary
+
+
+def test_a_new_confirmation_never_hides_a_weaker_one(tmp_path: Path, go: Any) -> None:
+    def record(outcome: str, *states: tuple[int, str]) -> dict[str, Any]:
+        good = _vector("confirmation-recorded-as-intended")
+        statement = json.loads(base64.b64decode(good["payload"]))
+        statement["predicate"]["outcome"] = outcome
+        (one,) = statement["predicate"]["confirmations"]
+        statement["predicate"]["confirmations"] = [
+            {
+                **one,
+                "for_step": step,
+                "state": state,
+                "strength": reader._CONFIRMATIONS[state],
+                "differing_count": int(state == "recorded_differently"),
+            }
+            for step, state in states
+        ]
+        return _envelope(statement)
+
+    good, wrong = "recorded_as_intended", "recorded_differently"
+    for number, (before, after) in enumerate(
+        (
+            ([(4, good)], [(2, good), (4, "sent")]),
+            ([(4, wrong)], [(4, wrong)]),
+            ([(4, wrong)], []),
+        )
+    ):
+        passing = _run("same")
+        old = _write(tmp_path / f"b{number}", record("STOPPED", *before), passing)
+        new = _write(tmp_path / f"c{number}", record("VERIFIED", *after), passing)
+        result = go(new, old)
+        assert (result.code, result.out["status"]) == (1, "regressions"), number
+
+
+def test_two_save_counts_that_disagree_fail_the_step(tmp_path: Path, go: Any) -> None:
+    good = _write(tmp_path / "b", _run(commit_count=1, save_count=1))
+    assert go(good, good).code == 0
+    result = go(_write(tmp_path / "c", _run(commit_count=1, save_count=0)), good)
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "save counts disagree" in result.printed
+
+
+@pytest.mark.parametrize("how", ["escaped", "large"])
+@pytest.mark.parametrize("place", ["", "evidence"])
+def test_a_comparison_beside_a_receipt_fails_the_step(
+    tmp_path: Path, go: Any, how: str, place: str
+) -> None:
+    text = json.dumps(
+        {"schema": reader.COMPARISON_SCHEMA, "task_id": "t", "receipt": _run()}
+    )
+    if how == "escaped":
+        text = text.replace("comparison/v1", "comparison\\/v1")
+        assert json.loads(text)["schema"] == reader.COMPARISON_SCHEMA
+    else:
+        text += " " * dc.MAX_FILE_BYTES
+    folder = tmp_path / "c"
+    (folder / place).mkdir(parents=True)
+    (folder / "receipt.json").write_text(json.dumps(_run()))
+    assert go(folder, folder).code == 0
+    (folder / place / "t.json").write_text(text)
+    result = go(folder, folder)
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "in a run folder" in result.printed
+
+
+@pytest.mark.parametrize("key", ["outcome", "schema"])
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("place", ["", "evidence"])
+def test_a_non_json_number_beside_a_receipt_fails_the_step(
+    tmp_path: Path, go: Any, key: str, value: str, place: str
+) -> None:
+    good, bad = tmp_path / "b", tmp_path / "c"
+    for folder in (good, bad / place):
+        folder.mkdir(parents=True)
+    for folder in (good, bad):
+        receipt = json.dumps(_run(persisted_state={"a": 1}))
+        (folder / "receipt.json").write_text(receipt)
+    assert go(bad, good).out["status"] == "pass"
+    (bad / place / "other.json").write_text(f'{{"{key}": {value}}}')
+    result = go(bad, good)
+    assert (result.code, result.out["status"]) == (1, "error")
+    assert "is not valid JSON" in result.printed
+    assert "All clear" not in result.printed + result.summary
+
+
+def test_a_new_confirmation_on_the_same_step_is_shown_alone(
+    tmp_path: Path, go: Any
+) -> None:
+    def record(outcome: str, *found: tuple[str, str]) -> dict[str, Any]:
+        good = _vector("confirmation-recorded-as-intended")
+        statement = json.loads(base64.b64decode(good["payload"]))
+        statement["predicate"]["outcome"] = outcome
+        (one,) = statement["predicate"]["confirmations"]
+        statement["predicate"]["confirmations"] = [
+            {
+                **one,
+                "for_step": 4,
+                "system_kind": system,
+                "state": state,
+                "strength": reader._CONFIRMATIONS[state],
+            }
+            for system, state in found
+        ]
+        return _envelope(statement)
+
+    kept, added = ("email", "recorded_as_intended"), ("bank", "sent")
+    passing = _run("same")
+    old = _write(tmp_path / "b", record("STOPPED", kept), passing)
+    new = _write(tmp_path / "c", record("VERIFIED", kept, added), passing)
+    result = go(new, old)
+    assert (result.code, result.out["status"]) == (0, "pass")
+    shown = result.report.replace("\\", "")
+    assert "bank" in shown and "confirmation 1 (step 4)" in shown
+    for unchanged in ("email", "recorded_as_intended", "strength: read_back"):
+        assert unchanged not in shown
+    assert "confirmation 2" not in shown
+
+
+def test_a_blocked_wrap_call_shows_no_value_in_the_step(
+    tmp_path: Path, go: Any
+) -> None:
+    import openadapt
+
+    receipts = []
+    safe = openadapt.wrap(
+        lambda patient_id: True,
+        pinned={"patient_id": "PT-104"},
+        check=lambda out, *a, **k: True,
+    )
+    for value in ("PT-104", "PT-999"):
+        try:
+            safe(patient_id=value)
+        except openadapt.WrapBlockedError:
+            pass
+        receipts.append(safe.last_receipt.to_dict())
+    good, blocked = (_write(tmp_path / f"r{n}", r) for n, r in enumerate(receipts))
+    for named in ("VERIFIED", "VERIFIED,BLOCKED"):
+        result = go(blocked, good, f"--accepted-outcomes={named}")
+        assert result.out["status"] == "regressions"
+        shown = result.summary + result.report + json.dumps(result.cards)
+        assert not re.search("104|999", shown + result.printed)
+        assert result.cards["cards"][0]["scrubbed"] is True
+
+
 # --- Personal data and secrets ------------------------------------------------
 
 # Built from parts so that secret scanners don't take them for real keys.
@@ -1110,7 +1329,7 @@ def test_private_text_never_reaches_a_card_or_the_report(
     text = f"It was {value} there"
     text = value if name == "handle" else text
     cleaned, scrubbed = dc.refuse_or_scrub_text(text, 240)
-    assert scrubbed and not dc.is_refused(cleaned)
+    assert scrubbed and not scrub.is_refused(cleaned)
     if name != "handle":
         assert cleaned.startswith("It was") and cleaned.endswith("there")
 
@@ -1124,8 +1343,12 @@ def test_private_text_never_reaches_a_card_or_the_report(
         reason=text,
         persisted_state={"note": text, value: "y"},
     )
-    result = go(_write(tmp_path / "c", after), _write(tmp_path / "b", before))
+    folders = _write(tmp_path / "c", after), _write(tmp_path / "b", before)
+    unknown = go(*folders)
+    assert unknown.out["status"] == "error"
+    result = go(*folders, f"--stopped-outcomes={dc.read_outcome(f'BAD {value}')}")
     assert result.out["status"] == "regressions"
+    result.printed += unknown.printed + unknown.summary
     everything = json.dumps(result.cards) + result.summary + result.printed
     shown = re.sub(r"[\\\u200b]", "", everything).lower()
     plain = dc.clean_text(value).lower()
@@ -1164,8 +1387,8 @@ def test_markup_is_dropped_from_cards() -> None:
 def test_text_that_can_not_be_cleaned_is_withheld(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(dc, "scrub_text", lambda raw: (raw, False))
-    assert dc.refuse_or_scrub_text("Mail a@b.co", 240) == (dc.WITHHELD, True)
+    monkeypatch.setattr(scrub, "scrub_text", lambda raw: (raw, False))
+    assert dc.refuse_or_scrub_text("Mail a@b.co", 240) == (scrub.WITHHELD, True)
 
 
 def test_private_field_names_hide_their_values(tmp_path: Path, go: Any) -> None:
@@ -1218,7 +1441,7 @@ def test_every_card_fits_the_limits_and_passes_the_site_rules() -> None:
             # The site counts UTF-16 units, after its own normalization.
             size = len(dc.clean_text(card[key]).encode("utf-16-le")) // 2
             assert 0 < size <= limit, key
-            assert not dc.is_refused(card[key]), key
+            assert not scrub.is_refused(card[key]), key
         assert card["scrubbed"] is False
     titled = _pair(None, run)
     titled.item_id = run["task_id"]
@@ -1271,6 +1494,7 @@ def test_receipt_text_cannot_inject_markdown_or_html(tmp_path: Path, go: Any) ->
         _write(tmp_path / "c", after),
         _write(tmp_path / "b", before),
         f"--title={attack}",
+        f"--stopped-outcomes={attack}",
     )
     text = result.summary
     assert "<img" not in text and "<!--" not in text
@@ -1299,8 +1523,8 @@ def test_a_long_report_keeps_regressions_and_says_what_is_missing() -> None:
         for n in range(2_000)
     }
     report = dc.compare(dc.Loaded(runs), None, ACCEPTED)
-    text = dc.render_markdown(report, "T", 1, dc.MAX_COMMENT_CHARS)
-    assert len(text) < dc.MAX_COMMENT_CHARS
+    text = dc.render_markdown(report, "T", 1, act.MAX_COMMENT_CHARS)
+    assert len(text) < act.MAX_COMMENT_CHARS
     assert re.search(r"\d+ more runs are not shown here", text)
 
 
@@ -1349,7 +1573,7 @@ class FakeGitHub(urllib.request.BaseHandler):
         return response
 
     def opener(self) -> urllib.request.OpenerDirector:
-        return urllib.request.build_opener(dc._NoRedirect, self)
+        return urllib.request.build_opener(act._NoRedirect, self)
 
     def writes(self) -> list[tuple[str, str, Any]]:
         return [c for c in self.calls if c[0] != "GET"]
@@ -1383,7 +1607,7 @@ def test_the_comment_is_created_then_updated(
     assert result.code == 0 and "comment created" in result.printed
     [(method, url, body)] = fake.writes()
     assert (method, url) == ("POST", f"{API}/12/comments")
-    assert body["body"] == f"{dc.MARKER}\n{result.report}"
+    assert body["body"] == f"{act.MARKER}\n{result.report}"
 
     # Past the first page, to prove the search goes on.
     old = [_comment(n, "chat") for n in range(130)] + [_comment(999, body["body"])]
@@ -1397,15 +1621,15 @@ def test_a_persons_comment_with_the_marker_is_not_replaced(
     pr_env: dict[str, str],
 ) -> None:
     planted = [
-        _comment(5, dc.MARKER + " fake", "User", "mallory"),
-        _comment(6, f"quoting {dc.MARKER}"),
+        _comment(5, act.MARKER + " fake", "User", "mallory"),
+        _comment(6, f"quoting {act.MARKER}"),
     ]
     fake = FakeGitHub(planted)
-    assert dc.post_comment("x", "tok", pr_env, fake.opener()) == "created"
+    assert act.post_comment("x", "tok", pr_env, fake.opener()) == "created"
     # With a personal token, the same person's comment is ours.
     fake = FakeGitHub(planted)
     fake.login = "mallory"
-    assert dc.post_comment("x", "tok", pr_env, fake.opener()) == "updated"
+    assert act.post_comment("x", "tok", pr_env, fake.opener()) == "updated"
 
 
 def test_nothing_is_sent_unless_asked(
@@ -1459,7 +1683,7 @@ def test_github_errors_are_warnings_without_the_token_or_body(
 def test_an_input_error_updates_the_comment_too(
     tmp_path: Path, go: Any, pr_env: dict[str, str]
 ) -> None:
-    fake = FakeGitHub([_comment(3, dc.MARKER + "\nall clear")])
+    fake = FakeGitHub([_comment(3, act.MARKER + "\nall clear")])
     result = go(
         tmp_path / "none",
         None,
@@ -1485,17 +1709,17 @@ def test_an_input_error_updates_the_comment_too(
     ],
 )
 def test_unsafe_api_addresses_are_refused(url: str) -> None:
-    with pytest.raises(dc.CommentError):
-        dc.github_api_base({"GITHUB_API_URL": url})
+    with pytest.raises(act.CommentError):
+        act.github_api_base({"GITHUB_API_URL": url})
 
 
 def test_api_address_and_pull_request_number(tmp_path: Path) -> None:
-    assert dc.github_api_base({}) == "https://api.github.com"
+    assert act.github_api_base({}) == "https://api.github.com"
     ghes = {"GITHUB_API_URL": "https://ghe.acme.test/api/v3/"}
-    assert dc.github_api_base(ghes) == "https://ghe.acme.test/api/v3"
+    assert act.github_api_base(ghes) == "https://ghe.acme.test/api/v3"
     event = tmp_path / "e.json"
     env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_REF": "refs/pull/8/merge"}
-    assert dc.pull_request_number(env) == 8
+    assert act.pull_request_number(env) == 8
     for text, number in (
         ('{"issue": {"number": 4, "pull_request": {}}}', 8),
         ('{"issue": {"number": 4, "pull_request": {"url": "x"}}}', 4),
@@ -1503,7 +1727,7 @@ def test_api_address_and_pull_request_number(tmp_path: Path) -> None:
         ("{", 8),
     ):
         event.write_text(text)
-        assert dc.pull_request_number(env) == number
+        assert act.pull_request_number(env) == number
 
 
 # --- The action file ----------------------------------------------------------
@@ -1513,7 +1737,7 @@ def test_action_yml_matches_the_script_and_repo_rules() -> None:
     text = (ACTION_DIR / "action.yml").read_text("utf-8")
     action = yaml.safe_load(text)
     assert action["runs"]["using"] == "composite"
-    assert tuple(action["outputs"]) == dc.OUTPUT_NAMES
+    assert tuple(action["outputs"]) == act.OUTPUT_NAMES
     for name, output in action["outputs"].items():
         assert output["value"] == f"${{{{ steps.diff.outputs.{name} }}}}"
     assert [k for k, v in action["inputs"].items() if v["required"]] == ["candidate"]
@@ -1528,22 +1752,34 @@ def test_action_yml_matches_the_script_and_repo_rules() -> None:
     readme = (ACTION_DIR / "README.md").read_text("utf-8")
     for name in (*action["inputs"], *action["outputs"]):
         assert f"| `{name}` |" in readme, name
-    parser = dc._parser()
+    parser = act._parser()
     for name, spec in action["inputs"].items():
         if name in ("github-token", "python-version", "install-mode", "candidate"):
             continue
         assert parser.get_default(name.replace("-", "_")) == spec["default"], name
 
 
-def test_the_script_imports_only_the_standard_library() -> None:
+def test_the_scripts_import_only_the_standard_library() -> None:
     names = set()
-    for node in ast.walk(ast.parse(SCRIPT.read_text("utf-8"), feature_version=(3, 10))):
-        if isinstance(node, ast.Import):
-            names |= {a.name.split(".")[0] for a in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0
-            names.add((node.module or "").split(".")[0])
-    assert names <= sys.stdlib_module_names
+    for script in sorted(ACTION_DIR.glob("*.py")):
+        tree = ast.parse(script.read_text("utf-8"), feature_version=(3, 10))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0
+                names.add((node.module or "").split(".")[0])
+    # The package's copy imports openadapt.diff_scrub; the action's never does.
+    ours = {"diff_card", "diff_read", "diff_scrub", "openadapt"}
+    assert names - ours <= sys.stdlib_module_names
+
+
+@pytest.mark.parametrize("name", ["diff_card.py", "diff_read.py", "diff_scrub.py"])
+def test_the_package_and_the_action_share_one_comparison(name: str) -> None:
+    packaged = ROOT / "openadapt" / name
+    assert packaged.read_bytes() == (ACTION_DIR / name).read_bytes(), (
+        f"copy one over the other: cp openadapt/{name} .github/actions/diff-card/"
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs the step's bash script")
