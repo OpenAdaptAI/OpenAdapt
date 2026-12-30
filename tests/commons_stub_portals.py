@@ -1,9 +1,8 @@
-"""Live cross-app HTTP web portals (Odoo-style and ERPNext-style) + synthetic invoice PDF.
+"""In-process HTTP test stubs (Odoo-like and ERPNext-like HTML) + synthetic invoice PDF.
 
-Used by tests and CI to verify that one shared declarative operation verifier
-(scripts/commons_operation_verifier.py) works across completely different web
-ERP DOMs via an independent fresh-session reopen — with zero app-specific
-verifier code and zero direct database reads.
+IMPORTANT: This is an offline unit-test stub, NOT live Odoo 17 or ERPNext verification.
+Real Odoo 17 and ERPNext are authenticated JavaScript SPAs; live app verification uses
+Playwright fresh-context reopen against benchmarks/real_apps/apps/odoo17.
 """
 
 from __future__ import annotations
@@ -64,8 +63,8 @@ def build_synthetic_invoice_pdf(
     return bytes(out)
 
 
-class LivePortalHarness:
-    """Runs a real local HTTP web portal (either Odoo-style or ERPNext-style DOM)."""
+class StubPortalHarness:
+    """In-process HTTP unit-test stub (NOT a live ERP server)."""
 
     def __init__(self, flavor: str) -> None:
         if flavor not in ("odoo", "erpnext"):
