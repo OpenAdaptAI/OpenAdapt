@@ -1,7 +1,7 @@
 {
- "click": "8.5.0",
+ "click": "8.4.2",
  "help": {
-  "openadapt": "Usage: openadapt [OPTIONS] COMMAND [ARGS]...\n\n  Record, compile and run workflows with OpenAdapt.\n\n  Compile a demonstrated workflow into deterministic local replay. Healthy runs make no model calls;\n  configured checks can halt on ambiguity. Native and remote substrates use platform-specific extras\n  and permissions; training/evaluation commands are research.\n\n  Quick Start (uv fetches Python 3.12 if needed):\n      uvx --python 3.12 openadapt@latest quickstart\n  Or, on Python 3.11-3.14 (3.11-3.13 on an Intel Mac):\n      python -m pip install --upgrade openadapt\n      openadapt quickstart\n\n  Manual Demo Lifecycle:\n      openadapt flow demo-record --out rec\n      openadapt compile rec --out bundle --name demo\n      openadapt flow lint bundle\n      openadapt flow certify bundle --policy permissive\n      openadapt flow replay bundle --demo-app\n\n  Lint lists the demo's coverage gaps. The demo has warnings, so `lint --strict` exits 1 on it. The\n  manual demo is runnable but not certified for consequential work. Use `openadapt flow tutorial`\n  for the effect-verified first run.\n\n  Give an MCP client your compiled workflows:\n      openadapt agent serve --bundles DIR --mode production\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo       Try the demonstration and tutorial\n  verify     Check effects, receipts, and evidence\n  record     Record a task and its narration\n  teach      Teach a correction to a stopped workflow\n  compile    Compile and prepare workflow bundles\n  run        Run, resume, and route workflows\n  approve    Review and approve paused work\n  undo       Declare and run approved undo steps\n  qualify    Qualify a workflow for its intended use\n  repair     Review, test, and promote repairs\n  inspect    Inspect workflows, runs, and reports\n  workflow   Manage reusable workflow libraries\n  services   Run local services and connectors\n  setup      Configure connections, privacy, and access\n  research   Run benchmarks and research tools\n  kernel     Run the commit-boundary runtime (optional alpha extra)\n  mcpify     Serve compiled workflow packs or JIT plans as a local MCP server\n  wrap       Run an agent task, then reuse its checked compiled tool\n  test       Test an agent on real apps with planted faults, for CI\n  diff       Compare two sets of agent runs and list what changed\n  audit      Sample verified runs for statistical compliance spot-checks\n  telemetry  See, inspect, or turn off anonymous usage stats\n\nLegacy commands:\n  agent           Serve compiled workflows to an MCP client...\n  bench           Public benchmarks you can rerun with your...\n  capture         Standalone local human GUI capture...\n  cohort-receipt  Build or verify a zero-PHI Ed25519 Merkle...\n  connect         Connect this computer or VPC runner to...\n  deploy          Check this host and print the safe...\n  doctor          Check system requirements and dependencies.\n  eval            Research: evaluate computer-use models on...\n  flight          Record any agent you already run, and hold...\n  flow            Run the canonical demonstration compiler...\n  handoff         Hand a result to another agent with its...\n  hooks           Check a coding agent's writes to declared...\n  login           Sign in to OpenAdapt Cloud: `openadapt...\n  plan            Legacy (superseded by `openadapt kernel`):...\n  pool            Manage containerized xfreerdp3 + Xvfb...\n  prepare         Review prepare cards on this computer;...\n  proxy           Legacy (superseded by `openadapt kernel`):...\n  pull            Download a packaged workflow: `openadapt...\n  quickstart      Show OpenAdapt a task, then run it, stop...\n  receipt         Check, view and share a run's receipt:...\n  serve           Research: serve the training dashboard and...\n  shadow          Check each write your agent makes against...\n  support-bundle  Redact a run directory into a...\n  train           Research: train ML models on captured...\n  trust           Manage customer-owned Ed25519 signing keys.\n  version         Show version information for all packages.",
+  "openadapt": "Usage: openadapt [OPTIONS] COMMAND [ARGS]...\n\n  Record, compile and run workflows with OpenAdapt.\n\n  Compile a demonstrated workflow into deterministic local replay. Healthy runs make no model calls;\n  configured checks can halt on ambiguity. Native and remote substrates use platform-specific extras\n  and permissions; training/evaluation commands are research.\n\n  Quick Start (uv fetches Python 3.12 if needed):\n      uvx --python 3.12 openadapt@latest quickstart\n  Or, on Python 3.11-3.14 (3.11-3.13 on an Intel Mac):\n      python -m pip install --upgrade openadapt\n      openadapt quickstart\n\n  Manual Demo Lifecycle:\n      openadapt flow demo-record --out rec\n      openadapt compile rec --out bundle --name demo\n      openadapt flow lint bundle\n      openadapt flow certify bundle --policy permissive\n      openadapt flow replay bundle --demo-app\n\n  Lint lists the demo's coverage gaps. The demo has warnings, so `lint --strict` exits 1 on it. The\n  manual demo is runnable but not certified for consequential work. Use `openadapt flow tutorial`\n  for the effect-verified first run.\n\n  Give an MCP client your compiled workflows:\n      openadapt agent serve --bundles DIR --mode production\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo       Try the demonstration and tutorial\n  verify     Check effects, receipts, and evidence\n  record     Record a task and its narration\n  teach      Teach a correction to a stopped workflow\n  compile    Compile and prepare workflow bundles\n  run        Run, resume, and route workflows\n  approve    Review and approve paused work\n  undo       Declare and run approved undo steps\n  qualify    Qualify a workflow for its intended use\n  repair     Review, test, and promote repairs\n  inspect    Inspect workflows, runs, and reports\n  workflow   Manage reusable workflow libraries\n  services   Run local services and connectors\n  setup      Configure connections, privacy, and access\n  research   Run benchmarks and research tools\n  kernel     Run the commit-boundary runtime (optional alpha extra)\n  mcpify     Serve compiled workflow packs or JIT plans as a local MCP server\n  wrap       Run an agent task, then reuse its checked compiled tool\n  test       Test an agent on real apps with planted faults, for CI\n  diff       Compare two sets of agent runs and list what changed\n  drift      Diagnose upstream dependency drift and verify regression cases\n  audit      Sample verified runs for statistical compliance spot-checks\n  telemetry  See, inspect, or turn off anonymous usage stats\n\nLegacy commands:\n  agent           Serve compiled workflows to an MCP client...\n  bench           Public benchmarks you can rerun with your...\n  capture         Standalone local human GUI capture...\n  cohort-receipt  Build or verify a zero-PHI Ed25519 Merkle...\n  connect         Connect this computer or VPC runner to...\n  deploy          Check this host and print the safe...\n  doctor          Check system requirements and dependencies.\n  eval            Research: evaluate computer-use models on...\n  flight          Record any agent you already run, and hold...\n  flow            Run the canonical demonstration compiler...\n  handoff         Hand a result to another agent with its...\n  hooks           Check a coding agent's writes to declared...\n  login           Sign in to OpenAdapt Cloud: `openadapt...\n  plan            Legacy (superseded by `openadapt kernel`):...\n  pool            Manage containerized xfreerdp3 + Xvfb...\n  prepare         Review prepare cards on this computer;...\n  proxy           Legacy (superseded by `openadapt kernel`):...\n  pull            Download a packaged workflow: `openadapt...\n  quickstart      Show OpenAdapt a task, then run it, stop...\n  receipt         Check, view and share a run's receipt:...\n  serve           Research: serve the training dashboard and...\n  shadow          Check each write your agent makes against...\n  support-bundle  Redact a run directory into a...\n  train           Research: train ML models on captured...\n  trust           Manage customer-owned Ed25519 signing keys.\n  version         Show version information for all packages.",
   "openadapt approve": "Usage: openadapt approve [OPTIONS]\n\n  Run the canonical demonstration compiler and governed runtime.\n\n  Every argument passes to openadapt-flow unchanged. This keeps the launcher command list, help,\n  options, validation, and exit codes identical to the installed engine version.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt audit": "Usage: openadapt audit [OPTIONS] COMMAND [ARGS]...\n\n  Sample verified runs for statistical compliance spot-checks.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  sample  Draw a random statistical spot-check sample of verified runs.\n  status  Decide halt, certify or keep sampling from recorded reviewer verdicts.",
   "openadapt audit sample": "Usage: openadapt audit sample [OPTIONS]\n\n  Draw a random statistical spot-check sample of verified runs.\n\nOptions:\n  --receipts-dir, --input PATH    Path to receipts directory or JSONL ledger (default:\n                                  ~/.openadapt/verify).\n  --rate FLOAT                    Fraction of eligible runs to sample, in (0.0, 1.0].  [default:\n                                  0.05]\n  --count INTEGER                 Explicit number of runs to sample instead of using --rate.\n  --min-samples INTEGER           Minimum number of runs to sample (capped at eligible count).\n  --max-samples INTEGER           Maximum number of runs to sample.\n  --since TEXT                    Include only runs at or after this ISO date/timestamp or window\n                                  (e.g. 7d, 24h).\n  --seed TEXT                     Deterministic seed for reproducible sampling (omit for\n                                  cryptographic random sampling).\n  --status TEXT                   Run status filter (case-insensitive, comma-separated, or ALL).\n                                  [default: VERIFIED]\n  --out PATH                      Write an audit_sample_v1 manifest to a JSON or JSONL file.\n  --json                          Print the audit_sample_v1 manifest as JSON to stdout.\n  --exclude-already-sampled PATH  Exclude run IDs and digests already in a prior manifest or ledger\n                                  (repeatable).\n  --help                          Show this message and exit.",
@@ -11,6 +11,12 @@
   "openadapt diff": "Usage: openadapt diff [OPTIONS] COMMAND [ARGS]...\n\n  Compare two sets of agent runs and list only what changed.\n\n  openadapt diff --demo                 32 recorded runs, no setup\n  openadapt diff BASELINE CANDIDATE     your own receipts, files or folders\n  openadapt diff init-ci                write a GitHub Actions workflow\n\n  Exit codes: 0 no regression, 1 a run regressed, 2 the runs could not be compared. Every option is\n  listed by `openadapt diff compare --help`.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  compare  Compare BASELINE with CANDIDATE.\n  init-ci  Write a GitHub Actions workflow that compares runs on pull requests.",
   "openadapt diff compare": "Usage: openadapt diff compare [OPTIONS] [BASELINE CANDIDATE]\n\n  Compare BASELINE with CANDIDATE. This is what `openadapt diff` runs.\n\n  Saved values are compared when both receipts hold them. When they don't, the report says so and\n  compares outcomes and checks only. Signatures are not checked here; `openadapt verify` does that.\n\nOptions:\n  --demo                          Compare 32 recorded runs that ship here.\n  --baseline TEXT                 Receipt file or folder of the accepted version.\n  --candidate TEXT                Receipt file or folder of the new version. On its own, it is\n                                  audited.\n  --out-dir DIRECTORY             Folder for the report and the case cards. [default: openadapt-\n                                  diff, or openadapt-diff-demo with --demo]\n  --accepted-outcomes TEXT        Comma-separated outcomes that count as a pass. openadapt.wrap and\n                                  cross-app filing receipts have their own rules and need no\n                                  setting.  [default: VERIFIED]\n  --stopped-outcomes TEXT         Comma-separated outcomes of your own that do not count as a pass.\n  --allow-empty-baseline          Compare even when no baseline run was accepted.\n  --fail-on-regression / --no-fail-on-regression\n                                  Exit 1 when a run regressed.  [default: fail-on-regression]\n  --help                          Show this message and exit.",
   "openadapt diff init-ci": "Usage: openadapt diff init-ci [OPTIONS]\n\n  Write a GitHub Actions workflow that compares runs on pull requests.\n\nOptions:\n  --output FILE  Where to write the workflow.  [default: .github/workflows/openadapt-diff.yml]\n  --force        Replace the file if it exists.\n  --help         Show this message and exit.",
+  "openadapt drift": "Usage: openadapt drift [OPTIONS] COMMAND [ARGS]...\n\n  Diagnose upstream dependency drift and verify regression cases.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  bench     Run the 5-case OpenAdapt DriftBench comparison across baselines.\n  diagnose  Diagnose a failure signature with quote-or-nothing primary-source verification.\n  list      List curated OpenAdapt DriftBench cases.\n  spend     Show Exa API spend recorded in the local JSONL ledger.\n  verify    Run the local offline regression test for a DriftBench case.",
+  "openadapt drift bench": "Usage: openadapt drift bench [OPTIONS]\n\n  Run the 5-case OpenAdapt DriftBench comparison across baselines.\n\nOptions:\n  --web       Run live queries across Exa, GitHub+PyPI, and combined.\n  --snapshot  Pass case snapshot_as_of dates to Exa.\n  --no-cache  Bypass local cache.\n  --json      Output raw JSON.\n  --out PATH  Write report to file.\n  --help      Show this message and exit.",
+  "openadapt drift diagnose": "Usage: openadapt drift diagnose [OPTIONS]\n\n  Diagnose a failure signature with quote-or-nothing primary-source verification.\n\nOptions:\n  --case TEXT                     DriftBench case ID.  [required]\n  --web                           Query live web sources (Exa / GitHub / PyPI).\n  --baseline [exa|github-pypi|combined]\n                                  Retrieval backend when --web is set.  [default: exa]\n  --search-type [auto|deep]       Exa search mode (auto or deep).  [default: auto]\n  --snapshot-as-of TEXT           Optional Exa Snapshot ISO date cutoff (YYYY-MM-DD); falls back\n                                  gracefully if unavailable.\n  --no-cache                      Bypass local disk response cache.\n  --json                          Output JSON instead of Markdown.\n  --out PATH                      Write output to file.\n  --help                          Show this message and exit.",
+  "openadapt drift list": "Usage: openadapt drift list [OPTIONS]\n\n  List curated OpenAdapt DriftBench cases.\n\nOptions:\n  --help  Show this message and exit.",
+  "openadapt drift spend": "Usage: openadapt drift spend [OPTIONS]\n\n  Show Exa API spend recorded in the local JSONL ledger.\n\nOptions:\n  --help  Show this message and exit.",
+  "openadapt drift verify": "Usage: openadapt drift verify [OPTIONS]\n\n  Run the local offline regression test for a DriftBench case.\n\nOptions:\n  --case TEXT  DriftBench case ID to verify locally.  [required]\n  --json       Output JSON.\n  --help       Show this message and exit.",
   "openadapt inspect": "Usage: openadapt inspect [OPTIONS]\n\n  Run the canonical demonstration compiler and governed runtime.\n\n  Every argument passes to openadapt-flow unchanged. This keeps the launcher command list, help,\n  options, validation, and exit codes identical to the installed engine version.\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt kernel": "Usage: openadapt kernel [OPTIONS]\n\n  Run the minimal commit-boundary and shadow-to-autopilot runtime.\n\n  An optional alpha extra: pip install 'openadapt[kernel]'\n\nOptions:\n  --help  Show this message and exit.",
   "openadapt mcpify": "Usage: openadapt mcpify [OPTIONS]\n\n  Serve compiled workflow packs or JIT plans as a local MCP server.\n\nOptions:\n  --help  Show this message and exit.",
@@ -48,6 +54,7 @@
     "compile": false,
     "demo": false,
     "diff": false,
+    "drift": false,
     "inspect": false,
     "kernel": false,
     "mcpify": false,
@@ -71,7 +78,7 @@
    "params": [
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "Show the version and exit.",
      "hidden": false,
      "is_flag": true,
@@ -446,7 +453,7 @@
     },
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "Compare 32 recorded runs that ship here.",
      "hidden": false,
      "is_flag": true,
@@ -548,7 +555,7 @@
     },
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "Compare even when no baseline run was accepted.",
      "hidden": false,
      "is_flag": true,
@@ -608,7 +615,7 @@
     },
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "Replace the file if it exists.",
      "hidden": false,
      "is_flag": true,
@@ -618,6 +625,313 @@
      "nargs": 1,
      "opts": [
       "--force"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    }
+   ]
+  },
+  "openadapt drift": {
+   "commands": {
+    "bench": false,
+    "diagnose": false,
+    "list": false,
+    "spend": false,
+    "verify": false
+   },
+   "group": true,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt drift bench": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": [
+    {
+     "choices": null,
+     "default": false,
+     "help": "Run live queries across Exa, GitHub+PyPI, and combined.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "web",
+     "nargs": 1,
+     "opts": [
+      "--web"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Pass case snapshot_as_of dates to Exa.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "snapshot",
+     "nargs": 1,
+     "opts": [
+      "--snapshot"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Bypass local cache.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "no_cache",
+     "nargs": 1,
+     "opts": [
+      "--no-cache"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Output raw JSON.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "as_json",
+     "nargs": 1,
+     "opts": [
+      "--json"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": null,
+     "default": null,
+     "help": "Write report to file.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "out_path",
+     "nargs": 1,
+     "opts": [
+      "--out"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "Path"
+    }
+   ]
+  },
+  "openadapt drift diagnose": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": [
+    {
+     "choices": null,
+     "default": "<Sentinel>",
+     "help": "DriftBench case ID.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "case_id",
+     "nargs": 1,
+     "opts": [
+      "--case"
+     ],
+     "required": true,
+     "secondary_opts": [],
+     "type": "StringParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Query live web sources (Exa / GitHub / PyPI).",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "web",
+     "nargs": 1,
+     "opts": [
+      "--web"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": [
+      "exa",
+      "github-pypi",
+      "combined"
+     ],
+     "default": "exa",
+     "help": "Retrieval backend when --web is set.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "baseline",
+     "nargs": 1,
+     "opts": [
+      "--baseline"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "Choice"
+    },
+    {
+     "choices": [
+      "auto",
+      "deep"
+     ],
+     "default": "auto",
+     "help": "Exa search mode (auto or deep).",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "search_type",
+     "nargs": 1,
+     "opts": [
+      "--search-type"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "Choice"
+    },
+    {
+     "choices": null,
+     "default": null,
+     "help": "Optional Exa Snapshot ISO date cutoff (YYYY-MM-DD); falls back gracefully if unavailable.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "snapshot_as_of",
+     "nargs": 1,
+     "opts": [
+      "--snapshot-as-of"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "StringParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Bypass local disk response cache.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "no_cache",
+     "nargs": 1,
+     "opts": [
+      "--no-cache"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Output JSON instead of Markdown.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "as_json",
+     "nargs": 1,
+     "opts": [
+      "--json"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "BoolParamType"
+    },
+    {
+     "choices": null,
+     "default": null,
+     "help": "Write output to file.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "out_path",
+     "nargs": 1,
+     "opts": [
+      "--out"
+     ],
+     "required": false,
+     "secondary_opts": [],
+     "type": "Path"
+    }
+   ]
+  },
+  "openadapt drift list": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt drift spend": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": []
+  },
+  "openadapt drift verify": {
+   "commands": {},
+   "group": false,
+   "hidden": false,
+   "params": [
+    {
+     "choices": null,
+     "default": "<Sentinel>",
+     "help": "DriftBench case ID to verify locally.",
+     "hidden": false,
+     "is_flag": false,
+     "kind": "Option",
+     "multiple": false,
+     "name": "case_id",
+     "nargs": 1,
+     "opts": [
+      "--case"
+     ],
+     "required": true,
+     "secondary_opts": [],
+     "type": "StringParamType"
+    },
+    {
+     "choices": null,
+     "default": false,
+     "help": "Output JSON.",
+     "hidden": false,
+     "is_flag": true,
+     "kind": "Option",
+     "multiple": false,
+     "name": "as_json",
+     "nargs": 1,
+     "opts": [
+      "--json"
      ],
      "required": false,
      "secondary_opts": [],
@@ -686,7 +1000,7 @@
    "params": [
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "List what setup would change, and change nothing.",
      "hidden": false,
      "is_flag": true,
@@ -703,7 +1017,7 @@
     },
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "Reverse what earlier setup runs changed.",
      "hidden": false,
      "is_flag": true,
@@ -834,7 +1148,7 @@
     },
     {
      "choices": null,
-     "default": "<Sentinel>",
+     "default": false,
      "help": "Print one JSON array.",
      "hidden": false,
      "is_flag": true,
