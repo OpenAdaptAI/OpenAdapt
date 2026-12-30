@@ -24,7 +24,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from openadapt.capability_actuators import (
     CapabilityReceipt,
@@ -347,6 +349,33 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         )
         print(f"Reconciled {settled.operation_id}: {label}.")
     return 0
+
+
+def verify_receipt(
+    receipt_or_path: CapabilityReceipt | Path | str | dict[str, Any],
+    trusted_public_key: Ed25519PublicKey | Path | str,
+) -> bool:
+    """Verify a ``CapabilityReceipt`` (instance, dict, or JSON file) against an Ed25519 key."""
+    if isinstance(receipt_or_path, CapabilityReceipt):
+        receipt = receipt_or_path
+    elif isinstance(receipt_or_path, dict):
+        receipt = CapabilityReceipt(**receipt_or_path)
+    else:
+        receipt_path = Path(receipt_or_path)
+        if not receipt_path.is_file():
+            return False
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        receipt = CapabilityReceipt(**raw)
+
+    if isinstance(trusted_public_key, Ed25519PublicKey):
+        pub_key = trusted_public_key
+    else:
+        key_text = _load_key_text(str(trusted_public_key))
+        pub_key = decode_ed25519_public_key(key_text)
+
+    return verify_capability_receipt(receipt, trusted_public_key=pub_key)
 
 
 def cmd_verify_receipt(args: argparse.Namespace) -> int:

@@ -1,8 +1,12 @@
-"""Authenticated local control channel (v1 contract) over user-only AF_UNIX sockets.
+"""Authenticated local control channel (v1 contract) over user-only local IPC.
 
 Provides domain-agnostic local IPC for enterprise workstation management:
-- User-only `AF_UNIX` socket inside a `0o700` directory with `0o600` socket permissions
-  (zero loopback TCP ports; enforces macOS 104-byte `sun_path` limit cleanly).
+- **POSIX**: user-only `AF_UNIX` socket inside a `0o700` directory with `0o600`
+  socket permissions (zero loopback TCP ports; enforces macOS 104-byte
+  `sun_path` limit cleanly).
+- **Windows**: ACL-protected Named Pipe
+  (`\\\\.\\pipe\\openadapt-runner-<profile_hash>`) with owner-only SDDL DACL
+  (`D:(A;;GA;;;OW)`) and `PIPE_REJECT_REMOTE_CLIENTS`.
 - HMAC-SHA256 challenge-response authentication with a 32-byte shared secret and
   constant-time `hmac.compare_digest` verification.
 - Strict v1 command allowlist: `status`, `pause`, `resume`, `stop`, `panic_stop`,
@@ -16,12 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
-import os
 import re
 import secrets
-import socket
-import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -30,14 +30,28 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from openadapt.local_control_transport import (
+    MAX_MESSAGE_BYTES as MAX_MESSAGE_BYTES,
+)
+from openadapt.local_control_transport import (
+    MAX_UNIX_SOCKET_PATH_BYTES as MAX_UNIX_SOCKET_PATH_BYTES,
+)
+from openadapt.local_control_transport import (
+    LocalControlConnection,
+    LocalControlConnector,
+    LocalControlListener,
+    LocalControlTransportError,
+    create_control_connector,
+    create_control_listener,
+    is_windows_pipe_name,
+    validate_unix_socket_path,
+    validate_windows_pipe_name,
+)
 from openadapt.workstation_profile import canonical_json_bytes
 
 CONTROL_PROTOCOL_VERSION = "openadapt.control/v1"
 CONTROL_MAC_DOMAIN = b"openadapt.control.v1|"
 
-# macOS/BSD sockaddr_un.sun_path is 104 bytes including the trailing NUL byte.
-MAX_UNIX_SOCKET_PATH_BYTES = 103
-MAX_MESSAGE_BYTES = 65_536
 DEFAULT_MAX_WORKERS = 8
 
 MAC_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}\Z")
@@ -101,17 +115,6 @@ def validate_secret_key(secret_key: bytes) -> bytes:
     if not isinstance(secret_key, (bytes, bytearray)) or len(secret_key) != 32:
         raise ValueError("control channel secret_key must be exactly 32 bytes")
     return bytes(secret_key)
-
-
-def validate_unix_socket_path(socket_path: Path) -> Path:
-    """Ensure the AF_UNIX socket path fits within macOS/BSD 104-byte sun_path limit."""
-    encoded = os.fsencode(str(socket_path))
-    if len(encoded) > MAX_UNIX_SOCKET_PATH_BYTES:
-        raise ValueError(
-            f"AF_UNIX socket path exceeds {MAX_UNIX_SOCKET_PATH_BYTES} bytes "
-            f"({len(encoded)} bytes): use a shorter runtime directory"
-        )
-    return socket_path
 
 
 def compute_command_mac(
@@ -412,119 +415,65 @@ class WorkstationControlRuntime:
         callback_succeeded.set()
 
 
-def _apply_deadline(conn: socket.socket, deadline: float | None) -> None:
-    if deadline is None:
-        return
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ControlChannelError(
-            "request deadline exceeded",
-            error_code="request_timeout",
-        )
-    conn.settimeout(remaining)
-
-
-def _read_json_line(
-    conn: socket.socket,
-    *,
-    deadline: float | None = None,
-) -> dict[str, Any]:
-    buf = bytearray()
-    while len(buf) < MAX_MESSAGE_BYTES:
-        _apply_deadline(conn, deadline)
-        chunk = conn.recv(4096)
-        if not chunk:
-            break
-        newline_idx = chunk.find(b"\n")
-        if newline_idx != -1:
-            buf.extend(chunk[:newline_idx])
-            break
-        buf.extend(chunk)
-    if len(buf) >= MAX_MESSAGE_BYTES:
-        raise ControlChannelError("message exceeds maximum allowed size")
-    if not buf:
-        raise ControlChannelError("connection closed before receiving message")
-    decoded = json.loads(buf.decode("utf-8"))
-    if not isinstance(decoded, dict):
-        raise ControlChannelError("protocol frame must be a JSON object")
-    return decoded
-
-
-def _write_json_line(
-    conn: socket.socket,
-    payload: Mapping[str, Any],
-    *,
-    deadline: float | None = None,
-) -> None:
-    _apply_deadline(conn, deadline)
-    encoded = (
-        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        + b"\n"
-    )
-    conn.sendall(encoded)
+def _normalize_endpoint(endpoint: Path | str) -> Path | str:
+    if is_windows_pipe_name(endpoint):
+        assert isinstance(endpoint, str)
+        return validate_windows_pipe_name(endpoint)
+    return validate_unix_socket_path(Path(endpoint))
 
 
 class LocalControlServer:
-    """User-only AF_UNIX control server with HMAC-SHA256 challenge-response auth."""
+    """Owner-only local control server (AF_UNIX or Windows Named Pipe) with HMAC auth."""
 
     def __init__(
         self,
-        socket_path: Path,
+        socket_path: Path | str,
         secret_key: bytes,
         runtime: WorkstationControlRuntime,
         *,
         client_timeout_seconds: float = 5.0,
         max_workers: int = DEFAULT_MAX_WORKERS,
+        listener: LocalControlListener | None = None,
     ) -> None:
         if client_timeout_seconds <= 0:
             raise ValueError("client_timeout_seconds must be positive")
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1")
-        self.socket_path = validate_unix_socket_path(Path(socket_path))
+        self.socket_path = _normalize_endpoint(socket_path)
         self._secret_key = validate_secret_key(secret_key)
         self.runtime = runtime
         self._client_timeout_seconds = client_timeout_seconds
         self._max_workers = max_workers
-        self._sock: socket.socket | None = None
+        self._listener: LocalControlListener = (
+            listener
+            if listener is not None
+            else create_control_listener(self.socket_path)
+        )
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._conns_lock = threading.Lock()
-        self._active_conns: set[socket.socket] = set()
+        self._active_conns: set[LocalControlConnection] = set()
+
+    @property
+    def transport_kind(self) -> str:
+        """Active local IPC transport kind (``unix_socket`` or ``windows_named_pipe``)."""
+        return self._listener.transport_kind
 
     @staticmethod
-    def _safe_close(sock: socket.socket) -> None:
+    def _safe_close(conn: LocalControlConnection) -> None:
         try:
-            sock.close()
+            conn.close()
         except OSError:
             pass
 
-    def _unlink_existing_socket_only(self) -> None:
-        try:
-            st = os.lstat(self.socket_path)
-        except FileNotFoundError:
-            return
-        if not stat.S_ISSOCK(st.st_mode):
-            raise ControlChannelError(
-                f"refusing to unlink non-socket path: {self.socket_path}",
-                error_code="unsafe_socket_path",
-            )
-        self.socket_path.unlink()
-
     def start(self) -> None:
-        """Create 0o700 directory, bind 0o600 AF_UNIX socket, and start accept loop."""
-        parent = self.socket_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(parent, 0o700)
+        """Bind owner-only local IPC listener and start accept loop."""
+        try:
+            self._listener.open()
+        except LocalControlTransportError as exc:
+            raise ControlChannelError(str(exc), error_code=exc.error_code) from exc
 
-        self._unlink_existing_socket_only()
-
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.bind(str(self.socket_path))
-        os.chmod(self.socket_path, 0o600)
-        sock.listen(16)
-        sock.settimeout(0.2)
-        self._sock = sock
         self._stop_event.clear()
         self._executor = ThreadPoolExecutor(
             max_workers=self._max_workers,
@@ -539,14 +488,12 @@ class LocalControlServer:
         self._thread.start()
 
     def stop(self) -> None:
-        """Stop the accept loop, close sockets, shut down workers, and unlink socket."""
+        """Stop the accept loop, close connections, shut down workers, and clean up."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        if self._sock is not None:
-            self._safe_close(self._sock)
-            self._sock = None
+        self._listener.close()
         with self._conns_lock:
             active_conns = list(self._active_conns)
         for conn in active_conns:
@@ -554,15 +501,6 @@ class LocalControlServer:
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
-        try:
-            st = os.lstat(self.socket_path)
-        except OSError:
-            st = None
-        if st is not None and stat.S_ISSOCK(st.st_mode):
-            try:
-                self.socket_path.unlink()
-            except OSError:
-                pass
 
     def __enter__(self) -> LocalControlServer:
         self.start()
@@ -572,13 +510,13 @@ class LocalControlServer:
         self.stop()
 
     def _accept_loop(self) -> None:
-        while not self._stop_event.is_set() and self._sock is not None:
+        while not self._stop_event.is_set():
             try:
-                conn, _ = self._sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
+                conn = self._listener.accept(timeout=0.2)
+            except (OSError, LocalControlTransportError):
                 break
+            if conn is None:
+                continue
             executor = self._executor
             if executor is None or self._stop_event.is_set():
                 self._safe_close(conn)
@@ -588,7 +526,7 @@ class LocalControlServer:
             except _CONTAINED_ERRORS:
                 self._safe_close(conn)
 
-    def _handle_connection(self, conn: socket.socket) -> None:
+    def _handle_connection(self, conn: LocalControlConnection) -> None:
         with self._conns_lock:
             self._active_conns.add(conn)
         try:
@@ -596,8 +534,7 @@ class LocalControlServer:
                 deadline = time.monotonic() + self._client_timeout_seconds
                 nonce = secrets.token_hex(32)
                 try:
-                    _write_json_line(
-                        conn,
+                    conn.write_json(
                         {
                             "type": "challenge",
                             "protocol": CONTROL_PROTOCOL_VERSION,
@@ -605,7 +542,7 @@ class LocalControlServer:
                         },
                         deadline=deadline,
                     )
-                    request = _read_json_line(conn, deadline=deadline)
+                    request = conn.read_json(deadline=deadline)
                 except _CONTAINED_ERRORS:
                     return
 
@@ -618,7 +555,7 @@ class LocalControlServer:
                         "detail": "request processing failed",
                     }
                 try:
-                    _write_json_line(conn, response, deadline=deadline)
+                    conn.write_json(response, deadline=deadline)
                 except _CONTAINED_ERRORS:
                     return
         except _CONTAINED_ERRORS:
@@ -701,18 +638,29 @@ class LocalControlServer:
 
 
 class LocalControlClient:
-    """HMAC-SHA256 authenticated client for the local AF_UNIX control channel."""
+    """HMAC-SHA256 authenticated client for the local control channel."""
 
     def __init__(
         self,
-        socket_path: Path,
+        socket_path: Path | str,
         secret_key: bytes,
         *,
         timeout_seconds: float = 5.0,
+        connector: LocalControlConnector | None = None,
     ) -> None:
-        self.socket_path = validate_unix_socket_path(Path(socket_path))
+        self.socket_path = _normalize_endpoint(socket_path)
         self._secret_key = validate_secret_key(secret_key)
         self._timeout_seconds = timeout_seconds
+        self._connector: LocalControlConnector = (
+            connector
+            if connector is not None
+            else create_control_connector(self.socket_path)
+        )
+
+    @property
+    def transport_kind(self) -> str:
+        """Active local IPC transport kind (``unix_socket`` or ``windows_named_pipe``)."""
+        return self._connector.transport_kind
 
     def send_command(
         self,
@@ -722,31 +670,33 @@ class LocalControlClient:
         """Execute a single authenticated challenge-response command roundtrip."""
         payload_args: dict[str, Any] = dict(args) if args is not None else {}
         deadline = time.monotonic() + self._timeout_seconds
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(self._timeout_seconds)
-            conn.connect(str(self.socket_path))
-            challenge = _read_json_line(conn, deadline=deadline)
-            nonce = challenge.get("nonce")
-            if (
-                challenge.get("type") != "challenge"
-                or challenge.get("protocol") != CONTROL_PROTOCOL_VERSION
-                or not isinstance(nonce, str)
-                or not nonce
-            ):
-                raise ControlChannelError("invalid server challenge frame")
+        try:
+            with self._connector.connect(timeout=self._timeout_seconds) as conn:
+                challenge = conn.read_json(deadline=deadline)
+                nonce = challenge.get("nonce")
+                if (
+                    challenge.get("type") != "challenge"
+                    or challenge.get("protocol") != CONTROL_PROTOCOL_VERSION
+                    or not isinstance(nonce, str)
+                    or not nonce
+                ):
+                    raise ControlChannelError("invalid server challenge frame")
 
-            mac = compute_command_mac(self._secret_key, nonce, command, payload_args)
-            _write_json_line(
-                conn,
-                {
-                    "type": "request",
-                    "command": command,
-                    "args": payload_args,
-                    "mac": mac,
-                },
-                deadline=deadline,
-            )
-            return _read_json_line(conn, deadline=deadline)
+                mac = compute_command_mac(
+                    self._secret_key, nonce, command, payload_args
+                )
+                conn.write_json(
+                    {
+                        "type": "request",
+                        "command": command,
+                        "args": payload_args,
+                        "mac": mac,
+                    },
+                    deadline=deadline,
+                )
+                return conn.read_json(deadline=deadline)
+        except LocalControlTransportError as exc:
+            raise ControlChannelError(str(exc), error_code=exc.error_code) from exc
 
     def status(self) -> dict[str, Any]:
         return self.send_command("status")

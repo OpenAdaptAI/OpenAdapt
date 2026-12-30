@@ -57,6 +57,7 @@ DEFAULT_ALLOWED_RUNNER_MODULES: tuple[str, ...] = (
     "openadapt.dispatch_journal",
     "openadapt.extract_snapshot_adapter",
     "openadapt.flow_governance_shell",
+    "openadapt.local_control_transport",
     "openadapt.native_surface_drivers",
     "openadapt.runner_cli",
     "openadapt.runner_manifest",
