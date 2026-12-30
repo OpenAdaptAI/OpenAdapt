@@ -495,3 +495,126 @@ def test_20px_hold_ok_and_tight_pause_play_icons_corroborate(tmp_path):
         ppl, (195, 222), reference_crop_png=_crop(ppl, (172, 213, 46, 18))
     )
     assert g_pl.corroborated and (g_pl.patch_similarity or 0.0) > 0.95, g_pl
+
+
+def test_text_height_divider_and_tight_32x18_empty_outline_refuse(tmp_path):
+    """Divider matching 16px text height (y=204..215) and tight 32x18 4px outline + X both refuse."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((176, 202, 288, 217), fill=(37, 99, 235))
+    d.line((212, 204, 212, 215), fill=(105, 150, 250), width=1)
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    d.text(
+        (260, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, res, b = _act(
+        tmp_path, (213, 210), checked=p, label="Edit", crop=_crop(p, (176, 192, 64, 36))
+    )
+    assert b.events == []
+    _refused(err, res, "label_mismatch")
+    g_crop = verify_landing_zone(
+        p, (213, 210), reference_crop_png=_crop(p, (176, 192, 64, 36))
+    )
+    assert not g_crop.corroborated and g_crop.patch_similarity == 0.0
+
+    # Shortened divider y=52..64 splits 8|Delete and Delete|5
+    for lbl, dx, b1, b2 in (
+        ("8 Delete", 73, (61, 52, 9, 13), (76, 52, 52, 13)),
+        ("Delete 5", 116, (62, 52, 52, 13), (119, 52, 9, 13)),
+    ):
+        im_s = Image.new("RGB", (320, 120), (245, 245, 245))
+        ds = ImageDraw.Draw(im_s)
+        ds.rectangle((40, 50, 260, 66), fill=(37, 99, 235))
+        ds.line((dx, 52, dx, 64), fill=(255, 255, 255), width=1)
+        ds.text(
+            (60, 58),
+            lbl,
+            fill=(255, 255, 255),
+            font=ImageFont.load_default(18),
+            anchor="lm",
+        )
+        assert _same_label(b1, b2, np.array(im_s)[:, :, ::-1]) is False
+
+    # Tight 32x18 4px-outline empty button + 12px X at 90%
+    im_e = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(im_e).rounded_rectangle(
+        (179, 213, 210, 230),
+        radius=6,
+        fill=(37, 99, 235),
+        outline=(20, 60, 170),
+        width=4,
+    )
+    lv_e = im_e.copy()
+    ImageDraw.Draw(lv_e).text(
+        (195, 222),
+        "X",
+        fill=(64, 126, 255),
+        font=ImageFont.load_default(12),
+        anchor="mm",
+    )
+    g_e = verify_landing_zone(
+        _png(lv_e.resize((360, 288), resample=Image.Resampling.LANCZOS)),
+        (176, 200),
+        reference_crop_png=_crop(_png(im_e), (179, 213, 32, 18)),
+    )
+    assert not g_e.corroborated and g_e.patch_similarity == 0.0
+
+
+def test_21px_open_14x14_stop_and_side_clipped_next_corroborate(tmp_path):
+    """Positive controls: 21px Open (178,212), 14x14 Stop in 24x24, and side-clipped Next corroborate."""
+    im_o = Image.new("RGB", (400, 320), (245, 245, 245))
+    do = ImageDraw.Draw(im_o)
+    do.rectangle((140, 202, 250, 223), fill=(37, 99, 235))
+    do.text(
+        (195, 211),
+        "Open",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(21),
+        anchor="mm",
+    )
+    po = _png(im_o)
+    err_o, _res_o, bo = _act(
+        tmp_path,
+        (178, 212),
+        checked=po,
+        label="Open",
+        crop=_crop(po, (140, 202, 111, 22)),
+    )
+    assert err_o is None and bo.events == [("click", 178, 212)]
+
+    im_st = Image.new("RGB", (400, 320), (245, 245, 245))
+    dst = ImageDraw.Draw(im_st)
+    dst.rectangle((183, 210, 206, 233), fill=(37, 99, 235))
+    dst.rectangle((188, 215, 201, 228), fill=(255, 255, 255))
+    pst = _png(im_st)
+    g_st = verify_landing_zone(
+        pst, (195, 222), reference_crop_png=_crop(pst, (163, 204, 64, 36))
+    )
+    assert g_st.corroborated and (g_st.patch_similarity or 0.0) > 0.95, g_st
+
+    im_nx = Image.new("RGB", (400, 320), (245, 245, 245))
+    dnx = ImageDraw.Draw(im_nx)
+    dnx.rectangle((140, 202, 250, 225), fill=(37, 99, 235))
+    dnx.text(
+        (195, 214),
+        "Next",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    pnx = _png(im_nx)
+    g_nx = verify_landing_zone(
+        pnx, (195, 214), reference_crop_png=_crop(pnx, (183, 196, 24, 36))
+    )
+    assert g_nx.corroborated and (g_nx.patch_similarity or 0.0) > 0.95, g_nx

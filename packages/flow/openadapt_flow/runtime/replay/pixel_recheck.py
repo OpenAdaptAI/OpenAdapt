@@ -255,6 +255,7 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
                 ref_bg,
                 step_thresh=_RULE_STEP,
                 ref_x_range=(left_box[0], right_box[0] + right_box[2]),
+                in_inter_word_gap=True,
             ):
                 return False
         seed = np.zeros(roi.shape[:2], dtype=bool)

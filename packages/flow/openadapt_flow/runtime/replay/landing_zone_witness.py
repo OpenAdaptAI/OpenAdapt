@@ -289,48 +289,12 @@ def _detail(gray: np.ndarray) -> np.ndarray:
     return out
 
 
-def _mask_reachable(mask: np.ndarray, seed: np.ndarray) -> np.ndarray:
-    """4-connected flood-fill strictly within boolean ``mask`` starting from ``seed``."""
-    h, w = int(mask.shape[0]), int(mask.shape[1])
-    visited = (mask & seed).copy()
-    ys, xs = np.nonzero(visited)
-    if ys.size == 0:
-        return visited
-    q_y = ys.tolist()
-    q_x = xs.tolist()
-    head = 0
-    while head < len(q_y):
-        r, c = q_y[head], q_x[head]
-        head += 1
-        if r > 0 and mask[r - 1, c] and not visited[r - 1, c]:
-            visited[r - 1, c] = True
-            q_y.append(r - 1)
-            q_x.append(c)
-        if r + 1 < h and mask[r + 1, c] and not visited[r + 1, c]:
-            visited[r + 1, c] = True
-            q_y.append(r + 1)
-            q_x.append(c)
-        if c > 0 and mask[r, c - 1] and not visited[r, c - 1]:
-            visited[r, c - 1] = True
-            q_y.append(r)
-            q_x.append(c - 1)
-        if c + 1 < w and mask[r, c + 1] and not visited[r, c + 1]:
-            visited[r, c + 1] = True
-            q_y.append(r)
-            q_x.append(c + 1)
-    return visited
-
-
 def _is_empty_box(reference: np.ndarray) -> bool:
-    """True when ``reference`` is only a solid or 1D-striped shape with no interior content.
+    """True when ``reference`` is only a solid or 1D-striped rectangle with no interior content.
 
-    Checks both 1D-striped boxes (no interior horizontal/vertical strokes) and
-    topological holes inside the center surface component: an empty box of any
-    border thickness (1px, 2px, 4px, ...), corner radius, antialiasing, or
-    side-clipping has a large hole-free center component filling most of the
-    enclosing control, whereas buttons with text have interior holes and
-    buttons with centered convex icons (e.g. Play/Stop) occupy only a small
-    fraction of the enclosing button's width or height.
+    Rounded or thick-bordered empty boxes are left to the live flat-interior
+    excess-gradient check in :func:`_patch_similarity`, so unchanged centered
+    icons (e.g. Play, Stop, Pause) are never falsely classified as empty.
     """
     arr = reference.astype(np.float32)
     hx = np.abs(np.diff(arr, axis=1))
@@ -358,86 +322,6 @@ def _is_empty_box(reference: np.ndarray) -> bool:
         inner_v = v_edges[iy0 : min(v_edges.shape[0], iy1), ix0:ix1]
         if not (bool(inner_h.any()) and bool(inner_v.any())):
             return True
-    if reference.ndim == 3:
-        h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
-        border_seed = np.zeros((h_img, w_img), dtype=bool)
-        border_seed[0, :] = True
-        border_seed[-1, :] = True
-        border_seed[:, 0] = True
-        border_seed[:, -1] = True
-        # Flood outer background from the 4 corners so side-clipped buttons
-        # (e.g. 50x36 or 24x36 where the button touches left/right edges while
-        # the outer page fills top/bottom corners) stay cleanly enclosed.
-        corner_seed = np.zeros((h_img, w_img), dtype=bool)
-        corner_seed[0, 0] = True
-        corner_seed[0, -1] = True
-        corner_seed[-1, 0] = True
-        corner_seed[-1, -1] = True
-        outer_bg = surface_reachable(reference, corner_seed, max_step=_EDGE_STEP / 2)
-        enclosed = ~outer_bg
-        grad = _local_gradient(reference)
-        flat = grad < _EDGE_STEP / 2
-        fill: Optional[np.ndarray] = None
-        enclosed_flat = enclosed & flat
-        if enclosed_flat.any():
-            cand = largest_surface_component(
-                reference, enclosed_flat, max_step=_EDGE_STEP / 2
-            )
-            if int(cand.sum()) >= 64:
-                fill = surface_reachable(reference, cand, max_step=_EDGE_STEP / 2)
-        if fill is None:
-            cy, cx = h_img // 2, w_img // 2
-            c_seed = np.zeros((h_img, w_img), dtype=bool)
-            c_seed[cy, cx] = True
-            cand = surface_reachable(reference, c_seed, max_step=_EDGE_STEP / 2)
-            if int(cand.sum()) >= 64:
-                fill = cand
-        if fill is not None:
-            bounded_h = not bool(fill[:, 0].any() or fill[:, -1].any())
-            bounded_v = not bool(fill[0, :].any() or fill[-1, :].any())
-            if bounded_h or bounded_v:
-                # Measure the enclosing control's OWN connected component in
-                # `~outer_bg` so unrelated page rules/borders elsewhere in the
-                # crop cannot distort (ew, eh).
-                enc_seed = fill & enclosed
-                if enc_seed.any():
-                    enc_comp = _mask_reachable(enclosed, enc_seed)
-                    eys, exs = np.nonzero(enc_comp)
-                    ew = max(1, int(exs.max() - exs.min() + 1))
-                    eh = max(1, int(eys.max() - eys.min() + 1))
-                else:
-                    ew = max(1, x1 - x0 + 1)
-                    eh = max(1, y1 - y0 + 1)
-                not_fill = ~fill
-                outside = _mask_reachable(not_fill, border_seed)
-                holes = not_fill & ~outside
-                if not bool(holes.any()):
-                    fys, fxs = np.nonzero(fill)
-                    fw = int(fxs.max() - fxs.min() + 1)
-                    fh = int(fys.max() - fys.min() + 1)
-                    solidity = float(fill.sum()) / max(1, fw * fh)
-                    if solidity >= 0.75 and fw / ew >= 0.55 and fh / eh >= 0.40:
-                        return True
-                elif int(holes.sum()) >= 64:
-                    # A thick outline (e.g. 6px border) can have more flat
-                    # border pixels than interior fill pixels; accept ONLY when
-                    # `holes` is a SINGLE connected uniform solid fill (never
-                    # multi-bar icons like Pause or text).
-                    hys, hxs = np.nonzero(holes)
-                    h_seed = np.zeros((h_img, w_img), dtype=bool)
-                    h_seed[int(hys[0]), int(hxs[0])] = True
-                    single_hole = bool(
-                        np.array_equal(_mask_reachable(holes, h_seed), holes)
-                    )
-                    if (
-                        single_hole
-                        and float(arr[holes].std(axis=0).max()) < _DETAIL_STD
-                    ):
-                        hw = int(hxs.max() - hxs.min() + 1)
-                        hh = int(hys.max() - hys.min() + 1)
-                        h_solidity = float(holes.sum()) / max(1, hw * hh)
-                        if h_solidity >= 0.75 and hw / ew >= 0.55 and hh / eh >= 0.40:
-                            return True
     return False
 
 
@@ -582,18 +466,22 @@ def has_vertical_divider(
     bg_color: np.ndarray,
     step_thresh: float = _EDGE_STEP,
     ref_x_range: Optional[tuple[int, int]] = None,
+    in_inter_word_gap: bool = False,
 ) -> bool:
     """True when ``[x0, x1)`` contains a uniform vertical divider across ``[surf_y0, surf_y1)``.
 
     Groups consecutive uniform-color vertical-bar columns (1px, 2px, or wider)
-    spanning >=70% of the control's actual vertical surface height. To separate
-    genuine dividers (even when 1px beside an antialiased glyph like 't') from
-    tall glyph stems (e.g. 'l' in 20px 'Hold' or 'K' in 20px 'OK'), compares the
-    bar's vertical span against the adjacent text in ``ref_x_range``:
-    - If the bar extends strictly above or below the adjacent text glyphs AND
-      at least one flank is >=90% background, it is a divider.
-    - If it spans 100% of the surface height with >=95% background on both
-      flanks, it is a full-height divider.
+    spanning >=70% of the control's actual vertical surface height. Distinguishes
+    genuine dividers from glyph stems ('l' in 20px 'Hold', 'K' in 20px 'OK',
+    'p' in 21px 'Open', 'E'/'d'/'t' in 18px 'Edit') using clean background margin
+    width on both flanks:
+    - Inside an inter-word gap (``in_inter_word_gap=True``, strictly between two
+      separate OCR boxes), >=90% background on both immediate flanks suffices.
+    - Otherwise, accepts either (a) a bar with >=2 clean background columns on
+      one side and >=3 clean columns on the other (impossible for letters inside
+      a word, whose neighbors sit 1-2px away), OR (b) a bar extending strictly
+      above/below the adjacent text glyphs with >=3 clean columns on one side
+      (catching dividers 1px beside 't' while rejecting descending 'p' in 'Open').
     """
     surf_h = surf_y1 - surf_y0
     pw = int(pixels.shape[1])
@@ -623,8 +511,23 @@ def has_vertical_divider(
                 col_runs.append((best_end - best, best_end))
                 continue
         col_runs.append(None)
-    # Precompute reference non-background mask for comparing divider height
-    # against adjacent text glyphs.
+
+    def _clean_cols(start_x: int, step_x: int, y_a: int, y_b: int, limit: int) -> int:
+        count = 0
+        for k in range(limit):
+            cx_k = start_x + k * step_x
+            if cx_k < 0 or cx_k >= pw:
+                break
+            col_px = pixels[surf_y0 + y_a : surf_y0 + y_b, cx_k].astype(np.float32)
+            if (
+                float((np.abs(col_px - bg_color).max(axis=1) < step_thresh).mean())
+                >= 0.90
+            ):
+                count += 1
+            else:
+                break
+        return count
+
     rx0, rx1 = (
         (max(0, ref_x_range[0]), min(pw, ref_x_range[1]))
         if ref_x_range is not None
@@ -653,36 +556,37 @@ def has_vertical_divider(
         right_x = x0 + end + 1
         if left_x < 0 or right_x >= pw:
             continue
-        flank_l = pixels[surf_y0 + y_top : surf_y0 + y_bot, left_x].astype(np.float32)
-        flank_r = pixels[surf_y0 + y_top : surf_y0 + y_bot, right_x].astype(np.float32)
-        l_bg = float((np.abs(flank_l - bg_color).max(axis=1) < step_thresh).mean())
-        r_bg = float((np.abs(flank_r - bg_color).max(axis=1) < step_thresh).mean())
-        # Full-height flush divider with clean background on both sides.
-        if y_top == 0 and y_bot == surf_h and l_bg >= 0.95 and r_bg >= 0.95:
+        l_clean = _clean_cols(left_x, -1, y_top, y_bot, 3)
+        r_clean = _clean_cols(right_x, 1, y_top, y_bot, 3)
+        # Inter-word gap between two separate OCR boxes: no glyphs exist here.
+        if in_inter_word_gap and l_clean >= 1 and r_clean >= 1:
             return True
-        if max(l_bg, r_bg) < 0.90:
-            continue
-        # Compare bar vertical extent against other foreground glyphs in the
-        # reference horizontal window (excluding the candidate bar itself).
-        if ref_diff is not None:
+        # Full-height flush divider or bar isolated by >=2px on one side and >=3px
+        # on the other (impossible for any letter inside a word).
+        if (y_top == 0 and y_bot == surf_h and l_clean >= 1 and r_clean >= 1) or (
+            min(l_clean, r_clean) >= 2 and max(l_clean, r_clean) >= 3
+        ):
+            return True
+        # Divider sitting 1px next to an antialiased letter (e.g. 't' at x=206):
+        # require BOTH >=3 clean columns on its clear side AND strictly taller
+        # vertical extent than the adjacent text glyphs.
+        if max(l_clean, r_clean) >= 3 and ref_diff is not None:
             other = ref_diff.copy()
             b_lo = max(0, x0 + start - rx0)
             b_hi = min(rx1 - rx0, x0 + end + 1 - rx0)
             if b_hi > b_lo:
                 other[:, b_lo:b_hi] = False
-            # Exclude columns outside the control's horizontal bounds (e.g.
-            # outer page background when OCR padding starts 1px before the
-            # toolbar edge) where every row differs from bg_color.
             other[:, other.all(axis=0)] = False
             other_ys = np.nonzero(other.any(axis=1))[0]
             if other_ys.size > 0:
                 text_y0 = int(other_ys.min())
                 text_y1 = int(other_ys.max()) + 1
-                if y_top < text_y0 or y_bot > text_y1:
+                if (
+                    y_top <= text_y0
+                    and y_bot >= text_y1
+                    and (y_top < text_y0 or y_bot > text_y1)
+                ):
                     return True
-                continue
-        if min(l_bg, r_bg) >= 0.90:
-            return True
     return False
 
 
@@ -941,9 +845,13 @@ def _patch_similarity(
             ref_envs = [_dilate_gray(_local_gradient(template_color), halo)]
         excess_threshs = [
             np.where(
-                env < 45.0,
-                np.maximum(base_thresh, 0.75 * env),
-                2.0 * env,
+                env < 4.0,
+                10.0,
+                np.where(
+                    env < 45.0,
+                    np.maximum(base_thresh, 0.75 * env),
+                    2.0 * env,
+                ),
             )
             for env in ref_envs
         ]
