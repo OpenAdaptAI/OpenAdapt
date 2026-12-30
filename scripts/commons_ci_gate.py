@@ -1935,6 +1935,7 @@ def main(argv: list[str] | None = None) -> int:
 
     commons_changed: list[str] = []
     raw_packs: list[Path] = []
+    contract_files: list[Path] = []
     declared_commons_pr = args.declare_commons_pr or (
         os.environ.get("COMMONS_PR_DECLARED", "").strip().lower()
         in {"1", "true", "yes"}
@@ -1947,9 +1948,36 @@ def main(argv: list[str] | None = None) -> int:
                 seen.add(rp)
                 targets.append(sub)
         raw_packs = changed_raw_packs(commons_changed)
+        contract_files = [
+            REPO_ROOT / rel
+            for rel in commons_changed
+            if rel.startswith("commons/contracts/") and rel.endswith(".json") and (REPO_ROOT / rel).is_file()
+        ]
 
     failures = 0
     raw_results: list[dict[str, Any]] = []
+    for cpath in contract_files:
+        name = cpath.relative_to(REPO_ROOT).as_posix()
+        try:
+            cdata = json.loads(cpath.read_text(encoding="utf-8"))
+            if cdata.get("schema_version") != "commons.operation_contract/1.0":
+                raise ValueError(f"Unsupported contract schema: {cdata.get('schema_version')!r}")
+            if cdata.get("operation") not in {
+                "create_record",
+                "update_field",
+                "approve_or_transition",
+                "export_file",
+                "send_or_submit",
+            }:
+                raise ValueError(f"Unsupported operation: {cdata.get('operation')!r}")
+            raw_results.append({"submission": name, "track": "operation-contract", "passed": True})
+            print(f"PASS [operation contract] {name}")
+        except Exception as exc:
+            failures += 1
+            raw_results.append(
+                {"submission": name, "track": "operation-contract", "passed": False, "error": str(exc)}
+            )
+            print(f"FAIL [operation contract] {name}: {exc}", file=sys.stderr)
     for pack in raw_packs:
         name = pack.relative_to(REPO_ROOT).as_posix()
         try:
@@ -1988,7 +2016,12 @@ def main(argv: list[str] | None = None) -> int:
         docs_only = bool(commons_changed) and (
             not others or is_commons_receipts_only(commons_changed)
         )
-        raw_only = bool(others) and all(rel.startswith(in_packs) for rel in others)
+        raw_only = bool(others) and all(
+            rel.startswith(in_packs)
+            or rel.startswith("commons/contracts/")
+            or rel.startswith("commons/harnesses/")
+            for rel in others
+        )
         if not raw_only and (
             (commons_changed and not docs_only) or declared_commons_pr
         ):
