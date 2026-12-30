@@ -734,3 +734,88 @@ def test_lanczos_resampled_form_open_crop_corroborates(zoom):
         lv, _centre(OPEN, zoom), reference_crop_png=_crop(base, OPEN)
     )
     assert got.corroborated and (got.patch_similarity or 0.0) > 0.85, (zoom, got)
+
+
+def test_muted_divider_x211_refuses_ocr_and_crop(tmp_path):
+    """Divider x=211 y=204..215 in muted blue (70,125,240) refuses both OCR and crop."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((176, 202, 288, 217), fill=(37, 99, 235))
+    d.line((211, 204, 211, 215), fill=(70, 125, 240), width=1)
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    d.text(
+        (260, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, res, b = _act(
+        tmp_path, (216, 210), checked=p, label="Edit", crop=_crop(p, (176, 192, 64, 36))
+    )
+    assert b.events == []
+    _refused(err, res, "label_mismatch")
+    g_c = verify_landing_zone(
+        p, (216, 210), reference_crop_png=_crop(p, (176, 192, 64, 36))
+    )
+    assert not g_c.corroborated and g_c.patch_similarity == 0.0
+
+
+def test_zoomed_stop_and_pause_icons_corroborate_at_90_and_110_percent():
+    """Positive controls: 14x14 Stop (90%, 110%) and 50x22 Pause (110%) corroborate."""
+    im_st = Image.new("RGB", (400, 320), (245, 245, 245))
+    dst = ImageDraw.Draw(im_st)
+    dst.rectangle((183, 210, 206, 233), fill=(37, 99, 235))
+    dst.rectangle((188, 215, 201, 228), fill=(255, 255, 255))
+    ref_st = _crop(_png(im_st), (163, 204, 64, 36))
+    for z, pt in ((0.9, (176, 200)), (1.1, (215, 244))):
+        lv = _png(
+            im_st.resize(
+                (int(round(400 * z)), int(round(320 * z))),
+                resample=Image.Resampling.LANCZOS,
+            )
+        )
+        g = verify_landing_zone(lv, pt, reference_crop_png=ref_st)
+        assert g.corroborated and (g.patch_similarity or 0.0) > 0.85, (z, g)
+
+    im_pa = Image.new("RGB", (400, 320), (245, 245, 245))
+    dpa = ImageDraw.Draw(im_pa)
+    dpa.rectangle((170, 211, 219, 232), fill=(37, 99, 235))
+    dpa.rectangle((187, 215, 192, 228), fill=(255, 255, 255))
+    dpa.rectangle((197, 215, 202, 228), fill=(255, 255, 255))
+    ref_pa = _crop(_png(im_pa), (163, 204, 64, 36))
+    lv_pa = _png(im_pa.resize((440, 352), resample=Image.Resampling.LANCZOS))
+    g_pa = verify_landing_zone(lv_pa, (215, 244), reference_crop_png=ref_pa)
+    assert g_pa.corroborated and (g_pa.patch_similarity or 0.0) > 0.85, g_pa
+
+
+@pytest.mark.parametrize(
+    ("label", "pt"),
+    [("Logs", (173, 212)), ("Layers", (166, 212)), ("Language", (149, 212))],
+)
+def test_leading_capital_l_in_20px_buttons_is_not_mistaken_for_divider(
+    tmp_path, label, pt
+):
+    """Positive controls: 20px Logs, Layers, Language click cleanly on left padding beside 'L'."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((140, 202, 250, 221), fill=(37, 99, 235))
+    d.text(
+        (195, 212),
+        label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(20),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, _res, b = _act(
+        tmp_path, pt, checked=p, label=label, crop=_crop(p, (140, 202, 111, 20))
+    )
+    assert err is None and b.events == [("click", *pt)]

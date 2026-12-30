@@ -521,7 +521,7 @@ def has_vertical_divider(
             col_px = pixels[surf_y0 + y_a : surf_y0 + y_b, cx_k].astype(np.float32)
             if (
                 float((np.abs(col_px - bg_color).max(axis=1) < step_thresh).mean())
-                >= 0.90
+                >= 0.95
             ):
                 count += 1
             else:
@@ -567,10 +567,6 @@ def has_vertical_divider(
             min(l_clean, r_clean) >= 3 and max(l_clean, r_clean) >= 6
         ):
             return True
-        # Divider sitting 1-2px next to a glyph (e.g. 't' at x=206 or x=208):
-        # require >=6 clean columns on its clear side AND strictly extending
-        # above or below the adjacent text (without starting below cap-height
-        # like a lowercase descender 'p').
         if max(l_clean, r_clean) >= 6 and ref_diff is not None:
             other = ref_diff.copy()
             b_lo = max(0, x0 + start - rx0)
@@ -580,9 +576,39 @@ def has_vertical_divider(
             other[:, other.all(axis=0)] = False
             other_ys = np.nonzero(other.any(axis=1))[0]
             if other_ys.size > 0:
+                bar_color = np.median(
+                    band[y_top:y_bot, start : end + 1].reshape(-1, 3), axis=0
+                )
+                # Use the highest-contrast 25% of foreground pixels in `other`
+                # so antialiased halo fringes around glyphs cannot pull
+                # `text_color` away from the true ink color (e.g. white).
+                other_px = ref_band[other].reshape(-1, 3)
+                other_dist = np.abs(other_px - bg_color).max(axis=1)
+                ink_cut = float(np.percentile(other_dist, 75))
+                text_color = np.median(other_px[other_dist >= ink_cut], axis=0)
+                bar_vs_text = float(np.abs(bar_color - text_color).max())
+                # A divider whose color differs clearly from the label's text
+                # color (e.g. muted blue rule beside white text) with >=2px
+                # clean margin on one side and >=6px on the other is never a
+                # glyph of that label.
+                if min(l_clean, r_clean) >= 2 and bar_vs_text >= 32.0:
+                    return True
                 text_y0 = int(other_ys.min())
                 text_y1 = int(other_ys.max()) + 1
-                if y_top <= text_y0 + 1 and (y_top < text_y0 or y_bot > text_y1):
+                # Bar adjacent to a glyph: accept when it extends below the
+                # text baseline while reaching cap-height (e.g. x=207 beside
+                # 't'), OR when it has >=1 clean flank on both sides and
+                # extends above cap-height (e.g. x=209), OR when its color
+                # differs from text and extends above/below. Never accepts
+                # capital 'L' in Logs/Layers/Language (r_clean==0, same color,
+                # same baseline).
+                if y_top <= text_y0 + 1 and (
+                    y_bot > text_y1
+                    or (
+                        y_top < text_y0
+                        and (min(l_clean, r_clean) >= 1 or bar_vs_text >= 32.0)
+                    )
+                ):
                     return True
     return False
 
@@ -837,7 +863,7 @@ def _patch_similarity(
             halo = 1
             base_thresh = 10.0
         elif empty_interior:
-            halo = 1 if scale <= 1.15 else 2
+            halo = 2
             base_thresh = 30.0
         else:
             halo = max(2, int(round(3.0 * scale)))
