@@ -10,8 +10,9 @@ a ``search_region`` restricts the search.
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 from pydantic import BaseModel
@@ -19,6 +20,9 @@ from pydantic import BaseModel
 from openadapt_flow.ir import Point, Region
 from openadapt_flow.vision import imgops
 from openadapt_flow.vision.imgops import cv2
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as PILImage
 
 
 class Match(BaseModel):
@@ -51,6 +55,18 @@ def _decode_gray(png: bytes) -> np.ndarray:
     if img is None:
         raise ValueError("could not decode PNG bytes")
     return img
+
+
+@functools.lru_cache(maxsize=64)
+def _decode_gray_cached(png: bytes, use_cv: bool) -> np.ndarray:
+    """Decode and cache immutable grayscale template bytes per backend mode."""
+    img = _decode_gray(png)
+    img.setflags(write=False)
+    return img
+
+
+def _decode_template_gray(png: bytes) -> np.ndarray:
+    return _decode_gray_cached(png, imgops.use_opencv())
 
 
 def _clamp_region(region: Region, width: int, height: int) -> Optional[Region]:
@@ -133,6 +149,9 @@ def _peaks_above(
 # caller's independent hash/semantic checks decide.
 STRUCTURAL_MIN_EDGE_PIXELS = 16
 DEFAULT_TEMPLATE_SCALES: tuple[float, ...] = (0.85, 1.0, 1.18)
+# Near-exact native-scale normalized correlation score at which checking
+# resized scales (0.85, 1.18) cannot meaningfully improve the match.
+_EXACT_SCALE_SHORT_CIRCUIT = 0.995
 
 
 def _find_template_arrays(
@@ -159,9 +178,13 @@ def _find_template_arrays(
     hh, hw = haystack.shape[:2]
     th0, tw0 = template.shape[:2]
 
+    ordered_scales = (
+        (1.0, *(s for s in scales if s != 1.0)) if 1.0 in scales else scales
+    )
+
     # score, x, y, w, h, result map of the winning scale
     best: tuple[float, int, int, int, int, np.ndarray] | None = None
-    for scale in scales:
+    for scale in ordered_scales:
         tw = max(1, int(round(tw0 * scale)))
         th = max(1, int(round(th0 * scale)))
         if tw > hw or th > hh:
@@ -174,6 +197,8 @@ def _find_template_arrays(
         _, max_val, _, max_loc = imgops.min_max_loc(result)
         if best is None or max_val > best[0]:
             best = (float(max_val), max_loc[0], max_loc[1], tw, th, result)
+        if scale == 1.0 and max_val >= _EXACT_SCALE_SHORT_CIRCUIT:
+            break
 
     if best is None or best[0] < threshold:
         return None
@@ -301,11 +326,54 @@ def find_template(
     """
     return _find_template_arrays(
         _decode_gray(screen_png),
-        _decode_gray(template_png),
+        _decode_template_gray(template_png),
         search_region=search_region,
         scales=scales,
         threshold=threshold,
         prefer_near=prefer_near,
+    )
+
+
+def find_template_image(
+    screen_image: PILImage,
+    template_png: bytes,
+    *,
+    search_region: Region | None = None,
+    scales: tuple[float, ...] = DEFAULT_TEMPLATE_SCALES,
+    threshold: float = 0.82,
+    prefer_near: Point | None = None,
+) -> Match | None:
+    """Locate a template directly in an in-memory PIL image without PNG round-trip."""
+    sw, sh = screen_image.size
+    off_x, off_y = 0, 0
+    cropped = screen_image
+    inner_region: Region | None = None
+    inner_prefer = prefer_near
+    if search_region is not None:
+        clamped = _clamp_region(search_region, sw, sh)
+        if clamped is None:
+            return None
+        off_x, off_y, rw, rh = clamped
+        if (off_x, off_y, rw, rh) != (0, 0, sw, sh):
+            cropped = screen_image.crop((off_x, off_y, off_x + rw, off_y + rh))
+        inner_region = (0, 0, rw, rh)
+        if prefer_near is not None:
+            inner_prefer = (prefer_near[0] - off_x, prefer_near[1] - off_y)
+    found = _find_template_arrays(
+        imgops.pil_to_gray(cropped),
+        _decode_template_gray(template_png),
+        search_region=inner_region,
+        scales=scales,
+        threshold=threshold,
+        prefer_near=inner_prefer,
+    )
+    if found is None or (off_x == 0 and off_y == 0):
+        return found
+    rx, ry, mw, mh = found.region
+    return Match(
+        point=(found.point[0] + off_x, found.point[1] + off_y),
+        region=(rx + off_x, ry + off_y, mw, mh),
+        confidence=found.confidence,
     )
 
 

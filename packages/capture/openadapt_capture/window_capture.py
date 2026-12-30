@@ -1538,7 +1538,9 @@ class _MacOSScreenCaptureKitStream:
                 if image is None:
                     return
                 if self._last_display_time is not None and display_time <= self._last_display_time:
-                    error = WindowCaptureError("non-increasing display time")
+                    self._error = WindowCaptureError("non-increasing display time")
+                    self._condition.notify_all()
+                    return
             self._sequence += 1
             self._last_status = status
             if display_time is not None:
@@ -1679,10 +1681,14 @@ class _MacOSScreenCaptureKitStream:
             raise WindowCaptureUnavailableError(
                 "ScreenCaptureKit requires its PyObjC framework bindings"
             ) from exc
-        usable_statuses = {
-            int(ScreenCaptureKit.SCFrameStatusComplete),
-            int(ScreenCaptureKit.SCFrameStatusIdle),
-        }
+        usable_statuses = (
+            {int(ScreenCaptureKit.SCFrameStatusComplete)}
+            if self._complete_only
+            else {
+                int(ScreenCaptureKit.SCFrameStatusComplete),
+                int(ScreenCaptureKit.SCFrameStatusIdle),
+            }
+        )
         deadline = deadline or (
             time.monotonic() + _MACOS_SCK_ATTEMPT_TIMEOUT_SECONDS
         )
@@ -1715,7 +1721,11 @@ class _MacOSScreenCaptureKitStream:
                 captured_error = self._error
                 if captured_error is None:
                     self._delivered_sequence = self._sequence
-                    image = self._last_complete_image.copy()
+                    if self._complete_only:
+                        image = self._last_complete_image
+                        self._last_complete_image = None
+                    else:
+                        image = self._last_complete_image.copy()
                     image.info["openadapt_capture_source"] = (
                         "macos-screencapturekit-stream"
                     )

@@ -18,12 +18,23 @@ def test_exact_screenshot(monkeypatch):
     monkeypatch.setattr(live, "capture_window", lambda w: Image.new("RGB", (20, 10)))
     with pytest.raises(ValueError):
         live.WindowFrames(replace(window, process_start_time=None), screenshot=True)
+    with pytest.raises(ValueError):
+        live.WindowFrames(replace(window, window_id=-1), screenshot=True)
+    with pytest.raises(ValueError):
+        live.WindowFrames(replace(window, window_id=True), screenshot=True)
+    with pytest.raises(ValueError):
+        live.WindowFrames(replace(window, bounds=(0, 0, 0, 10)), screenshot=True)
     source = live.WindowFrames(window, screenshot=True)
     assert source.read()[0] == 1
     current = replace(window, process_start_time=2)
     with pytest.raises(WindowCaptureError):
         source.read()
     source.close()
+    monkeypatch.setattr(
+        live, "resolve_window", lambda target: pytest.fail("must not resolve after close")
+    )
+    with pytest.raises(WindowCaptureError, match="closed"):
+        source.read()
 
 
 @pytest.mark.skipif(not os.getenv("OA_TEST_XVFB"), reason="requires private Xvfb")

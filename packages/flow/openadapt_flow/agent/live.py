@@ -35,6 +35,8 @@ class LiveTools:
         self._lock = threading.Lock()
 
     def dispatch(self, name: str) -> dict[str, Any]:
+        if name not in TOOLS:
+            raise BridgeError("unknown observation tool")
         result: dict[str, Any] = {"schema_version": _SCHEMA}
         if name == "stop_observation":
             self.stream.stop()
@@ -68,10 +70,21 @@ class LiveTools:
             }
         except TimeoutError:
             return {**result, "status": "timeout"}
+        except BridgeError:
+            raise
         except Exception:
             raise BridgeError("live observation unavailable") from None
         finally:
             self._lock.release()
+
+    @staticmethod
+    def _matches_ready_state(current: Observation, obs: Observation) -> bool:
+        return (
+            current.generation == obs.generation
+            and current.surface == obs.surface
+            and current.phase == "ready"
+            and current.revision == obs.revision
+        )
 
     def before_input(self, name: str, arguments: dict[str, Any]) -> None:
         if not self._lock.acquire(blocking=False):
@@ -83,9 +96,13 @@ class LiveTools:
                     obs
                     and obs.phase == "ready"
                     and obs.captured_at >= self._since
-                    and self.stream.wait(timeout=0.05) == obs
+                    and self._matches_ready_state(
+                        self.stream.wait(timeout=0.05), obs
+                    )
                     and self._preflight(obs, name, dict(arguments)) is True
-                    and self.stream.wait(timeout=0.05) == obs
+                    and self._matches_ready_state(
+                        self.stream.wait(timeout=0.05), obs
+                    )
                 ):
                     self._since = time.monotonic()
                     return

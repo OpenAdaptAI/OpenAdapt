@@ -73,10 +73,12 @@ class RemoteFrameContract(BaseModel):
 
     def comparison_image(self, image: PILImage) -> PILImage:
         """Apply the same exclusions to an in-memory RGB frame."""
+        self.require_geometry(image.size)
+        derived = image.copy() if image.mode == "RGB" else image.convert("RGB")
+        if not self.volatile_regions:
+            return derived
         from PIL import ImageDraw
 
-        self.require_geometry(image.size)
-        derived = image.copy()
         draw = ImageDraw.Draw(derived)
         for x, y, width, height in self.volatile_regions:
             draw.rectangle((x, y, x + width - 1, y + height - 1), fill=(0, 0, 0))

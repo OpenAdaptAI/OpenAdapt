@@ -35,11 +35,20 @@ class WindowFrames:
 
     def __init__(self, window: TargetWindow, *, screenshot: bool = False):
         if (
-            not window.window_id
+            isinstance(window.window_id, bool)
+            or window.window_id <= 0
+            or isinstance(window.pid, bool)
             or window.pid <= 0
-            or not window.process_start_time
+            or window.process_start_time is None
+            or isinstance(window.process_start_time, bool)
             or not math.isfinite(window.process_start_time)
             or window.process_start_time <= 0
+            or len(window.bounds) != 4
+            or not all(
+                not isinstance(v, bool) and math.isfinite(v) for v in window.bounds
+            )
+            or window.bounds[2] <= 0
+            or window.bounds[3] <= 0
         ):
             raise ValueError("exact process identity required")
         if not screenshot and sys.platform != "darwin":
@@ -60,6 +69,8 @@ class WindowFrames:
         return (w.window_id, w.pid, w.process_start_time, w.bounds)
 
     def _check(self) -> None:
+        if self._closed.is_set():
+            raise WindowCaptureError("closed")
         current = resolve_window(WindowTarget(window_id=self.window.window_id))
         if (
             self._closed.is_set()

@@ -3229,6 +3229,7 @@ def test_live_stream_does_not_refresh_idle_or_reorder(monkeypatch):
     )
     stream = window_capture_module._MacOSScreenCaptureKitStream(complete_only=True)
     stream._receive_sample(0, object(), 0)
+    first_image = stream._last_complete_image
     for status, stamp in [(1, 110), (0, 90)]:
         sys.modules["CoreMedia"].CMSampleBufferGetSampleAttachmentsArray = (
             lambda *_args: [{"status": status, "display_time": stamp}]
@@ -3237,5 +3238,7 @@ def test_live_stream_does_not_refresh_idle_or_reorder(monkeypatch):
         if status == 1:
             assert stream._sequence == 1 and stream._last_display_time == 100
     assert isinstance(stream._error, WindowCaptureError)
+    assert stream._last_display_time == 100
+    assert stream._last_complete_image is first_image
     stream.close()
     assert stream._last_complete_image is None

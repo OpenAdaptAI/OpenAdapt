@@ -20,6 +20,66 @@ T = TypeVar("T")
 Bounds = tuple[float, float, float, float]
 Phase = Literal["ready", "loading", "modal"]
 
+_GUARD_POLL_SLICE_S = 0.25
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _build_comparison_slices(
+    width: int,
+    height: int,
+    volatile_regions: tuple[tuple[int, int, int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    """Precompute coalesced non-volatile RGB byte ranges for a fixed geometry."""
+    stride = width * 3
+    if not volatile_regions:
+        return ((0, height * stride),)
+    by_row: dict[int, list[tuple[int, int]]] = {}
+    for x, y, rw, rh in volatile_regions:
+        x0, x1 = max(0, x), min(width, x + rw)
+        if x0 >= x1:
+            continue
+        for row in range(max(0, y), min(height, y + rh)):
+            by_row.setdefault(row, []).append((x0, x1))
+    slices: list[tuple[int, int]] = []
+    for row in range(height):
+        base = row * stride
+        spans = by_row.get(row)
+        if not spans:
+            if slices and slices[-1][1] == base:
+                slices[-1] = (slices[-1][0], base + stride)
+            else:
+                slices.append((base, base + stride))
+            continue
+        spans.sort()
+        cursor = 0
+        for x0, x1 in spans:
+            if x0 > cursor:
+                start, end = base + cursor * 3, base + x0 * 3
+                if slices and slices[-1][1] == start:
+                    slices[-1] = (slices[-1][0], end)
+                else:
+                    slices.append((start, end))
+            if x1 > cursor:
+                cursor = x1
+        if cursor < width:
+            start, end = base + cursor * 3, base + stride
+            if slices and slices[-1][1] == start:
+                slices[-1] = (slices[-1][0], end)
+            else:
+                slices.append((start, end))
+    return tuple(slices)
+
 
 class FrameSource(Protocol):
     """Single-owner source. read blocks until complete, fails on loss.
@@ -44,14 +104,37 @@ class Surface:
     viewport: tuple[int, int, int, int]
 
     def __post_init__(self) -> None:
+        if (
+            not isinstance(self.session, str)
+            or not self.session
+            or not isinstance(self.context_epoch, str)
+            or not self.context_epoch
+            or not isinstance(self.bounds, tuple)
+            or len(self.bounds) != 4
+            or not isinstance(self.viewport, tuple)
+            or len(self.viewport) != 4
+            or not _is_strict_int(self.window_id)
+            or not _is_strict_int(self.pid)
+            or not all(_is_strict_int(v) for v in self.viewport)
+            or not all(
+                _is_finite_number(v)
+                for v in (*self.bounds, self.scale, self.process_start)
+            )
+        ):
+            raise ValueError("invalid observation surface")
         x, y, w, h = self.viewport
         if (
-            not self.session
-            or not self.context_epoch
-            or not all(
-                map(math.isfinite, (*self.bounds, self.scale, self.process_start))
+            min(
+                self.window_id,
+                self.pid,
+                self.process_start,
+                self.scale,
+                self.bounds[2],
+                self.bounds[3],
+                w,
+                h,
             )
-            or min(self.window_id, self.pid, self.process_start, self.scale, w, h) <= 0
+            <= 0
             or min(x, y) < 0
             or x + w > self.size[0]
             or y + h > self.size[1]
@@ -79,17 +162,29 @@ class PinnedScreenshots:
         self._sequence = 0
 
     def read(self) -> tuple[int, float, Image]:
-        from PIL import Image
+        from PIL import Image as pil_image
 
         if self._closed.wait(0.1 if self._sequence else 0):
             raise Lost("closed")
         captured = time.monotonic()
         data = self._grab(self._surface)
-        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        buf = io.BytesIO(data)
+        try:
+            image = pil_image.open(buf, formats=["PNG"])
             if image.size != self._surface.size or self._closed.is_set():
+                image.close()
                 raise Lost("invalid screenshot")
+            rgb: Image
+            if image.mode == "RGB":
+                image.load()
+                rgb = image
+            else:
+                rgb = image.convert("RGB")
+                image.close()
             self._sequence += 1
-            return self._sequence, captured, image.convert("RGB")
+            return self._sequence, captured, rgb
+        finally:
+            buf.close()
 
     def close(self) -> None:
         self._closed.set()
@@ -106,6 +201,15 @@ class Observation:
     revision: int
     phase: Phase
     complete: Literal[True] = True
+
+
+@dataclass(frozen=True)
+class _Frame:
+    sequence: int
+    captured_at: float
+    expires_at: float
+    revision: int
+    phase: Phase
 
 
 class Lost(RuntimeError):
@@ -132,7 +236,7 @@ class LiveObservation:
             surface.bounds,
         ):
             raise ValueError("source does not match authorization")
-        if not 0 < max_age <= 2:
+        if not _is_finite_number(max_age) or not 0 < max_age <= 2:
             raise ValueError("invalid freshness bound")
         if contract:
             contract.require_geometry(surface.size)
@@ -141,12 +245,20 @@ class LiveObservation:
         self._guard = guard
         self._classify = classify
         self._contract = contract
+        self._comparison_slices: tuple[tuple[int, int], ...] | None = (
+            _build_comparison_slices(*surface.size, contract.volatile_regions)
+            if contract and contract.volatile_regions
+            else None
+        )
         self._age = max_age
         self._condition = threading.Condition()
+        self._frame: _Frame | None = None
         self._latest: Observation | None = None
         self._pixels: Image | None = None
         self._pending = False
         self._changed = 0.0
+        self._started = 0.0
+        self._started_flag = False
         self._failure = ""
         self._released = False
         self._generation = uuid.uuid4().hex
@@ -154,9 +266,13 @@ class LiveObservation:
 
     def start(self) -> LiveObservation:
         self._check()
-        if self._worker.ident is not None:
-            raise Lost("session already started")
-        self._started = time.monotonic()
+        with self._condition:
+            if self._failure:
+                raise Lost(self._failure)
+            if self._started_flag:
+                raise Lost("session already started")
+            self._started_flag = True
+            self._started = time.monotonic()
         self._worker.start()
         return self
 
@@ -171,8 +287,18 @@ class LiveObservation:
         self._invalidate("target lost")
         raise Lost("target lost")
 
+    def _comparison_digest(self, raw: bytes) -> bytes:
+        slices = self._comparison_slices
+        if slices is None:
+            return hashlib.blake2b(raw, digest_size=32).digest()
+        view = memoryview(raw)
+        digest = hashlib.blake2b(digest_size=32)
+        for start, end in slices:
+            digest.update(view[start:end])
+        return digest.digest()
+
     def _run(self) -> None:
-        key = None
+        key: tuple[bytes | None, Phase] | None = None
         revision = 0
         sequence, stamp = 0, self._started
         try:
@@ -182,53 +308,70 @@ class LiveObservation:
                 with self._condition:
                     self._pending = True
                 self._check()
+                now = time.monotonic()
                 if (
                     type(seq) is not int
                     or seq <= sequence
-                    or not stamp < captured <= time.monotonic()
+                    or not _is_finite_number(captured)
+                    or not (
+                        (stamp <= captured if sequence == 0 else stamp < captured)
+                        and captured <= now
+                    )
                     or image.size != self.surface.size
                     or image.info.get("openadapt_frame_status", "complete")
                     != "complete"
                 ):
                     raise Lost("invalid frame")
                 sequence, stamp = seq, captured
-                pixels = image.convert("RGB")
-                digest = hashlib.sha256(pixels.tobytes()).hexdigest()
+                pixels = image if image.mode == "RGB" else image.convert("RGB")
                 phase = self._classify(pixels.copy())
                 if phase not in ("ready", "loading", "modal"):
                     raise Lost("unknown phase")
-                comparison = digest
-                if self._contract:
-                    comparison = hashlib.sha256(
-                        self._contract.comparison_image(pixels).tobytes()
-                    ).hexdigest()
+                raw = pixels.tobytes()
+                if phase == "modal":
+                    modal_digest = hashlib.sha256(raw).hexdigest()
+                    comparison: bytes | None = None
+                else:
+                    modal_digest = ""
+                    comparison = self._comparison_digest(raw)
+                del raw
                 self._check()
                 with self._condition:
                     if self._failure:
                         return
-                    if time.monotonic() >= captured + self._age:
+                    commit_now = time.monotonic()
+                    if commit_now >= captured + self._age:
                         raise Lost("stale frame")
-                    if key != (comparison, phase):
+                    if phase == "modal" or key != (comparison, phase):
                         revision += 1
-                        self._changed = time.monotonic()
-                        key = comparison, phase
+                        self._changed = commit_now
+                        key = (comparison, phase)
                     self._pending = False
-                    self._latest = Observation(
-                        self.surface,
-                        self._generation,
-                        seq,
-                        captured,
-                        captured + self._age,
-                        digest,
-                        revision,
-                        phase,
+                    self._frame = _Frame(
+                        seq, captured, captured + self._age, revision, phase
                     )
-                    self._pixels = None if phase == "modal" else pixels
+                    if phase == "modal":
+                        self._latest = Observation(
+                            self.surface,
+                            self._generation,
+                            seq,
+                            captured,
+                            captured + self._age,
+                            modal_digest,
+                            revision,
+                            phase,
+                        )
+                        self._pixels = None
+                    else:
+                        self._latest = None
+                        self._pixels = pixels
                     self._condition.notify_all()
                     if phase == "modal":
                         # Latch the interstitial until stop, even if it disappears.
                         return
                 del pixels, image
+        except Lost as exc:
+            self._invalidate(str(exc) or "capture lost")
         except Exception:
             self._invalidate("capture lost")
         finally:
@@ -249,11 +392,28 @@ class LiveObservation:
             if self._failure:
                 return
             self._failure = reason
-            self._latest = self._pixels = None
+            self._frame = self._latest = self._pixels = None
             self._condition.notify_all()
         self._release()
 
     pause = stop
+
+    def _same_state(self, frame: _Frame | None, obs: Observation) -> bool:
+        return (
+            frame is not None
+            and obs.generation == self._generation
+            and obs.surface == self.surface
+            and frame.revision == obs.revision
+            and frame.phase == obs.phase
+            and frame.sequence >= obs.sequence
+        )
+
+    def _wait_pending_locked(self, deadline: float) -> None:
+        while self._pending and not self._failure:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._condition.wait(remaining)
 
     def wait(
         self,
@@ -267,9 +427,11 @@ class LiveObservation:
         A modal interrupts even a stable wait. Silence never extends freshness.
         """
         if (
-            not 0 < timeout <= 10
+            not _is_finite_number(timeout)
+            or not _is_finite_number(quiet)
+            or not _is_finite_number(since)
+            or not 0 < timeout <= 10
             or not 0 <= quiet < self._age
-            or not math.isfinite(since)
         ):
             raise ValueError("invalid wait")
         if after and after.generation != self._generation:
@@ -277,30 +439,69 @@ class LiveObservation:
         deadline = time.monotonic() + timeout
         while True:
             self._check()
+            pixels_to_hash: Image | None = None
+            frame_to_hash: _Frame | None = None
             with self._condition:
                 if self._failure:
                     raise Lost(self._failure)
+                if not self._started_flag:
+                    raise Lost("session not started")
                 now = time.monotonic()
                 if now >= deadline:
                     raise TimeoutError
                 wake = deadline
-                obs = self._latest
-                if not self._pending and obs and now < obs.expires_at:
-                    if obs.phase == "modal":
-                        return obs
-                    if obs.captured_at >= since and (
-                        after is None or obs.revision > after.revision
+                frame = self._frame
+                if not self._pending and frame is not None:
+                    if frame.phase == "modal":
+                        assert self._latest is not None
+                        return self._latest
+                    if (
+                        now < frame.expires_at
+                        and frame.captured_at >= since
+                        and (after is None or frame.revision > after.revision)
                     ):
                         ready_at = max(self._changed, since) + quiet
-                        if not quiet or (obs.phase == "ready" and now >= ready_at):
-                            return obs
-                        if obs.phase == "ready":
+                        if not quiet or (frame.phase == "ready" and now >= ready_at):
+                            if self._latest is not None:
+                                return self._latest
+                            assert self._pixels is not None
+                            pixels_to_hash = self._pixels
+                            frame_to_hash = frame
+                        elif frame.phase == "ready":
                             wake = min(wake, ready_at)
-                self._condition.wait(wake - now)
+                if pixels_to_hash is None:
+                    sleep_s = min(wake - now, _GUARD_POLL_SLICE_S)
+                    if sleep_s > 0:
+                        self._condition.wait(sleep_s)
+                    continue
+            assert frame_to_hash is not None
+            digest = hashlib.sha256(pixels_to_hash.tobytes()).hexdigest()
+            del pixels_to_hash
+            self._check()
+            with self._condition:
+                if self._failure:
+                    raise Lost(self._failure)
+                if (
+                    not self._pending
+                    and self._frame == frame_to_hash
+                    and time.monotonic() < frame_to_hash.expires_at
+                ):
+                    if self._latest is None:
+                        self._latest = Observation(
+                            self.surface,
+                            self._generation,
+                            frame_to_hash.sequence,
+                            frame_to_hash.captured_at,
+                            frame_to_hash.expires_at,
+                            digest,
+                            frame_to_hash.revision,
+                            frame_to_hash.phase,
+                        )
+                    return self._latest
 
     def changes(self, after: Observation, *, timeout: float) -> Iterator[Observation]:
         """Subscribe with a private cursor and one overall time budget."""
-        if not 0 < timeout <= 10:
+        if not _is_finite_number(timeout) or not 0 < timeout <= 10:
             raise ValueError("invalid subscription")
         deadline = time.monotonic() + timeout
         while (remaining := deadline - time.monotonic()) > 0:
@@ -316,9 +517,13 @@ class LiveObservation:
         """Run trusted local analysis on a copy, discard superseded proposals."""
         self._check()
         with self._condition:
+            if not self._started_flag:
+                raise Lost("session not started")
+            self._wait_pending_locked(obs.expires_at)
             if (
-                self._pending
-                or self._latest != obs
+                self._failure
+                or self._pending
+                or not self._same_state(self._frame, obs)
                 or self._pixels is None
                 or time.monotonic() >= obs.expires_at
             ):
@@ -327,9 +532,11 @@ class LiveObservation:
         result = local(image)
         self._check()
         with self._condition:
+            self._wait_pending_locked(obs.expires_at)
             if (
-                self._pending
-                or self._latest != obs
+                self._failure
+                or self._pending
+                or not self._same_state(self._frame, obs)
                 or time.monotonic() >= obs.expires_at
             ):
                 raise Lost("expired observation")
@@ -339,13 +546,11 @@ class LiveObservation:
         self, obs: Observation, template: bytes
     ) -> tuple[int, int, int, int] | None:
         """Advisory Flow anchor match in window pixels, never an input lease."""
-        from openadapt_flow.vision.match import find_template
+        from openadapt_flow.vision.match import find_template_image
 
         def match(image: Image) -> tuple[int, int, int, int] | None:
-            buf = io.BytesIO()
-            image.save(buf, format="PNG")
-            found = find_template(
-                buf.getvalue(), template, search_region=self.surface.viewport
+            found = find_template_image(
+                image, template, search_region=self.surface.viewport
             )
             return found.region if found else None
 

@@ -281,3 +281,134 @@ def test_enabled_observation_does_not_replace_page_settle(pair):
             return out.getvalue()
 
     assert wait_settled_result(Page(), interval_s=0.01).mode == "page"
+
+
+def test_latched_modal_stays_latched_after_expiry(pair, monkeypatch):
+    source, session = pair
+    source.send("red")
+    modal = session.wait(quiet=0.1)
+    assert modal.phase == "modal"
+    assert source.closed.wait(1)
+    with monkeypatch.context() as temp:
+        temp.setattr(time, "monotonic", lambda: modal.expires_at + 1.0)
+        again = session.wait(timeout=0.05)
+        assert again == modal and again.phase == "modal"
+    session.stop()
+    with pytest.raises(Lost):
+        session.wait(timeout=0.05)
+
+
+def test_inspect_and_before_input_allow_unchanged_and_volatile_frames(pair):
+    source, session = pair
+    source.send("white")
+    obs = session.wait()
+
+    def during_inspect(image):
+        # Simulate a volatile-only refresh arriving while local analysis runs.
+        noise = Image.new("RGB", TARGET.size, "white")
+        noise.putpixel((63, 1), (12, 34, 56))
+        source.send(image=noise)
+        time.sleep(0.02)
+        return image.getpixel((0, 0))
+
+    assert session.inspect(obs, during_inspect) == (255, 255, 255)
+
+    def during_inspect_real_change(image):
+        source.send("green")
+        time.sleep(0.02)
+        return True
+
+    with pytest.raises(Lost):
+        session.inspect(obs, during_inspect_real_change)
+
+    # Now verify LiveTools.before_input survives a volatile-only poll tick.
+    latest = session.wait()
+    clicks = []
+
+    class Local:
+        def click(self, **kw):
+            clicks.append(kw)
+            return {"status": "ok"}
+
+    def preflight(o, name, args):
+        noise = Image.new("RGB", TARGET.size, "green")
+        noise.putpixel((63, 2), (99, 0, 0))
+        source.send(image=noise)
+        time.sleep(0.02)
+        return o.revision == latest.revision
+
+    bridge = AuthoringBridge(Local(), live=LiveTools(session, preflight=preflight))
+    bridge.dispatch("observe_current")
+    # Volatile-only frame between observe_current and click must not reject click.
+    noise = Image.new("RGB", TARGET.size, "green")
+    noise.putpixel((63, 3), (77, 0, 0))
+    source.send(image=noise)
+    time.sleep(0.02)
+    bridge.dispatch("click", {"x": 5, "y": 6})
+    assert clicks == [{"x": 5, "y": 6}]
+
+    # A meaningful change between observe_current and click must still be refused.
+    source.send("green")
+    bridge.dispatch("observe_current")
+    source.send("white")
+    time.sleep(0.02)
+    with pytest.raises(BridgeError):
+        bridge.dispatch("click", {"x": 5, "y": 6})
+
+
+def test_live_tools_dispatch_errors_and_unstarted_session():
+    source = Source()
+    session = LiveObservation(
+        TARGET,
+        source,
+        guard=lambda: source.surface,
+        classify=lambda _: "ready",
+    )
+    with pytest.raises(Lost, match="not started"):
+        session.wait(timeout=0.05)
+
+    session.start()
+    try:
+        tools = LiveTools(session, preflight=lambda *_: False)
+        with pytest.raises(BridgeError, match="observe_current required"):
+            tools.dispatch("wait_for_change")
+        with pytest.raises(BridgeError, match="unknown observation tool"):
+            tools.dispatch("not_a_tool")
+    finally:
+        session.stop()
+
+
+def test_surface_rejects_booleans_and_bad_bounds():
+    with pytest.raises(ValueError):
+        Surface(True, 19, 100, "s", "e", (0, 0, 32, 16), 1, (0, 0, 32, 16))
+    with pytest.raises(ValueError):
+        Surface(7, 19, 100, "s", "e", (0, 0, 0, 16), 1, (0, 0, 1, 1))
+
+
+def test_find_template_image_matches_find_template_and_contract_modes():
+    from openadapt_flow.vision.match import find_template, find_template_image
+
+    image = Image.new("RGB", (120, 80), "white")
+    ImageDraw.Draw(image).polygon([(51, 20), (54, 31), (62, 26)], fill="black")
+    tpl_buf = io.BytesIO()
+    image.crop((50, 19, 64, 33)).save(tpl_buf, format="PNG")
+    scr_buf = io.BytesIO()
+    image.save(scr_buf, format="PNG")
+
+    region = (40, 10, 40, 40)
+    m_png = find_template(
+        scr_buf.getvalue(), tpl_buf.getvalue(), search_region=region, prefer_near=(50, 19)
+    )
+    m_img = find_template_image(
+        image, tpl_buf.getvalue(), search_region=region, prefer_near=(50, 19)
+    )
+    assert m_png is not None and m_img is not None
+    assert m_img.region == m_png.region == (50, 19, 14, 14)
+    assert m_img.point == m_png.point
+
+    contract = RemoteFrameContract(
+        frame_width=120, frame_height=80, volatile_regions=((0, 0, 10, 10),)
+    )
+    assert contract.comparison_image(image.convert("L")).mode == "RGB"
+    assert contract.comparison_image(image.convert("RGBA")).mode == "RGB"
+
