@@ -405,16 +405,16 @@ def _crosses_boundary(
     return False
 
 
-def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Separable 2D box binary dilation of a boolean mask by ``radius`` pixels."""
-    horiz = mask.copy()
+def _dilate_gray(img: np.ndarray, radius: int) -> np.ndarray:
+    """Separable 2D box grayscale max-dilation of a 2D float array by ``radius`` pixels."""
+    horiz = img.copy()
     for dx in range(1, radius + 1):
-        horiz[:, dx:] |= mask[:, :-dx]
-        horiz[:, :-dx] |= mask[:, dx:]
+        np.maximum(horiz[:, dx:], img[:, :-dx], out=horiz[:, dx:])
+        np.maximum(horiz[:, :-dx], img[:, dx:], out=horiz[:, :-dx])
     out = horiz.copy()
     for dy in range(1, radius + 1):
-        out[dy:, :] |= horiz[:-dy, :]
-        out[:-dy, :] |= horiz[dy:, :]
+        np.maximum(out[dy:, :], horiz[:-dy, :], out=out[dy:, :])
+        np.maximum(out[:-dy, :], horiz[dy:, :], out=out[:-dy, :])
     return out
 
 
@@ -459,6 +459,7 @@ def _patch_similarity(
     height, width = int(frame.shape[0]), int(frame.shape[1])
     px, py = point
     best = 0.0
+    blocked_cross_boundary = 0.0
     for scale in sorted(scales, key=lambda s: abs(s - 1.0)):
         w = int(round(reference.shape[1] * scale))
         h = int(round(reference.shape[0] * scale))
@@ -486,16 +487,15 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Local-gradient flat-interior mask: every pixel at least `halo` px away
-        # from any edge in `template` is a genuinely uniform interior regardless
-        # of button-to-background area ratio, and scales its halo at zoom > 1x
-        # so resampled stroke edges never trigger false mismatches.
-        halo = 2 if scale <= 1.05 else max(3, int(round(3.0 * scale)))
-        ref_flat = ~_dilate_mask(_local_gradient(template) >= _EDGE_STEP, halo)
-        has_flat = int(ref_flat.sum()) >= 16
+        # Scale-aware local-gradient envelope: comparing candidate gradients
+        # directly against the dilated reference gradient ensures identical
+        # images at any border contrast always have zero excess gradient, while
+        # newly drawn icons/text inside an empty button produce strong excess
+        # edges even near corners (halo=1 at 1.0x) and 150% zoom stays intact.
+        halo = 1 if scale <= 1.05 else max(3, int(round(3.0 * scale)))
+        ref_grad_env = _dilate_gray(_local_gradient(template), halo)
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
-            blocked_cross_boundary = 0.0
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
                 oy, ox = divmod(int(flat), int(scores.shape[1]))
                 raw_score = float(signed[oy, ox])
@@ -519,16 +519,21 @@ def _patch_similarity(
                     else:
                         shown = want[cy : cy + ch, cx : cx + cw]
                         score = min(score, sign * _ncc(shown, got))
-                if score > best and has_flat:
-                    extra_edges = _local_gradient(cand_gray)[ref_flat]
-                    if int((extra_edges >= 2.0 * _DETAIL_STD).sum()) >= 6:
-                        score = 0.0  # new text/icon appeared inside uniform reference
+                if score > best:
+                    flat_mask = ref_grad_env < _EDGE_STEP
+                    excess = _local_gradient(cand_gray) - ref_grad_env
+                    if int(((excess >= 2.5 * _DETAIL_STD) & flat_mask).sum()) >= 4:
+                        score = (
+                            0.0  # new text/icon appeared where reference was uniform
+                        )
                 if blocked_cross_boundary > score + 0.05:
                     continue
                 if sign == 1 or score >= _MIN_INVERTED:
                     best = max(best, score)
-        if best >= _CLEAR_MATCH:
+        if best >= _CLEAR_MATCH and blocked_cross_boundary <= best + 0.05:
             break
+    if blocked_cross_boundary > best + 0.05:
+        return 0.0
     return best
 
 

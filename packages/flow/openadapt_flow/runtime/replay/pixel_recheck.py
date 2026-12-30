@@ -110,20 +110,49 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
         if apart_x > 0.6 * height:
             return False
         left_box, right_box = (a, b) if a[0] <= b[0] else (b, a)
-        gx0 = max(0, left_box[0] + left_box[2] - 1)
-        gx1 = min(int(pixels.shape[1]), right_box[0] + 1)
+        # Strictly between the two OCR boxes (excluding glyph edge columns so a
+        # vertical stroke like 'l' in "Cancel all" never looks like a seam).
+        gx0 = max(0, left_box[0] + left_box[2])
+        gx1 = min(int(pixels.shape[1]), right_box[0])
         gy0 = max(0, min(left_box[1], right_box[1]))
         gy1 = min(
             int(pixels.shape[0]),
             max(left_box[1] + left_box[3], right_box[1] + right_box[3]),
         )
-        if gx1 - gx0 >= 2 and gy1 - gy0 >= 4:
-            gband = pixels[gy0:gy1, gx0:gx1].astype(np.float32)
+        inset = max(0, (gy1 - gy0) // 4)
+        mid_y0, mid_y1 = gy0 + inset, gy1 - inset
+        if mid_y1 - mid_y0 < 4:
+            mid_y0, mid_y1 = gy0, gy1
+        if gx1 - gx0 >= 2 and mid_y1 - mid_y0 >= 4:
+            gband = pixels[mid_y0:mid_y1, gx0:gx1].astype(np.float32)
             gstep = np.abs(np.diff(gband, axis=1))
             if gstep.ndim == 3:
                 gstep = gstep.max(axis=2)
-            if bool(((gstep >= _RULE_STEP).mean(axis=0) >= 0.90).any()):
+            if bool(((gstep >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
                 return False
+        # Also detect touching differently-colored controls even with 0px gap:
+        # two boxes on the same control share background pixels, whereas
+        # differently-colored controls have disjoint background colors.
+        if gx1 - gx0 < 2:
+            lb_patch = pixels[
+                mid_y0:mid_y1,
+                max(0, left_box[0]) : min(
+                    int(pixels.shape[1]), left_box[0] + left_box[2]
+                ),
+            ].astype(np.float32)
+            rb_patch = pixels[
+                mid_y0:mid_y1,
+                max(0, right_box[0]) : min(
+                    int(pixels.shape[1]), right_box[0] + right_box[2]
+                ),
+            ].astype(np.float32)
+            if lb_patch.size > 0 and rb_patch.size > 0:
+                lb_bg = np.median(lb_patch.reshape(-1, lb_patch.shape[-1]), axis=0)
+                rb_share = float(
+                    (np.abs(rb_patch - lb_bg).max(axis=-1) < 2.0 * _RULE_STEP).mean()
+                )
+                if rb_share < 0.15:
+                    return False
         return True
     if apart_x > 0 or apart_y > height:
         return False
@@ -191,20 +220,43 @@ def _point_in_same_control(
                     return False
     if px != cx:
         # When the click lies outside the OCR box horizontally, check the
-        # text-free gap between the box edge and the click without requiring
-        # external vertical margins (compact buttons fill their full height).
+        # text-free gap strictly outside the box over the central vertical band
+        # (clearing rounded button corners while excluding glyph edges).
         if px >= bx + bw or px < bx:
-            gap_x0 = max(0, bx + bw - 1 if px >= bx + bw else px)
-            gap_x1 = min(pw, px + 1 if px >= bx + bw else bx + 1)
+            gap_x0 = max(0, bx + bw if px >= bx + bw else px)
+            gap_x1 = min(pw, px + 1 if px >= bx + bw else bx)
             gap_top = max(0, min(by, py))
             gap_bot = min(ph, max(by + bh, py + 1))
-            if gap_x1 - gap_x0 >= 2 and gap_bot - gap_top >= 4:
-                gap_band = pixels[gap_top:gap_bot, gap_x0:gap_x1].astype(np.float32)
+            inset = max(0, (gap_bot - gap_top) // 4)
+            mid_top, mid_bot = gap_top + inset, gap_bot - inset
+            if mid_bot - mid_top < 4:
+                mid_top, mid_bot = gap_top, gap_bot
+            if gap_x1 - gap_x0 >= 2 and mid_bot - mid_top >= 4:
+                gap_band = pixels[mid_top:mid_bot, gap_x0:gap_x1].astype(np.float32)
                 gap_step = np.abs(np.diff(gap_band, axis=1))
                 if gap_step.ndim == 3:
                     gap_step = gap_step.max(axis=2)
-                if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.90).any()):
+                if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
                     return False
+            # Also reject if the click column sits on a uniform background color
+            # that does not appear in the OCR box (catches 0px-gap touching
+            # differently-colored controls even on narrow single-glyph boxes).
+            if 0 <= px < pw and mid_bot - mid_top >= 4:
+                box_patch = pixels[
+                    mid_top:mid_bot, max(0, bx) : min(pw, bx + bw)
+                ].astype(np.float32)
+                col_patch = pixels[mid_top:mid_bot, px].astype(np.float32)
+                if box_patch.size > 0 and col_patch.size > 0:
+                    if float(col_patch.std(axis=0).max()) < _RULE_STEP:
+                        col_bg = np.median(col_patch, axis=0)
+                        share = float(
+                            (
+                                np.abs(box_patch - col_bg).max(axis=-1)
+                                < 2.0 * _RULE_STEP
+                            ).mean()
+                        )
+                        if share < 0.15:
+                            return False
         x0 = max(0, min(cx, px))
         x1 = min(pw, max(cx, px) + 1)
         if x1 - x0 >= 2:

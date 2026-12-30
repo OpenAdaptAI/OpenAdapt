@@ -319,3 +319,154 @@ def test_intact_60x32_ship_crop_matches_at_150_percent_zoom():
     zx, zy = int(round(x * 1.5)), int(round(y * 1.5))  # (2280, 333)
     got = verify_landing_zone(zoomed, (zx, zy), reference_crop_png=crop)
     assert got.corroborated and got.patch_similarity > 0.75
+
+
+def test_cross_boundary_rejection_persists_across_scales(tmp_path):
+    """A stronger cross-boundary match at 100% must prevent a 125% fallback click in Delete."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.text((70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28))
+    # 36x32 blue '+' button [164..199] beside red 'Delete' button [200..290].
+    draw.rectangle((164, 194, 199, 225), fill=(37, 99, 235))
+    draw.text(
+        (182, 210),
+        "+",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    draw.rectangle((200, 194, 290, 225), fill=(220, 38, 38))
+    draw.text(
+        (245, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    png = _png(img)
+    ref_box = (197 - 28, 210 - 12, 56, 24)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "plus.png").write_bytes(_crop(png, ref_box))
+    step = Step(
+        id="s",
+        intent="add item",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/plus.png", region=ref_box, click_point=(197, 210)
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([png]), {"s": (202, 210)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_empty_50x22_button_refuses_newly_drawn_5x5_corner_x(tmp_path):
+    """Empty 50x22 blue button in 64x36 crop must refuse a 5x5 1px white x at (-22, -8)."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).text(
+        (70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28)
+    )
+    ImageDraw.Draw(ref_img).rectangle(
+        (cx - 25, cy - 11, cx + 24, cy + 10), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ld = ImageDraw.Draw(live_img)
+    ix, iy = cx - 22, cy - 8
+    ld.line((ix - 2, iy - 2, ix + 2, iy + 2), fill=(255, 255, 255), width=1)
+    ld.line((ix - 2, iy + 2, ix + 2, iy - 2), fill=(255, 255, 255), width=1)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty50.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty50.png", region=(x, y, w, h), click_point=(cx, cy)
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_rounded_compact_horizontal_buttons_refuse_click_in_delete(tmp_path):
+    """4px rounded compact horizontal Edit/Delete buttons must still refuse clicking Delete at (212, 210)."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    draw.rounded_rectangle((181, 202, 208, 217), radius=4, fill=(37, 99, 235))
+    draw.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.rounded_rectangle((209, 202, 288, 217), radius=4, fill=(220, 38, 38))
+    draw.text((248, 210), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (181, 202, 28, 16))
+    error, result, backend = _act(
+        tmp_path, (212, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+
+
+def test_tight_glyph_edges_do_not_truncate_cancel_all():
+    """Tight OCR boxes on 'Cancel all' inside one blue button must stay joined."""
+    import numpy as np
+
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    img = Image.new("RGB", (320, 120), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((40, 40, 260, 76), fill=(37, 99, 235))
+    font = ImageFont.load_default(14)
+    draw.text((60, 58), "Cancel all", fill=(255, 255, 255), font=font, anchor="lm")
+    arr = np.array(img)[:, :, ::-1]  # BGR
+    # Find tight bounding columns of "Cancel" and "all" inside the button.
+    inside = arr[40:76, 40:260]
+    mask = (inside[:, :, 0] > 200) & (inside[:, :, 1] > 200) & (inside[:, :, 2] > 200)
+    cols = np.where(mask.any(axis=0))[0] + 40
+    rows = np.where(mask.any(axis=1))[0] + 40
+    # Split at the widest word space between "Cancel" and "all".
+    diffs = np.diff(cols)
+    split = int(np.argmax(diffs))
+    assert diffs[split] > 2
+    box_left = (
+        int(cols[0]),
+        int(rows[0]),
+        int(cols[split] - cols[0] + 1),
+        int(rows[-1] - rows[0] + 1),
+    )
+    box_right = (
+        int(cols[split + 1]),
+        int(rows[0]),
+        int(cols[-1] - cols[split + 1] + 1),
+        int(rows[-1] - rows[0] + 1),
+    )
+    assert _same_label(box_left, box_right, arr) is True
+
+
+def test_identical_low_contrast_1px_border_still_matches():
+    """Identical button with a low-contrast 1px border (step=14) must score 1.000."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle(
+        (120, 200, 270, 244), fill=(37, 99, 235), outline=(23, 85, 221), width=1
+    )
+    draw.text(
+        (195, 222),
+        "Open chart",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    png = _png(img)
+    crop = _crop(png, (115, 195, 160, 54))
+    got = verify_landing_zone(png, (195, 222), reference_crop_png=crop)
+    assert got.corroborated and got.patch_similarity > 0.99
