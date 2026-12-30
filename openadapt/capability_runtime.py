@@ -80,6 +80,13 @@ from openadapt.desktop_native_adapter import (
     ActionRiskClass,
     ActionRiskClassifier,
 )
+from openadapt.dispatch_journal import (
+    DispatchJournal,
+    DuplicateOperationError,
+    EntityHoldActiveError,
+    JournalPhase,
+    generate_boot_id,
+)
 from openadapt.wrap_sdk import (
     WrapBlockedError,
     WrapLedger,
@@ -384,6 +391,9 @@ class CapabilityRuntime:
         signing_key: Ed25519PrivateKey | None = None,
         router: ActuatorRouter | None = None,
         abort_event: threading.Event | None = None,
+        dispatch_journal: DispatchJournal | None = None,
+        owner_boot_id: str | None = None,
+        lease_epoch: int = 1,
     ) -> None:
         self._tmp_dir = tempfile.TemporaryDirectory() if ledger_path is None else None
         if ledger_path is None:
@@ -397,6 +407,16 @@ class CapabilityRuntime:
         self.ledger = WrapLedger(resolved_ledger)
         self._lock_db_path = ledger_dir / "capability_locks.sqlite3"
         self._init_reconciliation_lock_db()
+        self._owns_dispatch_journal = dispatch_journal is None
+        self.dispatch_journal = (
+            dispatch_journal
+            if dispatch_journal is not None
+            else DispatchJournal(
+                ledger_dir / f"{resolved_ledger.stem}.dispatch_journal.sqlite3"
+            )
+        )
+        self._owner_boot_id = owner_boot_id or generate_boot_id()
+        self._lease_epoch = lease_epoch
         self.signing_key = signing_key or Ed25519PrivateKey.generate()
         self.router = router or ActuatorRouter()
         self.abort_event = abort_event or threading.Event()
@@ -412,28 +432,15 @@ class CapabilityRuntime:
             return lk
 
     def close(self) -> None:
-        """Clean up temporary storage when initialized with ``ledger_path=None``."""
+        """Close owned journal storage and clean up temporary directory if any."""
+        if self._owns_dispatch_journal:
+            self.dispatch_journal.close()
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()
             self._tmp_dir = None
 
     def _init_reconciliation_lock_db(self) -> None:
         with sqlite3.connect(self._lock_db_path) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS capability_entity_holds (
-                    tenant_id TEXT NOT NULL,
-                    entity_id TEXT NOT NULL,
-                    operation_id TEXT NOT NULL,
-                    intent_sha256 TEXT NOT NULL,
-                    contract_id TEXT NOT NULL,
-                    reserved_at TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'in_flight',
-                    reason TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY (tenant_id, entity_id)
-                )
-                """
-            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS capability_reconciliation_locks (
@@ -516,66 +523,77 @@ class CapabilityRuntime:
         contract_id: str = "",
         reason: str = "pre_dispatch_write_hold",
     ) -> None:
-        """Persist a durable pre-dispatch entity hold independent of actuator_id."""
-        with sqlite3.connect(self._lock_db_path) as conn:
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO capability_entity_holds
-                    (tenant_id, entity_id, operation_id, intent_sha256, contract_id, reserved_at, status, reason)
-                    VALUES (?, ?, ?, ?, ?, ?, 'in_flight', ?)
-                    """,
-                    (
-                        tenant_id,
-                        entity_id,
-                        operation_id,
-                        intent_sha256,
-                        contract_id,
-                        _utc_now_iso(),
-                        reason,
-                    ),
-                )
-                conn.commit()
-            except sqlite3.IntegrityError as exc:
-                raise WrapBlockedError(
-                    "Entity hold already active; reconciliation required.",
-                    code="entity_hold_active",
-                ) from exc
+        """Persist a durable pre-dispatch entity hold in ``DispatchJournal``."""
+        pre_digest = hashlib.sha256(
+            f"pre:{tenant_id}:{entity_id}:{operation_id}".encode()
+        ).hexdigest()
+        post_digest = hashlib.sha256(
+            f"post:{tenant_id}:{entity_id}:{operation_id}:{intent_sha256}".encode()
+        ).hexdigest()
+        try:
+            self.dispatch_journal.begin_dispatch(
+                operation_id=operation_id,
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                secondary_entity_id=contract_id or None,
+                intent_sha256=intent_sha256,
+                pre_state_sha256=pre_digest,
+                expected_post_state_sha256=post_digest,
+                owner_boot_id=self._owner_boot_id,
+                lease_epoch=self._lease_epoch,
+            )
+        except (EntityHoldActiveError, DuplicateOperationError) as exc:
+            raise WrapBlockedError(
+                "Entity hold already active; reconciliation required.",
+                code="entity_hold_active",
+            ) from exc
 
     def get_entity_hold(self, tenant_id: str, entity_id: str) -> dict[str, str] | None:
         """Return active durable entity hold metadata for ``(tenant_id, entity_id)``."""
-        with sqlite3.connect(self._lock_db_path) as conn:
-            row = conn.execute(
-                "SELECT tenant_id, entity_id, operation_id, intent_sha256, "
-                "contract_id, reserved_at, status, reason "
-                "FROM capability_entity_holds WHERE tenant_id = ? AND entity_id = ?",
-                (tenant_id, entity_id),
-            ).fetchone()
-        if not row:
+        rec = self.dispatch_journal.get_active_hold(tenant_id, entity_id)
+        if rec is None:
             return None
+        status = (
+            "in_flight"
+            if rec.phase == JournalPhase.DISPATCHING
+            else "needs_reconciliation"
+        )
         return {
-            "tenant_id": row[0],
-            "entity_id": row[1],
-            "operation_id": row[2],
-            "intent_sha256": row[3],
-            "contract_id": row[4],
-            "locked_at": row[5],
-            "reserved_at": row[5],
-            "status": row[6],
-            "reason": row[7],
+            "tenant_id": rec.tenant_id,
+            "entity_id": rec.entity_id,
+            "operation_id": rec.operation_id,
+            "intent_sha256": rec.intent_sha256,
+            "contract_id": rec.secondary_entity_id or "",
+            "locked_at": rec.created_at_iso,
+            "reserved_at": rec.created_at_iso,
+            "status": status,
+            "reason": rec.reconciliation_reason or "pre_dispatch_write_hold",
         }
 
     def _release_entity_hold(
-        self, tenant_id: str, entity_id: str, operation_id: str
+        self,
+        tenant_id: str,
+        entity_id: str,
+        operation_id: str,
+        *,
+        receipt_sha256: str = "",
     ) -> bool:
-        with sqlite3.connect(self._lock_db_path) as conn:
-            cur = conn.execute(
-                "DELETE FROM capability_entity_holds "
-                "WHERE tenant_id = ? AND entity_id = ? AND operation_id = ?",
-                (tenant_id, entity_id, operation_id),
-            )
-            conn.commit()
-            return cur.rowcount > 0
+        rec = self.dispatch_journal.get_record(operation_id)
+        if (
+            rec is None
+            or rec.tenant_id != tenant_id
+            or rec.entity_id != entity_id
+            or rec.phase != JournalPhase.DISPATCHING
+        ):
+            return False
+        digest = (
+            receipt_sha256
+            or hashlib.sha256(f"released:{operation_id}".encode()).hexdigest()
+        )
+        self.dispatch_journal.settle_terminal(
+            operation_id, confirmed=True, receipt_sha256=digest
+        )
+        return True
 
     def _mark_entity_hold_needs_reconciliation(
         self,
@@ -587,31 +605,24 @@ class CapabilityRuntime:
         intent_sha256: str = "",
         contract_id: str = "",
     ) -> None:
-        with sqlite3.connect(self._lock_db_path) as conn:
-            cur = conn.execute(
-                "UPDATE capability_entity_holds "
-                "SET status = 'needs_reconciliation', reason = ? "
-                "WHERE tenant_id = ? AND entity_id = ? AND operation_id = ?",
-                (reason, tenant_id, entity_id, operation_id),
-            )
-            if cur.rowcount == 0:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO capability_entity_holds
-                    (tenant_id, entity_id, operation_id, intent_sha256, contract_id, reserved_at, status, reason)
-                    VALUES (?, ?, ?, ?, ?, ?, 'needs_reconciliation', ?)
-                    """,
-                    (
-                        tenant_id,
-                        entity_id,
-                        operation_id,
-                        intent_sha256,
-                        contract_id,
-                        _utc_now_iso(),
-                        reason,
-                    ),
+        clean_reason = reason.strip() or "needs_reconciliation"
+        rec = self.dispatch_journal.get_record(operation_id)
+        if rec is None:
+            try:
+                self.reserve_entity_hold(
+                    tenant_id,
+                    entity_id,
+                    operation_id,
+                    intent_sha256
+                    or hashlib.sha256(f"intent:{operation_id}".encode()).hexdigest(),
+                    contract_id=contract_id,
+                    reason=clean_reason,
                 )
-            conn.commit()
+            except WrapBlockedError:
+                return
+            rec = self.dispatch_journal.get_record(operation_id)
+        if rec is not None and rec.phase == JournalPhase.DISPATCHING:
+            self.dispatch_journal.mark_uncertain(operation_id, reason=clean_reason)
 
     def _clear_hold_with_status(
         self,
@@ -626,29 +637,47 @@ class CapabilityRuntime:
     ) -> bool:
         if not principal_id.strip() or not reason.strip():
             raise ValueError("principal_id and reason are required to clear a hold.")
-        with sqlite3.connect(self._lock_db_path) as conn:
-            params: list[str] = [tenant_id, entity_id, required_status]
-            where = "tenant_id = ? AND entity_id = ? AND status = ?"
-            if operation_id is not None:
-                where += " AND operation_id = ?"
-                params.append(operation_id)
-            row = conn.execute(
-                f"SELECT operation_id FROM capability_entity_holds WHERE {where}",
-                params,
-            ).fetchone()
-            cur_hold = conn.execute(
-                f"DELETE FROM capability_entity_holds WHERE {where}",
-                params,
+        required_phase = (
+            JournalPhase.UNCERTAIN_HELD
+            if required_status == "needs_reconciliation"
+            else JournalPhase.DISPATCHING
+        )
+        cleared = False
+        cleared_op = operation_id or ""
+        active = self.dispatch_journal.get_active_hold(tenant_id, entity_id)
+        if (
+            active is not None
+            and active.phase == required_phase
+            and (operation_id is None or active.operation_id == operation_id)
+        ):
+            if active.phase == JournalPhase.DISPATCHING:
+                self.dispatch_journal.mark_uncertain(
+                    active.operation_id,
+                    reason=f"abandoned_recovery:{reason.strip()}",
+                )
+            self.dispatch_journal.reconcile_hold(
+                active.operation_id,
+                actor_id=principal_id.strip(),
+                reason=reason.strip(),
+                observed_post_state_sha256=active.expected_post_state_sha256,
             )
-            cleared_op = row[0] if row else (operation_id or "")
+            cleared = True
+            cleared_op = active.operation_id
+
+        with sqlite3.connect(self._lock_db_path) as conn:
             legacy_cleared = 0
-            if allow_legacy_default and tenant_id == "default" and operation_id is None:
+            if (
+                not cleared
+                and allow_legacy_default
+                and tenant_id == "default"
+                and operation_id is None
+            ):
                 legacy_cleared = conn.execute(
                     "DELETE FROM capability_reconciliation_locks WHERE entity_id = ?",
                     (entity_id,),
                 ).rowcount
-            cleared = (cur_hold.rowcount + legacy_cleared) > 0
-            if cleared:
+            if cleared or legacy_cleared > 0:
+                cleared = True
                 conn.execute(
                     "INSERT INTO reconciliation_lock_audit "
                     "(tenant_id, entity_id, operation_id, principal_id, reason, cleared_at) "

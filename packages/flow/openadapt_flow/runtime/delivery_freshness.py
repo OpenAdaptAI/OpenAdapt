@@ -54,6 +54,19 @@ def recheck_pending_delivery(
     expired permission into post-input uncertainty or fetch another permit.
     """
     from openadapt_flow.backend import StructuralResolutionRefused
+    from openadapt_flow.runtime.delivery_guard import (
+        DeliveryGuardBlockedError,
+        evaluate_delivery_guard,
+    )
+
+    try:
+        evaluate_delivery_guard(replayer, result)
+    except DeliveryGuardBlockedError as exc:
+        result.safety_halt = True
+        result.failure_category = exc.reason_code
+        raise StructuralResolutionRefused(
+            f"delivery guard blocked input: {exc}"
+        ) from exc
 
     try:
         # Only Replayer.__init__ sets the binding; absent means not managed.

@@ -626,12 +626,14 @@ class HumanYieldMonitor:
         call_source: Optional[CallActivitySource] = None,
         call_pause_enabled: bool = True,
         on_yield: Optional[Callable[[YieldEvent], None]] = None,
+        delivery_guard: Optional[Any] = None,
     ) -> None:
         self._input_source = input_source
         self._call_source = call_source
         self._call_pause_enabled = bool(call_pause_enabled)
         self._call_pause_override = False
         self._on_yield = on_yield
+        self.delivery_guard = delivery_guard
         self._lock = threading.Lock()
         self._active_event: Optional[YieldEvent] = None
         self._started = False
