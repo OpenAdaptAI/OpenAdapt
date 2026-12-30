@@ -75,6 +75,19 @@ class TestShowWindows:
         assert env["OA_NOTIFY_TITLE"] == payload_title
         assert env["OA_NOTIFY_BODY"] == payload_body
 
+    def test_windows_toast_wraps_xml_in_toast_notification(self):
+        manager = _manager()
+        with patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            assert manager._show_windows("t", "b", None, 5000) is True
+
+        script = run.call_args.args[0][-1]
+        assert (
+            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)" in script
+        )
+        assert 'CreateToastNotifier("OpenAdapt").Show($toast)' in script
+        assert "Show($xml)" not in script
+
 
 class TestShowMacOS:
     def test_applescript_injection_payload_passed_via_argv_not_interpolated(self):

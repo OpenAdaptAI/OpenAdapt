@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -62,6 +65,9 @@ UPDATE_BLOCKED_STATES: frozenset[str] = frozenset(
         "reconciliation",
     }
 )
+
+UPDATE_ALLOWED_STATES: frozenset[str] = frozenset({"idle", "stopped"})
+UPDATE_PUBLISHED_AT_SKEW_SECONDS: float = 60.0
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
@@ -149,6 +155,8 @@ def _validate_origin(origin: str, *, allow_loopback_dev: bool) -> str:
         raise ValueError("origin must not include path, query, or fragment")
     if not parsed.hostname:
         raise ValueError("origin must include a hostname")
+    # Accessing parsed.port validates that any explicit port is a valid integer in 0..65535.
+    _ = parsed.port
 
     scheme = parsed.scheme.lower()
     host = parsed.hostname.lower()
@@ -318,6 +326,8 @@ class GuardPolicy(BaseModel):
     work_window_start_hour: int | None = Field(default=None, ge=0, le=23)
     work_window_end_hour: int | None = Field(default=None, ge=1, le=24)
     allowed_path_prefixes: tuple[str, ...] = ()
+    allowed_apps: tuple[str, ...] = ()
+    allowed_window_titles: tuple[str, ...] = ()
 
     @field_validator("work_window_days")
     @classmethod
@@ -334,6 +344,16 @@ class GuardPolicy(BaseModel):
         for prefix in prefixes:
             _validate_safe_path_string(prefix, field_name="allowed_path_prefixes")
         return prefixes
+
+    @field_validator("allowed_apps", "allowed_window_titles")
+    @classmethod
+    def _check_allowlist_entries(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for item in values:
+            if not item or not item.strip() or any(ord(ch) < 32 for ch in item):
+                raise ValueError(
+                    "allowlist entries must be non-empty and free of control characters"
+                )
+        return values
 
     @model_validator(mode="after")
     def _check_work_window_hours(self) -> GuardPolicy:
@@ -649,11 +669,22 @@ class UpdateAdmissionPolicy:
         manifest: UpdateManifest,
         *,
         runtime_state: str,
+        unresolved_holds_count: int = 0,
         artifact_path: Path | None = None,
         now: datetime | None = None,
     ) -> UpdateAdmissionDecision:
         """Admit or reject a staged update manifest and optional downloaded artifact."""
-        if self.policy.require_idle_state and runtime_state in UPDATE_BLOCKED_STATES:
+        if unresolved_holds_count != 0:
+            return UpdateAdmissionDecision(
+                admitted=False,
+                reason_code="unresolved_holds_blocked",
+                detail=f"update blocked while unresolved_holds_count={unresolved_holds_count}",
+            )
+
+        if (
+            self.policy.require_idle_state
+            and runtime_state not in UPDATE_ALLOWED_STATES
+        ):
             return UpdateAdmissionDecision(
                 admitted=False,
                 reason_code="runtime_state_blocked",
@@ -669,6 +700,15 @@ class UpdateAdmissionPolicy:
             )
 
         current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        published_at = parse_iso8601_utc(payload.published_at)
+        if published_at > current_time + timedelta(
+            seconds=UPDATE_PUBLISHED_AT_SKEW_SECONDS
+        ):
+            return UpdateAdmissionDecision(
+                admitted=False,
+                reason_code="manifest_not_yet_valid",
+                detail="update manifest published_at is in the future",
+            )
         if current_time >= parse_iso8601_utc(payload.expires_at):
             return UpdateAdmissionDecision(
                 admitted=False,
@@ -677,6 +717,30 @@ class UpdateAdmissionPolicy:
             )
 
         keys = _resolve_trusted_keys(self.trusted_signer_keys, manifest.key_id)
+        if self.policy.pinned_signer_keys:
+            pinned_raw = {
+                decode_ed25519_public_key(k).public_bytes(
+                    encoding=Encoding.Raw,
+                    format=PublicFormat.Raw,
+                )
+                for k in self.policy.pinned_signer_keys
+            }
+            keys = [
+                key
+                for key in keys
+                if key.public_bytes(
+                    encoding=Encoding.Raw,
+                    format=PublicFormat.Raw,
+                )
+                in pinned_raw
+            ]
+            if not keys:
+                return UpdateAdmissionDecision(
+                    admitted=False,
+                    reason_code="signer_not_pinned",
+                    detail=f"signer key_id={manifest.key_id!r} is not in policy pinned_signer_keys",
+                )
+
         if not _verify_ed25519_signature(
             UPDATE_MANIFEST_SIGNATURE_DOMAIN,
             payload.model_dump(mode="json"),
@@ -743,20 +807,77 @@ class UpdateAdmissionPolicy:
                     reason_code="path_escape_rejected",
                     detail="artifact resolves outside staging_root",
                 )
-        if not artifact_path.is_file():
+        if artifact_path.name != payload.artifact_filename:
+            return UpdateAdmissionDecision(
+                admitted=False,
+                reason_code="artifact_filename_mismatch",
+                detail="staged artifact filename does not match manifest",
+            )
+
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(os.fspath(artifact_path), open_flags)
+        except FileNotFoundError:
             return UpdateAdmissionDecision(
                 admitted=False,
                 reason_code="artifact_missing",
                 detail="staged artifact file does not exist",
             )
-        data = artifact_path.read_bytes()
-        if len(data) != payload.artifact_size_bytes:
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+                return UpdateAdmissionDecision(
+                    admitted=False,
+                    reason_code="symlink_rejected",
+                    detail="artifact path must not be a symlink",
+                )
+            return UpdateAdmissionDecision(
+                admitted=False,
+                reason_code="artifact_open_error",
+                detail="failed to open staged artifact file",
+            )
+
+        try:
+            file_stat = os.fstat(fd)
+            if not stat.S_ISREG(file_stat.st_mode):
+                return UpdateAdmissionDecision(
+                    admitted=False,
+                    reason_code="artifact_missing",
+                    detail="staged artifact path is not a regular file",
+                )
+            if file_stat.st_size != payload.artifact_size_bytes:
+                return UpdateAdmissionDecision(
+                    admitted=False,
+                    reason_code="artifact_size_mismatch",
+                    detail="staged artifact size does not match manifest",
+                )
+            hasher = hashlib.sha256()
+            total_read = 0
+            max_bytes = payload.artifact_size_bytes
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_bytes:
+                        return UpdateAdmissionDecision(
+                            admitted=False,
+                            reason_code="artifact_size_mismatch",
+                            detail="staged artifact size does not match manifest",
+                        )
+                    hasher.update(chunk)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        if total_read != payload.artifact_size_bytes:
             return UpdateAdmissionDecision(
                 admitted=False,
                 reason_code="artifact_size_mismatch",
                 detail="staged artifact size does not match manifest",
             )
-        digest = hashlib.sha256(data).hexdigest()
+        digest = hasher.hexdigest()
         if digest != payload.artifact_sha256:
             return UpdateAdmissionDecision(
                 admitted=False,

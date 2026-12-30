@@ -42,7 +42,12 @@ def test_a_second_launch_shows_the_running_apps_window() -> None:
 def test_the_tray_menu_and_the_dock_show_the_window_too() -> None:
     assert "crate::window::show_main(app)" in _source("tray.rs")
     main = _source("main.rs")
-    assert re.search(r"RunEvent::Reopen\s*\{\s*\.\.\s*\}\s*=>\s*window::show_main\(app\)", main)
+    assert re.search(
+        r"RunEvent::Reopen\s*\{\s*\.\.\s*\}\s*=>\s*\{\s*"
+        r"if\s+!workstation_mode\.is_runner\(\)\s*\{\s*"
+        r"window::show_main\(app\);\s*\}\s*\}",
+        main,
+    )
 
 
 def test_show_main_restores_shows_and_focuses() -> None:
