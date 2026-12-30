@@ -114,6 +114,7 @@ REGISTRATION_ORDER: tuple[
     proof.register_receipt,
     guard_an_agent_you_already_run.register_learn,
     judge_any_executor.register_reconcile,
+    judge_any_executor.register_expected_reconcile,
     repair_and_learn.register_cleanup,
     check_and_admit.register_jit,
     record_and_build.register_compile_agent,

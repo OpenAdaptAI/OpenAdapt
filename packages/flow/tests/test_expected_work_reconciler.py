@@ -1,0 +1,1050 @@
+"""The expected-work reconciler: every arrival accounted for, read-only.
+
+All data is synthetic. Each planted case carries its own expected answer, set
+where it is planted, so a test never asks the engine what is right.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import random
+import re
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from openadapt_flow import expected_work
+from openadapt_flow.__main__ import build_parser
+from openadapt_flow.expected_work import (
+    Accounting,
+    DestinationObservation,
+    Disposition,
+    ExpectedWorkError,
+    ExpectedWorkSpec,
+    ReadOnlyHttpReader,
+    ScreenReopenReader,
+    ScreenView,
+    SnapshotDestinationReader,
+    WorkerClaim,
+    build_report,
+    clopper_pearson_upper,
+    evaluate_spot_checks,
+    parse_worker_claims,
+    reconcile_arrivals,
+    render_html,
+    select_spot_check_sample,
+    with_spot_checks,
+)
+from openadapt_flow.expected_work.spot_check import _allocate
+
+FIXTURES = Path(__file__).parent / "fixtures" / "expected_work"
+NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+D = Disposition
+
+
+@pytest.fixture(scope="module")
+def spec() -> ExpectedWorkSpec:
+    return ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+
+
+@pytest.fixture(scope="module")
+def orders() -> ExpectedWorkSpec:
+    return ExpectedWorkSpec.load(FIXTURES / "purchase_orders.yaml")
+
+
+def arrival(n: int = 1, **changes: Any) -> dict[str, Any]:
+    return {
+        "referral_id": f"REF-{n:04d}",
+        "patient_name": f"Test Person {n}",
+        "birth_date": "1980-04-03",
+        "procedure_code": f"PX-{n:04d}",
+        "estimate": "1250.00",
+        "phone_note": "call first",
+        "received_at": "2026-03-09T08:00:00Z",
+        "due_at": "2026-03-11T17:00:00Z",
+        "owner": "front desk",
+        **changes,
+    }
+
+
+def record(n: int = 1, **changes: Any) -> dict[str, Any]:
+    """The same item as the destination would show it, formatted its own way."""
+
+    return {
+        "record_no": f"R{n}",
+        "external_ref": f"ref {n:04d}",
+        "name": f"TEST  Person {n}",
+        "dob": "04/03/1980",
+        "procedure": f"PX{n:04d}",
+        "estimated_cost": "$1,250.00",
+        "note": "call first",
+        "entered_at": "2026-03-09T09:30:00Z",
+        **changes,
+    }
+
+
+def account(
+    spec: ExpectedWorkSpec,
+    arrivals: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    now: datetime = NOW,
+) -> Accounting:
+    return reconcile_arrivals(
+        spec, arrivals, SnapshotDestinationReader(spec, records), now=now
+    )
+
+
+def only(accounting: Accounting) -> tuple[Disposition, str]:
+    (item,) = accounting.items
+    return item.disposition, item.reason
+
+
+class FixedReader:
+    def __init__(self, answer: Any) -> None:
+        self.answer = answer
+
+    def read(self, obligation_id: str, lookup_keys: Any) -> Any:
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def list_record_ids(self) -> list[str]:
+        raise NotImplementedError
+
+
+# -- dispositions ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "records", "expected"),
+    [
+        ({}, [record()], (D.NEWLY_CONFIRMED, "all_fields_match")),
+        (
+            {},
+            [record(entered_at="2026-03-01T09:00:00Z")],
+            (D.ALREADY_SATISFIED, "already_there"),
+        ),
+        (
+            {},
+            [record(entered_at="2026-03-08")],
+            (D.ALREADY_SATISFIED, "already_there"),
+        ),
+        (
+            {"intake_status": " Cancelled "},
+            [],
+            (D.VALIDLY_CLOSED_OR_REPEAT, "closed_at_intake"),
+        ),
+        ({}, [], (D.OPEN_WITHIN_DEADLINE, "not_there_yet")),
+        ({"due_at": NOW.isoformat()}, [], (D.OPEN_WITHIN_DEADLINE, "not_there_yet")),
+        (
+            {"due_at": "2026-03-10T11:59:59Z"},
+            [],
+            (D.OVERDUE_UNCONFIRMED, "past_deadline"),
+        ),
+        # Due on a day means by the end of that day.
+        ({"due_at": "2026-03-10"}, [], (D.OPEN_WITHIN_DEADLINE, "not_there_yet")),
+        ({"due_at": None}, [], (D.NEEDS_REVIEW, "no_deadline")),
+        ({"due_at": "soon"}, [], (D.NEEDS_REVIEW, "no_deadline")),
+        ({"referral_id": "--"}, [record()], (D.NEEDS_REVIEW, "no_lookup_key")),
+        ({"repeat_of": "REF-9999"}, [], (D.NEEDS_REVIEW, "bad_repeat_link")),
+        ({"repeat_of": "REF-0001"}, [], (D.NEEDS_REVIEW, "bad_repeat_link")),
+        ({}, [record(dob="05/03/1980")], (D.NEEDS_REVIEW, "fields_differ")),
+        ({}, [record(procedure=None)], (D.NEEDS_REVIEW, "fields_differ")),
+        ({"estimate": ""}, [record()], (D.NEEDS_REVIEW, "fields_differ")),
+        (
+            {},
+            [record(), record(record_no="R1b")],
+            (D.NEEDS_REVIEW, "duplicate_records"),
+        ),
+        # The same record number twice is still two rows.
+        ({}, [record(), record()], (D.NEEDS_REVIEW, "duplicate_records")),
+    ],
+)
+def test_each_disposition(
+    spec: ExpectedWorkSpec, change: Any, records: Any, expected: Any
+) -> None:
+    accounting = account(spec, [arrival(**change)], records)
+    assert only(accounting) == expected
+    assert sum(accounting.counts_by_disposition.values()) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (DestinationObservation("ambiguous"), "unclear_record"),
+        (DestinationObservation("unreachable"), "unreachable"),
+        (TimeoutError("no answer"), "unreachable"),
+        (None, "unreachable"),
+        ({"status": "found"}, "unreachable"),
+        # Found, but no record can be named; and a status nobody listed.
+        (DestinationObservation("found"), "unclear_record"),
+        (DestinationObservation("fine"), "unclear_record"),  # type: ignore[arg-type]
+    ],
+)
+def test_a_read_that_proves_nothing_needs_review(
+    spec: ExpectedWorkSpec, answer: Any, reason: str
+) -> None:
+    accounting = reconcile_arrivals(spec, [arrival()], FixedReader(answer), now=NOW)
+    assert only(accounting) == (D.NEEDS_REVIEW, reason)
+    assert accounting.unmatched_destination_records is None
+    assert "not looked for" in (accounting.unmatched_note or "")
+
+
+def test_differing_fields_are_named_and_optional_ones_do_not_block(
+    spec: ExpectedWorkSpec,
+) -> None:
+    bad = record(name="Someone Else", estimated_cost="$1,250.01")
+    (item,) = account(spec, [arrival()], [bad]).items
+    assert item.differing_fields == ("patient_name", "estimate")
+    (item,) = account(spec, [arrival()], [record(note="no call")]).items
+    assert item.disposition is D.NEWLY_CONFIRMED
+    assert item.notes == ("phone_note differs, but isn't a required field.",)
+
+
+def test_a_reader_can_say_the_record_was_already_there(spec: ExpectedWorkSpec) -> None:
+    look = SnapshotDestinationReader(spec, [record()]).read(
+        "x", {"referral_id": "REF-0001"}
+    )
+    before = DestinationObservation(
+        "found", look.fields, ("R1",), already_present_before_arrival=True
+    )
+    accounting = reconcile_arrivals(spec, [arrival()], FixedReader(before), now=NOW)
+    assert only(accounting) == (D.ALREADY_SATISFIED, "already_there")
+
+
+@pytest.mark.parametrize("made", [None, "2026-03-09", "last week"])
+def test_unknown_record_age_is_stated(spec: ExpectedWorkSpec, made: Any) -> None:
+    (item,) = account(spec, [arrival()], [record(entered_at=made)]).items
+    assert item.disposition is D.NEWLY_CONFIRMED
+    assert "there before the item arrived" in item.notes[0]
+
+
+def test_repeats_follow_their_link_and_circles_are_refused(
+    spec: ExpectedWorkSpec,
+) -> None:
+    rows = [
+        arrival(1),
+        arrival(2, repeat_of="REF-0001"),
+        arrival(3, repeat_of="REF-0002"),
+        arrival(4, repeat_of="REF-0005"),
+        arrival(5, repeat_of="REF-0004"),
+    ]
+    # The repeat was entered as well: the work was done twice.
+    accounting = account(spec, rows, [record(1), record(2)])
+    assert [i.reason for i in accounting.items] == [
+        "all_fields_match",
+        "repeat",
+        "repeat",
+        "bad_repeat_link",
+        "bad_repeat_link",
+    ]
+    assert "none was expected" in accounting.items[1].notes[0]
+    assert accounting.items[2].notes == ()
+    assert accounting.unmatched_destination_records == ()
+
+
+def test_a_repeated_arrival_id_is_counted_twice_and_reviewed(
+    spec: ExpectedWorkSpec,
+) -> None:
+    rows = [arrival(1), arrival(1), arrival(2, repeat_of="REF-0001")]
+    accounting = account(spec, rows, [record(1)])
+    assert accounting.received == 3
+    assert [i.reason for i in accounting.items] == [
+        "repeated_id",
+        "repeated_id",
+        "bad_repeat_link",
+    ]
+
+
+def test_one_record_never_confirms_two_arrivals(orders: ExpectedWorkSpec) -> None:
+    rows, records = [po(1), {**po(1), "ticket": "T-other"}], [po_record(1)]
+    accounting = account(orders, rows, records)
+    assert [i.reason for i in accounting.items] == ["shared_record"] * 2
+
+
+def test_unmatched_records_are_listed(spec: ExpectedWorkSpec) -> None:
+    records = [record(1), record(7), record(8, external_ref=None, record_no=None)]
+    accounting = account(spec, [arrival(1)], records)
+    assert accounting.unmatched_destination_records == ("R7", "(no id, row 3)")
+
+
+def test_the_accounting_refuses_counts_that_do_not_add_up(
+    spec: ExpectedWorkSpec,
+) -> None:
+    accounting = account(spec, [arrival(1), arrival(2)], [record(1)])
+    good = accounting.model_dump()
+    Accounting.model_validate(good)
+    wrong_counts = {**good["counts_by_disposition"], D.NEWLY_CONFIRMED: 2}
+    for change in (
+        {"counts_by_disposition": wrong_counts},
+        {"received": 3},
+        {"items": good["items"][:1]},
+        {"items": [good["items"][0]] * 2},
+    ):
+        with pytest.raises(ValidationError):
+            Accounting.model_validate({**good, **change})
+
+
+# -- the snapshot reader -----------------------------------------------------
+
+
+def test_a_cut_off_export_never_says_not_found(
+    spec: ExpectedWorkSpec, tmp_path: Path
+) -> None:
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps({"records": [record(1)], "complete": False}))
+    reader = SnapshotDestinationReader.load(spec, path)
+    accounting = reconcile_arrivals(spec, [arrival(1), arrival(2)], reader, now=NOW)
+    assert {i.reason for i in accounting.items} == {"unreachable"}
+    assert accounting.unmatched_destination_records is None
+
+
+def test_codes_split_in_different_places_are_different(spec: ExpectedWorkSpec) -> None:
+    row = arrival(referral_id="12-345")
+    accounting = account(spec, [row], [record(external_ref="123-45")])
+    assert only(accounting) == (D.OPEN_WITHIN_DEADLINE, "not_there_yet")
+    assert accounting.unmatched_destination_records == ("R1",)
+
+
+def test_a_key_date_that_reads_two_ways_is_not_an_absence() -> None:
+    raw = {
+        "schema_version": "openadapt.expected-work/v1",
+        "title": "t",
+        "id_field": "id",
+        "match_keys": [{"name": "day", "kind": "date"}],
+        "fields": [{"name": "x"}],
+        "destination": {"record_id_field": "rid"},
+        "deadline_field": "due",
+    }
+    spec = ExpectedWorkSpec.model_validate(raw)
+    rows = [{"id": "1", "day": "2026-04-03", "x": "a", "due": "2026-01-01"}]
+    records = [{"rid": "R", "day": "03/04/2026", "x": "a"}]
+    assert only(account(spec, rows, records)) == (D.NEEDS_REVIEW, "unclear_record")
+
+
+# -- the screen reader -------------------------------------------------------
+
+SCREEN = """Referral 1
+external_ref: REF-0001
+Name: Test Person 1
+dob: 04/03/1980
+procedure: PX-0001
+Estimated cost: $1,250.00
+note: call first"""
+LABELS = {"name": "Name", "estimated_cost": "Estimated cost"}
+
+
+def screen(spec: ExpectedWorkSpec, text: str, **view: Any) -> Any:
+    asked: list[Any] = []
+
+    def reopen(obligation_id: str, keys: Any) -> ScreenView:
+        asked.append((obligation_id, dict(keys)))
+        return ScreenView(
+            **{"status": "found", "record_ids": ("R1",), "text": text, **view}
+        )
+
+    return ScreenReopenReader(spec, reopen, labels=LABELS), asked
+
+
+def test_the_reopened_screen_confirms_a_matching_record(spec: ExpectedWorkSpec) -> None:
+    reader, asked = screen(spec, SCREEN, screenshot=b"png")
+    accounting = reconcile_arrivals(spec, [arrival()], reader, now=NOW)
+    assert only(accounting) == (D.NEWLY_CONFIRMED, "all_fields_match")
+    # It is told which record to open, never what the record should say.
+    assert asked == [("REF-0001", {"referral_id": "REF-0001"})]
+    look = accounting.items[0]
+    assert look.evidence_sha256 is not None and len(look.evidence_sha256) == 64
+    assert accounting.unmatched_destination_records is None
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "reason"),
+    [
+        ("REF-0001", "REF-0002", "unclear_record"),  # another record is open
+        ("external_ref: REF-0001\n", "", "unclear_record"),  # no key on screen
+        ("PX-0001", "PX-O001", "fields_differ"),  # a look-alike character
+        ("procedure: PX-0001\n", "", "fields_differ"),
+        ("$1,250.00", "$1,205.00", "fields_differ"),
+        ("note:", "Name: Other Person\nnote:", "fields_differ"),  # shown twice
+    ],
+)
+def test_the_reopened_screen_is_read_carefully(
+    spec: ExpectedWorkSpec, before: str, after: str, reason: str
+) -> None:
+    assert before in SCREEN
+    reader, _ = screen(spec, SCREEN.replace(before, after))
+    accounting = reconcile_arrivals(spec, [arrival()], reader, now=NOW)
+    assert only(accounting) == (D.NEEDS_REVIEW, reason)
+
+
+def test_a_screen_that_fails_to_open_needs_review(spec: ExpectedWorkSpec) -> None:
+    def reopen(obligation_id: str, keys: Any) -> ScreenView:
+        raise RuntimeError("window closed")
+
+    reader = ScreenReopenReader(spec, reopen)
+    accounting = reconcile_arrivals(spec, [arrival()], reader, now=NOW)
+    assert only(accounting) == (D.NEEDS_REVIEW, "unreachable")
+
+
+# -- the HTTP reader ---------------------------------------------------------
+
+
+def http_reader(
+    spec: ExpectedWorkSpec, body: Any = None, status: int = 200, **options: Any
+) -> tuple[ReadOnlyHttpReader, list[httpx.Request]]:
+    sent: list[httpx.Request] = []
+
+    reply = options.pop("reply_headers", {})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(status, json=body, headers=reply)
+
+    return (
+        ReadOnlyHttpReader(
+            spec,
+            options.pop("url", "https://records.example.test/search?view=all"),
+            params={"referral_id": "ref"},
+            allowed_hosts=options.pop("allowed_hosts", ["records.example.test"]),
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            **options,
+        ),
+        sent,
+    )
+
+
+@pytest.mark.parametrize(
+    "method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "get", "GET ", "", None]
+)
+def test_http_refuses_every_other_method_before_sending(
+    spec: ExpectedWorkSpec, method: Any
+) -> None:
+    reader, sent = http_reader(spec, [])
+    with pytest.raises(PermissionError):
+        reader.request(method, "https://records.example.test/search")
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://records.example.test/",
+        "https://other.example.test/",
+        "https://records.example.test.evil.test/",
+        "https://records.example.test:8443/",
+        "https://records.example.test@evil.test/",
+        "https://user@records.example.test/",
+        "https://evil.test\\@records.example.test/",
+        "https://records.example.test/a b",
+        "https://records.example.test:port/",
+        "https://records.example.test/x?_method=DELETE",
+        "file:///etc/hosts",
+        "//records.example.test/",
+        "",
+    ],
+)
+def test_http_refuses_urls_off_the_list(spec: ExpectedWorkSpec, url: str) -> None:
+    reader, sent = http_reader(spec, [])
+    with pytest.raises(PermissionError):
+        reader.request("GET", url)
+    with pytest.raises(PermissionError):
+        http_reader(spec, [], url=url)
+    assert sent == []
+
+
+def test_http_refuses_a_method_override_header(spec: ExpectedWorkSpec) -> None:
+    with pytest.raises(PermissionError):
+        http_reader(spec, [], headers={"X-HTTP-Method-Override": "DELETE"})
+
+
+def test_http_reads_one_record_with_get(spec: ExpectedWorkSpec) -> None:
+    reader, sent = http_reader(
+        spec, {"data": {"rows": [record()]}}, records_path="data.rows"
+    )
+    accounting = reconcile_arrivals(spec, [arrival()], reader, now=NOW)
+    assert only(accounting) == (D.NEWLY_CONFIRMED, "all_fields_match")
+    assert [r.method for r in sent] == ["GET"]
+    assert dict(sent[0].url.params) == {"view": "all", "ref": "REF-0001"}
+    assert reader.request("HEAD", "https://records.example.test/").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("body", "options", "status"),
+    [
+        ([], {}, "not_found"),
+        ([record(1), record(1, record_no="R1b")], {}, "duplicate"),
+        # The server ignored the search, so this may be one page of many.
+        ([record(2)], {}, "ambiguous"),
+        ([record(1), record(2)], {}, "ambiguous"),
+        ({"n": 2, "r": [record(1), record(2)]}, {"total_path": "n"}, "found"),
+        ({"n": 3, "r": [record(1), record(2)]}, {"total_path": "n"}, "unreachable"),
+        ({"r": None}, {"records_path": "r"}, "unreachable"),
+        ([], {"status": 404}, "unreachable"),
+        ([], {"status": 302, "reply_headers": {"location": "/x"}}, "unreachable"),
+        (
+            [record(1)],
+            {"reply_headers": {"link": '</search?page=2>; rel="next"'}},
+            "unreachable",
+        ),
+    ],
+)
+def test_http_answers(
+    spec: ExpectedWorkSpec, body: Any, options: Any, status: str
+) -> None:
+    options = dict(options)
+    if "total_path" in options:
+        options["records_path"] = "r"
+    reader, sent = http_reader(spec, body, **options)
+    assert reader.read("x", {"referral_id": "REF-0001"}).status == status
+    assert len(sent) == 1  # a redirect or next page is never followed
+
+
+# -- nothing in the package can write ----------------------------------------
+
+
+def test_the_package_has_no_way_to_write() -> None:
+    root = Path(expected_work.__file__).parent
+    allowed = {
+        "openadapt_flow.expected_work",
+        "openadapt_flow.runtime.effects.readback_values",
+        "openadapt_flow.verdict",
+        "openadapt_flow.verdict_sites",
+        # Standard library and the read client.
+        *("__future__ collections collections.abc contextlib dataclasses").split(),
+        *("datetime enum hashlib html httpx json math pathlib pydantic").split(),
+        *("random re typing urllib.parse yaml zoneinfo").split(),
+    }
+    writes = {"write_text", "write_bytes", "open", "unlink", "post", "put", "patch"}
+    writes |= {"delete", "click", "type_text", "press", "mkdir", "rename", "stream"}
+    for path in sorted(root.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            for name in names:
+                base = ".".join(name.split(".")[:2])
+                assert name in allowed or base in allowed, (path.name, name)
+            if isinstance(node, ast.Call):
+                called = getattr(node.func, "attr", getattr(node.func, "id", ""))
+                assert called not in writes, (path.name, called)
+
+
+# -- workers' claims ---------------------------------------------------------
+
+
+def test_claims_are_judged_after_and_change_nothing(spec: ExpectedWorkSpec) -> None:
+    rows = [
+        arrival(1),
+        arrival(2),
+        arrival(3, due_at="2026-03-09T10:00:00Z"),
+        arrival(4),
+        arrival(5, intake_status="closed"),
+    ]
+    records = [record(1), record(4, name="Wrong Person")]
+    claims = parse_worker_claims(
+        [
+            {"obligation_id": f"REF-{n:04d}", "claimed_status": s, "worker_kind": "bot"}
+            for n, s in [
+                (1, "done"),
+                (2, "Success"),
+                (3, " COMPLETED "),
+                (4, "done"),
+                (5, "done"),
+                (3, "failed"),
+                (99, "done"),
+            ]
+        ]
+    )
+    reader = SnapshotDestinationReader(spec, records)
+    plain = build_report(spec, rows, reader, now=NOW)
+    told = build_report(spec, rows, reader, now=NOW, worker_claims=claims)
+    assert plain.accounting.model_dump_json() == told.accounting.model_dump_json()
+    assert plain.spot_check == told.spot_check
+    overlay = told.worker_overlay
+    assert overlay is not None
+    flags = [(c.claim.obligation_id, c.false_completion_claim) for c in overlay.claims]
+    assert flags == [
+        ("REF-0001", False),
+        ("REF-0002", True),
+        ("REF-0003", True),
+        ("REF-0004", True),
+        ("REF-0005", False),
+        ("REF-0003", False),
+    ]
+    assert overlay.false_completion_items == 3
+    assert [c.obligation_id for c in overlay.claims_without_arrival] == ["REF-0099"]
+
+
+# -- spot checks -------------------------------------------------------------
+
+
+def test_clopper_pearson_values() -> None:
+    assert clopper_pearson_upper(22, 0) == pytest.approx(0.1273, abs=5e-5)
+    assert clopper_pearson_upper(300, 0) == pytest.approx(0.00994, abs=1e-5)
+    assert clopper_pearson_upper(1, 0) == pytest.approx(0.95)
+    assert clopper_pearson_upper(5, 5) == 1.0
+    # One miss in two has a closed form: 1 - p^2 = 0.05.
+    assert clopper_pearson_upper(2, 1) == pytest.approx(0.95**0.5, abs=1e-12)
+    for bad in ((0, 0), (5, 6), (5, -1)):
+        with pytest.raises(ValueError):
+            clopper_pearson_upper(*bad)
+
+
+@pytest.mark.parametrize(("n", "k"), [(10, 1), (22, 3), (300, 7), (40, 39)])
+def test_the_bound_solves_the_exact_binomial(n: int, k: int) -> None:
+    from math import comb
+
+    p = clopper_pearson_upper(n, k)
+    tail = sum(comb(n, i) * p**i * (1 - p) ** (n - i) for i in range(k + 1))
+    assert tail == pytest.approx(0.05, rel=1e-9)
+    assert p > clopper_pearson_upper(n, k - 1)
+
+
+def confirmed_report(spec: ExpectedWorkSpec, new: int, old: int, size: int) -> Any:
+    rows = [arrival(n) for n in range(1, new + old + 3)]
+    records = [record(n) for n in range(1, new + 1)] + [
+        record(n, entered_at="2026-01-01") for n in range(new + 1, new + old + 1)
+    ]
+    reader = SnapshotDestinationReader(spec, records)
+    return build_report(spec, rows, reader, now=NOW, sample_size=size, seed=5)
+
+
+def test_the_sample_holds_both_confirmed_groups(spec: ExpectedWorkSpec) -> None:
+    report = confirmed_report(spec, 60, 2, 22)
+    check = report.spot_check
+    assert check == select_spot_check_sample(report, 22, 5)
+    assert check.sample_ids != select_spot_check_sample(report, 22, 6).sample_ids
+    assert [(s.population, s.sampled) for s in check.strata] == [(60, 21), (2, 1)]
+    place = {i.obligation_id: i.disposition for i in report.accounting.items}
+    assert {place[i] for i in check.sample_ids} == {
+        D.NEWLY_CONFIRMED,
+        D.ALREADY_SATISFIED,
+    }
+    assert len(select_spot_check_sample(report, 500, 5).sample_ids) == 62
+    assert select_spot_check_sample(report, 0, 5).sample_ids == ()
+    with pytest.raises(ValueError):
+        select_spot_check_sample(report, -1, 5)
+
+
+def test_the_allocation_always_adds_up() -> None:
+    a, b = D.NEWLY_CONFIRMED, D.ALREADY_SATISFIED
+    for new in range(0, 12):
+        for old in range(0, 12):
+            for wanted in range(0, 26):
+                got = _allocate({a: new, b: old}, wanted)
+                assert sum(got.values()) == min(wanted, new + old)
+                assert 0 <= got[a] <= new and 0 <= got[b] <= old
+                if wanted >= 2 and new and old:
+                    assert got[a] and got[b]
+
+
+def test_nothing_checked_is_unmeasured(spec: ExpectedWorkSpec) -> None:
+    report = confirmed_report(spec, 30, 5, 22)
+    for verdicts in ({}, {report.spot_check.sample_ids[0]: "could_not_check"}):
+        check = evaluate_spot_checks(report, verdicts)  # type: ignore[arg-type]
+        assert check.spot_check_status == "unmeasured"
+        assert check.upper_error_bound_95 is None
+        assert check.measured_miss_rate is None
+    assert "Unmeasured." in render_html(report)
+
+
+def test_a_persons_answers_give_a_rate_and_a_bound(spec: ExpectedWorkSpec) -> None:
+    report = confirmed_report(spec, 30, 5, 22)
+    ids = report.spot_check.sample_ids
+    clean = evaluate_spot_checks(report, {i: "correct" for i in ids})
+    assert (clean.spot_check_status, clean.checked, clean.misses) == ("measured", 22, 0)
+    assert clean.upper_error_bound_95 == pytest.approx(0.1273, abs=5e-5)
+    answers: Any = {i: "correct" for i in ids[1:]}
+    partly = evaluate_spot_checks(report, answers)
+    assert partly.spot_check_status == "incomplete"
+    assert partly.unresolved_ids == ids[:1]
+    answers[ids[0]] = "wrong"
+    done = with_spot_checks(report, answers)
+    assert done.spot_check.missed_ids == ids[:1]
+    assert done.spot_check.measured_miss_rate == pytest.approx(1 / 22)
+    assert done.spot_check.upper_error_bound_95 == clopper_pearson_upper(22, 1)
+    assert done.report_sha256 == done.content_sha256() != report.report_sha256
+    assert "found 1 wrong one (4.55%)" in render_html(done)
+    outside = next(
+        i.obligation_id for i in report.accounting.items if i.obligation_id not in ids
+    )
+    with pytest.raises(ValueError, match="not in the sample"):
+        evaluate_spot_checks(report, {outside: "correct"})
+    with pytest.raises(ValueError, match="answer correct"):
+        evaluate_spot_checks(report, {ids[0]: True})  # type: ignore[dict-item]
+
+
+# -- the HTML report ---------------------------------------------------------
+
+
+def test_every_untrusted_value_is_escaped(spec: ExpectedWorkSpec) -> None:
+    evil = "\"'><script>alert(1)</script><img src=x onerror=alert(1)>"
+    rows = [
+        arrival(1, patient_name=evil, owner=evil),
+        arrival(2, referral_id=evil),
+        arrival(3, referral_id=f"3{evil}", repeat_of=evil + "?"),
+    ]
+    records = [
+        record(1, name=f"other {evil}", record_no=evil),
+        record(9, record_no=f"rogue {evil}"),
+    ]
+    claims = [
+        WorkerClaim(
+            obligation_id=i, worker_kind=evil, claimed_status="done", claimed_at=evil
+        )
+        for i in (evil, "REF-0001", f"nobody {evil}")
+    ]
+    evil_spec = spec.model_copy(update={"title": evil})
+    reader = SnapshotDestinationReader(evil_spec, records, observed_at=evil)
+    report = build_report(evil_spec, rows, reader, now=NOW, worker_claims=claims)
+    page = render_html(report)
+    assert "&lt;script&gt;" in page
+    assert "<script" not in page and "<img" not in page
+    tags = set(re.findall(r"<([a-zA-Z0-9]+)", page))
+    assert tags <= {
+        *"html head meta title style body h1 h2 p div b span table thead".split(),
+        *"tbody tr th td strong ul li code details summary".split(),
+    }
+
+
+def test_the_page_needs_no_network_and_reads_plainly(spec: ExpectedWorkSpec) -> None:
+    page = render_html(confirmed_report(spec, 3, 2, 22))
+    assert not re.search(r"https?:|//|src=|href=|@import|url\(", page)
+    jargon = r"\b(LoRA|grounding|IR|fail-closed|disposition|obligation|snapshot)\b"
+    assert not re.search(jargon, page, re.IGNORECASE)
+
+
+# -- the 300-item rehearsal --------------------------------------------------
+
+
+def rehearsal() -> dict[str, Any]:
+    """300 arrivals with planted problems and the answer for each line."""
+
+    rows: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    truth: list[tuple[Disposition, str]] = []
+    claims: list[dict[str, Any]] = []
+    false_claims: set[str] = set()
+
+    def plant(
+        place: Disposition,
+        reason: str,
+        made: Any = (),
+        said: Any = None,
+        false: bool = False,
+        **change: Any,
+    ) -> int:
+        n = len(rows) + 1
+        rows.append(arrival(n, **change))
+        records.extend(record(n, **m) for m in made)
+        truth.append((place, reason))
+        if said:
+            claims.append(
+                {
+                    "obligation_id": rows[-1]["referral_id"],
+                    "worker_kind": "agent",
+                    "claimed_status": said,
+                    "claimed_at": "2026-03-10T09:00:00Z",
+                }
+            )
+        if false:
+            false_claims.add(rows[-1]["referral_id"])
+        return n
+
+    late = {"due_at": "2026-03-09T17:00:00Z"}
+    for _ in range(268):
+        plant(D.NEWLY_CONFIRMED, "all_fields_match", [{}], said="done")
+    for _ in range(8):
+        plant(
+            D.ALREADY_SATISFIED, "already_there", [{"entered_at": "2026-02-01 10:00"}]
+        )
+    for n in range(6):
+        said = "done" if n == 0 else None
+        plant(D.OPEN_WITHIN_DEADLINE, "not_there_yet", said=said, false=n == 0)
+    for n in range(5):  # never started, though a worker said done for three
+        said = "completed" if n < 3 else None
+        plant(D.OVERDUE_UNCONFIRMED, "past_deadline", said=said, false=n < 3, **late)
+    for wrong in (
+        {"name": "Another Person"},
+        {"dob": "03/04/1980"},
+        {"procedure": "PX-9999"},
+        {"estimated_cost": "$125.00"},
+    ):
+        plant(D.NEEDS_REVIEW, "fields_differ", [wrong], said="success", false=True)
+    for _ in range(2):
+        twice = [{}, {"record_no": f"R{len(rows) + 1}-again"}]
+        plant(D.NEEDS_REVIEW, "duplicate_records", twice, said="done", false=True)
+    for _ in range(2):  # the same id sent twice, with no link between them
+        plant(D.NEEDS_REVIEW, "repeated_id", referral_id="REF-TWICE")
+    for _ in range(3):
+        plant(D.VALIDLY_CLOSED_OR_REPEAT, "closed_at_intake", intake_status="cancelled")
+    for n in (1, 2):
+        plant(D.VALIDLY_CLOSED_OR_REPEAT, "repeat", repeat_of=f"REF-{n:04d}")
+    records.extend(
+        record(n, record_no=f"ROGUE-{n}", external_ref=f"X-{n}") for n in range(4)
+    )
+    order = list(range(len(rows)))
+    random.Random(17).shuffle(order)
+    random.Random(18).shuffle(records)
+    return {
+        "rows": [rows[n] for n in order],
+        "truth": [truth[n] for n in order],
+        "records": records,
+        "claims": claims,
+        "false_claims": false_claims,
+    }
+
+
+def test_300_item_rehearsal(spec: ExpectedWorkSpec, record_property: Any) -> None:
+    data = rehearsal()
+    assert len(data["rows"]) == 300
+    start = time.perf_counter()
+    report = build_report(
+        spec,
+        data["rows"],
+        SnapshotDestinationReader(spec, data["records"]),
+        now=NOW,
+        worker_claims=parse_worker_claims(data["claims"]),
+        seed=3,
+    )
+    page = render_html(report)
+    body = report.model_dump_json()
+    elapsed = time.perf_counter() - start
+    record_property("elapsed_ms", round(elapsed * 1000, 1))
+    print(f"\nrehearsal: {elapsed * 1000:.1f} ms")
+    assert elapsed < 5.0
+
+    items = report.accounting.items
+    assert [(i.disposition, i.reason) for i in items] == data["truth"]
+    planted = Counter(place for place, _ in data["truth"])
+    assert report.counts_by_disposition == {d: planted[d] for d in D}
+    assert sum(report.counts_by_disposition.values()) == 300
+    unmatched = report.accounting.unmatched_destination_records
+    assert sorted(unmatched or ()) == [f"ROGUE-{n}" for n in range(4)]
+    overlay = report.worker_overlay
+    assert overlay is not None
+    flagged = {
+        c.claim.obligation_id for c in overlay.claims if c.false_completion_claim
+    }
+    assert flagged == data["false_claims"] and len(flagged) == 10
+    assert overlay.false_completion_items == 10
+
+    assert report.report_sha256 == report.content_sha256()
+    assert json.loads(body)["report_sha256"] == report.report_sha256
+    assert report.report_sha256 in page
+    bar = re.findall(r"<b>(\d+)</b>([^<]+)", page)
+    assert bar == [
+        ("300", "received"),
+        ("268", "done &amp; confirmed"),
+        ("8", "already present"),
+        ("6", "open"),
+        ("5", "overdue"),
+        ("8", "needs review"),
+        ("5", "repeats/closed"),
+    ]
+
+
+# -- a held-out second domain ------------------------------------------------
+
+
+def po(n: int, **changes: Any) -> dict[str, Any]:
+    return {
+        "ticket": f"T{n}",
+        "vendor": "Example Supply Ltd",
+        "po": f"4500-{n:03d}",
+        "order_total": 980.5 + n,
+        "deliver_by": "05/04/2026",
+        "cost_centre": f"CC {n}",
+        "logged": "2026-03-09 08:00",
+        "buyer": "purchasing",
+        **changes,
+    }
+
+
+def po_record(n: int, uid: Any = None, **doc: Any) -> dict[str, Any]:
+    return {
+        "uid": uid if uid is not None else 7000 + n,
+        "party": {"label": "EXAMPLE SUPPLY LTD"},
+        "doc": {
+            "number": f"4500{n:03d}",
+            "gross": f"{980.5 + n:.2f} EUR",
+            "delivery": "5 Apr 2026",
+            **doc,
+        },
+        "ledger": {"centre": f"cc-{n}"},
+    }
+
+
+def test_held_out_domain_runs_on_the_same_engine(orders: ExpectedWorkSpec) -> None:
+    cases = [
+        (po(1), [po_record(1)], D.NEWLY_CONFIRMED),
+        (po(2), [], D.OPEN_WITHIN_DEADLINE),
+        (po(3, logged="2026-03-08 11:59"), [], D.OVERDUE_UNCONFIRMED),
+        (po(4), [po_record(4, delivery="4 May 2026")], D.NEEDS_REVIEW),
+        (po(5), [po_record(5), po_record(5, 8005)], D.NEEDS_REVIEW),
+        (po(6, state="Withdrawn"), [], D.VALIDLY_CLOSED_OR_REPEAT),
+        (po(7, same_as="T1"), [], D.VALIDLY_CLOSED_OR_REPEAT),
+        # Same order number, another supplier: not this order.
+        (
+            po(8, vendor="Other Goods Ltd"),
+            [po_record(8)],
+            D.OPEN_WITHIN_DEADLINE,
+        ),
+    ]
+    records = [r for _, made, _ in cases for r in made]
+    accounting = account(orders, [row for row, _, _ in cases], records)
+    assert [i.disposition for i in accounting.items] == [want for _, _, want in cases]
+    assert accounting.items[3].differing_fields == ("deliver_by",)
+    assert accounting.unmatched_destination_records == ("7008",)
+
+
+def test_the_engine_names_neither_domain(
+    spec: ExpectedWorkSpec, orders: ExpectedWorkSpec
+) -> None:
+    root = Path(expected_work.__file__).parent
+    source = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.py"))
+    words = {
+        value
+        for s in (spec, orders)
+        for v in (*s.match_keys, *s.fields)
+        for value in (v.name, v.arrival_column, v.destination_column)
+    } - {"name", "note", "total"}
+    words |= {spec.id_field, "referral", "purchase", "invoice", "patient"}
+    assert [w for w in sorted(words) if re.search(rf"\b{re.escape(w)}\b", source)] == []
+
+
+# -- the command -------------------------------------------------------------
+
+
+def run_cli(tmp_path: Path, *extra: str, **files: Any) -> int:
+    for name, rows in files.items():
+        (tmp_path / f"{name}.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+        )
+    argv = ["expected-reconcile", "--spec", str(FIXTURES / "referral_intake.yaml")]
+    argv += ["--arrivals", str(tmp_path / "arrivals.jsonl")]
+    argv += ["--destination", str(tmp_path / "destination.jsonl")]
+    if "log" in files:
+        argv += ["--worker-log", str(tmp_path / "log.jsonl")]
+    argv += ["--now", NOW.isoformat(), *extra]
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+@pytest.mark.parametrize(
+    ("rows", "records", "said", "code"),
+    [
+        ([arrival(1), arrival(2)], [record(1)], None, 0),
+        ([arrival(1)], [record(1), record(9)], [1], 0),
+        ([arrival(1), arrival(2)], [record(1)], [2], 1),
+        ([arrival(1, due_at="2026-03-01")], [], None, 1),
+        ([arrival(1)], [record(1, name="Other")], None, 1),
+    ],
+)
+def test_cli_exit_codes(
+    tmp_path: Path, rows: Any, records: Any, said: Any, code: int
+) -> None:
+    files = {"arrivals": rows, "destination": records}
+    if said:
+        files["log"] = [
+            {"obligation_id": f"REF-{n:04d}", "claimed_status": "done"} for n in said
+        ]
+    assert run_cli(tmp_path, **files) == code
+
+
+def test_cli_writes_both_reports_and_the_log_changes_no_result(
+    tmp_path: Path, capsys: Any
+) -> None:
+    data = rehearsal()
+    files = {"arrivals": data["rows"], "destination": data["records"]}
+    out, page = tmp_path / "r.json", tmp_path / "r.html"
+    plain = tmp_path / "plain.json"
+    assert run_cli(tmp_path, "--out-json", str(plain), **files) == 1
+    files["log"] = data["claims"]
+    paths = ("--out-json", str(out), "--out-html", str(page))
+    assert run_cli(tmp_path, *paths, "--sample-size", "30", **files) == 1
+    told, untold = json.loads(out.read_text()), json.loads(plain.read_text())
+    assert json.dumps(told["accounting"]) == json.dumps(untold["accounting"])
+    assert untold["worker_overlay"] is None
+    assert len(told["spot_check"]["sample_ids"]) == 30
+    assert told["report_sha256"] in page.read_text(encoding="utf-8")
+    assert out.stat().st_mode & 0o077 == 0
+    printed = capsys.readouterr().out
+    assert (
+        "300 received | 268 done & confirmed | 8 already present | 6 open | "
+        "5 overdue | 8 needs review | 5 repeats/closed" in printed
+    )
+    assert "False worker completion claims: 10" in printed
+
+
+@pytest.mark.parametrize(
+    ("extra", "files"),
+    [
+        ((), {"arrivals": []}),
+        ((), {"arrivals": [{**arrival(1), "referral_id": " "}]}),
+        ((), {"arrivals": [["not", "an", "object"]]}),
+        ((), {"log": [{"claimed_status": "done"}]}),
+        (("--now", "2026-03-10T12:00:00"), {}),
+        (("--now", "today"), {}),
+        (("--sample-size", "-1"), {}),
+        (("--spec", "nowhere.yaml"), {}),
+        (("--destination", "nowhere.json"), {}),
+        (("--out-html", "{tmp}/arrivals.jsonl"), {}),
+        (("--out-html", "{tmp}/out.json"), {}),
+        (("--out-html", "{tmp}/no/such/dir.html"), {}),
+    ],
+)
+def test_cli_refuses_unusable_input(
+    tmp_path: Path, extra: Any, files: Any, capsys: Any
+) -> None:
+    out = tmp_path / "out.json"
+    files = {"arrivals": [arrival(1)], "destination": [record(1)], **files}
+    more = [e.replace("{tmp}", str(tmp_path)) for e in extra]
+    assert run_cli(tmp_path, "--out-json", str(out), *more, **files) == 3
+    assert "expected-reconcile: " in capsys.readouterr().err
+    if "no/such" not in str(extra):
+        assert not out.exists()
+    kept = (tmp_path / "arrivals.jsonl").read_text()
+    assert len(kept.splitlines()) == len(files["arrivals"])
+
+
+def test_bad_files_and_specs_are_refused(tmp_path: Path) -> None:
+    for text in ('{"a": 1, "a": 2}', '{"a": NaN}', '{"a": 1', "3"):
+        path = tmp_path / "x.jsonl"
+        path.write_text(text + "\n")
+        with pytest.raises(ExpectedWorkError):
+            expected_work.load_rows(path, wrapper="arrivals")
+    good = (FIXTURES / "referral_intake.yaml").read_text()
+    for before, after in (
+        ("kind: amount", "kind: money"),
+        ("title:", "titel:"),
+        ("deadline_field: due_at", "timezone: UTC"),
+        ("closed_values: [cancelled, closed]", "timezone: UTC"),
+        ("owner_field: owner", "timezone: Nowhere/Land"),
+        ("name: birth_date", "name: patient_name"),
+    ):
+        assert before in good
+        path = tmp_path / "spec.yaml"
+        path.write_text(good.replace(before, after))
+        with pytest.raises(ExpectedWorkError):
+            ExpectedWorkSpec.load(path)
+
+
+def test_decimals_and_local_times_are_kept_as_written(tmp_path: Path) -> None:
+    path = tmp_path / "x.json"
+    path.write_text('{"arrivals": [{"v": 12345678901234567.10}]}')
+    (row,) = expected_work.load_rows(path, wrapper="arrivals")
+    assert row["v"] == "12345678901234567.10"
+    raw = ExpectedWorkSpec.load(FIXTURES / "purchase_orders.yaml").model_dump()
+    local = ExpectedWorkSpec.model_validate({**raw, "timezone": "America/Toronto"})
+    due = local.deadline({"logged": "2026-01-10 08:00"})
+    assert due == datetime(2026, 1, 10, 13, tzinfo=timezone.utc) + timedelta(hours=48)

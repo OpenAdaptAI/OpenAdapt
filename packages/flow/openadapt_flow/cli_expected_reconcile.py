@@ -1,0 +1,149 @@
+"""CLI: ``openadapt-flow expected-reconcile`` -- did everything that arrived
+get done? See ``docs/EXPECTED_WORK.md``.
+
+    openadapt-flow expected-reconcile --spec intake.yaml \\
+        --arrivals arrivals.jsonl --destination export.json \\
+        --out-json report.json --out-html report.html
+
+Only reads the destination export. Exit 0 when nothing is overdue, needs
+review or was falsely called done; 1 when something is; 3 when the spec or an
+input can't be used (no report is written then). An empty arrival list is
+unusable input, not a clean result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+
+def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser(
+        "expected-reconcile",
+        allow_abbrev=False,
+        help="Account for every item in an arrival list against the "
+        "destination's records, including work that never started; read-only",
+    )
+    p.add_argument(
+        "--spec", required=True, help="an openadapt.expected-work/v1 YAML or JSON"
+    )
+    p.add_argument(
+        "--arrivals", required=True, help="everything that arrived: JSON or JSON Lines"
+    )
+    p.add_argument(
+        "--destination",
+        required=True,
+        help="a read-only export of the destination's records: JSON or JSON Lines",
+    )
+    p.add_argument(
+        "--worker-log",
+        help="what workers said they did: JSON or JSON Lines. Compared "
+        "afterwards; it never changes an item's result",
+    )
+    p.add_argument("--now", help="judge deadlines at this ISO 8601 time")
+    p.add_argument(
+        "--sample-size",
+        type=int,
+        default=22,
+        help="confirmed items to pick for a person to check (default: 22)",
+    )
+    p.add_argument(
+        "--seed", type=int, default=0, help="seed for picking them (default: 0)"
+    )
+    p.add_argument("--out-json", help="write the report as JSON here")
+    p.add_argument("--out-html", help="write the report as one HTML file here")
+    p.set_defaults(func=cmd_expected_reconcile)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Replace ``path`` in one step. The report holds record values, so only
+    its owner can read it (``mkstemp`` makes the file 0600)."""
+
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
+            handle.write(text)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _outputs(args: argparse.Namespace) -> dict[str, Path]:
+    """The report paths, refused when one would replace an input or the other."""
+
+    named = {"json": args.out_json, "html": args.out_html}
+    out = {kind: Path(p) for kind, p in named.items() if p}
+    given = [args.spec, args.arrivals, args.destination, args.worker_log]
+    taken = {Path(p).resolve() for p in given if p}
+    for path in out.values():
+        if path.resolve() in taken:
+            raise ValueError(f"{path} is already an input or the other report")
+        taken.add(path.resolve())
+    return out
+
+
+def _now(text: Optional[str]) -> datetime:
+    if not text:
+        return datetime.now(timezone.utc)
+    moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        raise ValueError("--now needs a time zone, such as 2026-03-02T17:00:00Z")
+    return moment
+
+
+def cmd_expected_reconcile(args: argparse.Namespace) -> int:
+    from openadapt_flow.expected_work import (
+        ExpectedWorkSpec,
+        SnapshotDestinationReader,
+        build_report,
+        load_rows,
+        parse_worker_claims,
+        render_html,
+    )
+    from openadapt_flow.expected_work.report_html import summary_line
+
+    try:
+        outputs = _outputs(args)
+        now = _now(args.now)
+        spec = ExpectedWorkSpec.load(args.spec)
+        arrivals = load_rows(args.arrivals, wrapper="arrivals")
+        if not arrivals:
+            raise ValueError("the arrival list is empty, so nothing can be accounted")
+        claims = (
+            parse_worker_claims(load_rows(args.worker_log, wrapper="claims"))
+            if args.worker_log
+            else None
+        )
+        report = build_report(
+            spec,
+            arrivals,
+            SnapshotDestinationReader.load(spec, args.destination),
+            now=now,
+            worker_claims=claims,
+            sample_size=args.sample_size,
+            seed=args.seed,
+        )
+        texts = {
+            "json": report.model_dump_json(indent=2) + "\n",
+            "html": render_html(report),
+        }
+        for kind, path in outputs.items():
+            _write_private(path, texts[kind])
+    except (OSError, ValueError, OverflowError) as exc:
+        print(f"expected-reconcile: {exc}", file=sys.stderr)
+        return 3
+    print(summary_line(report))
+    records = report.accounting.unmatched_destination_records
+    print(
+        "Unmatched destination records: "
+        + ("not checked" if records is None else str(len(records)))
+    )
+    if report.worker_overlay is not None:
+        print(f"False worker completion claims: {report.false_completion_items}")
+    print(f"Spot check: {report.spot_check.spot_check_status}")
+    return 1 if report.needs_attention else 0
