@@ -1936,6 +1936,7 @@ def main(argv: list[str] | None = None) -> int:
     commons_changed: list[str] = []
     raw_packs: list[Path] = []
     contract_files: list[Path] = []
+    invalid_contract_paths: list[str] = []
     declared_commons_pr = args.declare_commons_pr or (
         os.environ.get("COMMONS_PR_DECLARED", "").strip().lower()
         in {"1", "true", "yes"}
@@ -1948,36 +1949,42 @@ def main(argv: list[str] | None = None) -> int:
                 seen.add(rp)
                 targets.append(sub)
         raw_packs = changed_raw_packs(commons_changed)
-        contract_files = [
-            REPO_ROOT / rel
-            for rel in commons_changed
-            if rel.startswith("commons/contracts/") and rel.endswith(".json") and (REPO_ROOT / rel).is_file()
-        ]
+        for rel in commons_changed:
+            if rel.startswith("commons/contracts/"):
+                full = REPO_ROOT / rel
+                if rel.endswith(".json") and full.is_file():
+                    contract_files.append(full)
+                elif full.exists():
+                    invalid_contract_paths.append(rel)
 
     failures = 0
     raw_results: list[dict[str, Any]] = []
-    for cpath in contract_files:
-        name = cpath.relative_to(REPO_ROOT).as_posix()
-        try:
-            cdata = json.loads(cpath.read_text(encoding="utf-8"))
-            if cdata.get("schema_version") != "commons.operation_contract/1.0":
-                raise ValueError(f"Unsupported contract schema: {cdata.get('schema_version')!r}")
-            if cdata.get("operation") not in {
-                "create_record",
-                "update_field",
-                "approve_or_transition",
-                "export_file",
-                "send_or_submit",
-            }:
-                raise ValueError(f"Unsupported operation: {cdata.get('operation')!r}")
-            raw_results.append({"submission": name, "track": "operation-contract", "passed": True})
-            print(f"PASS [operation contract] {name}")
-        except Exception as exc:
-            failures += 1
-            raw_results.append(
-                {"submission": name, "track": "operation-contract", "passed": False, "error": str(exc)}
-            )
-            print(f"FAIL [operation contract] {name}: {exc}", file=sys.stderr)
+    for bad_rel in invalid_contract_paths:
+        failures += 1
+        err = "Only validated .json operation contracts are allowed under commons/contracts/"
+        raw_results.append({"submission": bad_rel, "track": "operation-contract", "passed": False, "error": err})
+        print(f"FAIL [operation contract] {bad_rel}: {err}", file=sys.stderr)
+
+    if contract_files:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from scripts.commons_operation_verifier import validate_contract
+
+        for cpath in contract_files:
+            name = cpath.relative_to(REPO_ROOT).as_posix()
+            try:
+                cdata = json.loads(cpath.read_text(encoding="utf-8"))
+                errs = validate_contract(cdata)
+                if errs:
+                    raise ValueError("; ".join(errs))
+                raw_results.append({"submission": name, "track": "operation-contract", "passed": True})
+                print(f"PASS [operation contract] {name}")
+            except Exception as exc:
+                failures += 1
+                raw_results.append(
+                    {"submission": name, "track": "operation-contract", "passed": False, "error": str(exc)}
+                )
+                print(f"FAIL [operation contract] {name}: {exc}", file=sys.stderr)
     for pack in raw_packs:
         name = pack.relative_to(REPO_ROOT).as_posix()
         try:
@@ -2009,17 +2016,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.changed_from and not targets:
         # A change to the guides directly under commons/ needs no submission, and
         # neither does a no-code pack, which a maintainer compiles later.
-        others = [rel for rel in commons_changed if not is_commons_doc(rel)]
+        others = [rel for rel in commons_changed if not is_commons_doc(rel) and (REPO_ROOT / rel).exists()]
         in_packs = tuple(
             pack.relative_to(REPO_ROOT).as_posix() + "/" for pack in raw_packs
         )
         docs_only = bool(commons_changed) and (
             not others or is_commons_receipts_only(commons_changed)
         )
+        contracts_valid = bool(contract_files) and not invalid_contract_paths
         raw_only = bool(others) and all(
             rel.startswith(in_packs)
-            or rel.startswith("commons/contracts/")
-            or rel.startswith("commons/harnesses/")
+            or (contracts_valid and rel.startswith("commons/contracts/") and rel.endswith(".json"))
             for rel in others
         )
         if not raw_only and (

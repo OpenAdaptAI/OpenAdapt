@@ -2,8 +2,8 @@
   "schema_version": "commons.operation_contract/1.0",
   "contract_id": "supplier-invoice-draft-bill-v1",
   "operation": "create_record",
-  "description": "Enter a supplier invoice PDF as a draft vendor bill / purchase invoice and confirm persisted fields in a fresh session reopen.",
-  "float_tolerance": 0.01,
+  "description": "Enter a supplier invoice PDF as a draft vendor bill / purchase invoice and confirm exact persisted fields in a fresh session reopen. Portal maps below target the offline HTTP unit-test stubs; real Odoo 17 / ERPNext SPA verification uses Playwright reopen.",
+  "float_tolerance": 0,
   "expected_fields": {
     "vendor_name": "Northwind Lab Supplies Inc.",
     "invoice_number": "INV-2026-8841",

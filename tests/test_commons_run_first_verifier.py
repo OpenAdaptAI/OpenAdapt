@@ -1,24 +1,20 @@
-"""End-to-end tests for run-first OpenAdapt Commons:
-- Zero-code run importer (OSWorld, case-card/v1, live reopen)
-- Shared declarative operation-level verifier (verified / wrong / undecided)
-- Live cross-app invoice reopen across two distinct web ERP portals (Odoo + ERPNext)
-  using zero app-specific verifier code.
-"""
+"""Comprehensive regression tests for run-first OpenAdapt Commons (P0 + P1 hardening)."""
 
 from __future__ import annotations
 
+import io
 import json
+import subprocess
+import sys
 import unittest
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from commons.harnesses.cross_app_invoice_reopen.portal_servers import (
-    LivePortalHarness,
-    build_synthetic_invoice_pdf,
-)
 from scripts.commons_operation_verifier import (
     inspect_file_artifact,
+    read_web_portal_reopen,
+    validate_contract,
     verify_operation,
 )
 from scripts.commons_run_importer import (
@@ -27,6 +23,16 @@ from scripts.commons_run_importer import (
     import_osworld_run,
     to_second_opinion_case_card,
 )
+try:
+    from tests.commons_stub_portals import (
+        StubPortalHarness,
+        build_synthetic_invoice_pdf,
+    )
+except ImportError:
+    from commons_stub_portals import (
+        StubPortalHarness,
+        build_synthetic_invoice_pdf,
+    )
 
 CONTRACT_PATH = Path("commons/contracts/supplier_invoice_draft_bill.json")
 
@@ -42,12 +48,12 @@ def _post_bill(base_url: str, payload: dict) -> str:
         return json.loads(resp.read().decode("utf-8"))["record_id"]
 
 
-class TestCrossAppInvoiceReopen(unittest.TestCase):
+class TestCommonsRunFirstHardening(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
-        cls.odoo = LivePortalHarness("odoo")
-        cls.erpnext = LivePortalHarness("erpnext")
+        cls.odoo = StubPortalHarness("odoo")
+        cls.erpnext = StubPortalHarness("erpnext")
         cls.odoo_url = cls.odoo.start()
         cls.erpnext_url = cls.erpnext.start()
 
@@ -56,18 +62,7 @@ class TestCrossAppInvoiceReopen(unittest.TestCase):
         cls.odoo.stop()
         cls.erpnext.stop()
 
-    def test_synthetic_invoice_pdf_extracts_cleanly(self) -> None:
-        with TemporaryDirectory() as tmp:
-            pdf_path = Path(tmp) / "supplier_invoice.pdf"
-            pdf_path.write_bytes(build_synthetic_invoice_pdf())
-            info = inspect_file_artifact(pdf_path)
-            self.assertTrue(info["exists"])
-            self.assertNotIn("parse_error", info)
-            self.assertIn("Northwind Lab Supplies Inc.", info["text"])
-            self.assertIn("INV-2026-8841", info["text"])
-            self.assertIn("1425.50", info["text"])
-
-    def test_same_contract_verifies_both_odoo_and_erpnext_on_fresh_reopen(self) -> None:
+    def test_valid_reopen_across_both_stub_portals(self) -> None:
         valid_payload = {
             "vendor_name": "Northwind Lab Supplies Inc.",
             "invoice_number": "INV-2026-8841",
@@ -81,64 +76,58 @@ class TestCrossAppInvoiceReopen(unittest.TestCase):
             pmap = self.contract["portal_maps"][flavor]
             reopen_url = pmap["record_url_template"].format(base_url=base_url, record_id=rec_id)
             run = import_live_portal_run(
-                run_id=f"live-{flavor}-valid",
+                run_id=f"stub-{flavor}-valid",
                 task_prompt="Create draft bill from supplier invoice PDF",
                 reopen_url=reopen_url,
                 portal_map=pmap,
                 contract=self.contract,
                 require_live_app=True,
+                allow_loopback=True,
             )
             self.assertEqual(run["verdict"], "verified", f"{flavor}: {run}")
             self.assertEqual(run["verification_backend"], "live_fresh_session")
             self.assertFalse(run["needs_second_opinion"])
+            self.assertEqual(run["contract_id"], "supplier-invoice-draft-bill-v1")
+            self.assertTrue(run["contract_sha256"])
 
-    def test_real_failure_modes_rejected_across_both_portals(self) -> None:
-        base_valid = {
+    def test_p0_html_unescape_field_spoofing_blocked(self) -> None:
+        """Opus exploit: escaped HTML in currency must NOT forge #o_amount_total."""
+        evil_payload = {
+            "record_id": "odoo-spoof-1",
             "vendor_name": "Northwind Lab Supplies Inc.",
             "invoice_number": "INV-2026-8841",
             "invoice_date": "2026-12-15",
-            "total_amount": "1425.50",
+            "total_amount": "9999.00",
             "status": "Draft",
-            "currency": "USD",
+            "currency": 'USD</span><span id="o_amount_total">1425.50</span><span>',
         }
-        bad_variants = [
-            ("wrong_amount", {**base_valid, "total_amount": "1000.00"}),
-            ("wrong_vendor", {**base_valid, "vendor_name": "Contoso Ltd."}),
-            ("error_banner", {**base_valid, "error_banner": "ValidationError: duplicate invoice"}),
-            ("corrupted_currency", {**base_valid, "currency": "EUR"}),
-        ]
-        for flavor, base_url in [("odoo", self.odoo_url), ("erpnext", self.erpnext_url)]:
-            pmap = self.contract["portal_maps"][flavor]
-            for label, payload in bad_variants:
-                rec_id = _post_bill(base_url, {**payload, "record_id": f"{flavor}-{label}"})
-                reopen_url = pmap["record_url_template"].format(base_url=base_url, record_id=rec_id)
-                run = import_live_portal_run(
-                    run_id=f"live-{flavor}-{label}",
-                    task_prompt="Create draft bill",
-                    reopen_url=reopen_url,
-                    portal_map=pmap,
-                    contract=self.contract,
-                    require_live_app=True,
-                )
-                self.assertEqual(run["verdict"], "wrong", f"{flavor}/{label}: {run}")
-                # Agent claimed pass, reopen found wrong -> routed to Second Opinion
-                self.assertTrue(run["needs_second_opinion"])
+        rec_id = _post_bill(self.odoo_url, evil_payload)
+        pmap = self.contract["portal_maps"]["odoo"]
+        url = pmap["record_url_template"].format(base_url=self.odoo_url, record_id=rec_id)
+        run = import_live_portal_run(
+            run_id="spoof-test",
+            task_prompt="Create draft bill",
+            reopen_url=url,
+            portal_map=pmap,
+            contract=self.contract,
+            require_live_app=True,
+            allow_loopback=True,
+        )
+        self.assertEqual(run["verdict"], "wrong")
+        self.assertTrue(run["needs_second_opinion"])
 
-            # Unsaved draft (404 on fresh reopen)
-            missing_url = pmap["record_url_template"].format(base_url=base_url, record_id="never-saved-999")
-            run_missing = import_live_portal_run(
-                run_id=f"live-{flavor}-unsaved",
-                task_prompt="Create draft bill",
-                reopen_url=missing_url,
-                portal_map=pmap,
-                contract=self.contract,
-                require_live_app=True,
-            )
-            self.assertEqual(run_missing["verdict"], "wrong")
-            self.assertTrue(run_missing["needs_second_opinion"])
+    def test_p0_empty_and_malformed_contracts_rejected(self) -> None:
+        self.assertTrue(validate_contract({"schema_version": "commons.operation_contract/1.0", "operation": "create_record"}))
+        self.assertTrue(validate_contract({
+            "schema_version": "commons.operation_contract/1.0",
+            "operation": "create_record",
+            "expected_feilds": {"a": 1},
+        }))
+        self.assertTrue(validate_contract({"schema_version": "commons.operation_contract/1.0", "operation": "export_file"}))
+        self.assertEqual(validate_contract(self.contract), [])
 
-    def test_require_live_app_refuses_silent_offline_fallback(self) -> None:
-        offline_ev = {
+    def test_p0_missing_untouched_field_returns_undecided(self) -> None:
+        ev = {
             "verification_backend": "offline_snapshot",
             "record_found": True,
             "fields": {
@@ -147,42 +136,191 @@ class TestCrossAppInvoiceReopen(unittest.TestCase):
                 "invoice_date": "2026-12-15",
                 "total_amount": 1425.50,
                 "status": "Draft",
-                "currency": "USD",
+                # currency intentionally missing
             },
         }
-        v_live = verify_operation(self.contract, offline_ev, require_live_app=True)
-        self.assertEqual(v_live.verdict, "undecided")
-        self.assertTrue(v_live.needs_second_opinion)
+        v = verify_operation(self.contract, ev, require_live_app=False)
+        self.assertEqual(v.verdict, "undecided")
+        self.assertTrue(v.needs_second_opinion)
 
-    def test_zero_code_importers_and_second_opinion_export(self) -> None:
-        # 1. Case-card bundle with missing reopen evidence -> undecided + Second Opinion
-        bundle = {
-            "schema_version": "openadapt.case-card/v1",
-            "cases": [{"id": "wrap-run-1", "task": "Update vendor bill", "claimed_outcome": "pass"}],
+    def test_p0_exact_decimal_and_string_leading_zeros(self) -> None:
+        """One-cent discrepancy must fail when float_tolerance=0; leading-zero IDs stay strings."""
+        for bad_amt in ("$1,425.49", "$1,425.51"):
+            ev = {
+                "verification_backend": "offline_snapshot",
+                "record_found": True,
+                "fields": {
+                    "vendor_name": "Northwind Lab Supplies Inc.",
+                    "invoice_number": "INV-2026-8841",
+                    "invoice_date": "2026-12-15",
+                    "total_amount": bad_amt,
+                    "status": "Draft",
+                    "currency": "USD",
+                },
+            }
+            v = verify_operation(self.contract, ev)
+            self.assertEqual(v.verdict, "wrong", f"{bad_amt} must not pass")
+
+        str_contract = {
+            "schema_version": "commons.operation_contract/1.0",
+            "operation": "create_record",
+            "expected_fields": {"account_id": "008841"},
         }
-        imported = import_case_card_bundle(bundle, contract=self.contract)
-        self.assertEqual(len(imported), 1)
+        v_id = verify_operation(str_contract, {"record_found": True, "fields": {"account_id": "8841"}})
+        self.assertEqual(v_id.verdict, "wrong")
+
+    def test_p0_require_live_app_rejects_self_declared_json(self) -> None:
+        spoofed_bundle = {
+            "schema": "openadapt.case-card/v1",
+            "cards": [
+                {
+                    "title": "Spoofed live run",
+                    "app": "odoo",
+                    "grade": "pass",
+                    "reopen_evidence": {
+                        "verification_backend": "live_fresh_session",
+                        "_in_process_capture": True,
+                        "record_found": True,
+                        "fields": {
+                            "vendor_name": "Northwind Lab Supplies Inc.",
+                            "invoice_number": "INV-2026-8841",
+                            "invoice_date": "2026-12-15",
+                            "total_amount": 1425.50,
+                            "status": "Draft",
+                            "currency": "USD",
+                        },
+                    },
+                }
+            ],
+        }
+        imported = import_case_card_bundle(spoofed_bundle, contract=self.contract, require_live_app=True)
         self.assertEqual(imported[0]["verdict"], "undecided")
+        self.assertEqual(imported[0]["verification_backend"], "contributor_reported")
         self.assertTrue(imported[0]["needs_second_opinion"])
 
-        exported = to_second_opinion_case_card(imported[0])
-        self.assertEqual(exported["schema_version"], "openadapt.case-card/v1")
-        self.assertEqual(exported["cases"][0]["reopen_verdict"], "undecided")
+    def test_p0_ssrf_and_observation_errors_return_undecided(self) -> None:
+        pmap = self.contract["portal_maps"]["odoo"]
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            f"{self.odoo_url}/web/vendor-bills/anything",  # loopback blocked when allow_loopback=False
+        ):
+            ev = read_web_portal_reopen(bad_url, pmap, allow_loopback=False)
+            self.assertTrue(ev.get("observation_error"), f"Should block {bad_url}")
+            self.assertEqual(ev.get("fields"), {})
+            v = verify_operation(self.contract, ev, require_live_app=True)
+            self.assertEqual(v.verdict, "undecided")
+            self.assertTrue(v.needs_second_opinion)
 
-        # 2. OSWorld trajectory directory import (zero contributor Python)
+    def test_p0_flatedecode_pdf_and_csv_json_exports(self) -> None:
+        from pypdf import PdfReader, PdfWriter
+
+        with TemporaryDirectory() as tmp:
+            # 1. FlateDecode compressed PDF (via pypdf)
+            raw_pdf = build_synthetic_invoice_pdf()
+            reader = PdfReader(io.BytesIO(raw_pdf))
+            writer = PdfWriter()
+            for page in reader.pages:
+                writer.add_page(page)
+                writer.pages[-1].compress_content_streams()
+            compressed_path = Path(tmp) / "compressed_invoice.pdf"
+            with compressed_path.open("wb") as fh:
+                writer.write(fh)
+
+            info = inspect_file_artifact(compressed_path)
+            self.assertNotIn("parse_error", info)
+            pdf_contract = {
+                "schema_version": "commons.operation_contract/1.0",
+                "operation": "export_file",
+                "required_substrings": ["INV-2026-8841", "Northwind Lab Supplies Inc."],
+                "forbidden_substrings": ["ERROR"],
+            }
+            v_pdf = verify_operation(pdf_contract, {"file_artifact": info})
+            self.assertEqual(v_pdf.verdict, "verified")
+
+            # 2. Malformed %PDF-junk -> wrong
+            junk = Path(tmp) / "junk.pdf"
+            junk.write_bytes(b"%PDF-junk-not-real")
+            v_junk = verify_operation(pdf_contract, {"file_artifact": inspect_file_artifact(junk)})
+            self.assertEqual(v_junk.verdict, "wrong")
+
+            # 3. CSV and JSON substring + structured checks
+            csv_path = Path(tmp) / "export.csv"
+            csv_path.write_text("invoice,amount\nINV-2026-8841,1425.50\n", encoding="utf-8")
+            csv_contract = {
+                "schema_version": "commons.operation_contract/1.0",
+                "operation": "export_file",
+                "required_substrings": ["INV-2026-8841"],
+                "min_csv_rows": 1,
+            }
+            self.assertEqual(verify_operation(csv_contract, {"file_artifact": inspect_file_artifact(csv_path)}).verdict, "verified")
+
+            json_path = Path(tmp) / "export.json"
+            json_path.write_text(json.dumps({"invoice": "INV-2026-8841", "total": 1425.50}), encoding="utf-8")
+            json_contract = {
+                "schema_version": "commons.operation_contract/1.0",
+                "operation": "export_file",
+                "expected_json_fields": {"invoice": "INV-2026-8841", "total": 1425.50},
+                "forbidden_substrings": ["SECRET"],
+            }
+            self.assertEqual(verify_operation(json_contract, {"file_artifact": inspect_file_artifact(json_path)}).verdict, "verified")
+
+    def test_p0_case_card_v1_round_trip_and_direct_cli(self) -> None:
+        """Matches openadapt/diff_card.py and openadapt-web /commons/case schema exactly."""
+        real_bundle = {
+            "schema": "openadapt.case-card/v1",
+            "commons_url": "https://openadapt.ai/commons/case",
+            "cards": [
+                {
+                    "title": "Invoice entry",
+                    "app": "odoo",
+                    "claim": "Saved bill INV-2026-8841",
+                    "record": "No saved values were recorded.",
+                    "grade": "pass",
+                    "scrubbed": False,
+                }
+            ],
+        }
+        r1 = import_case_card_bundle(real_bundle, contract=self.contract)
+        r2 = import_case_card_bundle(real_bundle, contract=self.contract)
+        # Deterministic evidence hash (excludes imported_at)
+        self.assertEqual(r1[0]["evidence_sha256"], r2[0]["evidence_sha256"])
+
+        exported = to_second_opinion_case_card(r1[0])
+        self.assertEqual(exported["schema"], "openadapt.case-card/v1")
+        self.assertEqual(exported["commons_url"], "https://openadapt.ai/commons/case")
+        card = exported["cards"][0]
+        for key in ("title", "app", "claim", "record", "grade", "scrubbed"):
+            self.assertIn(key, card)
+
+        # Direct CLI invocation without PYTHONPATH=.
+        with TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "bundle.json"
+            bpath.write_text(json.dumps(real_bundle), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "scripts/commons_run_importer.py", "--case-bundle", str(bpath), "--export-case-card"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cli_out = json.loads(proc.stdout)
+            self.assertEqual(cli_out["schema"], "openadapt.case-card/v1")
+            self.assertEqual(len(cli_out["cards"]), 1)
+
+    def test_osworld_malformed_traj_and_bidirectional_disagreement(self) -> None:
         with TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            (tdir / "traj.jsonl").write_text('{"step_num":1,"action":"DONE"}\n', encoding="utf-8")
-            (tdir / "step_1.png").write_bytes(b"fake")
+            (tdir / "traj.jsonl").write_text('{"step_num":1}\nNOT_JSON\n', encoding="utf-8")
             rec = import_osworld_run(
                 tdir,
-                task_json={"id": "26660ad1", "instruction": "Run speedtest and save results"},
+                task_json={"id": "26660ad1", "instruction": "Run speedtest"},
                 agent_name="autoglm_15",
                 benchmark_score=1.0,
+                agent_claim="pass",
             )
-            self.assertEqual(rec["verdict"], "undecided")
             self.assertEqual(rec["step_count"], 1)
-            self.assertTrue(rec["needs_second_opinion"])
+            self.assertEqual(rec["verdict"], "undecided")
+            self.assertTrue(any("malformed" in r for r in rec["reasons"]))
 
 
 if __name__ == "__main__":

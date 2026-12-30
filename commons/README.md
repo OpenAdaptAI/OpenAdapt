@@ -6,11 +6,11 @@ OpenAdapt Commons is a public record of desktop and web agent runs paired with f
 
 The default unit of contribution is **a real agent run + reopen evidence + verdict**, not a hand-written Python fixture:
 
-1. **Import a run with zero Python** using `scripts/commons_run_importer.py` (supports public benchmark trajectories such as OSWorld, `openadapt.case-card/v1` bundles from `openadapt.wrap` / `diff-card` / `/commons/case`, or live web portal reopens).
-2. **Verify against a reusable declarative operation contract** (`commons/contracts/*.json` via `scripts/commons_operation_verifier.py`) covering `create_record`, `update_field`, `approve_or_transition`, `export_file`, and `send_or_submit`. Adding a new web portal (proprietary SaaS or open-source ERP) requires only a declarative `portal_maps` selector entry, not custom verifier code.
-3. **Route uncertainty to Second Opinion**: any run that is `undecided` (e.g., screenshot-only without fresh-session field readback) or where the reopen check disagrees with the agent's claim exports directly to `openadapt.case-card/v1` for blind human review on [openadapt.ai/commons/second-opinion](https://openadapt.ai/commons/second-opinion).
+1. **Import a run with zero Python** using `scripts/commons_run_importer.py` (supports `openadapt.case-card/v1` bundles from `openadapt.wrap` / `diff-card` / `/commons/case`, OSWorld trajectory directories, or fresh-session web portal reopens).
+2. **Verify against a reusable declarative operation contract** (`commons/contracts/*.json` via `scripts/commons_operation_verifier.py`) covering `create_record`, `update_field`, `approve_or_transition`, `export_file`, and `send_or_submit`. Public `portal_maps` in this repository cover **open-source apps only** (proprietary EHR, ERP, payer, and carrier Portal Packs remain private under our open-core boundary).
+3. **Route uncertainty to Second Opinion**: any run that is `undecided` (missing reopen fields, ambiguous selectors, auth/network errors) or where the reopen check disagrees with the agent's claim exports to a scrubbed `openadapt.case-card/v1` bundle accepted by [openadapt.ai/commons/case](https://openadapt.ai/commons/case).
 
-See [`commons/contracts/supplier_invoice_draft_bill.json`](contracts/supplier_invoice_draft_bill.json) and [`commons/harnesses/cross_app_invoice_reopen/`](harnesses/cross_app_invoice_reopen/) for the cross-app reference harness (supplier invoice PDF -> live Odoo-style and ERPNext-style web portals, verified by an independent fresh session reopening the saved record with zero app-specific verifier code).
+See [`commons/contracts/supplier_invoice_draft_bill.json`](contracts/supplier_invoice_draft_bill.json) and [`tests/commons_stub_portals.py`](../tests/commons_stub_portals.py) for the offline HTTP stub test harness (unit-testing the shared verifier across two distinct HTML layouts with zero app-specific verifier code). For real containerized Odoo 17 verification, see [`benchmarks/real_apps/apps/odoo17/`](../benchmarks/real_apps/apps/odoo17/) and `read_playwright_portal_reopen` in `scripts/commons_operation_verifier.py`.
 
 ## Legacy maturity tiers (hand-written fixture PRs)
 
