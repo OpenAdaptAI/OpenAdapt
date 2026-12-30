@@ -140,13 +140,13 @@ def _point_in_same_control(
     """
     bx, by, bw, bh = box
     px, py = point
-    if bx <= px <= bx + bw and by <= py <= by + bh:
-        return True
     ph, pw = int(pixels.shape[0]), int(pixels.shape[1])
     pad = min(4, max(2, bh // 4))
-    if py < by or py > by + bh:
-        y0 = max(0, min(by + bh // 2, py))
-        y1 = min(ph, max(by + bh // 2, py) + 1)
+    cy = by + bh // 2
+    cx = bx + bw // 2
+    if py != cy:
+        y0 = max(0, min(cy, py))
+        y1 = min(ph, max(cy, py) + 1)
         if y1 - y0 >= 2:
             left = max(0, min(bx, px))
             right = min(pw, max(bx + bw, px + 1))
@@ -172,9 +172,9 @@ def _point_in_same_control(
                     has_margin[:] = True
                 if bool((full_cross & has_margin).any()):
                     return False
-    if px < bx or px > bx + bw:
-        x0 = max(0, min(bx + bw // 2, px))
-        x1 = min(pw, max(bx + bw // 2, px) + 1)
+    if px != cx:
+        x0 = max(0, min(cx, px))
+        x1 = min(pw, max(cx, px) + 1)
         if x1 - x0 >= 2:
             top = max(0, min(by, py))
             bot = min(ph, max(by + bh, py + 1))
@@ -314,7 +314,7 @@ class PointerChecks(_Base):
 
         def _dist_to_point(item: tuple[Region, str]) -> tuple[int, float]:
             bx, by, bw, bh = item[0]
-            inside = 0 if (bx <= px <= bx + bw and by <= py <= by + bh) else 1
+            inside = 0 if (bx <= px < bx + bw and by <= py < by + bh) else 1
             dx = max(bx - px, 0, px - (bx + bw))
             dy = max(by - py, 0, py - (by + bh))
             return (inside, float(dx * dx + dy * dy))

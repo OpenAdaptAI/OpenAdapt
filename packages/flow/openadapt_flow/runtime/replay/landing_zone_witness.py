@@ -358,6 +358,72 @@ def _parts_at_click(
     return parts
 
 
+def _crosses_boundary(
+    frame: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], size: tuple[int, int]
+) -> bool:
+    """Whether moving from ``p0`` to ``p1`` crosses a straight control or row boundary.
+
+    Prevents template alignment slack from accepting a click that landed across
+    a table rule, button border, or background-color seam from the target.
+    """
+    x0, y0 = p0
+    x1, y1 = p1
+    if x0 == x1 and y0 == y1:
+        return False
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    vw, vh = size
+    if y0 != y1:
+        lo_y = max(0, min(y0, y1))
+        hi_y = min(h, max(y0, y1) + 1)
+        if hi_y - lo_y >= 2:
+            half_x = min(20, max(12, vw // 3))
+            cx = (x0 + x1) // 2
+            lo_x = max(0, cx - half_x)
+            hi_x = min(w, cx + half_x)
+            if hi_x - lo_x >= 6:
+                band = frame[lo_y:hi_y, lo_x:hi_x].astype(np.float32)
+                step = np.abs(np.diff(band, axis=0))
+                if step.ndim == 3:
+                    step = step.max(axis=2)
+                if bool(((step >= _EDGE_STEP).mean(axis=1) >= 0.90).any()):
+                    return True
+    if x0 != x1:
+        lo_x = max(0, min(x0, x1))
+        hi_x = min(w, max(x0, x1) + 1)
+        if hi_x - lo_x >= 2:
+            half_y = min(20, max(10, vh // 3))
+            cy = (y0 + y1) // 2
+            lo_y = max(0, cy - half_y)
+            hi_y = min(h, cy + half_y)
+            if hi_y - lo_y >= 6:
+                band = frame[lo_y:hi_y, lo_x:hi_x].astype(np.float32)
+                step = np.abs(np.diff(band, axis=1))
+                if step.ndim == 3:
+                    step = step.max(axis=2)
+                if bool(((step >= _EDGE_STEP).mean(axis=0) >= 0.90).any()):
+                    return True
+    return False
+
+
+def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Binary dilation of a 2D boolean mask by ``radius`` pixels (pure NumPy)."""
+    out = mask.copy()
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            if dy == 0 and dx == 0:
+                continue
+            src_y0 = max(0, -dy)
+            src_y1 = mask.shape[0] - max(0, dy)
+            src_x0 = max(0, -dx)
+            src_x1 = mask.shape[1] - max(0, dx)
+            dst_y0 = max(0, dy)
+            dst_y1 = mask.shape[0] - max(0, -dy)
+            dst_x0 = max(0, dx)
+            dst_x1 = mask.shape[1] - max(0, -dx)
+            out[dst_y0:dst_y1, dst_x0:dst_x1] |= mask[src_y0:src_y1, src_x0:src_x1]
+    return out
+
+
 def _patch_similarity(
     frame: np.ndarray,
     point: tuple[int, int],
@@ -406,40 +472,21 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Also track blank interior regions of the reference (central half,
-        # border-inset interior, and grid tiles) so an empty button reference
-        # whose outer corners sit in border tiles cannot match a live button
-        # with new text (e.g. "Delete"), while intact off-center crops still
-        # match cleanly because both reference and live stay blank there.
-        blank_tiles: list[tuple[int, int, int, int]] = []
-        seen_blank: set[tuple[int, int, int, int]] = set()
-
-        def _maybe_add_blank(bx: int, by: int, bw: int, bh: int) -> None:
-            key = (bx, by, bw, bh)
-            if bw < 4 or bh < 4 or key in seen_blank:
-                return
-            if float(want[by : by + bh, bx : bx + bw].std()) < _DETAIL_STD / 2:
-                seen_blank.add(key)
-                blank_tiles.append(key)
-
-        _maybe_add_blank(vw // 4, vh // 4, vw - 2 * (vw // 4), vh - 2 * (vh // 4))
-        ix = min(6, max(4, vw // 8))
-        iy = min(6, max(4, vh // 6))
-        if vw - 2 * ix >= 4 and vh - 2 * iy >= 4:
-            _maybe_add_blank(ix, iy, vw - 2 * ix, vh - 2 * iy)
-        cols = max(2, vw // 24) if vw >= 24 else 1
-        rows = max(2, vh // 16) if vh >= 16 else 1
-        for r in range(rows):
-            ry0, ry1 = (r * vh) // rows, ((r + 1) * vh) // rows
-            for c in range(cols):
-                rx0, rx1 = (c * vw) // cols, ((c + 1) * vw) // cols
-                _maybe_add_blank(rx0, ry0, rx1 - rx0, ry1 - ry0)
+        # Pixel-accurate blank-interior mask: every pixel at least 2px away
+        # from any detail in the reference template is guaranteed blank, so a
+        # newly drawn icon or label anywhere inside an empty reference button
+        # (even near the border or shifted by alignment slack) is caught.
+        ref_blank = ~_dilate_mask(np.abs(want) >= _DETAIL_STD / 2, 2)
+        has_blank = int(ref_blank.sum()) >= 16
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
                 oy, ox = divmod(int(flat), int(scores.shape[1]))
                 score = float(signed[oy, ox])
                 if score <= best:
+                    continue
+                aligned_point = (px + (x0 + ox) - x, py + (y0 + oy) - y)
+                if _crosses_boundary(frame, (px, py), aligned_point, (vw, vh)):
                     continue
                 candidate_detail = _detail(window[oy : oy + vh, ox : ox + vw])
                 for cx, cy, cw, ch in parts:
@@ -451,12 +498,13 @@ def _patch_similarity(
                     else:
                         shown = want[cy : cy + ch, cx : cx + cw]
                         score = min(score, sign * _ncc(shown, got))
-                if score > best:
-                    for cx, cy, cw, ch in blank_tiles:
-                        got = candidate_detail[cy : cy + ch, cx : cx + cw]
-                        if float(got.std()) >= _DETAIL_STD:
-                            score = 0.0  # new text/detail appeared where reference was blank
-                            break
+                if score > best and has_blank:
+                    extra = np.abs(candidate_detail[ref_blank])
+                    if (
+                        float(extra.std()) >= _DETAIL_STD
+                        or int((extra >= 2.5 * _DETAIL_STD).sum()) >= 8
+                    ):
+                        score = 0.0  # new text/icon appeared where reference was blank
                 if sign == 1 or score >= _MIN_INVERTED:
                     best = max(best, score)
         if best >= _CLEAR_MATCH:

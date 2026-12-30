@@ -1462,3 +1462,98 @@ def test_intact_off_centre_table_crops_still_match(size, off_centre):
     assert intact.corroborated and intact.patch_similarity > 0.95
     erased = verify_landing_zone(_table_without(5), (x, y), reference_crop_png=crop)
     assert not erased.corroborated and erased.patch_similarity < 0.2
+
+
+def test_off_centre_crop_refuses_click_across_table_row_rule(tmp_path):
+    """Template alignment slack must never accept a click across a row boundary."""
+    rx, ry = _row_point(5)
+    x, y = rx + 20, ry - 10  # inside Ship row
+    w, h = 60, 32
+    box = (x - w // 2, y - h // 2, w, h)
+    crop = _crop(_table(), box)
+    # 5px higher lands above the horizontal row rule inside Hold.
+    wrong_row = verify_landing_zone(_table(), (x, y - 5), reference_crop_png=crop)
+    assert not wrong_row.corroborated and wrong_row.reason == "patch_mismatch"
+
+    # Also verified end-to-end at 125% zoom through the real resolver.
+    base = Image.open(io.BytesIO(_table()))
+    zoomed = _png(
+        base.resize(
+            (int(round(base.width * 1.25)), int(round(base.height * 1.25))),
+            resample=Image.Resampling.LANCZOS,
+        )
+    )
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "t.png").write_bytes(crop)
+    step = Step(
+        id="s",
+        intent="ship row",
+        action=ActionKind.CLICK,
+        anchor=Anchor(template="templates/t.png", region=box, click_point=(x, y)),
+    )
+    zx, zy = int(round(x * 1.25)), int(round((y - 5) * 1.25))
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([zoomed]), {"s": (zx, zy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_compact_16px_stacked_buttons_refuse_click_at_seam(tmp_path):
+    """On compact 16px buttons where Edit's OCR box touches y=218, clicking y=218 must refuse."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    draw.rectangle((140, 202, 250, 217), fill=(37, 99, 235))
+    draw.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.rectangle((140, 218, 250, 233), fill=(220, 38, 38))
+    draw.text((195, 226), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (140, 202, 110, 16))
+
+    error, result, backend = _act(
+        tmp_path, (195, 218), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+
+    ok_err, _ok_res, ok_backend = _act(
+        tmp_path, (195, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert ok_err is None and ok_backend.events == [("click", 195, 210)]
+
+
+def test_empty_button_reference_refuses_newly_drawn_off_centre_icon(tmp_path):
+    """Empty 64x36 blue button with 7px background must refuse a newly drawn white 'x' 19px left of centre."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).rectangle(
+        (x + 7, y + 7, x + w - 8, y + h - 8), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ld = ImageDraw.Draw(live_img)
+    ix, iy = cx - 19, cy
+    ld.line((ix - 4, iy - 4, ix + 4, iy + 4), fill=(255, 255, 255), width=2)
+    ld.line((ix - 4, iy + 4, ix + 4, iy - 4), fill=(255, 255, 255), width=2)
+
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty.png",
+            region=(x, y, w, h),
+            click_point=(cx, cy),
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
