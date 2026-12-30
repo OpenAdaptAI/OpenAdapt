@@ -626,3 +626,185 @@ def test_sources_and_steps_that_make_no_sense() -> None:
         Step(id="s", intent="k", action=ActionKind.KEY, key="a", extract=SCHEDULE)
     with pytest.raises(ValidationError, match="reversible"):
         _step(risk="irreversible")
+
+
+def test_native_identity_and_conflicting_content_are_case_sensitive(web: Any) -> None:
+    spec, html = _table(
+        "<tr><td>A</td><td>Signed</td></tr><tr><td>a</td><td>signed</td></tr>"
+    )
+    result = _read(web, spec, html)
+    assert [row.record_key for row in result.rows] == ["A", "a"]
+    spec, html = _table(
+        "<tr><td>A</td><td>Signed</td></tr><tr><td>A</td><td>signed</td></tr>"
+    )
+    assert _halts(web, spec, html) == "duplicate_identity_conflict"
+
+
+def test_repeated_identical_totals_are_ambiguous(web: Any) -> None:
+    assert (
+        _halts(web, SCHEDULE, _schedule(TWO) + "<p>Total number of appointments: 2</p>")
+        == "total_not_found"
+    )
+    assert (
+        _halts(
+            web, SCHEDULE, _schedule("", "0") + "<p>Total number of appointments: 0</p>"
+        )
+        == "empty_not_stated"
+    )
+
+
+def test_frame_replacement_and_cross_origin_refuse_without_rows(web: Any) -> None:
+    web.page.set_content("<iframe name=child></iframe>")
+    child = web.page.frames[-1]
+    child.set_content(_schedule(TWO))
+    spec = SCHEDULE.model_copy(update={"frame_path": ('iframe[name="child"]',)})
+
+    def replace_frame(_seconds: float) -> None:
+        web.page.evaluate(
+            "document.querySelector('iframe').outerHTML = '<iframe name=child></iframe>'"
+        )
+        web.page.frames[-1].set_content(_schedule(TWO))
+
+    with pytest.raises(ExtractHalt, match="page_unreadable"):
+        extract_records(web, spec, timeout_s=2, sleep=replace_frame)
+
+    web.page.context.route(
+        "http://127.0.0.1:9/**",
+        lambda route: route.fulfill(
+            body='<iframe name=child src="http://localhost:9/other"></iframe>'
+        ),
+    )
+    web.page.context.route(
+        "http://localhost:9/**",
+        lambda route: route.fulfill(body=_schedule(TWO)),
+    )
+    web.page.goto("http://127.0.0.1:9/list")
+    with pytest.raises(ExtractHalt, match="page_unreadable"):
+        extract_records(web, spec, timeout_s=2)
+
+
+def test_same_frame_navigation_during_settle_is_refused(web: Any) -> None:
+    web.page.context.route(
+        "http://127.0.0.1:9/**",
+        lambda route: route.fulfill(body=_schedule(TWO)),
+    )
+    web.page.goto("http://127.0.0.1:9/list")
+
+    def navigate(_seconds: float) -> None:
+        web.page.goto("http://127.0.0.1:9/another-chart")
+
+    with pytest.raises(ExtractHalt, match="page_unreadable"):
+        extract_records(web, SCHEDULE, timeout_s=2, sleep=navigate)
+
+
+def test_no_fence_refuses_before_click(web: Any, monkeypatch: Any) -> None:
+    spec, html = _paged()
+    _open(web, html)
+    monkeypatch.setattr(web, "write_fence", None)
+    with pytest.raises(ExtractHalt, match="pager_unusable"):
+        extract_records(web, spec, timeout_s=3)
+    assert web.page.locator("td").all_text_contents() == [
+        "A",
+        "row A",
+        "B",
+        "row B",
+    ]
+
+
+def test_control_swapped_during_authorization_never_clicks(web: Any) -> None:
+    spec, html = _paged()
+    _open(web, html)
+
+    def swap() -> None:
+        web.page.evaluate("""
+          const next = document.querySelector('#next');
+          const replacement = next.cloneNode(true);
+          replacement.onclick = () => window.clicked = true;
+          next.replaceWith(replacement);
+        """)
+
+    with pytest.raises(ExtractHalt, match="pager_unusable"):
+        extract_records(web, spec, timeout_s=3, authorize=swap)
+    assert web.page.evaluate("Boolean(window.clicked)") is False
+
+
+def test_stop_during_capture_refuses_before_publication(web: Any) -> None:
+    web.page.set_content(_schedule(TWO))
+    stopped = False
+
+    def sleep_then_stop(_seconds: float) -> None:
+        nonlocal stopped
+        stopped = True
+
+    with pytest.raises(ExtractHalt, match="not_authorized"):
+        extract_records(
+            web,
+            SCHEDULE,
+            timeout_s=2,
+            sleep=sleep_then_stop,
+            check_active=lambda: "stopped" if stopped else None,
+        )
+
+
+def test_deadline_is_not_reset_between_pages(web: Any) -> None:
+    spec, html = _paged()
+    _open(web, html)
+    with pytest.raises(ExtractHalt):
+        extract_records(web, spec, timeout_s=0.7)
+    # Three pages take at least two fence tails and two settle intervals.
+    assert web.page.locator("td").first.inner_text() != "E"
+
+
+def test_struck_attribute_and_check_are_refused(web: Any) -> None:
+    spec, html = _table('<tr><td><s><span id="A">X</span></s></td><td>x</td></tr>')
+    spec = spec.model_copy(
+        update={
+            "sources": {
+                **spec.sources,
+                "code": PageFieldSource(selector="span", attribute="id"),
+            }
+        }
+    )
+    assert _halts(web, spec, html) == "value_needs_review"
+    checked = SCHEDULE.model_copy(
+        update={"checks": (PageCheck(selector="#patient", text="ID-1"),)}
+    )
+    assert (
+        _halts(web, checked, "<div id=patient><s>ID-1</s></div>" + _schedule(TWO))
+        == "page_check_failed"
+    )
+
+
+def test_opaque_sandboxed_frame_is_not_trusted_by_url(web: Any) -> None:
+    web.page.context.route(
+        "http://127.0.0.1:9/**",
+        lambda route: route.fulfill(
+            body=(
+                '<iframe name=child sandbox src="/child"></iframe>'
+                if route.request.url.endswith("/outer")
+                else _schedule(TWO)
+            )
+        ),
+    )
+    web.page.goto("http://127.0.0.1:9/outer")
+    spec = SCHEDULE.model_copy(update={"frame_path": ('iframe[name="child"]',)})
+    with pytest.raises(ExtractHalt, match="page_unreadable"):
+        extract_records(web, spec, timeout_s=2)
+
+
+def test_same_url_document_reload_does_not_reuse_capture(web: Any) -> None:
+    web.page.context.route(
+        "http://127.0.0.1:9/**", lambda route: route.fulfill(body=_schedule(TWO))
+    )
+    web.page.goto("http://127.0.0.1:9/list")
+    with pytest.raises(ExtractHalt, match="page_unreadable"):
+        extract_records(web, SCHEDULE, timeout_s=2, sleep=lambda _: web.page.reload())
+
+
+def test_duplicate_review_evidence_is_not_silently_dropped(web: Any) -> None:
+    spec, html = _table(
+        "<tr><td>A</td><td>old value</td></tr>"
+        "<tr><td>A</td><td><s>old value</s></td></tr>",
+        on_review="continue",
+    )
+    assert _halts(web, spec, html) == "duplicate_identity_conflict"

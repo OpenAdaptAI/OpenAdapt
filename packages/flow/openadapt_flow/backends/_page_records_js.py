@@ -14,13 +14,14 @@ PAGE_RECORDS_JS = r"""
 
   // What a person sees for this element: its text, or its one control's value.
   // innerText of an element that is not displayed is its raw text, so ask first.
+  const struckText = el => [el, ...el.querySelectorAll('*')].some(e =>
+      seen(e) && getComputedStyle(e).textDecorationLine.includes('line-through') &&
+      norm(e.innerText)) || !!el.closest('del,s,strike')
   const shown = el => {
     if (!seen(el)) return {error: 'not_displayed'}
     const controls = [...(el.matches(CONTROLS) ? [el] : el.querySelectorAll(CONTROLS))].filter(seen)
     if (controls.length > 1) return {error: 'several_controls'}
-    const struck = [el, ...el.querySelectorAll('*')].some(e =>
-      seen(e) && getComputedStyle(e).textDecorationLine.includes('line-through') &&
-      norm(e.innerText)) || !!el.closest('del,s,strike')
+    const struck = struckText(el)
     if (!controls.length) return {text: el.innerText, struck}
     const c = controls[0]
     if (c.type === 'password') return {error: 'password_field'}
@@ -59,7 +60,7 @@ PAGE_RECORDS_JS = r"""
     if (found.length > 1) return {error: 'selector_ambiguous'}
     if (found[0]?.type === 'password') return {error: 'password_field'}
     if (!found.length) return {text: null}
-    return source.attribute ? {text: found[0].getAttribute(source.attribute)} : shown(found[0])
+    return source.attribute ? {text: found[0].getAttribute(source.attribute), struck: struckText(found[0])} : shown(found[0])
   }
 
   if ([...document.querySelectorAll('[aria-busy="true"]')].some(seen)) return fail('page_busy')
@@ -68,7 +69,14 @@ PAGE_RECORDS_JS = r"""
     try { return [...document.querySelectorAll(selector)].filter(seen).map(e => e.matches(CONTROLS) ? shown(e).text ?? '' : e.innerText) }
     catch (e) { return null }
   }
-  const checks = plan.checks.map(texts)
+  const checkTexts = selector => {
+    try {
+      const found = [...document.querySelectorAll(selector)].filter(seen)
+      if (found.some(struckText)) return null
+      return texts(selector)
+    } catch (e) { return null }
+  }
+  const checks = plan.checks.map(checkTexts)
   const total = plan.total ? texts(plan.total) : null
   const empty = !!plan.empty_text &&
     (document.body?.innerText || '').split('\n').some(line => norm(line) === norm(plan.empty_text))
@@ -114,7 +122,7 @@ PAGE_RECORDS_JS = r"""
         // Not a record. The reader accepts it only if it is the printed total.
         if (!detail || !last || last.detail) { extra.push(text); continue }
         last.detail = true
-        for (const [name, s] of fields) if (s.detail_row) last.values[name] = s.attribute ? {text: row.getAttribute(s.attribute)} : shown(row)
+        for (const [name, s] of fields) if (s.detail_row) last.values[name] = s.attribute ? {text: row.getAttribute(s.attribute), struck: struckText(row)} : shown(row)
         continue
       }
       const values = {}

@@ -18,16 +18,20 @@ Halt messages name fields, rows and reasons, never the values read.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
+import math
 import re
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
 
-from openadapt_flow.backend import PageRecordsBackend, StructuralResolutionRefused
+from openadapt_flow.backend import (
+    ActionDeliveryUncertain,
+    PageRecordsBackend,
+    StructuralResolutionRefused,
+)
 from openadapt_flow.records.read import channel_read, combine_reads
 from openadapt_flow.records.schema import (
     ChannelRead,
@@ -122,10 +126,17 @@ class WebPageReader:
         timeout_s: float,
         step_seal: Optional[SealRef] = None,
         sleep: Callable[[float], None] = time.sleep,
+        check_active: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self._backend = backend
         self._spec = spec
-        self._timeout_s = timeout_s
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ExtractHalt(
+                "deadline_exceeded",
+                "the extraction deadline must be positive and finite",
+            )
+        self._deadline = time.monotonic() + timeout_s
+        self._check_active = check_active
         self._seal = step_seal
         self._sleep = sleep
         self._plan = _plan(spec)
@@ -140,25 +151,51 @@ class WebPageReader:
         self.hidden_rows = 0
         self.total: Optional[int] = None
         self.page_reads: list[tuple[FieldRead, ...]] = []
+        self._identity_proofs: dict[tuple[str, ...], str] = {}
         #: Set by the pager: the page must differ from this one.
         self.changed_from: Optional[str] = None
+
+    def check_active(self) -> None:
+        if self._check_active is not None and self._check_active() is not None:
+            raise ExtractHalt(
+                "not_authorized", "record extraction was stopped or refused"
+            )
+        if time.monotonic() >= self._deadline:
+            raise ExtractHalt(
+                "deadline_exceeded", "the record extraction deadline elapsed"
+            )
+
+    def remaining_ms(self) -> int:
+        self.check_active()
+        return max(1, min(1000, int(1000 * (self._deadline - time.monotonic()))))
+
+    def _capture(self) -> Optional[dict[str, Any]]:
+        self.check_active()
+        found = self._backend.read_page_records(self._plan, self._spec.frame_path)
+        # Do not publish a read or dispatch a click after cancellation.
+        if self._check_active is not None and self._check_active() is not None:
+            raise ExtractHalt(
+                "not_authorized", "record extraction was stopped or refused"
+            )
+        return found
+
+    def verify_page(self) -> None:
+        """The exact settled page still holds before a pagination click."""
+        found = self._capture()
+        if found is None or _digest(found) != self.page_digest:
+            raise ExtractHalt("page_changed", _WHY["page_changed"])
+        self.check_active()
 
     def _settled(self) -> dict[str, Any]:
         """The page, once two reads in a row are identical and usable."""
 
-        deadline = time.monotonic() + self._timeout_s
         prior: Optional[str] = None
         why = "page_unreadable"
         field: Optional[str] = None
-        while True:
-            try:
-                found = self._backend.read_page_records(
-                    self._plan, self._spec.frame_path
-                )
-            except StructuralResolutionRefused:
-                raise ExtractHalt(
-                    "page_unreadable", "the frame path matches more than one frame"
-                ) from None
+        found: Optional[dict[str, Any]] = None
+        digest: Optional[str] = None
+        while time.monotonic() < self._deadline:
+            found = self._capture()
             digest = _digest(found) if found is not None else None
             if found is None:
                 why, field = "page_unreadable", None
@@ -169,25 +206,36 @@ class WebPageReader:
             elif digest != prior:
                 why, field = "page_changed", None
             elif self._not_ready(found):
-                # Still showing another record, or no rows yet. It may be
-                # loading; the checks below say what is wrong if it stays so.
                 why, field = "not_ready", None
             else:
+                self.check_active()
                 self.page_digest = digest
                 return found
-            if time.monotonic() >= deadline:
-                if why == "not_ready" and found is not None:
-                    self.page_digest = digest
-                    return found  # refused below, with its own reason
-                if why == "page_not_advanced":
-                    raise ExtractHalt(
-                        "pager_stalled",
-                        "the page did not change after the next-page click",
-                    )
-                where = f" (field {field!r})" if field else ""
-                raise ExtractHalt(why, _WHY.get(why, why) + where)
             prior = digest
-            self._sleep(SETTLE_S)
+            remaining = self._deadline - time.monotonic()
+            if remaining > 0:
+                self._sleep(min(SETTLE_S, remaining))
+        if self._check_active is not None and self._check_active() is not None:
+            raise ExtractHalt(
+                "not_authorized", "record extraction was stopped or refused"
+            )
+        if why == "not_ready" and found is not None:
+            # Report the actual failed proof, not a successful read.
+            problem = self._check_problem(found)
+            if problem is not None:
+                raise ExtractHalt("page_check_failed", problem)
+            if found.get("missing"):
+                raise ExtractHalt("table_not_found", _WHY["table_not_found"])
+            raise ExtractHalt(
+                "empty_not_stated",
+                "there are no rows and the page does not say the list is empty",
+            )
+        if why == "page_not_advanced":
+            raise ExtractHalt(
+                "pager_stalled", "the page did not change after the next-page click"
+            )
+        where = f" (field {field!r})" if field else ""
+        raise ExtractHalt(why, _WHY.get(why, why) + where)
 
     def _not_ready(self, found: Mapping[str, Any]) -> bool:
         return self._check_problem(found) is not None or self._unexplained_empty(found)
@@ -198,14 +246,14 @@ class WebPageReader:
         if found["rows"] or found["empty"]:
             return False
         numbers = self._printed_totals(found)
-        return numbers != {"0"}
+        return numbers != ["0"]
 
-    def _printed_totals(self, found: Mapping[str, Any]) -> set[str]:
+    def _printed_totals(self, found: Mapping[str, Any]) -> list[str]:
         total, texts = self._spec.total, found["total"]
         if total is None or texts is None or len(texts) != 1:
-            return set()
+            return []
         text = _collapsed(texts[0])
-        return {m.group(1).replace(",", "") for m in re.finditer(total.pattern, text)}
+        return [m.group(1).replace(",", "") for m in re.finditer(total.pattern, text)]
 
     def _check_problem(self, found: Mapping[str, Any]) -> Optional[str]:
         for i, (check, expected) in enumerate(zip(self._spec.checks, self._expected)):
@@ -238,18 +286,36 @@ class WebPageReader:
         raw = None if text is None else str(text)
         read: ChannelRead
         if raw and raw.strip() and source.pattern is not None:
+            # Match the displayed layout as before, but preserve the
+            # exact characters inside an identity capture. Whitespace in
+            # surrounding table cells is not part of the identity.
             match = re.fullmatch(source.pattern, _collapsed(raw))
             if match is None:
-                # Keep what was there; it is not a value.
                 read = ChannelRead(channel="structure", raw=raw)
             else:
-                read = channel_read(spec, "structure", match.group(1))
+                value = match.group(1)
+                if spec.name in self._spec.record_schema.identity_fields:
+                    offsets: list[int] = []
+                    for word in re.finditer(r"\S+", raw):
+                        if offsets:
+                            offsets.append(word.start() - 1)
+                        offsets.extend(range(word.start(), word.end()))
+                    start, end = match.span(1)
+                    if 0 <= start < end <= len(offsets):
+                        value = raw[offsets[start] : offsets[end - 1] + 1]
+                read = channel_read(spec, "structure", value)
         else:
             read = channel_read(spec, "structure", raw)
         proof = self._spec.record_schema.proof_for(spec.name)
         judged = combine_reads(
             spec, [read], proof=proof, seal=self._seal if proof.seal else None
         )
+        if (
+            spec.name in self._spec.record_schema.identity_fields
+            and spec.kind in ("text", "code")
+            and judged.value is not None
+        ):
+            judged = judged.model_copy(update={"value": read.raw})
         if shown.get("struck"):
             reasons = [judged.review_reason, "the text is struck through"]
             judged = judged.model_copy(
@@ -284,6 +350,7 @@ class WebPageReader:
         above: dict[str, Mapping[str, Any]] = {}
         out: list[dict[str, str]] = []
         for number, row in enumerate(found["rows"], start=1):
+            self.check_active()
             reads = []
             for spec in self._spec.record_schema.fields:
                 source = self._spec.sources[spec.name]
@@ -294,22 +361,35 @@ class WebPageReader:
                     else:
                         shown = above.get(spec.name, shown)
                 reads.append(self._field(spec, source, shown))
-            if self._spec.on_review != "continue":
-                for read in reads:
-                    if read.needs_review:
-                        raise ExtractHalt(
-                            "value_needs_review",
-                            f"row {number}, field {read.field!r}: {read.review_reason}",
-                        )
+            for read in reads:
+                if read.needs_review and (
+                    self._spec.on_review != "continue"
+                    or read.field in self._spec.record_schema.identity_fields
+                ):
+                    raise ExtractHalt(
+                        "value_needs_review",
+                        f"row {number}, field {read.field!r}: {read.review_reason}",
+                    )
+            raw_values = {
+                read.field: read.reads[0].raw or ""
+                for read in reads
+                # A value that did not parse can't identify a record.
+                if read.reads[0].normalized is not None
+            }
+            from openadapt_flow.runtime.list_source import row_key
+
+            key = row_key(raw_values, self._spec.record_schema, exact=True)
+            proof = _digest([read.model_dump(mode="json") for read in reads])
+            previous = self._identity_proofs.get(key)
+            if previous is not None and previous != proof:
+                raise ExtractHalt(
+                    "duplicate_identity_conflict",
+                    "two rows share an identity but differ in value or review evidence",
+                )
+            self._identity_proofs[key] = proof
             self.page_reads.append(tuple(reads))
-            out.append(
-                {
-                    read.field: read.reads[0].raw or ""
-                    for read in reads
-                    # A value that did not parse can't identify a record.
-                    if read.reads[0].normalized is not None
-                }
-            )
+            out.append(raw_values)
+
         return out
 
 
@@ -333,7 +413,8 @@ class WebPager:
         control = self._spec.next_page
         if control is None:
             return False
-        # iterate_list asks for the next page once a page's rows are out.
+        self._reader.check_active()
+        self._reader.verify_page()
         found = self._backend.page_control(
             control.role, control.name, self._spec.frame_path
         )
@@ -352,25 +433,60 @@ class WebPager:
                 raise ExtractHalt(
                     "pager_missing", "the next-page control is not on the page"
                 )
-            return False  # with a total, the count decides
+            return False
         if not found["enabled"]:
             self.ended = "paged_to_end"
             return False
-        if self._authorize is not None:
-            refusal = self._authorize()
-            if refusal is not None:
-                raise ExtractHalt("not_authorized", refusal)
-        x, y = found["point"]
+
         fence = getattr(self._backend, "write_fence", None)
-        self._reader.changed_from = self._reader.page_digest
-        with fence() if callable(fence) else contextlib.nullcontext() as report:
-            if report is not None and report.refusal is not None:
-                raise ExtractHalt("pager_unusable", report.refusal)
-            self._backend.click(x, y)
-        if report is not None and report.attempts:
+        if not callable(fence):
+            raise ExtractHalt(
+                "pager_unusable", "the next-page control has no write fence"
+            )
+
+        def before_click() -> None:
+            if self._authorize is not None:
+                refusal = self._authorize()
+                if refusal is not None:
+                    raise ExtractHalt(
+                        "not_authorized", "pagination authorization was refused"
+                    )
+            self._reader.verify_page()
+            self._reader.check_active()
+
+        try:
+            with fence() as report:
+                if report is None or report.refusal is not None:
+                    raise ExtractHalt("pager_unusable", "the write fence was not armed")
+                # Binding and actionability resolution happen INSIDE the fence.
+                # The backend re-proves the same target before delivering.
+                self._backend.click_page_control(
+                    control.role,
+                    control.name,
+                    self._spec.frame_path,
+                    before_click,
+                    self._reader.verify_page,
+                    self._reader.remaining_ms,
+                )
+        except ActionDeliveryUncertain:
+            raise ExtractHalt(
+                "pager_unusable", "pagination delivery was uncertain"
+            ) from None
+        except StructuralResolutionRefused:
+            raise ExtractHalt(
+                "pager_unusable", "the next-page control or context changed"
+            ) from None
+        if report.attempts:
             raise ExtractHalt(
                 "pager_writes", "the next-page control tried to send a write"
             )
+        if report.refusal is not None:
+            raise ExtractHalt("pager_unusable", "the write fence could not be verified")
+        self._reader.check_active()
+        self._backend.verify_page_records_scope(
+            self._spec.frame_path, after_paging=True
+        )
+        self._reader.changed_from = self._reader.page_digest
         return True
 
 
@@ -380,6 +496,7 @@ def extract_page(
     *,
     params: Optional[Mapping[str, object]] = None,
     timeout_s: float = 10.0,
+    check_active: Optional[Callable[[], Optional[str]]] = None,
 ) -> ExtractResult:
     """Read only the page that is showing. Sends no input.
 
@@ -388,7 +505,9 @@ def extract_page(
     """
 
     one = spec.model_copy(update={"next_page": None, "total": None})
-    return extract_records(backend, one, params=params, timeout_s=timeout_s)
+    return extract_records(
+        backend, one, params=params, timeout_s=timeout_s, check_active=check_active
+    )
 
 
 def extract_records(
@@ -400,6 +519,7 @@ def extract_records(
     timeout_s: float = 10.0,
     authorize: Optional[Callable[[], Optional[str]]] = None,
     sleep: Callable[[float], None] = time.sleep,
+    check_active: Optional[Callable[[], Optional[str]]] = None,
 ) -> ExtractResult:
     """Read every row ``spec`` names, following its pages.
 
@@ -408,9 +528,10 @@ def extract_records(
         spec: What to read and what must hold.
         params: Values for the page checks' ``{parameters}``.
         run_id: The run these rows belong to; a new id when unset.
-        timeout_s: How long each page may take to become readable.
+        timeout_s: Overall deadline for the complete extraction.
         authorize: Called before each next-page click; a string refuses it.
         sleep: For tests.
+        check_active: Called before/after captures, actions and publication; a string refuses the extraction.
 
     Raises:
         ExtractHalt: The rows could not be relied on. Nothing is returned.
@@ -437,52 +558,67 @@ def extract_records(
         timeout_s=timeout_s,
         step_seal=SealRef(run_id=run),
         sleep=sleep,
+        check_active=check_active,
     )
-    pager = WebPager(backend, spec, reader, authorize)
-    walk = ListWalk()
-    rows: list[RecordRead] = []
-    if spec.rows == "single":
-        reader.read_page()
-        rows = [_record(spec, reader.page_reads[0], run)]
-        walk.pages = 1
-    else:
-        # iterate_list yields each new row in page order and skips repeats, so
-        # the judged reads are matched by the same key it returns.
-        try:
-            for row in iterate_list(
-                reader,
-                pager,
-                schema,
-                limits=ListLimits(max_pages=spec.max_pages, max_rows=spec.max_rows),
-                walk=walk,
-            ):
-                rows.append(_record(spec, _reads_for(reader, row, schema), run))
-        except ListHalt as exc:
-            raise ExtractHalt(
-                exc.reason, _LIST_WHY.get(exc.reason, exc.reason)
-            ) from None
-    if walk.duplicates_skipped and reader.total is None:
-        raise ExtractHalt(
-            "identity_not_unique", "two rows are identical, so rows can't be counted"
-        )
-    completeness = pager.ended
-    if reader.total is not None:
-        if reader.total != len(rows):
-            raise ExtractHalt(
-                "total_mismatch",
-                f"the page says {reader.total} rows and {len(rows)} were read",
+    try:
+        reader.check_active()
+        with backend.page_records_scope(spec.frame_path):
+            pager = WebPager(backend, spec, reader, authorize)
+            walk = ListWalk()
+            rows: list[RecordRead] = []
+            if spec.rows == "single":
+                reader.read_page()
+                rows = [_record(spec, reader.page_reads[0], run)]
+                walk.pages = 1
+            else:
+                # iterate_list yields each new row in page order and skips repeats, so
+                # the judged reads are matched by the same key it returns.
+                try:
+                    for row in iterate_list(
+                        reader,
+                        pager,
+                        schema,
+                        limits=ListLimits(
+                            max_pages=spec.max_pages, max_rows=spec.max_rows
+                        ),
+                        walk=walk,
+                        exact=True,
+                    ):
+                        rows.append(_record(spec, _reads_for(reader, row, schema), run))
+                except ListHalt as exc:
+                    raise ExtractHalt(
+                        exc.reason, _LIST_WHY.get(exc.reason, exc.reason)
+                    ) from None
+            if walk.duplicates_skipped and reader.total is None:
+                raise ExtractHalt(
+                    "identity_not_unique",
+                    "two rows are identical, so rows can't be counted",
+                )
+            completeness = pager.ended
+            if reader.total is not None:
+                if reader.total != len(rows):
+                    raise ExtractHalt(
+                        "total_mismatch",
+                        f"the page says {reader.total} rows and {len(rows)} were read",
+                    )
+                completeness = "counted"
+            reader.check_active()
+            backend.verify_page_records_scope(spec.frame_path)
+            reader.check_active()
+            return ExtractResult(
+                schema_name=schema.name,
+                schema_version=schema.version,
+                rows=tuple(rows),
+                pages=walk.pages,
+                completeness=completeness,
+                page_total=reader.total,
+                hidden_rows=reader.hidden_rows,
+                content_sha256=_digest(reader.digests),
             )
-        completeness = "counted"
-    return ExtractResult(
-        schema_name=schema.name,
-        schema_version=schema.version,
-        rows=tuple(rows),
-        pages=walk.pages,
-        completeness=completeness,
-        page_total=reader.total,
-        hidden_rows=reader.hidden_rows,
-        content_sha256=_digest(reader.digests),
-    )
+    except StructuralResolutionRefused:
+        raise ExtractHalt(
+            "page_unreadable", "the record surface, frame or document changed"
+        ) from None
 
 
 #: The list walk's own messages can quote a row's identity; these don't.
@@ -504,7 +640,7 @@ def _reads_for(reader: WebPageReader, row: Any, schema: Any) -> tuple[FieldRead,
             for r in reads
             if r.reads[0].normalized is not None
         }
-        if row_key(raw, schema) == row.key:
+        if row_key(raw, schema, exact=True) == row.key:
             return reads
     raise ExtractHalt("page_changed", _WHY["page_changed"])
 
@@ -513,11 +649,20 @@ def _record(
     spec: ExtractStepSpec, reads: tuple[FieldRead, ...], run_id: str
 ) -> RecordRead:
     schema = spec.record_schema
-    values = {read.field: read.value for read in reads}
+    by_name = {read.field: read for read in reads}
+    identities: list[str] = []
+    for name in schema.identity_fields:
+        identity = by_name[name]
+        raw = identity.reads[0].raw
+        if identity.needs_review or not raw or not raw.strip():
+            raise ExtractHalt("row_identity_missing", "a row has no verified identity")
+        identities.append(raw)
     record = RecordRead(
         schema_name=schema.name,
         schema_version=schema.version,
-        record_key="|".join(values[name] or "" for name in schema.identity_fields),
+        record_key=identities[0]
+        if len(identities) == 1
+        else json.dumps(identities, ensure_ascii=False),
         run_id=run_id,
         read_at=datetime.now(timezone.utc).isoformat(),
         fields=reads,

@@ -32,6 +32,13 @@ def act(
             result.delivery_attempted = True
         return refusal
 
+    def check_active() -> Optional[str]:
+        from openadapt_flow.runtime.human_yield import check_step_yield
+
+        if check_step_yield(replayer._yield_monitor, step) is not None:
+            return "execution stopped"
+        return replayer._managed_dispatch_refusal()
+
     try:
         extraction = extract_records(
             replayer.backend,
@@ -40,6 +47,7 @@ def act(
             run_id=replayer._run_id,
             timeout_s=step.timeout_s,
             authorize=authorize,
+            check_active=check_active,
         )
     except ExtractHalt as exc:
         result.safety_halt = True

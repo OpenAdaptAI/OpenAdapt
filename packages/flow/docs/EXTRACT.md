@@ -85,22 +85,29 @@ unless it has the same headings.
 The step returns every row or none. It halts for a person when:
 
 - the table, record or frame is missing, or more than one matches;
+- the selected browser page, frame chain, origin, path or document changed.
+  A frame selector is not permission to read a different origin. Only the
+  declared fenced pager may load another document on the same origin and path;
 - a page check does not hold. Checks and rows are read in the same instant, so
   use a check to tie the rows to the right patient or date;
 - a row does not fit the headings, or a cell spans rows;
 - a value is missing, not valid for its kind, struck through, not displayed, in
   a password field, or made of several form fields;
-- two rows have the same identity fields;
+- two rows have the same identity fields and disagree. Native identifiers and
+  duplicate row comparisons preserve exact case and whitespace;
 - there are no rows, and the page shows neither `empty_text` nor a printed total
   of 0;
 - the page still says it is loading, or keeps changing;
-- the printed `total` is not the number of rows read.
+- the printed `total` is not the number of rows read, or the total pattern
+  appears more than once (even if the printed numbers agree);
+- the extraction-wide deadline expires or its caller stops the read.
 
-With `on_review="continue"`, a missing or invalid value keeps its row, marked
+With `on_review="continue"`, a missing or invalid non-identity value keeps its row, marked
 for the [review queue](RECORDS.md). Messages name fields, row numbers and
 reasons, never values.
 
 A page check compares the whole text (`equals`) or one whole line (`line`).
+A struck-through check is not evidence.
 There is no prefix match: "Ann Lee" would pass for "Ann Lee Smith".
 
 ## How complete the list is
@@ -141,3 +148,11 @@ does not accept a field name from one. A `single` record's fields do count.
 - Pages that draw their list inside a shadow root.
 - Tables whose headings are in a separate table from their rows.
 - Lists that load more rows as you scroll, unless a `total` shows it is all there.
+
+Pagination needs an active write fence and a freshly resolved, one-shot DOM
+control lease. A missing fence, changed control, or attempted write halts.
+The optional `check_active` callback returns a refusal string when the
+caller cancels authorization; it is polled around captures, actions and
+publication. The `timeout_s` budget covers the whole extraction, not each
+page independently. A browser call already in flight may finish after the
+deadline; that cannot authorize a subsequent click or publish its rows.

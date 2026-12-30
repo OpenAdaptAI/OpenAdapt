@@ -4879,6 +4879,8 @@ class PlaywrightBackend(PageRecords):
         handle: StructuralHandle,
         *,
         double: bool = False,
+        before_dispatch: Optional[Callable[[], None]] = None,
+        remaining_ms: Optional[Callable[[], int]] = None,
     ) -> ActionDeliveryReceipt:
         """Atomically verify and click the exact DOM target resolved earlier.
 
@@ -4904,6 +4906,7 @@ class PlaywrightBackend(PageRecords):
             raise StructuralResolutionRefused(
                 "guarded DOM actuation token is missing, stale, or already consumed"
             )
+        witness: Optional[str] = None
         try:
             resolved = self._locator_with_scope(locator)
             if resolved is None:
@@ -4944,13 +4947,19 @@ class PlaywrightBackend(PageRecords):
                 # only an exception from the subsequent real click is delivery
                 # uncertainty.
                 if double:
-                    token_locator.dblclick(timeout=1000, trial=True)
+                    token_locator.dblclick(
+                        timeout=remaining_ms() if remaining_ms else 1000, trial=True
+                    )
                 else:
-                    token_locator.click(timeout=1000, trial=True)
+                    token_locator.click(
+                        timeout=remaining_ms() if remaining_ms else 1000, trial=True
+                    )
             except Exception as exc:
                 raise StructuralResolutionRefused(
                     "guarded DOM target was unactionable during its pre-dispatch trial"
                 ) from exc
+            if before_dispatch is not None:
+                before_dispatch()
             if (
                 not self._context_guard_is_current(guard)
                 or loc.count() != 1
@@ -4981,11 +4990,14 @@ class PlaywrightBackend(PageRecords):
                 raise StructuralResolutionRefused(
                     "could not arm the check of where the click lands"
                 ) from exc
+            # The caller can refuse on Stop/deadline before actual input.
+            # No click began if this check raises.
+            timeout_ms = remaining_ms() if remaining_ms else 1000
             try:
                 if double:
-                    token_locator.dblclick(timeout=1000)
+                    token_locator.dblclick(timeout=timeout_ms)
                 else:
-                    token_locator.click(timeout=1000)
+                    token_locator.click(timeout=timeout_ms)
             except Exception as exc:
                 # Every structural/context/identity check above happens before
                 # this call.  Once Playwright begins its action, an exception
@@ -5013,6 +5025,13 @@ class PlaywrightBackend(PageRecords):
                 "guarded DOM target changed or became unactionable before delivery"
             ) from exc
         finally:
+            if witness is not None:
+                try:
+                    guard.scope.evaluate(
+                        "key => { const r = window[key]; if (r) r(); }", witness
+                    )
+                except Exception:  # Navigation destroys the listener.
+                    pass
             self._cleanup_guard(guard.token, guard.scope)
         return ActionDeliveryReceipt(
             receipt_id=f"playwright-{uuid.uuid4().hex}",
