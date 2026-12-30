@@ -424,6 +424,12 @@ def evaluate_provider_release(
     pinned_cand_digest = str(candidate.provider_digest)
 
     precheck_reasons: list[str] = []
+    if candidate is incumbent and (
+        pinned_cand_id != pinned_inc_id or pinned_cand_digest != pinned_inc_digest
+    ):
+        precheck_reasons.append(
+            "shared incumbent/candidate provider returned inconsistent identity snapshots"
+        )
     manifest_verified: Optional[bool] = None
     adapter_sha256: Optional[str] = None
 
@@ -600,11 +606,11 @@ def evaluate_provider_release(
             cand_res = copy.deepcopy(inc_res)
         else:
             cand_res = candidate.propose(copy.deepcopy(request_snapshot))
-            cand_id_err = _validate_provider_response(
-                pinned_cand_id, pinned_cand_digest, cand_res, "candidate", case.case_id
-            )
-            if cand_id_err is not None:
-                rejection_reasons.append(cand_id_err)
+        cand_id_err = _validate_provider_response(
+            pinned_cand_id, pinned_cand_digest, cand_res, "candidate", case.case_id
+        )
+        if cand_id_err is not None:
+            rejection_reasons.append(cand_id_err)
 
         if inc_id_err is not None or cand_id_err is not None:
             continue
@@ -637,6 +643,7 @@ def evaluate_provider_release(
                     new_critical_errors += len(new_constraint_violations)
             else:
                 case_new_crit = 0
+                regressed_fields: set[str] = set()
                 if not cand_out.abstained:
                     for fname in expected_snapshot:
                         cand_field_ok = cand_out.field_correct.get(fname, False)
@@ -645,14 +652,16 @@ def evaluate_provider_release(
                             and not inc_out.field_correct.get(fname, False)
                         )
                         if not cand_field_ok and not inc_had_field_err:
+                            regressed_fields.add(fname)
                             case_new_crit += 1
                 for viol in new_constraint_violations:
-                    if not viol.startswith(
-                        "missing_declared_field:"
-                    ) and not viol.startswith("disallowed_value:"):
-                        case_new_crit += 1
-                    elif cand_out.abstained:
-                        case_new_crit += 1
+                    prefix, _, target_field = viol.partition(":")
+                    if (
+                        prefix in ("missing_declared_field", "disallowed_value")
+                        and target_field in regressed_fields
+                    ):
+                        continue
+                    case_new_crit += 1
                 new_critical_errors += case_new_crit
 
             inc_had_correct_info = inc_out.correct or any(

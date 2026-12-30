@@ -119,8 +119,27 @@ def validate_safetensors_format(path: Path) -> None:
             )
         header_raw = f.read(header_len)
 
+    if not header_raw.startswith(b"{"):
+        raise ManifestVerificationError(
+            f"invalid safetensors file {path.name!r}: header must start with '{{' without leading whitespace"
+        )
+
+    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ManifestVerificationError(
+                    f"invalid safetensors file {path.name!r}: duplicate header key {k!r}"
+                )
+            obj[k] = v
+        return obj
+
     try:
-        header = json.loads(header_raw.decode("utf-8"))
+        header = json.loads(
+            header_raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys
+        )
+    except ManifestVerificationError:
+        raise
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ManifestVerificationError(
             f"invalid safetensors file {path.name!r}: malformed JSON header ({exc})"
@@ -135,9 +154,11 @@ def validate_safetensors_format(path: Path) -> None:
     spans: list[tuple[int, int, str]] = []
     for tensor_name, meta in header.items():
         if tensor_name == "__metadata__":
-            if not isinstance(meta, dict):
+            if not isinstance(meta, dict) or not all(
+                isinstance(mk, str) and isinstance(mv, str) for mk, mv in meta.items()
+            ):
                 raise ManifestVerificationError(
-                    f"invalid safetensors file {path.name!r}: __metadata__ must be an object"
+                    f"invalid safetensors file {path.name!r}: __metadata__ must map strings to strings"
                 )
             continue
         if not isinstance(meta, dict):

@@ -910,8 +910,24 @@ class TicketWorkbenchService:
             }
         try:
             slug = validate_client_id(client_id)
+            raw_cdir = self._client_dir(slug)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        # Distinguish brand-new workspace creation from an existing workspace whose
+        # workspace.json policy was deleted: never silently recreate a 30-day default
+        # policy for an already-existing workspace when retention is requested.
+        if (
+            retain_decision_examples is True
+            and raw_cdir.exists()
+            and not (raw_cdir / "workspace.json").exists()
+        ):
+            return {
+                "ok": False,
+                "error": (
+                    "Existing client workspace is missing workspace.json policy; "
+                    "refusing retention."
+                ),
+            }
         cdir = self._ensure_client(slug)
         try:
             active_records, _ = self._prune_decision_book(cdir)
