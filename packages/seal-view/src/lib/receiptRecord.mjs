@@ -1,7 +1,7 @@
 // Checks a record/run/v1 receipt (a DSSE envelope carrying an in-toto
 // Statement) or its public card, in the browser or in Node, with WebCrypto.
 // The same file as openadapt-web lib/receiptRecord.mjs, extended to the full
-// record/run/v1 schema (confirmations, approval, payload and report.canonical
+// record/run/v1 schema (job binding, confirmations, approval, payload and report.canonical
 // subjects, evidence lines). A port of verify_receipt in OpenAdapt packages/types/openadapt_types/receipt.py;
 // the shared vectors (tests/vectors/record-run-v1, copied from
 // packages/types/tests/vectors/record-run-v1) pin both to the same answers.
@@ -164,6 +164,11 @@ const EVIDENCE_SCOPE_OUTCOMES = {
     RECORDED: ['UNKNOWN', 'STOPPED', 'FAILED'],
 }
 
+// What did the work, as the run declared it (packages/types job_spec.WorkerKind).
+export const WORKER_KINDS = Object.freeze(['compiled_replay', 'local_vlm', 'external_agent', 'api', 'human', 'read_only_reconciler'])
+const JOB_DIGEST = /^sha256:[0-9a-f]{64}$/
+const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,80}$/
+
 class Refusal extends Error {
     constructor(reason, detail = '') {
         super(detail || reason)
@@ -233,7 +238,7 @@ function validateStatement(s) {
         str(sub.digest.sha256, SHA256_HEX, `subject[${i}].digest.sha256`)
     }
     const p = s.predicate
-    closed(p, ['program', 'started_hour', 'outcome', 'steps', 'lines', 'checks', 'model_calls', 'disclosure'], ['reason_code', 'confirmations', 'approval', 'evidence_scope'], 'predicate')
+    closed(p, ['program', 'started_hour', 'outcome', 'steps', 'lines', 'checks', 'model_calls', 'disclosure'], ['reason_code', 'confirmations', 'approval', 'evidence_scope', 'job_binding'], 'predicate')
     closed(p.program, ['id', 'version_sha256'], [], 'predicate.program')
     str(p.program.id, PROGRAM_ID, 'predicate.program.id')
     str(p.program.version_sha256, SHA256_HEX, 'predicate.program.version_sha256')
@@ -326,6 +331,16 @@ function validateStatement(s) {
         if (es.word === 'CONFIRMED' && es.check_level !== 'counterparty_confirmed') throw new Refusal('malformed', 'CONFIRMED is level 5, the counterparty acknowledgment')
         if (es.read_back_at != null && es.not_covered.includes('read_back_time')) throw new Refusal('malformed', 'a block with read_back_at covers the read-back time')
         if (es.recheck_window_s != null && es.read_back_at == null) throw new Refusal('malformed', 'a recheck window needs read_back_at')
+    }
+    // Present means a whole, valid binding: null is refused, never read as absent.
+    if ('job_binding' in p) {
+        const jb = p.job_binding
+        closed(jb, ['job_digest', 'obligation_id', 'attempt_id', 'worker_kind'], ['salted_job_digest'], 'predicate.job_binding')
+        str(jb.job_digest, JOB_DIGEST, 'predicate.job_binding.job_digest')
+        str(jb.obligation_id, OPAQUE_ID, 'predicate.job_binding.obligation_id')
+        str(jb.attempt_id, OPAQUE_ID, 'predicate.job_binding.attempt_id')
+        str(jb.worker_kind, WORKER_KINDS, 'predicate.job_binding.worker_kind')
+        if ('salted_job_digest' in jb) str(jb.salted_job_digest, JOB_DIGEST, 'predicate.job_binding.salted_job_digest')
     }
     return { ...s, predicate: { ...p, reason_code: p.reason_code ?? null } }
 }

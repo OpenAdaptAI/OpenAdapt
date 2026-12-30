@@ -48,6 +48,9 @@ def test_the_vector_set_is_complete():
         "payload-missing",
         "approval-public-card",
         "approval-none",
+        "valid-job-binding",
+        "tampered-job-binding",
+        "invalid-job-binding",
     ):
         assert required in NAMES
 
@@ -77,6 +80,7 @@ def test_vector(name):
         if "approval_line" in expected:
             assert result.approval_line == expected["approval_line"]
         assert result.payload_bound == expected.get("payload_bound")
+        assert result.statement["predicate"].get("job_binding") == expected.get("job_binding")
     else:
         assert result.outcome is None
 

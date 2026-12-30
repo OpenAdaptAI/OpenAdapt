@@ -66,6 +66,22 @@ describe('InspectorSealCard', () => {
 })
 
 describe('SealPage', () => {
+    it('shows the job and worker only when the receipt names them', async () => {
+        const vectors = path.join(here, '..', '..', 'types', 'tests', 'vectors', 'record-run-v1')
+        const htmlFor = async (name) => {
+            const { document } = JSON.parse(fs.readFileSync(path.join(vectors, name), 'utf8'))
+            const { page } = await sealPageProps({ files: { report: files.report, receiptText: JSON.stringify(document) }, keys, program: { spec } })
+            return renderToStaticMarkup(h(SealPage, { seal: page, host: { live: false } }))
+        }
+        const bound = await htmlFor('valid-job-binding.json')
+        expect(bound).toContain('data-testid="receipt-job"')
+        expect(bound).toContain('A compiled program')
+        expect(bound).toContain('intake-item-0001')
+        expect(bound).not.toMatch(/job_binding|obligation_id|worker_kind|compiled_replay/)
+        const plain = await htmlFor('valid.json')
+        expect(plain).not.toContain('receipt-job')
+        expect(plain).not.toContain('Job and worker')
+    })
     it("keeps its test hooks beside the state attributes, and calls nothing while it renders", async () => {
         const { page } = await props()
         const events = []

@@ -21,6 +21,7 @@ export {
     REGISTRY_SCHEMA,
     SCREEN_BASES,
     STATEMENT_TYPE,
+    WORKER_KINDS,
     approvalLine,
     commitment,
     confirmationLine,

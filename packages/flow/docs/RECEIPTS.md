@@ -105,6 +105,36 @@ scope and the time are commitments. A receipt with no approval block says
 "No approval recorded", so a receipt never implies authority it doesn't
 record.
 
+A receipt can also name **the job it was a run of** (`job_binding`):
+
+```python
+from openadapt_flow.receipt_record import write_receipt_record
+from openadapt_types import JobBinding, compute_job_digest
+
+write_receipt_record(
+    run_dir,
+    job_binding=JobBinding(
+        job_digest=compute_job_digest(spec),  # an openadapt_types.JobSpecification
+        obligation_id="item-0001",  # the work item: the same on every attempt
+        attempt_id="item-0001-attempt-2",  # this attempt only
+        worker_kind="compiled_replay",
+    ),
+)
+```
+
+The job digest covers what must be true afterwards, what must not change, who
+approves, when to stop and the weakest check allowed. It covers no steps,
+screen positions or worker, so a program, an agent and a person given the same
+job sign the same `job_digest`. The receipt states the job and the worker kind
+the caller named; it does not check that the run met the job.
+
+The ids and the job digest are signed in plain text and show on the public
+card. Use opaque ids, never a name or record number. Someone who can guess the
+whole job specification can confirm it against the digest, and a
+`salted_job_digest` on the same receipt doesn't prevent that. A receipt already
+written for a run keeps its job: naming another one, or adding one later, is
+refused (`already_signed`).
+
 ## Who signed it
 
 Each signature names a key id. The verifier's pinned key registry maps that

@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.serialization import (  # noqa: E402
     PublicFormat,
 )
 
+from openadapt_types import job_spec as j  # noqa: E402
 from openadapt_types import receipt as r  # noqa: E402
 
 
@@ -301,6 +302,7 @@ def build() -> dict[str, dict]:
     _canonical_vectors(vectors)
     _chain_vectors(vectors)
     _evidence_scope_shape_vectors(add, scoped)
+    _job_binding_vectors(add)
     return vectors
 
 
@@ -343,6 +345,121 @@ def _evidence_scope_shape_vectors(add, scoped: dict) -> None:
         variant(lambda p: p["evidence_scope"]["wire"].update(protocols_parsed=None)), refused)
     add("evidence-scope-protocols-missing", "An evidence scope whose wire leaves out protocols_parsed: refused.",
         variant(lambda p: p["evidence_scope"]["wire"].pop("protocols_parsed")), refused)
+
+
+#: Two jobs from unrelated kinds of work.
+JOBS = {
+    "intake": j.JobSpecification(
+        job_id="intake-registration",
+        title="Register an intake form",
+        required_outcomes=("One new record holds every value on the form.",),
+        prohibited_changes=("No existing record changes.",),
+        approval_policy="A person approves each item.",
+        stop_rules=("A matching record already exists.",),
+        minimum_check="fresh_session_reopen",
+        deadline_hours=24,
+    ),
+    "purchase-order": j.JobSpecification(
+        job_id="purchase-order-entry",
+        title="Enter a purchase order",
+        required_outcomes=(
+            "One order holds every line on the request.",
+            "The order total matches the request: caf\u00e9 supplies, \u20ac.",
+        ),
+        approval_policy="A person approves orders that fail a check.",
+        minimum_check="post_save_screen",
+    ),
+}
+
+
+def job_binding(job: str = "intake", worker: str = "compiled_replay", attempt: int = 1) -> dict:
+    return j.JobBinding(
+        job_digest=j.compute_job_digest(JOBS[job]),
+        obligation_id=f"{job}-item-0001",
+        attempt_id=f"{job}-item-0001-attempt-{attempt}",
+        worker_kind=worker,
+    ).wire_dict()
+
+
+def _job_binding_vectors(add) -> None:
+    """A receipt bound to a job, one edited after signing, and signed bad ones."""
+    bound = statement("VERIFIED")
+    bound["predicate"]["job_binding"] = job_binding()
+    env = r.sign_statement(bound, [signer("this_computer")])
+    ok = {"ok": True, "reason": None, "outcome": "VERIFIED", "demo": False,
+          "signer_lines": ["Signed by this computer"], "disclosed": {}}
+    add("valid-job-binding", "A run bound to its job, work item and attempt.",
+        env, {**ok, "job_binding": job_binding()})
+    salted = copy.deepcopy(bound)
+    salted["predicate"]["job_binding"]["salted_job_digest"] = j.compute_salted_job_digest(
+        job_binding()["job_digest"], "vector salt")
+    add("valid-job-binding-salted", "A job binding that also carries a salted job digest.",
+        r.sign_statement(salted, [signer("this_computer")]),
+        {**ok, "job_binding": salted["predicate"]["job_binding"]})
+
+    def edited(old: bytes, new: bytes) -> dict:
+        payload = base64.b64decode(env["payload"])
+        assert payload.count(old) == 1
+        return dict(env, payload=base64.b64encode(payload.replace(old, new)).decode())
+
+    tampered = {"ok": False, "reason": "bad_signature",
+                "signer_lines": [r.refusal_line("bad_signature")]}
+    add("tampered-job-binding", "The work item's id edited after signing: refused.",
+        edited(b'"obligation_id":"intake-item-0001"', b'"obligation_id":"intake-item-0002"'),
+        tampered)
+    add("tampered-job-binding-digest", "The job digest swapped for another job's after signing: refused.",
+        edited(job_binding()["job_digest"].encode(), job_binding("purchase-order")["job_digest"].encode()),
+        tampered)
+
+    refused = {"ok": False, "reason": "malformed", "signer_lines": [r.refusal_line("malformed")]}
+
+    def bad(name, description, **change):
+        s = copy.deepcopy(bound)
+        s["predicate"]["job_binding"].update(change)
+        add(name, description, _signed_raw(s), refused)
+
+    bad("invalid-job-binding", "A signed job binding whose digest has no sha256: prefix: refused.",
+        job_digest="a" * 64)
+    bad("invalid-job-binding-unknown-key", "A signed job binding with a field the schema doesn't know: refused.",
+        worker_name="agent-7")
+    bad("invalid-job-binding-worker", "A signed job binding with an unknown worker kind: refused.",
+        worker_kind="robot")
+    bad("invalid-job-binding-empty-obligation", "A signed job binding with an empty work item id: refused.",
+        obligation_id="")
+    bad("invalid-job-binding-empty-attempt", "A signed job binding with an empty attempt id: refused.",
+        attempt_id="")
+    bad("invalid-job-binding-free-text", "A signed job binding whose work item id is free text: refused.",
+        obligation_id="Jane Doe 1980-01-01")
+    bad("invalid-job-binding-null-salted", "A salted_job_digest of null: refused, never read as absent.",
+        salted_job_digest=None)
+    null = statement("VERIFIED")
+    null["predicate"]["job_binding"] = None
+    add("invalid-job-binding-null", "A job_binding of null: refused, never read as absent.",
+        _signed_raw(null), refused)
+
+
+def _write_job_spec_cases() -> None:
+    """Job digest cases, beside the receipt vectors (``../job-spec-v1``)."""
+    out = HERE.parent / "job-spec-v1"
+    out.mkdir(exist_ok=True)
+    (out / "cases.json").write_text(json.dumps(job_spec_cases(), indent=2, sort_keys=True) + "\n")
+
+
+def job_spec_cases() -> dict:
+    return {
+        "description": "Job specifications and the digests every implementation computes.",
+        "cases": [
+            {
+                "name": name,
+                "spec": spec.model_dump(mode="json"),
+                "canonical": r.jcs(spec.model_dump(mode="json")),
+                "job_digest": j.compute_job_digest(spec),
+                "salt": "vector salt",
+                "salted_job_digest": j.compute_salted_job_digest(j.compute_job_digest(spec), "vector salt"),
+            }
+            for name, spec in JOBS.items()
+        ],
+    }
 
 
 def _chain_vectors(vectors) -> None:
@@ -653,6 +770,7 @@ def main() -> None:
     (HERE / "registry-unknown-role.json").write_text(
         json.dumps(unknown_role, indent=2, sort_keys=True) + "\n"
     )
+    _write_job_spec_cases()
     for name, vector in build().items():
         (HERE / f"{name}.json").write_text(json.dumps(vector, indent=2, sort_keys=True) + "\n")
 

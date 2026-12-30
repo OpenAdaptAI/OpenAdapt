@@ -93,7 +93,30 @@ export function stopReason(report) {
     return hit ? hit[1] : null
 }
 
-/** { tone, label, line, headline, reason, note } for one run. */
+// What did the work, in words, for each worker kind a receipt can name.
+const WORKERS = {
+    compiled_replay: 'A compiled program',
+    local_vlm: 'A vision model running locally',
+    external_agent: 'An outside AI agent',
+    api: 'A direct API call',
+    human: 'A person',
+    read_only_reconciler: 'A checker that only reads records',
+}
+
+/** The job and worker a receipt names, as { label, value, title? } rows; null
+ * when it names none, or names a worker this page doesn't know. */
+export function jobSummary(binding) {
+    if (!binding || !Object.hasOwn(WORKERS, binding.worker_kind)) return null
+    const digest = String(binding.job_digest)
+    return [
+        { label: 'Worker', value: WORKERS[binding.worker_kind] },
+        { label: 'Work item', value: String(binding.obligation_id) },
+        { label: 'Attempt', value: String(binding.attempt_id) },
+        { label: 'Job fingerprint', value: digest.replace(/^sha256:/, '').slice(0, 12), title: digest },
+    ]
+}
+
+/** { tone, label, line, headline, reason, note, job } for one run. */
 export function sealSummary(report, seal, rings) {
     const card = cardFor(seal?.outcome, report?.transaction_outcome, {
         readBack: Boolean(rings?.counts?.readbacksPassed),
@@ -105,5 +128,6 @@ export function sealSummary(report, seal, rings) {
         headline: reason ? `${card.label}: ${reason}` : card.label,
         reason,
         note: reason ? STOP_NOTES[reason] || null : null,
+        job: jobSummary(seal?.job_binding),
     }
 }

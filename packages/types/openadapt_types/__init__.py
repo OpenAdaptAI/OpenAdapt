@@ -225,6 +225,15 @@ if TYPE_CHECKING:
         planner_visible_payload,
         require_actuation_dispatch,
     )
+    from openadapt_types.job_spec import (
+        JOB_SPEC_SCHEMA,
+        JobBinding,
+        JobSpecification,
+        MinimumCheck,
+        WorkerKind,
+        compute_job_digest,
+        compute_salted_job_digest,
+    )
     from openadapt_types.managed_job import (
         MANAGED_ACTION_TO_TOOL,
         MANAGED_INBOX_SCHEMA,
@@ -687,6 +696,13 @@ _EXPORTS: dict[str, str] = {
     "planner_status": "clinic_job",
     "planner_visible_payload": "clinic_job",
     "require_actuation_dispatch": "clinic_job",
+    "JOB_SPEC_SCHEMA": "job_spec",
+    "JobBinding": "job_spec",
+    "JobSpecification": "job_spec",
+    "MinimumCheck": "job_spec",
+    "WorkerKind": "job_spec",
+    "compute_job_digest": "job_spec",
+    "compute_salted_job_digest": "job_spec",
     "MANAGED_ACTION_TO_TOOL": "managed_job",
     "MANAGED_INBOX_SCHEMA": "managed_job",
     "MANAGED_MCP_TOOL_CATALOG": "managed_job",
@@ -1042,6 +1058,14 @@ __all__ = [  # noqa: RUF022
     "parse_authoring_lease_secret",
     "parse_authoring_runner_uri",
     "require_authoring_command_active",
+    # job_spec
+    "JOB_SPEC_SCHEMA",
+    "JobBinding",
+    "JobSpecification",
+    "MinimumCheck",
+    "WorkerKind",
+    "compute_job_digest",
+    "compute_salted_job_digest",
     # managed job inbox / outbox / MCP
     "MANAGED_ACTION_TO_TOOL",
     "MANAGED_INBOX_SCHEMA",

@@ -603,7 +603,7 @@ def test_a_phone_gets_one_column_with_the_map_as_a_tab(browser, runs):
         context.close()
 
 
-def _with_receipt(run_dir: Path, home: Path) -> dict:
+def _with_receipt(run_dir: Path, home: Path, **kwargs) -> dict:
     """Sign the run's receipt (record/run/v1) with a throwaway key under ``home``.
 
     Returns a registry that names the key's role: a supplied older Seal
@@ -619,7 +619,7 @@ def _with_receipt(run_dir: Path, home: Path) -> dict:
     legacy = seal.read_bytes() if seal.exists() else None
     seal.unlink(missing_ok=True)
     try:
-        write_receipt_record(run_dir, signer=signer_for(home), home=home)
+        write_receipt_record(run_dir, signer=signer_for(home), home=home, **kwargs)
     finally:
         if legacy is not None:
             seal.write_bytes(legacy)
@@ -628,6 +628,39 @@ def _with_receipt(run_dir: Path, home: Path) -> dict:
         "schema": "openadapt.receipt-keys/v1",
         "keys": [{**entry, "role": "this_computer"}],
     }
+
+
+def test_the_page_shows_the_job_a_receipt_names_while_it_verifies(
+    browser, runs, tmp_path
+):
+    pytest.importorskip("openadapt_types.job_spec")
+    keys = _with_receipt(
+        runs / "run-1",
+        tmp_path / "home",
+        job_binding={
+            "job_digest": "sha256:" + "ab" * 32,
+            "obligation_id": "item-0001",
+            "attempt_id": "item-0001-attempt-1",
+            "worker_kind": "external_agent",
+        },
+    )
+    page = write_seal_page(runs / "run-1", keys=keys, program=PROGRAM)
+    reader = Reader(browser, page)
+    try:
+        reader.verdict("Valid")
+        job = reader.page.get_by_test_id("receipt-job")
+        text = job.inner_text()
+        for shown in ("Job and worker", "An outside AI agent", "item-0001", "ab" * 6):
+            assert shown in text
+        assert "external_agent" not in text
+        if shots := os.environ.get("JOB_SHOT"):
+            job.scroll_into_view_if_needed()
+            reader.page.screenshot(path=shots)
+        reader.page.get_by_role("button", name="Try changing it").click()
+        reader.verdict("Fails")
+        assert job.count() == 0
+    finally:
+        reader.close()
 
 
 def test_the_page_checks_the_receipt_first(browser, runs, tmp_path):

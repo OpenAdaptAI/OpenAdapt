@@ -1,0 +1,50 @@
+{
+  "cases": [
+    {
+      "canonical": "{\"approval_policy\":\"A person approves each item.\",\"deadline_hours\":24,\"job_id\":\"intake-registration\",\"minimum_check\":\"fresh_session_reopen\",\"prohibited_changes\":[\"No existing record changes.\"],\"required_outcomes\":[\"One new record holds every value on the form.\"],\"schema_version\":\"openadapt.job-spec/v1\",\"stop_rules\":[\"A matching record already exists.\"],\"title\":\"Register an intake form\"}",
+      "job_digest": "sha256:619e5337beb1536caf4cfd97829cd6e431d7e554a84da6da2252ca8a196dca59",
+      "name": "intake",
+      "salt": "vector salt",
+      "salted_job_digest": "sha256:071019c6c9e673ab38c0a267725e276226c42bfb402677da2e340f0542be0605",
+      "spec": {
+        "approval_policy": "A person approves each item.",
+        "deadline_hours": 24.0,
+        "job_id": "intake-registration",
+        "minimum_check": "fresh_session_reopen",
+        "prohibited_changes": [
+          "No existing record changes."
+        ],
+        "required_outcomes": [
+          "One new record holds every value on the form."
+        ],
+        "schema_version": "openadapt.job-spec/v1",
+        "stop_rules": [
+          "A matching record already exists."
+        ],
+        "title": "Register an intake form"
+      }
+    },
+    {
+      "canonical": "{\"approval_policy\":\"A person approves orders that fail a check.\",\"deadline_hours\":null,\"job_id\":\"purchase-order-entry\",\"minimum_check\":\"post_save_screen\",\"prohibited_changes\":[],\"required_outcomes\":[\"One order holds every line on the request.\",\"The order total matches the request: caf\u00e9 supplies, \u20ac.\"],\"schema_version\":\"openadapt.job-spec/v1\",\"stop_rules\":[],\"title\":\"Enter a purchase order\"}",
+      "job_digest": "sha256:7c1e4c1212df8d8c36705297120564a95cd22c07ee2dae35d61ecbbede3d17c1",
+      "name": "purchase-order",
+      "salt": "vector salt",
+      "salted_job_digest": "sha256:a6feedbfb3845b1dd304a95e7d57f88b7c38e06c74c843a18ab3a920c166fb91",
+      "spec": {
+        "approval_policy": "A person approves orders that fail a check.",
+        "deadline_hours": null,
+        "job_id": "purchase-order-entry",
+        "minimum_check": "post_save_screen",
+        "prohibited_changes": [],
+        "required_outcomes": [
+          "One order holds every line on the request.",
+          "The order total matches the request: caf\u00e9 supplies, \u20ac."
+        ],
+        "schema_version": "openadapt.job-spec/v1",
+        "stop_rules": [],
+        "title": "Enter a purchase order"
+      }
+    }
+  ],
+  "description": "Job specifications and the digests every implementation computes."
+}

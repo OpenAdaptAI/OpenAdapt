@@ -28,7 +28,7 @@ from openadapt_flow.verdict import (
 from openadapt_flow.verdict_sites import verdict_site
 
 if TYPE_CHECKING:
-    pass
+    from openadapt_types.job_spec import JobBinding
 
 from openadapt_flow._receipt_run_dir import (
     ReceiptRecordError,
@@ -355,6 +355,26 @@ def evidence_lines(
     return lines
 
 
+def _job_binding(value: Any) -> Optional[dict[str, Any]]:
+    """``predicate.job_binding`` from what the caller passed, or a refusal.
+
+    A binding is never dropped: one that isn't valid, or that the installed
+    openadapt-types can't sign, refuses the receipt."""
+    if value is None:
+        return None
+    try:
+        from openadapt_types.job_spec import JobBinding
+    except ImportError as exc:
+        raise ReceiptRecordError(
+            "job_binding_unsupported", "openadapt-types is too old to sign one"
+        ) from exc
+    try:
+        return JobBinding.model_validate(value).wire_dict()
+    except ValueError:
+        # Not chained: the validation error quotes the caller's values.
+        raise ReceiptRecordError("invalid_job_binding") from None
+
+
 def build_statement(
     report: Mapping[str, Any],
     report_sha256: str,
@@ -363,8 +383,13 @@ def build_statement(
     salt: Any = None,
     run_dir: Optional[Path] = None,
     evidence_key: Optional[bytes] = None,
+    job_binding: Optional["JobBinding | Mapping[str, Any]"] = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
-    """The ``record/run/v1`` statement for a run report, and its private openings."""
+    """The ``record/run/v1`` statement for a run report, and its private openings.
+
+    ``job_binding`` (:class:`openadapt_types.job_spec.JobBinding`, or a mapping
+    of its fields) names the job, work item and attempt the run was; it is left
+    out of the statement when None."""
     from openadapt_types import receipt as r
 
     from openadapt_flow.public_seal import _checks, _hour, _int
@@ -478,6 +503,9 @@ def build_statement(
     }
     if approval is not None:
         statement["predicate"]["approval"] = approval
+    binding = _job_binding(job_binding)
+    if binding is not None:
+        statement["predicate"]["job_binding"] = binding
     return statement, openings
 
 
