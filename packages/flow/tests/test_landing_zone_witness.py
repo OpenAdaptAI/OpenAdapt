@@ -141,8 +141,14 @@ def test_the_same_record_passes_the_identity_check():
     assert got.corroborated and got.identity_similarity == pytest.approx(1.0)
 
 
-def test_identity_of_another_size_or_off_screen_is_a_change():
-    for region in ((0, 0, 400, 60), (2000, 0, 900, 60)):
+def test_identity_of_another_size_off_screen_or_blank_is_refused():
+    for region, reason in (
+        ((0, 0, 400, 60), "identity_changed"),
+        ((2000, 0, 900, 60), "identity_unavailable"),
+        ((0, -1, 900, 60), "identity_unavailable"),
+        ((1, 0, 900, 60), "identity_unavailable"),
+        ((0, 400, 900, 60), "identity_unavailable"),  # empty page
+    ):
         got = verify_landing_zone(
             _form(),
             _centre(OPEN),
@@ -150,7 +156,19 @@ def test_identity_of_another_size_or_off_screen_is_a_change():
             identity_region=region,
             reference_identity_png=_crop(_form(), BANNER),
         )
-        assert got.reason == "identity_changed"
+        assert (got.corroborated, got.reason) == (False, reason), region
+
+
+def test_a_blank_recorded_identity_is_no_evidence():
+    page = (0, 400, 900, 60)
+    got = verify_landing_zone(
+        _form(),
+        _centre(OPEN),
+        reference_crop_png=_crop(_form(), OPEN),
+        identity_region=page,
+        reference_identity_png=_crop(_form(), page),  # equal, and equally empty
+    )
+    assert (got.corroborated, got.reason) == (False, "identity_unavailable")
 
 
 def test_a_wrong_label_is_not_outvoted_by_a_matching_crop():
@@ -252,7 +270,16 @@ def test_evidence_is_plain_json():
         ("保存", "删除", False),
         ("Удалить", "Удалить все", False),
         ("हाँ", "हूँ", False),
-        ("+", "+", False),  # no letter or digit: an icon, checked by its crop
+        # So does a label that is only a symbol.
+        ("+", "+", True),
+        ("+", "-", False),
+        (">", "<", False),
+        ("!", "?", False),
+        ("?", "\N{FULLWIDTH QUESTION MARK}", True),
+        ("*", ":", False),
+        ("*", "", False),
+        ("...", ".", False),
+        ("Save", "Save\n+", False),
     ],
 )
 def test_the_whole_label_must_match(expected, observed, found):
@@ -427,13 +454,23 @@ def test_enforce_covers_the_click_that_focuses_a_field(tmp_path):
     assert result.landing_zone_witness[0]["reason"] == "blank_landing_zone"
 
 
-def _drag(tmp_path, monkeypatch, start, drop, *, backend=None, mode="enforce"):
+def _drag(
+    tmp_path,
+    monkeypatch,
+    start,
+    drop,
+    *,
+    backend=None,
+    mode="enforce",
+    rungs=("grounder", "grounder"),
+    **act_fields,
+):
     """Drag from OPEN to DELETE; ``backend.dropping`` runs as the end resolves."""
     backend = backend or _Backend([_form()])
 
     def resolve_end(*_a, **_k):
         getattr(backend, "dropping", lambda: None)()
-        end = Resolution(rung="grounder", point=drop, confidence=0.9, elapsed_ms=1.0)
+        end = Resolution(rung=rungs[1], point=drop, confidence=0.9, elapsed_ms=1.0)
         return end, None, None
 
     monkeypatch.setattr(Replayer, "_resolve_drag_end", resolve_end)
@@ -450,6 +487,8 @@ def _drag(tmp_path, monkeypatch, start, drop, *, backend=None, mode="enforce"):
         drag_end_anchor=end_anchor,
         backend=backend,
         mode=mode,
+        rung=rungs[0],
+        **act_fields,
     )
 
 
@@ -686,8 +725,7 @@ def test_the_pixel_checks_take_under_50_ms_on_a_full_hd_frame():
         return got.latency_ms
 
     once()  # warm up
-    # Best of three batches, so one busy moment on a shared runner isn't a failure.
-    assert min(statistics.median(once() for _ in range(7)) for _ in range(3)) < 50.0
+    assert statistics.median(once() for _ in range(11)) < 50.0
 
 
 # -- fail-open cases found in review ------------------------------------------
@@ -719,8 +757,99 @@ def test_a_different_label_gets_no_click(tmp_path, wanted, shown):
     assert backend.events == []
     _refused(error, result, "label_mismatch")
     [evidence] = result.landing_zone_witness
-    assert evidence["observed_text"].split()[-1] in shown
+    assert evidence["observed_text"].split()[-1] in (
+        *shown.split(),
+        shown.replace(" ", ""),
+    )
     assert evidence["patch_similarity"] is None  # the crop never stood in for it
+
+
+def test_the_lower_line_of_a_wrapped_label_is_not_the_label(tmp_path):
+    """P1.1: "Save" alone is under the point, but the button says more."""
+    live, point = _form(label="Do not\nSave"), (195, 232)
+    for wanted, events in (("Save", []), ("Do not Save", [("click", *point)])):
+        error, result, backend = _act(tmp_path, point, checked=live, label=wanted)
+        assert backend.events == events
+        [evidence] = result.landing_zone_witness
+        assert evidence["observed_text"].replace(" ", "") == "Donot\nSave"
+        if not events:
+            _refused(error, result, "label_mismatch")
+
+
+@pytest.mark.parametrize("zoom", [1.0, 1.5, 2.0])
+def test_a_label_taller_than_the_strip_is_read_whole(zoom):
+    live = _form(zoom, label="Do\nnot\nSave")
+    point = (round(195 * zoom), round(240 * zoom))  # on "Save"
+    text = Replayer(_Backend([live]), vision=vision)._text_at(live, point)
+    assert text.lower().split() == ["do", "not", "save"]
+
+
+def _two_lines(style: str) -> bytes:
+    img = Image.new("RGB", SIZE, (246, 247, 249))
+    d = ImageDraw.Draw(img)
+    font = ImageFont.load_default(16)
+    for text, y in (("Do not", 200), ("Save", 224)):
+        if style == "buttons":
+            d.rectangle((140, y - 11, 250, y + 11), fill=(37, 99, 235))
+        d.text((195, y), text, font=font, anchor="mm", fill="black")
+        if style == "underlined":
+            half = d.textlength(text, font=font) / 2
+            d.line((195 - half, y + 8, 195 + half, y + 8), fill="black")
+        if style == "ruled":
+            d.line((100, y + 12, 290, y + 12), fill=(200, 200, 200))
+    return _png(img)
+
+
+@pytest.mark.parametrize(
+    ("style", "joined"),
+    [("plain", True), ("underlined", True), ("ruled", False), ("buttons", False)],
+)
+def test_stacked_lines_are_one_label_unless_something_divides_them(style, joined):
+    live = _two_lines(style)
+    text = Replayer(_Backend([live]), vision=vision)._text_at(live, (195, 224))
+    assert text.replace(" ", "") == ("Donot\nSave" if joined else "Save")
+
+
+@pytest.mark.parametrize(
+    ("wanted", "shown"), [("+", "-"), (">", "<"), ("!", "?"), ("-", "+")]
+)
+@pytest.mark.parametrize("read", [True, False])
+def test_a_different_symbol_gets_no_click(tmp_path, wanted, shown, read):
+    """P1.2: a symbol is compared, never left to a crop that looks alike.
+
+    ``read=False`` uses the real engine, which may not see a lone symbol.
+    """
+    from openadapt_flow.vision.ocr import OcrLine
+
+    line = OcrLine(text=shown, region=(155, 66, 10, 12), confidence=0.99)
+    live = _form(label=shown)
+    error, result, backend = _act(
+        tmp_path,
+        _centre(OPEN),
+        checked=live,
+        label=wanted,
+        crop=_crop(live, OPEN),  # would match exactly
+        reader=_Reader(lambda *_a, **_k: [line]) if read else vision,
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+    [evidence] = result.landing_zone_witness
+    assert (evidence["expected_text"], evidence["patch_similarity"]) == (wanted, None)
+
+
+@pytest.mark.parametrize("symbol", ["+", "-", ">", "<", "!", "?"])
+def test_the_same_symbol_is_clicked(tmp_path, symbol):
+    from openadapt_flow.vision.ocr import OcrLine
+
+    line = OcrLine(text=symbol, region=(155, 66, 10, 12), confidence=0.99)
+    error, _, backend = _act(
+        tmp_path,
+        _centre(OPEN),
+        checked=_form(label=symbol),
+        label=symbol,
+        reader=_Reader(lambda *_a, **_k: [line]),
+    )
+    assert error is None and backend.events == [("click", *_centre(OPEN))]
 
 
 @pytest.mark.parametrize("label", ["1", "Save"])
@@ -747,8 +876,8 @@ class _Reader:
 def test_a_label_in_another_script_is_read_not_skipped(tmp_path, shown, clicks):
     from openadapt_flow.vision.ocr import OcrLine
 
-    # The strip is cut 160 px left and 48 px above the point.
-    line = OcrLine(text=shown, region=(140, 38, 40, 20), confidence=0.99)
+    # The strip is cut 160 px left and 72 px above the point.
+    line = OcrLine(text=shown, region=(140, 62, 40, 20), confidence=0.99)
     error, result, backend = _act(
         tmp_path,
         _centre(OPEN),
@@ -782,9 +911,16 @@ def _table_without(row: int) -> bytes:
 
 @pytest.mark.parametrize("size", [(150, 44), (160, 64), (96, 96), (60, 24)])
 @pytest.mark.parametrize("erased", [True, False])
-def test_an_emptied_cell_gets_no_click(tmp_path, size, erased):
-    """P1.3: the rows and rules around the cell are not the target."""
+@pytest.mark.parametrize("off_centre", [0, -10, 10])
+def test_an_emptied_cell_gets_no_click(tmp_path, size, erased, off_centre):
+    """P1.3: the rows and rules around the cell are not the target.
+
+    A click recorded off the cell's centre has the next row's text near it.
+    """
+    if size == (60, 24) and off_centre == -10:
+        pytest.skip("the middle of so small a crop is only the rule")
     x, y = _row_point(5)
+    y += off_centre
     w, h = size
     box = (x - w // 2, y - h // 2, w, h)
     (tmp_path / "templates").mkdir()
@@ -947,6 +1083,29 @@ def test_the_same_record_passes_after_looking_again(tmp_path):
     assert evidence["identity_similarity"] == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("record", [OTHER_RECORD, None])
+def test_a_banner_partly_off_the_screen_is_refused(tmp_path, record):
+    """P1.4: scrolled up 45 px, all that is left of the banner is background."""
+
+    def scrolled(png: bytes) -> bytes:
+        out = Image.new("RGB", SIZE, (246, 247, 249))
+        out.paste(Image.open(io.BytesIO(png)), (0, -45))
+        return _png(out)
+
+    x, y = _centre(OPEN)
+    live = scrolled(_form(record=record) if record else _form())
+    error, result, backend = _act(
+        tmp_path,
+        (x, y - 45),
+        checked=scrolled(_form()),
+        frames=[live],
+        identifier_region=BANNER,
+    )
+    assert backend.events == []
+    _refused(error, result, "identity_unavailable")
+    assert result.landing_zone_witness[0]["identity_similarity"] is None
+
+
 @pytest.mark.parametrize("bound", [False, True])
 def test_identity_off_the_screen_is_refused_not_skipped(tmp_path, monkeypatch, bound):
     if bound:  # a delivery leased to the checked frame
@@ -1060,9 +1219,50 @@ def test_a_drag_checks_both_ends_on_its_last_frame(tmp_path, monkeypatch, mode):
         assert error is None and len(backend.events) == 1
 
 
-def test_a_good_drag_is_sent_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale", ["source", "drop"])
+def test_a_drag_with_one_grounder_end_checks_both(tmp_path, monkeypatch, stale):
+    """P1.6: the end a template found goes away while the other is located."""
+    backend = _Backend([_form()])
+    img = Image.open(io.BytesIO(_form()))
+    x, y, w, h = OPEN if stale == "source" else DELETE
+    ImageDraw.Draw(img).rectangle((x, y, x + w, y + h), fill=(246, 247, 249))
+    backend.dropping = lambda: setattr(backend, "frames", [_png(img)])
+    rungs = ("template", "grounder")
+    error, result, _ = _drag(
+        tmp_path,
+        monkeypatch,
+        _centre(OPEN),
+        _centre(DELETE),
+        backend=backend,
+        rungs=rungs if stale == "source" else rungs[::-1],
+    )
+    assert backend.events == [] and backend.shots == 1
+    ends = [e["corroborated"] for e in result.landing_zone_witness]
+    assert ends == ([False, True] if stale == "source" else [True, False])
+    assert error is not None and "no click was sent" in error
+
+
+def test_a_drag_with_no_grounder_end_is_left_alone(tmp_path, monkeypatch):
     error, result, backend = _drag(
-        tmp_path, monkeypatch, _centre(OPEN), _centre(DELETE)
+        tmp_path,
+        monkeypatch,
+        _centre(OPEN),
+        (700, 450),
+        rungs=("template", "template"),
+    )
+    assert error is None and len(backend.events) == 1
+    assert result.landing_zone_witness == []
+
+
+@pytest.mark.parametrize("source", ["grounder", "template"])
+def test_a_good_drag_is_sent_once(tmp_path, monkeypatch, source):
+    error, result, backend = _drag(
+        tmp_path,
+        monkeypatch,
+        _centre(OPEN),
+        _centre(DELETE),
+        rungs=(source, "grounder"),
+        identifier_region=BANNER,
     )
     assert error is None
     assert backend.events == [("drag", *_centre(OPEN), *_centre(DELETE))]

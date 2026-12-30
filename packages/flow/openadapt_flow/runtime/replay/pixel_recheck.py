@@ -30,6 +30,7 @@ from openadapt_flow.runtime.replay.landing_zone_witness import (
     clamp_region,
     is_label,
     unavailable_evidence,
+    usable_region,
     verify_landing_zone,
 )
 from openadapt_flow.verdict import Observed, observe
@@ -59,10 +60,13 @@ _POINTER_ACTIONS = (
     ActionKind.TYPE,
     ActionKind.SELECT_OPTION,
 )
-#: The strip around the point that is read for a label: wider than the
-#: witness's own crop, so a long label isn't cut.
+#: The strip around the point that is read for a label: larger than the
+#: witness's own crop, so a long label isn't cut. The taller one is only for a
+#: wrapped label that the first may have cut.
 _LABEL_REACH_X = 160
-_LABEL_REACH_Y = 48
+_LABEL_REACHES_Y = (72, 160)
+#: Gray step from the background that a rule or gap between controls shows.
+_RULE_STEP = 8.0
 
 
 def _crop(png: bytes, region: Region) -> Optional[bytes]:
@@ -75,6 +79,46 @@ def _crop(png: bytes, region: Region) -> Optional[bytes]:
         return None
     x, y, w, h = where
     return imgops.encode_png(frame[y : y + h, x : x + w])
+
+
+def _identity_crop(png: bytes, region: Region) -> Optional[bytes]:
+    """``region`` as PNG; None unless all of it is on screen with detail in it."""
+    frame = imgops.decode_bgr(png) if png else None
+    if frame is None or usable_region(frame, region) is None:
+        return None
+    return _crop(png, region)
+
+
+def _same_label(a: Region, b: Region, gray: np.ndarray) -> bool:
+    """Whether two text boxes are pieces of one control's label.
+
+    Pieces of one line sit a word space apart. Wrapped lines are stacked
+    within a line height, with nothing drawn between them. A table rule, a
+    border or the gap between two buttons crosses the whole label and beyond;
+    an underline ends with its text. When in doubt the boxes are joined: a
+    label with too much text is refused, one with too little can be clicked.
+    """
+    if a[1] > b[1]:
+        a, b = b, a
+    height = max(a[3], b[3])
+    left, right = min(a[0], b[0]), max(a[0] + a[2], b[0] + b[2])
+    apart_x = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
+    apart_y = b[1] - (a[1] + a[3])
+    if -apart_y > min(a[3], b[3]) / 2:  # side by side
+        return apart_x <= 0.6 * height
+    if apart_x > 0 or apart_y > height:
+        return False
+    pad = height // 2
+    if left - pad < 0 or right + pad > gray.shape[1]:
+        return True  # the ends of a rule would not be visible
+    level = gray.astype(np.float32)
+    background = [
+        float(np.median(level[y : y + h, x : x + w])) for x, y, w, h in (a, b)
+    ]
+    rows = level[a[1] + a[3] // 2 : b[1] + b[3] // 2 + 1, left - pad : right + pad]
+    drawn = np.minimum(abs(rows - background[0]), abs(rows - background[1]))
+    crossed = (drawn >= _RULE_STEP).mean(axis=1) >= 0.95
+    return not bool(crossed.any())
 
 
 def _click_centred(template_png: Optional[bytes], anchor: Anchor) -> Optional[bytes]:
@@ -131,23 +175,32 @@ class PointerChecks(_Base):
     def _text_at(self, png: bytes, point: tuple[int, int]) -> str:
         """The text at ``point``, not merely near it.
 
-        Keeps the lines whose box, padded by its own height sideways and half
-        of it up and down, contains the point. A neighbouring control's label
-        or the next table row is left out.
+        Starts from the lines whose box, padded by its own height sideways and
+        half of it up and down, contains the point, and adds the other pieces
+        of the same label (:func:`_same_label`): "Do not" wrapped above "Save"
+        is part of it. A neighbouring control's label or the next table row is
+        left out. A label that runs up to where the strip was cut is read again
+        in a taller one, and is no text at all if that cuts it too.
         """
-        px, py = point
         frame = imgops.decode_bgr(png) if png else None
         if frame is None:
             return ""
+        for reach in _LABEL_REACHES_Y:
+            text = self._label_in_strip(frame, point, reach)
+            if text is not None:
+                return text
+        return ""
+
+    def _label_in_strip(
+        self, frame: np.ndarray, point: tuple[int, int], reach_y: int
+    ) -> Optional[str]:
+        """The label at ``point``; None if it may go on above or below the strip."""
+        px, py = point
+        frame_height = int(frame.shape[0])
         strip = clamp_region(
-            (
-                px - _LABEL_REACH_X,
-                py - _LABEL_REACH_Y,
-                2 * _LABEL_REACH_X,
-                2 * _LABEL_REACH_Y,
-            ),
+            (px - _LABEL_REACH_X, py - reach_y, 2 * _LABEL_REACH_X, 2 * reach_y),
             int(frame.shape[1]),
-            int(frame.shape[0]),
+            frame_height,
         )
         if strip is None:
             return ""
@@ -163,11 +216,22 @@ class PointerChecks(_Base):
         if encoded is None:
             return ""
         px, py = px - left, py - top
-        rows: list[tuple[float, int, int, str]] = []
+        gray = imgops.bgr_to_gray(pixels)
+        label: list[tuple[Region, str]] = []
+        others: list[tuple[Region, str]] = []
         for found in self.vision.ocr(encoded):
-            x, y, w, h = found.region
-            if x - h <= px <= x + w + h and y - h / 2 <= py <= y + h * 1.5:
-                rows.append((y + h / 2, h, x, str(found.text)))
+            x, y, w, h = (int(v) for v in found.region)
+            at_point = x - h <= px <= x + w + h and y - h / 2 <= py <= y + h * 1.5
+            (label if at_point else others).append(((x, y, w, h), str(found.text)))
+        for piece in label:  # grows while pieces of the label are found
+            joined = [o for o in others if _same_label(piece[0], o[0], gray)]
+            label.extend(joined)
+            others = [o for o in others if o not in joined]
+        for (_, y, _, h), _text in label:
+            above, below = top > 0, top + height < frame_height
+            if (above and y < 2 * h) or (below and y + 3 * h > height):
+                return None
+        rows = [(y + h / 2, h, x, text) for (x, y, _, h), text in label]
         lines: list[list[tuple[float, int, int, str]]] = []
         for row in sorted(rows):
             # Boxes at about the same height are pieces of one line.
@@ -187,13 +251,17 @@ class PointerChecks(_Base):
 
         Set once, when the step's identity is first confirmed; looking again
         later never replaces it. Otherwise a banner that changed in between
-        would be compared with itself. ``None`` is kept when the region is off
-        screen, and the witness then refuses. ``end`` names a drag's drop point.
+        would be compared with itself. ``None`` is kept when any of the region
+        is off screen or it is blank, and the witness then refuses. ``end``
+        names a drag's drop point. A drag is pinned whatever located it, since
+        its other end may turn out to need the witness.
         """
-        if self.landing_zone_witness_mode == "off" or resolution.rung != "grounder":
+        if self.landing_zone_witness_mode == "off" or (
+            resolution.rung != "grounder" and step.action is not ActionKind.DRAG
+        ):
             return
         pinned = observe(
-            lambda: _crop(
+            lambda: _identity_crop(
                 checked_png, self._check_regions(step, resolution, None)["identity"]
             )
         )
@@ -308,7 +376,11 @@ class PointerChecks(_Base):
         bundle_dir: Path,
         result: StepResult,
     ) -> Optional[str]:
-        """Witness both ends of a drag on one frame, the last before it."""
+        """Witness both ends of a drag on one frame, the last before it.
+
+        One end from a grounder is enough for both to be looked at: the other
+        may have gone stale while the grounder was working.
+        """
         end_step = step.model_copy(update={"anchor": step.drag_end_anchor})
         if (step.id, "") not in self._identity_pins():
             self._pin_identity(step, start, checked_png)
@@ -331,7 +403,9 @@ class PointerChecks(_Base):
         bundle_dir: Path,
         result: StepResult,
     ) -> Optional[str]:
-        """Look under grounder points on one frame; the refusal in ``enforce``.
+        """Look under all ``points`` on one frame; the refusal in ``enforce``.
+
+        Does nothing unless a grounder proposed at least one of them.
 
         ``points`` holds, for each, the step whose target it is, its resolution
         and its pin name (:meth:`_pin_identity`). Without ``live_png`` a frame
@@ -340,8 +414,7 @@ class PointerChecks(_Base):
         ``enforce`` refuses. The evidence is kept on the step in both modes.
         """
         mode = self.landing_zone_witness_mode
-        points = [entry for entry in points if entry[1].rung == "grounder"]
-        if mode == "off" or not points:
+        if mode == "off" or all(res.rung != "grounder" for _, res, _ in points):
             return None
         frame = Observed(live_png)
         if live_png is None:
@@ -390,7 +463,7 @@ class PointerChecks(_Base):
         workflow: Workflow,
         bundle_dir: Path,
     ) -> LandingZoneWitnessEvidence:
-        """What is under one grounder point on ``live_png``."""
+        """What is under one point on ``live_png``."""
         mode = self.landing_zone_witness_mode
         point = (int(resolution.point[0]), int(resolution.point[1]))
         anchor = step.anchor

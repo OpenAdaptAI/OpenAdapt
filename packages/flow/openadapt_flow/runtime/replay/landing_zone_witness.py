@@ -179,29 +179,48 @@ def clamp_region(
     return x0, y0, x1 - x0, y1 - y0
 
 
+def usable_region(
+    frame: np.ndarray, region: tuple[int, int, int, int]
+) -> Optional[tuple[int, int, int, int]]:
+    """``region`` if it can show whose record this is, else None.
+
+    All of it must be on the frame, and it must not be plain background: a
+    clipped banner can be reduced to a strip that looks the same for any record.
+    """
+    whole = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+    if clamp_region(whole, int(frame.shape[1]), int(frame.shape[0])) != whole:
+        return None
+    x, y, w, h = whole
+    gray = imgops.bgr_to_gray(frame[y : y + h, x : x + w])
+    return whole if float(gray.std()) >= _FLAT_STD else None
+
+
 def _decode(png: bytes) -> Optional[np.ndarray]:
     """The image, or None. OpenCV raises on empty bytes instead."""
     return imgops.decode_bgr(png) if png else None
 
 
 def is_label(text: Optional[str]) -> bool:
-    """Whether ``text`` has a letter or digit of any script, so it can be checked.
+    """Whether ``text`` has any visible character, so it can be checked.
 
-    One character is enough: "1" and "2" are different buttons.
+    One is enough: "1" and "2" are different buttons, and so are "+" and "-".
     """
-    return any(ch.isalnum() for ch in text or "")
+    return any(
+        not ch.isspace() and unicodedata.category(ch)[0] != "C" for ch in text or ""
+    )
 
 
 def _label_key(text: str) -> str:
     """``text`` as compared: case, width, spacing and a trailing colon ignored.
 
     A space between two digits stays, and so does every symbol: "1 2" is not
-    "12", and "1.5" is not "15".
+    "12", and "1.5" is not "15". A label that is only punctuation is kept whole.
     """
     folded = unicodedata.normalize("NFKC", text).casefold()
     folded = re.sub("[\u2010-\u2015\u2212]", "-", folded)
     folded = re.sub(r"(?<=\d)\s+(?=\d)", "\0", folded.strip())
-    return re.sub(r"\s+", "", folded).replace("\0", " ").rstrip(".:*")
+    folded = re.sub(r"\s+", "", folded).replace("\0", " ")
+    return folded.rstrip(".:*") or folded
 
 
 def label_present(expected: str, observed: str) -> bool:
@@ -245,14 +264,9 @@ def _identity_similarity(
     off when the target is found again, so it may sit that much elsewhere.
     """
     height, width = int(frame.shape[0]), int(frame.shape[1])
-    where = clamp_region(region, width, height)
-    if where is None:
-        return 0.0
-    x, y, w, h = where
+    x, y, w, h = region
     exact = _ncc(imgops.bgr_to_gray(frame[y : y + h, x : x + w]), recorded)
     if exact >= _CLEAR_MATCH or recorded.shape != (h, w):
-        return exact
-    if float(recorded.std()) < _FLAT_STD:
         return exact
     slack = _PATCH_SLACK_PX
     window = frame[
@@ -288,6 +302,37 @@ def _core_radius(reference: np.ndarray) -> Optional[int]:
     return None
 
 
+def _parts_at_click(
+    template: np.ndarray, centre: tuple[int, int], size: tuple[int, int], reach: int
+) -> list[tuple[int, int, int, int]]:
+    """The parts of ``template``, a crop of ``size``, the screen must each show.
+
+    The central half of the crop and the square at the click, then each half of
+    that square that has detail. A square off the middle of a table cell also
+    holds some of the next row; judged as one, that row could make up for an
+    erased target.
+    """
+    (w, h), (x, y) = size, centre
+    detail = _detail(template)
+    parts: list[tuple[int, int, int, int]] = []
+    for part, required in (
+        ((x - w // 4, y - h // 4, w // 2, h // 2), True),
+        ((x - reach, y - reach, 2 * reach, 2 * reach), True),
+        ((x - reach, y - reach, 2 * reach, reach), False),
+        ((x - reach, y, 2 * reach, reach), False),
+        ((x - reach, y - reach, reach, 2 * reach), False),
+        ((x, y - reach, reach, 2 * reach), False),
+    ):
+        where = clamp_region(part, int(template.shape[1]), int(template.shape[0]))
+        if where is None:
+            continue
+        px, py, pw, ph = where
+        drawn = float(detail[py : py + ph, px : px + pw].std()) >= _DETAIL_STD / 2
+        if required or drawn:
+            parts.append(where)
+    return parts
+
+
 def _patch_similarity(
     frame: np.ndarray,
     point: tuple[int, int],
@@ -299,8 +344,9 @@ def _patch_similarity(
 
     The reference stays centred on the point, give or take a few pixels, so a
     target that is merely nearby does not match. At each position the score is
-    the lower of two correlations: the whole crop, and the detail right at the
-    click. Rows and rules around an emptied cell match the first, not the second.
+    the lowest of several correlations: the whole crop, and the detail in each
+    part near the click (:func:`_parts_at_click`). Rows and rules around an
+    emptied cell match the first, not the others.
     """
     radius = _core_radius(reference)
     if radius is None:
@@ -329,24 +375,25 @@ def _patch_similarity(
         window = imgops.bgr_to_gray(frame[y0:y1, x0:x1])
         scores = imgops.match_template_ccoeff_normed(window, template)
 
-        # The square at the click, in the template's own coordinates.
+        # What is at the click, in the template's own coordinates.
         reach = max(_MIN_PATCH_SIDE_PX // 2, int(round(radius * scale)))
-        core = clamp_region(
-            (px - x - reach, py - y - reach, 2 * reach, 2 * reach), vw, vh
-        )
-        if core is None:
-            continue
-        cx, cy, cw, ch = core
-        want = _detail(template)[cy : cy + ch, cx : cx + cw]
+        parts = _parts_at_click(template, (px - x, py - y), (w, h), reach)
+        want = _detail(template)
         live = _detail(window)
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
                 oy, ox = divmod(int(flat), int(scores.shape[1]))
-                got = live[oy + cy : oy + cy + ch, ox + cx : ox + cx + cw]
-                if float(got.std()) < _DETAIL_STD / 2:
-                    continue  # nothing is drawn there
-                score = min(float(signed[oy, ox]), sign * _ncc(want, got))
+                score = float(signed[oy, ox])
+                for cx, cy, cw, ch in parts:
+                    if score <= best:
+                        break
+                    got = live[oy + cy : oy + cy + ch, ox + cx : ox + cx + cw]
+                    if float(got.std()) < _DETAIL_STD / 2:
+                        score = 0.0  # nothing is drawn there
+                    else:
+                        shown = want[cy : cy + ch, cx : cx + cw]
+                        score = min(score, sign * _ncc(shown, got))
                 if sign == 1 or score >= _MIN_INVERTED:
                     best = max(best, score)
         if best >= _CLEAR_MATCH:
@@ -467,9 +514,11 @@ def verify_landing_zone(
         recorded = _decode(reference_identity_png)
         if recorded is None:
             return seen("identity", "invalid_frame")
-        identity = _identity_similarity(
-            frame, identity_region, imgops.bgr_to_gray(recorded)
-        )
+        where = usable_region(frame, identity_region)
+        recorded_gray = imgops.bgr_to_gray(recorded)
+        if where is None or float(recorded_gray.std()) < _FLAT_STD:
+            return seen("identity", "identity_unavailable")
+        identity = _identity_similarity(frame, where, recorded_gray)
         if not identity >= min_identity_similarity:
             return seen("identity", "identity_changed", identity)
         held("identity", identity)
