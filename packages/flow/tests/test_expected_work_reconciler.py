@@ -1952,10 +1952,11 @@ def test_publish_cleanup_attempts_all_remaining_deletions_before_raising(
 
     def _flaky_unlink(self: Path, missing_ok: bool = False) -> None:
         nonlocal failed_once
-        if self.name.startswith(".") and not failed_once:
-            failed_once = True
-            raise OSError("blocked once")
-        unlinked.append(self.name)
+        if self.name.startswith(".r.") and self.exists():
+            if not failed_once:
+                failed_once = True
+                raise OSError("blocked once")
+            unlinked.append(self.name)
         real_unlink(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", _flaky_unlink)

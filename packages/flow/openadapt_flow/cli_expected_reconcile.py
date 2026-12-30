@@ -20,15 +20,11 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
 
 
 def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -78,25 +74,39 @@ def _temporary(path: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _publish_lock(paths: dict[Path, str]) -> Iterator[None]:
-    """Serialize multi-file report publication so concurrent runs can't mix JSON and HTML."""
+def _publish_lock(paths: dict[Path, str], *, timeout_s: float = 10.0) -> Iterator[None]:
+    """Serialize multi-file report publication via a cross-platform output-adjacent lock."""
 
-    if len(paths) <= 1 or fcntl is None:
+    if len(paths) <= 1:
         yield
         return
-    resolved = sorted(str(p.resolve()) for p in paths)
-    lock_key = hashlib.sha256("\n".join(resolved).encode("utf-8")).hexdigest()[:16]
-    lock_dir = Path(tempfile.gettempdir())
-    lock_path = lock_dir / f".openadapt-expected-reconcile.{lock_key}.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    # Key by resolved parent dir + lexical target filename so symlinked targets
+    # share the lock with direct writers, independent of TMPDIR.
+    canonical = sorted(str(p.parent.resolve() / p.name) for p in paths)
+    lock_key = hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()[:16]
+    lock_dir = Path(canonical[0]).parent
+    lock_path = lock_dir / f".expected-reconcile.{lock_key}.lock"
+    deadline = time.monotonic() + timeout_s
+    fd: Optional[int] = None
+    while True:
         try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise OSError(
+                    f"timed out waiting for concurrent report publish lock {lock_path}"
+                ) from None
+            time.sleep(0.01)
+    try:
+        yield
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _publish(texts: dict[Path, str]) -> None:
