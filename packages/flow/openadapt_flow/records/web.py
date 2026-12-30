@@ -55,6 +55,8 @@ __all__ = [
 
 #: Two reads this far apart must be identical before one is used.
 SETTLE_S = 0.15
+# A terminal control must stay settled for longer than an ordinary read.
+TERMINAL_SETTLE_S = 0.6
 
 _WHY = {
     "bad_selector": "a selector is not valid CSS",
@@ -96,6 +98,7 @@ def _plan(spec: ExtractStepSpec) -> dict[str, Any]:
         "checks": [check.selector for check in spec.checks],
         "total": spec.total.selector if spec.total else None,
         "empty_text": spec.empty_text,
+        "empty_selector": spec.empty_selector,
         "max_rows": spec.max_rows,
     }
 
@@ -147,6 +150,9 @@ class WebPageReader:
                 "check_parameter_missing", f"no value for parameter {exc.args[0]!r}"
             ) from None
         self.page_digest: Optional[str] = None
+        self.content_digest: Optional[str] = None
+        self.pager_state: Optional[dict[str, Any]] = None
+        self.prefetched: Optional[dict[str, Any]] = None
         self.digests: list[str] = []
         self.hidden_rows = 0
         self.total: Optional[int] = None
@@ -167,17 +173,43 @@ class WebPageReader:
 
     def remaining_ms(self) -> int:
         self.check_active()
-        return max(1, min(1000, int(1000 * (self._deadline - time.monotonic()))))
+        # Playwright may wait for navigation after its one click. Give that
+        # single action the remaining aggregate budget, never a fresh timeout.
+        return max(1, int(1000 * (self._deadline - time.monotonic())))
 
     def _capture(self) -> Optional[dict[str, Any]]:
         self.check_active()
+        control = self._spec.next_page
+        before = (
+            self._backend.page_control(
+                control.role, control.name, self._spec.frame_path
+            )
+            if control
+            else None
+        )
         found = self._backend.read_page_records(self._plan, self._spec.frame_path)
-        # Do not publish a read or dispatch a click after cancellation.
+        after = (
+            self._backend.page_control(
+                control.role, control.name, self._spec.frame_path
+            )
+            if control
+            else None
+        )
+        # Bracket the atomic row read with the same accessible control state.
+        # This also puts the terminal control into the settled/final digest.
+        if control and (before is None or before != after):
+            found = None
+        elif found is not None and control:
+            found = dict(found, pager=after)
         if self._check_active is not None and self._check_active() is not None:
             raise ExtractHalt(
                 "not_authorized", "record extraction was stopped or refused"
             )
         return found
+
+    @staticmethod
+    def _content_digest(found: dict[str, Any]) -> str:
+        return _digest({key: value for key, value in found.items() if key != "pager"})
 
     def verify_page(self) -> None:
         """The exact settled page still holds before a pagination click."""
@@ -186,30 +218,60 @@ class WebPageReader:
             raise ExtractHalt("page_changed", _WHY["page_changed"])
         self.check_active()
 
-    def _settled(self) -> dict[str, Any]:
+    def _settled(self, *, advancing: bool = False) -> dict[str, Any]:
         """The page, once two reads in a row are identical and usable."""
 
         prior: Optional[str] = None
+        stable_since = time.monotonic()
         why = "page_unreadable"
         field: Optional[str] = None
         found: Optional[dict[str, Any]] = None
         digest: Optional[str] = None
         while time.monotonic() < self._deadline:
-            found = self._capture()
+            try:
+                if advancing:
+                    # A delayed full-document navigation may replace this one
+                    # target document while the one-shot write fence is armed.
+                    # Every ancestor, frame, route, non-paging key and origin
+                    # is still checked; there is no retry of the click.
+                    self._backend.verify_page_records_scope(
+                        self._spec.frame_path, after_paging=True
+                    )
+                found = self._capture()
+            except StructuralResolutionRefused as exc:
+                if (
+                    not advancing
+                    or exc.__context__ is None
+                    or type(exc.__context__).__module__.split(".")[0] != "playwright"
+                ):
+                    raise
+                found = None  # transient navigation execution context only
             digest = _digest(found) if found is not None else None
+            content = self._content_digest(found) if found is not None else None
+            if digest != prior:
+                stable_since = time.monotonic()
             if found is None:
                 why, field = "page_unreadable", None
             elif found.get("error"):
                 why, field = str(found["error"]), found.get("field")
-            elif digest == self.changed_from:
+            elif content == self.changed_from:
                 why, field = "page_not_advanced", None
             elif digest != prior:
                 why, field = "page_changed", None
             elif self._not_ready(found):
                 why, field = "not_ready", None
+            elif (
+                found.get("pager") is not None
+                and not found["pager"].get("enabled")
+                and found["pager"].get("count", 0) <= 1
+                and time.monotonic() - stable_since < TERMINAL_SETTLE_S
+            ):
+                why, field = "page_changed", None
             else:
                 self.check_active()
                 self.page_digest = digest
+                self.content_digest = content
+                self.pager_state = found.get("pager")
                 return found
             prior = digest
             remaining = self._deadline - time.monotonic()
@@ -327,7 +389,13 @@ class WebPageReader:
         return judged
 
     def read_page(self) -> list[dict[str, str]]:
-        found = self._settled()
+        if self.prefetched is None:
+            found = self._settled()
+        else:
+            # The pager already obtained two matching, authorized captures
+            # under the fence. Re-prove the exact digest before consuming it.
+            found, self.prefetched = self.prefetched, None
+            self.verify_page()
         problem = self._check_problem(found)
         if problem is not None:
             raise ExtractHalt("page_check_failed", problem)
@@ -351,6 +419,14 @@ class WebPageReader:
         out: list[dict[str, str]] = []
         for number, row in enumerate(found["rows"], start=1):
             self.check_active()
+            detail_texts = found.get("detail_texts") or []
+            detail = detail_texts[number - 1] if number <= len(detail_texts) else None
+            if total is not None and detail and re.search(total.pattern, detail):
+                # A printed total is metadata, not the adjacent record's detail.
+                row = dict(row)
+                for name, source in self._spec.sources.items():
+                    if source.detail_row:
+                        row[name] = {"text": None}
             reads = []
             for spec in self._spec.record_schema.fields:
                 source = self._spec.sources[spec.name]
@@ -409,15 +485,13 @@ class WebPager:
         self._authorize = authorize
         self.ended: Completeness = "visible_page"
 
-    def next_page(self) -> bool:
+    def has_next_page(self) -> bool:
         control = self._spec.next_page
         if control is None:
             return False
         self._reader.check_active()
         self._reader.verify_page()
-        found = self._backend.page_control(
-            control.role, control.name, self._spec.frame_path
-        )
+        found = self._reader.pager_state
         if found is None:
             raise ExtractHalt(
                 "pager_unusable", "the next-page control could not be used"
@@ -437,6 +511,12 @@ class WebPager:
         if not found["enabled"]:
             self.ended = "paged_to_end"
             return False
+        return True
+
+    def next_page(self) -> bool:
+        control = self._spec.next_page
+        if control is None or not self.has_next_page():
+            return False
 
         fence = getattr(self._backend, "write_fence", None)
         if not callable(fence):
@@ -454,6 +534,7 @@ class WebPager:
             self._reader.verify_page()
             self._reader.check_active()
 
+        report = None
         try:
             with fence() as report:
                 if (
@@ -472,17 +553,44 @@ class WebPager:
                     self._reader.verify_page,
                     self._reader.remaining_ms,
                 )
+                self._reader.changed_from = self._reader.content_digest
+                # Do not release the write fence until the new document or
+                # in-place page is stable, different and authorized.
+                next_capture = self._reader._settled(advancing=True)
+        except ExtractHalt as exc:
+            if report is not None and getattr(report, "attempts", []):
+                raise ExtractHalt(
+                    "pager_writes",
+                    "the next-page control attempted a write or inadmissible navigation",
+                ) from None
+            if exc.reason == "deadline_exceeded":
+                raise ExtractHalt(
+                    "pager_stalled",
+                    "the page did not prove advancement before the deadline",
+                ) from None
+            raise
         except ActionDeliveryUncertain:
+            if report is not None and getattr(report, "attempts", []):
+                raise ExtractHalt(
+                    "pager_writes",
+                    "the next-page control attempted an inadmissible network action",
+                ) from None
             raise ExtractHalt(
                 "pager_unusable", "pagination delivery was uncertain"
             ) from None
         except StructuralResolutionRefused:
+            if report is not None and getattr(report, "attempts", []):
+                raise ExtractHalt(
+                    "pager_writes",
+                    "the next-page control attempted an inadmissible network action",
+                ) from None
             raise ExtractHalt(
                 "pager_unusable", "the next-page control or context changed"
             ) from None
         if report.attempts:
             raise ExtractHalt(
-                "pager_writes", "the next-page control tried to send a write"
+                "pager_writes",
+                "the next-page control attempted a write or inadmissible navigation",
             )
         if report.refusal is not None:
             raise ExtractHalt("pager_unusable", "the write fence could not be verified")
@@ -497,10 +605,9 @@ class WebPager:
                     "the page did not prove advancement before the deadline",
                 ) from None
             raise
-        self._backend.verify_page_records_scope(
-            self._spec.frame_path, after_paging=True
-        )
-        self._reader.changed_from = self._reader.page_digest
+        self._backend.verify_page_records_scope(self._spec.frame_path)
+        self._reader.verify_page()
+        self._reader.prefetched = next_capture
         return True
 
 
@@ -518,9 +625,14 @@ def extract_page(
     ``completeness`` is always ``visible_page``.
     """
 
-    one = spec.model_copy(update={"next_page": None, "total": None})
+    one = spec.model_copy(update={"next_page": None})
     return extract_records(
-        backend, one, params=params, timeout_s=timeout_s, check_active=check_active
+        backend,
+        one,
+        params=params,
+        timeout_s=timeout_s,
+        check_active=check_active,
+        _compare_total=False,
     )
 
 
@@ -534,6 +646,7 @@ def extract_records(
     authorize: Optional[Callable[[], Optional[str]]] = None,
     sleep: Callable[[float], None] = time.sleep,
     check_active: Optional[Callable[[], Optional[str]]] = None,
+    _compare_total: bool = True,
 ) -> ExtractResult:
     """Read every row ``spec`` names, following its pages.
 
@@ -559,6 +672,15 @@ def extract_records(
         iterate_list,
     )
 
+    if not _compare_total and spec.next_page is not None:
+        raise ValueError(
+            "only a single visible-page read may omit the total comparison"
+        )
+    if spec.next_page and spec.next_page.query_parameters and not spec.checks:
+        # model_copy and developer callers can bypass Pydantic validation.
+        raise ExtractHalt(
+            "page_check_failed", "URL pagination needs a verified record check"
+        )
     if not isinstance(backend, PageRecordsBackend):
         raise ExtractHalt(
             "no_page_structure", "this surface has no page structure to read"
@@ -576,14 +698,24 @@ def extract_records(
     )
     try:
         reader.check_active()
-        with backend.page_records_scope(spec.frame_path):
+        scope_kwargs = (
+            {"paging_query_parameters": spec.next_page.query_parameters}
+            if spec.next_page and spec.next_page.query_parameters
+            else {}
+        )
+        with backend.page_records_scope(spec.frame_path, **scope_kwargs):
             pager = WebPager(backend, spec, reader, authorize)
             walk = ListWalk()
             rows: list[RecordRead] = []
             if spec.rows == "single":
-                reader.read_page()
-                rows = [_record(spec, reader.page_reads[0], run)]
-                walk.pages = 1
+                try:
+                    reader.read_page()
+                    rows = [_record(spec, reader.page_reads[0], run)]
+                    walk.pages = 1
+                except ListHalt as exc:
+                    raise ExtractHalt(
+                        exc.reason, _LIST_WHY.get(exc.reason, exc.reason)
+                    ) from None
             else:
                 # iterate_list yields each new row in page order and skips repeats, so
                 # the judged reads are matched by the same key it returns.
@@ -603,13 +735,13 @@ def extract_records(
                     raise ExtractHalt(
                         exc.reason, _LIST_WHY.get(exc.reason, exc.reason)
                     ) from None
-            if walk.duplicates_skipped and reader.total is None:
+            if walk.duplicates_skipped and (reader.total is None or not _compare_total):
                 raise ExtractHalt(
                     "identity_not_unique",
                     "two rows are identical, so rows can't be counted",
                 )
             completeness = pager.ended
-            if reader.total is not None:
+            if _compare_total and reader.total is not None:
                 if reader.total != len(rows):
                     raise ExtractHalt(
                         "total_mismatch",

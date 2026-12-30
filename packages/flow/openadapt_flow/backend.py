@@ -472,7 +472,12 @@ class PageRecordsBackend(Protocol):
     and an EXTRACT step on it halts.
     """
 
-    def page_records_scope(self, frame_path: tuple[str, ...]) -> ContextManager[None]:
+    def page_records_scope(
+        self,
+        frame_path: tuple[str, ...],
+        *,
+        paging_query_parameters: tuple[str, ...] = (),
+    ) -> ContextManager[None]:
         """Bind the exact authorized surface and frame chain for the entire walk."""
         ...
 

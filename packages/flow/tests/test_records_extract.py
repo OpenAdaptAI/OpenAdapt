@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -85,7 +86,13 @@ def browser() -> Iterator[Any]:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
-        chromium = pw.chromium.launch()
+        chromium = pw.chromium.launch(
+            **(
+                {"executable_path": os.environ["OA_CHROMIUM"]}
+                if os.getenv("OA_CHROMIUM")
+                else {}
+            )
+        )
         yield chromium
         chromium.close()
 
@@ -817,3 +824,171 @@ def test_duplicate_review_evidence_is_not_silently_dropped(web: Any) -> None:
         on_review="continue",
     )
     assert _halts(web, spec, html) == "duplicate_identity_conflict"
+
+
+def test_hidden_row_cannot_donate_its_adjacent_detail(web: Any) -> None:
+    rows = (
+        "<tr><td>Visible A</td><td>2026-12-26</td><td>A</td><td></td></tr>"
+        "<tr hidden><td>Hidden B</td><td>2026-12-26</td><td>B</td><td></td></tr>"
+        "<tr><td colspan=4>Comments: Encounter 9999</td></tr>"
+    )
+    with pytest.raises(ExtractHalt) as caught:
+        _read(web, SCHEDULE, _schedule(rows, "1"), timeout_s=2)
+    assert caught.value.reason == "unexpected_row"
+    assert "9999" not in str(caught.value)
+
+
+def test_missing_table_cannot_use_unscoped_empty_message(web: Any) -> None:
+    spec, _ = _table("", empty_text="No records")
+    html = "<aside>No records</aside><p id='results'>No records</p>"
+    assert _halts(web, spec, html) == "table_not_found"
+    assert (
+        _halts(web, spec.model_copy(update={"empty_selector": "body"}), html)
+        == "bad_selector"
+    )
+    scoped = spec.model_copy(update={"empty_selector": "#results"})
+    assert _read(web, scoped, html).rows == ()
+    assert (
+        _halts(web, scoped, "<aside>No records</aside><p id='results'>Loading</p>")
+        == "table_not_found"
+    )
+
+
+def test_next_enabled_after_rows_render_is_not_a_terminal_page(web: Any) -> None:
+    spec, html = _paged(
+        last="""
+       document.querySelector('#next').disabled = true;
+       if (at < pages.length - 1) setTimeout(() => {document.querySelector('#next').disabled = false}, 350);
+    """
+    )
+    got = _read_paged(web, spec, html)
+    assert got.pages == 3 and got.completeness == "paged_to_end"
+    assert [r["code"] for r in got.values()] == list("ABCDE")
+
+
+def test_page_cap_never_clicks_an_extra_page(web: Any) -> None:
+    spec, html = _paged(max_pages=1)
+    _open(web, html)
+    with pytest.raises(ExtractHalt, match="page_cap_reached"):
+        extract_records(web, spec, timeout_s=READ_S)
+    assert web.page.locator("td").all_text_contents() == ["A", "row A", "B", "row B"]
+    terminal, one = _table(
+        "<tr><td>A</td><td>one</td></tr>",
+        next_page=NextPageControl(name="Next"),
+        max_pages=1,
+    )
+    assert (
+        _read_paged(web, terminal, one + "<button disabled>Next</button>").completeness
+        == "paged_to_end"
+    )
+
+
+def test_delayed_document_navigation_pins_record_query_and_uses_fence(web: Any) -> None:
+    import time
+    from urllib.parse import parse_qs, urlsplit
+
+    check = PageCheck(selector="#record", text="Record 1")
+    pager = NextPageControl(
+        name="Next", role="link", absent_on_last_page=True, query_parameters=("page",)
+    )
+    spec, _ = _table("", checks=(check,), next_page=pager)
+    requests = []
+
+    def serve(route: Any) -> None:
+        url = route.request.url
+        requests.append(url)
+        args = parse_qs(urlsplit(url).query)
+        second = args.get("page") == ["2"]
+        if second:
+            time.sleep(0.8)  # longer than the old fence tail
+        _, html = _table(
+            "<tr><td>B</td><td>two</td></tr>"
+            if second
+            else "<tr><td>A</td><td>one</td></tr>"
+        )
+        link = "" if second else "<a href='/list?pid=1&page=2'>Next</a>"
+        route.fulfill(
+            body="<h1 id=record>Record 1</h1>" + html + link, content_type="text/html"
+        )
+
+    web.page.context.route("http://127.0.0.1:9/**", serve)
+    web.page.goto("http://127.0.0.1:9/list?pid=1&page=1")
+    got = extract_records(web, spec, timeout_s=READ_S)
+    assert got.values() == [
+        {"code": "A", "label": "one"},
+        {"code": "B", "label": "two"},
+    ]
+    assert got.pages == 2 and got.completeness == "paged_to_end"
+    assert sum("page=2" in url for url in requests) == 1
+
+
+def test_pager_cannot_navigate_to_another_record_query(web: Any) -> None:
+    requests = []
+    _, table = _table("<tr><td>A</td><td>one</td></tr>")
+    html = table + "<a href='/list?pid=2&page=2'>Next</a>"
+
+    def serve(route: Any) -> None:
+        requests.append(route.request.url)
+        route.fulfill(body=html, content_type="text/html")
+
+    web.page.context.route("http://127.0.0.1:9/**", serve)
+    web.page.goto("http://127.0.0.1:9/list?pid=1&page=1")
+    spec, _ = _table("", next_page=NextPageControl(role="link", name="Next"))
+    with pytest.raises(ExtractHalt, match="pager_unusable"):
+        extract_records(web, spec, timeout_s=READ_S)
+    assert not any("pid=2" in url for url in requests)
+
+
+def test_js_pager_outside_admitted_get_navigation_is_blocked(web: Any) -> None:
+    spec, html = _table(
+        "<tr><td>A</td><td>one</td></tr>", next_page=NextPageControl(name="Next")
+    )
+    html += "<button onclick=\"location.href='/another-record?pid=2'\">Next</button>"
+    requests = []
+
+    def serve(route: Any) -> None:
+        requests.append(route.request.url)
+        route.fulfill(body=html, content_type="text/html")
+
+    web.page.context.route("http://127.0.0.1:9/**", serve)
+    web.page.goto("http://127.0.0.1:9/list?pid=1")
+    with pytest.raises(ExtractHalt, match="pager_writes"):
+        extract_records(web, spec, timeout_s=READ_S)
+    assert not any("/another-record" in url for url in requests)
+
+
+def test_extract_page_keeps_printed_total_rows_for_parsing(web: Any) -> None:
+    spec, html = _table(
+        "<tr><td>A</td><td>one</td></tr><tr><td colspan=2>Total: 3</td></tr>",
+        total=PageTotal(pattern=r"Total: (\d+)"),
+    )
+    web.page.set_content(html)
+    got = extract_page(web, spec)
+    assert got.completeness == "visible_page" and got.page_total == 3
+    assert got.values() == [{"code": "A", "label": "one"}]
+
+
+def test_single_record_list_halt_is_a_safe_extract_halt(
+    web: Any, monkeypatch: Any
+) -> None:
+    from openadapt_flow.records.web import WebPageReader
+    from openadapt_flow.runtime.list_source import ListHalt
+
+    schema = RecordSchema(
+        name="single", identity_fields=("id",), fields=(FieldSpec(name="id"),)
+    )
+    spec = ExtractStepSpec(
+        record_schema=schema,
+        rows="single",
+        sources={"id": PageFieldSource(selector="#record")},
+    )
+    web.page.set_content("<span id=record>fiction</span>")
+
+    def missing(_self: Any) -> list[dict[str, str]]:
+        raise ListHalt("row_identity_missing", "sensitive value must not escape")
+
+    monkeypatch.setattr(WebPageReader, "read_page", missing)
+    with pytest.raises(ExtractHalt) as caught:
+        extract_records(web, spec, timeout_s=READ_S)
+    assert caught.value.reason == "row_identity_missing"
+    assert "sensitive" not in str(caught.value)

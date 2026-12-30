@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         StructuralHandle,
         StructuralLocator,
     )
+    from openadapt_flow.wire_check import WireCheck
 
 
 def _route(url: str) -> tuple[str, str, Optional[int], str]:
@@ -32,6 +33,24 @@ def _route(url: str) -> tuple[str, str, Optional[int], str]:
         parts.port or (443 if parts.scheme == "https" else 80),
         parts.path or "/",
     )
+
+
+def _record_query(
+    url: str, paging: tuple[str, ...]
+) -> tuple[tuple[tuple[str, str], ...], str]:
+    """Pin all non-paging query keys (including duplicates) and the fragment."""
+    parts = urlsplit(url)
+    try:
+        pairs = parse_qsl(
+            parts.query, keep_blank_values=True, errors="strict", max_num_fields=256
+        )
+    except (UnicodeError, ValueError):
+        raise StructuralResolutionRefused(
+            "record route has invalid query parameters"
+        ) from None
+    return tuple(
+        sorted((key, value) for key, value in pairs if key not in paging)
+    ), parts.fragment
 
 
 def disarm_dispatch_witness(scope: Any, witness: str) -> None:
@@ -64,6 +83,7 @@ class PageRecords:
     _page_records_binding: Optional[
         tuple[Any, tuple[str, ...], list[_FrameBinding]]
     ] = None
+    _page_records_query_keys: tuple[str, ...] = ()
 
     def _resolve_scope(self, frame_path: tuple[str, ...]) -> Optional[Any]:
         raise NotImplementedError
@@ -120,7 +140,12 @@ class PageRecords:
         return origin
 
     @contextmanager
-    def page_records_scope(self, frame_path: tuple[str, ...]) -> Iterator[None]:
+    def page_records_scope(
+        self,
+        frame_path: tuple[str, ...],
+        *,
+        paging_query_parameters: tuple[str, ...] = (),
+    ) -> Iterator[None]:
         """Bind the page, every ancestor, URL and actual document once per walk."""
         if getattr(self, "_page_records_binding", None) is not None:
             raise StructuralResolutionRefused("another record walk is already bound")
@@ -149,12 +174,14 @@ class PageRecords:
                     )
                 )
             self._page_records_binding = (owner, frame_path, bindings)
+            self._page_records_query_keys = paging_query_parameters
             self.verify_page_records_scope(frame_path)
             yield
         except PlaywrightError:
             raise StructuralResolutionRefused("record surface changed") from None
         finally:
             self._page_records_binding = None
+            self._page_records_query_keys = ()
             for binding in bindings:
                 try:
                     binding.document.dispose()
@@ -182,6 +209,12 @@ class PageRecords:
                         "record frame, origin or route changed"
                     )
                 if after_paging and i == len(bindings) - 1:
+                    if _record_query(
+                        url, self._page_records_query_keys
+                    ) != _record_query(binding.url, self._page_records_query_keys):
+                        raise StructuralResolutionRefused(
+                            "record query or fragment changed"
+                        )
                     # The pager is the only operation allowed to create a new
                     # document. It cannot replace the frame or change its route.
                     old = binding.document
@@ -247,6 +280,41 @@ class PageRecords:
         except PlaywrightError:
             return None
 
+    def page_records_wire_check(self) -> WireCheck:
+        from openadapt_flow.wire_check import WireCheck
+
+        return WireCheck(
+            read_navigation_guard=self.page_records_navigation_refusal
+            if self._page_records_binding is not None
+            else None,
+        )
+
+    def page_records_navigation_refusal(self, request: Any) -> Optional[str]:
+        """Admit only GET/HEAD navigation of the bound target on its pager route.
+
+        The browser cannot prove that an admitted GET has no application side
+        effect; the adapter must still certify that route. Subresources do not
+        navigate the document and are governed by the ordinary write fence.
+        """
+        bound = self._page_records_binding
+        if bound is None:
+            return "a record navigation has no bound surface"
+        target = bound[2][-1]
+        try:
+            allowed = (
+                request.frame == target.scope
+                and _route(request.url) == target.route
+                and _record_query(request.url, self._page_records_query_keys)[0]
+                == _record_query(target.url, self._page_records_query_keys)[0]
+            )
+        except Exception:
+            allowed = False
+        return (
+            None
+            if allowed
+            else "a pager tried to navigate outside its admitted record route"
+        )
+
     def click_page_control(
         self,
         role: str,
@@ -274,11 +342,38 @@ class PageRecords:
             raise StructuralResolutionRefused("next-page control is unavailable")
         try:
             before_click()
-            self.verify_page_records_scope(frame_path)
+            scope = self.verify_page_records_scope(frame_path)
+            bound = self._page_records_binding
+            assert bound is not None
+            binding = bound[2][-1]
+
+            def check_link_route() -> None:
+                # Native links declare their GET destination before dispatch.
+                # Pin origin/path and non-paging query/fragment. JS controls
+                # still require an admitted application path policy.
+                exact = scope.get_by_role(role, name=name, exact=True).filter(
+                    visible=True
+                )
+                if exact.count() != 1:
+                    raise StructuralResolutionRefused("next-page control changed")
+                href = exact.evaluate(
+                    "e => e.tagName === 'A' && e.hasAttribute('href') ? e.href : null"
+                )
+                if href is not None and (
+                    _route(href) != binding.route
+                    or _record_query(href, self._page_records_query_keys)
+                    != _record_query(binding.url, self._page_records_query_keys)
+                ):
+                    raise StructuralResolutionRefused(
+                        "next-page link exits the admitted record route"
+                    )
+
+            check_link_route()
 
             def fenced_dispatch() -> None:
                 if not self.form_submit_guard_armed:
                     raise StructuralResolutionRefused("next-page write fence was lost")
+                check_link_route()
                 before_dispatch()
 
             def fenced_timeout() -> int:

@@ -78,8 +78,17 @@ PAGE_RECORDS_JS = r"""
   }
   const checks = plan.checks.map(checkTexts)
   const total = plan.total ? texts(plan.total) : null
-  const empty = !!plan.empty_text &&
-    (document.body?.innerText || '').split('\n').some(line => norm(line) === norm(plan.empty_text))
+  const saysEmpty = el => !!plan.empty_text && seen(el) && !struckText(el) &&
+    (el.innerText || '').split('\n').some(line => norm(line) === norm(plan.empty_text))
+  let empty = false
+  if (plan.empty_selector) {
+    let markers
+    try { markers = [...document.querySelectorAll(plan.empty_selector)].filter(seen) }
+    catch (e) { return fail('bad_selector') }
+    if (markers.length > 1) return fail('selector_ambiguous')
+    if (markers.some(el => el === document.body || el === document.documentElement)) return fail('bad_selector')
+    empty = markers.length === 1 && saysEmpty(markers[0])
+  }
   const fields = Object.entries(plan.sources)
   const rows = []
   const extra = []
@@ -105,24 +114,31 @@ PAGE_RECORDS_JS = r"""
     // An empty list may have no table. The reader checks that the page says so.
     if (!matches.length) return {state: 'ok', rows, hidden, checks, total, empty, extra, missing: true}
     const [table, head] = matches[0]
+    // Backward compatible unscoped text can only describe this very table.
+    // A detached empty marker must have its own explicit selector.
+    if (!plan.empty_selector) empty = saysEmpty(table)
     if ([...head.cells].some(c => c.colSpan > 1 || c.rowSpan > 1)) return fail('merged_heading')
     const at = new Map(headings(head).map((name, i) => [name, i]))
     const width = head.cells.length
     const detail = fields.some(([, s]) => s.detail_row)
     let last = null
     for (const row of [...table.rows].slice([...table.rows].indexOf(head) + 1)) {
-      if (row.parentElement.tagName === 'TFOOT') continue
-      if (!seen(row)) { hidden++; continue }
+      if (row.parentElement.tagName === 'TFOOT') { last = null; continue }
+      if (!seen(row)) { hidden++; last = null; continue }
       const cells = [...row.cells]
       if (cells.some(c => c.rowSpan > 1)) return fail('merged_cells')
       if (cells.length !== width || cells.some(c => c.colSpan > 1)) {
         const text = norm(row.innerText)
-        if (!text) continue
-        if (empty && text === norm(plan.empty_text)) continue
-        // Not a record. The reader accepts it only if it is the printed total.
-        if (!detail || !last || last.detail) { extra.push(text); continue }
-        last.detail = true
+        if (!text) { last = null; continue }
+        if (empty && text === norm(plan.empty_text)) { last = null; continue }
+        // A detail belongs only to the immediately preceding physical row
+        // in the same row group: hidden/blank/extra rows break association.
+        if (!detail || !last || last.element !== row.previousElementSibling) {
+          extra.push(text); last = null; continue
+        }
         for (const [name, s] of fields) if (s.detail_row) last.values[name] = s.attribute ? {text: row.getAttribute(s.attribute), struck: struckText(row)} : shown(row)
+        last.detail_text = text
+        last = null
         continue
       }
       const values = {}
@@ -130,7 +146,7 @@ PAGE_RECORDS_JS = r"""
         if (s.detail_row) values[name] = {text: null}
         else values[name] = s.column ? shown(cells[at.get(norm(s.column))]) : bySelector(row, s)
       }
-      last = {values, detail: false}
+      last = {values, element: row}
       rows.push(last)
       if (rows.length > plan.max_rows) return fail('too_many_rows')
     }
@@ -150,6 +166,6 @@ PAGE_RECORDS_JS = r"""
     }
   }
   for (const row of rows) for (const [name, v] of Object.entries(row.values)) if (v.error) return fail(v.error, name)
-  return {state: 'ok', rows: rows.map(r => r.values), hidden, checks, total, empty, extra}
+  return {state: 'ok', rows: rows.map(r => r.values), detail_texts: rows.map(r => r.detail_text || null), hidden, checks, total, empty, extra}
 }
 """

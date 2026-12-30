@@ -1265,6 +1265,9 @@ def run_clinical_modal_guard(
     stacked behind a dismissed one is classified before the action.
     """
     hooks = _get_clinic_hooks(replayer) or ClinicHooksConfig()
+    # A clear or unavailable observation must not inherit a modal classification
+    # from an earlier frame/step.
+    replayer._last_clinical_modal_check = None
     if (
         hooks.synthetic_fixture is True
         and hooks.check_clinical_modals is False
@@ -1371,7 +1374,11 @@ def failed_screen_error(
     )
     if alert is None:
         return error
-    check: ClinicalModalCheckResult = replayer._last_clinical_modal_check
+    check: Optional[ClinicalModalCheckResult] = getattr(
+        replayer, "_last_clinical_modal_check", None
+    )
+    if check is None:
+        return error
     found = check.classification
     if found is None or found.category is not ModalCategory.DRUG_ALLERGY_WARNING:
         return error

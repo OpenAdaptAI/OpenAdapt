@@ -3933,7 +3933,7 @@ class PlaywrightBackend(PageRecords):
             report.refusal = "a save is already held on this page"
             yield report
             return
-        check = WireCheck()
+        check = self.page_records_wire_check()
         context = self.page.context
 
         def on_request(request: Any) -> None:

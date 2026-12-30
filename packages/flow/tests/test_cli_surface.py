@@ -80,7 +80,8 @@ def _arguments(parser: argparse.ArgumentParser) -> list[dict[str, Any]]:
                 "nargs": action.nargs,
                 # Python patch releases disagree on this flag for a positional
                 # that may be empty (3.12.3 says True). Parsing is the same.
-                "required": action.required and action.nargs not in _MAY_BE_EMPTY,
+                "required": action.required
+                and (bool(action.option_strings) or action.nargs not in _MAY_BE_EMPTY),
                 "choices": None if choices is None else [str(c) for c in choices],
                 "metavar": action.metavar
                 if action.metavar is None or isinstance(action.metavar, str)

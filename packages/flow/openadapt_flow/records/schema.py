@@ -749,6 +749,10 @@ class NextPageControl(BaseModel):
 
     name: str = Field(min_length=1, description="Its accessible name, exactly.")
     role: Literal["button", "link"] = "button"
+    query_parameters: tuple[str, ...] = Field(
+        default=(),
+        description="Explicit pagination-only URL query keys. All other keys and the fragment remain pinned.",
+    )
     absent_on_last_page: bool = Field(
         default=False,
         description=(
@@ -756,6 +760,17 @@ class NextPageControl(BaseModel):
             "missing control stops the run unless a printed total matches."
         ),
     )
+
+    @model_validator(mode="after")
+    def _query_keys(self) -> "NextPageControl":
+        if len(set(self.query_parameters)) != len(self.query_parameters) or any(
+            not re.fullmatch(r"[A-Za-z0-9_.~-]{1,64}", key)
+            for key in self.query_parameters
+        ):
+            raise ValueError(
+                "pagination query parameters must be unique, explicit keys"
+            )
+        return self
 
 
 class ExtractStepSpec(BaseModel):
@@ -787,6 +802,11 @@ class ExtractStepSpec(BaseModel):
             "list with no rows stops the run."
         ),
     )
+    empty_selector: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Unique visible empty-list marker. Unscoped empty text is restricted to the matched table.",
+    )
     next_page: Optional[NextPageControl] = None
     max_pages: int = Field(default=50, ge=1, le=1_000)
     max_rows: int = Field(default=5_000, ge=1, le=100_000)
@@ -817,6 +837,12 @@ class ExtractStepSpec(BaseModel):
             raise ValueError("column and detail_row sources need a table read")
         if self.rows == "blocks" and self.row_selector is None:
             raise ValueError("a blocks read needs row_selector")
+        if self.empty_selector and not self.empty_text:
+            raise ValueError("empty_selector needs empty_text")
+        if self.next_page and self.next_page.query_parameters and not self.checks:
+            raise ValueError(
+                "URL pagination requires a page check as well as explicit query keys"
+            )
         if self.rows == "single" and (self.total or self.next_page or self.empty_text):
             raise ValueError("a single record has no total, pages or empty text")
         for spec in self.record_schema.fields:

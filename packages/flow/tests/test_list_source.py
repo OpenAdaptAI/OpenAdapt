@@ -408,3 +408,23 @@ def test_partition_rechecked_when_walked():
         len(list(iterate_partitioned(opened(SearchResult(10, False)), ["a"], SCHEMA)))
         == 10
     )
+
+
+def test_page_cap_does_not_dispatch_extra_advance():
+    table = Worktable(make_rows(100), page_size=10)
+    with pytest.raises(ListHalt, match="page_cap_reached"):
+        list(iterate_list(table, table, SCHEMA, limits=ListLimits(max_pages=1)))
+    assert table.page == 0
+    assert table.reads == 1
+
+
+def test_partitioned_exact_identities_remain_case_sensitive():
+    first = dict(make_rows(1)[0], account_no="ABC")
+    second = dict(first, account_no="abc")
+    tables = [Worktable([first]), Worktable([second])]
+    result = list(
+        iterate_partitioned(
+            lambda i: (tables[i], tables[i]), [0, 1], SCHEMA, exact=True
+        )
+    )
+    assert [r.key for r in result] == [("ABC",), ("abc",)]

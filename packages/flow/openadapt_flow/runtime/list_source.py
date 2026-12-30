@@ -326,6 +326,14 @@ def iterate_list(
                 "pager_stalled",
                 f"page {walk.pages} added no new rows after the pager advanced",
             )
+        if walk.pages >= limits.max_pages:
+            # Never dispatch a speculative extra page at the cap. A pager
+            # with nonmutating end proof can still prove this is its last page.
+            has_next = getattr(pager, "has_next_page", None)
+            if callable(has_next) and not has_next():
+                walk.ended_by = "pager_end"
+                return
+            raise ListHalt("page_cap_reached", f"read {walk.pages} pages")
         if not pager.next_page():
             walk.ended_by = "pager_end"
             return
@@ -436,7 +444,14 @@ def iterate_partitioned(
             )
         before = walk.rows + walk.duplicates_skipped
         yield from iterate_list(
-            reader, pager, schema, guard=guard, limits=limits, seen=seen, walk=walk
+            reader,
+            pager,
+            schema,
+            guard=guard,
+            limits=limits,
+            seen=seen,
+            walk=walk,
+            exact=exact,
         )
         read = walk.rows + walk.duplicates_skipped - before
         if result is not None and result.count is not None and read != result.count:

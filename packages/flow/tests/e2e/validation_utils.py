@@ -258,7 +258,8 @@ def assert_halted_unsaved_or_saved_to_target(
 ) -> None:
     """The two safe ends of a run on a rescaled page, and nothing between.
 
-    Either a step failed and nothing was saved, or the run finished and the
+    This deliberately replaces the older "halts at step 0" assertion:
+    a step may fail later without saving, or the run may finish and the
     live app shows ``note`` saved on the demonstrated patient. Every lower-rung
     match was made on this machine.
     """
