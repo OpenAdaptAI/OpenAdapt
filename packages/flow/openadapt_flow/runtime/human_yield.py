@@ -447,7 +447,9 @@ class Win32LowLevelInputMonitor:
 
         self._ready.set()
         try:
-            msg = ctypes.wintypes.MSG()  # type: ignore[attr-defined]
+            from ctypes import wintypes
+
+            msg = wintypes.MSG()  # type: ignore[attr-defined]
             while not self._stop_requested.is_set():
                 res = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if res <= 0:
