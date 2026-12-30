@@ -73,6 +73,7 @@ export async function sealPageProps({ files, keys, program, about = {}, authoriz
     const seed = seal
         ? await irisSeed(seal)
         : await hexOf(receiptRecord.subject_sha256 + (await hexOf(canonicalJson(parsedReceipt.envelope))))
+    const receiptTextSha256 = files.receiptText != null ? await hexOf(files.receiptText) : null
     return {
         files,
         page: {
@@ -88,6 +89,7 @@ export async function sealPageProps({ files, keys, program, about = {}, authoriz
             stopNote: summary.note,
             rings,
             irisSeed: seed,
+            receiptTextSha256,
             media: rings.steps.map(() => ({ crop: null, frame: null })),
             seal: primary,
             receiptRecord,

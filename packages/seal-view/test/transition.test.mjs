@@ -160,4 +160,90 @@ describe('SealPage given another receipt while mounted', { timeout: 60_000 }, ()
         expect(job().textContent).toContain('item-a')
         expect(a.loadFiles).toHaveBeenCalledTimes(1)
     })
+
+    it('legacy seal present + receipt job removed without re-signing: remounts, fails, hides old job', async () => {
+        const legacySealText = fs.readFileSync(path.join(repo, 'tests', 'fixtures', 'seal_view', 'run-1', 'seal.json'), 'utf8')
+        const baseBytes = fs.readFileSync(path.join(repo, 'tests', 'fixtures', 'seal_view', 'run-1', 'report.json'))
+        const reportSha = createHash('sha256').update(baseBytes).digest('hex')
+        const stA = structuredClone(statement)
+        stA.subject.find((x) => x.name === 'report.json').digest.sha256 = reportSha
+        stA.predicate.job_binding = { ...stA.predicate.job_binding, obligation_id: 'legacy-a', attempt_id: 'legacy-a-1' }
+        const payloadA = new Uint8Array(Buffer.from(canonicalJson(stA)))
+        const sigA = sign(null, pae(PAYLOAD_TYPE, payloadA), privateKey).toString('base64')
+        const receiptTextA = JSON.stringify({
+            payloadType: PAYLOAD_TYPE,
+            payload: Buffer.from(payloadA).toString('base64'),
+            signatures: [{ keyid: keyId, sig: sigA }],
+        })
+        const filesA = { report: new Uint8Array(baseBytes), sealText: legacySealText, receiptText: receiptTextA, receiptAnchorText: null, receiptKeys }
+        const { page: pageA } = await sealPageProps({ files: filesA, keys, program: { spec }, about: { id: 'run-legacy', app: 'MockMed', job: 'Add a triage note' } })
+        const loadA = vi.fn(async () => ({ ...filesA, report: filesA.report.slice() }))
+
+        await show({ page: pageA, loadFiles: loadA })
+        await untilValid()
+        expect(job().textContent).toContain('legacy-a')
+
+        // Tamper receipt: remove job_binding while reusing signature and keeping legacy seal/report identical
+        const stB = structuredClone(stA)
+        delete stB.predicate.job_binding
+        const payloadB = new Uint8Array(Buffer.from(canonicalJson(stB)))
+        const receiptTextB = JSON.stringify({
+            payloadType: PAYLOAD_TYPE,
+            payload: Buffer.from(payloadB).toString('base64'),
+            signatures: [{ keyid: keyId, sig: sigA }],
+        })
+        const filesB = { ...filesA, receiptText: receiptTextB }
+        const { page: pageB } = await sealPageProps({ files: filesB, keys, program: { spec }, about: { id: 'run-legacy', app: 'MockMed', job: 'Add a triage note' } })
+        const loadB = vi.fn(async () => ({ ...filesB, report: filesB.report.slice() }))
+
+        await show({ page: pageB, loadFiles: loadB })
+        for (let i = 0; i < 50 && box.querySelector('[data-verdict]').getAttribute('data-verdict') !== 'fails'; i++) await settle()
+        expect(loadB).toHaveBeenCalledTimes(1)
+        expect(box.querySelector('[data-verdict]').getAttribute('data-verdict')).toBe('fails')
+        expect(job()).toBeNull()
+        expect(box.textContent).not.toContain('legacy-a')
+    })
+
+    it('legacy seal present + receipt job altered without re-signing: remounts, fails, hides old job', async () => {
+        const legacySealText = fs.readFileSync(path.join(repo, 'tests', 'fixtures', 'seal_view', 'run-1', 'seal.json'), 'utf8')
+        const baseBytes = fs.readFileSync(path.join(repo, 'tests', 'fixtures', 'seal_view', 'run-1', 'report.json'))
+        const reportSha = createHash('sha256').update(baseBytes).digest('hex')
+        const stA = structuredClone(statement)
+        stA.subject.find((x) => x.name === 'report.json').digest.sha256 = reportSha
+        stA.predicate.job_binding = { ...stA.predicate.job_binding, obligation_id: 'legacy-a', attempt_id: 'legacy-a-1' }
+        const payloadA = new Uint8Array(Buffer.from(canonicalJson(stA)))
+        const sigA = sign(null, pae(PAYLOAD_TYPE, payloadA), privateKey).toString('base64')
+        const receiptTextA = JSON.stringify({
+            payloadType: PAYLOAD_TYPE,
+            payload: Buffer.from(payloadA).toString('base64'),
+            signatures: [{ keyid: keyId, sig: sigA }],
+        })
+        const filesA = { report: new Uint8Array(baseBytes), sealText: legacySealText, receiptText: receiptTextA, receiptAnchorText: null, receiptKeys }
+        const { page: pageA } = await sealPageProps({ files: filesA, keys, program: { spec }, about: { id: 'run-legacy', app: 'MockMed', job: 'Add a triage note' } })
+        const loadA = vi.fn(async () => ({ ...filesA, report: filesA.report.slice() }))
+
+        await show({ page: pageA, loadFiles: loadA })
+        await untilValid()
+        expect(job().textContent).toContain('legacy-a')
+
+        const stC = structuredClone(stA)
+        stC.predicate.job_binding = { ...stC.predicate.job_binding, obligation_id: 'legacy-tampered', attempt_id: 'legacy-tampered-1' }
+        const payloadC = new Uint8Array(Buffer.from(canonicalJson(stC)))
+        const receiptTextC = JSON.stringify({
+            payloadType: PAYLOAD_TYPE,
+            payload: Buffer.from(payloadC).toString('base64'),
+            signatures: [{ keyid: keyId, sig: sigA }],
+        })
+        const filesC = { ...filesA, receiptText: receiptTextC }
+        const { page: pageC } = await sealPageProps({ files: filesC, keys, program: { spec }, about: { id: 'run-legacy', app: 'MockMed', job: 'Add a triage note' } })
+        const loadC = vi.fn(async () => ({ ...filesC, report: filesC.report.slice() }))
+
+        await show({ page: pageC, loadFiles: loadC })
+        for (let i = 0; i < 50 && box.querySelector('[data-verdict]').getAttribute('data-verdict') !== 'fails'; i++) await settle()
+        expect(loadC).toHaveBeenCalledTimes(1)
+        expect(box.querySelector('[data-verdict]').getAttribute('data-verdict')).toBe('fails')
+        expect(job()).toBeNull()
+        expect(box.textContent).not.toContain('legacy-a')
+        expect(box.textContent).not.toContain('legacy-tampered')
+    })
 })

@@ -254,7 +254,18 @@ export function sealPageMeta(page) {
 // render keeps its page, and any change to the run, its signed fields, its
 // files or the keys it is checked against is another receipt.
 const receiptKey = (p) =>
-    JSON.stringify([p.id, p.sealId, p.irisSeed, p.startedAt, p.seal, p.receiptRecord, p.files, p.authorization, p.keys])
+    JSON.stringify([
+        p.id,
+        p.sealId,
+        p.irisSeed,
+        p.receiptTextSha256 ?? null,
+        p.startedAt,
+        p.seal,
+        p.receiptRecord,
+        p.files,
+        p.authorization,
+        p.keys,
+    ])
 
 /**
  * One run's receipt page. Everything it loads and checks belongs to one
