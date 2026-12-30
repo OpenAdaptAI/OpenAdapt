@@ -37,6 +37,7 @@ from openadapt_flow.expected_work.spec import (
 from openadapt_flow.expected_work.spot_check import (
     clopper_pearson_upper,
     evaluate_spot_checks,
+    finite_population_upper,
     select_spot_check_sample,
     stratified_upper,
     with_spot_checks,
@@ -62,6 +63,7 @@ __all__ = [
     "build_report",
     "clopper_pearson_upper",
     "evaluate_spot_checks",
+    "finite_population_upper",
     "load_rows",
     "overlay_worker_claims",
     "parse_worker_claims",

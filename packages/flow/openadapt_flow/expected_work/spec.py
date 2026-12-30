@@ -41,7 +41,7 @@ class ExpectedWorkError(ValueError):
     """The spec or an input file can't be used. Nothing was reconciled."""
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):  # type: ignore[misc]
+class _UniqueKeyLoader(yaml.SafeLoader):  # type: ignore[misc, unused-ignore]
     """``SafeLoader`` that refuses a mapping with the same key twice."""
 
     def construct_mapping(
@@ -195,6 +195,19 @@ class ExpectedWorkSpec(_Closed):
         except (OSError, ValueError, RecursionError, yaml.YAMLError) as exc:
             raise ExpectedWorkError(f"spec {path}: {exc}") from exc
 
+    @classmethod
+    def model_validate_json(
+        cls, json_data: str | bytes | bytearray, **options: Any
+    ) -> "ExpectedWorkSpec":
+        """As in pydantic, but a name given twice at any level is refused, as
+        :meth:`load` does."""
+
+        try:
+            parse_json(json_data)
+        except (ValueError, RecursionError) as exc:
+            raise ExpectedWorkError(f"spec: {exc}") from exc
+        return super().model_validate_json(json_data, **options)
+
     def tz(self) -> tzinfo:
         if self.timezone.upper() == "UTC":
             return timezone.utc
@@ -223,10 +236,14 @@ class ExpectedWorkSpec(_Closed):
         except (ValueError, OverflowError):
             return None
 
-    def received_at(self, arrival: Mapping[str, Any]) -> Optional[datetime]:
+    def received_at(
+        self, arrival: Mapping[str, Any], *, end_of_day: bool = False
+    ) -> Optional[datetime]:
         if self.received_at_field is None:
             return None
-        return self.moment(as_text(arrival.get(self.received_at_field)))
+        return self.moment(
+            as_text(arrival.get(self.received_at_field)), end_of_day=end_of_day
+        )
 
     def deadline(self, arrival: Mapping[str, Any]) -> Optional[datetime]:
         """When the work is due; None when the arrival doesn't say."""
@@ -265,7 +282,7 @@ def _not_a_number(text: str) -> Any:
     raise ValueError(f"{text} is not a JSON value")
 
 
-def parse_json(text: str) -> Any:
+def parse_json(text: str | bytes | bytearray) -> Any:
     """JSON with decimals kept as written (``250.10`` stays ``250.10``)."""
 
     return json.loads(

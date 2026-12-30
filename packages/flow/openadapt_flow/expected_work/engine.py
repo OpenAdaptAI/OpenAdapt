@@ -32,6 +32,7 @@ from openadapt_flow.expected_work.models import (
 from openadapt_flow.expected_work.readers import (
     DestinationObservation,
     DestinationReader,
+    record_identity,
 )
 from openadapt_flow.expected_work.spec import (
     ExpectedWorkError,
@@ -84,8 +85,10 @@ _EXPLAIN = {
     "it can't be told apart from another one.",
     "repeated_record_id": "More than one record in the destination has this "
     "record's id, so nobody can say which one is meant.",
+    "record_not_listed": "The record was found, but the destination's full list of "
+    "records doesn't show it exactly once.",
     "times_conflict": "The times contradict each other: {conflict}. Someone must "
-    "check when this record was really made.",
+    "check them.",
     "fields_differ": "The record was found, but these don't match: {fields}.",
 }
 
@@ -227,12 +230,13 @@ def _was_there(
     spec: ExpectedWorkSpec,
     look: DestinationObservation,
     received: Optional[datetime],
+    received_by: Optional[datetime],
 ) -> Optional[bool]:
     """Whether the record predates the arrival; None when nothing says."""
 
     if look.already_present_before_arrival:
         return True
-    if look.record_created_at is None or received is None:
+    if look.record_created_at is None or received is None or received_by is None:
         return None
     earliest = spec.moment(look.record_created_at)
     latest = spec.moment(look.record_created_at, end_of_day=True)
@@ -241,17 +245,19 @@ def _was_there(
     if latest < received:
         return True
     # A bare date on the day of arrival can be either side of it.
-    return False if earliest >= received else None
+    return False if earliest >= received_by else None
 
 
 def _time_conflict(
     spec: ExpectedWorkSpec,
     look: DestinationObservation,
     received: Optional[datetime],
+    received_by: Optional[datetime],
     now: datetime,
 ) -> Optional[str]:
     """What can't be true about the times, or None. A bare date conflicts only
-    when the whole day does."""
+    when the whole day does: the item arrived somewhere from ``received`` to
+    ``received_by``."""
 
     if received is not None and received > now:
         return "the item arrived after the time this report is judged at"
@@ -263,7 +269,7 @@ def _time_conflict(
     seen = spec.moment(look.observed_at, end_of_day=True)
     if seen is not None and made > seen:
         return "the record was made after the destination was looked at"
-    if look.already_present_before_arrival and received and made > received:
+    if look.already_present_before_arrival and received_by and made > received_by:
         return "the record is said to be older than the item, but was made later"
     return None
 
@@ -315,7 +321,7 @@ def reconcile_arrivals(
         for record in set(looks[row.number].record_identities)
     )
 
-    listed_ids = Counter(listed or ())
+    listed_ids = Counter(map(record_identity, listed or ()))
 
     def id_problem(look: DestinationObservation) -> Optional[str]:
         """Why a found record can't be told apart from another, if it can't."""
@@ -323,10 +329,15 @@ def reconcile_arrivals(
         ids = look.record_identities
         if len(ids) != len(look.matched_record_ids) or None in ids:
             return "no_record_id"
-        if look.record_id_repeated or any(
-            listed_ids[label] > 1 for label in look.matched_record_ids
-        ):
+        # A list shows a record by its id, or by its label when it has one.
+        uses = [
+            max(listed_ids[own], listed_ids[record_identity(label)])
+            for own, label in zip(ids, look.matched_record_ids, strict=True)
+        ]
+        if look.record_id_repeated or any(n > 1 for n in uses):
             return "repeated_record_id"
+        if listed is not None and 0 in uses:
+            return "record_not_listed"
         return None
 
     owned: set[str] = set()
@@ -334,10 +345,11 @@ def reconcile_arrivals(
     def account(row: _Row) -> AccountedItem:
         look = looks[row.number]
         received = spec.received_at(row.arrival)
+        received_by = spec.received_at(row.arrival, end_of_day=True)
         deadline = spec.deadline(row.arrival)
         records = tuple(look.matched_record_ids)
         unnamed = id_problem(look)
-        conflict = _time_conflict(spec, look, received, now)
+        conflict = _time_conflict(spec, look, received, received_by, now)
         fields: tuple[FieldComparison, ...] = ()
         notes: list[str] = []
         reason: str
@@ -374,7 +386,9 @@ def reconcile_arrivals(
         elif keys[row.number] is None:
             reason = "no_lookup_key"
         elif look.status == "not_found":
-            if deadline is None:
+            if conflict is not None:
+                reason = "times_conflict"
+            elif deadline is None:
                 reason = "no_deadline"
             elif now <= deadline:
                 reason, place = "not_there_yet", Disposition.OPEN_WITHIN_DEADLINE
@@ -390,7 +404,7 @@ def reconcile_arrivals(
             elif conflict is not None and judged.settlement.passes:
                 reason = "times_conflict"
             elif judged.settlement.passes:
-                before = _was_there(spec, look, received)
+                before = _was_there(spec, look, received, received_by)
                 if before:
                     reason, place = "already_there", Disposition.ALREADY_SATISFIED
                 else:
@@ -410,6 +424,7 @@ def reconcile_arrivals(
         if look.status == "found" and len(records) == 1 and unnamed is None:
             if reason in _OWNS_RECORD and claimed[look.record_identities[0]] <= 1:
                 owned.update(records)
+                owned.update(r for r in look.record_identities if r is not None)
         for f in fields:
             if not f.required and f.answer == "differs":
                 notes.append(f"{f.name} differs, but isn't a required field.")
@@ -477,10 +492,16 @@ def _leftovers(
             "The destination couldn't be listed in full, so records without an "
             "arrival were not looked for.",
         )
-    known = {record for item in items for record in item.matched_record_ids}
+    known = {
+        record_identity(record)
+        for item in items
+        for record in (*item.matched_record_ids, *item.original_record_ids)
+    } - {None}
+    sure = {record_identity(record) for record in owned}
+    named = [(str(r), record_identity(r)) for r in listed]
     return (
-        tuple(str(r) for r in listed if r not in known),
-        tuple(str(r) for r in listed if r in known and r not in owned),
+        tuple(text for text, own in named if own not in known),
+        tuple(text for text, own in named if own in known and own not in sure),
         None,
     )
 

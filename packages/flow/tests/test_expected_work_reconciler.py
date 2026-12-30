@@ -40,6 +40,7 @@ from openadapt_flow.expected_work import (
     build_report,
     clopper_pearson_upper,
     evaluate_spot_checks,
+    finite_population_upper,
     parse_worker_claims,
     reconcile_arrivals,
     render_html,
@@ -388,6 +389,62 @@ def test_other_readers_need_a_distinct_record_id_too(spec: ExpectedWorkSpec) -> 
     assert judge(OneAtATime(None), arrival(1), arrival(2)) == ["shared_record"] * 2
 
 
+@pytest.mark.parametrize(
+    ("shown", "listed", "reason", "unmatched", "uncertain"),
+    [
+        ("R1", ["R1", " R1 "], "repeated_record_id", (), ("R1", " R1 ")),
+        (" R1 ", ["R1", "R1"], "repeated_record_id", (), ("R1", "R1")),
+        ("R1", ["R2"], "record_not_listed", ("R2",), ()),
+        ("R1", [], "record_not_listed", (), ()),
+        (" R1 ", ["R1", "R2"], "all_fields_match", ("R2",), ()),
+        ("R1", [" R1 "], "all_fields_match", (), ()),
+    ],
+)
+def test_a_full_list_must_show_the_record_exactly_once(
+    spec: ExpectedWorkSpec,
+    shown: str,
+    listed: list[str],
+    reason: str,
+    unmatched: Any,
+    uncertain: Any,
+) -> None:
+    def reopen(obligation_id: str, keys: Any) -> ScreenView:
+        return ScreenView("found", (shown,), text=SCREEN)
+
+    reader = ScreenReopenReader(spec, reopen, labels=LABELS, list_ids=lambda: listed)
+    report = build_report(spec, [arrival()], reader, now=NOW)
+    sure = reason == "all_fields_match"
+    place = D.NEWLY_CONFIRMED if sure else D.NEEDS_REVIEW
+    assert only(report.accounting) == (place, reason)
+    assert report.needs_attention is not sure
+    assert ("show it exactly once" in render_html(report)) is (
+        reason == "record_not_listed"
+    )
+    assert report.accounting.unmatched_destination_records == unmatched
+    assert report.accounting.uncertain_destination_records == uncertain
+
+
+def test_a_third_record_that_may_match_is_not_called_unmatched() -> None:
+    spec = ExpectedWorkSpec.model_validate(
+        {
+            "schema_version": "openadapt.expected-work/v1",
+            "title": "t",
+            "id_field": "id",
+            "match_keys": [{"name": "day", "kind": "date"}],
+            "fields": [{"name": "x"}],
+            "destination": {"record_id_field": "rid"},
+            "deadline_field": "due",
+        }
+    )
+    rows = [{"id": "1", "day": "2026-04-03", "x": "a", "due": "2026-04-01"}]
+    days = ("2026-04-03", "2026-04-03", "03/04/2026", "2026-05-05")
+    records = [{"rid": f"R{n}", "day": d, "x": "a"} for n, d in enumerate(days, 1)]
+    accounting = account(spec, rows, records)
+    assert only(accounting) == (D.NEEDS_REVIEW, "duplicate_records")
+    assert accounting.uncertain_destination_records == ("R1", "R2", "R3")
+    assert accounting.unmatched_destination_records == ("R4",)
+
+
 def test_records_with_no_certain_arrival_are_kept_apart(
     spec: ExpectedWorkSpec,
 ) -> None:
@@ -462,6 +519,63 @@ def test_a_reader_cannot_call_a_later_record_older(spec: ExpectedWorkSpec) -> No
     )
     accounting = reconcile_arrivals(spec, [arrival()], FixedReader(look), now=NOW)
     assert only(accounting) == (D.NEEDS_REVIEW, "times_conflict")
+
+
+@pytest.mark.parametrize(
+    ("made", "expected"),
+    [
+        ("2026-03-09T09:30:00Z", (D.ALREADY_SATISFIED, "already_there")),
+        ("2026-03-09T23:59:59Z", (D.ALREADY_SATISFIED, "already_there")),
+        ("2026-03-09", (D.ALREADY_SATISFIED, "already_there")),
+        ("2026-03-10T00:00:00Z", (D.NEEDS_REVIEW, "times_conflict")),
+    ],
+)
+def test_an_arrival_dated_by_day_covers_the_whole_day(
+    spec: ExpectedWorkSpec, made: str, expected: Any
+) -> None:
+    look = DestinationObservation(
+        "found",
+        SnapshotDestinationReader(spec, [record()])
+        .read("x", {"referral_id": "REF-0001"})
+        .fields,
+        ("R1",),
+        already_present_before_arrival=True,
+        record_created_at=made,
+    )
+    row = arrival(received_at="2026-03-09")
+    accounting = reconcile_arrivals(spec, [row], FixedReader(look), now=NOW)
+    assert only(accounting) == expected
+
+
+def test_a_record_made_on_the_day_of_arrival_has_an_unknown_age(
+    spec: ExpectedWorkSpec,
+) -> None:
+    row = arrival(received_at="2026-03-09")
+    (item,) = account(spec, [row], [record()]).items
+    assert item.disposition is D.NEWLY_CONFIRMED
+    assert "there before the item arrived" in item.notes[0]
+    (item,) = account(spec, [row], [record(entered_at="2026-03-10")]).items
+    assert item.disposition is D.NEWLY_CONFIRMED and item.notes == ()
+
+
+@pytest.mark.parametrize(
+    ("received", "due", "expected"),
+    [
+        ("2026-03-10T12:00:01Z", "2026-03-12", (D.NEEDS_REVIEW, "times_conflict")),
+        ("2026-03-11", "2026-03-12", (D.NEEDS_REVIEW, "times_conflict")),
+        ("2026-03-11", "2026-03-09", (D.NEEDS_REVIEW, "times_conflict")),
+        # Today, or this very moment, isn't the future.
+        ("2026-03-10", "2026-03-12", (D.OPEN_WITHIN_DEADLINE, "not_there_yet")),
+        (NOW.isoformat(), "2026-03-12", (D.OPEN_WITHIN_DEADLINE, "not_there_yet")),
+    ],
+)
+def test_an_arrival_from_the_future_with_no_record_needs_review(
+    spec: ExpectedWorkSpec, received: str, due: str, expected: Any
+) -> None:
+    row = arrival(received_at=received, due_at=due)
+    report = build_report(spec, [row], SnapshotDestinationReader(spec, []), now=NOW)
+    assert only(report.accounting) == expected
+    assert report.needs_attention is (expected[0] is D.NEEDS_REVIEW)
 
 
 def test_the_new_explanations_read_plainly(spec: ExpectedWorkSpec) -> None:
@@ -712,7 +826,7 @@ def test_the_package_has_no_way_to_write() -> None:
         # Standard library and the read client.
         *("__future__ collections collections.abc contextlib dataclasses").split(),
         *("datetime enum hashlib html httpx json math pathlib pydantic").split(),
-        *("random re typing urllib.parse yaml zoneinfo").split(),
+        *("fractions random re typing urllib.parse yaml zoneinfo").split(),
     }
     writes = {"write_text", "write_bytes", "open", "unlink", "post", "put", "patch"}
     writes |= {"delete", "click", "type_text", "press", "mkdir", "rename", "stream"}
@@ -806,6 +920,45 @@ def test_the_bound_solves_the_exact_binomial(n: int, k: int) -> None:
     assert p > clopper_pearson_upper(n, k - 1)
 
 
+def test_the_finite_limit_holds_for_every_possible_truth() -> None:
+    """Drawn without replacement, the limit is at or above the true rate at
+    least 95% of the time, whatever the truth is."""
+
+    def coverage(limits: list[float], size: int, n: int, bad: int) -> float:
+        return sum(
+            math.comb(bad, k) * math.comb(size - bad, n - k) / math.comb(size, n)
+            for k, limit in enumerate(limits)
+            if limit >= bad / size
+        )
+
+    for size, n in ((79, 4), (79, 22), (30, 22), (12, 5), (7, 7), (1, 1)):
+        exact = [finite_population_upper(size, n, k) for k in range(n + 1)]
+        for bad in range(size + 1):
+            assert coverage(exact, size, n, bad) >= 0.95 - 1e-12
+    # With 78 of 79 wrong, the binomial limit falls just short of the truth.
+    # The exact one is 78: one item was seen to be right, so 79 can't be.
+    assert clopper_pearson_upper(4, 3) < 78 / 79
+    assert finite_population_upper(79, 4, 3) == 78 / 79
+    binomial = [clopper_pearson_upper(4, k) for k in range(5)]
+    assert coverage(binomial, 79, 4, 78) < 0.95
+
+
+def test_the_finite_limit_at_its_edges() -> None:
+    assert finite_population_upper(79, 4, 4) == 1.0
+    # Everything was checked, so nothing is left to estimate.
+    assert [finite_population_upper(7, 7, k) for k in range(8)] == [
+        k / 7 for k in range(8)
+    ]
+    assert finite_population_upper(300, 22, 0) == 0.12  # as in the docs
+    # A very large group comes close to the binomial limit.
+    assert finite_population_upper(10**6, 22, 3) == pytest.approx(
+        clopper_pearson_upper(22, 3), abs=1e-4
+    )
+    for bad in ((3, 4, 0), (5, 0, 0), (5, 2, 3), (5, 2, -1), (5, 2, 1, 0.0)):
+        with pytest.raises(ValueError):
+            finite_population_upper(*bad)
+
+
 def confirmed_report(spec: ExpectedWorkSpec, new: int, old: int, size: int) -> Any:
     rows = [arrival(n) for n in range(1, new + old + 3)]
     records = [record(n) for n in range(1, new + 1)] + [
@@ -861,7 +1014,10 @@ def test_a_persons_answers_give_a_rate_and_a_bound(spec: ExpectedWorkSpec) -> No
     assert (clean.spot_check_status, clean.checked, clean.misses) == ("measured", 22, 0)
     assert [(s.population, s.checked) for s in clean.strata] == [(30, 19), (5, 3)]
     # Each group's limit at 2.5%, weighted by its size.
-    expected = 30 / 35 * (1 - 0.025 ** (1 / 19)) + 5 / 35 * (1 - 0.025 ** (1 / 3))
+    expected = (
+        30 * finite_population_upper(30, 19, 0, 0.025)
+        + 5 * finite_population_upper(5, 3, 0, 0.025)
+    ) / 35
     assert clean.upper_error_bound_95 == pytest.approx(expected, abs=1e-9)
     answers: Any = {i: "correct" for i in ids[1:]}
     partly = evaluate_spot_checks(report, answers)
@@ -902,7 +1058,7 @@ def test_an_incomplete_audit_claims_nothing_about_all_items(
         assert check.upper_error_bound_95 is None
         assert (check.checked, check.misses) == ((12, 1) if more else (11, 0))
         whole, part = check.strata
-        assert whole.upper_error_bound_95 == pytest.approx(1 - 0.05 ** (1 / 11))
+        assert whole.upper_error_bound_95 == 0.0  # all 11 were checked
         assert part.upper_error_bound_95 is None
         page = render_html(done)
         assert "95% confidence" not in page
@@ -952,7 +1108,8 @@ def test_the_combined_limit_holds_for_uneven_sampling() -> None:
 
 
 def test_one_group_keeps_its_own_limit() -> None:
-    assert stratified_upper([(30, 22, 1), (0, 0, 0)]) == clopper_pearson_upper(22, 1)
+    alone = finite_population_upper(30, 22, 1)
+    assert stratified_upper([(30, 22, 1), (0, 0, 0)]) == alone
     assert stratified_upper([]) is None
     assert stratified_upper([(5, 5, 0), (1, 0, 0)]) is None
 
@@ -973,6 +1130,31 @@ def test_an_item_a_person_found_wrong_needs_attention(spec: ExpectedWorkSpec) ->
     # The accounting itself is untouched.
     assert only(done.accounting) == (D.NEWLY_CONFIRMED, "all_fields_match")
     assert done.accounting.model_dump_json() == report.accounting.model_dump_json()
+
+
+def test_a_later_answer_never_drops_an_earlier_one(spec: ExpectedWorkSpec) -> None:
+    report = confirmed_report(spec, 3, 0, 3)
+    a, b, c = report.spot_check.sample_ids
+    first = with_spot_checks(report, {a: "wrong"})
+    second = with_spot_checks(first, {b: "correct"})
+    assert second.spot_check.missed_ids == (a,)
+    assert (second.spot_check.checked, second.spot_check.misses) == (2, 1)
+    assert second.needs_attention
+    assert with_spot_checks(second, {}) == second
+    assert with_spot_checks(second, {a: "wrong"}) == second
+    # In parts or all at once, the result is the same.
+    everything: Any = {a: "wrong", b: "correct", c: "correct"}
+    assert with_spot_checks(second, {c: "correct"}) == with_spot_checks(
+        report, everything
+    )
+    # A recorded answer changes only when asked to.
+    for other in ("correct", "could_not_check"):
+        change: Any = {a: other}
+        with pytest.raises(ValueError, match="already answered differently"):
+            with_spot_checks(second, change)
+    fixed = with_spot_checks(second, {a: "correct"}, replace=True)
+    assert (fixed.spot_check.checked, fixed.spot_check.misses) == (1, 0)
+    assert fixed.spot_check.unresolved_ids == (b, c)
 
 
 # -- the HTML report ---------------------------------------------------------
@@ -1475,9 +1657,18 @@ def test_a_json_spec_that_names_something_twice_is_refused(
         ('"record_id_field":', '"record_id_field": "x", '),
     ):
         assert good.count(before) == 1
-        path.write_text(good.replace(before, extra + before))
+        twice = good.replace(before, extra + before)
+        path.write_text(twice)
         with pytest.raises(ExpectedWorkError, match="twice"):
             ExpectedWorkSpec.load(path)
+        for given in (twice, twice.encode(), bytearray(twice.encode())):
+            with pytest.raises(ExpectedWorkError, match="twice"):
+                ExpectedWorkSpec.model_validate_json(given)
+    assert ExpectedWorkSpec.model_validate_json(good) == spec
+    assert ExpectedWorkSpec.model_validate_json(good.encode(), strict=True) == spec
+    for bad in ("{", "[" * 100_000, '{"title": NaN}', "{}"):
+        with pytest.raises(ValueError):
+            ExpectedWorkSpec.model_validate_json(bad)
 
 
 def test_decimals_and_local_times_are_kept_as_written(tmp_path: Path) -> None:

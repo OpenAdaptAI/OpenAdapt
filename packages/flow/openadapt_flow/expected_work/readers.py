@@ -71,10 +71,12 @@ class DestinationObservation:
         ids: tuple[Optional[str], ...] = self.matched_record_ids
         if self.original_record_ids is not None:
             ids = self.original_record_ids
-        return tuple(_identity(value) for value in ids)
+        return tuple(record_identity(value) for value in ids)
 
 
-def _identity(value: Any) -> Optional[str]:
+def record_identity(value: Any) -> Optional[str]:
+    """A record id as it is compared everywhere; None when blank."""
+
     text = as_text(value)
     return None if text is None else text.strip()
 
@@ -133,7 +135,9 @@ def _created_at(spec: ExpectedWorkSpec, record: Mapping[str, Any]) -> Optional[s
 
 
 def _record_ids(spec: ExpectedWorkSpec, records: Sequence[Any]) -> list[Optional[str]]:
-    return [_identity(column(r, spec.destination.record_id_field)) for r in records]
+    return [
+        record_identity(column(r, spec.destination.record_id_field)) for r in records
+    ]
 
 
 def _repeated(ids: Sequence[Optional[str]]) -> frozenset[str]:
@@ -255,23 +259,18 @@ class SnapshotDestinationReader:
             forms.append(form)
         # The index ignores separators; the full comparison doesn't
         # (12-345 and 123-45 are different codes).
-        rows = [
-            n
-            for n in self._index.get(tuple(forms), [])
-            if _keys_agree(self._spec, self._records[n], lookup_keys, "structure")
-            == "match"
-        ]
+        answers = {
+            n: _keys_agree(self._spec, self._records[n], lookup_keys, "structure")
+            for n in (*self._index.get(tuple(forms), []), *self._unclear)
+        }
+        rows = [n for n, answer in answers.items() if answer == "match"]
+        maybe = [n for n, answer in answers.items() if answer == "ambiguous"]
         if len(rows) > 1:
-            return self._seen("duplicate", rows)
+            # With those that may match too: they aren't records nobody claims.
+            return self._seen("duplicate", [*rows, *maybe])
         if not self._complete:
             # A cut-off export can hide the record, or a second one.
             return self._seen("unreachable", rows)
-        maybe = [
-            n
-            for n in self._unclear
-            if _keys_agree(self._spec, self._records[n], lookup_keys, "structure")
-            == "ambiguous"
-        ]
         if maybe:
             # A record whose key can't be read for sure may be this one.
             return self._seen("ambiguous", [*rows, *maybe])

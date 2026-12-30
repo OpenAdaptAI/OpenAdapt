@@ -55,6 +55,7 @@ timezone: UTC                  # for times written without a zone
 
 A spec that gives the same name twice at any level is refused, and so is a YAML
 merge key (`<<`): either could drop a check without a word.
+`ExpectedWorkSpec.model_validate_json` refuses repeated names too.
 
 Files are a JSON list, JSON Lines (`.jsonl`), or an object with the list under
 `arrivals`, `records` or `claims`. A destination object may add `observed_at`,
@@ -67,7 +68,8 @@ means "couldn't be read", never "not done". A worker log entry has
 
 These go to `needs_review`: an id used by two arrivals with no repeat link, a
 repeat link that leads nowhere, one record that two arrivals both point to, a
-record with a blank id or an id another record also has, times that contradict
+record with a blank id or an id another record also has, a record missing from
+the destination's own full list, times that contradict
 each other (a record made after the destination was looked at, or after the time
 the report is judged at; an item that arrived after that time), a
 date that reads two ways, no readable deadline, and any failed read.
@@ -87,12 +89,18 @@ adds the measured miss rate and its 95% upper limit. An item found wrong then
 needs attention, though its result stays as it was. While any sampled item has no
 answer, the report counts what was checked and gives no limit for all items.
 
+Answers can be added in parts: earlier ones are kept. An answer that contradicts
+an earlier one is refused. To correct one, pass `replace=True` with every answer;
+the earlier ones are then dropped.
+
 The sample is split between newly confirmed and already present items, and each
-group has its own Clopper-Pearson limit. With one group, 22 checked and none
-wrong give 12.7%. With two, the combined limit takes each group's limit at 97.5%
-and weighs it by the group's size. That holds however the sample was split, and
-is higher than for one group. It covers that report's confirmed items only. A
-sample too small to reach both groups gives no combined limit.
+group has its own limit. The limit is exact for a random sample from a known
+number of items (hypergeometric): with one group of 300, 22 checked and none
+wrong give 12%. When every item was checked, it is the share found wrong. With
+two groups, the combined limit takes each group's limit at 97.5% and weighs it
+by the group's size. That holds however the sample was split, and is higher than
+for one group. It covers that report's confirmed items only. A sample too small
+to reach both groups gives no combined limit.
 
 ## Exit codes
 

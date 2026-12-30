@@ -2,9 +2,11 @@
 
 :func:`select_spot_check_sample` draws confirmed items at random.
 :func:`evaluate_spot_checks` turns the person's answers into a measured miss
-rate and a one-sided 95% upper bound: Clopper-Pearson for one group, combined
-by :func:`stratified_upper` for more. With nothing checked there is no rate,
-and with any sampled item unanswered there is no bound. The bound is about this batch's
+rate and a one-sided 95% upper bound. The sample is drawn without replacement
+from a known number of items, so the bound is the exact hypergeometric one
+(:func:`finite_population_upper`), combined by :func:`stratified_upper` for
+more than one group. With nothing checked there is no rate, and with any
+sampled item unanswered there is no bound. The bound is about this batch's
 confirmed items, not about later batches or other work.
 """
 
@@ -13,6 +15,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Literal, Optional, Union
 
 from openadapt_flow.expected_work.models import (
@@ -62,6 +65,45 @@ def clopper_pearson_upper(checked: int, misses: int, alpha: float = 0.05) -> flo
     return high
 
 
+def _most_wrong(population: int, checked: int, misses: int, alpha: float) -> int:
+    """The largest number of wrong items in the population under which seeing
+    this few misses still has probability above ``alpha``. In whole numbers,
+    so no rounding can lower it."""
+
+    if not 0 <= misses <= checked <= population or checked < 1 or not 0 < alpha < 1:
+        raise ValueError(
+            "need 0 <= misses <= checked <= population, checked >= 1, 0 < alpha < 1"
+        )
+    enough = Fraction(alpha) * math.comb(population, checked)
+
+    def plausible(wrong: int) -> bool:
+        ways = sum(
+            math.comb(wrong, i) * math.comb(population - wrong, checked - i)
+            for i in range(misses + 1)
+        )
+        return ways > enough
+
+    # More wrong items make few misses less likely, so halving finds the edge.
+    low, high = misses, population
+    while low < high:
+        middle = (low + high + 1) // 2
+        if plausible(middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def finite_population_upper(
+    population: int, checked: int, misses: int, alpha: float = 0.05
+) -> float:
+    """The exact one-sided upper bound at confidence ``1 - alpha`` on the share
+    of ``population`` items that is wrong, when ``checked`` of them were drawn
+    at random without replacement and ``misses`` of those were wrong."""
+
+    return _most_wrong(population, checked, misses, alpha) / population
+
+
 def stratified_upper(
     groups: Sequence[tuple[int, int, int]], alpha: float = 0.05
 ) -> Optional[float]:
@@ -73,7 +115,7 @@ def stratified_upper(
     Each of the ``H`` groups gets its own limit at ``alpha / H``, weighted by
     its size. All ``H`` limits hold at once with probability ``1 - alpha`` or
     more (the union bound), so the result does too, however the sample was
-    split. With one group it is that group's own Clopper-Pearson limit.
+    split. With one group it is that group's own limit.
     """
 
     present = [g for g in groups if g[0]]
@@ -81,10 +123,8 @@ def stratified_upper(
         return None
     total = sum(population for population, _, _ in present)
     share = alpha / len(present)
-    return math.fsum(
-        population / total * clopper_pearson_upper(checked, misses, share)
-        for population, checked, misses in present
-    )
+    # Each limit is a number of items, so the weighted sum is their total.
+    return sum(_most_wrong(*group, share) for group in present) / total
 
 
 def _allocate(sizes: Mapping[Disposition, int], wanted: int) -> dict[Disposition, int]:
@@ -141,11 +181,32 @@ def select_spot_check_sample(
     )
 
 
+def _recorded(sample: SpotCheck) -> dict[str, HumanVerdict]:
+    """The answers a report already holds."""
+
+    if sample.spot_check_status == "unmeasured":
+        return {}
+    missed, unresolved = set(sample.missed_ids), set(sample.unresolved_ids)
+    return {
+        i: "wrong" if i in missed else "correct"
+        for i in sample.sample_ids
+        if i not in unresolved
+    }
+
+
 def evaluate_spot_checks(
-    report: WorkAccountingReport, human_verdicts: Mapping[str, HumanVerdict]
+    report: WorkAccountingReport,
+    human_verdicts: Mapping[str, HumanVerdict],
+    *,
+    replace: bool = False,
 ) -> SpotCheck:
     """The sample with a person's answers counted. An answer for an item that
-    wasn't sampled is refused: hand-picked items would bias the rate."""
+    wasn't sampled is refused: hand-picked items would bias the rate.
+
+    Answers the report already holds are kept, and one that contradicts them
+    is refused, so a known miss can't vanish by accident. ``replace=True``
+    drops the earlier answers and counts only these.
+    """
 
     sample = report.spot_check
     extra = sorted(set(human_verdicts) - set(sample.sample_ids))
@@ -154,6 +215,15 @@ def evaluate_spot_checks(
     odd = sorted(k for k, v in human_verdicts.items() if v not in _ANSWERS)
     if odd:
         raise ValueError(f"answer correct, wrong or could_not_check: {', '.join(odd)}")
+    if not replace:
+        earlier = _recorded(sample)
+        changed = sorted(i for i, v in human_verdicts.items() if earlier.get(i, v) != v)
+        if changed:
+            raise ValueError(
+                f"already answered differently: {', '.join(changed)}. Pass "
+                "replace=True with every answer to start over"
+            )
+        human_verdicts = {**earlier, **human_verdicts}
     place = {i.obligation_id: i.disposition for i in report.accounting.items}
     answered = [
         i
@@ -172,7 +242,9 @@ def evaluate_spot_checks(
                     "checked": len(looked),
                     "misses": len(wrong),
                     "upper_error_bound_95": (
-                        clopper_pearson_upper(len(looked), len(wrong))
+                        finite_population_upper(
+                            stratum.population, len(looked), len(wrong)
+                        )
                         if looked and len(looked) == stratum.sampled
                         else None
                     ),
@@ -201,9 +273,13 @@ def evaluate_spot_checks(
 
 
 def with_spot_checks(
-    report: WorkAccountingReport, human_verdicts: Mapping[str, HumanVerdict]
+    report: WorkAccountingReport,
+    human_verdicts: Mapping[str, HumanVerdict],
+    *,
+    replace: bool = False,
 ) -> WorkAccountingReport:
-    """The report with the answers in it, and a new digest."""
+    """The report with the answers in it, and a new digest. Earlier answers
+    are kept unless ``replace`` is set; see :func:`evaluate_spot_checks`."""
 
-    checked = evaluate_spot_checks(report, human_verdicts)
+    checked = evaluate_spot_checks(report, human_verdicts, replace=replace)
     return report.model_copy(update={"spot_check": checked}).with_digest()
