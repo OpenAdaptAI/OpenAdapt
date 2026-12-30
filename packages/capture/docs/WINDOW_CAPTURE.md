@@ -145,3 +145,12 @@ rotating, or changing the resolution or scale of a display changes the encoded
 frame contract. Capture fails the session if that occurs. Start a new recording
 after a display-topology change. This boundary does not restrict movement or
 resize of a recorded window across an unchanged monitor layout.
+
+## Observation without recording
+
+For an operator-selected window, `openadapt_capture.live_window.WindowFrames`
+exposes the existing persistent macOS stream or explicit exact-window
+screenshots without a video writer. Its single reader blocks for complete
+samples. Close it on loss or cancellation. See the
+[Flow integration guide](../../flow/docs/LIVE_WINDOW.md) for host guards,
+provider limits and the runner-only alternative.

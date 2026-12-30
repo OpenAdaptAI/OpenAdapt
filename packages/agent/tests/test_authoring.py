@@ -1376,3 +1376,47 @@ def test_pin_native_darwin_front_window_not_listed_is_not_called_a_shared_title(
         pin_local_backend(platform="darwin")
     assert "same title" not in str(exc_info.value)
     assert "Inbox - Clinic" not in str(exc_info.value)
+
+
+def test_live_tools_over_mcp(mcp_client):
+    import io
+
+    from openadapt_flow.agent.live import LiveTools
+    from openadapt_flow.vision.live import LiveObservation, PinnedScreenshots, Surface
+
+    image = pytest.importorskip("PIL.Image")
+    buf = io.BytesIO()
+    image.new("RGB", (40, 20), "blue").save(buf, format="PNG")
+    surface = Surface(1, 2, 3, "private-session", "epoch", (0, 0, 40, 20), 1, (0, 0, 40, 20))
+    stream = LiveObservation(
+        surface,
+        PinnedScreenshots(surface, lambda _: buf.getvalue()),
+        guard=lambda: surface,
+        classify=lambda _: "ready",
+    ).start()
+    authoring = AuthoringBridge(
+        FakeAuthoringSession(), live=LiveTools(stream, preflight=lambda *_: False)
+    )
+
+    async def probe():
+        async with mcp_client(build_server(authoring=authoring)) as client:
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert {
+                "observe_current",
+                "wait_for_change",
+                "wait_for_stable_state",
+                "stop_observation",
+            } <= names
+            assert "screen" not in names
+            result = await client.call_tool("wait_for_stable_state", {})
+            wire = result.content[0].text
+            assert "private-session" not in wire and "iVBOR" not in wire
+            assert json.loads(wire)["schema_version"] == "openadapt.authoring.perception/v1"
+            await client.call_tool("stop_observation", {})
+            refused = await client.call_tool("observe_current", {})
+            assert tool_is_error(refused)
+
+    try:
+        anyio.run(probe)
+    finally:
+        stream.stop()

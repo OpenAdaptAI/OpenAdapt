@@ -102,12 +102,19 @@ def decode_gray(png: bytes) -> np.ndarray | None:
     image = _pil_open(png)
     if image is None:
         return None
+    return pil_to_gray(image)
+
+
+def pil_to_gray(image: Image.Image) -> np.ndarray:
+    """Convert an in-memory PIL image directly to a grayscale ``uint8`` array."""
     if image.mode == "L":
         return np.asarray(image, dtype=np.uint8)
-    # OpenCV's PNG reader asks libpng for gray, which truncates 0.299, 0.587,
-    # and the remainder to 15-bit weights and truncates the sum.
-    rgb = _rgb_array(image).astype(np.uint32)
-    gray = (rgb[:, :, 0] * 9797 + rgb[:, :, 1] * 19234 + rgb[:, :, 2] * 3737) >> 15
+    rgb = _rgb_array(image)
+    if use_opencv():
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    # Match libpng/OpenCV 15-bit integer grayscale weights.
+    wide = rgb.astype(np.uint32)
+    gray = (wide[:, :, 0] * 9797 + wide[:, :, 1] * 19234 + wide[:, :, 2] * 3737) >> 15
     return gray.astype(np.uint8)
 
 

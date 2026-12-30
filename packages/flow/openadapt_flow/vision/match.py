@@ -11,7 +11,7 @@ a ``search_region`` restricts the search.
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 from pydantic import BaseModel
@@ -19,6 +19,9 @@ from pydantic import BaseModel
 from openadapt_flow.ir import Point, Region
 from openadapt_flow.vision import imgops
 from openadapt_flow.vision.imgops import cv2
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as PILImage
 
 
 class Match(BaseModel):
@@ -50,6 +53,8 @@ def _decode_gray(png: bytes) -> np.ndarray:
     img = imgops.decode_gray(png)
     if img is None:
         raise ValueError("could not decode PNG bytes")
+    # Keep decoded pixels scoped to the caller; do not cache chart crops or
+    # their encoded bytes across calls or observation sessions.
     return img
 
 
@@ -159,6 +164,8 @@ def _find_template_arrays(
     hh, hw = haystack.shape[:2]
     th0, tw0 = template.shape[:2]
 
+    # Always search all requested scales in caller order. A near-perfect
+    # native-scale decoy can lose to an exact resized target on another row.
     # score, x, y, w, h, result map of the winning scale
     best: tuple[float, int, int, int, int, np.ndarray] | None = None
     for scale in scales:
@@ -306,6 +313,49 @@ def find_template(
         scales=scales,
         threshold=threshold,
         prefer_near=prefer_near,
+    )
+
+
+def find_template_image(
+    screen_image: PILImage,
+    template_png: bytes,
+    *,
+    search_region: Region | None = None,
+    scales: tuple[float, ...] = DEFAULT_TEMPLATE_SCALES,
+    threshold: float = 0.82,
+    prefer_near: Point | None = None,
+) -> Match | None:
+    """Locate a template directly in an in-memory PIL image without PNG round-trip."""
+    sw, sh = screen_image.size
+    off_x, off_y = 0, 0
+    cropped = screen_image
+    inner_region: Region | None = None
+    inner_prefer = prefer_near
+    if search_region is not None:
+        clamped = _clamp_region(search_region, sw, sh)
+        if clamped is None:
+            return None
+        off_x, off_y, rw, rh = clamped
+        if (off_x, off_y, rw, rh) != (0, 0, sw, sh):
+            cropped = screen_image.crop((off_x, off_y, off_x + rw, off_y + rh))
+        inner_region = (0, 0, rw, rh)
+        if prefer_near is not None:
+            inner_prefer = (prefer_near[0] - off_x, prefer_near[1] - off_y)
+    found = _find_template_arrays(
+        imgops.pil_to_gray(cropped),
+        _decode_gray(template_png),
+        search_region=inner_region,
+        scales=scales,
+        threshold=threshold,
+        prefer_near=inner_prefer,
+    )
+    if found is None or (off_x == 0 and off_y == 0):
+        return found
+    rx, ry, mw, mh = found.region
+    return Match(
+        point=(found.point[0] + off_x, found.point[1] + off_y),
+        region=(rx + off_x, ry + off_y, mw, mh),
+        confidence=found.confidence,
     )
 
 

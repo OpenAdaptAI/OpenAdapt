@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import io
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as PILImage
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -60,17 +63,26 @@ class RemoteFrameContract(BaseModel):
         """Hash a derived masked copy. Raw evidence and leases stay unmasked."""
         # Pillow is the `vision` extra. The deployment config, and with it the
         # record-check verifier, loads this model without decoding any frame.
-        from PIL import Image, ImageDraw
+        from PIL import Image
 
         image = Image.open(io.BytesIO(png)).convert("RGB")
-        self.require_geometry(image.size)
-        derived = image.copy()
-        draw = ImageDraw.Draw(derived)
-        for x, y, width, height in self.volatile_regions:
-            draw.rectangle((x, y, x + width - 1, y + height - 1), fill=(0, 0, 0))
+        derived = self.comparison_image(image)
         out = io.BytesIO()
         derived.save(out, format="PNG")
         return hashlib.sha256(out.getvalue()).digest()
+
+    def comparison_image(self, image: PILImage) -> PILImage:
+        """Apply the same exclusions to an in-memory RGB frame."""
+        self.require_geometry(image.size)
+        derived = image.copy() if image.mode == "RGB" else image.convert("RGB")
+        if not self.volatile_regions:
+            return derived
+        from PIL import ImageDraw
+
+        draw = ImageDraw.Draw(derived)
+        for x, y, width, height in self.volatile_regions:
+            draw.rectangle((x, y, x + width - 1, y + height - 1), fill=(0, 0, 0))
+        return derived
 
 
 def _overlap(left: Region, right: Region) -> bool:

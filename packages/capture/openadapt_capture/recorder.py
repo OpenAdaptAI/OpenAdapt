@@ -3308,6 +3308,14 @@ def record(
             muxer=config.VIDEO_MUXER,
         )
 
+    if config.RECORD_IMAGES:
+        # Pillow lazily imports its format drivers on the first PNG save.
+        # Finish those imports before readers start, or the forked screen
+        # writer can inherit an import lock held by a vanished thread.
+        from PIL import Image
+
+        Image.preinit()
+
     # Configure loguru level for recording (without destroying global config)
     logger.configure(handlers=[{"sink": sys.stderr, "level": LOG_LEVEL}])
 
