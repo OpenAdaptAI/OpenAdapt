@@ -970,7 +970,7 @@ class ConsequentialDelivery(_Base):
                     else None
                 )
                 preflight_scale = self._effective_postcondition_scale(
-                    page_scale=_uniform_page_scale(step, preflight_res)  # type: ignore[arg-type]
+                    page_scale=_uniform_page_scale(step, preflight_res)
                 )
                 live_box = (
                     self._resolved_target_box(
