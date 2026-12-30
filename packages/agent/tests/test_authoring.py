@@ -1413,7 +1413,8 @@ def test_live_tools_over_mcp(mcp_client):
             assert "private-session" not in wire and "iVBOR" not in wire
             assert json.loads(wire)["schema_version"] == "openadapt.authoring.perception/v1"
             await client.call_tool("stop_observation", {})
-            assert (await client.call_tool("observe_current", {})).isError
+            refused = await client.call_tool("observe_current", {})
+            assert tool_is_error(refused)
 
     try:
         anyio.run(probe)
