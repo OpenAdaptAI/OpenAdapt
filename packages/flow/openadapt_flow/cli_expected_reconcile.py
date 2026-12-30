@@ -83,6 +83,8 @@ def _outputs(args: argparse.Namespace) -> dict[str, Path]:
     for path in out.values():
         if path.resolve() in taken:
             raise ValueError(f"{path} is already an input or the other report")
+        if path.is_dir() or not path.parent.is_dir():
+            raise ValueError(f"{path} can't be written: no such folder, or it is one")
         taken.add(path.resolve())
     return out
 

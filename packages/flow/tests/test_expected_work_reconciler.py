@@ -673,7 +673,8 @@ def test_a_persons_answers_give_a_rate_and_a_bound(spec: ExpectedWorkSpec) -> No
     assert done.spot_check.measured_miss_rate == pytest.approx(1 / 22)
     assert done.spot_check.upper_error_bound_95 == clopper_pearson_upper(22, 1)
     assert done.report_sha256 == done.content_sha256() != report.report_sha256
-    assert "found 1 wrong one (4.55%)" in render_html(done)
+    page = render_html(done)
+    assert "found 1 wrong one (4.55%)" in page and "limit is approximate" in page
     outside = next(
         i.obligation_id for i in report.accounting.items if i.obligation_id not in ids
     )
@@ -1011,8 +1012,7 @@ def test_cli_refuses_unusable_input(
     more = [e.replace("{tmp}", str(tmp_path)) for e in extra]
     assert run_cli(tmp_path, "--out-json", str(out), *more, **files) == 3
     assert "expected-reconcile: " in capsys.readouterr().err
-    if "no/such" not in str(extra):
-        assert not out.exists()
+    assert not out.exists()
     kept = (tmp_path / "arrivals.jsonl").read_text()
     assert len(kept.splitlines()) == len(files["arrivals"])
 

@@ -239,8 +239,9 @@ def _spot_check(report: WorkAccountingReport) -> str:
             f"{_plural(check.misses, 'wrong one', 'wrong ones')} "
             f"({_percent(check.measured_miss_rate)}). With 95% confidence, at most "
             f"{_percent(check.upper_error_bound_95)} of this report's confirmed "
-            "items are wrong. This says nothing about other work or later "
-            "reports.</p>"
+            "items are wrong. This limit is approximate when one group below is "
+            "very small, because a small group still gives at least one item. It "
+            "says nothing about other work or later reports.</p>"
         )
         if check.unresolved_ids:
             text += (

@@ -74,8 +74,8 @@ completion claim. Its result doesn't change.
 ## Spot checks
 
 The report picks confirmed items at random for a person to look up. Until
-someone does, it says "unmeasured" and gives no error rate. The command can't
-take the answers yet; in Python, `with_spot_checks(report, {"REF-1": "correct"})`
+someone does, it says "unmeasured" and gives no error rate. Add the
+answers from Python: `with_spot_checks(report, {"REF-1": "correct"})`
 adds the measured miss rate and its 95% upper limit (Clopper-Pearson). With 22
 checked and none wrong, the limit is 12.7%. It covers that report's confirmed
 items only.
@@ -99,8 +99,9 @@ or unknown flag exits `2`.
 
 - `SnapshotDestinationReader`: an export file. The command uses this one.
 - `ScreenReopenReader`: a function you supply reopens the record on screen. The
-  screen must show the arrival's own keys. Your function must only navigate
-  and read; the reader can't check that.
+  screen must show the arrival's own keys, and your function must return the
+  record's id in `record_ids`, or nothing is confirmed. Your function must only
+  navigate and read; the reader can't check that.
 - `ReadOnlyHttpReader`: sends `GET` or `HEAD` to hosts you list, and refuses
   anything else before sending.
 
