@@ -5279,6 +5279,8 @@ class StepResult(BaseModel):
     #: changed between the step's check and its click (see
     #: ``Replayer._pixel_recheck``). Empty, and omitted, when nothing changed.
     check_to_click: list[CheckToClickRecheck] = Field(default_factory=list)
+    #: Landing-zone witness evidence, one entry per grounder point checked.
+    landing_zone_witness: list[dict[str, Any]] = Field(default_factory=list)
     heal: Optional[HealEvent] = None
     error: Optional[str] = None
     before_png: Optional[str] = None  # run-dir-relative paths
@@ -5315,20 +5317,15 @@ class StepResult(BaseModel):
         """Keep single-surface results byte-identical to older releases."""
 
         data: dict[str, Any] = handler(self)
-        if self.surface is None:
-            data.pop("surface", None)
-        if self.timings is None and isinstance(data, dict):
-            data.pop("timings", None)
-        if isinstance(data, dict) and not self.effect_field_checks:
-            data.pop("effect_field_checks", None)
-        if isinstance(data, dict) and not self.server_responses:
-            data.pop("server_responses", None)
-        if isinstance(data, dict) and not self.check_to_click:
-            data.pop("check_to_click", None)
-        if isinstance(data, dict) and self.scroll_target_ready_before is None:
-            data.pop("scroll_target_ready_before", None)
-        if isinstance(data, dict) and self.duplicate_check is None:
-            data.pop("duplicate_check", None)
+        if not isinstance(data, dict):
+            return data
+        # Dropped here, not by ``exclude_if``, which pydantic < 2.12 ignores.
+        unset = ("surface", "timings", "duplicate_check", "scroll_target_ready_before")
+        empty = ("landing_zone_witness", "effect_field_checks")
+        for name in (*unset, *empty, "server_responses", "check_to_click"):
+            value = getattr(self, name)
+            if value is None or (name not in unset and not value):
+                data.pop(name, None)
         return data
 
 

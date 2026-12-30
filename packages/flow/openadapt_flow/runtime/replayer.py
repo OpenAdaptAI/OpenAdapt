@@ -372,6 +372,11 @@ from openadapt_flow.runtime.replay.confirming import Confirming
 from openadapt_flow.runtime.replay.delivery import ConsequentialDelivery
 from openadapt_flow.runtime.replay.effects import EffectChecks
 from openadapt_flow.runtime.replay.evidence import AssetsHealingAndEvidence
+from openadapt_flow.runtime.replay.landing_zone_witness import (
+    LandingZoneWitnessMode,
+    checked_mode,
+)
+from openadapt_flow.runtime.replay.pixel_recheck import PointerChecks
 from openadapt_flow.runtime.replay.qualification_faults import (
     QualificationFaultInjection,
 )
@@ -385,6 +390,7 @@ class Replayer(
     EffectChecks,
     Confirming,
     ConsequentialDelivery,
+    PointerChecks,
     ApiTier,
     ModelComponentMixin,
 ):
@@ -566,7 +572,10 @@ class Replayer(
         clinic_hooks: Optional[Any] = None,
         voice_binding: Optional["VoiceBinding"] = None,
         yield_monitor: Optional[Any] = None,
+        landing_zone_witness_mode: LandingZoneWitnessMode = "off",
     ) -> None:
+        # Look at the pixels under a grounder's point before clicking it.
+        self.landing_zone_witness_mode = checked_mode(landing_zone_witness_mode)
         self.voice_binding = voice_binding
         self.clinic_hooks = clinic_hooks
         self._yield_monitor = yield_monitor
@@ -1899,8 +1908,7 @@ class Replayer(
         self._record_identity_coverage(workflow, report)
         new_crops: dict[str, bytes] = {}
         # Per-run reset; the attribute is declared in __init__.
-        self._last_click_point = None
-        self._last_click_region = None
+        self._remember_click()
         t_run = time.monotonic()
 
         # Fail fast, naming them, when a REQUIRED typed parameter has no value
@@ -6337,8 +6345,7 @@ class Replayer(
         # The on-screen read-back verifier is bound to one backend; drop it so
         # the next step builds one for the new surface.
         vars(self).pop("_readback_verifier", None)
-        self._last_click_point = None
-        self._last_click_region = None
+        self._remember_click()
         self._control_overlay_last_observation_png = None
 
     def _active_surface_binding(
@@ -8600,7 +8607,10 @@ class Replayer(
         self.__dict__.setdefault("_hover_frames", {}).pop(step.id, None)
         self._identity_input_looks = True
         try:
-            return self._identity_gate_error(step, *args, **kwargs)
+            error = self._identity_gate_error(step, *args, **kwargs)
+            if error is None:
+                self._pin_identity(step, args[0], args[1])
+            return error
         finally:
             self._identity_input_looks = False
 
@@ -10354,6 +10364,12 @@ class Replayer(
             )
         if step.action is ActionKind.SECOND_FACTOR:  # bind, ask, type once
             return second_factor_step.act(self, step, workflow, params, result)
+        if step.action is not ActionKind.DRAG:  # witnessed once both ends are known
+            refusal = self._landing_zone_gate(
+                step, resolution, before_png, workflow, bundle_dir, result
+            )
+            if refusal is not None:
+                return refusal
         if _clinic_hooks.handles_step_action(self, step, workflow):
             return _clinic_hooks.act_clinic_step(
                 self, step, resolution, params, result, workflow
@@ -10520,7 +10536,7 @@ class Replayer(
                             double=step.action is ActionKind.DOUBLE_CLICK,
                         ),
                     )
-            self._last_click_point = (x, y)
+            self._remember_click(step, resolution)
             # Only a STRUCTURAL handle reports the element's own bounds. A
             # visual rung's ``matched_region`` is where the anchor TEMPLATE
             # matched, which is not the field: narrowing a following TYPE's
@@ -10683,6 +10699,11 @@ class Replayer(
                 self._cancel_guarded_coordinate()
                 return drag_error
             assert drag_end is not None
+            refusal = self._drag_landing_gate(
+                step, resolution, drag_end, before_png, workflow, bundle_dir, result
+            )
+            if refusal is not None:
+                return refusal
             x, y = resolution.point
             end_x, end_y = drag_end.point
             requires_atomic_identity = self._requires_atomic_identity_pointer(
@@ -13346,196 +13367,6 @@ class Replayer(
         ):
             return looked
         return check.model_copy(update={"looks": list(looked.looks)})
-
-    def _check_regions(
-        self, step: Step, resolution: Resolution, matched_region: Optional[Region]
-    ) -> dict[str, Region]:
-        """The regions a pixel step was checked on, at ``resolution``.
-
-        ``target``: where the target matched (or a box of the recorded
-        target's size at the point). ``identity``: the identifier region, or
-        the identity band's row, when the step has identity evidence.
-        ``hover``: the recorded hover response, when there is one.
-        """
-        anchor = step.anchor
-        px, py = int(resolution.point[0]), int(resolution.point[1])
-        regions: dict[str, Region] = {}
-        if matched_region is not None:
-            regions["target"] = matched_region
-        elif anchor is not None:
-            w, h = int(anchor.region[2]), int(anchor.region[3])
-            regions["target"] = (px - w // 2, py - h // 2, w, h)
-        else:
-            regions["target"] = (px - 8, py - 8, 16, 16)
-        if anchor is not None:
-            if anchor.identifier_region is not None:
-                rx, ry, rw, rh = anchor.identifier_region
-                regions["identity"] = (
-                    rx + px - anchor.click_point[0],
-                    ry + py - anchor.click_point[1],
-                    rw,
-                    rh,
-                )
-            elif anchor.context_text or anchor.identity_template:
-                h = int(anchor.region[3])
-                regions["identity"] = (
-                    0,
-                    py - h // 2 - 4,
-                    int(self.backend.viewport[0]),
-                    h + 8,
-                )
-        if step.hover is not None and step.hover.region is not None:
-            dx, dy, w, h = step.hover.region
-            regions["hover"] = (px + dx, py + dy, w, h)
-        return regions
-
-    @staticmethod
-    def _changed_regions(
-        before_png: bytes, fresh_png: bytes, regions: Mapping[str, Region]
-    ) -> list[str]:
-        """Names of ``regions`` whose pixels differ between two frames."""
-        import numpy as np
-        from PIL import Image
-
-        try:
-            with (
-                Image.open(io.BytesIO(before_png)) as a_img,
-                Image.open(io.BytesIO(fresh_png)) as b_img,
-            ):
-                a = np.asarray(a_img.convert("RGB"), dtype=np.int16)
-                b = np.asarray(b_img.convert("RGB"), dtype=np.int16)
-        except Exception:  # noqa: BLE001 - an unreadable frame is a change
-            return ["frame_size"]
-        if a.shape != b.shape:
-            return ["frame_size"]
-        height, width = a.shape[:2]
-        changed: list[str] = []
-        for name, (x, y, w, h) in regions.items():
-            x0, y0 = max(0, int(x)), max(0, int(y))
-            x1, y1 = min(width, int(x + w)), min(height, int(y + h))
-            if x1 <= x0 or y1 <= y0:
-                continue
-            diff = np.abs(a[y0:y1, x0:x1] - b[y0:y1, x0:x1]).max(axis=2)
-            if int((diff > _PIXEL_RECHECK_LEVEL).sum()) >= _PIXEL_RECHECK_MIN_PIXELS:
-                changed.append(name)
-        return changed
-
-    def _pixel_recheck(
-        self,
-        step: Step,
-        resolution: Resolution,
-        checked_png: bytes,
-        params: Mapping[str, RuntimeParamScalar],
-        workflow: Workflow,
-        bundle_dir: Path,
-        result: StepResult,
-        run_dir: Path,
-    ) -> Union[Resolution, str]:
-        """Guard the gap between a pixel step's check and its click.
-
-        Right before the click, take a fresh frame and compare the target,
-        identity and hover regions with the frame the step was checked on (the
-        hover frame when the step took a hover look). When one changed (a
-        dialog opened over the target, the list re-sorted), do not click:
-        re-resolve the target and re-run the identity check on the fresh
-        frame, with no input, and compare again on the next frame. After
-        :data:`_PIXEL_RECHECK_REOBSERVES` re-observations that still see
-        changes, or when the target or its identity cannot be confirmed again,
-        refuse the click. Structured (DOM / accessibility) targets are bound
-        by element tokens instead and are not rechecked here.
-
-        Returns the resolution to click, or the refusal.
-        """
-        if resolution.rung == "structural":
-            return resolution
-        baseline = self.__dict__.get("_hover_frames", {}).get(step.id) or checked_png
-        current = resolution
-        region = self._active_delivery_region
-        # Every frame the target and identity were confirmed on, with that
-        # check. A screen that flips between confirmed states of one layout (a
-        # blinking caret inside the identity band) settles on one of them. An
-        # older frame counts only when its target is where the latest check
-        # put it: a list that keeps swapping two rows never settles.
-        confirmed: list[
-            tuple[bytes, Resolution, Optional[Region], Optional[IdentityCheck]]
-        ] = [(baseline, current, region, result.identity)]
-        for attempt in range(_PIXEL_RECHECK_REOBSERVES + 1):
-            fresh = self.backend.screenshot()
-            latest = confirmed[-1]
-            eligible = [latest] + [
-                entry
-                for entry in reversed(confirmed[:-1])
-                if entry[1].point == latest[1].point and entry[2] == latest[2]
-            ]
-            # Against the latest confirmed frame first; its changes are the ones
-            # reported if no confirmed frame matches.
-            changes = [
-                self._changed_regions(
-                    known, fresh, self._check_regions(step, known_res, known_region)
-                )
-                for known, known_res, known_region, _ in eligible
-            ]
-            for back, ((_, known_res, _, known_identity), known_changed) in enumerate(
-                zip(eligible, changes)
-            ):
-                if not known_changed:
-                    if back:
-                        # Matched an earlier confirmed frame, not the latest.
-                        result.check_to_click.append(
-                            CheckToClickRecheck(
-                                changed=[], outcome="settled", settled_on=back
-                            )
-                        )
-                    if known_res is not resolution:
-                        result.resolution = known_res
-                    # The step's identity evidence is the check on this frame.
-                    result.identity = known_identity
-                    return known_res
-            changed = changes[0]
-            what = ", ".join(changed)
-            if attempt == _PIXEL_RECHECK_REOBSERVES:
-                result.check_to_click.append(
-                    CheckToClickRecheck(changed=changed, outcome="aborted")  # type: ignore[arg-type]
-                )
-                break
-            fresh_resolution, fresh_region, error = self._resolve_step(
-                step, fresh, bundle_dir, workflow
-            )
-            if error is None and fresh_resolution is not None:
-                error = self._identity_gate_error(
-                    step,
-                    fresh_resolution,
-                    fresh,
-                    params,
-                    workflow,
-                    bundle_dir,
-                    result,
-                    evidence_run_dir=run_dir,
-                )
-            if error is not None or fresh_resolution is None:
-                result.check_to_click.append(
-                    CheckToClickRecheck(changed=changed, outcome="aborted")  # type: ignore[arg-type]
-                )
-                result.safety_halt = True
-                result.failure_category = "safety_halt"
-                return (
-                    f"Step '{step.id}' ({step.intent}): the screen changed at the "
-                    f"{what} region between the check and the click, and the "
-                    "target could not be confirmed again on a fresh frame "
-                    f"({error or 'target not found'}) — click not delivered"
-                )
-            result.check_to_click.append(
-                CheckToClickRecheck(changed=changed, outcome="reobserved")  # type: ignore[arg-type]
-            )
-            current, region, baseline = fresh_resolution, fresh_region, fresh
-            confirmed.append((fresh, current, region, result.identity))
-        result.safety_halt = True
-        result.failure_category = "safety_halt"
-        return (
-            f"Step '{step.id}' ({step.intent}): the screen kept changing at the "
-            f"{what} region between the check and the click — click not "
-            "delivered; run aborted"
-        )
 
     def _copy_look_allowed(self) -> bool:
         """The copy look is input: never in governed or qualification runs."""

@@ -34209,6 +34209,14 @@
         "title": "Check To Click",
         "type": "array"
        },
+       "landing_zone_witness": {
+        "items": {
+         "additionalProperties": true,
+         "type": "object"
+        },
+        "title": "Landing Zone Witness",
+        "type": "array"
+       },
        "heal": {
         "anyOf": [
          {
@@ -48111,6 +48119,14 @@
        "$ref": "#/$defs/CheckToClickRecheck"
       },
       "title": "Check To Click",
+      "type": "array"
+     },
+     "landing_zone_witness": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Landing Zone Witness",
       "type": "array"
      },
      "heal": {

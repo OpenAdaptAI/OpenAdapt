@@ -303,6 +303,10 @@ Done:
 - [x] `gui.repeating.judge_instances` (C1 C2 C5): new. Item-by-slot
   obligations from the intake, checked in the instance each item was written
   into; an instance nobody planned is refuted.
+- [x] `runtime/replay/landing_zone_witness.verify_landing_zone` (C1 C2 C3 C5):
+  new. The label or crop, the background and the identity region are the
+  obligations, fixed from the inputs; a frame, reader or identity crop that is
+  missing is not checked, never a match.
 
 Next, most bug-prone first:
 
