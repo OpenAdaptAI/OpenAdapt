@@ -33,9 +33,23 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 _FLOW_PKG_ROOT = Path(__file__).resolve().parents[1] / "packages" / "flow"
-if _FLOW_PKG_ROOT.is_dir() and str(_FLOW_PKG_ROOT) not in sys.path:
-    sys.path.insert(0, str(_FLOW_PKG_ROOT))
-pytest.importorskip("openadapt_flow")
+if _FLOW_PKG_ROOT.is_dir():
+    _flow_root_str = str(_FLOW_PKG_ROOT)
+    if _flow_root_str in sys.path:
+        sys.path.remove(_flow_root_str)
+    sys.path.insert(0, _flow_root_str)
+
+try:
+    import openadapt_flow.runtime.delivery_guard  # noqa: F401
+except ModuleNotFoundError:
+    if (_FLOW_PKG_ROOT / "openadapt_flow" / "runtime" / "delivery_guard.py").is_file():
+        for _mod_name in [
+            name
+            for name in sys.modules
+            if name == "openadapt_flow" or name.startswith("openadapt_flow.")
+        ]:
+            sys.modules.pop(_mod_name, None)
+    pytest.importorskip("openadapt_flow.runtime.delivery_guard")
 
 from openadapt_flow.backend import StructuralResolutionRefused
 from openadapt_flow.ir import (
