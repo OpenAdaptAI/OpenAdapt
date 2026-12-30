@@ -28,23 +28,23 @@ the screenshot settle API alone has no such metadata.
 
 ## Results
 
-Tested 2687507b2b6610a16d3c6e6ee87e4bc2c42f2dea on Linux x86-64,
-AMD EPYC 9V74, four CPU quota, Python 3.12.14, Pillow 13.0.0, NumPy 2.6.0,
-OpenCV headless 5.1.0.95. Cells show median / nearest-rank p95.
+Tested c82a9271ff0391523769111a1838060e14023b74 on Linux x86-64,
+Intel Xeon @ 2.30 GHz, four vCPUs, Python 3.12.16, Pillow 13.0.0, NumPy 2.6.0,
+OpenCV 5.0.0.93. Cells show median / nearest-rank p95.
 
 | Measure per successful trial | Screenshot | Events |
 | --- | ---: | ---: |
-| Action to verified observation, ms | 319.45 / 386.37 | 227.12 / 338.22 |
-| Discovery, ms | 117.61 / 147.75 | 109.74 / 127.73 |
-| Slow navigation, ms | 332.45 / 480.81 | 300.69 / 443.16 |
-| Replay with independent readback, ms | 218.67 / 344.14 | 137.31 / 144.88 |
-| End to end, ms | 671.85 / 891.93 | 551.33 / 745.99 |
-| Local frames | 9 / 10 | 14 / 16 |
-| Duplicate state samples | 5 / 6 | 10 / 12 |
-| Redundant observations | 0 / 1 | 0 / 0 |
+| Action to verified observation, ms | 281.09 / 328.99 | 203.25 / 316.65 |
+| Discovery, ms | 111.86 / 114.81 | 106.87 / 108.83 |
+| Slow navigation, ms | 323.75 / 334.90 | 289.82 / 316.81 |
+| Replay with independent readback, ms | 224.02 / 230.84 | 137.50 / 138.21 |
+| End to end, ms | 659.56 / 684.10 | 534.95 / 563.69 |
+| Local frames | 10 / 10 | 14 / 16 |
+| Duplicate state samples | 6 / 6 | 10 / 12 |
+| Redundant observations | 1 / 1 | 0 / 0 |
 | Model decisions | 0 / 0 | 0 / 0 |
-| Process CPU, ms | 65.66 / 314.43 | 47.62 / 303.68 |
-| RSS, MiB | 109.08 / 109.73 | 109.72 / 110.57 |
+| Process CPU, ms | 46.49 / 51.23 | 29.29 / 32.30 |
+| RSS, MiB | 123.00 / 123.08 | 122.89 / 123.59 |
 | Retained frames before stop | 0 / 0 | 1 / 1 |
 
 A duplicate is another capture of a screen state already sampled during
@@ -55,16 +55,30 @@ process, so small differences cannot be attributed to the provider.
 Retention counts the Flow provider slot before stop, excluding caller
 images, transient copies and native queues. After stop the slot is empty.
 
-Both paths passed 50/50 measured trials. Both detected 50/50 of each
-fault, with zero missed destinations, incorrect readbacks or false stops
-in those measured trials. Events reduced median action latency by 29%
-and end-to-end time by 18%, while processing more local samples.
+Both paths passed 50/50 measured trials and the warmup pair. Both detected
+50/50 of each fault, with zero missed destinations, incorrect readbacks or
+false stops. Events reduced median action latency by 28%, end-to-end time
+by 19%, and process CPU by 37%, while processing more local samples.
 
-**Cold start and variability.** The event warmup failed closed on an expired
-observation after local matching. Warm the matcher on synthetic input
-before starting the session. A prior 50-pair run on 22cba1f passed 50/50
-baseline and 49/50 live. One measured live trial stopped with Lost.
-That revision did not print the failing call site, so the cause remains
-unknown. The diagnostic rerun added tracebacks and independent fault probes.
-No freshness or verification gate changed. Treat these as exploratory
+### Per-frame ingest and `locate()` across window sizes
+
+Measured on the same machine across 20 iterations per resolution (comparing
+1803ab2d before the slice-hash and in-memory matching optimizations against
+c82a9271):
+
+| Window size | Measure | Before (1803ab2d) | After (c82a9271) |
+| --- | --- | ---: | ---: |
+| 320×160 | Ingest / frame, ms | 1.32 | 0.40 |
+| 320×160 | `locate()`, ms | 9.09 | 2.17 |
+| 1280×720 | Ingest / frame, ms | 23.66 | 7.31 |
+| 1280×720 | `locate()`, ms | 135.05 | 38.44 |
+| 1920×1080 | Ingest / frame, ms | 52.84 | 17.97 |
+| 1920×1080 | `locate()`, ms | 306.66 | 88.93 |
+
+**Cold start and variability.** Warm the matcher on synthetic input before
+starting a session so cold library imports do not consume the freshness
+budget. On the same machine before c82a9271 (at 1803ab2d), `paired.py 50`
+measured 546.24 / 579.32 ms end-to-end and 46.94 / 74.68 ms CPU for events
+(reduced to 534.95 / 563.69 ms and 29.29 / 32.30 ms CPU in c82a9271). No
+freshness or verification gate was relaxed. Treat these as exploratory
 results. Hardware qualification and repeated cold-start testing remain open.
