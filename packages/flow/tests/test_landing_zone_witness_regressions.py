@@ -1,0 +1,321 @@
+"""Landing-zone witness edge-case and adversarial regression tests."""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+
+from openadapt_flow.ir import ActionKind, Anchor, Step
+from openadapt_flow.runtime.replay.landing_zone_witness import verify_landing_zone
+from tests.test_landing_zone_witness import (
+    _act,
+    _Backend,
+    _crop,
+    _png,
+    _refused,
+    _row_point,
+    _run_grounded,
+    _table,
+    _table_without,
+)
+
+
+def test_empty_small_button_reference_refuses_live_delete_button(tmp_path):
+    """Empty 60x24 button with outer border must never authorize live 'Delete'."""
+    x, y, w, h = 165, 210, 60, 24
+    cx, cy = x + w // 2, y + h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).rectangle(
+        (x + 3, y + 3, x + w - 4, y + h - 4), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ImageDraw.Draw(live_img).text(
+        (cx, cy),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty.png",
+            region=(x, y, w, h),
+            click_point=(cx, cy),
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    [evidence] = result.landing_zone_witness
+    assert evidence["patch_similarity"] == 0.0
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_stacked_edit_delete_buttons_refuse_click_across_seam(tmp_path):
+    """Clicking inside adjacent 'Delete' (y=219) must not be seeded by 'Edit' across the seam."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    # Two adjacent 28px-tall buttons: Edit [190..217] and Delete [218..245].
+    font = ImageFont.load_default(16)
+    draw.rectangle((140, 190, 250, 217), fill=(37, 99, 235))
+    draw.text((195, 204), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.rectangle((140, 218, 250, 245), fill=(220, 38, 38))
+    draw.text((195, 232), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (140, 190, 110, 28))
+
+    # Proposed click at (195, 219) lies inside Delete, 1px across the seam.
+    error, result, backend = _act(
+        tmp_path, (195, 219), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    [evidence] = result.landing_zone_witness
+    assert evidence["observed_text"] == "Delete"
+    _refused(error, result, "label_mismatch")
+
+    # Proposed click inside Edit at (195, 204) still clicks cleanly.
+    ok_err, _ok_res, ok_backend = _act(
+        tmp_path, (195, 204), checked=png, label="Edit", crop=edit_crop
+    )
+    assert ok_err is None and ok_backend.events == [("click", 195, 204)]
+
+
+@pytest.mark.parametrize(
+    ("size", "off_centre"),
+    [
+        ((60, 32), (20, -10)),
+        ((60, 32), (24, -10)),
+        ((96, 96), (37, 0)),
+    ],
+)
+def test_intact_off_centre_table_crops_still_match(size, off_centre):
+    """Intact off-centre crops must corroborate while erased crops refuse."""
+    x, y = _row_point(5)
+    dx, dy = off_centre
+    x += dx
+    y += dy
+    w, h = size
+    crop = _crop(_table(), (x - w // 2, y - h // 2, w, h))
+    intact = verify_landing_zone(_table(), (x, y), reference_crop_png=crop)
+    assert intact.corroborated and intact.patch_similarity > 0.95
+    erased = verify_landing_zone(_table_without(5), (x, y), reference_crop_png=crop)
+    assert not erased.corroborated and erased.patch_similarity < 0.2
+
+
+def test_off_centre_crop_refuses_click_across_table_row_rule(tmp_path):
+    """Template alignment slack must never accept a click across a row boundary."""
+    rx, ry = _row_point(5)
+    x, y = rx + 20, ry - 10  # inside Ship row
+    w, h = 60, 32
+    box = (x - w // 2, y - h // 2, w, h)
+    crop = _crop(_table(), box)
+    # 5px higher lands above the horizontal row rule inside Hold.
+    wrong_row = verify_landing_zone(_table(), (x, y - 5), reference_crop_png=crop)
+    assert not wrong_row.corroborated and wrong_row.reason == "patch_mismatch"
+
+    # Also verified end-to-end at 125% zoom through the real resolver.
+    base = Image.open(io.BytesIO(_table()))
+    zoomed = _png(
+        base.resize(
+            (int(round(base.width * 1.25)), int(round(base.height * 1.25))),
+            resample=Image.Resampling.LANCZOS,
+        )
+    )
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "t.png").write_bytes(crop)
+    step = Step(
+        id="s",
+        intent="ship row",
+        action=ActionKind.CLICK,
+        anchor=Anchor(template="templates/t.png", region=box, click_point=(x, y)),
+    )
+    zx, zy = int(round(x * 1.25)), int(round((y - 5) * 1.25))
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([zoomed]), {"s": (zx, zy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_compact_16px_stacked_buttons_refuse_click_at_seam(tmp_path):
+    """On compact 16px buttons where Edit's OCR box touches y=218, clicking y=218 must refuse."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    draw.rectangle((140, 202, 250, 217), fill=(37, 99, 235))
+    draw.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.rectangle((140, 218, 250, 233), fill=(220, 38, 38))
+    draw.text((195, 226), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (140, 202, 110, 16))
+
+    error, result, backend = _act(
+        tmp_path, (195, 218), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+
+    ok_err, _ok_res, ok_backend = _act(
+        tmp_path, (195, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert ok_err is None and ok_backend.events == [("click", 195, 210)]
+
+
+def test_empty_button_reference_refuses_newly_drawn_off_centre_icon(tmp_path):
+    """Empty 64x36 blue button with 7px background must refuse a newly drawn white 'x' 19px left of centre."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).rectangle(
+        (x + 7, y + 7, x + w - 8, y + h - 8), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ld = ImageDraw.Draw(live_img)
+    ix, iy = cx - 19, cy
+    ld.line((ix - 4, iy - 4, ix + 4, iy + 4), fill=(255, 255, 255), width=2)
+    ld.line((ix - 4, iy + 4, ix + 4, iy - 4), fill=(255, 255, 255), width=2)
+
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty.png",
+            region=(x, y, w, h),
+            click_point=(cx, cy),
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_centred_empty_32x18_button_in_64x36_crop_refuses_newly_drawn_x(tmp_path):
+    """Centered 32x18 empty blue button in 64x36 crop must refuse a white x 8px left of center."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    # Page title ensures the clinical modal guard observes the screen.
+    ImageDraw.Draw(ref_img).text(
+        (70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28)
+    )
+    # Centered 32x18 blue button (16px horizontal margin, 9px vertical margin).
+    ImageDraw.Draw(ref_img).rectangle(
+        (cx - 16, cy - 9, cx + 15, cy + 8), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ld = ImageDraw.Draw(live_img)
+    ix, iy = cx - 8, cy
+    ld.line((ix - 3, iy - 3, ix + 3, iy + 3), fill=(255, 255, 255), width=2)
+    ld.line((ix - 3, iy + 3, ix + 3, iy - 3), fill=(255, 255, 255), width=2)
+
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "small_empty.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/small_empty.png",
+            region=(x, y, w, h),
+            click_point=(cx, cy),
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_cross_boundary_stronger_alignment_blocks_weaker_wrong_row_fallback(tmp_path):
+    """At 110% zoom on Ship crop, clicking inside Hold must not fall back to a weaker 0-shift match."""
+    rx, ry = _row_point(5)
+    x, y = rx + 24, ry - 11  # (1524, 221) inside Ship row
+    w, h = 60, 32
+    box = (x - w // 2, y - h // 2, w, h)
+    crop = _crop(_table(), box)
+    base = Image.open(io.BytesIO(_table()))
+    zoomed = _png(
+        base.resize(
+            (int(round(base.width * 1.1)), int(round(base.height * 1.1))),
+            resample=Image.Resampling.LANCZOS,
+        )
+    )
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "t.png").write_bytes(crop)
+    step = Step(
+        id="s",
+        intent="ship row",
+        action=ActionKind.CLICK,
+        anchor=Anchor(template="templates/t.png", region=box, click_point=(x, y)),
+    )
+    # (1676, 241) is inside Hold at 110% zoom.
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([zoomed]), {"s": (1676, 241)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_compact_16px_side_by_side_buttons_refuse_click_in_delete(tmp_path):
+    """Adjacent 16px-tall horizontal Edit (28px wide) and Delete buttons must separate at x=212."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    draw.rectangle((181, 202, 208, 217), fill=(37, 99, 235))
+    draw.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.rectangle((209, 202, 265, 217), fill=(220, 38, 38))
+    draw.text((237, 210), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (181, 202, 28, 16))
+
+    # (212, 210) is 3px inside Delete, horizontally adjacent to Edit.
+    error, result, backend = _act(
+        tmp_path, (212, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+
+    ok_err, _ok_res, ok_backend = _act(
+        tmp_path, (195, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert ok_err is None and ok_backend.events == [("click", 195, 210)]
+
+
+def test_intact_60x32_ship_crop_matches_at_150_percent_zoom():
+    """Intact 60x32 Ship crop at 150% zoom must still corroborate cleanly."""
+    rx, ry = _row_point(5)
+    x, y = rx + 20, ry - 10  # (1520, 222)
+    w, h = 60, 32
+    crop = _crop(_table(), (x - w // 2, y - h // 2, w, h))
+    base = Image.open(io.BytesIO(_table()))
+    zoomed = _png(
+        base.resize(
+            (int(round(base.width * 1.5)), int(round(base.height * 1.5))),
+            resample=Image.Resampling.LANCZOS,
+        )
+    )
+    zx, zy = int(round(x * 1.5)), int(round(y * 1.5))  # (2280, 333)
+    got = verify_landing_zone(zoomed, (zx, zy), reference_crop_png=crop)
+    assert got.corroborated and got.patch_similarity > 0.75

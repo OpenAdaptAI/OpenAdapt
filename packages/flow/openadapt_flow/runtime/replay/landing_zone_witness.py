@@ -406,22 +406,36 @@ def _crosses_boundary(
 
 
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Binary dilation of a 2D boolean mask by ``radius`` pixels (pure NumPy)."""
-    out = mask.copy()
-    for dy in range(-radius, radius + 1):
-        for dx in range(-radius, radius + 1):
-            if dy == 0 and dx == 0:
-                continue
-            src_y0 = max(0, -dy)
-            src_y1 = mask.shape[0] - max(0, dy)
-            src_x0 = max(0, -dx)
-            src_x1 = mask.shape[1] - max(0, dx)
-            dst_y0 = max(0, dy)
-            dst_y1 = mask.shape[0] - max(0, -dy)
-            dst_x0 = max(0, dx)
-            dst_x1 = mask.shape[1] - max(0, -dx)
-            out[dst_y0:dst_y1, dst_x0:dst_x1] |= mask[src_y0:src_y1, src_x0:src_x1]
+    """Separable 2D box binary dilation of a boolean mask by ``radius`` pixels."""
+    horiz = mask.copy()
+    for dx in range(1, radius + 1):
+        horiz[:, dx:] |= mask[:, :-dx]
+        horiz[:, :-dx] |= mask[:, dx:]
+    out = horiz.copy()
+    for dy in range(1, radius + 1):
+        out[dy:, :] |= horiz[:-dy, :]
+        out[:-dy, :] |= horiz[dy:, :]
     return out
+
+
+def _local_gradient(gray: np.ndarray) -> np.ndarray:
+    """Maximum 1-pixel neighbor intensity step at each pixel.
+
+    Zero across any uniform button interior regardless of button size or
+    background ratio (unlike row/column median subtraction), and invariant
+    to intensity inversion.
+    """
+    g = gray.astype(np.float32)
+    grad = np.zeros_like(g)
+    if g.shape[1] > 1:
+        dx = np.abs(np.diff(g, axis=1))
+        grad[:, 1:] = np.maximum(grad[:, 1:], dx)
+        grad[:, :-1] = np.maximum(grad[:, :-1], dx)
+    if g.shape[0] > 1:
+        dy = np.abs(np.diff(g, axis=0))
+        grad[1:, :] = np.maximum(grad[1:, :], dy)
+        grad[:-1, :] = np.maximum(grad[:-1, :], dy)
+    return grad
 
 
 def _patch_similarity(
@@ -472,23 +486,30 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Pixel-accurate blank-interior mask: every pixel at least 2px away
-        # from any detail in the reference template is guaranteed blank, so a
-        # newly drawn icon or label anywhere inside an empty reference button
-        # (even near the border or shifted by alignment slack) is caught.
-        ref_blank = ~_dilate_mask(np.abs(want) >= _DETAIL_STD / 2, 2)
-        has_blank = int(ref_blank.sum()) >= 16
+        # Local-gradient flat-interior mask: every pixel at least `halo` px away
+        # from any edge in `template` is a genuinely uniform interior regardless
+        # of button-to-background area ratio, and scales its halo at zoom > 1x
+        # so resampled stroke edges never trigger false mismatches.
+        halo = 2 if scale <= 1.05 else max(3, int(round(3.0 * scale)))
+        ref_flat = ~_dilate_mask(_local_gradient(template) >= _EDGE_STEP, halo)
+        has_flat = int(ref_flat.sum()) >= 16
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
+            blocked_cross_boundary = 0.0
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
                 oy, ox = divmod(int(flat), int(scores.shape[1]))
-                score = float(signed[oy, ox])
-                if score <= best:
-                    continue
+                raw_score = float(signed[oy, ox])
+                if raw_score <= best:
+                    break
                 aligned_point = (px + (x0 + ox) - x, py + (y0 + oy) - y)
                 if _crosses_boundary(frame, (px, py), aligned_point, (vw, vh)):
+                    blocked_cross_boundary = max(blocked_cross_boundary, raw_score)
                     continue
-                candidate_detail = _detail(window[oy : oy + vh, ox : ox + vw])
+                if blocked_cross_boundary > raw_score + 0.05:
+                    break
+                score = raw_score
+                cand_gray = window[oy : oy + vh, ox : ox + vw]
+                candidate_detail = _detail(cand_gray)
                 for cx, cy, cw, ch in parts:
                     if score <= best:
                         break
@@ -498,13 +519,12 @@ def _patch_similarity(
                     else:
                         shown = want[cy : cy + ch, cx : cx + cw]
                         score = min(score, sign * _ncc(shown, got))
-                if score > best and has_blank:
-                    extra = np.abs(candidate_detail[ref_blank])
-                    if (
-                        float(extra.std()) >= _DETAIL_STD
-                        or int((extra >= 2.5 * _DETAIL_STD).sum()) >= 8
-                    ):
-                        score = 0.0  # new text/icon appeared where reference was blank
+                if score > best and has_flat:
+                    extra_edges = _local_gradient(cand_gray)[ref_flat]
+                    if int((extra_edges >= 2.0 * _DETAIL_STD).sum()) >= 6:
+                        score = 0.0  # new text/icon appeared inside uniform reference
+                if blocked_cross_boundary > score + 0.05:
+                    continue
                 if sign == 1 or score >= _MIN_INVERTED:
                     best = max(best, score)
         if best >= _CLEAR_MATCH:

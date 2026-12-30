@@ -107,7 +107,24 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
     apart_x = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
     apart_y = b[1] - (a[1] + a[3])
     if -apart_y > min(a[3], b[3]) / 2:  # side by side
-        return apart_x <= 0.6 * height
+        if apart_x > 0.6 * height:
+            return False
+        left_box, right_box = (a, b) if a[0] <= b[0] else (b, a)
+        gx0 = max(0, left_box[0] + left_box[2] - 1)
+        gx1 = min(int(pixels.shape[1]), right_box[0] + 1)
+        gy0 = max(0, min(left_box[1], right_box[1]))
+        gy1 = min(
+            int(pixels.shape[0]),
+            max(left_box[1] + left_box[3], right_box[1] + right_box[3]),
+        )
+        if gx1 - gx0 >= 2 and gy1 - gy0 >= 4:
+            gband = pixels[gy0:gy1, gx0:gx1].astype(np.float32)
+            gstep = np.abs(np.diff(gband, axis=1))
+            if gstep.ndim == 3:
+                gstep = gstep.max(axis=2)
+            if bool(((gstep >= _RULE_STEP).mean(axis=0) >= 0.90).any()):
+                return False
+        return True
     if apart_x > 0 or apart_y > height:
         return False
     pad = max(2, height // 2)
@@ -173,6 +190,21 @@ def _point_in_same_control(
                 if bool((full_cross & has_margin).any()):
                     return False
     if px != cx:
+        # When the click lies outside the OCR box horizontally, check the
+        # text-free gap between the box edge and the click without requiring
+        # external vertical margins (compact buttons fill their full height).
+        if px >= bx + bw or px < bx:
+            gap_x0 = max(0, bx + bw - 1 if px >= bx + bw else px)
+            gap_x1 = min(pw, px + 1 if px >= bx + bw else bx + 1)
+            gap_top = max(0, min(by, py))
+            gap_bot = min(ph, max(by + bh, py + 1))
+            if gap_x1 - gap_x0 >= 2 and gap_bot - gap_top >= 4:
+                gap_band = pixels[gap_top:gap_bot, gap_x0:gap_x1].astype(np.float32)
+                gap_step = np.abs(np.diff(gap_band, axis=1))
+                if gap_step.ndim == 3:
+                    gap_step = gap_step.max(axis=2)
+                if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.90).any()):
+                    return False
         x0 = max(0, min(cx, px))
         x1 = min(pw, max(cx, px) + 1)
         if x1 - x0 >= 2:
