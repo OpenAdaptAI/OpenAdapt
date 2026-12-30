@@ -556,21 +556,22 @@ def has_vertical_divider(
         right_x = x0 + end + 1
         if left_x < 0 or right_x >= pw:
             continue
-        l_clean = _clean_cols(left_x, -1, y_top, y_bot, 3)
-        r_clean = _clean_cols(right_x, 1, y_top, y_bot, 3)
+        l_clean = _clean_cols(left_x, -1, y_top, y_bot, 6)
+        r_clean = _clean_cols(right_x, 1, y_top, y_bot, 6)
         # Inter-word gap between two separate OCR boxes: no glyphs exist here.
         if in_inter_word_gap and l_clean >= 1 and r_clean >= 1:
             return True
-        # Full-height flush divider or bar isolated by >=2px on one side and >=3px
-        # on the other (impossible for any letter inside a word).
+        # Full-height flush divider or bar isolated by >=3px on one side and >=6px
+        # on the other (impossible for uppercase 'I' in EDIT/FILE/LOGIN/Sign In).
         if (y_top == 0 and y_bot == surf_h and l_clean >= 1 and r_clean >= 1) or (
-            min(l_clean, r_clean) >= 2 and max(l_clean, r_clean) >= 3
+            min(l_clean, r_clean) >= 3 and max(l_clean, r_clean) >= 6
         ):
             return True
-        # Divider sitting 1px next to an antialiased letter (e.g. 't' at x=206):
-        # require BOTH >=3 clean columns on its clear side AND strictly taller
-        # vertical extent than the adjacent text glyphs.
-        if max(l_clean, r_clean) >= 3 and ref_diff is not None:
+        # Divider sitting 1-2px next to a glyph (e.g. 't' at x=206 or x=208):
+        # require >=6 clean columns on its clear side AND strictly extending
+        # above or below the adjacent text (without starting below cap-height
+        # like a lowercase descender 'p').
+        if max(l_clean, r_clean) >= 6 and ref_diff is not None:
             other = ref_diff.copy()
             b_lo = max(0, x0 + start - rx0)
             b_hi = min(rx1 - rx0, x0 + end + 1 - rx0)
@@ -581,11 +582,7 @@ def has_vertical_divider(
             if other_ys.size > 0:
                 text_y0 = int(other_ys.min())
                 text_y1 = int(other_ys.max()) + 1
-                if (
-                    y_top <= text_y0
-                    and y_bot >= text_y1
-                    and (y_top < text_y0 or y_bot > text_y1)
-                ):
+                if y_top <= text_y0 + 1 and (y_top < text_y0 or y_bot > text_y1):
                     return True
     return False
 
@@ -824,9 +821,18 @@ def _patch_similarity(
         # every scale; references with existing interior text/icons widen their
         # halo at resampled scales to accommodate font hinting (e.g. No/OK 150%).
         inner_detail = want[vh // 4 : vh - vh // 4, vw // 4 : vw - vw // 4]
+        core_ry = max(2, min(3, vh // 6))
+        core_rx = max(2, min(3, vw // 6))
+        t_cy, t_cx = vh // 2, vw // 2
+        core_grad = _local_gradient(
+            template_color[
+                max(0, t_cy - core_ry) : min(vh, t_cy + core_ry + 1),
+                max(0, t_cx - core_rx) : min(vw, t_cx + core_rx + 1),
+            ]
+        )
         empty_interior = (
             inner_detail.size > 0 and float(inner_detail.std()) < _DETAIL_STD / 2
-        )
+        ) or (core_grad.size > 0 and float(core_grad.max()) < 4.0)
         if abs(scale - 1.0) <= 0.01:
             halo = 1
             base_thresh = 10.0
@@ -843,9 +849,16 @@ def _patch_similarity(
             ]
         else:
             ref_envs = [_dilate_gray(_local_gradient(template_color), halo)]
+        # Exclude the outer 2px crop border from the tight flat-interior
+        # threshold (10.0) so Lanczos resampling ringing from page background
+        # just outside a tightly cropped button (e.g. OPEN at 75%/90%/110%)
+        # never triggers false new-content refusals.
+        inner_mask = np.zeros((vh, vw), dtype=bool)
+        if vh > 4 and vw > 4:
+            inner_mask[2:-2, 2:-2] = True
         excess_threshs = [
             np.where(
-                env < 4.0,
+                (env < 4.0) & inner_mask,
                 10.0,
                 np.where(
                     env < 45.0,

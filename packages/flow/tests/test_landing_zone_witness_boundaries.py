@@ -618,3 +618,119 @@ def test_21px_open_14x14_stop_and_side_clipped_next_corroborate(tmp_path):
         pnx, (195, 214), reference_crop_png=_crop(pnx, (183, 196, 24, 36))
     )
     assert g_nx.corroborated and (g_nx.patch_similarity or 0.0) > 0.95, g_nx
+
+
+def test_top_extending_divider_x209_and_padded_small_empty_outlines_refuse(tmp_path):
+    """Divider x=209 y=203..214 and 64x36-padded 32x18/40x18/36x20 empty outlines all refuse."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((176, 202, 288, 217), fill=(37, 99, 235))
+    d.line((209, 203, 209, 214), fill=(105, 150, 250), width=1)
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    d.text(
+        (260, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, res, b = _act(
+        tmp_path, (213, 210), checked=p, label="Edit", crop=_crop(p, (176, 192, 64, 36))
+    )
+    assert b.events == []
+    _refused(err, res, "label_mismatch")
+    g_c = verify_landing_zone(
+        p, (213, 210), reference_crop_png=_crop(p, (176, 192, 64, 36))
+    )
+    assert not g_c.corroborated and g_c.patch_similarity == 0.0
+
+    cx, cy = 195, 222
+    for bw, bh, ow, txt, z, pt in (
+        (32, 18, 4, "X", 0.9, (176, 200)),
+        (40, 18, 4, "Delete", 0.9, (176, 200)),
+        (36, 20, 6, "X", 1.25, (244, 278)),
+    ):
+        im_e = Image.new("RGB", (400, 320), (245, 245, 245))
+        ImageDraw.Draw(im_e).rounded_rectangle(
+            (cx - bw // 2, cy - bh // 2, cx + bw - bw // 2 - 1, cy + bh - bh // 2 - 1),
+            radius=6,
+            fill=(37, 99, 235),
+            outline=(20, 60, 170),
+            width=ow,
+        )
+        lv_e = im_e.copy()
+        ImageDraw.Draw(lv_e).text(
+            (cx, cy),
+            txt,
+            fill=(64, 126, 255),
+            font=ImageFont.load_default(12),
+            anchor="mm",
+        )
+        lv_z = lv_e.resize(
+            (int(round(400 * z)), int(round(320 * z))),
+            resample=Image.Resampling.LANCZOS,
+        )
+        g_e = verify_landing_zone(
+            _png(lv_z), pt, reference_crop_png=_crop(_png(im_e), (163, 204, 64, 36))
+        )
+        assert not g_e.corroborated and g_e.patch_similarity == 0.0, (
+            bw,
+            bh,
+            ow,
+            txt,
+            z,
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "pt"),
+    [
+        ("EDIT", (215, 212)),
+        ("FILE", (177, 212)),
+        ("LOGIN", (222, 212)),
+        ("Sign In", (222, 212)),
+    ],
+)
+def test_uppercase_i_in_20px_buttons_is_not_mistaken_for_divider(tmp_path, label, pt):
+    """Positive controls: 20px EDIT, FILE, LOGIN, and Sign In click cleanly across 'I'."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((140, 202, 250, 221), fill=(37, 99, 235))
+    d.text(
+        (195, 212),
+        label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(20),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, _res, b = _act(
+        tmp_path, pt, checked=p, label=label, crop=_crop(p, (140, 202, 111, 20))
+    )
+    assert err is None and b.events == [("click", *pt)]
+
+
+@pytest.mark.parametrize("zoom", [0.75, 0.9, 1.1])
+def test_lanczos_resampled_form_open_crop_corroborates(zoom):
+    """Positive control: Lanczos-resampled _form() OPEN crop corroborates at 75%, 90%, 110%."""
+    import io
+
+    base = _form()
+    base_img = Image.open(io.BytesIO(base))
+    lv = _png(
+        base_img.resize(
+            (int(round(base_img.width * zoom)), int(round(base_img.height * zoom))),
+            resample=Image.Resampling.LANCZOS,
+        )
+    )
+    got = verify_landing_zone(
+        lv, _centre(OPEN, zoom), reference_crop_png=_crop(base, OPEN)
+    )
+    assert got.corroborated and (got.patch_similarity or 0.0) > 0.85, (zoom, got)
