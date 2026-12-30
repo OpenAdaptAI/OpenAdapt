@@ -29,6 +29,7 @@ from openadapt_flow.runtime.replay.landing_zone_witness import (
     LandingZoneWitnessMode,
     _local_gradient,
     clamp_region,
+    has_vertical_divider,
     is_label,
     largest_surface_component,
     surface_reachable,
@@ -130,48 +131,6 @@ def _control_vertical_span(
     if ys.size == 0:
         return by, by + bh
     return sy0 + int(ys.min()), sy0 + int(ys.max()) + 1
-
-
-def _has_vertical_divider(
-    pixels: np.ndarray,
-    x0: int,
-    x1: int,
-    surf_y0: int,
-    surf_y1: int,
-    bg_color: np.ndarray,
-) -> bool:
-    """True when any column in ``[x0, x1)`` holds a uniform vertical divider across ``[surf_y0, surf_y1)``.
-
-    A real vertical divider (1px, 2px, or wider; flush or inset by 1-2px) spans
-    a contiguous run of at least 78% of the control's actual vertical surface
-    height in a single uniform color distinct from ``bg_color``. Normal glyph
-    stems occupy <=69% of the control's surface height (<=48% on standard
-    buttons), so they never trip this check.
-    """
-    surf_h = surf_y1 - surf_y0
-    if x1 <= x0 or surf_h < 10 or pixels.ndim != 3:
-        return False
-    min_run = max(10, int(np.ceil(0.78 * surf_h)))
-    band = pixels[surf_y0:surf_y1, x0:x1].astype(np.float32)
-    diff = np.abs(band - bg_color).max(axis=2) >= _RULE_STEP
-    for col in range(x1 - x0):
-        col_diff = diff[:, col]
-        if int(col_diff.sum()) < min_run:
-            continue
-        run = best = best_end = 0
-        for row_i, is_diff in enumerate(col_diff):
-            if is_diff:
-                run += 1
-                if run > best:
-                    best = run
-                    best_end = row_i + 1
-            else:
-                run = 0
-        if best >= min_run:
-            run_pixels = band[best_end - best : best_end, col, :]
-            if float(run_pixels.std(axis=0).max()) < _RULE_STEP:
-                return True
-    return False
 
 
 def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
@@ -287,7 +246,9 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
                 ref_x0,
                 ref_y0,
             )
-            if _has_vertical_divider(pixels, gap_x0, gap_x1, s_y0, s_y1, ref_bg):
+            if has_vertical_divider(
+                pixels, gap_x0, gap_x1, s_y0, s_y1, ref_bg, step_thresh=_RULE_STEP
+            ):
                 return False
         seed = np.zeros(roi.shape[:2], dtype=bool)
         seed[ly0:ly1, lx0:lx1] = left_main
@@ -498,8 +459,14 @@ def _point_in_same_control(
                     )
                     div_x0 = min(cx, px) + 1
                     div_x1 = max(cx, px)
-                    if _has_vertical_divider(
-                        pixels, div_x0, div_x1, s_y0, s_y1, bg_color
+                    if has_vertical_divider(
+                        pixels,
+                        div_x0,
+                        div_x1,
+                        s_y0,
+                        s_y1,
+                        bg_color,
+                        step_thresh=_RULE_STEP,
                     ):
                         return False
                 seed = np.zeros(roi.shape[:2], dtype=bool)

@@ -247,3 +247,133 @@ def test_75_percent_plus_delete_112x46_and_aa_rounded_delete_refuse(tmp_path):
     )
     assert b.events == []
     _refused(err, res, "label_mismatch")
+
+
+def test_offcentre_4px_and_centred_6px_outline_empty_buttons_return_zero():
+    """Off-centre click on 4px outline and centred 6px outline empty buttons return 0.0."""
+    cx, cy = 195, 222
+    for width, ref_box, pt_125 in (
+        (4, (163, 211, 64, 36), (244, 286)),
+        (6, (cx - 32, cy - 18, 64, 36), (244, 278)),
+    ):
+        im = Image.new("RGB", (400, 320), (245, 245, 245))
+        ImageDraw.Draw(im).rounded_rectangle(
+            (cx - 25, cy - 11, cx + 24, cy + 10),
+            radius=6,
+            fill=(37, 99, 235),
+            outline=(20, 60, 170),
+            width=width,
+        )
+        lv = im.copy()
+        ImageDraw.Draw(lv).text(
+            (cx, cy),
+            "Delete",
+            fill=(64, 126, 255),
+            font=ImageFont.load_default(14),
+            anchor="mm",
+        )
+        got = verify_landing_zone(
+            _png(lv.resize((500, 400), resample=Image.Resampling.LANCZOS)),
+            pt_125,
+            reference_crop_png=_crop(_png(im), ref_box),
+        )
+        assert not got.corroborated and got.patch_similarity == 0.0, width
+
+
+def test_crop_only_inset_divider_and_18px_toolbar_divider_refuse(tmp_path):
+    """Crop-only 14px inset divider y=204..216 and 18px toolbar divider y=203..216 both refuse."""
+    im1 = Image.new("RGB", (400, 320), (245, 245, 245))
+    d1 = ImageDraw.Draw(im1)
+    d1.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
+    d1.line((208, 204, 208, 216), fill=(255, 255, 255), width=1)
+    d1.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    d1.text(
+        (248, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    p1 = _png(im1)
+    got1 = verify_landing_zone(
+        p1, (209, 210), reference_crop_png=_crop(p1, (172, 192, 64, 36))
+    )
+    assert not got1.corroborated and got1.patch_similarity == 0.0
+
+    im2 = Image.new("RGB", (400, 320), (245, 245, 245))
+    d2 = ImageDraw.Draw(im2)
+    d2.rectangle((181, 202, 288, 219), fill=(37, 99, 235))
+    d2.line((208, 203, 208, 216), fill=(255, 255, 255), width=1)
+    d2.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    d2.text(
+        (248, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    p2 = _png(im2)
+    err2, res2, b2 = _act(
+        tmp_path,
+        (209, 210),
+        checked=p2,
+        label="Edit",
+        crop=_crop(p2, (181, 202, 28, 18)),
+    )
+    assert b2.events == []
+    _refused(err2, res2, "label_mismatch")
+
+
+@pytest.mark.parametrize("shape", ["play_triangle", "stop_square"])
+def test_side_clipped_50x36_convex_icons_corroborate(shape):
+    """Positive control: side-clipped 50x36 Play triangle and Stop square crops corroborate."""
+    cx, cy = 195, 222
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((cx - 25, cy - 11, cx + 24, cy + 10), fill=(37, 99, 235))
+    if shape == "play_triangle":
+        d.polygon(
+            [(cx - 5, cy - 6), (cx - 5, cy + 6), (cx + 7, cy)], fill=(255, 255, 255)
+        )
+    else:
+        d.rectangle((cx - 5, cy - 5, cx + 5, cy + 5), fill=(255, 255, 255))
+    p = _png(img)
+    got = verify_landing_zone(
+        p, (cx, cy), reference_crop_png=_crop(p, (170, 204, 50, 36))
+    )
+    assert got.corroborated and (got.patch_similarity or 0.0) > 0.95, got
+
+
+def test_18px_edit_inside_16px_single_button_is_not_mistaken_for_divider(tmp_path):
+    """Positive control: 18px Edit inside 16px blue button (140,202..250,217) clicks at (208,210)."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((140, 202, 250, 217), fill=(37, 99, 235))
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    p = _png(img)
+    err, _res, b = _act(
+        tmp_path,
+        (208, 210),
+        checked=p,
+        label="Edit",
+        crop=_crop(p, (140, 202, 111, 16)),
+    )
+    assert err is None and b.events == [("click", 208, 210)]

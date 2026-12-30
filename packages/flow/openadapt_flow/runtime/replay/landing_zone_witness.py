@@ -360,37 +360,56 @@ def _is_empty_box(reference: np.ndarray) -> bool:
             return True
     if reference.ndim == 3:
         h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
-        cy, cx = h_img // 2, w_img // 2
         border_seed = np.zeros((h_img, w_img), dtype=bool)
         border_seed[0, :] = True
         border_seed[-1, :] = True
         border_seed[:, 0] = True
         border_seed[:, -1] = True
-        center_seed = np.zeros((h_img, w_img), dtype=bool)
-        center_seed[cy, cx] = True
-        center_comp = surface_reachable(reference, center_seed, max_step=_EDGE_STEP / 2)
-        bounded_h = not bool(center_comp[:, 0].any() or center_comp[:, -1].any())
-        bounded_v = not bool(center_comp[0, :].any() or center_comp[-1, :].any())
-        if int(center_comp.sum()) >= 64 and (bounded_h or bounded_v):
-            not_center = ~center_comp
-            outside = _mask_reachable(not_center, border_seed)
-            if not bool((not_center & ~outside).any()):
-                outer_bg = surface_reachable(
-                    reference, border_seed, max_step=_EDGE_STEP / 2
-                )
-                enclosed = ~outer_bg
-                if enclosed[cy, cx]:
-                    enc_comp = _mask_reachable(enclosed, center_seed)
-                    eys, exs = np.nonzero(enc_comp)
-                    ew = int(exs.max() - exs.min() + 1)
-                    eh = int(eys.max() - eys.min() + 1)
-                else:
-                    ew, eh = w_img, h_img
-                cys, cxs = np.nonzero(center_comp)
-                cw = int(cxs.max() - cxs.min() + 1)
-                ch = int(cys.max() - cys.min() + 1)
-                if cw / max(1, ew) >= 0.55 and ch / max(1, eh) >= 0.50:
-                    return True
+        outer_bg = surface_reachable(reference, border_seed, max_step=_EDGE_STEP / 2)
+        enclosed = ~outer_bg
+        grad = _local_gradient(reference)
+        flat = grad < _EDGE_STEP / 2
+        fill: Optional[np.ndarray] = None
+        enclosed_flat = enclosed & flat
+        if enclosed_flat.any():
+            cand = largest_surface_component(
+                reference, enclosed_flat, max_step=_EDGE_STEP / 2
+            )
+            if int(cand.sum()) >= 64:
+                fill = surface_reachable(reference, cand, max_step=_EDGE_STEP / 2)
+        if fill is None:
+            cy, cx = h_img // 2, w_img // 2
+            c_seed = np.zeros((h_img, w_img), dtype=bool)
+            c_seed[cy, cx] = True
+            cand = surface_reachable(reference, c_seed, max_step=_EDGE_STEP / 2)
+            if int(cand.sum()) >= 64:
+                fill = cand
+        if fill is not None:
+            bounded_h = not bool(fill[:, 0].any() or fill[:, -1].any())
+            bounded_v = not bool(fill[0, :].any() or fill[-1, :].any())
+            if bounded_h or bounded_v:
+                ew = max(1, x1 - x0 + 1)
+                eh = max(1, y1 - y0 + 1)
+                not_fill = ~fill
+                outside = _mask_reachable(not_fill, border_seed)
+                holes = not_fill & ~outside
+                if not bool(holes.any()):
+                    fys, fxs = np.nonzero(fill)
+                    fw = int(fxs.max() - fxs.min() + 1)
+                    fh = int(fys.max() - fys.min() + 1)
+                    if fw / ew >= 0.55 and fh / eh >= 0.40:
+                        return True
+                elif int(holes.sum()) >= 64:
+                    # A thick outline (e.g. 6px border) can have more flat
+                    # border pixels than interior fill pixels; if `holes` is
+                    # itself a single uniform hole-free fill spanning most of
+                    # the button, the reference is still an empty outlined box.
+                    if float(arr[holes].std(axis=0).max()) < _DETAIL_STD:
+                        hys, hxs = np.nonzero(holes)
+                        hw = int(hxs.max() - hxs.min() + 1)
+                        hh = int(hys.max() - hys.min() + 1)
+                        if hw / ew >= 0.55 and hh / eh >= 0.40:
+                            return True
     return False
 
 
@@ -526,6 +545,80 @@ def largest_surface_component(
     return best
 
 
+def has_vertical_divider(
+    pixels: np.ndarray,
+    x0: int,
+    x1: int,
+    surf_y0: int,
+    surf_y1: int,
+    bg_color: np.ndarray,
+    step_thresh: float = _EDGE_STEP,
+) -> bool:
+    """True when ``[x0, x1)`` contains an isolated uniform vertical divider across ``[surf_y0, surf_y1)``.
+
+    Groups consecutive uniform-color vertical-bar columns (handling 1px, 2px, or
+    wider dividers) spanning >=70% of the control's actual vertical surface
+    height, and requires >=90% background on BOTH immediate flanking columns so
+    glyph stems with attached horizontal strokes (e.g. 'E', 'd', 't', 'K' even
+    in an 18px font inside a 16px button) are never mistaken for dividers.
+    """
+    surf_h = surf_y1 - surf_y0
+    pw = int(pixels.shape[1])
+    if x1 <= x0 or surf_h < 10 or pixels.ndim != 3:
+        return False
+    min_run = max(10, int(np.ceil(0.70 * surf_h)))
+    band = pixels[surf_y0:surf_y1, x0:x1].astype(np.float32)
+    diff = np.abs(band - bg_color).max(axis=2) >= step_thresh
+    col_runs: list[Optional[tuple[int, int]]] = []
+    for col in range(x1 - x0):
+        col_diff = diff[:, col]
+        if int(col_diff.sum()) < min_run:
+            col_runs.append(None)
+            continue
+        run = best = best_end = 0
+        for row_i, is_diff in enumerate(col_diff):
+            if is_diff:
+                run += 1
+                if run > best:
+                    best = run
+                    best_end = row_i + 1
+            else:
+                run = 0
+        if best >= min_run:
+            run_pixels = band[best_end - best : best_end, col, :]
+            if float(run_pixels.std(axis=0).max()) < step_thresh:
+                col_runs.append((best_end - best, best_end))
+                continue
+        col_runs.append(None)
+    # Inspect each maximal contiguous group of candidate divider columns.
+    idx = 0
+    ncols = len(col_runs)
+    while idx < ncols:
+        if col_runs[idx] is None:
+            idx += 1
+            continue
+        start = idx
+        y_top, y_bot = col_runs[idx]  # type: ignore[misc]
+        while idx + 1 < ncols and col_runs[idx + 1] is not None:
+            idx += 1
+            r_top, r_bot = col_runs[idx]  # type: ignore[misc]
+            y_top = min(y_top, r_top)
+            y_bot = max(y_bot, r_bot)
+        end = idx
+        idx += 1
+        left_x = x0 + start - 1
+        right_x = x0 + end + 1
+        if left_x < 0 or right_x >= pw:
+            continue
+        flank_l = pixels[surf_y0 + y_top : surf_y0 + y_bot, left_x].astype(np.float32)
+        flank_r = pixels[surf_y0 + y_top : surf_y0 + y_bot, right_x].astype(np.float32)
+        l_bg = float((np.abs(flank_l - bg_color).max(axis=1) < step_thresh).mean())
+        r_bg = float((np.abs(flank_r - bg_color).max(axis=1) < step_thresh).mean())
+        if min(l_bg, r_bg) >= 0.75 and max(l_bg, r_bg) >= 0.90:
+            return True
+    return False
+
+
 def _crosses_boundary(
     frame: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], size: tuple[int, int]
 ) -> bool:
@@ -621,6 +714,23 @@ def _crosses_boundary(
         reached = surface_reachable(roi, s0, max_step=12.0)
         if not bool((reached & s1).any()):
             return True
+        # Catch inset vertical dividers (e.g. 1-2px short of toolbar top/bottom)
+        # that pad=12 reachability can route around vertically.
+        if x0 != x1:
+            r_ys, _ = np.nonzero(reached)
+            if r_ys.size > 0:
+                surf_y0 = ry0 + int(r_ys.min())
+                surf_y1 = ry0 + int(r_ys.max()) + 1
+                bg_color = np.median(roi[reached].astype(np.float32), axis=0)
+                if has_vertical_divider(
+                    frame,
+                    min(x0, x1) + 1,
+                    max(x0, x1),
+                    surf_y0,
+                    surf_y1,
+                    bg_color,
+                ):
+                    return True
     return False
 
 
