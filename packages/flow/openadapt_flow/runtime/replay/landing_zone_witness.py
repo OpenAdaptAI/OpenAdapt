@@ -382,6 +382,28 @@ def surface_reachable(
         reached = nxt
 
 
+def largest_surface_component(
+    roi_bgr: np.ndarray, candidate_mask: np.ndarray, max_step: float = 8.0
+) -> np.ndarray:
+    """Largest 4-connected smooth-BGR component inside ``candidate_mask``."""
+    remaining = candidate_mask.copy()
+    best = np.zeros_like(remaining)
+    best_size = 0
+    while remaining.any():
+        ys, xs = np.nonzero(remaining)
+        seed = np.zeros_like(remaining)
+        seed[int(ys[0]), int(xs[0])] = True
+        comp = surface_reachable(roi_bgr, seed, max_step=max_step) & candidate_mask
+        remaining &= ~comp
+        size = int(comp.sum())
+        if size > best_size:
+            best = comp
+            best_size = size
+            if best_size >= int(remaining.sum()):
+                break
+    return best
+
+
 def _crosses_boundary(
     frame: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], size: tuple[int, int]
 ) -> bool:
@@ -569,18 +591,41 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Scale-aware BGR local-gradient envelope: halo=1 at 1.0x and halo=2
-        # at non-1.0x scales avoids Lanczos ringing on intact zoomed borders
-        # while catching newly drawn corner icons (110%+) and isoluminant or
-        # banded-background text (excess >= max(10, 0.75 * env) where env < 45,
-        # or excess >= 2 * env anywhere).
-        halo = 1 if abs(scale - 1.0) <= 0.01 else (2 if scale <= 1.3 else 3)
-        ref_grad_env = _dilate_gray(_local_gradient(template_color), halo)
-        excess_thresh = np.where(
-            ref_grad_env < 45.0,
-            np.maximum(10.0, 0.75 * ref_grad_env),
-            2.0 * ref_grad_env,
+        # Per-channel BGR local-gradient envelope: keeping channels separate
+        # ensures banding in one channel (e.g. blue 235/155) cannot mask new
+        # colored text in another channel (e.g. orange red=255). Empty/banded
+        # interiors (zero _detail std in central half) use a tight halo (1 at
+        # <=1.15x, 2 at >1.15x) so newly drawn 5x5 corner icons are caught at
+        # every scale; references with existing interior text/icons widen their
+        # halo at resampled scales to accommodate font hinting (e.g. No/OK 150%).
+        inner_detail = want[vh // 4 : vh - vh // 4, vw // 4 : vw - vw // 4]
+        empty_interior = (
+            inner_detail.size > 0 and float(inner_detail.std()) < _DETAIL_STD / 2
         )
+        if abs(scale - 1.0) <= 0.01:
+            halo = 1
+            base_thresh = 10.0
+        elif empty_interior:
+            halo = 1 if scale <= 1.15 else 2
+            base_thresh = 30.0
+        else:
+            halo = max(2, int(round(3.0 * scale)))
+            base_thresh = 30.0
+        if template_color.ndim == 3:
+            ref_envs = [
+                _dilate_gray(_local_gradient(template_color[:, :, ch]), halo)
+                for ch in range(template_color.shape[2])
+            ]
+        else:
+            ref_envs = [_dilate_gray(_local_gradient(template_color), halo)]
+        excess_threshs = [
+            np.where(
+                env < 45.0,
+                np.maximum(base_thresh, 0.75 * env),
+                2.0 * env,
+            )
+            for env in ref_envs
+        ]
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
@@ -612,9 +657,27 @@ def _patch_similarity(
                         if template_color.ndim == 3
                         else cand_gray
                     )
-                    excess = _local_gradient(cand_color) - ref_grad_env
-                    if int((excess >= excess_thresh).sum()) >= 4:
-                        blocked_cross_boundary = max(blocked_cross_boundary, raw_score)
+                    if cand_color.ndim == 3:
+                        flagged = np.zeros(cand_gray.shape, dtype=bool)
+                        strong = np.zeros(cand_gray.shape, dtype=bool)
+                        for ch_i, (env, thr) in enumerate(
+                            zip(ref_envs, excess_threshs)
+                        ):
+                            ex_ch = _local_gradient(cand_color[:, :, ch_i]) - env
+                            flagged |= ex_ch >= thr
+                            if empty_interior:
+                                strong |= (ex_ch >= 50.0) & (env < 45.0)
+                    else:
+                        ex_g = _local_gradient(cand_color) - ref_envs[0]
+                        flagged = ex_g >= excess_threshs[0]
+                        strong = (
+                            (ex_g >= 50.0) & (ref_envs[0] < 45.0)
+                            if empty_interior
+                            else np.zeros(cand_gray.shape, dtype=bool)
+                        )
+                    if int(flagged.sum()) >= 4 or (
+                        empty_interior and int(strong.sum()) >= 1
+                    ):
                         score = (
                             0.0  # new text/icon appeared where reference was uniform
                         )

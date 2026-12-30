@@ -30,6 +30,7 @@ from openadapt_flow.runtime.replay.landing_zone_witness import (
     _local_gradient,
     clamp_region,
     is_label,
+    largest_surface_component,
     surface_reachable,
     unavailable_evidence,
     usable_region,
@@ -145,14 +146,24 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
             max(0, right_box[1] - ry0),
             min(ry1 - ry0, right_box[1] + right_box[3] - ry0),
         )
-        seed = np.zeros(roi.shape[:2], dtype=bool)
         left_flat = flat[ly0:ly1, lx0:lx1]
         right_flat = flat[ry_a:ry_b, rx_a:rx_b]
         if not left_flat.any() or not right_flat.any():
             return True
-        seed[ly0:ly1, lx0:lx1] = left_flat
+        # Seed ONLY from the single largest flat component in left_box and test
+        # reachability to the single largest flat component in right_box so OCR
+        # padding that bleeds 1-2px into an adjacent button (e.g. Pay | Later)
+        # cannot bridge separate surfaces while still preserving Delete 8.
+        left_main = largest_surface_component(
+            roi[ly0:ly1, lx0:lx1], left_flat, max_step=_RULE_STEP
+        )
+        right_main = largest_surface_component(
+            roi[ry_a:ry_b, rx_a:rx_b], right_flat, max_step=_RULE_STEP
+        )
+        seed = np.zeros(roi.shape[:2], dtype=bool)
+        seed[ly0:ly1, lx0:lx1] = left_main
         reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
-        return bool((reached[ry_a:ry_b, rx_a:rx_b] & right_flat).any())
+        return bool((reached[ry_a:ry_b, rx_a:rx_b] & right_main).any())
     if apart_x > 0 or apart_y > height:
         return False
     pad = max(2, height // 2)
@@ -217,11 +228,9 @@ def _point_in_same_control(
                     has_margin[:] = True
                 if bool((full_cross & has_margin).any()):
                     return False
-    if px != cx and pixels.ndim == 3:
-        inside_box = bx <= px < bx + bw and by <= py < by + bh
-        # Central-band vertical divider check strictly outside the OCR box:
-        # catches inset vertical dividers (whose top/bottom 1px ends leave a
-        # tiny path around the divider) without touching glyphs inside box.
+    inside_box = bx <= px < bx + bw and by <= py < by + bh
+    if (px != cx or not inside_box) and pixels.ndim == 3:
+        # Central-band vertical divider check strictly outside the OCR box.
         if px >= bx + bw or px < bx:
             gap_x0 = max(0, bx + bw if px >= bx + bw else px)
             gap_x1 = min(pw, px + 1 if px >= bx + bw else bx)
@@ -238,13 +247,29 @@ def _point_in_same_control(
                     gap_step = gap_step.max(axis=2)
                 if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
                     return False
-        # 4-connected BGR surface reachability inside the tight button-height
-        # ROI catches 1px gaps, rounded corners, step>=8 dividers, and
-        # smooth-gradient touching controls.
-        rx0 = max(0, min(bx, px))
-        rx1 = min(pw, max(bx + bw, px + 1))
-        ry0 = max(0, min(by, py))
-        ry1 = min(ph, max(by + bh, py + 1))
+        # 4-connected BGR surface reachability inside the control ROI.
+        # For clicks inside `box`, pad ROI by 2px around `box` (without seeding
+        # outside `box`) so a tight 1-char box like '1' still shows the same
+        # button background enclosing its glyph stroke, while an adjacent
+        # button across a seam remains unreached on the far side.
+        # For horizontal clicks outside `box`, inset top/bottom by 1px (keeping
+        # py inside) so 1px-inset vertical dividers cannot be bypassed; for
+        # purely vertical out-of-box clicks (px == cx), pad horizontally by
+        # `pad` so underlined labels stay connected around the underline.
+        if inside_box:
+            rx0 = max(0, bx - 2)
+            rx1 = min(pw, bx + bw + 2)
+            ry0 = max(0, by - 2)
+            ry1 = min(ph, by + bh + 2)
+        else:
+            horiz_pad = pad if px == cx else 0
+            rx0 = max(0, min(bx, px) - horiz_pad)
+            rx1 = min(pw, max(bx + bw, px + 1) + horiz_pad)
+            ry0 = max(0, min(by, py))
+            ry1 = min(ph, max(by + bh, py + 1))
+            if (px != cx) and (ry1 - ry0 >= 8) and (ry0 + 1 <= py < ry1 - 1):
+                ry0 += 1
+                ry1 -= 1
         if rx1 - rx0 >= 2 and ry1 - ry0 >= 2:
             roi = pixels[ry0:ry1, rx0:rx1]
             grad = _local_gradient(roi)
@@ -259,28 +284,30 @@ def _point_in_same_control(
                 if not inside_box:
                     return False
             else:
+                # Seed ONLY from the single largest flat surface inside box so
+                # OCR padding bleeding into an adjacent button never seeds it.
+                box_main = largest_surface_component(
+                    roi[bl_y0:bl_y1, bl_x0:bl_x1], box_flat, max_step=_RULE_STEP
+                )
                 seed = np.zeros(roi.shape[:2], dtype=bool)
-                if (
-                    not inside_box
-                    and bl_x1 - bl_x0 >= 4
-                    and flat[bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1].any()
-                ):
-                    seed[bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1] = flat[
-                        bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1
-                    ]
-                else:
-                    seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_flat
+                seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_main
                 reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
                 pt_x, pt_y = px - rx0, py - ry0
                 if not reached[pt_y, pt_x]:
-                    # Allow a click on a foreground glyph stroke inside box
-                    # (its 3px neighborhood reaches the box's background) while
-                    # refusing any point outside box across a seam or gap.
                     if not inside_box:
                         return False
-                    ya, yb = max(0, pt_y - 3), min(roi.shape[0], pt_y + 4)
-                    xa, xb = max(0, pt_x - 3), min(roi.shape[1], pt_x + 4)
-                    if not bool(reached[ya:yb, xa:xb].any()):
+                    # Allow a click directly on a foreground glyph stroke inside
+                    # box ONLY when the reached background encloses the point on
+                    # opposite sides (left+right or top+bottom along its axis),
+                    # so any adjacent button surface inside padded OCR bounds
+                    # (which sits purely to one side of the seam) is refused.
+                    enclosed_h = bool(
+                        reached[pt_y, :pt_x].any() and reached[pt_y, pt_x + 1 :].any()
+                    )
+                    enclosed_v = bool(
+                        reached[:pt_y, pt_x].any() and reached[pt_y + 1 :, pt_x].any()
+                    )
+                    if not (enclosed_h or enclosed_v):
                         return False
     return True
 
