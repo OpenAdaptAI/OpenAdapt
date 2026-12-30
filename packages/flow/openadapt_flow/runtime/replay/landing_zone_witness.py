@@ -289,33 +289,48 @@ def _detail(gray: np.ndarray) -> np.ndarray:
     return out
 
 
-def _erode_mask(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Erode a 2D boolean mask by ``radius`` pixels (both axes, zero-padded)."""
-    if radius <= 0:
-        return mask.copy()
+def _mask_reachable(mask: np.ndarray, seed: np.ndarray) -> np.ndarray:
+    """4-connected flood-fill strictly within boolean ``mask`` starting from ``seed``."""
     h, w = int(mask.shape[0]), int(mask.shape[1])
-    if h <= 2 * radius or w <= 2 * radius:
-        return np.zeros_like(mask, dtype=bool)
-    win = 2 * radius + 1
-    p_x = np.pad(
-        mask.astype(np.int32), ((0, 0), (radius + 1, radius)), constant_values=0
-    )
-    cs_x = np.cumsum(p_x, axis=1)
-    ex = (cs_x[:, win:] - cs_x[:, :-win]) == win
-    p_y = np.pad(ex.astype(np.int32), ((radius + 1, radius), (0, 0)), constant_values=0)
-    cs_y = np.cumsum(p_y, axis=0)
-    return (cs_y[win:, :] - cs_y[:-win, :]) == win
+    visited = (mask & seed).copy()
+    ys, xs = np.nonzero(visited)
+    if ys.size == 0:
+        return visited
+    q_y = ys.tolist()
+    q_x = xs.tolist()
+    head = 0
+    while head < len(q_y):
+        r, c = q_y[head], q_x[head]
+        head += 1
+        if r > 0 and mask[r - 1, c] and not visited[r - 1, c]:
+            visited[r - 1, c] = True
+            q_y.append(r - 1)
+            q_x.append(c)
+        if r + 1 < h and mask[r + 1, c] and not visited[r + 1, c]:
+            visited[r + 1, c] = True
+            q_y.append(r + 1)
+            q_x.append(c)
+        if c > 0 and mask[r, c - 1] and not visited[r, c - 1]:
+            visited[r, c - 1] = True
+            q_y.append(r)
+            q_x.append(c - 1)
+        if c + 1 < w and mask[r, c + 1] and not visited[r, c + 1]:
+            visited[r, c + 1] = True
+            q_y.append(r)
+            q_x.append(c + 1)
+    return visited
 
 
 def _is_empty_box(reference: np.ndarray) -> bool:
     """True when ``reference`` is only a solid or 1D-striped shape with no interior content.
 
     Checks both 1D-striped boxes (no interior horizontal/vertical strokes) and
-    the 3px-eroded interior of any border-enclosed shape (square, rounded, pill,
-    antialiased, or multi-pixel outline): if eroding the outer border by 3px
-    leaves a uniform or 1D-striped interior, the crop carries no target
-    identity, whereas real buttons with text or centered icons (e.g. Play
-    triangle, Stop square) retain both surface and icon inside the interior.
+    topological holes inside the center surface component: an empty box of any
+    border thickness (1px, 2px, 4px, ...), corner radius, antialiasing, or
+    side-clipping has a large hole-free center component filling most of the
+    enclosing control, whereas buttons with text have interior holes and
+    buttons with centered convex icons (e.g. Play/Stop) occupy only a small
+    fraction of the enclosing button's width or height.
     """
     arr = reference.astype(np.float32)
     hx = np.abs(np.diff(arr, axis=1))
@@ -343,28 +358,39 @@ def _is_empty_box(reference: np.ndarray) -> bool:
         inner_v = v_edges[iy0 : min(v_edges.shape[0], iy1), ix0:ix1]
         if not (bool(inner_h.any()) and bool(inner_v.any())):
             return True
-    # Topological border-flood + 3px interior erosion check (handles any corner
-    # radius, antialiasing, Lanczos ringing, or multi-pixel border thickness
-    # without misclassifying centered convex icons like Play/Stop).
     if reference.ndim == 3:
         h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
+        cy, cx = h_img // 2, w_img // 2
         border_seed = np.zeros((h_img, w_img), dtype=bool)
         border_seed[0, :] = True
         border_seed[-1, :] = True
         border_seed[:, 0] = True
         border_seed[:, -1] = True
-        outer_bg = surface_reachable(reference, border_seed, max_step=_EDGE_STEP / 2)
-        enclosed = ~outer_bg
-        interior = _erode_mask(enclosed, 3)
-        int_count = int(interior.sum())
-        if int_count >= 64 and int_count * 4 >= int(enclosed.sum()):
-            int_std = float(arr[interior].std(axis=0).max())
-            if int_std < _DETAIL_STD:
-                return True
-            int_h = h_edges & interior[:, :-1] & interior[:, 1:]
-            int_v = v_edges & interior[:-1, :] & interior[1:, :]
-            if not (bool(int_h.any()) and bool(int_v.any())):
-                return True
+        center_seed = np.zeros((h_img, w_img), dtype=bool)
+        center_seed[cy, cx] = True
+        center_comp = surface_reachable(reference, center_seed, max_step=_EDGE_STEP / 2)
+        bounded_h = not bool(center_comp[:, 0].any() or center_comp[:, -1].any())
+        bounded_v = not bool(center_comp[0, :].any() or center_comp[-1, :].any())
+        if int(center_comp.sum()) >= 64 and (bounded_h or bounded_v):
+            not_center = ~center_comp
+            outside = _mask_reachable(not_center, border_seed)
+            if not bool((not_center & ~outside).any()):
+                outer_bg = surface_reachable(
+                    reference, border_seed, max_step=_EDGE_STEP / 2
+                )
+                enclosed = ~outer_bg
+                if enclosed[cy, cx]:
+                    enc_comp = _mask_reachable(enclosed, center_seed)
+                    eys, exs = np.nonzero(enc_comp)
+                    ew = int(exs.max() - exs.min() + 1)
+                    eh = int(eys.max() - eys.min() + 1)
+                else:
+                    ew, eh = w_img, h_img
+                cys, cxs = np.nonzero(center_comp)
+                cw = int(cxs.max() - cxs.min() + 1)
+                ch = int(cys.max() - cys.min() + 1)
+                if cw / max(1, ew) >= 0.55 and ch / max(1, eh) >= 0.50:
+                    return True
     return False
 
 
@@ -546,8 +572,10 @@ def _crosses_boundary(
                 if bool(((step >= _EDGE_STEP).mean(axis=0) >= 0.90).any()):
                     return True
     # Connected-surface check catches rounded control boundaries where corner
-    # cutouts reduce the straight-line seam fraction below 90%.
-    pad = 4
+    # cutouts reduce the straight-line seam fraction below 90%. Use pad=12 so
+    # letters/glyphs (12-18px tall) inside the same button do not sever the ROI,
+    # while true control seams (e.g. '+' | 'Delete', row rules) still separate.
+    pad = 12
     rx0 = max(0, min(x0, x1) - pad)
     rx1 = min(w, max(x0, x1) + pad + 1)
     ry0 = max(0, min(y0, y1) - pad)
@@ -559,37 +587,33 @@ def _crosses_boundary(
 
         def _seed_near(px_l: int, py_l: int) -> np.ndarray:
             mask = np.zeros((rh, rw), dtype=bool)
-            if grad[py_l, px_l] < _EDGE_STEP:
-                mask[py_l, px_l] = True
-                # If the point sits inside a tiny enclosed glyph/icon stroke
-                # (does not touch any ROI border), step onto its surrounding
-                # flat surface so a 1px shift on an icon never looks like a
-                # control boundary.
-                comp = surface_reachable(roi, mask, max_step=12.0)
-                touches_edge = bool(
-                    comp[0, :].any()
-                    or comp[-1, :].any()
-                    or comp[:, 0].any()
-                    or comp[:, -1].any()
-                )
-                if not touches_edge and int(comp.sum()) <= 32:
-                    y_a, y_b = max(0, py_l - 2), min(rh, py_l + 3)
-                    x_a, x_b = max(0, px_l - 2), min(rw, px_l + 3)
-                    flat_nb = (grad[y_a:y_b, x_a:x_b] < _EDGE_STEP) & ~comp[
-                        y_a:y_b, x_a:x_b
-                    ]
-                    if flat_nb.any():
-                        mask[y_a:y_b, x_a:x_b] |= flat_nb
-                return mask
-            # Point sits directly on a glyph/anti-aliased stroke; step to
-            # adjacent flat pixels in its immediate 3x3 neighborhood.
-            y_a, y_b = max(0, py_l - 1), min(rh, py_l + 2)
-            x_a, x_b = max(0, px_l - 1), min(rw, px_l + 2)
-            flat_nb = grad[y_a:y_b, x_a:x_b] < _EDGE_STEP
-            if flat_nb.any():
-                mask[y_a:y_b, x_a:x_b] = flat_nb
-            else:
-                mask[py_l, px_l] = True
+            mask[py_l, px_l] = True
+            comp = surface_reachable(roi, mask, max_step=16.0)
+            touches_edge = bool(
+                comp[0, :].any()
+                or comp[-1, :].any()
+                or comp[:, 0].any()
+                or comp[:, -1].any()
+            )
+            # If the point's own surface reaches the 25x25 ROI border (a real
+            # button or background surface, e.g. red Delete or blue '+'), keep
+            # it strictly on that surface without stepping across any seam.
+            if touches_edge:
+                return comp
+            # Otherwise it sits on a small glyph stroke or enclosed letter
+            # counter inside a button: step out onto the surrounding flat
+            # button background within radius 4 so glyphs never mimic seams.
+            if int(comp.sum()) <= 128:
+                cys, cxs = np.nonzero(comp)
+                y_a = max(0, int(cys.min()) - 4)
+                y_b = min(rh, int(cys.max()) + 5)
+                x_a = max(0, int(cxs.min()) - 4)
+                x_b = min(rw, int(cxs.max()) + 5)
+                flat_nb = (grad[y_a:y_b, x_a:x_b] < _EDGE_STEP) & ~comp[
+                    y_a:y_b, x_a:x_b
+                ]
+                if flat_nb.any():
+                    mask[y_a:y_b, x_a:x_b] |= flat_nb
             return mask
 
         s0 = _seed_near(x0 - rx0, y0 - ry0)
@@ -673,7 +697,9 @@ def _patch_similarity(
     height, width = int(frame.shape[0]), int(frame.shape[1])
     px, py = point
     best = 0.0
+    best_raw = 0.0
     blocked_cross_boundary = 0.0
+    blocked_cross_raw = 0.0
     for scale in sorted(scales, key=lambda s: abs(s - 1.0)):
         w = int(round(ref_gray.shape[1] * scale))
         h = int(round(ref_gray.shape[0] * scale))
@@ -743,10 +769,27 @@ def _patch_similarity(
             )
             for env in ref_envs
         ]
+        if template_color.ndim == 3:
+            # Blend grayscale template scores with BGR channel scores when not
+            # inverted so isoluminant adjacent controls (e.g. blue '+' next to
+            # red 'Delete') peak cleanly at the true seam alignment instead of
+            # tying with a 1px-shifted cross-seam alignment.
+            ch_scores = [
+                imgops.match_template_ccoeff_normed(
+                    window_bgr[:, :, ch], template_color[:, :, ch]
+                )
+                for ch in range(3)
+                if float(template_color[:, :, ch].std()) >= _DETAIL_STD
+            ]
+            scores_pos = (
+                np.minimum(scores, np.min(ch_scores, axis=0)) if ch_scores else scores
+            )
+        else:
+            scores_pos = scores
         for sign in (1, -1) if allow_inverted else (1,):
-            signed = sign * scores
+            signed = scores_pos if sign == 1 else (-1 * scores)
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
-                oy, ox = divmod(int(flat), int(scores.shape[1]))
+                oy, ox = divmod(int(flat), int(signed.shape[1]))
                 raw_score = float(signed[oy, ox])
                 if raw_score <= best:
                     break
@@ -767,11 +810,13 @@ def _patch_similarity(
                     shown = want[cy : cy + ch, cx : cx + cw]
                     score = min(score, sign * _ncc(shown, got))
                 if crossed:
-                    # Compare apples-to-apples: record the part-verified score
-                    # of the cross-boundary alignment so a genuinely stronger
-                    # target across the boundary blocks weaker same-side fallbacks
-                    # without letting a weak shifted match block a valid click.
+                    # Compare apples-to-apples: record both the part-verified
+                    # score and (when the cross-boundary alignment genuinely
+                    # matches all parts) its whole-crop raw score so a true
+                    # target across a boundary blocks weaker shifted fallbacks.
                     blocked_cross_boundary = max(blocked_cross_boundary, score)
+                    if score >= 0.45:
+                        blocked_cross_raw = max(blocked_cross_raw, raw_score)
                     continue
                 if score > best:
                     cand_color = (
@@ -806,10 +851,18 @@ def _patch_similarity(
                 if blocked_cross_boundary > score:
                     continue
                 if sign == 1 or score >= _MIN_INVERTED:
-                    best = max(best, score)
-        if best >= _CLEAR_MATCH and blocked_cross_boundary <= best:
+                    if score > best:
+                        best = score
+                        best_raw = max(best_raw, raw_score)
+                    elif score >= 0.45:
+                        best_raw = max(best_raw, raw_score)
+        if (
+            best >= _CLEAR_MATCH
+            and blocked_cross_boundary <= best
+            and blocked_cross_raw <= best_raw
+        ):
             break
-    if blocked_cross_boundary > best:
+    if blocked_cross_boundary > best or blocked_cross_raw > best_raw:
         return 0.0
     return best
 

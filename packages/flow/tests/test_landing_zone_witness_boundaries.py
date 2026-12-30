@@ -1,0 +1,249 @@
+"""Landing-zone witness boundary, divider, and topological empty-box tests."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+
+from openadapt_flow.runtime.replay.landing_zone_witness import verify_landing_zone
+from openadapt_flow.runtime.replay.pixel_recheck import (
+    _point_in_same_control,
+    _same_label,
+)
+from tests.test_landing_zone_witness import (
+    OPEN,
+    _act,
+    _centre,
+    _crop,
+    _form,
+    _png,
+    _refused,
+)
+
+
+def test_four_pixel_outline_and_side_clipped_aa_empty_buttons_return_zero():
+    """4px-bordered radius-6 and 50x36 side-clipped 2x AA empty buttons return 0.0."""
+    cx, cy = 195, 222
+    im4 = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(im4).rounded_rectangle(
+        (cx - 25, cy - 11, cx + 24, cy + 10),
+        radius=6,
+        fill=(37, 99, 235),
+        outline=(20, 60, 170),
+        width=4,
+    )
+    lv4 = im4.copy()
+    ImageDraw.Draw(lv4).text(
+        (cx, cy),
+        "Delete",
+        fill=(64, 126, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    g4 = verify_landing_zone(
+        _png(lv4.resize((500, 400), resample=Image.Resampling.LANCZOS)),
+        (244, 278),
+        reference_crop_png=_crop(_png(im4), (cx - 32, cy - 18, 64, 36)),
+    )
+    assert not g4.corroborated and g4.patch_similarity == 0.0
+
+    hi = Image.new("RGB", (800, 640), (245, 245, 245))
+    ImageDraw.Draw(hi).rounded_rectangle(
+        ((cx - 25) * 2, (cy - 11) * 2, (cx + 24) * 2 + 1, (cy + 10) * 2 + 1),
+        radius=12,
+        fill=(37, 99, 235),
+    )
+    ref_aa = hi.resize((400, 320), resample=Image.Resampling.LANCZOS)
+    lv_aa = ref_aa.copy()
+    ImageDraw.Draw(lv_aa).text(
+        (cx, cy),
+        "Delete",
+        fill=(64, 126, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    g50 = verify_landing_zone(
+        _png(lv_aa.resize((500, 400), resample=Image.Resampling.LANCZOS)),
+        (244, 278),
+        reference_crop_png=_crop(_png(ref_aa), (cx - 25, cy - 18, 50, 36)),
+    )
+    assert not g50.corroborated and g50.patch_similarity == 0.0
+
+
+def test_extended_toolbar_and_lowered_inset_dividers_still_refuse_delete(tmp_path):
+    """Toolbar extended to y=218 at (210,218) and 14px divider at y=204..216 both refuse."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((181, 202, 288, 218), fill=(37, 99, 235))
+    d.line((209, 203, 209, 216), fill=(255, 255, 255), width=1)
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(13),
+        anchor="mm",
+    )
+    d.text(
+        (248, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(13),
+        anchor="mm",
+    )
+    p = _png(img)
+    err, res, b = _act(
+        tmp_path, (210, 218), checked=p, label="Edit", crop=_crop(p, (181, 202, 28, 17))
+    )
+    assert b.events == []
+    _refused(err, res, "label_mismatch")
+
+    im14 = Image.new("RGB", (400, 320), (245, 245, 245))
+    d14 = ImageDraw.Draw(im14)
+    d14.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
+    d14.line((208, 204, 208, 216), fill=(255, 255, 255), width=1)
+    d14.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    d14.text(
+        (248, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    p14 = _png(im14)
+    err14, res14, b14 = _act(
+        tmp_path,
+        (209, 210),
+        checked=p14,
+        label="Edit",
+        crop=_crop(p14, (181, 202, 28, 16)),
+    )
+    assert b14.events == []
+    _refused(err14, res14, "label_mismatch")
+
+
+@pytest.mark.parametrize(
+    ("label", "dx", "b1", "b2"),
+    [
+        ("8 Delete", 73, (61, 52, 9, 13), (76, 52, 52, 13)),
+        ("Delete 5", 116, (62, 52, 52, 13), (119, 52, 9, 13)),
+    ],
+)
+def test_tight_18px_single_digit_controls_split_across_inset_divider(label, dx, b1, b2):
+    """Inset white divider y=51..65 inside toolbar y=50..66 splits 8|Delete and Delete|5."""
+    img = Image.new("RGB", (320, 120), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((40, 50, 260, 66), fill=(37, 99, 235))
+    d.line((dx, 51, dx, 65), fill=(255, 255, 255), width=1)
+    d.text(
+        (60, 58),
+        label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="lm",
+    )
+    arr = np.array(img)[:, :, ::-1]
+    assert _same_label(b1, b2, arr) is False
+
+
+@pytest.mark.parametrize(
+    ("label", "zoom", "pt"),
+    [("Edit", 1.5, (296, 331)), ("OK", 1.5, (297, 335)), ("Save", 2.0, (388, 444))],
+)
+def test_zoomed_thick_glyph_interiors_still_click(tmp_path, label, zoom, pt):
+    """Positive controls: zoomed thick glyph interiors (150%/200%) still click."""
+    p = _form(zoom, label=label)
+    err, _res, b = _act(
+        tmp_path, pt, checked=p, label=label, crop=_crop(_form(label=label), OPEN)
+    )
+    assert err is None and b.events == [("click", *pt)]
+
+
+def test_delete_8_tight_label_interior_and_zoomed_crops_corroborate():
+    """Positive controls: Delete 8 at (86,58) and zoomed No/Pay/Save/Next crops corroborate."""
+    im = Image.new("RGB", (320, 120), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((40, 40, 260, 76), fill=(37, 99, 235))
+    d.text(
+        (60, 58),
+        "Delete 8",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="lm",
+    )
+    assert (
+        _point_in_same_control((62, 52, 51, 13), (86, 58), np.array(im)[:, :, ::-1])
+        is True
+    )
+
+    for label, zoom in (("No", 1.25), ("Pay", 1.1), ("Save", 0.9), ("Next", 1.25)):
+        got = verify_landing_zone(
+            _form(zoom, label=label),
+            _centre(OPEN, zoom),
+            reference_crop_png=_crop(_form(label=label), OPEN),
+        )
+        assert got.corroborated, (label, zoom, got)
+
+
+def test_75_percent_plus_delete_112x46_and_aa_rounded_delete_refuse(tmp_path):
+    """75% +/Delete 112x46 crop and 2x antialiased rounded Delete (209,208) both refuse."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.text((70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28))
+    d.rectangle((164, 194, 199, 225), fill=(37, 99, 235))
+    d.text(
+        (182, 210),
+        "+",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    d.rectangle((200, 194, 290, 225), fill=(220, 38, 38))
+    d.text(
+        (245, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    p = _png(img)
+    lv75 = _png(img.resize((300, 240), resample=Image.Resampling.LANCZOS))
+    got = verify_landing_zone(
+        lv75, (150, 158), reference_crop_png=_crop(p, (143, 187, 112, 46))
+    )
+    assert not got.corroborated
+
+    hi = Image.new("RGB", (800, 640), (245, 245, 245))
+    dh = ImageDraw.Draw(hi)
+    dh.rectangle((362, 404, 577, 435), fill=(37, 99, 235))
+    dh.text(
+        (390, 420),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(28),
+        anchor="mm",
+    )
+    dh.rounded_rectangle((418, 408, 577, 431), radius=10, fill=(220, 38, 38))
+    dh.text(
+        (496, 420),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(26),
+        anchor="mm",
+    )
+    p_aa = _png(hi.resize((400, 320), resample=Image.Resampling.LANCZOS))
+    err, res, b = _act(
+        tmp_path,
+        (209, 208),
+        checked=p_aa,
+        label="Edit",
+        crop=_crop(p_aa, (181, 202, 28, 16)),
+    )
+    assert b.events == []
+    _refused(err, res, "label_mismatch")

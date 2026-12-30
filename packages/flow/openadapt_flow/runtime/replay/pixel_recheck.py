@@ -92,6 +92,88 @@ def _identity_crop(png: bytes, region: Region) -> Optional[bytes]:
     return _crop(png, region)
 
 
+def _control_vertical_span(
+    pixels: np.ndarray,
+    bx: int,
+    by: int,
+    bw: int,
+    bh: int,
+    box_main: np.ndarray,
+    roi_x0: int,
+    roi_y0: int,
+) -> tuple[int, int]:
+    """Actual vertical extent ``[surf_y0, surf_y1)`` of the control surface holding ``box_main``."""
+    ph, pw = int(pixels.shape[0]), int(pixels.shape[1])
+    pad_y = max(24, 2 * bh)
+    sy0 = max(0, by - pad_y)
+    sy1 = min(ph, by + bh + pad_y)
+    sx0 = max(0, bx)
+    sx1 = min(pw, bx + bw)
+    if sy1 - sy0 < 2 or sx1 - sx0 < 2:
+        return by, by + bh
+    strip = pixels[sy0:sy1, sx0:sx1]
+    seed = np.zeros(strip.shape[:2], dtype=bool)
+    by_off = roi_y0 - sy0
+    bx_off = roi_x0 - sx0
+    mh, mw = int(box_main.shape[0]), int(box_main.shape[1])
+    y_a, y_b = max(0, by_off), min(sy1 - sy0, by_off + mh)
+    x_a, x_b = max(0, bx_off), min(sx1 - sx0, bx_off + mw)
+    if y_b <= y_a or x_b <= x_a:
+        return by, by + bh
+    seed[y_a:y_b, x_a:x_b] = box_main[
+        y_a - by_off : y_b - by_off, x_a - bx_off : x_b - bx_off
+    ]
+    if not seed.any():
+        return by, by + bh
+    reached = surface_reachable(strip, seed, max_step=_RULE_STEP)
+    ys, _ = np.nonzero(reached)
+    if ys.size == 0:
+        return by, by + bh
+    return sy0 + int(ys.min()), sy0 + int(ys.max()) + 1
+
+
+def _has_vertical_divider(
+    pixels: np.ndarray,
+    x0: int,
+    x1: int,
+    surf_y0: int,
+    surf_y1: int,
+    bg_color: np.ndarray,
+) -> bool:
+    """True when any column in ``[x0, x1)`` holds a uniform vertical divider across ``[surf_y0, surf_y1)``.
+
+    A real vertical divider (1px, 2px, or wider; flush or inset by 1-2px) spans
+    a contiguous run of at least 78% of the control's actual vertical surface
+    height in a single uniform color distinct from ``bg_color``. Normal glyph
+    stems occupy <=69% of the control's surface height (<=48% on standard
+    buttons), so they never trip this check.
+    """
+    surf_h = surf_y1 - surf_y0
+    if x1 <= x0 or surf_h < 10 or pixels.ndim != 3:
+        return False
+    min_run = max(10, int(np.ceil(0.78 * surf_h)))
+    band = pixels[surf_y0:surf_y1, x0:x1].astype(np.float32)
+    diff = np.abs(band - bg_color).max(axis=2) >= _RULE_STEP
+    for col in range(x1 - x0):
+        col_diff = diff[:, col]
+        if int(col_diff.sum()) < min_run:
+            continue
+        run = best = best_end = 0
+        for row_i, is_diff in enumerate(col_diff):
+            if is_diff:
+                run += 1
+                if run > best:
+                    best = run
+                    best_end = row_i + 1
+            else:
+                run = 0
+        if best >= min_run:
+            run_pixels = band[best_end - best : best_end, col, :]
+            if float(run_pixels.std(axis=0).max()) < _RULE_STEP:
+                return True
+    return False
+
+
 def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
     """Whether two text boxes are pieces of one control's label.
 
@@ -166,6 +248,47 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
             max_step=_RULE_STEP,
             prefer_perimeter=True,
         )
+        # Check for a vertical divider (flush or inset) in the horizontal gap
+        # strictly between left_box and right_box BEFORE reachability so a 1-2px
+        # toolbar margin above/below an inset divider cannot merge two controls
+        # (e.g. '8' | 'Delete' or 'Delete' | '5').
+        gap_x0 = left_box[0] + left_box[2]
+        gap_x1 = right_box[0]
+        if gap_x1 > gap_x0:
+            # Prefer the wider box's surface when measuring toolbar height so
+            # tight single-glyph boxes don't distort the vertical span.
+            if right_box[2] >= left_box[2]:
+                ref_box, ref_main, ref_x0, ref_y0 = (
+                    right_box,
+                    right_main,
+                    rx0 + rx_a,
+                    ry0 + ry_a,
+                )
+                ref_bg = np.median(
+                    roi[ry_a:ry_b, rx_a:rx_b][right_main].astype(np.float32), axis=0
+                )
+            else:
+                ref_box, ref_main, ref_x0, ref_y0 = (
+                    left_box,
+                    left_main,
+                    rx0 + lx0,
+                    ry0 + ly0,
+                )
+                ref_bg = np.median(
+                    roi[ly0:ly1, lx0:lx1][left_main].astype(np.float32), axis=0
+                )
+            s_y0, s_y1 = _control_vertical_span(
+                pixels,
+                ref_box[0],
+                ref_box[1],
+                ref_box[2],
+                ref_box[3],
+                ref_main,
+                ref_x0,
+                ref_y0,
+            )
+            if _has_vertical_divider(pixels, gap_x0, gap_x1, s_y0, s_y1, ref_bg):
+                return False
         seed = np.zeros(roi.shape[:2], dtype=bool)
         seed[ly0:ly1, lx0:lx1] = left_main
         reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
@@ -353,65 +476,88 @@ def _point_in_same_control(
                     max_step=_RULE_STEP,
                     prefer_perimeter=True,
                 )
+                bg_color = np.median(
+                    roi[bl_y0:bl_y1, bl_x0:bl_x1][box_main].astype(np.float32),
+                    axis=0,
+                )
+                # Check for a vertical divider (1px, 2px, or wider; flush or
+                # inset by 1-2px) between cx and px across the control's actual
+                # vertical surface span. Normal glyph stems occupy <=69% of the
+                # surface height and never trip this check, whereas real inset
+                # dividers span >=78% even when toolbar height grows by 1-2px.
+                if px != cx:
+                    s_y0, s_y1 = _control_vertical_span(
+                        pixels,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        box_main,
+                        rx0 + bl_x0,
+                        ry0 + bl_y0,
+                    )
+                    div_x0 = min(cx, px) + 1
+                    div_x1 = max(cx, px)
+                    if _has_vertical_divider(
+                        pixels, div_x0, div_x1, s_y0, s_y1, bg_color
+                    ):
+                        return False
                 seed = np.zeros(roi.shape[:2], dtype=bool)
                 seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_main
                 reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
                 pt_x, pt_y = px - rx0, py - ry0
-                # When `py` sits on the extreme top or bottom row of `ry0_orig..ry1_orig`,
-                # that 1px edge row was kept in `roi` to include `py` and could sneak
-                # around an inset divider of ANY width (1px, 2px, ...). Also verify that
-                # `box_main` can reach column `pt_x` inside the strictly 1px-inset
-                # interior (excluding BOTH top and bottom bypass rows).
-                if (
-                    reached[pt_y, pt_x]
-                    and px != cx
-                    and ry1_orig - ry0_orig >= 8
-                    and (py == ry0_orig or py == ry1_orig - 1)
-                ):
-                    in_y0, in_y1 = ry0_orig + 1, ry1_orig - 1
-                    inner_roi = pixels[in_y0:in_y1, rx0:rx1]
-                    inner_grad = _local_gradient(inner_roi)
-                    inner_flat = inner_grad < _RULE_STEP
-                    ib_y0 = max(0, by - in_y0)
-                    ib_y1 = min(in_y1 - in_y0, by + bh - in_y0)
-                    ib_flat = inner_flat[ib_y0:ib_y1, bl_x0:bl_x1]
-                    if ib_flat.any():
-                        ib_main = largest_surface_component(
-                            inner_roi[ib_y0:ib_y1, bl_x0:bl_x1],
-                            ib_flat,
-                            max_step=_RULE_STEP,
-                            prefer_perimeter=True,
-                        )
-                        i_seed = np.zeros(inner_roi.shape[:2], dtype=bool)
-                        i_seed[ib_y0:ib_y1, bl_x0:bl_x1] = ib_main
-                        i_reached = surface_reachable(
-                            inner_roi, i_seed, max_step=_RULE_STEP
-                        )
-                        if not bool(i_reached[:, pt_x].any()):
-                            return False
                 if not reached[pt_y, pt_x]:
                     if not inside_box:
                         return False
-                    # Allow a click inside box on a glyph stroke OR an enclosed
-                    # letter counter (e.g. inside 'O' of OK/No/Close) when
-                    # `reached` encloses the point on opposite sides. For flat
-                    # unreachable pixels, require the color to match `box_main`
-                    # so a differently colored adjacent button (e.g. red rounded
-                    # Delete inside a blue toolbar) cannot pass via vertical
-                    # enclosure.
-                    bg_color = np.median(
-                        roi[bl_y0:bl_y1, bl_x0:bl_x1][box_main].astype(np.float32),
-                        axis=0,
-                    )
                     pt_color = roi[pt_y, pt_x].astype(np.float32)
                     color_diff = float(np.abs(pt_color - bg_color).max())
+                    # When clicking a pixel whose color differs from `box_main`
+                    # (either a thick zoomed glyph stroke at 150%/200% OR an
+                    # adjacent differently-colored control like red rounded
+                    # Delete), distinguish them topologically: a glyph stroke
+                    # stays contained inside `box`, whereas an adjacent control
+                    # extends past `box`'s left/right edges into neighboring UI.
                     if color_diff >= _RULE_STEP:
-                        if grad[pt_y, pt_x] < _RULE_STEP:
-                            return False
-                        pt_seed = np.zeros(roi.shape[:2], dtype=bool)
-                        pt_seed[pt_y, pt_x] = True
-                        pt_comp = surface_reachable(roi, pt_seed, max_step=_RULE_STEP)
-                        if int((pt_comp & flat).sum()) >= 8:
+                        ex0 = max(0, bx - 6)
+                        ex1 = min(pw, bx + bw + 6)
+                        ext_roi = pixels[ry0:ry1, ex0:ex1]
+                        ext_grad = _local_gradient(ext_roi)
+                        ext_flat = ext_grad < _RULE_STEP
+                        ext_seed = np.zeros(ext_roi.shape[:2], dtype=bool)
+                        ep_x = px - ex0
+                        ext_seed[pt_y, ep_x] = True
+                        # On an antialiased control boundary (high gradient),
+                        # also seed any immediate 4-neighbor that is a flat
+                        # non-background surface pixel so antialiased red
+                        # fringes connect into the adjacent Delete button.
+                        if grad[pt_y, pt_x] >= _RULE_STEP:
+                            for dy_n, dx_n in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                                ny, nx = pt_y + dy_n, ep_x + dx_n
+                                if (
+                                    0 <= ny < ext_roi.shape[0]
+                                    and 0 <= nx < ext_roi.shape[1]
+                                    and ext_flat[ny, nx]
+                                    and float(
+                                        np.abs(
+                                            ext_roi[ny, nx].astype(np.float32)
+                                            - bg_color
+                                        ).max()
+                                    )
+                                    >= _RULE_STEP
+                                ):
+                                    ext_seed[ny, nx] = True
+                        ext_comp = surface_reachable(
+                            ext_roi, ext_seed, max_step=_RULE_STEP
+                        )
+                        left_escape = bx - ex0 - 1
+                        right_escape = bx + bw - ex0 + 1
+                        escapes_left = left_escape > 0 and bool(
+                            ext_comp[:, :left_escape].any()
+                        )
+                        escapes_right = right_escape < ext_roi.shape[1] and bool(
+                            ext_comp[:, right_escape:].any()
+                        )
+                        if escapes_left or escapes_right:
                             return False
                     enclosed_h = bool(
                         reached[pt_y, :pt_x].any() and reached[pt_y, pt_x + 1 :].any()
@@ -420,13 +566,11 @@ def _point_in_same_control(
                         reached[:pt_y, pt_x].any() and reached[pt_y + 1 :, pt_x].any()
                     )
                     if not (enclosed_h or enclosed_v):
-                        # Only fall back to a 2px-padded ROI for genuine
-                        # foreground glyph strokes (both high-gradient AND
-                        # distinct from `box_main`'s background color), never
-                        # for background pixels on the far side of a divider
-                        # or flat pixels on an adjacent control.
-                        if grad[pt_y, pt_x] < _RULE_STEP or color_diff < _RULE_STEP:
-                            return False
+                        # Re-check with a 2px-padded ROI for tight boxes where a
+                        # full-height glyph (e.g. 'l' in 'Delete 8', 't' in
+                        # 'Edit', or '1') severed the clipped interior ROI.
+                        # Separators were already rejected by `_has_vertical_divider`
+                        # and escaping adjacent controls by `ext_comp` above.
                         px0 = max(0, bx - 2)
                         px1 = min(pw, bx + bw + 2)
                         py0 = max(0, by - 2)
@@ -439,6 +583,8 @@ def _point_in_same_control(
                         ] = box_main
                         preached = surface_reachable(proi, pseed, max_step=_RULE_STEP)
                         p_x, p_y = px - px0, py - py0
+                        if preached[p_y, p_x]:
+                            return True
                         enclosed_h = bool(
                             preached[p_y, :p_x].any() and preached[p_y, p_x + 1 :].any()
                         )
