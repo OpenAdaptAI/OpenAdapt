@@ -15,6 +15,14 @@
 
 <!-- version list -->
 
+## v4.4.0 (2026-12-30)
+
+### Outside-VDI presets, human takeover, call-pause, and RDP replay accuracy
+
+- Added host-side remote desktop window presets and window discovery (`remote_window_presets`) for Microsoft Windows App, `msrdc.exe`, `mstsc.exe`, and Citrix Workspace.
+- Added Windows low-level human takeover hooks (`human_yield`, including explicit `ctypes.wintypes` import) and enterprise call-pause controllers (`call_presence`) for host audio/camera, Microsoft Teams Graph, and Zoom presence.
+- Added `--stop-before-effect` dry-run support, auto-select header pruning, and anchor-relative postcondition verification for compressed RDP/AVC streams.
+
 ## v4.3.0 (2026-12-15)
 
 ### Zero-file wrap, YAML tasks, MCP auto-wiring, and hash-locked pin
