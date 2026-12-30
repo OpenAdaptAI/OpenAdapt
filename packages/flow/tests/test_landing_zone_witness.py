@@ -1372,3 +1372,93 @@ def test_the_witness_is_a_registered_verdict_site():
     assert verify_landing_zone.__verdict_site__ == landing_zone.SPEC.id
     assert SITES[landing_zone.SPEC.id] == landing_zone.SPEC.classes
     assert run_site(landing_zone.SPEC) == []
+
+
+def test_empty_small_button_reference_refuses_live_delete_button(tmp_path):
+    """Empty 60x24 button with outer border must never authorize live 'Delete'."""
+    x, y, w, h = 165, 210, 60, 24
+    cx, cy = x + w // 2, y + h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).rectangle(
+        (x + 3, y + 3, x + w - 4, y + h - 4), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ImageDraw.Draw(live_img).text(
+        (cx, cy),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty.png",
+            region=(x, y, w, h),
+            click_point=(cx, cy),
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    [evidence] = result.landing_zone_witness
+    assert evidence["patch_similarity"] == 0.0
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_stacked_edit_delete_buttons_refuse_click_across_seam(tmp_path):
+    """Clicking inside adjacent 'Delete' (y=219) must not be seeded by 'Edit' across the seam."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    # Two adjacent 28px-tall buttons: Edit [190..217] and Delete [218..245].
+    font = ImageFont.load_default(16)
+    draw.rectangle((140, 190, 250, 217), fill=(37, 99, 235))
+    draw.text((195, 204), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.rectangle((140, 218, 250, 245), fill=(220, 38, 38))
+    draw.text((195, 232), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (140, 190, 110, 28))
+
+    # Proposed click at (195, 219) lies inside Delete, 1px across the seam.
+    error, result, backend = _act(
+        tmp_path, (195, 219), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    [evidence] = result.landing_zone_witness
+    assert evidence["observed_text"] == "Delete"
+    _refused(error, result, "label_mismatch")
+
+    # Proposed click inside Edit at (195, 204) still clicks cleanly.
+    ok_err, _ok_res, ok_backend = _act(
+        tmp_path, (195, 204), checked=png, label="Edit", crop=edit_crop
+    )
+    assert ok_err is None and ok_backend.events == [("click", 195, 204)]
+
+
+@pytest.mark.parametrize(
+    ("size", "off_centre"),
+    [
+        ((60, 32), (20, -10)),
+        ((60, 32), (24, -10)),
+        ((96, 96), (37, 0)),
+    ],
+)
+def test_intact_off_centre_table_crops_still_match(size, off_centre):
+    """Intact off-centre crops must corroborate while erased crops refuse."""
+    x, y = _row_point(5)
+    dx, dy = off_centre
+    x += dx
+    y += dy
+    w, h = size
+    crop = _crop(_table(), (x - w // 2, y - h // 2, w, h))
+    intact = verify_landing_zone(_table(), (x, y), reference_crop_png=crop)
+    assert intact.corroborated and intact.patch_similarity > 0.95
+    erased = verify_landing_zone(_table_without(5), (x, y), reference_crop_png=crop)
+    assert not erased.corroborated and erased.patch_similarity < 0.2

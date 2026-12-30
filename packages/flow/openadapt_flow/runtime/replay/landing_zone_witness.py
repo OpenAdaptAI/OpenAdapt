@@ -294,12 +294,6 @@ def _core_radius(reference: np.ndarray) -> Optional[int]:
     detail = _detail(reference)
     h, w = int(detail.shape[0]), int(detail.shape[1])
     cy, cx = h // 2, w // 2
-    # Reject an empty button outline whose interior (central half) has zero detail
-    # on larger crops (e.g. an empty button with its outer border 9px inside).
-    if min(h, w) > 28:
-        inner = detail[h // 4 : h - h // 4, w // 4 : w - w // 4]
-        if float(inner.std()) < _DETAIL_STD / 2:
-            return None
     for radius in _CORE_RADII:
         core = detail[
             max(0, cy - radius) : cy + radius, max(0, cx - radius) : cx + radius
@@ -412,18 +406,34 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Also track blank interior tiles of the reference so an empty button
-        # reference cannot match a live button with new text (e.g. "Delete").
+        # Also track blank interior regions of the reference (central half,
+        # border-inset interior, and grid tiles) so an empty button reference
+        # whose outer corners sit in border tiles cannot match a live button
+        # with new text (e.g. "Delete"), while intact off-center crops still
+        # match cleanly because both reference and live stay blank there.
         blank_tiles: list[tuple[int, int, int, int]] = []
+        seen_blank: set[tuple[int, int, int, int]] = set()
+
+        def _maybe_add_blank(bx: int, by: int, bw: int, bh: int) -> None:
+            key = (bx, by, bw, bh)
+            if bw < 4 or bh < 4 or key in seen_blank:
+                return
+            if float(want[by : by + bh, bx : bx + bw].std()) < _DETAIL_STD / 2:
+                seen_blank.add(key)
+                blank_tiles.append(key)
+
+        _maybe_add_blank(vw // 4, vh // 4, vw - 2 * (vw // 4), vh - 2 * (vh // 4))
+        ix = min(6, max(4, vw // 8))
+        iy = min(6, max(4, vh // 6))
+        if vw - 2 * ix >= 4 and vh - 2 * iy >= 4:
+            _maybe_add_blank(ix, iy, vw - 2 * ix, vh - 2 * iy)
         cols = max(2, vw // 24) if vw >= 24 else 1
         rows = max(2, vh // 16) if vh >= 16 else 1
         for r in range(rows):
             ry0, ry1 = (r * vh) // rows, ((r + 1) * vh) // rows
             for c in range(cols):
                 rx0, rx1 = (c * vw) // cols, ((c + 1) * vw) // cols
-                if rx1 - rx0 >= 4 and ry1 - ry0 >= 4:
-                    if float(want[ry0:ry1, rx0:rx1].std()) < _DETAIL_STD / 2:
-                        blank_tiles.append((rx0, ry0, rx1 - rx0, ry1 - ry0))
+                _maybe_add_blank(rx0, ry0, rx1 - rx0, ry1 - ry0)
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:

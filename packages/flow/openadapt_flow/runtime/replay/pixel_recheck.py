@@ -128,6 +128,81 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
     return not bool((full_cross & margin_cross).any())
 
 
+def _point_in_same_control(
+    box: Region, point: tuple[int, int], pixels: np.ndarray
+) -> bool:
+    """Whether ``point`` sits on the same control as OCR ``box``.
+
+    Returns False when a sharp border, rule, or background-color boundary
+    separates ``point`` from ``box`` vertically or horizontally, so a click
+    just inside an adjacent control (e.g. ``Delete``) cannot be seeded by a
+    closer OCR box across the seam (e.g. ``Edit``).
+    """
+    bx, by, bw, bh = box
+    px, py = point
+    if bx <= px <= bx + bw and by <= py <= by + bh:
+        return True
+    ph, pw = int(pixels.shape[0]), int(pixels.shape[1])
+    pad = min(4, max(2, bh // 4))
+    if py < by or py > by + bh:
+        y0 = max(0, min(by + bh // 2, py))
+        y1 = min(ph, max(by + bh // 2, py) + 1)
+        if y1 - y0 >= 2:
+            left = max(0, min(bx, px))
+            right = min(pw, max(bx + bw, px + 1))
+            l_lo = max(0, left - pad)
+            r_hi = min(pw, right + pad)
+            band = pixels[y0:y1, l_lo:r_hi].astype(np.float32)
+            step = np.abs(np.diff(band, axis=0))
+            if step.ndim == 3:
+                step = step.max(axis=2)
+            l_off = left - l_lo
+            r_off = right - l_lo
+            core = step[:, l_off:r_off]
+            if core.size > 0:
+                full_cross = (core >= _RULE_STEP).mean(axis=1) >= 0.90
+                l_mar = step[:, :l_off]
+                r_mar = step[:, r_off:]
+                has_margin = np.zeros(step.shape[0], dtype=bool)
+                if l_mar.size > 0:
+                    has_margin |= (l_mar >= _RULE_STEP).mean(axis=1) >= 0.85
+                if r_mar.size > 0:
+                    has_margin |= (r_mar >= _RULE_STEP).mean(axis=1) >= 0.85
+                if l_mar.size == 0 and r_mar.size == 0:
+                    has_margin[:] = True
+                if bool((full_cross & has_margin).any()):
+                    return False
+    if px < bx or px > bx + bw:
+        x0 = max(0, min(bx + bw // 2, px))
+        x1 = min(pw, max(bx + bw // 2, px) + 1)
+        if x1 - x0 >= 2:
+            top = max(0, min(by, py))
+            bot = min(ph, max(by + bh, py + 1))
+            t_lo = max(0, top - pad)
+            b_hi = min(ph, bot + pad)
+            band = pixels[t_lo:b_hi, x0:x1].astype(np.float32)
+            step = np.abs(np.diff(band, axis=1))
+            if step.ndim == 3:
+                step = step.max(axis=2)
+            t_off = top - t_lo
+            b_off = bot - t_lo
+            core = step[t_off:b_off, :]
+            if core.size > 0:
+                full_cross = (core >= _RULE_STEP).mean(axis=0) >= 0.90
+                t_mar = step[:t_off, :]
+                b_mar = step[b_off:, :]
+                has_margin = np.zeros(step.shape[1], dtype=bool)
+                if t_mar.size > 0:
+                    has_margin |= (t_mar >= _RULE_STEP).mean(axis=0) >= 0.85
+                if b_mar.size > 0:
+                    has_margin |= (b_mar >= _RULE_STEP).mean(axis=0) >= 0.85
+                if t_mar.size == 0 and b_mar.size == 0:
+                    has_margin[:] = True
+                if bool((full_cross & has_margin).any()):
+                    return False
+    return True
+
+
 def _click_centred(template_png: Optional[bytes], anchor: Anchor) -> Optional[bytes]:
     """The recorded crop trimmed so the recorded click is at its centre.
 
@@ -227,8 +302,13 @@ class PointerChecks(_Base):
         others: list[tuple[Region, str]] = []
         for found in self.vision.ocr(encoded):
             x, y, w, h = (int(v) for v in found.region)
-            at_point = x - h <= px <= x + w + h and y - h / 2 <= py <= y + h * 1.5
-            (candidates if at_point else others).append(((x, y, w, h), str(found.text)))
+            box = (x, y, w, h)
+            at_point = (
+                x - h <= px <= x + w + h
+                and y - h / 2 <= py <= y + h * 1.5
+                and _point_in_same_control(box, (px, py), pixels)
+            )
+            (candidates if at_point else others).append((box, str(found.text)))
         if not candidates:
             return ""
 
