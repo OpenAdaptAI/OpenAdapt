@@ -34,6 +34,9 @@ from openadapt_desktop.runtime_capabilities import GUARDED_SETTINGS, RuntimeCapa
 from openadapt_desktop.stop_queue import card_for_resume
 from openadapt_desktop.targets import ExecutionTarget
 
+# Work items are sealed with a keychain key; a headless Linux box has none.
+pytestmark = pytest.mark.usefixtures("no_real_keychain")
+
 SOURCE_LANE = os.environ.get("OPENADAPT_DESKTOP_FLOW_CONTRACT") == "source"
 CONTROLS = {
     "human_yield": ("human_yield", "--human-yield", "openadapt_flow.runtime.human_yield"),

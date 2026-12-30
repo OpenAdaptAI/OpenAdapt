@@ -44,7 +44,7 @@ from openadapt_desktop.vertical_packs import (
 )
 from openadapt_desktop.voice_intent_service import NotApprovedYet, VoiceIntentService, _Approved
 
-from .test_engine.conftest import FakeKeyring
+pytestmark = pytest.mark.usefixtures("no_real_keychain")
 
 PACK_IDS = ["it_support", "healthcare_intake", "finance_ap_claims"]
 
@@ -85,21 +85,6 @@ def no_real_model(monkeypatch: pytest.MonkeyPatch) -> None:
         raise ConnectionRefusedError
 
     monkeypatch.setattr(triage_service, "_default_chat_transport", refused)
-
-
-@pytest.fixture(autouse=True)
-def no_real_keychain(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keys and tokens stay in memory, never in this computer's keychain."""
-
-    import keyring
-
-    fake = FakeKeyring()
-    monkeypatch.setattr("openadapt_desktop.auth.store._keyring", lambda: fake)
-    # A path that still reaches the real one fails the test.
-    for name in ("get_password", "set_password", "delete_password"):
-        monkeypatch.setattr(
-            keyring, name, lambda *_a, **_k: pytest.fail("a test reached the real keychain")
-        )
 
 
 @pytest.fixture

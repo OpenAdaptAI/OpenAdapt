@@ -85,6 +85,27 @@ def no_real_secure_enclave(monkeypatch):
     monkeypatch.setattr(approver_keychain, "_DEFAULT", [])
 
 
+@pytest.fixture
+def no_real_keychain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keys and tokens stay in memory, never in this computer's keychain.
+
+    Test files here ask for it by name: the real-hardware approver key test
+    needs the real one. ``tests/test_engine`` has its own, for every test.
+    """
+
+    import keyring
+
+    from .test_engine.conftest import FakeKeyring
+
+    fake = FakeKeyring()
+    monkeypatch.setattr("openadapt_desktop.auth.store._keyring", lambda: fake)
+    # A path that still reaches the real one fails the test.
+    for name in ("get_password", "set_password", "delete_password"):
+        monkeypatch.setattr(
+            keyring, name, lambda *_a, **_k: pytest.fail("a test reached the real keychain")
+        )
+
+
 @pytest.fixture(autouse=True)
 def restore_umask():
     """The engine entry points set a private umask; keep it from leaking between tests."""
