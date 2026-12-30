@@ -92,12 +92,16 @@ class SpendLedger:
         self.daily_cap_usd = (
             daily_cap_usd
             if daily_cap_usd is not None
-            else float(os.environ.get("OPENADAPT_EXA_DAILY_CAP_USD", DEFAULT_DAILY_CAP_USD))
+            else float(
+                os.environ.get("OPENADAPT_EXA_DAILY_CAP_USD", DEFAULT_DAILY_CAP_USD)
+            )
         )
         self.total_cap_usd = (
             total_cap_usd
             if total_cap_usd is not None
-            else float(os.environ.get("OPENADAPT_EXA_TOTAL_CAP_USD", DEFAULT_TOTAL_CAP_USD))
+            else float(
+                os.environ.get("OPENADAPT_EXA_TOTAL_CAP_USD", DEFAULT_TOTAL_CAP_USD)
+            )
         )
 
     def read_entries(self) -> list[dict[str, Any]]:
@@ -170,7 +174,9 @@ class SpendLedger:
         return entry
 
 
-TransportFn = Callable[[str, dict[str, Any], dict[str, str]], tuple[int, dict[str, Any]]]
+TransportFn = Callable[
+    [str, dict[str, Any], dict[str, str]], tuple[int, dict[str, Any]]
+]
 
 
 def _urllib_transport(
@@ -203,14 +209,18 @@ class ExaClient:
         transport: TransportFn | None = None,
         tool_name: str = "openadapt-drift",
     ) -> None:
-        self.api_key = api_key if api_key is not None else os.environ.get("EXA_API_KEY", "")
+        self.api_key = (
+            api_key if api_key is not None else os.environ.get("EXA_API_KEY", "")
+        )
         self.ledger = ledger or SpendLedger()
         self.cache_dir = cache_dir or default_cache_dir()
         self._transport = transport or _urllib_transport
         self.tool_name = tool_name
 
     def _cache_path(self, endpoint: str, payload: dict[str, Any]) -> Path:
-        canonical = json.dumps({"endpoint": endpoint, "payload": payload}, sort_keys=True)
+        canonical = json.dumps(
+            {"endpoint": endpoint, "payload": payload}, sort_keys=True
+        )
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
         return self.cache_dir / f"{digest}.json"
 
@@ -265,7 +275,9 @@ class ExaClient:
 
         actual_cost = est_cost
         cost_dollars = body.get("costDollars")
-        if isinstance(cost_dollars, dict) and isinstance(cost_dollars.get("total"), (int, float)):
+        if isinstance(cost_dollars, dict) and isinstance(
+            cost_dollars.get("total"), (int, float)
+        ):
             actual_cost = float(cost_dollars["total"])
 
         if status == 200:
@@ -307,7 +319,9 @@ class ExaClient:
     ) -> ExaSearchResponse:
         """Run Exa /search with optional Snapshot cutoff and graceful fallback."""
         if search_type not in {"auto", "deep"}:
-            raise ValueError(f"Unsupported search_type {search_type!r}; use 'auto' or 'deep'.")
+            raise ValueError(
+                f"Unsupported search_type {search_type!r}; use 'auto' or 'deep'."
+            )
 
         contents_cfg: dict[str, Any] = {
             "text": {"maxCharacters": 4000},
@@ -388,12 +402,20 @@ class ExaClient:
             payload["snapshotAsOf"] = snapshot_as_of
 
         status, body, cost, cached = self._post(
-            "/contents", payload, cost_key="/contents", case_id=case_id, use_cache=use_cache
+            "/contents",
+            payload,
+            cost_key="/contents",
+            case_id=case_id,
+            use_cache=use_cache,
         )
         if snapshot_as_of and status in {400, 402, 403, 422}:
             payload.pop("snapshotAsOf", None)
             status, body, cost, cached = self._post(
-                "/contents", payload, cost_key="/contents", case_id=case_id, use_cache=use_cache
+                "/contents",
+                payload,
+                cost_key="/contents",
+                case_id=case_id,
+                use_cache=use_cache,
             )
         if status == 401:
             raise ExaAuthError("Exa API rejected EXA_API_KEY (HTTP 401).")

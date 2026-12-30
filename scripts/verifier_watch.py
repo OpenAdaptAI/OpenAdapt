@@ -20,7 +20,12 @@ from urllib.parse import urlparse
 from openadapt.drift.exa_client import ExaClient
 from openadapt.drift.sanitizer import sanitize_untrusted_excerpt
 
-PRIMARY_PAPER_DOMAINS = ("arxiv.org", "openreview.net", "aclanthology.org", "proceedings.neurips.cc")
+PRIMARY_PAPER_DOMAINS = (
+    "arxiv.org",
+    "openreview.net",
+    "aclanthology.org",
+    "proceedings.neurips.cc",
+)
 
 SEED_PAPERS: list[dict[str, str]] = [
     {
@@ -116,8 +121,12 @@ def run_verifier_watch(
                 discovered.append(
                     {
                         "url": url,
-                        "title": sanitize_untrusted_excerpt(str(item.get("title") or url), max_chars=160),
-                        "excerpt": sanitize_untrusted_excerpt(str(item.get("text") or ""), max_chars=280),
+                        "title": sanitize_untrusted_excerpt(
+                            str(item.get("title") or url), max_chars=160
+                        ),
+                        "excerpt": sanitize_untrusted_excerpt(
+                            str(item.get("text") or ""), max_chars=280
+                        ),
                         "query": query,
                     }
                 )
@@ -175,15 +184,29 @@ def render_related_benchmarks_markdown(data: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OpenAdapt Commons Verifier Watch")
-    parser.add_argument("--web", action="store_true", help="Query Exa for new primary arXiv/OpenReview papers")
-    parser.add_argument("--write", action="store_true", help="Write commons/RELATED_BENCHMARKS.md")
-    parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Query Exa for new primary arXiv/OpenReview papers",
+    )
+    parser.add_argument(
+        "--write", action="store_true", help="Write commons/RELATED_BENCHMARKS.md"
+    )
+    parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="Print JSON output"
+    )
     args = parser.parse_args(argv)
 
     data = run_verifier_watch(web=args.web)
     md = render_related_benchmarks_markdown(data)
     if args.write:
-        out = Path(__file__).resolve().parent.parent / "commons" / "RELATED_BENCHMARKS.md"
+        out = (
+            Path(__file__).resolve().parent.parent
+            / "docs"
+            / "drift"
+            / "RELATED_BENCHMARKS.md"
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(md, encoding="utf-8")
         print(f"Wrote {out} (cost=${data['estimated_usd']:.4f})", file=sys.stderr)
     elif args.as_json:

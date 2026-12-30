@@ -42,7 +42,9 @@ class FreeMetadataClient:
         self.cache_dir = (cache_dir or default_cache_dir()) / "free_baselines"
         self._get_json = get_json or _urllib_get_json
 
-    def _fetch_cached(self, url: str, headers: dict[str, str], use_cache: bool = True) -> tuple[int, Any]:
+    def _fetch_cached(
+        self, url: str, headers: dict[str, str], use_cache: bool = True
+    ) -> tuple[int, Any]:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
         cache_file = self.cache_dir / f"{digest}.json"
         if use_cache and cache_file.exists():
@@ -123,7 +125,9 @@ class FreeMetadataClient:
             requires_python = str(info.get("requires_python") or "")
             desc = str(info.get("description") or "")
             files = data.get("urls") or []
-            filenames = [str(f.get("filename", "")) for f in files if isinstance(f, dict)]
+            filenames = [
+                str(f.get("filename", "")) for f in files if isinstance(f, dict)
+            ]
             text_parts = [
                 f"Package: {package} {pkg_ver}",
                 f"Requires-Python: {requires_python}",
@@ -155,6 +159,8 @@ class FreeMetadataClient:
             docs.extend(self.fetch_github_releases(github_repo, use_cache=use_cache))
         if pypi_package:
             docs.extend(
-                self.fetch_pypi_metadata(pypi_package, version=new_version, use_cache=use_cache)
+                self.fetch_pypi_metadata(
+                    pypi_package, version=new_version, use_cache=use_cache
+                )
             )
         return docs

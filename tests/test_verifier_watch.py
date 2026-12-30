@@ -9,14 +9,18 @@ from typing import Any
 from openadapt.drift.exa_client import ExaClient, SpendLedger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("verifier_watch", REPO_ROOT / "scripts" / "verifier_watch.py")
+spec = importlib.util.spec_from_file_location(
+    "verifier_watch", REPO_ROOT / "scripts" / "verifier_watch.py"
+)
 assert spec and spec.loader
 vw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vw)
 
 
 def test_verifier_watch_filters_to_primary_paper_urls(tmp_path: Path) -> None:
-    def fake_transport(url: str, payload: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    def fake_transport(
+        url: str, payload: dict[str, Any], headers: dict[str, str]
+    ) -> tuple[int, dict[str, Any]]:
         return 200, {
             "results": [
                 {

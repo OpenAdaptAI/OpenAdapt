@@ -64,18 +64,34 @@ def test_untrusted_excerpt_neutralizes_prompt_injection() -> None:
     assert "[redacted-markup]" in cleaned
 
 
-def test_exa_client_rejects_deprecated_and_unconfirmed_endpoints(tmp_path: Path) -> None:
-    ledger = SpendLedger(path=tmp_path / "ledger.jsonl", daily_cap_usd=5.0, total_cap_usd=15.0)
+def test_exa_client_rejects_deprecated_and_unconfirmed_endpoints(
+    tmp_path: Path,
+) -> None:
+    ledger = SpendLedger(
+        path=tmp_path / "ledger.jsonl", daily_cap_usd=5.0, total_cap_usd=15.0
+    )
     client = ExaClient(api_key="test-key", ledger=ledger, cache_dir=tmp_path / "cache")
 
     with pytest.raises(ExaDeprecatedEndpointError):
-        client._post("/findSimilar", {"url": "https://example.com"}, cost_key="/search:auto")
+        client._post(
+            "/findSimilar", {"url": "https://example.com"}, cost_key="/search:auto"
+        )
     with pytest.raises(ExaDeprecatedEndpointError):
         client._post("/research", {"query": "test"}, cost_key="/search:auto")
     with pytest.raises(ExaConfirmationRequiredError):
-        client._post("/agent/run", {"query": "test"}, cost_key="/agent:medium", confirm_expensive=False)
+        client._post(
+            "/agent/run",
+            {"query": "test"},
+            cost_key="/agent:medium",
+            confirm_expensive=False,
+        )
     with pytest.raises(ExaConfirmationRequiredError):
-        client._post("/websets", {"query": "test"}, cost_key="/agent:medium", confirm_expensive=False)
+        client._post(
+            "/websets",
+            {"query": "test"},
+            cost_key="/agent:medium",
+            confirm_expensive=False,
+        )
 
 
 def test_exa_client_missing_key_raises_auth_error(tmp_path: Path) -> None:
@@ -88,7 +104,9 @@ def test_exa_client_missing_key_raises_auth_error(tmp_path: Path) -> None:
 def test_exa_client_budget_caps_and_disk_cache(tmp_path: Path) -> None:
     calls: list[dict[str, Any]] = []
 
-    def fake_transport(url: str, payload: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    def fake_transport(
+        url: str, payload: dict[str, Any], headers: dict[str, str]
+    ) -> tuple[int, dict[str, Any]]:
         calls.append({"url": url, "payload": payload})
         return 200, {
             "results": [
@@ -101,7 +119,9 @@ def test_exa_client_budget_caps_and_disk_cache(tmp_path: Path) -> None:
             "costDollars": {"total": 0.005},
         }
 
-    ledger = SpendLedger(path=tmp_path / "ledger.jsonl", daily_cap_usd=0.006, total_cap_usd=0.01)
+    ledger = SpendLedger(
+        path=tmp_path / "ledger.jsonl", daily_cap_usd=0.006, total_cap_usd=0.01
+    )
     client = ExaClient(
         api_key="test-key",
         ledger=ledger,
@@ -110,27 +130,35 @@ def test_exa_client_budget_caps_and_disk_cache(tmp_path: Path) -> None:
     )
 
     # First call hits transport and logs $0.005.
-    r1 = client.search("pydantic 2.12 exclude_if", case_id="pydantic-2.12-contract-digest")
+    r1 = client.search(
+        "pydantic 2.12 exclude_if", case_id="pydantic-2.12-contract-digest"
+    )
     assert not r1.cached
     assert r1.estimated_usd == pytest.approx(0.005)
     assert len(calls) == 1
 
     # Identical second call hits disk cache at $0.00 even though budget is nearly full.
-    r2 = client.search("pydantic 2.12 exclude_if", case_id="pydantic-2.12-contract-digest")
+    r2 = client.search(
+        "pydantic 2.12 exclude_if", case_id="pydantic-2.12-contract-digest"
+    )
     assert r2.cached
     assert r2.estimated_usd == 0.0
     assert len(calls) == 1
 
     # A new uncached query exceeds the $0.006 daily cap and is blocked before hitting transport.
     with pytest.raises(ExaBudgetExceededError):
-        client.search("onnxruntime 1.24 cp310 wheel", case_id="onnxruntime-1.24-wheel-drop")
+        client.search(
+            "onnxruntime 1.24 cp310 wheel", case_id="onnxruntime-1.24-wheel-drop"
+        )
     assert len(calls) == 1
 
 
 def test_exa_client_snapshot_graceful_fallback(tmp_path: Path) -> None:
     seen_payloads: list[dict[str, Any]] = []
 
-    def fake_transport(url: str, payload: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    def fake_transport(
+        url: str, payload: dict[str, Any], headers: dict[str, str]
+    ) -> tuple[int, dict[str, Any]]:
         seen_payloads.append(payload)
         if "snapshotAsOf" in payload.get("contents", {}):
             return 403, {"error": "Snapshot not enabled on this plan"}
@@ -163,7 +191,9 @@ def test_exa_client_snapshot_graceful_fallback(tmp_path: Path) -> None:
 def test_driftbench_quote_or_nothing_and_controls(tmp_path: Path) -> None:
     """Mocked end-to-end DriftBench verifying hit@3 and 0% false upstream attribution."""
 
-    def fake_exa_transport(url: str, payload: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    def fake_exa_transport(
+        url: str, payload: dict[str, Any], headers: dict[str, str]
+    ) -> tuple[int, dict[str, Any]]:
         q = payload.get("query", "")
         if "pydantic" in q and "exclude_if" in q:
             return 200, {
@@ -228,8 +258,14 @@ def test_driftbench_quote_or_nothing_and_controls(tmp_path: Path) -> None:
             ]
         if "pypi.org/pypi/onnxruntime" in url:
             return 200, {
-                "info": {"version": "1.24.3", "requires_python": ">=3.11", "description": "onnxruntime 1.24.3"},
-                "urls": [{"filename": "onnxruntime-1.24.3-cp311-cp311-macosx_14_0_arm64.whl"}],
+                "info": {
+                    "version": "1.24.3",
+                    "requires_python": ">=3.11",
+                    "description": "onnxruntime 1.24.3",
+                },
+                "urls": [
+                    {"filename": "onnxruntime-1.24.3-cp311-cp311-macosx_14_0_arm64.whl"}
+                ],
             }
         return 404, {}
 
@@ -273,7 +309,9 @@ def test_offline_cli_commands_and_verify() -> None:
     for case in DRIFT_CASES:
         assert case.case_id in res_list.output
 
-    res_diag = runner.invoke(drift, ["diagnose", "--case", "pydantic-2.12-contract-digest"])
+    res_diag = runner.invoke(
+        drift, ["diagnose", "--case", "pydantic-2.12-contract-digest"]
+    )
     assert res_diag.exit_code == 0
     assert "No primary source found" in res_diag.output
 
@@ -292,7 +330,9 @@ def test_offline_cli_commands_and_verify() -> None:
     assert "daily cap" in res_spend.output
 
 
-def test_nightly_report_dry_run_hook_is_main_only_and_non_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nightly_report_dry_run_hook_is_main_only_and_non_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
         "nightly_report_mod", repo_root / "scripts" / "ci" / "nightly_report.py"
@@ -301,7 +341,9 @@ def test_nightly_report_dry_run_hook_is_main_only_and_non_fatal(monkeypatch: pyt
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    failed = [{"name": "flow", "html_url": "https://example.com/1", "conclusion": "failure"}]
+    failed = [
+        {"name": "flow", "html_url": "https://example.com/1", "conclusion": "failure"}
+    ]
 
     # Never runs on fork/PR refs.
     monkeypatch.setenv("OPENADAPT_NIGHTLY_DRIFT_DRY_RUN", "1")
@@ -321,5 +363,7 @@ def test_nightly_report_dry_run_hook_is_main_only_and_non_fatal(monkeypatch: pyt
     )
     note_err = mod._drift_dry_run_note(failed, "refs/heads/main")
     assert "non-fatal lookup error" in note_err
-    rendered = mod.render(failed, "https://example.com/run", "abcdef1234567890", drift_note=note_err)
+    rendered = mod.render(
+        failed, "https://example.com/run", "abcdef1234567890", drift_note=note_err
+    )
     assert "RuntimeError" in rendered

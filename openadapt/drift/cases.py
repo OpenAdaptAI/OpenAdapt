@@ -83,7 +83,11 @@ DRIFT_CASES: tuple[DriftCase, ...] = (
         expected_version_boundary="2.12",
         required_quote_tokens=("exclude_if",),
         version_tokens=("2.12", "2.12.0"),
-        official_domains=("docs.pydantic.dev", "github.com/pydantic/pydantic", "pypi.org"),
+        official_domains=(
+            "docs.pydantic.dev",
+            "github.com/pydantic/pydantic",
+            "pypi.org",
+        ),
         github_repo="pydantic/pydantic",
         pypi_package="pydantic",
         snapshot_as_of="2026-12-28",
@@ -133,7 +137,11 @@ DRIFT_CASES: tuple[DriftCase, ...] = (
         expected_version_boundary="1.24",
         required_quote_tokens=("3.10", "x86_64", "macOS", "wheel"),
         version_tokens=("1.24", "1.24.0", "1.24.3"),
-        official_domains=("github.com/microsoft/onnxruntime", "onnxruntime.ai", "pypi.org"),
+        official_domains=(
+            "github.com/microsoft/onnxruntime",
+            "onnxruntime.ai",
+            "pypi.org",
+        ),
         github_repo="microsoft/onnxruntime",
         pypi_package="onnxruntime",
         snapshot_as_of="2026-12-07",
@@ -180,7 +188,11 @@ DRIFT_CASES: tuple[DriftCase, ...] = (
         expected_version_boundary="none (unchanged dependencies)",
         required_quote_tokens=("synthetic_fixture_hash_mismatch_99182",),
         version_tokens=("2.12.5",),
-        official_domains=("docs.pydantic.dev", "github.com/pydantic/pydantic", "pypi.org"),
+        official_domains=(
+            "docs.pydantic.dev",
+            "github.com/pydantic/pydantic",
+            "pypi.org",
+        ),
         github_repo="pydantic/pydantic",
         pypi_package="pydantic",
         snapshot_as_of="2026-12-28",
@@ -308,7 +320,9 @@ def _run_pydantic_probe(version: str, repo_root: Path | None = None) -> dict[str
 
         env = dict(os.environ)
         env["OPENADAPT_REPO_ROOT"] = str(repo_root)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False, env=env)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=60, check=False, env=env
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"Probe for pydantic=={version} failed (exit {proc.returncode}): {proc.stderr.strip()}"
@@ -348,8 +362,10 @@ def verify_case(case_id: str, *, repo_root: Path | None = None) -> VerifyResult:
                 if passed
                 else "Dual-version Pydantic probe did not match expected divergence/convergence."
             )
-            return VerifyResult(case_id=case_id, passed=passed, summary=summary, details=details)
-        except Exception as exc:
+            return VerifyResult(
+                case_id=case_id, passed=passed, summary=summary, details=details
+            )
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             return VerifyResult(
                 case_id=case_id,
                 passed=False,
@@ -371,7 +387,11 @@ def verify_case(case_id: str, *, repo_root: Path | None = None) -> VerifyResult:
                 if (exists and has_metrics)
                 else "Missing commons/CALC_VERIFIER_AUDIT.md metrics."
             ),
-            details={"audit_doc": str(audit_doc), "exists": exists, "has_metrics": has_metrics},
+            details={
+                "audit_doc": str(audit_doc),
+                "exists": exists,
+                "has_metrics": has_metrics,
+            },
         )
 
     if case_id in {"onnxruntime-1.24-wheel-drop", "opencv-python-4.13-macos14"}:
@@ -391,7 +411,11 @@ def verify_case(case_id: str, *, repo_root: Path | None = None) -> VerifyResult:
                 if pinned
                 else f"Expected constraint pin '{expected_pin}' not found in pyproject.toml."
             ),
-            details={"pyproject": str(pyproject), "expected_pin": expected_pin, "pinned": pinned},
+            details={
+                "pyproject": str(pyproject),
+                "expected_pin": expected_pin,
+                "pinned": pinned,
+            },
         )
 
     # Case 5: negative control

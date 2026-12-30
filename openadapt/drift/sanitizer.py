@@ -50,7 +50,11 @@ class SanitizedSignature:
     def to_query(self) -> str:
         """Build a descriptive, sanitized search query string."""
         parts = [self.package]
-        if self.old_version and self.new_version and self.old_version != self.new_version:
+        if (
+            self.old_version
+            and self.new_version
+            and self.old_version != self.new_version
+        ):
             parts.append(f"{self.old_version} {self.new_version}")
         elif self.new_version:
             parts.append(self.new_version)
@@ -63,7 +67,9 @@ class SanitizedSignature:
         # do not false-positive against the IPv4 filter.
         assert_safe_outbound_text(
             query,
-            allowed_versions=tuple(v for v in (self.old_version, self.new_version) if v),
+            allowed_versions=tuple(
+                v for v in (self.old_version, self.new_version) if v
+            ),
         )
         return query
 

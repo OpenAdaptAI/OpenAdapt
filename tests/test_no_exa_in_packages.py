@@ -49,4 +49,6 @@ def test_no_exa_imports_in_packages() -> None:
                     FORBIDDEN_MODULE_PREFIXES
                 ):
                     violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
-    assert not violations, "Forbidden Exa references under packages/:\n" + "\n".join(violations)
+    assert not violations, "Forbidden Exa references under packages/:\n" + "\n".join(
+        violations
+    )

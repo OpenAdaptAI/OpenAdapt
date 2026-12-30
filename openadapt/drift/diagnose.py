@@ -66,7 +66,11 @@ def _is_official_domain(url: str, official_domains: tuple[str, ...]) -> bool:
     host_and_path = f"{parsed.netloc}{parsed.path}"
     for dom in official_domains:
         d = dom.lower()
-        if parsed.netloc == d or parsed.netloc.endswith(f".{d}") or host_and_path.startswith(d):
+        if (
+            parsed.netloc == d
+            or parsed.netloc.endswith(f".{d}")
+            or host_and_path.startswith(d)
+        ):
             return True
     return False
 
@@ -142,7 +146,9 @@ def verify_candidates(
         verified.append(
             VerifiedQuote(
                 url=url,
-                title=sanitize_untrusted_excerpt(str(doc.get("title") or url), max_chars=140),
+                title=sanitize_untrusted_excerpt(
+                    str(doc.get("title") or url), max_chars=140
+                ),
                 source=str(doc.get("source") or default_source),
                 matched_token=matched_tok,
                 matched_version=matched_ver,
@@ -155,7 +161,9 @@ def verify_candidates(
     # Prefer official domains first, then preserve retrieval order.
     verified.sort(key=lambda q: (not q.official_domain,))
     ranked: list[VerifiedQuote] = []
-    for idx, q in enumerate(verified[:5], start=1):
+    for idx, q in enumerate(verified, start=1):
+        if idx > 5:
+            break
         ranked.append(
             VerifiedQuote(
                 url=q.url,
@@ -232,13 +240,16 @@ def diagnose_case(
         snap_fallback = resp.snapshot_fallback
 
         # If search results lacked full text for top official URLs, call /contents once.
-        missing_text_urls = [
-            str(d["url"])
-            for d in candidates[:3]
-            if d.get("url")
-            and not _is_openadapt_url(str(d["url"]))
-            and len(str(d.get("text") or "")) < 200
-        ]
+        missing_text_urls: list[str] = []
+        for idx_c, d in enumerate(candidates):
+            if idx_c >= 3:
+                break
+            if (
+                d.get("url")
+                and not _is_openadapt_url(str(d["url"]))
+                and len(str(d.get("text") or "")) < 200
+            ):
+                missing_text_urls.append(str(d["url"]))
         if missing_text_urls:
             fetched, c_usd, c_cached = client.contents(
                 missing_text_urls,
@@ -389,10 +400,13 @@ def evaluate_driftbench(
 
             if case.expected_upstream_drift:
                 pos_total += 1
-                top3 = rep.quotes[:3]
-                if top3:
+                top_quotes = [q for q in rep.quotes if q.rank <= 3]
+                if top_quotes:
                     pos_hits += 1
-                    if not any(case.expected_version_boundary in q.matched_version for q in top3):
+                    if not any(
+                        case.expected_version_boundary in q.matched_version
+                        for q in top_quotes
+                    ):
                         wrong_ver += 1
             else:
                 neg_total += 1
@@ -406,7 +420,9 @@ def evaluate_driftbench(
                 positive_cases=pos_total,
                 negative_cases=neg_total,
                 hit_at_3=round(pos_hits / pos_total, 4) if pos_total else 0.0,
-                wrong_version_rate=round(wrong_ver / pos_total, 4) if pos_total else 0.0,
+                wrong_version_rate=round(wrong_ver / pos_total, 4)
+                if pos_total
+                else 0.0,
                 false_upstream_attribution_rate=(
                     round(false_upstream / neg_total, 4) if neg_total else 0.0
                 ),
@@ -433,19 +449,25 @@ def render_driftbench_markdown(results: dict[str, Any]) -> str:
     ]
     for row in results["summaries"]:
         lines.append(
-            f"| `{row['baseline']}` | {row['hit_at_3']*100:.1f}% | "
-            f"{row['wrong_version_rate']*100:.1f}% | "
-            f"{row['false_upstream_attribution_rate']*100:.1f}% | "
+            f"| `{row['baseline']}` | {row['hit_at_3'] * 100:.1f}% | "
+            f"{row['wrong_version_rate'] * 100:.1f}% | "
+            f"{row['false_upstream_attribution_rate'] * 100:.1f}% | "
             f"${row['usd_per_incident']:.4f} | ${row['total_usd']:.4f} |"
         )
     lines.append("")
     lines.append("## Per-Case Outcomes")
     lines.append("")
-    lines.append("| Case | Expected | " + " | ".join(f"`{s['baseline']}`" for s in results["summaries"]) + " |")
+    lines.append(
+        "| Case | Expected | "
+        + " | ".join(f"`{s['baseline']}`" for s in results["summaries"])
+        + " |"
+    )
     lines.append("|---|---|" + "|".join("---" for _ in results["summaries"]) + "|")
 
     for idx, case in enumerate(results["cases"]):
-        expected = "upstream drift" if case["expected_upstream_drift"] else "no upstream blame"
+        expected = (
+            "upstream drift" if case["expected_upstream_drift"] else "no upstream blame"
+        )
         cells = []
         for s in results["summaries"]:
             rep = results["reports"][s["baseline"]][idx]
@@ -454,6 +476,8 @@ def render_driftbench_markdown(results: dict[str, Any]) -> str:
                 cells.append(f"HIT (`{q['matched_token']}` / `{q['matched_version']}`)")
             else:
                 cells.append("no primary source")
-        lines.append(f"| `{case['case_id']}` | {expected} | " + " | ".join(cells) + " |")
+        lines.append(
+            f"| `{case['case_id']}` | {expected} | " + " | ".join(cells) + " |"
+        )
     lines.append("")
     return "\n".join(lines)

@@ -33,13 +33,20 @@ def drift_list() -> None:
     """List curated OpenAdapt DriftBench cases."""
     for case in DRIFT_CASES:
         kind = "drift" if case.expected_upstream_drift else "control"
-        click.echo(f"{case.case_id} [{kind}] {case.package} {case.old_version} -> {case.new_version}")
+        click.echo(
+            f"{case.case_id} [{kind}] {case.package} {case.old_version} -> {case.new_version}"
+        )
         click.echo(f"  {case.title}")
 
 
 @drift.command("diagnose")
 @click.option("--case", "case_id", required=True, help="DriftBench case ID.")
-@click.option("--web", is_flag=True, default=False, help="Query live web sources (Exa / GitHub / PyPI).")
+@click.option(
+    "--web",
+    is_flag=True,
+    default=False,
+    help="Query live web sources (Exa / GitHub / PyPI).",
+)
 @click.option(
     "--baseline",
     type=click.Choice(["exa", "github-pypi", "combined"]),
@@ -59,9 +66,23 @@ def drift_list() -> None:
     default=None,
     help="Optional Exa Snapshot ISO date cutoff (YYYY-MM-DD); falls back gracefully if unavailable.",
 )
-@click.option("--no-cache", is_flag=True, default=False, help="Bypass local disk response cache.")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON instead of Markdown.")
-@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None, help="Write output to file.")
+@click.option(
+    "--no-cache", is_flag=True, default=False, help="Bypass local disk response cache."
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Output JSON instead of Markdown.",
+)
+@click.option(
+    "--out",
+    "out_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Write output to file.",
+)
 def drift_diagnose(
     case_id: str,
     web: bool,
@@ -99,7 +120,9 @@ def drift_diagnose(
 
 
 @drift.command("verify")
-@click.option("--case", "case_id", required=True, help="DriftBench case ID to verify locally.")
+@click.option(
+    "--case", "case_id", required=True, help="DriftBench case ID to verify locally."
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def drift_verify(case_id: str, as_json: bool) -> None:
     """Run the local offline regression test for a DriftBench case."""
@@ -128,11 +151,27 @@ def drift_verify(case_id: str, as_json: bool) -> None:
 
 
 @drift.command("bench")
-@click.option("--web", is_flag=True, default=False, help="Run live queries across Exa, GitHub+PyPI, and combined.")
-@click.option("--snapshot", is_flag=True, default=False, help="Pass case snapshot_as_of dates to Exa.")
+@click.option(
+    "--web",
+    is_flag=True,
+    default=False,
+    help="Run live queries across Exa, GitHub+PyPI, and combined.",
+)
+@click.option(
+    "--snapshot",
+    is_flag=True,
+    default=False,
+    help="Pass case snapshot_as_of dates to Exa.",
+)
 @click.option("--no-cache", is_flag=True, default=False, help="Bypass local cache.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output raw JSON.")
-@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None, help="Write report to file.")
+@click.option(
+    "--out",
+    "out_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Write report to file.",
+)
 def drift_bench(
     web: bool,
     snapshot: bool,
@@ -151,7 +190,9 @@ def drift_bench(
         raise click.ClickException(str(exc)) from exc
 
     rendered = (
-        json.dumps(results, indent=2) if as_json else render_driftbench_markdown(results)
+        json.dumps(results, indent=2)
+        if as_json
+        else render_driftbench_markdown(results)
     )
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)

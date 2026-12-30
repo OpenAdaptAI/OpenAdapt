@@ -80,7 +80,13 @@ def _drift_dry_run_note(failed: list[dict], ref: str) -> str:
             f"- Canary case `{rep.case_id}`: `{rep.verdict}` "
             f"(quotes={len(rep.quotes)}, cost=${rep.estimated_usd:.4f})"
         )
-    except Exception as exc:  # pragma: no cover - defensive CI guard
+    except (
+        RuntimeError,
+        OSError,
+        ValueError,
+        ImportError,
+        KeyError,
+    ) as exc:  # pragma: no cover - defensive CI guard
         return (
             "### Drift Triage Dry-Run (informational, main-only)\n"
             f"- Skipped after non-fatal lookup error: `{type(exc).__name__}`"
