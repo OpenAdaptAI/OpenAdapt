@@ -1,17 +1,22 @@
-"""Opt-in standalone background observation worker for Shadow Mode.
+"""Opt-in background observation for Shadow mode and Discovery.
 
-Observes structural user interactions (window switches, clicks, and non-text
-key categories, NEVER raw typed characters or passwords) while the person works
-and feeds anonymized events into ``ShadowModeService`` so repeated workflows
-can be surfaced as drafts.
+One worker watches window switches, clicks and kinds of keys (never the
+characters) and hands them to Shadow mode's miner and to Discovery.
 
-Privacy and safety guarantees:
-- Off by default; starts only after Shadow Mode consent is acknowledged.
-- Skips excluded apps (password managers and OS security prompts by default).
-- Can be scoped to a single host window (for example ``WindowsApp`` or ``msrdc``)
-  so only interactions with a target remote desktop are observed.
-- Automatically pauses while an active microphone/call session is detected
-  (Teams, Zoom, Meet) when ``pause_on_call=True``.
+Every event goes through one check first
+(:meth:`~openadapt_desktop.semantic_discovery.SemanticDiscoveryService.screen`).
+A sensitive screen, or an app or site that isn't approved, reaches neither of
+them. When the check itself fails, the event is dropped.
+
+- Runs only while Shadow mode is on, after its notice was acknowledged.
+- Skips the excluded apps, and can be limited to one window.
+- Pauses during a call or meeting when ``pause_on_call`` is set.
+- Reads window titles only while Discovery is on, because Shadow mode's notice
+  says it never reads them. A title is used in memory for the check and for a
+  keyed id. Shadow mode never receives it.
+- Can't read a browser's address, so browser events have no site and stay out
+  of scope. A title is written by the page, so it is never taken as proof of
+  the site.
 """
 
 from __future__ import annotations
@@ -24,6 +29,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from loguru import logger
+
+from openadapt_desktop.context_scope import (
+    PERSONAL_PROFILE_TOKENS,
+    is_browser_app,
+    is_remote_desktop_app,
+)
 from openadapt_desktop.flow_features import FlowFeatureUnavailable, flow_feature
 
 DEFAULT_EXCLUDED_APPS: tuple[str, ...] = (
@@ -51,12 +63,34 @@ class BackgroundObservationConfig:
     poll_interval_s: float = 0.5
 
 
-def _default_active_window() -> tuple[str, str]:
-    """Return ``(owner_app, "")`` for the current foreground window.
+#: What each kind of key press is called in Discovery. Never the key itself.
+_KEY_ACTIONS = {
+    "text_entry": "type_field",
+    "enter": "submit",
+    "return": "submit",
+}
 
-    Window titles are intentionally NEVER read, matching Shadow Mode's
-    consent notice.
+
+def action_for(kind: str, key_category: str | None) -> str:
+    """The Discovery action for one observed event. A key is never a click."""
+    if kind == "key_category":
+        return _KEY_ACTIONS.get(str(key_category or ""), "key_press")
+    return kind
+
+
+def _personal_profile_in(title: str) -> str:
+    """The personal profile name a browser shows in its title, or ``""``.
+
+    It can only rule an event out. A missing name doesn't rule anything in.
     """
+    for part in reversed(title.replace("\u2014", "-").split(" - ")):
+        if part.strip().lower() in PERSONAL_PROFILE_TOKENS:
+            return part.strip()
+    return ""
+
+
+def _default_active_window(read_title: bool = False) -> tuple[str, str]:
+    """``(app, title)`` for the window in front. The title only when asked."""
     if sys.platform == "win32":
         try:
             import ctypes
@@ -82,7 +116,12 @@ def _default_active_window() -> tuple[str, str]:
                             owner = raw_path.rsplit("\\", 1)[-1].rsplit(".", 1)[0]
                     finally:
                         kernel32.CloseHandle(handle)
-            return owner, ""
+            title = ""
+            if read_title:
+                tbuf = ctypes.create_unicode_buffer(512)
+                if user32.GetWindowTextW(hwnd, tbuf, len(tbuf)):
+                    title = tbuf.value
+            return owner, title
         except (OSError, AttributeError):
             return "", ""
     if sys.platform == "darwin":
@@ -91,10 +130,42 @@ def _default_active_window() -> tuple[str, str]:
 
             app = NSWorkspace.sharedWorkspace().frontmostApplication()
             if app is not None:
-                return str(app.localizedName() or ""), ""
+                title = _mac_title(int(app.processIdentifier())) if read_title else ""
+                return str(app.localizedName() or ""), title
         except ImportError:
             return "", ""
     return "", ""
+
+
+def _mac_title(pid: int) -> str:
+    """The title of the app's front window. Empty without Screen Recording."""
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        windows = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        )
+    except (ImportError, AttributeError):
+        return ""
+    for window in windows or []:
+        if window.get("kCGWindowOwnerPID") == pid and window.get("kCGWindowLayer") == 0:
+            return str(window.get("kCGWindowName") or "")
+    return ""
+
+
+def _secure_input_active() -> bool:
+    """macOS turns this on while a password field has the keyboard."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+
+        carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+        carbon.IsSecureEventInputEnabled.restype = ctypes.c_bool
+        return bool(carbon.IsSecureEventInputEnabled())
+    except (OSError, AttributeError):
+        return False
 
 
 def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
@@ -172,21 +243,27 @@ class BackgroundObservationWorker:
         clock: Callable[[], float] = time.time,
         use_os_hooks: bool = True,
         semantic_discovery: Any | None = None,
+        secure_input_fn: Callable[[], bool] | None = None,
     ) -> None:
+        """``semantic_discovery`` is the shared service. With only a
+        ``data_dir``, the worker looks the shared one up. With neither, nothing
+        is stored by Discovery and the default scope applies."""
         self._on_event = on_event
         self._config = config or BackgroundObservationConfig()
-        self._active_window_fn: ActiveWindowFn = active_window_fn or _default_active_window
+        self._active_window_fn: ActiveWindowFn = active_window_fn or self._front_window
+        if secure_input_fn is None:
+            # An injected window comes from a test or another computer, where
+            # this computer's keyboard state means nothing.
+            secure_input_fn = _secure_input_active if active_window_fn is None else lambda: False
+        self._secure_input_fn = secure_input_fn
         self._call_active_fn: CallActiveFn = call_active_fn or _default_call_active_fn(data_dir)
         self._clock = clock
         self._use_os_hooks = use_os_hooks
-        self._semantic_discovery = semantic_discovery
-        if self._semantic_discovery is None and data_dir is not None:
-            try:
-                from openadapt_desktop.semantic_discovery import SemanticDiscoveryService
+        if semantic_discovery is None and data_dir is not None:
+            from openadapt_desktop.semantic_discovery import shared_discovery_service
 
-                self._semantic_discovery = SemanticDiscoveryService(data_dir, clock=clock)
-            except (ImportError, OSError):
-                self._semantic_discovery = None
+            semantic_discovery = shared_discovery_service(data_dir)
+        self._semantic_discovery = semantic_discovery
 
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
@@ -222,6 +299,35 @@ class BackgroundObservationWorker:
         with self._lock:
             self._config = config
 
+    def _front_window(self) -> tuple[str, str]:
+        service = self._semantic_discovery
+        return _default_active_window(service is not None and service.titles_allowed())
+
+    def _checked(self, owner: str, title: str, action: str) -> tuple[bool, Any]:
+        """``(allowed, screened event)``. The one check before both listeners."""
+        context: dict[str, Any] = {
+            "app_owner": owner,
+            "window_title": title,
+            "is_secure_desktop": self._secure_input_fn(),
+        }
+        if is_browser_app(owner):
+            context["browser_profile"] = _personal_profile_in(title)
+        if self._semantic_discovery is not None:
+            seen = self._semantic_discovery.screen(
+                action_kind=action, is_vdi_window=is_remote_desktop_app(owner), **context
+            )
+            return seen.allowed, seen
+        from openadapt_desktop.context_scope import DEFAULT_VDI_WINDOWS, evaluate_context_scope
+        from openadapt_desktop.sensitivity_gate import evaluate_sensitivity
+
+        profile = context.pop("browser_profile", "")
+        scope = evaluate_context_scope(
+            app_owner=owner,
+            policy={"allowlist_vdi_windows": DEFAULT_VDI_WINDOWS},
+            browser_profile=profile,
+        )
+        return scope.allowed and not evaluate_sensitivity(**context).blocked, None
+
     def _window_allowed(self, owner: str, title: str) -> bool:
         cfg = self._config
         owner_l = owner.strip().lower()
@@ -249,23 +355,47 @@ class BackgroundObservationWorker:
         x: int | None = None,
         y: int | None = None,
     ) -> bool:
-        """Record one structural interaction if allowed and not paused for a call.
+        """Check one event, then pass it on.
 
-        Returns True when the event was forwarded to ``on_event``.
+        Returns True when the event was allowed and ``on_event`` received it.
         """
         with self._lock:
             if not self._running:
                 return False
-            if self._config.pause_on_call and self._call_active_fn():
-                self._paused_for_call = True
-                return False
-            self._paused_for_call = False
+            in_call = bool(self._config.pause_on_call and self._call_active_fn())
+            started = in_call and not self._paused_for_call
+            self._paused_for_call = in_call
+        if in_call:
+            if started:
+                self._note_gap("paused_for_call")
+            return False
+        with self._lock:
             if owner is None and title is None:
                 win_owner, win_title = self._active_window_fn()
             else:
                 win_owner = owner or ""
                 win_title = title or ""
-            if not self._window_allowed(win_owner, win_title):
+            in_window = self._window_allowed(win_owner, win_title)
+        service = self._semantic_discovery
+        if not in_window:
+            # An excluded app or another window: a gap, with nothing about it.
+            self._note_gap("app_excluded")
+            return False
+        try:
+            allowed, seen = self._checked(win_owner, win_title, action_for(kind, key_category))
+            if service is not None and seen.tier != "L0_off":
+                # stop() takes this lock, so nothing is stored after a pause.
+                with self._lock:
+                    if not self._running:
+                        return False
+                    service.record(seen)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Background event dropped: {}", type(exc).__name__)
+            return False
+        if not allowed:
+            return False
+        with self._lock:
+            if not self._running:
                 return False
             payload: dict[str, Any] = {
                 "timestamp": self._clock(),
@@ -282,23 +412,15 @@ class BackgroundObservationWorker:
                 payload["y"] = int(y)
             self._events_observed += 1
         self._on_event(payload)
-        if self._semantic_discovery is not None:
-            try:
-                policy = self._semantic_discovery.get_policy()
-                if policy.get("tier") != "L0_off":
-                    vdi_names = {
-                        str(v).strip().lower() for v in policy.get("allowlist_vdi_windows", [])
-                    }
-                    is_vdi = win_owner.strip().lower() in vdi_names
-                    self._semantic_discovery.observe_event(
-                        app_owner=win_owner,
-                        action_kind=kind,
-                        window_title=win_title,
-                        is_vdi_window=is_vdi,
-                    )
-            except (OSError, ValueError, RuntimeError):
-                pass
         return True
+
+    def _note_gap(self, reason: str) -> None:
+        if self._semantic_discovery is None:
+            return
+        try:
+            self._semantic_discovery.mark_gap(reason)
+        except (OSError, ValueError) as exc:
+            logger.warning("Discovery gap not noted: {}", type(exc).__name__)
 
     def _poll_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -306,15 +428,25 @@ class BackgroundObservationWorker:
             if cfg.pause_on_call:
                 in_call = bool(self._call_active_fn())
                 with self._lock:
+                    started = in_call and not self._paused_for_call
                     self._paused_for_call = in_call
                 if in_call:
+                    if started:
+                        self._note_gap("paused_for_call")
                     self._stop_evt.wait(cfg.poll_interval_s)
                     continue
             owner, title = self._active_window_fn()
             current = (owner, title)
-            if current != self._last_window and (owner or title):
-                self._last_window = current
-                self.record_interaction("window_focus", owner=owner, title=title)
+            if current != self._last_window:
+                previous, self._last_window = self._last_window, current
+                if owner or title:
+                    # Only Discovery uses "navigate": a new title in the same
+                    # app. Shadow mode hears about app switches alone.
+                    kind = "navigate" if owner == previous[0] else "window_focus"
+                    self.record_interaction(kind, owner=owner, title=title)
+                else:
+                    # Nothing readable in front, such as the secure desktop.
+                    self._note_gap("window_not_readable")
             self._stop_evt.wait(cfg.poll_interval_s)
 
     def _start_os_hooks(self) -> None:
@@ -336,8 +468,10 @@ class BackgroundObservationWorker:
             name = getattr(key, "name", None)
             if name in ("enter", "return", "tab", "esc", "escape", "backspace", "delete"):
                 category = str(name)
-            else:
+            elif name is None or name == "space":
                 category = "text_entry"
+            else:
+                category = "other"  # shift, arrows, function keys
             self.record_interaction("key_category", key_category=category)
 
         try:
@@ -364,6 +498,7 @@ class BackgroundObservationWorker:
         with self._lock:
             if self._running:
                 return
+            self._note_gap("observation_started")
             self._stop_evt.clear()
             self._running = True
             self._paused_for_call = False
@@ -385,5 +520,5 @@ class BackgroundObservationWorker:
             thread = self._thread
             self._thread = None
         self._stop_os_hooks()
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)

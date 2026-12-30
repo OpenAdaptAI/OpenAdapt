@@ -209,6 +209,9 @@ request also carries `timestamp`, the time of the event in UTC.
 | `update_check` | `update_available` | The daily update check got an answer |
 | `update_clicked` | none | The person opened the update link |
 | `crash_recovered` | `count` | `openadapt-desktop record` recovered interrupted recordings |
+| `cloud_policy_enforced` | `fail_closed`, `narrowed_count`, `policy_source` | An organization's policy limited Discovery, or its limits changed. Never which apps or sites |
+| `discovery_lifecycle` | `action`, `level` | Background observation started, paused or resumed, or a person erased its data |
+| `auth_handoff_paused` | `outcome`, `provider_kind` | OpenAdapt stopped for a person to sign in. Never the site, client or account |
 
 ### Agent wrapper and Seals
 

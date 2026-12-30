@@ -17,6 +17,12 @@ apps and offers "You did this N times today." with **Review draft** and
   saved drafts. :meth:`purge_and_disable` also erases the ignore list and
   records the revocation time. :meth:`pause` stops recording until
   :meth:`unpause`, and stays paused across a restart.
+* **One lifecycle with Discovery.** Background observation feeds both this
+  miner and :mod:`openadapt_desktop.semantic_discovery`. One worker runs while
+  shadow mode is on and not paused, and either background observation or a
+  Discovery level is on. :meth:`reconcile_background` starts or stops it after
+  every change, including a resume and an engine start. :meth:`purge` erases
+  what both kept.
 * **Cleared on exit.** :meth:`close` (a clean engine exit, or ``atexit``)
   erases the buffer and its key. A buffer left by a crash is erased at the
   next start, before a new one begins.
@@ -50,6 +56,10 @@ from typing import Any, Callable
 from loguru import logger
 
 from openadapt_desktop.private_fs import ensure_private_dir, make_private_file
+from openadapt_desktop.semantic_discovery import (
+    SemanticDiscoveryService,
+    shared_discovery_service,
+)
 from openadapt_desktop.shadow_background import (
     DEFAULT_EXCLUDED_APPS,
     BackgroundObservationConfig,
@@ -97,6 +107,10 @@ def _close_at_exit(ref: weakref.ref) -> None:
     service = ref()
     if service is not None:
         service.close()
+
+
+def _ignore_event(payload: dict[str, Any]) -> None:
+    """Shadow mode's side when only Discovery is on."""
 
 
 class ShadowModeUnavailable(RuntimeError):
@@ -155,6 +169,8 @@ class ShadowModeService:
         clock: Callable[[], float] = time.time,
         scan_interval_s: float = 60.0,
         autostart_scanner: bool = True,
+        discovery: SemanticDiscoveryService | None = None,
+        worker_factory: Callable[..., Any] = BackgroundObservationWorker,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.dir = Path(shadow_dir) if shadow_dir is not None else default_shadow_dir()
@@ -171,8 +187,14 @@ class ShadowModeService:
         self._stop = threading.Event()
         self._scanner: threading.Thread | None = None
         self._atexit_registered = False
-        self._bg_worker: BackgroundObservationWorker | None = None
-        self._bg_config = BackgroundObservationConfig()
+        self.discovery = discovery or shared_discovery_service(self.data_dir)
+        # A policy that arrives late can allow or stop observation.
+        self.discovery.on_org_policy_refreshed = self.reconcile_background
+        self._worker_factory = worker_factory
+        self._use_os_hooks = True
+        self._bg_worker: Any = None
+        #: The settings the running worker was started with.
+        self._bg_running: tuple[BackgroundObservationConfig, bool] | None = None
 
     # ------------------------------------------------------------- paths
 
@@ -247,7 +269,11 @@ class ShadowModeService:
         )
 
     def _on_background_event(self, payload: dict[str, Any]) -> None:
-        with self._lock:
+        # Stopping the worker waits for its thread while holding the lock, so
+        # this drops an event that arrives then instead of waiting for it.
+        if not self._lock.acquire(timeout=0.5):
+            return
+        try:
             observer = self._observer
             if observer is None or not observer.enabled or observer.paused:
                 return
@@ -278,12 +304,70 @@ class ShadowModeService:
                 observer.observe(event)
             except (TypeError, ValueError):
                 pass
+        finally:
+            self._lock.release()
 
     def _stop_background_worker(self) -> None:
-        worker = self._bg_worker
-        self._bg_worker = None
+        worker, self._bg_worker = self._bg_worker, None
+        self._bg_running = None
         if worker is not None:
             worker.stop()
+
+    def _background_wanted(self) -> tuple[BackgroundObservationConfig, bool] | None:
+        """``(settings, whether Shadow mode listens too)``, or None to stay off."""
+        if self._observer is None or not self._observer.enabled or self._observer.paused:
+            return None
+        if not self.discovery.background_allowed():
+            return None
+        config = self._load_background_config()
+        discovering = self.discovery.effective_policy()["tier"] != "L0_off"
+        if not (config.enabled or discovering):
+            return None
+        return config, config.enabled
+
+    def reconcile_background(self) -> bool:
+        """Make the worker match the settings. Returns whether it runs."""
+        with self._lock:
+            wanted = self._background_wanted()
+            running = self._bg_worker is not None and self._bg_worker.running
+            if wanted is not None and running and wanted == self._bg_running:
+                return True
+            self._stop_background_worker()
+            if wanted is None:
+                return False
+            config, for_shadow = wanted
+            self._bg_worker = self._worker_factory(
+                self._on_background_event if for_shadow else _ignore_event,
+                config=config,
+                data_dir=self.data_dir,
+                clock=self._clock,
+                use_os_hooks=self._use_os_hooks,
+                semantic_discovery=self.discovery,
+            )
+            self._bg_running = wanted
+            self._bg_worker.start()
+            return True
+
+    def discovery_state(self) -> dict[str, Any]:
+        """Whether Discovery observes now and, if not, the one thing missing."""
+        with self._lock:
+            level = self.discovery.effective_policy()["tier"]
+            active = self._observer is not None and self._observer.enabled
+            waiting: str | None = None
+            if not self.discovery.background_allowed():
+                waiting = "org_policy"
+            elif level == "L0_off":
+                waiting = "discovery_off"
+            elif not active:
+                waiting = "shadow_mode_off"
+            elif self._observer.paused:
+                waiting = "paused"
+            running = self._bg_worker is not None and self._bg_worker.running
+            return {
+                "level": level,
+                "observing": bool(running and waiting is None),
+                "waiting_for": waiting,
+            }
 
     def set_background(
         self,
@@ -305,36 +389,26 @@ class ShadowModeService:
                 if isinstance(target_window_owner, str) and target_window_owner.strip()
                 else None
             )
-            excluded_tuple = (
-                tuple(str(x).strip() for x in excluded_apps if str(x).strip())
+            if enabled and not self.discovery.background_allowed():
+                raise PermissionError(
+                    "your organization's policy doesn't allow background observation"
+                )
+            excluded = (
+                [str(x).strip() for x in excluded_apps if str(x).strip()]
                 if excluded_apps is not None
-                else self._bg_config.excluded_apps
-            )
-            self._bg_config = BackgroundObservationConfig(
-                enabled=bool(enabled),
-                target_window_owner=target_clean,
-                excluded_apps=excluded_tuple,
-                pause_on_call=bool(pause_on_call),
+                else list(self._load_background_config().excluded_apps)
             )
             self._write_json(
                 self._background_path,
                 {
-                    "enabled": self._bg_config.enabled,
-                    "target_window_owner": self._bg_config.target_window_owner,
-                    "excluded_apps": list(self._bg_config.excluded_apps),
-                    "pause_on_call": self._bg_config.pause_on_call,
+                    "enabled": bool(enabled),
+                    "target_window_owner": target_clean,
+                    "excluded_apps": excluded,
+                    "pause_on_call": bool(pause_on_call),
                 },
             )
-            self._stop_background_worker()
-            if self._bg_config.enabled and not self._observer.paused:
-                self._bg_worker = BackgroundObservationWorker(
-                    self._on_background_event,
-                    config=self._bg_config,
-                    data_dir=self.data_dir,
-                    clock=self._clock,
-                    use_os_hooks=use_os_hooks,
-                )
-                self._bg_worker.start()
+            self._use_os_hooks = use_os_hooks
+            self.reconcile_background()
         self._emit_state()
         return self.status()
 
@@ -346,9 +420,7 @@ class ShadowModeService:
                 current = self._ledger().current()
                 ack = current.acknowledged_at if current is not None else None
             bg_running = bool(active and self._bg_worker is not None and self._bg_worker.running)
-            bg_cfg = (
-                self._bg_config if self._bg_worker is not None else self._load_background_config()
-            )
+            bg_cfg = self._load_background_config()
             watches: str | None = None
             if bg_running:
                 watches = "background"
@@ -366,6 +438,8 @@ class ShadowModeService:
                 "epoch_ends_at": self._observer.epoch_ends_at if active else None,
                 "watches": watches,
                 "background_active": bg_running,
+                "background_enabled": bg_cfg.enabled,
+                "discovery": self.discovery_state(),
                 "background_target_window": bg_cfg.target_window_owner,
                 "background_pause_on_call": bg_cfg.pause_on_call,
                 "background_excluded_apps": list(bg_cfg.excluded_apps),
@@ -399,6 +473,7 @@ class ShadowModeService:
             ack = self._ledger().acknowledge(str(notice_sha256), now=self._clock())
             self._start(shadow, ack)
             self._write_json(self._state_path, {"active": True, "paused": False})
+            self.reconcile_background()
         self._emit_state()
         return self.status()
 
@@ -435,6 +510,7 @@ class ShadowModeService:
             self._start(shadow, ack)
             if state.get("paused"):
                 self._observer.pause()
+            self.reconcile_background()
         self._emit_state()
         return True
 
@@ -484,9 +560,11 @@ class ShadowModeService:
         """
 
         self._stop_scanner()
-        self._stop_background_worker()
         with self._lock:
+            # Under the lock and with no observer, so a policy refresh or
+            # another command can't start a worker again after this.
             observer, self._observer = self._observer, None
+            self._stop_background_worker()
             key_deleted = True
             if observer is not None:
                 key_deleted = observer.shutdown() is not False
@@ -521,20 +599,56 @@ class ShadowModeService:
                 raise RuntimeError("shadow mode is off")
             self._observer.unpause()
             self._write_json(self._state_path, {"active": True, "paused": False})
+            self.reconcile_background()
         self._emit_state()
         return self.status()
 
+    def purge(self) -> dict[str, Any]:
+        """Erase what shadow mode and Discovery kept, and go on with new keys.
+
+        Drafts a person saved and the ignore list stay. The worker stops first
+        and starts again afterwards, if it was on.
+        """
+
+        with self._lock:
+            self._stop_background_worker()
+            key_deleted = True
+            self._pending.clear()
+            observer = self._observer
+            if observer is not None and observer.enabled:
+                ack, paused = observer.acknowledgement, observer.paused
+                key_deleted = observer.shutdown() is not False
+                self._observer = None
+                for name in _BUFFER_FILES:
+                    try:
+                        (self.dir / name).unlink()
+                    except FileNotFoundError:
+                        pass
+                self._start(_capture_shadow(), ack)
+                if paused:
+                    self._observer.pause()
+            result = self.discovery.purge()
+            self.reconcile_background()
+        self._emit_state()
+        return {**result, "shadow_purged": True, "key_deleted": key_deleted}
+
     def purge_and_disable(self) -> dict[str, Any]:
-        """Delete everything shadow mode kept, record the revocation, turn off."""
+        """Delete everything shadow mode and Discovery kept, record the
+        revocation, and turn both off."""
 
         self._stop_scanner()
-        self._stop_background_worker()
         with self._lock:
+            # Under the lock and with no observer, so a policy refresh or
+            # another command can't start a worker again after this.
             observer, self._observer = self._observer, None
+            self._stop_background_worker()
             if observer is not None:
                 key_deleted = observer.purge_and_disable() is not False
             else:
                 key_deleted = self._purge_without_observer()
+            if self.discovery.get_policy()["tier"] != "L0_off":
+                self.discovery.set_policy(tier="L0_off")
+            self.discovery.purge()
             self._pending.clear()
             shutil.rmtree(self._drafts_dir, ignore_errors=True)
             for name in (*_BUFFER_FILES, "ignored.json"):
@@ -647,6 +761,8 @@ class ShadowModeService:
         def loop() -> None:
             while not self._stop.wait(self._scan_interval_s):
                 try:
+                    # Signing in or out changes which policy applies.
+                    self.reconcile_background()
                     self.scan()
                 except Exception as exc:
                     logger.warning("shadow scan failed: {}", type(exc).__name__)
@@ -674,9 +790,11 @@ class ShadowModeService:
         """
 
         self._stop_scanner()
-        self._stop_background_worker()
         with self._lock:
+            # Under the lock and with no observer, so a policy refresh or
+            # another command can't start a worker again after this.
             observer, self._observer = self._observer, None
+            self._stop_background_worker()
             if observer is not None:
                 try:
                     observer.shutdown()

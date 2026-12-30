@@ -279,6 +279,7 @@ class EngineDispatcher:
         # Shadow mode: built on first use, never from config or a remote
         # policy. Its commands are served on the Tauri window wire only.
         self._shadow: Any = None
+        self._discovery: Any = None
         self._shadow_resumed = False
         self.services.live_tap_provider = self._shadow_live_tap
         self._handlers: dict[str, Callable[..., dict | None]] = {}
@@ -459,12 +460,40 @@ class EngineDispatcher:
                 from openadapt_desktop.shadow_mode import ShadowModeService
 
                 self._shadow = ShadowModeService(
-                    self.config.data_dir, emit=lambda *a: self.emit(*a)
+                    self.config.data_dir,
+                    emit=lambda *a: self.emit(*a),
+                    discovery=self.discovery,
                 )
             if not self._shadow_resumed:
                 self._shadow_resumed = True
                 self._shadow.resume()
             return self._shadow
+
+    @property
+    def discovery(self) -> Any:
+        """The one Discovery service, bound to this computer's Cloud host."""
+        with self._shadow_lock:
+            if self._discovery is None:
+                from openadapt_desktop.policy import fetch_effective_policy
+                from openadapt_desktop.semantic_discovery import shared_discovery_service
+
+                # Kept only once it knows its Cloud host, so no other thread
+                # can use it before the organization's policy applies.
+                service = shared_discovery_service(self.config.data_dir)
+                service.connect_cloud(lambda: self.config.hosted_host, fetch_effective_policy)
+                self._discovery = service
+            return self._discovery
+
+    def _org_policy_changed(self) -> None:
+        """A new organization policy applies at once, also to a running worker."""
+        if self._discovery is None:
+            return
+        self._discovery.reload_org_policy()
+        if self._shadow is not None:
+            try:
+                self._shadow.reconcile_background()
+            except (OSError, ValueError) as exc:
+                logger.warning("Background observation not updated: {}", type(exc).__name__)
 
     def _shadow_live_tap(self) -> Any:
         if self._shadow is None:
@@ -6308,7 +6337,9 @@ class EngineDispatcher:
         from openadapt_desktop import policy as policy_mod
 
         try:
-            return policy_mod.resolve_effective_policy(self.config.hosted_host)
+            resolved = policy_mod.resolve_effective_policy(self.config.hosted_host)
+            self._org_policy_changed()
+            return resolved
         except Exception as exc:  # defensive: resolver shouldn't raise, but never crash
             logger.warning("get_effective_policy fell back to fail-closed: {e}", e=exc)
             return policy_mod.harden_safety(
@@ -6336,6 +6367,7 @@ class EngineDispatcher:
                 policy_mod.fetch_effective_policy(self.config.hosted_host)
             )
             hardened["source"] = "network"
+            self._org_policy_changed()
             return hardened
         except policy_mod.PolicyFetchError as exc:
             logger.warning("refresh_policy fetch failed ({e}); resolving fail-closed", e=exc)

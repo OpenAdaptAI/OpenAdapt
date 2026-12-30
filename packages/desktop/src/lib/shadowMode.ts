@@ -3,6 +3,13 @@
 // openadapt_desktop/shadow_mode.py. OpenAdapt never sends shadow mode data off
 // this computer.
 
+/** Whether Discovery observes now and, if not, the one thing it waits for. */
+export interface DiscoveryBackground {
+  level: string;
+  observing: boolean;
+  waiting_for: "org_policy" | "discovery_off" | "shadow_mode_off" | "paused" | null;
+}
+
 export interface ShadowStatus {
   /** False until the engine has answered, so the UI never guesses "off". */
   known: boolean;
@@ -17,7 +24,12 @@ export interface ShadowStatus {
   keys_in_keychain: boolean;
   epoch_ends_at: number | null;
   watches: "recordings" | "background" | null;
+  /** The worker runs, for Shadow mode, Discovery or both. */
   background_active: boolean;
+  /** The person asked Shadow mode itself to observe in the background. */
+  background_enabled: boolean;
+  /** True while Discovery is one of the things the worker runs for. */
+  discovery_observing: boolean;
   background_target_window: string | null;
   background_pause_on_call: boolean;
   background_excluded_apps: string[];
@@ -73,6 +85,8 @@ export const SHADOW_OFF: ShadowStatus = {
   epoch_ends_at: null,
   watches: null,
   background_active: false,
+  background_enabled: false,
+  discovery_observing: false,
   background_target_window: null,
   background_pause_on_call: true,
   background_excluded_apps: [
@@ -114,6 +128,11 @@ export function readShadowStatus(raw: unknown): ShadowStatus {
           ? "recordings"
           : null,
     background_active: active && r.background_active === true,
+    // An older engine reports only whether the worker runs.
+    background_enabled: active && (r.background_enabled ?? r.background_active) === true,
+    discovery_observing:
+      active &&
+      (raw as { discovery?: Partial<DiscoveryBackground> }).discovery?.observing === true,
     background_target_window:
       typeof r.background_target_window === "string"
         ? r.background_target_window

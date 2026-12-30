@@ -476,6 +476,28 @@ def load_cached_policy(
     return policy
 
 
+def cached_org_settings(host: str) -> tuple[str, dict[str, Any] | None]:
+    """The organization's own settings from the cached policy, for discovery.
+
+    Never uses the network. Returns ``("none", None)`` when this computer isn't
+    signed in to ``host``, ``("active", org)`` for a usable cached policy, and
+    ``("unavailable", None)`` when it is signed in but the cache is missing,
+    too old or bound to another sign-in. A caller must treat the last one as a
+    refusal. A policy whose ``org`` isn't an object returns ``("malformed", None)``.
+    """
+    try:
+        if not token_for_host(host):
+            return "none", None
+        policy = load_cached_policy(host)
+    except Exception as exc:  # a keychain or disk error isn't "no organization"
+        logger.warning("Could not read the organization policy: {}", type(exc).__name__)
+        return "unavailable", None
+    if policy is None:
+        return "unavailable", None
+    org = policy.get("org")
+    return ("active", dict(org)) if isinstance(org, dict) else ("malformed", None)
+
+
 def harden_safety(policy: dict[str, Any]) -> dict[str, Any]:
     """Return ``policy`` with a fully-populated, fail-closed ``safety`` block.
 

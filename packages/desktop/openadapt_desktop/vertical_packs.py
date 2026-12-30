@@ -301,8 +301,8 @@ class VerticalPack:
     )
     fallback_steps: tuple[str, ...] = ()
     scrubber_patterns: tuple[ScrubPattern, ...] = BASE_SCRUBBERS
-    #: Private-site tokens (see ``sensitivity_gate.PRIVATE_DOMAIN_TOKENS``)
-    #: that a person may approve for a workspace that uses this pack.
+    #: Sites blocked by default (``sensitivity_gate.APPROVABLE_SITES``) that a
+    #: person may approve for a workspace that uses this pack.
     allowed_sensitivity_overrides: tuple[str, ...] = ()
     _by_role: Mapping[str, OutputField] = field(init=False, repr=False, compare=False)
 
@@ -410,14 +410,22 @@ class VerticalPackRegistry:
 
 def sensitivity_overrides_for_workspace(
     data_dir: Path, workspace_id: str, registry: VerticalPackRegistry | None = None
-) -> tuple[str, ...]:
-    """Private-site tokens the workspace's own pack allows, or none."""
+) -> tuple[str, ...] | None:
+    """Default-blocked sites the workspace's own pack allows.
+
+    ``None`` when no such workspace exists, so no pack applies. A workspace
+    file that can't be read allows none.
+    """
 
     path = Path(data_dir) / "clients" / workspace_id / "workspace.json"
     try:
         if path.is_symlink():
             return ()
-        meta = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        meta = json.loads(text)
         return (registry or BUILTIN_PACKS).get(meta.get("pack_id")).allowed_sensitivity_overrides
     except (OSError, ValueError, AttributeError):
         return ()
@@ -812,6 +820,7 @@ FINANCE_AP_CLAIMS = VerticalPack(
         "bmo.com",
         "cibc.com",
         "workday.com",
+        "myworkday.com",
     ),
     sample_workspace=SampleWorkspace(
         workspace_id="synthetic-finance-demo",

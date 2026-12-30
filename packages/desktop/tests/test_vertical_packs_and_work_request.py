@@ -20,7 +20,7 @@ from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.db import IndexDB
 from openadapt_desktop.dispatch import EngineDispatcher, EngineServices
 from openadapt_desktop.semantic_discovery import SemanticDiscoveryService
-from openadapt_desktop.sensitivity_gate import PRIVATE_DOMAIN_TOKENS, evaluate_sensitivity
+from openadapt_desktop.sensitivity_gate import APPROVABLE_SITES, evaluate_sensitivity
 from openadapt_desktop.socket_server import _SOCKET_COMMANDS
 from openadapt_desktop.ticket_workbench import (
     TicketWorkbenchService,
@@ -528,20 +528,34 @@ def test_private_sites_need_both_the_pack_and_an_approved_site(tmp_path: Path) -
     discovery.set_policy(allowed_origins=[site])
     assert see("clinic") == "native_semantic_step"
     assert see("msp") == "private_surface_skipped"  # approval alone isn't enough
-    assert see("unknown") == "private_surface_skipped"
+    # With no workspace there is no pack to narrow it: naming the site decides.
+    assert see("unknown") == "native_semantic_step"
+    # A workspace whose file can't be read allows no private site.
+    (tmp_path / "clients" / "clinic" / "workspace.json").write_text("{", encoding="utf-8")
+    assert see("clinic") == "private_surface_skipped"
+    bench.create_client(client_id="clinic-2", pack_id="healthcare_intake")
+    assert see("clinic-2") == "native_semantic_step"
     # A password field stays blocked on an approved private site.
-    assert see("clinic", is_password_field=True) == "auth_delegate_suggested"
-    assert see("clinic", field_value="4111 1111 1111 1111") == "private_surface_skipped"
+    assert see("clinic-2", is_password_field=True) == "auth_delegate_suggested"
+    assert see("clinic-2", field_value="4111 1111 1111 1111") == "private_surface_skipped"
 
 
-def test_overrides_lift_only_the_named_sites() -> None:
+def test_a_pack_only_narrows_what_a_person_named() -> None:
     for pack in BUILTIN_PACKS.all():
-        assert set(pack.allowed_sensitivity_overrides) <= set(PRIVATE_DOMAIN_TOKENS)
-    allowed = BUILTIN_PACKS.get("healthcare_intake").allowed_sensitivity_overrides
-    blocked = evaluate_sensitivity(
-        browser_origin="https://paypal.com", private_domain_overrides=allowed
-    )
-    assert blocked.blocked is True
+        assert set(pack.allowed_sensitivity_overrides) <= set(APPROVABLE_SITES)
+    clinic = BUILTIN_PACKS.get("healthcare_intake").allowed_sensitivity_overrides
+    finance = BUILTIN_PACKS.get("finance_ap_claims").allowed_sensitivity_overrides
+
+    def blocked(site: str, named: list[str], pack: tuple[str, ...]) -> bool:
+        return evaluate_sensitivity(
+            browser_origin=f"https://{site}", approved_origins=named, pack_sites=pack
+        ).blocked
+
+    assert blocked("paypal.com", ["paypal.com"], clinic)
+    assert blocked("wd5.myworkday.com", [], finance)
+    assert not blocked("wd5.myworkday.com", ["wd5.myworkday.com"], finance)
+    # No pack and no approval opens personal mail.
+    assert blocked("mail.google.com", ["mail.google.com"], ("mail.google.com",))
 
 
 # ----------------------------------------------------------------- proposals
@@ -907,7 +921,9 @@ def test_a_report_with_a_personal_name_or_bad_month_is_not_saved(proof: SimpleNa
 
 def test_the_older_report_command_ignores_counts_it_is_given(proof: SimpleNamespace) -> None:
     dispatcher = SimpleNamespace(
-        config=SimpleNamespace(data_dir=proof.root), services=SimpleNamespace(db=proof.db)
+        config=SimpleNamespace(data_dir=proof.root),
+        services=SimpleNamespace(db=proof.db),
+        discovery=SemanticDiscoveryService(proof.root),
     )
     call = ticket_workbench_handlers(dispatcher)
     report = call["export_msp_monthly_report"](
@@ -915,6 +931,13 @@ def test_the_older_report_command_ignores_counts_it_is_given(proof: SimpleNamesp
     )
     assert report["ok"] is True and report["summary"]["runs"]["total"] == 0
     assert "42" not in json.dumps(report["summary"]["runs"])
+    assert "<footer>" in report["html"]
+    # The organization's badge setting wins over the caller.
+    (proof.root / "org_scope_policy.json").write_text('{"proof_report_badge": false}')
+    bare = call["export_receipt_proof_report"](
+        workspace_id="acme", period="2026-12", show_openadapt_badge=True
+    )
+    assert bare["ok"] is True and "<footer>" not in bare["html"]
 
 
 # ------------------------------------------------------------------ commands

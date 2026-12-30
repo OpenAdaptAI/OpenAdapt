@@ -1400,7 +1400,10 @@ def ticket_workbench_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[s
                 params.get("period") or params.get("period_label") or _month(time.time())
             ).strip(),
             db=dispatcher.services.db,
-            show_openadapt_badge=params.get("show_openadapt_badge", True) is not False,
+            show_openadapt_badge=(
+                params.get("show_openadapt_badge", True) is not False
+                and dispatcher.discovery.org_policy().proof_report_badge is not False
+            ),
         )
 
     return {

@@ -164,12 +164,24 @@ describe("ShadowModeCard", () => {
     );
   });
 
+  it("doesn't offer to stop Shadow mode's observation when only Discovery runs", async () => {
+    // The engine sends Discovery's state nested, not as one flag.
+    const discovery = { level: "L1_structural", observing: true };
+    status = { ...ON, background_active: true, background_enabled: false, ...{ discovery } };
+    render(<ShadowModeCard />);
+    expect(
+      await screen.findByRole("button", { name: "Start background observation" }),
+    ).toBeTruthy();
+    expect(screen.getByText(/It runs for Discovery only now/)).toBeTruthy();
+  });
+
   it("starts opt-in background observation scoped to a VDI window", async () => {
     status = ON;
     vi.mocked(engineInvoke).mockResolvedValueOnce({
       ...ON,
       watches: "background",
       background_active: true,
+      background_enabled: true,
       background_target_window: "WindowsApp",
       background_pause_on_call: true,
       background_events_observed: 3,

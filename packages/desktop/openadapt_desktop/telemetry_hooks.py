@@ -62,7 +62,32 @@ _STAGE_COMMANDS = frozenset(
     }
 )
 
+#: Commands that can start or stop background observation.
+_LIFECYCLE = {
+    "shadow_set_background": "start",
+    "shadow_enable": "start",
+    "set_discovery_policy": "start",
+    "shadow_pause": "pause",
+    "shadow_unpause": "resume",
+    "purge_discovery_log": "purge",
+    "shadow_purge_and_disable": "purge",
+}
+#: Commands whose result says how the organization's policy applies.
+_POLICY_COMMANDS = frozenset(
+    {"get_discovery_policy", "set_discovery_policy", "revoke_scope_approval"}
+)
+_PROVIDER_KINDS = {
+    "1password": "password_manager",
+    "bitwarden": "password_manager",
+    "wincred": "os_store",
+    "keychain": "os_store",
+    "passkey": "passkey",
+    "sso": "sso",
+    "human_handoff": "person",
+}
+
 _last_permissions: Properties | None = None
+_last_policy: Properties | None = None
 
 
 def _send(event: str, properties: Properties | None = None) -> None:
@@ -91,6 +116,8 @@ def _before(dispatcher: Any, cmd: str) -> Properties:
     elif cmd == "teach_branch":
         _send("teach_started", {"mode": "branch"})
     seen: Properties = {"flow_recording": dispatcher._flow_recording is not None}
+    if cmd in _LIFECYCLE:
+        seen["observing"], _level = _observing(dispatcher)
     if cmd in _STAGE_COMMANDS:
         seen["stage"] = _stage(dispatcher)
     return seen
@@ -133,6 +160,18 @@ def _after(
         elif cmd in _SETTINGS:
             _send("settings_changed", {"setting": _SETTINGS[cmd]})
 
+    if error is None:
+        if cmd in _LIFECYCLE and done.get("ok") is not False:
+            _lifecycle(dispatcher, cmd, bool(seen.get("observing")))
+        if cmd in _POLICY_COMMANDS:
+            _policy_enforced(_dict(done.get("org_policy")))
+        if cmd == "run_auth_delegate" and done.get("status") == "awaiting_human_signin":
+            kind = _PROVIDER_KINDS.get(str(done.get("provider")), "other")
+            _send(
+                "auth_handoff_paused",
+                {"provider_kind": kind, "outcome": "awaiting_person"},
+            )
+
     _flow_recording(dispatcher, cmd, seen, error)
     if cmd == "compile_recording" and error is None:
         _compiled(done, "manual", elapsed_ms)
@@ -159,6 +198,44 @@ def _permissions(done: Properties) -> None:
     if answers and answers != _last_permissions:
         _last_permissions = answers
         _send("permission_check_result", answers)
+
+
+def _observing(dispatcher: Any) -> tuple[bool, str | None]:
+    """Whether the background worker runs, and Discovery's level. No names."""
+    shadow = getattr(dispatcher, "_shadow", None)
+    if shadow is None:
+        return False, None
+    status = shadow.status()
+    level = _dict(status.get("discovery")).get("level")
+    return bool(status.get("background_active")), level
+
+
+def _lifecycle(dispatcher: Any, cmd: str, was_observing: bool) -> None:
+    observing, level = _observing(dispatcher)
+    action = _LIFECYCLE[cmd]
+    if action == "start" and (was_observing or not observing):
+        return  # it was running already, or something still keeps it off
+    if action == "resume" and not observing:
+        return
+    if action == "pause" and not was_observing:
+        return
+    _send("discovery_lifecycle", {"action": action, "level": level})
+
+
+def _policy_enforced(org: Properties) -> None:
+    """One event per change, because Settings reads the policy again and again."""
+    global _last_policy
+    if not org.get("enforced"):
+        _last_policy = None
+        return
+    facts = {
+        "policy_source": org.get("source"),
+        "narrowed_count": org.get("narrowed_count"),
+        "fail_closed": org.get("fail_closed"),
+    }
+    if facts != _last_policy:
+        _last_policy = facts
+        _send("cloud_policy_enforced", facts)
 
 
 def _flow_recording(

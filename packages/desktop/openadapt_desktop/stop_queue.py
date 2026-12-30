@@ -777,6 +777,15 @@ _EXCEPTION_CHOICES: dict[str, tuple[Choice, ...]] = {
 EXCEPTION_KIND = "exception"
 
 
+def exception_choices(kind: str) -> list[dict[str, str]]:
+    """The answers a card of this kind offers, in Flow's card format."""
+
+    return [
+        {"id": c.id, "label": c.label, "consequence": c.consequence}
+        for c in _EXCEPTION_CHOICES[kind]
+    ]
+
+
 def card_for_exception(raw: dict) -> dict[str, Any] | None:
     """A card from Flow's exception registry as a queue card, or None.
 
@@ -910,6 +919,7 @@ __all__ = [
     "card_for_resume",
     "choice_for",
     "decision_message",
+    "exception_choices",
     "expired",
     "item_kind",
     "sort_cards",

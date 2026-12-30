@@ -247,6 +247,7 @@ export const CMD = {
   LIST_SCOPE_CANDIDATES: "list_scope_candidates",
   APPROVE_SCOPE_CANDIDATE: "approve_scope_candidate",
   DENY_SCOPE_CANDIDATE: "deny_scope_candidate",
+  REVOKE_SCOPE_APPROVAL: "revoke_scope_approval",
   BUILD_AUTH_DELEGATE: "build_auth_delegate",
   PROBE_AUTH_PROVIDER: "probe_auth_provider",
   RUN_AUTH_DELEGATE: "run_auth_delegate",

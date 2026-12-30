@@ -47,6 +47,7 @@ def usage(monkeypatch, tmp_path: Path, tmp_path_factory):
     monkeypatch.setattr(telemetry, "_post", lambda _url, payload: sent.append(payload))
     monkeypatch.setattr(telemetry, "_start", lambda target: target())
     monkeypatch.setattr(telemetry_hooks, "_last_permissions", None)
+    monkeypatch.setattr(telemetry_hooks, "_last_policy", None)
     return SimpleNamespace(
         sent=sent,
         names=lambda: [payload["event"] for payload in sent],
@@ -110,6 +111,9 @@ def test_every_hooked_command_exists(tmp_path: Path) -> None:
         *telemetry_hooks._SIGN_IN,
         *telemetry_hooks._SETTINGS,
         *telemetry_hooks._STAGE_COMMANDS,
+        *telemetry_hooks._LIFECYCLE,
+        *telemetry_hooks._POLICY_COMMANDS,
+        "run_auth_delegate",
         *("teach_branch", "pairing_allow", "pairing_switch", "set_config"),
         *("check_permissions", "request_input_monitoring", "start_recording"),
     }
@@ -299,6 +303,117 @@ def test_a_broken_hook_never_changes_a_command(usage, monkeypatch) -> None:
 
     monkeypatch.setattr(telemetry_hooks, "_before", broken)
     assert _observe("run_workflow", {"outcome": "VERIFIED"}) == {"outcome": "VERIFIED"}
+
+
+# ------------------------------------------- discovery and sign-in handoffs
+
+
+class _Shadow:
+    def __init__(self, observing: bool) -> None:
+        self.observing = observing
+
+    def status(self) -> dict[str, Any]:
+        discovery = {"level": "L2_local_semantic", "waiting_for": "Jane Roe"}
+        return {"background_active": self.observing, "discovery": discovery, **PRIVATE}
+
+
+@pytest.mark.parametrize(
+    ("cmd", "before", "after", "action"),
+    [
+        ("set_discovery_policy", False, True, "start"),
+        ("shadow_set_background", False, True, "start"),
+        ("set_discovery_policy", True, True, None),
+        ("set_discovery_policy", False, False, None),
+        ("shadow_pause", True, False, "pause"),
+        ("shadow_pause", False, False, None),
+        ("shadow_unpause", False, True, "resume"),
+        ("purge_discovery_log", True, True, "purge"),
+        ("purge_discovery_log", False, False, "purge"),
+    ],
+)
+def test_discovery_reports_real_changes_only(usage, cmd, before, after, action) -> None:
+    usage.share()
+    engine = _Engine()
+    engine._shadow = _Shadow(before)
+
+    def handler(**_params: Any) -> dict[str, Any]:
+        engine._shadow.observing = after
+        return {"ok": True, **PRIVATE}
+
+    telemetry_hooks.observe(engine, cmd, dict(PRIVATE), handler)
+    sent = [p["properties"] for p in usage.sent if p["event"] == "discovery_lifecycle"]
+    assert [p["action"] for p in sent] == ([action] if action else [])
+    assert all(p["level"] == "L2_local_semantic" for p in sent)
+    _assert_private(usage)
+
+
+def test_an_organizations_policy_is_reported_by_size_and_once(usage) -> None:
+    usage.share()
+    org = {
+        "enforced": True,
+        "source": "cloud",
+        "narrowed": ["clinic.example"],
+        "narrowed_count": 2,
+        "fail_closed": False,
+        **PRIVATE,
+    }
+    _observe("get_discovery_policy", {"ok": True, "org_policy": org, **PRIVATE})
+    _observe("get_discovery_policy", {"ok": True, "org_policy": org})
+    assert usage.names() == ["cloud_policy_enforced"]
+    got = usage.last()
+    assert (got["policy_source"], got["narrowed_count"], got["fail_closed"]) == ("cloud", 2, False)
+    _observe("get_discovery_policy", {"ok": True, "org_policy": {**org, "fail_closed": True}})
+    assert usage.names() == ["cloud_policy_enforced"] * 2 and usage.last()["fail_closed"] is True
+    _observe("get_discovery_policy", {"ok": True, "org_policy": {"enforced": False}})
+    assert len(usage.sent) == 2
+    _assert_private(usage)
+
+
+@pytest.mark.parametrize("source", ["cloud", "org_file"])
+def test_every_policy_source_survives_the_redaction(usage, source) -> None:
+    usage.share()
+    org = {"enforced": True, "source": source, "narrowed_count": 0, "fail_closed": True}
+    _observe("set_discovery_policy", {"ok": True, "org_policy": org})
+    got = usage.last()
+    assert (got["policy_source"], got["narrowed_count"], got["fail_closed"]) == (source, 0, True)
+
+
+@pytest.mark.parametrize("level", ["L0_off", "L1_structural", "L2_local_semantic", None])
+def test_every_level_survives_the_redaction(usage, level) -> None:
+    usage.share()
+    engine = _Engine()
+    if level is not None:
+        engine._shadow = _Shadow(False)
+        engine._shadow.status = lambda: {"discovery": {"level": level}}
+    telemetry_hooks.observe(engine, "purge_discovery_log", {}, lambda **_p: {"ok": True})
+    assert usage.names() == ["discovery_lifecycle"]
+    assert usage.last()["action"] == "purge" and usage.last().get("level") == level
+
+
+@pytest.mark.parametrize("provider", sorted(telemetry_hooks._PROVIDER_KINDS))
+def test_every_sign_in_method_survives_the_redaction(usage, provider) -> None:
+    from openadapt_desktop.sensitivity_gate import VAULT_AUTH_PROVIDERS
+
+    usage.share()
+    assert set(telemetry_hooks._PROVIDER_KINDS) == set(VAULT_AUTH_PROVIDERS)
+    _observe("run_auth_delegate", {"status": "awaiting_human_signin", "provider": provider})
+    assert usage.last()["provider_kind"] == telemetry_hooks._PROVIDER_KINDS[provider]
+
+
+@pytest.mark.parametrize(
+    ("provider", "kind"),
+    [("1password", "password_manager"), ("keychain", "os_store"), ("Jane Roe", "other")],
+)
+def test_a_sign_in_handoff_names_the_kind_only(usage, provider, kind) -> None:
+    usage.share()
+    paused = {"ok": False, "status": "awaiting_human_signin", "provider": provider, **PRIVATE}
+    _observe("run_auth_delegate", paused)
+    assert usage.names() == ["auth_handoff_paused"]
+    assert usage.last()["provider_kind"] == kind
+    assert usage.last()["outcome"] == "awaiting_person"
+    _observe("run_auth_delegate", {"ok": False, "reason": "client_tenant_mismatch"})
+    assert len(usage.sent) == 1
+    _assert_private(usage)
 
 
 # ------------------------------------------------------------ the window

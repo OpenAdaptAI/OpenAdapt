@@ -196,7 +196,7 @@ SETTING_KEYS = _words(
 OUTCOMES = _words(
     "completed failed cancelled refused unknown success halt promoted not_promoted "
     "passed not_passed confirmed refuted uncertain blocked unchecked verified "
-    "not_verified VERIFIED COMPLETED_UNVERIFIED HALTED FAILED PASSED ROLLED_BACK"
+    "not_verified awaiting_person VERIFIED COMPLETED_UNVERIFIED HALTED FAILED PASSED ROLLED_BACK"
 )
 
 _BUCKETS: dict[str, tuple[tuple[float, str], ...]] = {
@@ -283,6 +283,13 @@ PROPERTIES: dict[str, frozenset[str] | str] = {
     "method": _words("browser paste pairing"),
     "check": _words("practice qualification_case certification"),
     "count": COUNT,
+    # Discovery and sign-in handoffs
+    "policy_source": _words("cloud org_file none"),
+    "narrowed_count": COUNT,
+    "fail_closed": BOOL,
+    "action": _words("start pause resume purge"),
+    "level": _words("L0_off L1_structural L2_local_semantic"),
+    "provider_kind": _words("password_manager os_store passkey sso person other"),
     # wrap and Seals
     "framework": FRAMEWORKS,
     "wrap_path": _words("callable proxy transducer auto_compile"),
@@ -357,6 +364,9 @@ _EVENT_KEYS: dict[str, tuple[str, ...]] = {
     "update_check": ("update_available",),
     "update_clicked": (),
     "crash_recovered": ("count",),
+    "cloud_policy_enforced": ("policy_source", "narrowed_count", "fail_closed"),
+    "discovery_lifecycle": ("action", "level"),
+    "auth_handoff_paused": ("provider_kind", "outcome"),
     # wrap and Seals
     "wrap_initialized": ("framework", "wrap_path", "reopen_checked"),
     "wrap_run_completed": (
