@@ -247,7 +247,14 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
                 ref_y0,
             )
             if has_vertical_divider(
-                pixels, gap_x0, gap_x1, s_y0, s_y1, ref_bg, step_thresh=_RULE_STEP
+                pixels,
+                gap_x0,
+                gap_x1,
+                s_y0,
+                s_y1,
+                ref_bg,
+                step_thresh=_RULE_STEP,
+                ref_x_range=(left_box[0], right_box[0] + right_box[2]),
             ):
                 return False
         seed = np.zeros(roi.shape[:2], dtype=bool)
@@ -467,6 +474,7 @@ def _point_in_same_control(
                         s_y1,
                         bg_color,
                         step_thresh=_RULE_STEP,
+                        ref_x_range=(bx, bx + bw),
                     ):
                         return False
                 seed = np.zeros(roi.shape[:2], dtype=bool)

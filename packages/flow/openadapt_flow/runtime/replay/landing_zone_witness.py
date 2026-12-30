@@ -365,7 +365,15 @@ def _is_empty_box(reference: np.ndarray) -> bool:
         border_seed[-1, :] = True
         border_seed[:, 0] = True
         border_seed[:, -1] = True
-        outer_bg = surface_reachable(reference, border_seed, max_step=_EDGE_STEP / 2)
+        # Flood outer background from the 4 corners so side-clipped buttons
+        # (e.g. 50x36 or 24x36 where the button touches left/right edges while
+        # the outer page fills top/bottom corners) stay cleanly enclosed.
+        corner_seed = np.zeros((h_img, w_img), dtype=bool)
+        corner_seed[0, 0] = True
+        corner_seed[0, -1] = True
+        corner_seed[-1, 0] = True
+        corner_seed[-1, -1] = True
+        outer_bg = surface_reachable(reference, corner_seed, max_step=_EDGE_STEP / 2)
         enclosed = ~outer_bg
         grad = _local_gradient(reference)
         flat = grad < _EDGE_STEP / 2
@@ -388,8 +396,18 @@ def _is_empty_box(reference: np.ndarray) -> bool:
             bounded_h = not bool(fill[:, 0].any() or fill[:, -1].any())
             bounded_v = not bool(fill[0, :].any() or fill[-1, :].any())
             if bounded_h or bounded_v:
-                ew = max(1, x1 - x0 + 1)
-                eh = max(1, y1 - y0 + 1)
+                # Measure the enclosing control's OWN connected component in
+                # `~outer_bg` so unrelated page rules/borders elsewhere in the
+                # crop cannot distort (ew, eh).
+                enc_seed = fill & enclosed
+                if enc_seed.any():
+                    enc_comp = _mask_reachable(enclosed, enc_seed)
+                    eys, exs = np.nonzero(enc_comp)
+                    ew = max(1, int(exs.max() - exs.min() + 1))
+                    eh = max(1, int(eys.max() - eys.min() + 1))
+                else:
+                    ew = max(1, x1 - x0 + 1)
+                    eh = max(1, y1 - y0 + 1)
                 not_fill = ~fill
                 outside = _mask_reachable(not_fill, border_seed)
                 holes = not_fill & ~outside
@@ -397,18 +415,28 @@ def _is_empty_box(reference: np.ndarray) -> bool:
                     fys, fxs = np.nonzero(fill)
                     fw = int(fxs.max() - fxs.min() + 1)
                     fh = int(fys.max() - fys.min() + 1)
-                    if fw / ew >= 0.55 and fh / eh >= 0.40:
+                    solidity = float(fill.sum()) / max(1, fw * fh)
+                    if solidity >= 0.75 and fw / ew >= 0.55 and fh / eh >= 0.40:
                         return True
                 elif int(holes.sum()) >= 64:
                     # A thick outline (e.g. 6px border) can have more flat
-                    # border pixels than interior fill pixels; if `holes` is
-                    # itself a single uniform hole-free fill spanning most of
-                    # the button, the reference is still an empty outlined box.
-                    if float(arr[holes].std(axis=0).max()) < _DETAIL_STD:
-                        hys, hxs = np.nonzero(holes)
+                    # border pixels than interior fill pixels; accept ONLY when
+                    # `holes` is a SINGLE connected uniform solid fill (never
+                    # multi-bar icons like Pause or text).
+                    hys, hxs = np.nonzero(holes)
+                    h_seed = np.zeros((h_img, w_img), dtype=bool)
+                    h_seed[int(hys[0]), int(hxs[0])] = True
+                    single_hole = bool(
+                        np.array_equal(_mask_reachable(holes, h_seed), holes)
+                    )
+                    if (
+                        single_hole
+                        and float(arr[holes].std(axis=0).max()) < _DETAIL_STD
+                    ):
                         hw = int(hxs.max() - hxs.min() + 1)
                         hh = int(hys.max() - hys.min() + 1)
-                        if hw / ew >= 0.55 and hh / eh >= 0.40:
+                        h_solidity = float(holes.sum()) / max(1, hw * hh)
+                        if h_solidity >= 0.75 and hw / ew >= 0.55 and hh / eh >= 0.40:
                             return True
     return False
 
@@ -553,14 +581,19 @@ def has_vertical_divider(
     surf_y1: int,
     bg_color: np.ndarray,
     step_thresh: float = _EDGE_STEP,
+    ref_x_range: Optional[tuple[int, int]] = None,
 ) -> bool:
-    """True when ``[x0, x1)`` contains an isolated uniform vertical divider across ``[surf_y0, surf_y1)``.
+    """True when ``[x0, x1)`` contains a uniform vertical divider across ``[surf_y0, surf_y1)``.
 
-    Groups consecutive uniform-color vertical-bar columns (handling 1px, 2px, or
-    wider dividers) spanning >=70% of the control's actual vertical surface
-    height, and requires >=90% background on BOTH immediate flanking columns so
-    glyph stems with attached horizontal strokes (e.g. 'E', 'd', 't', 'K' even
-    in an 18px font inside a 16px button) are never mistaken for dividers.
+    Groups consecutive uniform-color vertical-bar columns (1px, 2px, or wider)
+    spanning >=70% of the control's actual vertical surface height. To separate
+    genuine dividers (even when 1px beside an antialiased glyph like 't') from
+    tall glyph stems (e.g. 'l' in 20px 'Hold' or 'K' in 20px 'OK'), compares the
+    bar's vertical span against the adjacent text in ``ref_x_range``:
+    - If the bar extends strictly above or below the adjacent text glyphs AND
+      at least one flank is >=90% background, it is a divider.
+    - If it spans 100% of the surface height with >=95% background on both
+      flanks, it is a full-height divider.
     """
     surf_h = surf_y1 - surf_y0
     pw = int(pixels.shape[1])
@@ -590,7 +623,17 @@ def has_vertical_divider(
                 col_runs.append((best_end - best, best_end))
                 continue
         col_runs.append(None)
-    # Inspect each maximal contiguous group of candidate divider columns.
+    # Precompute reference non-background mask for comparing divider height
+    # against adjacent text glyphs.
+    rx0, rx1 = (
+        (max(0, ref_x_range[0]), min(pw, ref_x_range[1]))
+        if ref_x_range is not None
+        else (max(0, x0 - 24), min(pw, x1 + 24))
+    )
+    ref_diff: Optional[np.ndarray] = None
+    if rx1 > rx0:
+        ref_band = pixels[surf_y0:surf_y1, rx0:rx1].astype(np.float32)
+        ref_diff = np.abs(ref_band - bg_color).max(axis=2) >= step_thresh
     idx = 0
     ncols = len(col_runs)
     while idx < ncols:
@@ -614,7 +657,31 @@ def has_vertical_divider(
         flank_r = pixels[surf_y0 + y_top : surf_y0 + y_bot, right_x].astype(np.float32)
         l_bg = float((np.abs(flank_l - bg_color).max(axis=1) < step_thresh).mean())
         r_bg = float((np.abs(flank_r - bg_color).max(axis=1) < step_thresh).mean())
-        if min(l_bg, r_bg) >= 0.75 and max(l_bg, r_bg) >= 0.90:
+        # Full-height flush divider with clean background on both sides.
+        if y_top == 0 and y_bot == surf_h and l_bg >= 0.95 and r_bg >= 0.95:
+            return True
+        if max(l_bg, r_bg) < 0.90:
+            continue
+        # Compare bar vertical extent against other foreground glyphs in the
+        # reference horizontal window (excluding the candidate bar itself).
+        if ref_diff is not None:
+            other = ref_diff.copy()
+            b_lo = max(0, x0 + start - rx0)
+            b_hi = min(rx1 - rx0, x0 + end + 1 - rx0)
+            if b_hi > b_lo:
+                other[:, b_lo:b_hi] = False
+            # Exclude columns outside the control's horizontal bounds (e.g.
+            # outer page background when OCR padding starts 1px before the
+            # toolbar edge) where every row differs from bg_color.
+            other[:, other.all(axis=0)] = False
+            other_ys = np.nonzero(other.any(axis=1))[0]
+            if other_ys.size > 0:
+                text_y0 = int(other_ys.min())
+                text_y1 = int(other_ys.max()) + 1
+                if y_top < text_y0 or y_bot > text_y1:
+                    return True
+                continue
+        if min(l_bg, r_bg) >= 0.90:
             return True
     return False
 
@@ -729,6 +796,7 @@ def _crosses_boundary(
                     surf_y0,
                     surf_y1,
                     bg_color,
+                    ref_x_range=(rx0, rx1),
                 ):
                     return True
     return False

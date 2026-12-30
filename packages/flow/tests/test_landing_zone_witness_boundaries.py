@@ -377,3 +377,121 @@ def test_18px_edit_inside_16px_single_button_is_not_mistaken_for_divider(tmp_pat
         crop=_crop(p, (140, 202, 111, 16)),
     )
     assert err is None and b.events == [("click", 208, 210)]
+
+
+def test_empty_4px_outline_with_nearby_rule_and_adjacent_divider_x207_refuse(tmp_path):
+    """Nearby gray rule at x=224 must not break empty-box check; divider at x=207 must refuse."""
+    cx, cy = 195, 222
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle(
+        (cx - 25, cy - 11, cx + 24, cy + 10),
+        radius=6,
+        fill=(37, 99, 235),
+        outline=(20, 60, 170),
+        width=4,
+    )
+    d.line((224, 180, 224, 260), fill=(160, 160, 160), width=1)
+    lv = im.copy()
+    ImageDraw.Draw(lv).text(
+        (cx, cy),
+        "Delete",
+        fill=(64, 126, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    got = verify_landing_zone(
+        _png(lv.resize((500, 400), resample=Image.Resampling.LANCZOS)),
+        (244, 278),
+        reference_crop_png=_crop(_png(im), (163, 204, 64, 36)),
+    )
+    assert not got.corroborated and got.patch_similarity == 0.0
+
+    im2 = Image.new("RGB", (400, 320), (245, 245, 245))
+    d2 = ImageDraw.Draw(im2)
+    d2.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
+    d2.line((207, 204, 207, 216), fill=(255, 255, 255), width=1)
+    d2.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    d2.text(
+        (248, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    p2 = _png(im2)
+    err2, res2, b2 = _act(
+        tmp_path,
+        (208, 210),
+        checked=p2,
+        label="Edit",
+        crop=_crop(p2, (181, 202, 27, 16)),
+    )
+    assert b2.events == []
+    _refused(err2, res2, "label_mismatch")
+
+
+def test_20px_hold_ok_and_tight_pause_play_icons_corroborate(tmp_path):
+    """Positive controls: 20px Hold/OK, 24x24 Pause in 24x36, and 17x17 Play in 46x18 corroborate."""
+    im_h = Image.new("RGB", (400, 320), (245, 245, 245))
+    dh = ImageDraw.Draw(im_h)
+    dh.rectangle((140, 202, 250, 221), fill=(37, 99, 235))
+    dh.text(
+        (195, 212),
+        "Hold",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(20),
+        anchor="mm",
+    )
+    ph = _png(im_h)
+    err_h, _res_h, bh = _act(
+        tmp_path,
+        (181, 212),
+        checked=ph,
+        label="Hold",
+        crop=_crop(ph, (140, 202, 111, 20)),
+    )
+    assert err_h is None and bh.events == [("click", 181, 212)]
+
+    im_ok = Image.new("RGB", (400, 320), (245, 245, 245))
+    dok = ImageDraw.Draw(im_ok)
+    dok.rectangle((140, 202, 250, 221), fill=(37, 99, 235))
+    dok.text(
+        (195, 212),
+        "OK",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(20),
+        anchor="mm",
+    )
+    pok = _png(im_ok)
+    g_ok = verify_landing_zone(
+        pok, (200, 212), reference_crop_png=_crop(pok, (161, 194, 64, 36))
+    )
+    assert g_ok.corroborated and (g_ok.patch_similarity or 0.0) > 0.95, g_ok
+
+    im_pause = Image.new("RGB", (400, 320), (245, 245, 245))
+    dp = ImageDraw.Draw(im_pause)
+    dp.rectangle((183, 210, 206, 233), fill=(37, 99, 235))
+    dp.rectangle((187, 214, 192, 228), fill=(255, 255, 255))
+    dp.rectangle((197, 214, 202, 228), fill=(255, 255, 255))
+    pp = _png(im_pause)
+    g_p = verify_landing_zone(
+        pp, (195, 222), reference_crop_png=_crop(pp, (183, 204, 24, 36))
+    )
+    assert g_p.corroborated and (g_p.patch_similarity or 0.0) > 0.95, g_p
+
+    im_play = Image.new("RGB", (400, 320), (245, 245, 245))
+    dpl = ImageDraw.Draw(im_play)
+    dpl.rectangle((170, 211, 219, 232), fill=(37, 99, 235))
+    dpl.polygon([(187, 214), (187, 230), (203, 222)], fill=(255, 255, 255))
+    ppl = _png(im_play)
+    g_pl = verify_landing_zone(
+        ppl, (195, 222), reference_crop_png=_crop(ppl, (172, 213, 46, 18))
+    )
+    assert g_pl.corroborated and (g_pl.patch_similarity or 0.0) > 0.95, g_pl
