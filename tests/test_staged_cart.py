@@ -442,14 +442,27 @@ def test_verify_staged_cart_readback_parameter_verification() -> None:
     assert ok.verified is True
     assert ok.parameter_mismatches == []
 
-    # Backwards compatibility: dict without 'parameters' still passes.
-    ok_no_params = verify_staged_cart_readback(
-        plan,
-        observed_items=[{"item_id": "line-1"}],
-        observed_cart_status="staged",
-    )
-    assert ok_no_params.status == "verified"
-    assert ok_no_params.verified is True
+    # Failing closed: approved TemplateItem has non-empty parameters, so omitting
+    # 'parameters', passing None, passing {}, or passing a bare string ID MUST fail closed
+    # with reason_code="missing_observed_parameters", hold_required=True, retry_allowed=False.
+    for missing_obs in (
+        [{"item_id": "line-1"}],
+        [{"item_id": "line-1", "parameters": None}],
+        [{"item_id": "line-1", "parameters": {}}],
+        ["line-1"],
+    ):
+        missing_params = verify_staged_cart_readback(
+            plan,
+            observed_items=missing_obs,
+            observed_cart_status="staged",
+        )
+        assert missing_params.status == "mismatch"
+        assert missing_params.verified is False
+        assert missing_params.reason_code == "missing_observed_parameters"
+        assert missing_params.hold_required is True
+        assert missing_params.retry_allowed is False
+        assert len(missing_params.parameter_mismatches) == 1
+        assert "line-1" in missing_params.parameter_mismatches[0]
 
     # Mismatched parameter fails closed with hold_required=True and retry_allowed=False.
     bad = verify_staged_cart_readback(

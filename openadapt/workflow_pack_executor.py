@@ -9,16 +9,12 @@ envelopes wrapping Flow IR bundles on top of ``WorkstationProfile``,
 from __future__ import annotations
 
 import hashlib
-import hmac
-import json
-import math
-import re
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
-from urllib.parse import urlsplit
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -40,9 +36,16 @@ from openadapt.desktop_native_adapter import (
     ActionRiskClass,
     ActionRiskClassifier,
 )
-from openadapt.dialog_guard import DialogGuard, DialogHardHaltError
+from openadapt.device_grant import (
+    DeviceGrantVerificationError,
+    SignedDeviceGrant,
+    sign_device_grant,
+    verify_device_grant,
+)
+from openadapt.dialog_guard import DialogGuard
 from openadapt.dispatch_journal import (
     DispatchJournal,
+    DuplicateOperationError,
     EntityHoldActiveError,
     generate_boot_id,
 )
@@ -51,18 +54,34 @@ from openadapt.staged_cart import (
     StagedCartPlan,
     verify_staged_cart_readback,
 )
+from openadapt.surface_drivers import (
+    InMemorySurfaceDriver,
+    PlaywrightSurfaceDriver,
+    SurfaceDriver,
+    SurfaceDriverError,
+    _call_driver,
+)
 from openadapt.workflow_pack import (
     DEFAULT_MAX_READ_CHARS,
     FlowOperationContract,
     PackWatermarkStore,
-    ReadbackContract,
     SignedWorkflowPack,
     WorkflowPack,
     WorkflowPackVerificationError,
-    compute_flow_bundle_sha256,
     compute_pack_sha256,
     compute_text_sha256,
     verify_workflow_pack,
+)
+from openadapt.workflow_pack_steps import (
+    _MUTATING_ACTIONS,
+    _compute_real_expected_post_state_sha256,
+    _compute_real_pre_state_sha256,
+    _decode_and_extract_steps,
+    _entity_id_matches,
+    _param_str,
+    _resolve_readback_path,
+    _step_val,
+    _validate_json_params,
 )
 from openadapt.workstation_control import ControlChannelError, WorkstationControlRuntime
 from openadapt.workstation_guard import (
@@ -80,27 +99,10 @@ from openadapt.workstation_profile import (
 )
 from openadapt.wrap_sdk import WrapBlockedError
 
-if TYPE_CHECKING:
-    from playwright.sync_api import Page
-
-_T = TypeVar("_T")
 ExecutionStatus = Literal[
     "completed", "paused", "blocked", "failed", "needs_reconciliation"
 ]
 
-_MUTATING_ACTIONS: frozenset[str] = frozenset({"fill", "click"})
-_SUPPORTED_ACTIONS: frozenset[str] = frozenset(
-    {
-        "navigate",
-        "assert_origin",
-        "assert_text",
-        "assert_digest",
-        "assert_state",
-        "read_fields",
-        "fill",
-        "click",
-    }
-)
 _PAUSE_GUARD_CODES: frozenset[str] = frozenset(
     {
         "human_takeover_hold",
@@ -125,365 +127,12 @@ _RECEIPT_STATUS_MAP: dict[str, ExecutionStatus] = {
 _ACTUATOR_ID = "workflow_pack_flow_driver"
 
 
-class SurfaceDriverError(RuntimeError):
-    """Contained driver failure converting arbitrary surface exceptions to RuntimeError."""
-
-    def __init__(self, message: str, *, reason_code: str = "driver_error") -> None:
-        super().__init__(message)
-        self.reason_code = reason_code
-
-
 class _PackAbort(Exception):
     """Internal control-flow exception converting early rejections to PackExecutionResult."""
 
     def __init__(self, result: PackExecutionResult) -> None:
         super().__init__(result.reason_code)
         self.result = result
-
-
-@runtime_checkable
-class SurfaceDriver(Protocol):
-    """Pluggable UI surface driver for governed Flow IR workflow execution."""
-
-    def surface_kind(self) -> str: ...
-    def current_origin(self) -> str: ...
-    def current_path(self) -> str: ...
-    def current_app(self) -> str | None: ...
-    def current_window_title(self) -> str | None: ...
-    def navigate(self, path: str) -> None: ...
-    def read_text(
-        self, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
-    ) -> str: ...
-    def read_control_label(self, selector: str, *, max_chars: int = 256) -> str: ...
-    def fill_text(self, selector: str, value: str) -> None: ...
-    def click(self, selector: str) -> None: ...
-    def readback_fresh_get(
-        self, path: str, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
-    ) -> str: ...
-
-
-def _call_driver(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    """Contain any driver exception (e.g. Playwright TimeoutError) as SurfaceDriverError."""
-    try:
-        return fn(*args, **kwargs)
-    except (WrapBlockedError, SurfaceDriverError, DialogHardHaltError):
-        raise
-    except Exception as exc:
-        raise SurfaceDriverError(
-            f"{type(exc).__name__}: {exc}",
-            reason_code=f"driver_error:{type(exc).__name__}",
-        ) from exc
-
-
-def _require_not_truncated(raw: str, max_chars: int, label: str) -> str:
-    if len(raw) > max_chars:
-        raise SurfaceDriverError(
-            f"{label} length {len(raw)} exceeds max_chars={max_chars}",
-            reason_code="field_truncated",
-        )
-    return raw
-
-
-class InMemorySurfaceDriver:
-    """Deterministic in-memory SurfaceDriver with crash, takeover, and label hooks."""
-
-    def __init__(
-        self,
-        *,
-        origin: str,
-        path: str = "/",
-        app: str | None = None,
-        window_title: str | None = None,
-        surface: str = "web",
-        fields: Mapping[str, str] | None = None,
-        pages: Mapping[str, Mapping[str, str]] | None = None,
-        control_labels: Mapping[str, str] | None = None,
-        on_step_hook: Callable[[str, str], None] | None = None,
-        on_save_hook: Callable[[InMemorySurfaceDriver, str], None] | None = None,
-        crash_after_save: bool = False,
-        crash_on_readback: bool = False,
-        click_exception: BaseException | None = None,
-    ) -> None:
-        self._origin, self._path, self._app = origin.rstrip("/"), path, app
-        self._window_title, self._surface = window_title, surface
-        self._pages: dict[str, dict[str, str]] = {
-            p: dict(f) for p, f in (pages or {}).items()
-        }
-        self._saved_pages: dict[str, dict[str, str]] = {
-            p: dict(f) for p, f in (pages or {}).items()
-        }
-        self._control_labels: dict[str, str] = dict(control_labels or {})
-        if fields is not None:
-            self._pages[self._path] = dict(fields)
-            self._saved_pages[self._path] = dict(fields)
-        elif self._path not in self._pages:
-            self._pages[self._path] = {}
-            self._saved_pages[self._path] = {}
-        self.on_step_hook, self.on_save_hook = on_step_hook, on_save_hook
-        self.crash_after_save = crash_after_save
-        self.crash_on_readback = crash_on_readback
-        self.click_exception = click_exception
-        self.write_count = self.save_count = self.readback_count = 0
-        self.action_log: list[dict[str, Any]] = []
-
-    def set_field(
-        self, selector: str, value: str, *, path: str | None = None, saved: bool = True
-    ) -> None:
-        target = self._path if path is None else path
-        self._pages.setdefault(target, {})[selector] = value
-        if saved:
-            self._saved_pages.setdefault(target, {})[selector] = value
-
-    def set_control_label(self, selector: str, label: str) -> None:
-        self._control_labels[selector] = label
-
-    def get_saved_field(self, selector: str, *, path: str | None = None) -> str:
-        return self._saved_pages.get(self._path if path is None else path, {}).get(
-            selector, ""
-        )
-
-    def surface_kind(self) -> str:
-        return self._surface
-
-    def current_origin(self) -> str:
-        return self._origin
-
-    def current_path(self) -> str:
-        return self._path
-
-    def current_app(self) -> str | None:
-        return self._app
-
-    def current_window_title(self) -> str | None:
-        return self._window_title
-
-    def navigate(self, path: str) -> None:
-        if self.on_step_hook:
-            self.on_step_hook("navigate", path)
-        self._path = path
-        self._pages.setdefault(path, dict(self._saved_pages.get(path, {})))
-        self.action_log.append({"action": "navigate", "path": path})
-
-    def read_text(
-        self, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
-    ) -> str:
-        if self.on_step_hook:
-            self.on_step_hook("read_text", selector)
-        active = self._pages.setdefault(self._path, {})
-        if selector not in active:
-            raise SurfaceDriverError(
-                f"selector not found: {selector}", reason_code="selector_not_found"
-            )
-        return _require_not_truncated(
-            active[selector], max_chars, f"field {selector!r}"
-        )
-
-    def read_control_label(self, selector: str, *, max_chars: int = 256) -> str:
-        if self.on_step_hook:
-            self.on_step_hook("read_control_label", selector)
-        if selector not in self._control_labels:
-            raise SurfaceDriverError(
-                f"control label not found: {selector}",
-                reason_code="control_label_missing",
-            )
-        return _require_not_truncated(
-            self._control_labels[selector], max_chars, f"label {selector!r}"
-        )
-
-    def fill_text(self, selector: str, value: str) -> None:
-        if self.on_step_hook:
-            self.on_step_hook("fill_text", selector)
-        self._pages.setdefault(self._path, {})[selector] = value
-        self.write_count += 1
-        self.action_log.append(
-            {"action": "fill_text", "selector": selector, "length": len(value)}
-        )
-
-    def click(self, selector: str) -> None:
-        if self.on_step_hook:
-            self.on_step_hook("click", selector)
-        if self.click_exception is not None:
-            raise self.click_exception
-        self._saved_pages[self._path] = dict(self._pages.setdefault(self._path, {}))
-        self.save_count += 1
-        self.action_log.append({"action": "click", "selector": selector})
-        if self.on_save_hook:
-            self.on_save_hook(self, selector)
-        if self.crash_after_save:
-            raise SurfaceDriverError(
-                "simulated_crash_after_save", reason_code="driver_crash_after_save"
-            )
-
-    def readback_fresh_get(
-        self, path: str, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
-    ) -> str:
-        self.readback_count += 1
-        self.action_log.append(
-            {"action": "readback_fresh_get", "path": path, "selector": selector}
-        )
-        if self.crash_on_readback:
-            raise SurfaceDriverError(
-                "simulated_crash_readback", reason_code="driver_crash_readback"
-            )
-        saved_page = self._saved_pages.get(path)
-        if saved_page is None or selector not in saved_page:
-            raise SurfaceDriverError(
-                f"readback missing: {selector}",
-                reason_code="readback_selector_not_found",
-            )
-        return _require_not_truncated(
-            saved_page[selector], max_chars, f"readback {selector!r}"
-        )
-
-
-class PlaywrightSurfaceDriver:
-    """Governed SurfaceDriver wrapping a live Playwright ``Page`` (never in-page reload)."""
-
-    def __init__(
-        self,
-        page: Page,
-        *,
-        app_name: str = "chromium",
-        timeout_ms: int = 10000,
-        dialog_guard: DialogGuard | None = None,
-    ) -> None:
-        self._page = page
-        self._app_name = app_name
-        self._timeout_ms = timeout_ms
-        self._dialog_guard = dialog_guard if dialog_guard is not None else DialogGuard()
-        self._attach_dialog_guard(page, source_surface=app_name)
-
-    @property
-    def dialog_guard(self) -> DialogGuard:
-        return self._dialog_guard
-
-    def _attach_dialog_guard(self, page: Any, *, source_surface: str) -> None:
-        if callable(getattr(page, "on", None)):
-            self._dialog_guard.attach_playwright_page(
-                page, source_surface=source_surface
-            )
-
-    def surface_kind(self) -> str:
-        return "web"
-
-    def current_origin(self) -> str:
-        p = urlsplit(self._page.url)
-        return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
-
-    def current_path(self) -> str:
-        return urlsplit(self._page.url).path or "/"
-
-    def current_app(self) -> str | None:
-        return self._app_name
-
-    def current_window_title(self) -> str | None:
-        return self._page.title()
-
-    def _single_locator(self, page: Page, selector: str) -> Any:
-        loc = page.locator(selector)
-        n = loc.count()
-        if n == 0:
-            raise SurfaceDriverError(
-                f"selector matched 0: {selector!r}", reason_code="selector_not_found"
-            )
-        if n != 1:
-            raise SurfaceDriverError(
-                f"selector matched {n}: {selector!r}", reason_code="ambiguous_selector"
-            )
-        return loc
-
-    def _read_page_text(self, page: Page, selector: str, *, max_chars: int) -> str:
-        loc = self._single_locator(page, selector)
-        tag = loc.evaluate("el => el.tagName.toLowerCase()", timeout=self._timeout_ms)
-        text = (
-            loc.input_value(timeout=self._timeout_ms)
-            if tag in ("input", "textarea", "select")
-            else loc.inner_text(timeout=self._timeout_ms)
-        )
-        return _require_not_truncated(text, max_chars, f"field {selector!r}")
-
-    def navigate(self, path: str) -> None:
-        self._dialog_guard.assert_clear()
-        target = path if "://" in path else f"{self.current_origin()}{path}"
-        self._page.goto(target, wait_until="domcontentloaded", timeout=self._timeout_ms)
-        self._dialog_guard.assert_clear()
-
-    def read_text(
-        self, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
-    ) -> str:
-        self._dialog_guard.assert_clear()
-        return self._read_page_text(self._page, selector, max_chars=max_chars)
-
-    def read_control_label(self, selector: str, *, max_chars: int = 256) -> str:
-        self._dialog_guard.assert_clear()
-        loc = self._single_locator(self._page, selector)
-        raw = loc.evaluate(
-            "el => (el.getAttribute('aria-label') || el.innerText || el.textContent "
-            "|| el.getAttribute('value') || el.getAttribute('title') || '').trim()",
-            timeout=self._timeout_ms,
-        )
-        if not isinstance(raw, str) or not raw:
-            raise SurfaceDriverError(
-                f"missing control label: {selector!r}",
-                reason_code="control_label_missing",
-            )
-        return _require_not_truncated(raw, max_chars, f"label {selector!r}")
-
-    def fill_text(self, selector: str, value: str) -> None:
-        self._dialog_guard.assert_clear()
-        self._single_locator(self._page, selector).fill(value, timeout=self._timeout_ms)
-        self._dialog_guard.assert_clear()
-
-    def click(self, selector: str) -> None:
-        self._dialog_guard.assert_clear()
-        self._single_locator(self._page, selector).click(timeout=self._timeout_ms)
-        self._dialog_guard.assert_clear()
-
-    def readback_fresh_get(
-        self, path: str, selector: str, *, max_chars: int = DEFAULT_MAX_READ_CHARS
-    ) -> str:
-        self._dialog_guard.assert_clear()
-        target = path if "://" in path else f"{self.current_origin()}{path}"
-        context = getattr(self._page, "context", None)
-        browser = getattr(context, "browser", None) if context is not None else None
-        if browser is not None and callable(getattr(browser, "new_context", None)):
-            ctx_kwargs: dict[str, Any] = {"service_workers": "block"}
-            storage_state_fn = getattr(context, "storage_state", None)
-            if callable(storage_state_fn):
-                ctx_kwargs["storage_state"] = storage_state_fn()
-            fresh_context = browser.new_context(**ctx_kwargs)
-            try:
-                fresh_page = fresh_context.new_page()
-                try:
-                    self._attach_dialog_guard(
-                        fresh_page, source_surface=f"{self._app_name}:readback"
-                    )
-                    fresh_page.goto(
-                        target,
-                        wait_until="domcontentloaded",
-                        timeout=self._timeout_ms,
-                    )
-                    self._dialog_guard.assert_clear()
-                    return self._read_page_text(
-                        fresh_page, selector, max_chars=max_chars
-                    )
-                finally:
-                    fresh_page.close()
-            finally:
-                fresh_context.close()
-
-        fresh_page = self._page.context.new_page()
-        try:
-            self._attach_dialog_guard(
-                fresh_page, source_surface=f"{self._app_name}:readback"
-            )
-            fresh_page.goto(
-                target, wait_until="domcontentloaded", timeout=self._timeout_ms
-            )
-            self._dialog_guard.assert_clear()
-            return self._read_page_text(fresh_page, selector, max_chars=max_chars)
-        finally:
-            fresh_page.close()
 
 
 @dataclass(frozen=True)
@@ -502,6 +151,7 @@ class PackExecutionResult:
     receipt: CapabilityReceipt | None = None
     steps_executed: tuple[str, ...] = ()
     staged_cart_readback: CartReadbackResult | None = None
+    readback_evidence_tier: str = ""
 
 
 def _build_operation_action_policy(
@@ -597,151 +247,6 @@ def build_workflow_intent(
         "request_id": request_id,
         "params": dict(params),
     }
-
-
-def _decode_and_extract_steps(
-    bundle_payload: Mapping[str, Any] | str | bytes, op: FlowOperationContract
-) -> tuple[dict[str, Any], ...]:
-    if isinstance(bundle_payload, bytes):
-        parsed = json.loads(bundle_payload.decode("utf-8"))
-    elif isinstance(bundle_payload, str):
-        parsed = json.loads(bundle_payload)
-    elif isinstance(bundle_payload, Mapping):
-        parsed = dict(bundle_payload)
-    else:
-        raise WrapBlockedError(
-            "Invalid Flow IR bundle type", code="invalid_flow_bundle"
-        )
-    if not isinstance(parsed, dict):
-        raise WrapBlockedError(
-            "Flow IR bundle must be a JSON object", code="invalid_flow_bundle"
-        )
-    actual_sha = compute_flow_bundle_sha256(parsed)
-    if not hmac.compare_digest(actual_sha, op.flow_bundle_sha256):
-        raise WrapBlockedError(
-            "Flow IR bundle SHA-256 mismatch", code="flow_bundle_sha256_mismatch"
-        )
-    if (
-        parsed.get("ir_version") is not None
-        and str(parsed["ir_version"]) != op.flow_ir_version
-    ):
-        raise WrapBlockedError(
-            "Flow IR version mismatch", code="flow_ir_version_mismatch"
-        )
-    workflows = parsed.get("workflows")
-    if isinstance(workflows, Mapping):
-        entry = workflows.get(op.entry_workflow_id)
-        raw_steps = entry.get("steps") if isinstance(entry, Mapping) else None
-    else:
-        raw_steps = (
-            parsed.get("steps")
-            if parsed.get("workflow_id") == op.entry_workflow_id
-            else None
-        )
-    if not isinstance(raw_steps, list) or not raw_steps:
-        raise WrapBlockedError(
-            "Entry workflow missing non-empty steps", code="entry_workflow_not_found"
-        )
-    validated, seen = [], set()
-    for raw in raw_steps:
-        if not isinstance(raw, Mapping):
-            raise WrapBlockedError(
-                "Flow IR step must be an object", code="invalid_flow_step"
-            )
-        sid, act = raw.get("id"), raw.get("action")
-        if not isinstance(sid, str) or not sid.strip() or sid in seen:
-            raise WrapBlockedError(
-                "Flow IR step id invalid or duplicate", code="invalid_flow_step"
-            )
-        if not isinstance(act, str) or act not in _SUPPORTED_ACTIONS:
-            raise WrapBlockedError(
-                f"Unsupported Flow IR action: {act!r}", code="unsupported_flow_action"
-            )
-        seen.add(sid)
-        validated.append(dict(raw))
-    return tuple(validated)
-
-
-def _is_json_value(value: Any) -> bool:
-    if value is None or isinstance(value, (str, bool, int)):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, (list, tuple)):
-        return all(_is_json_value(item) for item in value)
-    if isinstance(value, Mapping):
-        return all(isinstance(k, str) and _is_json_value(v) for k, v in value.items())
-    return False
-
-
-def _validate_json_params(params: Mapping[str, Any]) -> dict[str, Any]:
-    validated: dict[str, Any] = {}
-    for key, value in params.items():
-        if not isinstance(key, str) or not _is_json_value(value):
-            raise WrapBlockedError(
-                f"Parameter {key!r} must be JSON-serializable",
-                code="invalid_param_type",
-            )
-        validated[key] = value
-    return validated
-
-
-def _param_str(params: Mapping[str, Any], name: str) -> str:
-    if name not in params:
-        raise WrapBlockedError(f"Missing parameter: {name!r}", code="missing_param")
-    val = params[name]
-    if isinstance(val, str):
-        return val
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            raise WrapBlockedError(
-                f"Parameter {name!r} must be a finite number",
-                code="invalid_param_type",
-            )
-        return str(val)
-    if isinstance(val, (list, tuple, Mapping)) and _is_json_value(val):
-        return json.dumps(
-            val, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        )
-    raise WrapBlockedError(
-        f"Parameter {name!r} must be a JSON-serializable value",
-        code="invalid_param_type",
-    )
-
-
-def _step_val(
-    step: Mapping[str, Any], params: Mapping[str, Any], pk: str, lk: str
-) -> str:
-    if step.get(pk) is not None:
-        return _param_str(params, str(step[pk]))
-    if step.get(lk) is not None:
-        return str(step[lk])
-    raise WrapBlockedError(
-        f"Flow step {step.get('id')!r} missing {pk}/{lk}", code="invalid_step_config"
-    )
-
-
-def _resolve_readback_path(
-    rb: ReadbackContract, params: Mapping[str, Any], driver: SurfaceDriver
-) -> str:
-    tmpl = rb.readback_path or ""
-    if "{" in tmpl and "}" in tmpl:
-        try:
-            resolved = tmpl.format(**params)
-        except KeyError as exc:
-            raise WrapBlockedError(
-                f"Missing readback path param: {exc}", code="missing_param"
-            ) from exc
-    else:
-        resolved = tmpl or _call_driver(driver.current_path)
-    ok, norm = _validate_target_path(resolved)
-    if not ok:
-        raise WrapBlockedError(norm, code="path_traversal_rejected")
-    return norm
 
 
 @dataclass
@@ -994,26 +499,6 @@ def _derive_pack_keys(
     }
 
 
-def _entity_id_matches(expected: str, actual: str) -> bool:
-    """Return True iff *expected* matches *actual* as an exact normalized value or token.
-
-    Prevents partial substring matches such as ``"123"`` matching ``"12345"``,
-    ``"123.45"``, ``"123-45"``, or ``"Ann"`` matching ``"Anne"``.
-    """
-    expected_norm = expected.strip().casefold()
-    actual_norm = actual.strip().casefold()
-    if not expected_norm or not actual_norm:
-        return False
-    if expected_norm == actual_norm:
-        return True
-    prefix_guard = r"(?<!\d\.)" if expected_norm[0].isdigit() else ""
-    suffix_guard = r"(?!\.\d)" if expected_norm[-1].isdigit() else ""
-    pattern = (
-        rf"(?<![\w-]){prefix_guard}{re.escape(expected_norm)}{suffix_guard}(?![\w-])"
-    )
-    return re.search(pattern, actual_norm) is not None
-
-
 def _check_mutation_preconditions(
     ctx: _RunContext, pre_steps: Sequence[dict[str, Any]], entity_id: str
 ) -> None:
@@ -1116,6 +601,9 @@ class WorkflowPackExecutor:
         pack_trusted_keys: Mapping[str, str | Ed25519PublicKey]
         | Sequence[str | Ed25519PublicKey]
         | None = None,
+        device_grant_trusted_keys: Mapping[str, str | Ed25519PublicKey]
+        | Sequence[str | Ed25519PublicKey]
+        | None = None,
         guard: WorkstationGuard | None = None,
         flow_bundles: Mapping[str, Mapping[str, Any] | str | bytes] | None = None,
         watermark_store: PackWatermarkStore | None = None,
@@ -1133,12 +621,14 @@ class WorkflowPackExecutor:
         clock: Callable[[], datetime] | None = None,
         dialog_guard: DialogGuard | None = None,
         dispatch_journal: DispatchJournal | None = None,
+        dispatch_journal_path: str | Path | None = None,
         owner_boot_id: str | None = None,
         lease_epoch: int = 1,
     ) -> None:
         self._signed_profile = signed_profile
         self._profile_trusted_keys = profile_trusted_keys
         self._caller_pack_keys = pack_trusted_keys
+        self._device_grant_trusted_keys = device_grant_trusted_keys
         self._runtime = capability_runtime
         self._caller_guard = guard
         self._driver = driver
@@ -1158,9 +648,19 @@ class WorkflowPackExecutor:
         }
         self._clock = clock
         self._dialog_guard = dialog_guard
-        self._dispatch_journal = dispatch_journal
         self._owner_boot_id = owner_boot_id or generate_boot_id()
         self._lease_epoch = lease_epoch
+        if dispatch_journal is not None:
+            self._dispatch_journal: DispatchJournal | None = dispatch_journal
+        elif dispatch_journal_path is not None:
+            self._dispatch_journal = DispatchJournal(
+                dispatch_journal_path,
+                clock=clock or (lambda: datetime.now(timezone.utc)),
+            )
+        else:
+            self._dispatch_journal = None
+        if self._dispatch_journal is not None:
+            self._dispatch_journal.sweep_stale_dispatches(self._owner_boot_id)
         self._guard_cache: tuple[str, int, WorkstationGuard] | None = None
         existing = getattr(self._runtime.router, "_actuators", {}).get(_ACTUATOR_ID)
         if isinstance(existing, _WorkflowPackActuator):
@@ -1414,7 +914,10 @@ class WorkflowPackExecutor:
         params: Mapping[str, Any],
         approval_envelope: dict[str, Any] | None,
         approval_trusted_key: Ed25519PublicKey | None,
-        device_grant_verified: bool,
+        device_grant: SignedDeviceGrant | None = None,
+        device_grant_trusted_keys: Mapping[str, str | Ed25519PublicKey]
+        | Sequence[str | Ed25519PublicKey]
+        | None = None,
         flow_bundle: Mapping[str, Any] | str | bytes | None = None,
         min_pack_serial: int = 1,
         dispatch_journal: DispatchJournal | None = None,
@@ -1430,11 +933,11 @@ class WorkflowPackExecutor:
         expected_post_state_sha256: str | None = None,
     ) -> PackExecutionResult:
         """Execute a confirmed mutating Flow IR operation through CapabilityRuntime."""
-        if device_grant_verified is not True:
+        if device_grant is None:
             return PackExecutionResult(
                 "blocked",
-                "device_grant_not_verified",
-                "verified device grant required",
+                "device_grant_required",
+                "signed device grant required",
                 operation_name,
                 signed_pack.pack.pack_id,
             )
@@ -1457,6 +960,54 @@ class WorkflowPackExecutor:
                 "blocked",
                 str(getattr(exc, "code", "") or "invalid_param_type"),
                 str(exc),
+                operation_name,
+                pack.pack_id,
+                psha,
+                fsha,
+            )
+
+        intent = build_workflow_intent(
+            tenant_id=tenant_id,
+            entity_id=entity_id,
+            pack_id=pack.pack_id,
+            pack_serial=pack.serial,
+            pack_sha256=psha,
+            flow_bundle_sha256=fsha,
+            operation_name=operation_name,
+            request_id=request_id,
+            params=validated_params,
+        )
+        intent_digest = hashlib.sha256(canonical_json_bytes(intent)).hexdigest()
+
+        grant_keys = (
+            device_grant_trusted_keys
+            if device_grant_trusted_keys is not None
+            else self._device_grant_trusted_keys
+        )
+        if not grant_keys:
+            return PackExecutionResult(
+                "blocked",
+                "device_grant_invalid",
+                "no trusted device grant signing keys configured",
+                operation_name,
+                pack.pack_id,
+                psha,
+                fsha,
+            )
+        try:
+            verify_device_grant(
+                device_grant,
+                grant_keys,
+                expected_tenant_id=tenant_id,
+                expected_operation_id=request_id,
+                expected_intent_sha256=intent_digest,
+                now=self._clock() if self._clock else None,
+            )
+        except DeviceGrantVerificationError as exc:
+            return PackExecutionResult(
+                "blocked",
+                exc.reason_code,
+                exc.detail,
                 operation_name,
                 pack.pack_id,
                 psha,
@@ -1487,14 +1038,37 @@ class WorkflowPackExecutor:
                     fsha,
                 )
 
-        if staged_cart_plan is not None and not _entity_id_matches(
-            entity_id, staged_cart_plan.entity_id
-        ):
+        if staged_cart_plan is not None:
+            if not _entity_id_matches(entity_id, staged_cart_plan.entity_id):
+                return PackExecutionResult(
+                    "blocked",
+                    "staged_cart_entity_mismatch",
+                    f"staged_cart_plan.entity_id {staged_cart_plan.entity_id!r} "
+                    f"does not match entity_id {entity_id!r}",
+                    operation_name,
+                    pack.pack_id,
+                    psha,
+                    fsha,
+                )
+            if staged_cart_readback_provider is None:
+                return PackExecutionResult(
+                    "blocked",
+                    "staged_cart_observer_required",
+                    "runner-owned staged_cart_readback_provider is required when staged_cart_plan is supplied",
+                    operation_name,
+                    pack.pack_id,
+                    psha,
+                    fsha,
+                )
+
+        journal = (
+            dispatch_journal if dispatch_journal is not None else self._dispatch_journal
+        )
+        if journal is None:
             return PackExecutionResult(
                 "blocked",
-                "staged_cart_entity_mismatch",
-                f"staged_cart_plan.entity_id {staged_cart_plan.entity_id!r} "
-                f"does not match entity_id {entity_id!r}",
+                "dispatch_journal_required",
+                "durable DispatchJournal is required for confirmed mutations",
                 operation_name,
                 pack.pack_id,
                 psha,
@@ -1610,87 +1184,69 @@ class WorkflowPackExecutor:
                 )
 
         contract = build_workflow_contract(pack, op)
-        intent = build_workflow_intent(
-            tenant_id=tenant_id,
-            entity_id=entity_id,
-            pack_id=pack.pack_id,
-            pack_serial=pack.serial,
-            pack_sha256=psha,
-            flow_bundle_sha256=fsha,
-            operation_name=operation_name,
-            request_id=request_id,
-            params=ctx.params,
-        )
 
-        journal = (
-            dispatch_journal if dispatch_journal is not None else self._dispatch_journal
+        pre_digest = _compute_real_pre_state_sha256(
+            self._driver, op, ctx.params, pre_state_sha256
+        )
+        post_digest = _compute_real_expected_post_state_sha256(
+            op, ctx.params, staged_cart_plan, expected_post_state_sha256
+        )
+        sec_id = (
+            secondary_entity_id
+            if secondary_entity_id is not None
+            else (
+                staged_cart_plan.secondary_entity_id
+                if staged_cart_plan is not None
+                else None
+            )
         )
         journal_started = False
-        if journal is not None:
-            intent_digest = hashlib.sha256(canonical_json_bytes(intent)).hexdigest()
-            pre_digest = pre_state_sha256 or (
-                str(ctx.params["prior_state_sha256"])
-                if isinstance(ctx.params.get("prior_state_sha256"), str)
-                and ctx.params["prior_state_sha256"].strip()
-                else compute_text_sha256(f"pre:{tenant_id}:{entity_id}:{request_id}")
+        try:
+            journal.begin_dispatch(
+                operation_id=request_id,
+                tenant_id=tenant_id,
+                entity_id=entity_id,
+                secondary_entity_id=sec_id,
+                intent_sha256=intent_digest,
+                pre_state_sha256=pre_digest,
+                expected_post_state_sha256=post_digest,
+                owner_boot_id=self._owner_boot_id,
+                lease_epoch=self._lease_epoch,
             )
-            post_digest = expected_post_state_sha256 or (
-                str(ctx.params["expected_post_state_sha256"])
-                if isinstance(ctx.params.get("expected_post_state_sha256"), str)
-                and ctx.params["expected_post_state_sha256"].strip()
-                else compute_text_sha256(f"post:{intent_digest}")
+            journal_started = True
+        except EntityHoldActiveError as exc:
+            if self._control_runtime is not None:
+                self._control_runtime.complete_mutation(request_id)
+            return PackExecutionResult(
+                "needs_reconciliation",
+                "entity_hold_active",
+                str(exc),
+                operation_name,
+                pack.pack_id,
+                psha,
+                fsha,
             )
-            sec_id = (
-                secondary_entity_id
-                if secondary_entity_id is not None
-                else (
-                    staged_cart_plan.secondary_entity_id
-                    if staged_cart_plan is not None
-                    else None
-                )
+        except DuplicateOperationError as exc:
+            if self._control_runtime is not None:
+                self._control_runtime.complete_mutation(request_id)
+            return PackExecutionResult(
+                "blocked",
+                "duplicate_operation_id",
+                str(exc),
+                operation_name,
+                pack.pack_id,
+                psha,
+                fsha,
             )
-            try:
-                journal.begin_dispatch(
-                    operation_id=request_id,
-                    tenant_id=tenant_id,
-                    entity_id=entity_id,
-                    secondary_entity_id=sec_id,
-                    intent_sha256=intent_digest,
-                    pre_state_sha256=pre_digest,
-                    expected_post_state_sha256=post_digest,
-                    owner_boot_id=self._owner_boot_id,
-                    lease_epoch=self._lease_epoch,
-                )
-                journal_started = True
-            except EntityHoldActiveError as exc:
-                if self._control_runtime is not None:
-                    self._control_runtime.complete_mutation(request_id)
-                return PackExecutionResult(
-                    "needs_reconciliation",
-                    "entity_hold_active",
-                    str(exc),
-                    operation_name,
-                    pack.pack_id,
-                    psha,
-                    fsha,
-                )
 
         def _independent_verifier(_outcome: ActuatorOutcome) -> bool:
             if not _verify_mutation_readback(ctx, entity_id, self._api_readback):
                 return False
             if staged_cart_plan is not None:
-                if staged_cart_readback_provider is not None:
-                    obs_items, obs_status = staged_cart_readback_provider(
-                        staged_cart_plan, ctx.params
-                    )
-                elif (
-                    "observed_staged_items" in ctx.params
-                    and "observed_cart_status" in ctx.params
-                ):
-                    obs_items = ctx.params["observed_staged_items"]
-                    obs_status = str(ctx.params["observed_cart_status"])
-                else:
-                    return False
+                assert staged_cart_readback_provider is not None
+                obs_items, obs_status = staged_cart_readback_provider(
+                    staged_cart_plan, ctx.params
+                )
                 cart_rb = verify_staged_cart_readback(
                     staged_cart_plan,
                     observed_items=obs_items,
@@ -1769,6 +1325,9 @@ class WorkflowPackExecutor:
             mapped = "paused"
             if "human_takeover" in reason:
                 reason = "human_takeover_hold"
+        evidence_tier = str(
+            getattr(self._driver, "last_readback_evidence_tier", "") or ""
+        )
         return PackExecutionResult(
             mapped,
             reason,
@@ -1782,17 +1341,22 @@ class WorkflowPackExecutor:
             receipt,
             tuple(ctx.steps_executed),
             ctx.staged_cart_readback,
+            evidence_tier,
         )
 
 
 __all__ = [
+    "DeviceGrantVerificationError",
     "ExecutionStatus",
     "InMemorySurfaceDriver",
     "PackExecutionResult",
     "PlaywrightSurfaceDriver",
+    "SignedDeviceGrant",
     "SurfaceDriver",
     "SurfaceDriverError",
     "WorkflowPackExecutor",
     "build_workflow_contract",
     "build_workflow_intent",
+    "sign_device_grant",
+    "verify_device_grant",
 ]

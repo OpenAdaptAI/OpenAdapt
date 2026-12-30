@@ -14,6 +14,7 @@ from openadapt.dispatch_journal import (
     JournalPhase,
     ReconciliationMismatchError,
     ReconciliationProofRequiredError,
+    TerminalProof,
     generate_boot_id,
 )
 
@@ -130,20 +131,28 @@ def test_uncertain_timeout_keeps_hold_locked_and_refuses_absence_without_proof(
                 "op-timeout", confirmed=False, receipt_sha256=_RECEIPT_SHA
             )
 
-        # Unchanged readback (observed == pre_state_sha256) WITHOUT
-        # authoritative_terminal_proof=True MUST be refused and keep hold locked!
+        # Unchanged readback (observed == pre_state_sha256) WITHOUT a typed
+        # TerminalProof MUST be refused and keep hold locked!
         with pytest.raises(ReconciliationProofRequiredError):
             journal.reconcile_hold(
                 "op-timeout",
                 actor_id="operator.alice",
                 reason="readback looks unchanged",
                 observed_post_state_sha256=_PRE_SHA,
-                authoritative_terminal_proof=False,
+                terminal_proof=None,
             )
         assert journal.is_entity_held("tenant-acme", "PO-42") is True
         active = journal.get_active_hold("tenant-acme", "PO-42")
         assert active is not None
         assert active.phase == JournalPhase.UNCERTAIN_HELD
+
+        proof = TerminalProof(
+            proof_kind="server_rejection_receipt",
+            source_id="erp-audit-log",
+            observed_at_iso="2026-06-15T12:05:00Z",
+            evidence_sha256=_RECEIPT_SHA,
+            verified_by="operator.alice",
+        )
 
         # Conflicting/unexpected post-state raises ReconciliationMismatchError and keeps hold locked!
         with pytest.raises(ReconciliationMismatchError):
@@ -152,20 +161,21 @@ def test_uncertain_timeout_keeps_hold_locked_and_refuses_absence_without_proof(
                 actor_id="operator.alice",
                 reason="unexpected state",
                 observed_post_state_sha256=_UNEXPECTED_SHA,
-                authoritative_terminal_proof=True,
+                terminal_proof=proof,
             )
         assert journal.is_entity_held("tenant-acme", "PO-42") is True
 
-        # Unchanged readback WITH authoritative_terminal_proof=True releases as RECONCILED_ABSENT.
+        # Unchanged readback WITH a valid TerminalProof releases as RECONCILED_ABSENT.
         reconciled = journal.reconcile_hold(
             "op-timeout",
             actor_id="operator.alice",
             reason="confirmed rejection in upstream audit log",
             observed_post_state_sha256=_PRE_SHA,
-            authoritative_terminal_proof=True,
+            terminal_proof=proof,
         )
         assert reconciled.phase == JournalPhase.RECONCILED_ABSENT
         assert reconciled.reconciled_by == "operator.alice"
+        assert reconciled.receipt_sha256 == _RECEIPT_SHA
         assert journal.is_entity_held("tenant-acme", "PO-42") is False
 
 
@@ -236,3 +246,34 @@ def test_crash_and_restart_with_new_boot_id_and_lease_epoch_preserves_hold(
                 lease_epoch=2,
             )
         assert exc_info.value.active_hold.operation_id == "op-crash-1"
+
+        # Boot-2 starts an unrelated entity dispatch, then runs sweep_stale_dispatches("boot-2").
+        boot2.begin_dispatch(
+            operation_id="op-boot2-live",
+            tenant_id="tenant-acme",
+            entity_id="PO-1000",
+            intent_sha256=_INTENT_SHA,
+            pre_state_sha256=_PRE_SHA,
+            expected_post_state_sha256=_POST_SHA,
+            owner_boot_id="boot-2",
+            lease_epoch=2,
+        )
+        swept = boot2.sweep_stale_dispatches("boot-2")
+        assert [r.operation_id for r in swept] == ["op-crash-1"]
+        assert swept[0].phase == JournalPhase.UNCERTAIN_HELD
+        assert boot2.is_entity_held("tenant-acme", "PO-999") is True
+
+        # Active boot-2 dispatch was NOT swept.
+        live = boot2.get_record("op-boot2-live")
+        assert live is not None
+        assert live.phase == JournalPhase.DISPATCHING
+
+        # Swept crashed dispatch can now be reconciled!
+        reconciled = boot2.reconcile_hold(
+            "op-crash-1",
+            actor_id="operator.carol",
+            reason="confirmed committed after crash sweep",
+            observed_post_state_sha256=_POST_SHA,
+        )
+        assert reconciled.phase == JournalPhase.RECONCILED_PRESENT
+        assert boot2.is_entity_held("tenant-acme", "PO-999") is False

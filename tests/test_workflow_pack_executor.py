@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -37,13 +38,16 @@ from openadapt.workflow_pack import (
 from openadapt.workflow_pack_executor import (
     InMemorySurfaceDriver,
     PlaywrightSurfaceDriver,
+    SignedDeviceGrant,
     WorkflowPackExecutor,
     _entity_id_matches,
     build_workflow_contract,
     build_workflow_intent,
+    sign_device_grant,
 )
 from openadapt.workstation_guard import WorkstationGuard
 from openadapt.workstation_profile import (
+    canonical_json_bytes,
     generate_ed25519_keypair,
     reference_accounts_payable_profile,
     sign_workstation_profile,
@@ -102,6 +106,7 @@ def _run_identity_check_execution(
     prof_key, prof_pub = generate_ed25519_keypair()
     pack_key, pack_pub = generate_ed25519_keypair()
     approval_key, _ = generate_ed25519_keypair()
+    grant_key, grant_pub = generate_ed25519_keypair()
 
     flow_bundle = {
         "ir_version": "2",
@@ -174,10 +179,12 @@ def _run_identity_check_execution(
         signed_profile=signed_profile,
         profile_trusted_keys={"prof-1": prof_pub},
         pack_trusted_keys=profile.trusted_pack_signing_keys,
+        device_grant_trusted_keys={"grant-2026": grant_pub},
         capability_runtime=runtime,
         guard=guard,
         driver=driver,
         flow_bundles={op.flow_bundle_sha256: flow_bundle},
+        dispatch_journal_path=tmp_path / "dispatch_journal.sqlite3",
         clock=lambda: _NOW,
     )
     params = {"amount": "250.00"}
@@ -200,6 +207,17 @@ def _run_identity_check_execution(
         intent=intent,
         principal_id="reviewer.alice",
     )
+    grant = sign_device_grant(
+        grant_key,
+        grant_id="grant-id-1",
+        device_id="workstation-01",
+        tenant_id="acme",
+        session_id="sess-1",
+        operation_id="req-id-1",
+        intent_sha256=hashlib.sha256(canonical_json_bytes(intent)).hexdigest(),
+        key_id="grant-2026",
+        now=_NOW,
+    )
     return executor.execute_confirmed_write(
         signed_pack,
         "invoice.stage_draft",
@@ -209,7 +227,7 @@ def _run_identity_check_execution(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant,
     )
 
 
@@ -238,10 +256,12 @@ def _build_test_harness(
     driver: Any | None = None,
     dialog_guard: DialogGuard | None = None,
     dispatch_journal: DispatchJournal | None = None,
-) -> tuple[WorkflowPackExecutor, Any, Any, Any, Any, Any]:
+    use_default_journal: bool = True,
+) -> tuple[WorkflowPackExecutor, Any, Any, Any, Any, Any, Any]:
     prof_key, prof_pub = generate_ed25519_keypair()
     pack_key, pack_pub = generate_ed25519_keypair()
     approval_key, _ = generate_ed25519_keypair()
+    grant_key, grant_pub = generate_ed25519_keypair()
 
     flow_bundle = {
         "ir_version": "2",
@@ -310,10 +330,16 @@ def _build_test_harness(
         },
         control_labels={"#save": "Save Draft"},
     )
+    journal_path = (
+        tmp_path / "default_journal.sqlite3"
+        if dispatch_journal is None and use_default_journal
+        else None
+    )
     executor = WorkflowPackExecutor(
         signed_profile=signed_profile,
         profile_trusted_keys={"prof-1": prof_pub},
         pack_trusted_keys=profile.trusted_pack_signing_keys,
+        device_grant_trusted_keys={"grant-2026": grant_pub},
         capability_runtime=runtime,
         guard=guard,
         driver=active_driver,
@@ -321,22 +347,27 @@ def _build_test_harness(
         clock=lambda: _NOW,
         dialog_guard=dialog_guard,
         dispatch_journal=dispatch_journal,
+        dispatch_journal_path=journal_path,
     )
-    return executor, signed_pack, pack, op, approval_key, active_driver
+    return executor, signed_pack, pack, op, approval_key, grant_key, active_driver
 
 
 def _sign_req(
     pack: WorkflowPack,
     op: FlowOperationContract,
     approval_key: Any,
+    grant_key: Any,
     *,
     entity_id: str,
     request_id: str,
     params: dict[str, Any],
-) -> dict[str, Any]:
+    tenant_id: str = "acme",
+    now: datetime = _NOW,
+    ttl_seconds: int = 300,
+) -> tuple[dict[str, Any], SignedDeviceGrant]:
     contract = build_workflow_contract(pack, op)
     intent = build_workflow_intent(
-        tenant_id="acme",
+        tenant_id=tenant_id,
         entity_id=entity_id,
         pack_id=pack.pack_id,
         pack_serial=pack.serial,
@@ -346,18 +377,31 @@ def _sign_req(
         request_id=request_id,
         params=params,
     )
-    return sign_capability_approval(
+    approval = sign_capability_approval(
         signing_key=approval_key,
         contract=contract,
         entity_id=entity_id,
         intent=intent,
         principal_id="reviewer.alice",
     )
+    grant = sign_device_grant(
+        grant_key,
+        grant_id=f"grant-{request_id}",
+        device_id="workstation-01",
+        tenant_id=tenant_id,
+        session_id="sess-test",
+        operation_id=request_id,
+        intent_sha256=hashlib.sha256(canonical_json_bytes(intent)).hexdigest(),
+        key_id="grant-2026",
+        ttl_seconds=ttl_seconds,
+        now=now,
+    )
+    return approval, grant
 
 
 def test_executor_supports_structured_json_parameters(tmp_path: Path) -> None:
-    executor, signed_pack, pack, op, approval_key, driver = _build_test_harness(
-        tmp_path
+    executor, signed_pack, pack, op, approval_key, grant_key, driver = (
+        _build_test_harness(tmp_path)
     )
     params: dict[str, Any] = {
         "payload": {
@@ -369,10 +413,11 @@ def test_executor_supports_structured_json_parameters(tmp_path: Path) -> None:
         "approved": True,
         "tags": ["batch", "q2"],
     }
-    approval = _sign_req(
+    approval, grant = _sign_req(
         pack,
         op,
         approval_key,
+        grant_key,
         entity_id="INV-500",
         request_id="req-json-1",
         params=params,
@@ -386,7 +431,7 @@ def test_executor_supports_structured_json_parameters(tmp_path: Path) -> None:
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant,
     )
     assert result.status == "completed"
     assert (
@@ -404,7 +449,7 @@ def test_executor_supports_structured_json_parameters(tmp_path: Path) -> None:
         params={"payload": object()},
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant,
     )
     assert bad_result.status == "blocked"
     assert bad_result.reason_code == "invalid_param_type"
@@ -506,6 +551,7 @@ def test_playwright_driver_readback_uses_isolated_fresh_context() -> None:
     observed = driver.readback_fresh_get("/ap/invoices/view", "#payload")
 
     assert observed == "confirmed-value"
+    assert driver.last_readback_evidence_tier == "isolated_browser_context"
     assert len(created_contexts) == 1
     assert created_contexts[0]["service_workers"] == "block"
     assert created_contexts[0]["storage_state"] == {
@@ -513,6 +559,24 @@ def test_playwright_driver_readback_uses_isolated_fresh_context() -> None:
     }
     assert len(fresh_pages) == 1 and fresh_pages[0].closed is True
     assert closed_contexts == [True]
+
+
+def test_playwright_driver_readback_fails_closed_without_isolated_context() -> None:
+    class _ContextWithoutBrowser:
+        browser = None
+
+        def new_page(self) -> _FakePlaywrightPage:
+            raise AssertionError("must NEVER fall back to acting context new_page()")
+
+    acting_page = _FakePlaywrightPage(
+        "https://erp.acme-finance.example/ap/invoices/edit",
+        {"#payload": "stale-value"},
+        context=_ContextWithoutBrowser(),
+    )
+    driver = PlaywrightSurfaceDriver(acting_page)
+    with pytest.raises(RuntimeError, match="isolated_readback_context_unavailable"):
+        driver.readback_fresh_get("/ap/invoices/view", "#payload")
+    assert driver.last_readback_evidence_tier is None
 
 
 def test_dialog_guard_hard_halts_execution_and_keeps_journal_uncertain(
@@ -552,14 +616,15 @@ def test_dialog_guard_hard_halts_execution_and_keeps_journal_uncertain(
         control_labels={"#save": "Save Draft"},
         on_step_hook=_trigger_dialog_on_click,
     )
-    executor, signed_pack, pack, op, approval_key, _ = _build_test_harness(
+    executor, signed_pack, pack, op, approval_key, grant_key, _ = _build_test_harness(
         tmp_path, driver=driver, dialog_guard=guard, dispatch_journal=journal
     )
     params = {"payload": "draft-1"}
-    approval = _sign_req(
+    approval, grant = _sign_req(
         pack,
         op,
         approval_key,
+        grant_key,
         entity_id="INV-500",
         request_id="req-dlg-1",
         params=params,
@@ -575,7 +640,7 @@ def test_dialog_guard_hard_halts_execution_and_keeps_journal_uncertain(
             params=params,
             approval_envelope=approval,
             approval_trusted_key=approval_key.public_key(),
-            device_grant_verified=True,
+            device_grant=grant,
         )
 
     assert exc_info.value.event.auto_dismissed is False
@@ -592,7 +657,7 @@ def test_executor_gates_on_disposition_session_and_dispatch_journal(
     tmp_path: Path,
 ) -> None:
     journal = DispatchJournal(tmp_path / "journal.sqlite3", clock=lambda: _NOW)
-    executor, signed_pack, pack, op, approval_key, _ = _build_test_harness(
+    executor, signed_pack, pack, op, approval_key, grant_key, _ = _build_test_harness(
         tmp_path, dispatch_journal=journal
     )
 
@@ -634,10 +699,11 @@ def test_executor_gates_on_disposition_session_and_dispatch_journal(
     )
     session = DispositionSession(diff)
     params = {"payload": "final-draft"}
-    approval = _sign_req(
+    approval, grant = _sign_req(
         pack,
         op,
         approval_key,
+        grant_key,
         entity_id="INV-500",
         request_id="req-disp-1",
         params=params,
@@ -652,7 +718,7 @@ def test_executor_gates_on_disposition_session_and_dispatch_journal(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant,
         disposition_session=session,
     )
     assert blocked.status == "blocked"
@@ -676,7 +742,7 @@ def test_executor_gates_on_disposition_session_and_dispatch_journal(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant,
         disposition_session=session,
     )
     assert ok.status == "completed"
@@ -689,7 +755,7 @@ def test_executor_gates_on_disposition_session_and_dispatch_journal(
 
 def test_executor_staged_cart_plan_readback_verification(tmp_path: Path) -> None:
     journal = DispatchJournal(tmp_path / "journal.sqlite3", clock=lambda: _NOW)
-    executor, signed_pack, pack, op, approval_key, _ = _build_test_harness(
+    executor, signed_pack, pack, op, approval_key, grant_key, _ = _build_test_harness(
         tmp_path, dispatch_journal=journal
     )
     tpl = TemplateDefinition(
@@ -722,11 +788,47 @@ def test_executor_staged_cart_plan_readback_verification(tmp_path: Path) -> None
         now=_NOW,
     )
 
-    params = {"payload": "cart-staged"}
-    approval = _sign_req(
+    # Missing runner-owned staged_cart_readback_provider MUST fail closed even if
+    # caller tries to smuggle observed_staged_items / observed_cart_status in params!
+    smuggled_params: dict[str, Any] = {
+        "payload": "cart-staged",
+        "observed_staged_items": [
+            {"item_id": "line-1", "parameters": {"cc": "CC-100"}}
+        ],
+        "observed_cart_status": "staged",
+    }
+    approval_smuggle, grant_smuggle = _sign_req(
         pack,
         op,
         approval_key,
+        grant_key,
+        entity_id="INV-500",
+        request_id="req-cart-smuggle",
+        params=smuggled_params,
+    )
+    blocked_observer = executor.execute_confirmed_write(
+        signed_pack,
+        "invoice.stage_draft",
+        tenant_id="acme",
+        entity_id="INV-500",
+        request_id="req-cart-smuggle",
+        params=smuggled_params,
+        approval_envelope=approval_smuggle,
+        approval_trusted_key=approval_key.public_key(),
+        device_grant=grant_smuggle,
+        staged_cart_plan=plan,
+        staged_cart_readback_provider=None,
+    )
+    assert blocked_observer.status == "blocked"
+    assert blocked_observer.reason_code == "staged_cart_observer_required"
+    assert journal.is_entity_held("acme", "INV-500") is False
+
+    params = {"payload": "cart-staged"}
+    approval, grant = _sign_req(
+        pack,
+        op,
+        approval_key,
+        grant_key,
         entity_id="INV-500",
         request_id="req-cart-1",
         params=params,
@@ -740,7 +842,7 @@ def test_executor_staged_cart_plan_readback_verification(tmp_path: Path) -> None
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant,
         staged_cart_plan=plan,
         staged_cart_readback_provider=lambda _p, _params: (
             [{"item_id": "line-1", "parameters": {"cc": "CC-100"}}],
@@ -753,10 +855,11 @@ def test_executor_staged_cart_plan_readback_verification(tmp_path: Path) -> None
     assert journal.is_entity_held("acme", "INV-500") is False
 
     # Parameter mismatch in staged cart readback fails closed and locks journal hold.
-    approval2 = _sign_req(
+    approval2, grant2 = _sign_req(
         pack,
         op,
         approval_key,
+        grant_key,
         entity_id="INV-500",
         request_id="req-cart-2",
         params=params,
@@ -770,7 +873,7 @@ def test_executor_staged_cart_plan_readback_verification(tmp_path: Path) -> None
         params=params,
         approval_envelope=approval2,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=grant2,
         staged_cart_plan=plan,
         staged_cart_readback_provider=lambda _p, _params: (
             [{"item_id": "line-1", "parameters": {"cc": "CC-999"}}],
@@ -783,3 +886,123 @@ def test_executor_staged_cart_plan_readback_verification(tmp_path: Path) -> None
     assert mismatch.staged_cart_readback.reason_code == "parameter_mismatch"
     assert journal.is_entity_held("acme", "INV-500") is True
     journal.close()
+
+
+def test_executor_enforces_signed_device_grant_and_mandatory_dispatch_journal(
+    tmp_path: Path,
+) -> None:
+    executor, signed_pack, pack, op, approval_key, grant_key, _ = _build_test_harness(
+        tmp_path, use_default_journal=False
+    )
+    params = {"payload": "secured-write"}
+    approval, valid_grant = _sign_req(
+        pack,
+        op,
+        approval_key,
+        grant_key,
+        entity_id="INV-500",
+        request_id="req-sec-1",
+        params=params,
+    )
+
+    # 1. Missing device_grant fails closed with device_grant_required.
+    no_grant = executor.execute_confirmed_write(
+        signed_pack,
+        "invoice.stage_draft",
+        tenant_id="acme",
+        entity_id="INV-500",
+        request_id="req-sec-1",
+        params=params,
+        approval_envelope=approval,
+        approval_trusted_key=approval_key.public_key(),
+        device_grant=None,
+    )
+    assert no_grant.status == "blocked"
+    assert no_grant.reason_code == "device_grant_required"
+
+    # 2. Expired device_grant fails closed with device_grant_invalid.
+    _, expired_grant = _sign_req(
+        pack,
+        op,
+        approval_key,
+        grant_key,
+        entity_id="INV-500",
+        request_id="req-sec-1",
+        params=params,
+        now=_NOW - timedelta(hours=2),
+        ttl_seconds=60,
+    )
+    exp_res = executor.execute_confirmed_write(
+        signed_pack,
+        "invoice.stage_draft",
+        tenant_id="acme",
+        entity_id="INV-500",
+        request_id="req-sec-1",
+        params=params,
+        approval_envelope=approval,
+        approval_trusted_key=approval_key.public_key(),
+        device_grant=expired_grant,
+    )
+    assert exp_res.status == "blocked"
+    assert exp_res.reason_code == "device_grant_invalid"
+
+    # 3. Grant signed for different operation_id fails closed with device_grant_invalid.
+    _, wrong_op_grant = _sign_req(
+        pack,
+        op,
+        approval_key,
+        grant_key,
+        entity_id="INV-500",
+        request_id="req-other",
+        params=params,
+    )
+    wrong_op_res = executor.execute_confirmed_write(
+        signed_pack,
+        "invoice.stage_draft",
+        tenant_id="acme",
+        entity_id="INV-500",
+        request_id="req-sec-1",
+        params=params,
+        approval_envelope=approval,
+        approval_trusted_key=approval_key.public_key(),
+        device_grant=wrong_op_grant,
+    )
+    assert wrong_op_res.status == "blocked"
+    assert wrong_op_res.reason_code == "device_grant_invalid"
+
+    # 4. Valid grant without a configured DispatchJournal fails closed with dispatch_journal_required.
+    no_journal = executor.execute_confirmed_write(
+        signed_pack,
+        "invoice.stage_draft",
+        tenant_id="acme",
+        entity_id="INV-500",
+        request_id="req-sec-1",
+        params=params,
+        approval_envelope=approval,
+        approval_trusted_key=approval_key.public_key(),
+        device_grant=valid_grant,
+    )
+    assert no_journal.status == "blocked"
+    assert no_journal.reason_code == "dispatch_journal_required"
+
+    # 5. Supplying a durable DispatchJournal succeeds and records real state digests.
+    with DispatchJournal(tmp_path / "journal.sqlite3", clock=lambda: _NOW) as journal:
+        ok = executor.execute_confirmed_write(
+            signed_pack,
+            "invoice.stage_draft",
+            tenant_id="acme",
+            entity_id="INV-500",
+            request_id="req-sec-1",
+            params=params,
+            approval_envelope=approval,
+            approval_trusted_key=approval_key.public_key(),
+            device_grant=valid_grant,
+            dispatch_journal=journal,
+        )
+        assert ok.status == "completed"
+        rec = journal.get_record("req-sec-1")
+        assert rec is not None
+        assert rec.phase == JournalPhase.SETTLED_CONFIRMED
+        assert len(rec.pre_state_sha256) == 64
+        assert len(rec.expected_post_state_sha256) == 64
+        assert rec.pre_state_sha256 != rec.expected_post_state_sha256

@@ -677,21 +677,28 @@ def _strict_param_equal(expected: Any, observed: Any) -> bool:
 
 def _extract_observed_items(
     observed_items: Sequence[str | Mapping[str, Any]],
-) -> tuple[list[str], list[tuple[str, Mapping[str, Any]]]]:
+) -> tuple[list[str], list[tuple[str, Mapping[str, Any]]], list[str]]:
     item_ids: list[str] = []
     items_with_params: list[tuple[str, Mapping[str, Any]]] = []
+    items_missing_params: list[str] = []
     for entry in observed_items:
         if isinstance(entry, str):
             item_id = entry.strip()
+            has_non_empty_params = False
         elif isinstance(entry, Mapping) and isinstance(entry.get("item_id"), str):
             item_id = entry["item_id"].strip()
-            if "parameters" in entry and entry["parameters"] is not None:
-                raw_params = entry["parameters"]
-                if not isinstance(raw_params, Mapping):
-                    raise StagedCartValidationError(
-                        "invalid_observed_parameters",
-                        f"observed item {item_id!r} parameters must be a mapping",
-                    )
+            raw_params = entry.get("parameters")
+            if raw_params is None:
+                has_non_empty_params = False
+            elif not isinstance(raw_params, Mapping):
+                raise StagedCartValidationError(
+                    "invalid_observed_parameters",
+                    f"observed item {item_id!r} parameters must be a mapping",
+                )
+            elif len(raw_params) == 0:
+                has_non_empty_params = False
+            else:
+                has_non_empty_params = True
                 items_with_params.append((item_id, raw_params))
         else:
             raise StagedCartValidationError(
@@ -704,7 +711,21 @@ def _extract_observed_items(
                 "observed item_id must be non-empty",
             )
         item_ids.append(item_id)
-    return item_ids, items_with_params
+        if not has_non_empty_params:
+            items_missing_params.append(item_id)
+    return item_ids, items_with_params, items_missing_params
+
+
+def _find_missing_required_observed_parameters(
+    expected_plan: StagedCartPlan,
+    items_missing_params: Sequence[str],
+) -> list[str]:
+    expected_with_params = {
+        item.item_id for item in expected_plan.staged_items if bool(item.parameters)
+    }
+    return sorted(
+        {item_id for item_id in items_missing_params if item_id in expected_with_params}
+    )
 
 
 def _compare_item_parameters(
@@ -759,12 +780,17 @@ def verify_staged_cart_readback(
     expected_ids = sorted(item.item_id for item in expected_plan.staged_items)
     expected_set = set(expected_ids)
 
-    observed_list, items_with_params = _extract_observed_items(observed_items)
+    observed_list, items_with_params, items_missing_params = _extract_observed_items(
+        observed_items
+    )
     observed_counts = Counter(observed_list)
     observed_set = set(observed_counts)
     duplicate_ids = sorted(k for k, count in observed_counts.items() if count > 1)
     missing_ids = sorted(expected_set - observed_set)
     extra_ids = sorted(observed_set - expected_set)
+    missing_param_items = _find_missing_required_observed_parameters(
+        expected_plan, items_missing_params
+    )
     param_mismatches = _compare_item_parameters(expected_plan, items_with_params)
 
     normalized_status = observed_cart_status.strip().casefold()
@@ -828,6 +854,27 @@ def verify_staged_cart_readback(
             extra_item_ids=extra_ids,
             duplicate_item_ids=duplicate_ids,
             parameter_mismatches=param_mismatches,
+        )
+
+    if missing_param_items:
+        missing_param_details = [
+            f"{item_id}: observed parameters missing or empty"
+            for item_id in missing_param_items
+        ]
+        return CartReadbackResult(
+            status="mismatch",
+            verified=False,
+            hold_required=True,
+            retry_allowed=False,
+            reason_code="missing_observed_parameters",
+            detail=(
+                f"Approved template item(s) with non-empty parameters omitted "
+                f"observed parameters during readback: {missing_param_items!r}."
+            ),
+            observed_cart_status=observed_cart_status,
+            expected_item_ids=expected_ids,
+            observed_item_ids=observed_list,
+            parameter_mismatches=missing_param_details + param_mismatches,
         )
 
     if param_mismatches:

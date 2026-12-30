@@ -20,6 +20,7 @@ Covers:
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
 import http.server
 import re
@@ -38,6 +39,7 @@ from openadapt.capability_runtime import (
     sign_capability_approval,
     verify_capability_receipt,
 )
+from openadapt.dispatch_journal import TerminalProof
 from openadapt.workflow_pack import (
     DEFAULT_MAX_READ_CHARS,
     FlowOperationContract,
@@ -54,10 +56,12 @@ from openadapt.workflow_pack import (
 )
 from openadapt.workflow_pack_executor import (
     InMemorySurfaceDriver,
+    SignedDeviceGrant,
     SurfaceDriverError,
     WorkflowPackExecutor,
     build_workflow_contract,
     build_workflow_intent,
+    sign_device_grant,
 )
 from openadapt.workstation_control import WorkstationControlRuntime
 from openadapt.workstation_guard import WorkstationGuard
@@ -373,6 +377,46 @@ def _make_ap_invoice_pack(
     return pack, {read_sha: read_bundle, update_sha: update_bundle}
 
 
+_TEST_GRANT_PRIV, _TEST_GRANT_PUB = generate_ed25519_keypair()
+
+
+def _sign_grant_for_op(
+    *,
+    pack: WorkflowPack,
+    operation_name: str,
+    tenant_id: str,
+    entity_id: str,
+    request_id: str,
+    params: dict[str, Any],
+    grant_priv: Any = _TEST_GRANT_PRIV,
+    key_id: str = "grant-k1",
+) -> SignedDeviceGrant:
+    op = pack.get_operation(operation_name)
+    assert op is not None
+    intent = build_workflow_intent(
+        tenant_id=tenant_id,
+        entity_id=entity_id,
+        pack_id=pack.pack_id,
+        pack_serial=pack.serial,
+        pack_sha256=compute_pack_sha256(pack),
+        flow_bundle_sha256=op.flow_bundle_sha256,
+        operation_name=operation_name,
+        request_id=request_id,
+        params=params,
+    )
+    return sign_device_grant(
+        grant_priv,
+        grant_id=f"grant-{request_id}",
+        device_id="workstation-e2e-01",
+        tenant_id=tenant_id,
+        session_id="sess-e2e",
+        operation_id=request_id,
+        intent_sha256=hashlib.sha256(canonical_json_bytes(intent)).hexdigest(),
+        key_id=key_id,
+        now=_NOW,
+    )
+
+
 def _sign_approval_for_op(
     *,
     approval_priv: Any,
@@ -431,6 +475,7 @@ def _build_executor(
     executor = WorkflowPackExecutor(
         signed_profile=signed_profile,
         profile_trusted_keys=profile_keys,
+        device_grant_trusted_keys={"grant-k1": _TEST_GRANT_PUB},
         capability_runtime=rt,
         driver=driver,
         guard=resolved_guard,
@@ -439,6 +484,7 @@ def _build_executor(
         control_runtime=control_runtime,
         independent_api_readback=independent_api_readback,
         screen_lock_probe=resolved_screen,
+        dispatch_journal_path=tmp_path / "dispatch_journal.sqlite3",
         clock=lambda: _NOW,
     )
     return executor, rt, resolved_guard
@@ -623,6 +669,14 @@ def test_vertical_one_read_write_replay_control_runtime_and_watermarks(
         request_id="req-001",
         params=params,
     )
+    grant_1 = _sign_grant_for_op(
+        pack=pack,
+        operation_name="draft.replace_unsigned",
+        tenant_id="tenant-a",
+        entity_id="rec-42",
+        request_id="req-001",
+        params=params,
+    )
     res = executor.execute_confirmed_write(
         signed_pack,
         "draft.replace_unsigned",
@@ -632,7 +686,7 @@ def test_vertical_one_read_write_replay_control_runtime_and_watermarks(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=grant_1,
     )
     assert res.status == "completed"
     assert res.verification_provenance == "fresh_get_separate_context"
@@ -660,14 +714,25 @@ def test_vertical_one_read_write_replay_control_runtime_and_watermarks(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=grant_1,
     )
     assert replay_res.status == "blocked"
-    assert replay_res.reason_code == "approval_already_consumed"
+    assert replay_res.reason_code in (
+        "approval_already_consumed",
+        "duplicate_operation_id",
+    )
     assert driver.write_count == 1
 
     # 5. Panic stop latched on control_runtime blocks new mutations immediately
     control_rt.handle_command("panic_stop", {})
+    grant_2 = _sign_grant_for_op(
+        pack=pack,
+        operation_name="draft.replace_unsigned",
+        tenant_id="tenant-a",
+        entity_id="rec-42",
+        request_id="req-002",
+        params=params,
+    )
     panic_res = executor.execute_confirmed_write(
         signed_pack,
         "draft.replace_unsigned",
@@ -677,7 +742,7 @@ def test_vertical_one_read_write_replay_control_runtime_and_watermarks(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=grant_2,
     )
     assert panic_res.status == "blocked"
     assert panic_res.reason_code == "panic_stop_abort"
@@ -775,7 +840,14 @@ def test_vertical_two_accounts_payable_fresh_get_and_independent_api(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="invoice.update_draft",
+            tenant_id="tenant-ap",
+            entity_id="INV-2026-09",
+            request_id="req-ap-1",
+            params=params,
+        ),
     )
     assert write_res.status == "completed"
     assert write_res.verification_provenance == "independent_api"
@@ -1009,7 +1081,14 @@ def test_p0_1_fresh_get_readback_http_200_post_submits_once_never_twice(
             params=params,
             approval_envelope=approval,
             approval_trusted_key=approval_priv.public_key(),
-            device_grant_verified=True,
+            device_grant=_sign_grant_for_op(
+                pack=pack,
+                operation_name="draft.replace_unsigned",
+                tenant_id="tenant-http",
+                entity_id="rec-http-1",
+                request_id="req-http-1",
+                params=params,
+            ),
         )
         assert res.status == "completed"
         assert state["posts"] == 1
@@ -1092,7 +1171,14 @@ def test_p0_2_playwright_timeout_error_becomes_needs_reconciliation_receipt(
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="draft.replace_unsigned",
+            tenant_id="tenant-a",
+            entity_id="rec-to",
+            request_id="req-to-1",
+            params=params,
+        ),
     )
     assert res.status == "needs_reconciliation"
     assert res.receipt is not None
@@ -1152,11 +1238,13 @@ def test_p0_3_profile_enforces_keys_guard_allowed_operations_and_ui_automation(
         signed_profile=signed_profile,
         profile_trusted_keys=profile_keys,
         pack_trusted_keys={"rogue-k1": rogue_pub, "pack-k1": pack_pub},
+        device_grant_trusted_keys={"grant-k1": _TEST_GRANT_PUB},
         capability_runtime=rt,
         driver=wrong_app_driver,
         guard=permissive_guard,
         flow_bundles=bundles,
         screen_lock_probe=lambda: False,
+        dispatch_journal_path=tmp_path / "rogue_journal.sqlite3",
         clock=lambda: _NOW,
     )
     app_res = exec_rogue.execute_read(
@@ -1182,7 +1270,14 @@ def test_p0_3_profile_enforces_keys_guard_allowed_operations_and_ui_automation(
         params={},
         approval_envelope=None,
         approval_trusted_key=None,
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="draft.replace_unsigned",
+            tenant_id="t",
+            entity_id="e",
+            request_id="r",
+            params={},
+        ),
     )
     assert op_res.status == "blocked"
     assert op_res.reason_code == "operation_not_allowed_by_profile"
@@ -1281,7 +1376,14 @@ def test_p0_4_approval_for_pack_a_rejected_on_pack_b_same_serial(
         params=params,
         approval_envelope=approval_a,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack_b,
+            operation_name="draft.replace_unsigned",
+            tenant_id="tenant-a",
+            entity_id="rec-ab",
+            request_id="req-ab",
+            params=params,
+        ),
     )
     assert res_b.status == "blocked"
     assert res_b.reason_code == "approval_intent_digest_mismatch"
@@ -1355,7 +1457,14 @@ def test_p0_5_live_attestation_button_blocked_and_safe_invoice_label_succeeds(
         params=params,
         approval_envelope=approval1,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="invoice.update_draft",
+            tenant_id="tenant-ap",
+            entity_id="INV-100",
+            request_id="req-lbl-1",
+            params=params,
+        ),
     )
     # Fill happened before click, so PolicyGate denial on click triggers needs_reconciliation
     # with 0 clicks on the attestation button!
@@ -1368,6 +1477,22 @@ def test_p0_5_live_attestation_button_blocked_and_safe_invoice_label_succeeds(
         rt.reconcile_entity_hold(
             "tenant-ap", "INV-100", principal_id="ops.admin", reason="verified_no_click"
         )
+    if executor._dispatch_journal is not None:
+        active_hold = executor._dispatch_journal.get_active_hold("tenant-ap", "INV-100")
+        if active_hold is not None:
+            executor._dispatch_journal.reconcile_hold(
+                active_hold.operation_id,
+                actor_id="ops.admin",
+                reason="verified_no_click",
+                observed_post_state_sha256=active_hold.pre_state_sha256,
+                terminal_proof=TerminalProof(
+                    proof_kind="quiescence_verified_absence",
+                    source_id="policy-gate-audit",
+                    observed_at_iso="2026-06-15T12:05:00Z",
+                    evidence_sha256=compute_text_sha256("verified_no_click"),
+                    verified_by="ops.admin",
+                ),
+            )
     driver.set_field("#gl-memo", prior_memo, path="/ap/invoices/INV-100", saved=True)
     driver.set_control_label("#btn-save-invoice-draft", "Save Invoice")
     approval2 = _sign_approval_for_op(
@@ -1388,7 +1513,14 @@ def test_p0_5_live_attestation_button_blocked_and_safe_invoice_label_succeeds(
         params=params,
         approval_envelope=approval2,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="invoice.update_draft",
+            tenant_id="tenant-ap",
+            entity_id="INV-100",
+            request_id="req-lbl-2",
+            params=params,
+        ),
     )
     assert ok_res.status == "completed"
     assert driver.save_count == 1
@@ -1459,7 +1591,14 @@ def test_p0_6_identity_truncation_honest_status_and_nonce_preserved_on_pause(
         params=params_id,
         approval_envelope=appr_id,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="draft.replace_unsigned",
+            tenant_id="tenant-a",
+            entity_id="rec-A",
+            request_id="req-id",
+            params=params_id,
+        ),
     )
     assert id_res.status == "blocked"
     assert id_res.reason_code == "identity_mismatch"
@@ -1510,7 +1649,14 @@ def test_p0_6_identity_truncation_honest_status_and_nonce_preserved_on_pause(
         params=params_t,
         approval_envelope=appr_t,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="draft.replace_unsigned",
+            tenant_id="tenant-a",
+            entity_id="rec-T",
+            request_id="req-t",
+            params=params_t,
+        ),
     )
     assert trunc_res.status == "blocked"
     assert driver_trunc.write_count == 0
@@ -1552,6 +1698,14 @@ def test_p0_6_identity_truncation_honest_status_and_nonce_preserved_on_pause(
         request_id="req-p",
         params=params_p,
     )
+    grant_p = _sign_grant_for_op(
+        pack=pack,
+        operation_name="draft.replace_unsigned",
+        tenant_id="tenant-a",
+        entity_id="rec-P",
+        request_id="req-p",
+        params=params_p,
+    )
     paused_res = exec3.execute_confirmed_write(
         signed_pack,
         "draft.replace_unsigned",
@@ -1561,7 +1715,7 @@ def test_p0_6_identity_truncation_honest_status_and_nonce_preserved_on_pause(
         params=params_p,
         approval_envelope=appr_p,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=grant_p,
     )
     assert paused_res.status == "paused"
     assert paused_res.reason_code == "screen_locked"
@@ -1578,7 +1732,7 @@ def test_p0_6_identity_truncation_honest_status_and_nonce_preserved_on_pause(
         params=params_p,
         approval_envelope=appr_p,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=grant_p,
     )
     assert resumed_res.status == "completed"
     assert driver_pause.save_count == 1
@@ -1633,7 +1787,14 @@ def test_p0_6_identity_truncation_honest_status_and_nonce_preserved_on_pause(
         params=params_m,
         approval_envelope=appr_m,
         approval_trusted_key=approval_priv.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="draft.replace_unsigned",
+            tenant_id="tenant-a",
+            entity_id="rec-M",
+            request_id="req-m",
+            params=params_m,
+        ),
     )
     assert mid_res.status == "needs_reconciliation"
     assert rt4.get_entity_hold("tenant-a", "rec-M") is not None
@@ -1739,10 +1900,12 @@ def test_p0_7_zero_vertical_leakage_and_quickstart_flow(tmp_path: Path) -> None:
         signed_profile=signed_profile,
         profile_trusted_keys={"prof-1": prof_pub},
         pack_trusted_keys=profile.trusted_pack_signing_keys,
+        device_grant_trusted_keys={"grant-k1": _TEST_GRANT_PUB},
         capability_runtime=runtime,
         guard=guard,
         driver=driver,
         flow_bundles={op.flow_bundle_sha256: flow_bundle},
+        dispatch_journal_path=tmp_path / "qs_journal.sqlite3",
         clock=lambda: _NOW,
     )
     params = {"amount": "250.00"}
@@ -1764,7 +1927,14 @@ def test_p0_7_zero_vertical_leakage_and_quickstart_flow(tmp_path: Path) -> None:
         params=params,
         approval_envelope=approval,
         approval_trusted_key=approval_key.public_key(),
-        device_grant_verified=True,
+        device_grant=_sign_grant_for_op(
+            pack=pack,
+            operation_name="invoice.stage_draft",
+            tenant_id="acme",
+            entity_id="INV-QS-1",
+            request_id="req-qs-1",
+            params=params,
+        ),
     )
     assert res.status == "completed"
     assert driver.get_saved_field("#amount", path="/ap/invoices/view") == "250.00"

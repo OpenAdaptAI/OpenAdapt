@@ -28,6 +28,7 @@ settlement, and evidence-gated reconciliation in a single SQLite WAL database
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 import uuid
@@ -35,12 +36,54 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from openadapt.workstation_profile import parse_iso8601_utc
 
 DISPATCH_JOURNAL_SCHEMA = "openadapt.dispatch-journal/v1"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+TerminalProofKind = Literal[
+    "authoritative_transport_error",
+    "server_rejection_receipt",
+    "quiescence_verified_absence",
+]
+
+
+class TerminalProof(BaseModel):
+    """Typed evidence proving an uncertain dispatch never committed upstream."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proof_kind: TerminalProofKind
+    source_id: str
+    observed_at_iso: str
+    evidence_sha256: str
+    verified_by: str
+
+    @field_validator("source_id", "verified_by")
+    @classmethod
+    def _non_empty_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must be non-empty")
+        return stripped
+
+    @field_validator("observed_at_iso")
+    @classmethod
+    def _valid_observed_iso(cls, value: str) -> str:
+        parse_iso8601_utc(value)
+        return value
+
+    @field_validator("evidence_sha256")
+    @classmethod
+    def _valid_sha256(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if _SHA256_RE.match(normalized) is None:
+            raise ValueError("evidence_sha256 must be 64 lowercase hex characters")
+        return normalized
 
 
 class JournalPhase(str, Enum):
@@ -77,7 +120,7 @@ class EntityHoldActiveError(DispatchJournalError):
 
 
 class ReconciliationProofRequiredError(DispatchJournalError):
-    """Raised when absence reconciliation lacks ``authoritative_terminal_proof=True``."""
+    """Raised when absence reconciliation lacks a valid ``TerminalProof``."""
 
     def __init__(self, detail: str) -> None:
         super().__init__("reconciliation_proof_required", detail)
@@ -95,6 +138,14 @@ class InvalidJournalTransitionError(DispatchJournalError):
 
     def __init__(self, detail: str) -> None:
         super().__init__("invalid_journal_transition", detail)
+
+
+class DuplicateOperationError(DispatchJournalError):
+    """Raised when ``begin_dispatch`` receives an already-recorded ``operation_id``."""
+
+    def __init__(self, detail: str, *, existing_record: DispatchRecord) -> None:
+        super().__init__("duplicate_operation_id", detail)
+        self.existing_record = existing_record
 
 
 class DispatchRecord(BaseModel):
@@ -336,6 +387,19 @@ class DispatchJournal:
                         active_hold=active,
                     )
 
+                dup_row = self._conn.execute(
+                    f"SELECT {_SELECT_COLUMNS} FROM dispatch_journal WHERE operation_id = ? LIMIT 1",
+                    (op_id,),
+                ).fetchone()
+                if dup_row is not None:
+                    existing_rec = _row_to_record(dup_row)
+                    self._conn.execute("ROLLBACK")
+                    raise DuplicateOperationError(
+                        f"Operation {op_id!r} already recorded in phase "
+                        f"{existing_rec.phase.value!r}",
+                        existing_record=existing_rec,
+                    )
+
                 self._conn.execute(
                     """
                     INSERT INTO dispatch_journal (
@@ -505,6 +569,58 @@ class DispatchJournal:
         assert updated_row is not None
         return _row_to_record(updated_row)
 
+    def sweep_stale_dispatches(self, current_boot_id: str) -> list[DispatchRecord]:
+        """Atomically transition stale ``DISPATCHING`` records from prior boots to ``UNCERTAIN_HELD``."""
+        boot_id = _require_non_empty(current_boot_id, "current_boot_id")
+        now_iso = self._now_iso()
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                stale_rows = self._conn.execute(
+                    f"""
+                    SELECT {_SELECT_COLUMNS}
+                    FROM dispatch_journal
+                    WHERE phase = ? AND owner_boot_id != ?
+                    """,
+                    (JournalPhase.DISPATCHING.value, boot_id),
+                ).fetchall()
+                if not stale_rows:
+                    self._conn.execute("COMMIT")
+                    return []
+
+                stale_ids = [str(row[0]) for row in stale_rows]
+                placeholders = ",".join("?" for _ in stale_ids)
+                self._conn.execute(
+                    f"""
+                    UPDATE dispatch_journal
+                    SET phase = ?, reconciliation_reason = ?, updated_at_iso = ?
+                    WHERE operation_id IN ({placeholders})
+                    """,
+                    (
+                        JournalPhase.UNCERTAIN_HELD.value,
+                        f"stale_boot_crash_sweep:{boot_id}",
+                        now_iso,
+                        *stale_ids,
+                    ),
+                )
+                updated_rows = self._conn.execute(
+                    f"""
+                    SELECT {_SELECT_COLUMNS}
+                    FROM dispatch_journal
+                    WHERE operation_id IN ({placeholders})
+                    ORDER BY created_at_iso ASC, operation_id ASC
+                    """,
+                    tuple(stale_ids),
+                ).fetchall()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+        return [_row_to_record(row) for row in updated_rows]
+
     def reconcile_hold(
         self,
         operation_id: str,
@@ -512,15 +628,15 @@ class DispatchJournal:
         actor_id: str,
         reason: str,
         observed_post_state_sha256: str,
-        authoritative_terminal_proof: bool = False,
+        terminal_proof: TerminalProof | None = None,
     ) -> DispatchRecord:
         """Evidence-gated reconciliation for an ``UNCERTAIN_HELD`` operation.
 
         - If ``observed_post_state_sha256 == expected_post_state_sha256``:
           transitions to ``RECONCILED_PRESENT`` and releases the hold.
         - If ``observed_post_state_sha256 == pre_state_sha256``:
-          REFUSES with ``ReconciliationProofRequiredError`` unless
-          ``authoritative_terminal_proof=True``, in which case transitions to
+          REFUSES with ``ReconciliationProofRequiredError`` unless a valid
+          ``TerminalProof`` is supplied, in which case transitions to
           ``RECONCILED_ABSENT`` and releases the hold.
         - Otherwise: raises ``ReconciliationMismatchError`` and retains the hold.
         """
@@ -552,17 +668,19 @@ class DispatchJournal:
                         f"{record.phase.value!r}; expected {JournalPhase.UNCERTAIN_HELD.value!r}"
                     )
 
+                proof_receipt_sha = record.receipt_sha256
                 if observed_digest == record.expected_post_state_sha256:
                     target_phase = JournalPhase.RECONCILED_PRESENT
                 elif observed_digest == record.pre_state_sha256:
-                    if authoritative_terminal_proof is not True:
+                    if not isinstance(terminal_proof, TerminalProof):
                         self._conn.execute("ROLLBACK")
                         raise ReconciliationProofRequiredError(
                             f"Observed state matches pre-dispatch state for operation {op_id!r}, "
-                            f"but authoritative_terminal_proof=True is required to prove absence "
+                            f"but a valid TerminalProof is required to prove absence "
                             f"and release the hold."
                         )
                     target_phase = JournalPhase.RECONCILED_ABSENT
+                    proof_receipt_sha = terminal_proof.evidence_sha256
                 else:
                     self._conn.execute("ROLLBACK")
                     raise ReconciliationMismatchError(
@@ -575,10 +693,17 @@ class DispatchJournal:
                 self._conn.execute(
                     """
                     UPDATE dispatch_journal
-                    SET phase = ?, reconciled_by = ?, reconciliation_reason = ?, updated_at_iso = ?
+                    SET phase = ?, receipt_sha256 = ?, reconciled_by = ?, reconciliation_reason = ?, updated_at_iso = ?
                     WHERE operation_id = ?
                     """,
-                    (target_phase.value, clean_actor, clean_reason, now_iso, op_id),
+                    (
+                        target_phase.value,
+                        proof_receipt_sha,
+                        clean_actor,
+                        clean_reason,
+                        now_iso,
+                        op_id,
+                    ),
                 )
                 updated_row = self._conn.execute(
                     f"SELECT {_SELECT_COLUMNS} FROM dispatch_journal WHERE operation_id = ?",
@@ -631,10 +756,13 @@ __all__ = [
     "DispatchJournal",
     "DispatchJournalError",
     "DispatchRecord",
+    "DuplicateOperationError",
     "EntityHoldActiveError",
     "InvalidJournalTransitionError",
     "JournalPhase",
     "ReconciliationMismatchError",
     "ReconciliationProofRequiredError",
+    "TerminalProof",
+    "TerminalProofKind",
     "generate_boot_id",
 ]
