@@ -99,14 +99,21 @@ def web(browser: Any) -> Iterator[Any]:
     context.close()
 
 
+# The limit covers the whole read, and CI runs four browsers at once. A read
+# that works returns early, so READ_S costs nothing; one that must halt waits
+# for HALT_S.
+READ_S = 15
+HALT_S = 2
+
+
 def _read(web: Any, spec: ExtractStepSpec, html: str, **kwargs: Any) -> ExtractResult:
     web.page.set_content(html)
-    return extract_records(web, spec, **{"timeout_s": 0.6, **kwargs})
+    return extract_records(web, spec, **{"timeout_s": READ_S, **kwargs})
 
 
 def _halts(web: Any, spec: ExtractStepSpec, html: str, **kwargs: Any) -> str:
     with pytest.raises(ExtractHalt) as caught:
-        _read(web, spec, html, **kwargs)
+        _read(web, spec, html, **{"timeout_s": HALT_S, **kwargs})
     return caught.value.reason
 
 
@@ -175,7 +182,7 @@ def test_a_list_inside_nested_frames(web: Any) -> None:
     )
     path = ('iframe[name="outer"]', 'iframe[name="inner"]')
     spec = SCHEDULE.model_copy(update={"frame_path": path})
-    assert len(extract_records(web, spec, timeout_s=1).rows) == 2
+    assert len(extract_records(web, spec, timeout_s=READ_S).rows) == 2
 
 
 def test_blocks_labels_attributes_and_controls(web: Any) -> None:
@@ -258,7 +265,7 @@ def test_it_waits_for_rows_that_load_late(web: Any) -> None:
         "document.querySelectorAll('tbody')[1].innerHTML = html, 400)",
         TWO,
     )
-    assert len(extract_records(web, SCHEDULE, timeout_s=5).rows) == 2
+    assert len(extract_records(web, SCHEDULE, timeout_s=READ_S).rows) == 2
 
 
 # -- why it stops ------------------------------------------------------------
@@ -432,7 +439,7 @@ def _read_paged(
     web: Any, spec: ExtractStepSpec, html: str, **kwargs: Any
 ) -> ExtractResult:
     _open(web, html)
-    return extract_records(web, spec, **{"timeout_s": 3, **kwargs})
+    return extract_records(web, spec, **{"timeout_s": READ_S, **kwargs})
 
 
 def test_it_follows_pages_to_the_end(web: Any) -> None:
@@ -459,7 +466,7 @@ def test_paging_that_cannot_be_relied_on_halts(web: Any) -> None:
     plain, _ = _paged()
     twice = html + "<button>Next</button>"
     for spec, page, options, reason in (
-        (stuck, stuck_html, {"timeout_s": 1}, "pager_stalled"),
+        (stuck, stuck_html, {"timeout_s": 5}, "pager_stalled"),
         (capped, html, {}, "page_cap_reached"),
         (plain, twice, {}, "pager_ambiguous"),
         (plain, html, {"authorize": lambda: "no"}, "not_authorized"),
@@ -478,7 +485,7 @@ def test_a_next_control_that_posts_is_held_and_halts(web: Any) -> None:
         ),
     )
     with pytest.raises(ExtractHalt, match="pager_writes"):
-        extract_records(web, spec, timeout_s=3)
+        extract_records(web, spec, timeout_s=READ_S)
     assert posts == []
 
 
@@ -491,7 +498,7 @@ def _step(spec: ExtractStepSpec = SCHEDULE, **changes: Any) -> Step:
         intent="read visits",
         action=ActionKind.EXTRACT,
         extract=spec,
-        timeout_s=1,
+        timeout_s=5,
         **changes,
     )
 
@@ -666,7 +673,7 @@ def test_frame_replacement_and_cross_origin_refuse_without_rows(web: Any) -> Non
         web.page.frames[-1].set_content(_schedule(TWO))
 
     with pytest.raises(ExtractHalt, match="page_unreadable"):
-        extract_records(web, spec, timeout_s=2, sleep=replace_frame)
+        extract_records(web, spec, timeout_s=READ_S, sleep=replace_frame)
 
     web.page.context.route(
         "http://127.0.0.1:9/**",
@@ -680,7 +687,7 @@ def test_frame_replacement_and_cross_origin_refuse_without_rows(web: Any) -> Non
     )
     web.page.goto("http://127.0.0.1:9/list")
     with pytest.raises(ExtractHalt, match="page_unreadable"):
-        extract_records(web, spec, timeout_s=2)
+        extract_records(web, spec, timeout_s=READ_S)
 
 
 def test_same_frame_navigation_during_settle_is_refused(web: Any) -> None:
@@ -694,7 +701,7 @@ def test_same_frame_navigation_during_settle_is_refused(web: Any) -> None:
         web.page.goto("http://127.0.0.1:9/another-chart")
 
     with pytest.raises(ExtractHalt, match="page_unreadable"):
-        extract_records(web, SCHEDULE, timeout_s=2, sleep=navigate)
+        extract_records(web, SCHEDULE, timeout_s=READ_S, sleep=navigate)
 
 
 def test_no_fence_refuses_before_click(web: Any, monkeypatch: Any) -> None:
@@ -702,7 +709,7 @@ def test_no_fence_refuses_before_click(web: Any, monkeypatch: Any) -> None:
     _open(web, html)
     monkeypatch.setattr(web, "write_fence", None)
     with pytest.raises(ExtractHalt, match="pager_unusable"):
-        extract_records(web, spec, timeout_s=3)
+        extract_records(web, spec, timeout_s=READ_S)
     assert web.page.locator("td").all_text_contents() == [
         "A",
         "row A",
@@ -724,7 +731,7 @@ def test_control_swapped_during_authorization_never_clicks(web: Any) -> None:
         """)
 
     with pytest.raises(ExtractHalt, match="pager_unusable"):
-        extract_records(web, spec, timeout_s=3, authorize=swap)
+        extract_records(web, spec, timeout_s=READ_S, authorize=swap)
     assert web.page.evaluate("Boolean(window.clicked)") is False
 
 
@@ -740,7 +747,7 @@ def test_stop_during_capture_refuses_before_publication(web: Any) -> None:
         extract_records(
             web,
             SCHEDULE,
-            timeout_s=2,
+            timeout_s=READ_S,
             sleep=sleep_then_stop,
             check_active=lambda: "stopped" if stopped else None,
         )
@@ -789,7 +796,7 @@ def test_opaque_sandboxed_frame_is_not_trusted_by_url(web: Any) -> None:
     web.page.goto("http://127.0.0.1:9/outer")
     spec = SCHEDULE.model_copy(update={"frame_path": ('iframe[name="child"]',)})
     with pytest.raises(ExtractHalt, match="page_unreadable"):
-        extract_records(web, spec, timeout_s=2)
+        extract_records(web, spec, timeout_s=READ_S)
 
 
 def test_same_url_document_reload_does_not_reuse_capture(web: Any) -> None:
@@ -798,7 +805,9 @@ def test_same_url_document_reload_does_not_reuse_capture(web: Any) -> None:
     )
     web.page.goto("http://127.0.0.1:9/list")
     with pytest.raises(ExtractHalt, match="page_unreadable"):
-        extract_records(web, SCHEDULE, timeout_s=2, sleep=lambda _: web.page.reload())
+        extract_records(
+            web, SCHEDULE, timeout_s=READ_S, sleep=lambda _: web.page.reload()
+        )
 
 
 def test_duplicate_review_evidence_is_not_silently_dropped(web: Any) -> None:
