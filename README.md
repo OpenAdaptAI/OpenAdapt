@@ -273,6 +273,12 @@ Or cite the open-source software directly:
 }
 ```
 
+## Sponsors
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_1345a8f28a0d1918e1837a90b1e6f898)
+
 ## Contributing & License
 
 Launcher, kernel, engine, MCP server, desktop app, and contract changes live in this monorepo.
