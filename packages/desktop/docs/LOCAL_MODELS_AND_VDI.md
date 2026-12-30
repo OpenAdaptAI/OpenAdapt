@@ -22,18 +22,22 @@ In OpenAdapt Desktop's target form (`RDP -> Local client window` or `Citrix`):
   - **Clear-hold window:** Keeps automation paused for a configurable hold period (default 15s) after a call ends before allowing resumption.
   Configure these signals in **Settings -> Call and meeting pause** (storing tokens directly in the local `0600` Desktop vault or referencing environment variables, or via CLI `--call-presence-graph-env` / `--call-presence-zoom-env` in `openadapt-flow`).
 
-## 5. MSP Ticket Workbench (isolated per-client KB, cited drafting, edit learning)
-On the **Run it** screen, open **Ticket workbench**:
-- **Per-client workspace isolation:** Each client (`<data_dir>/clients/<client_id>/`) has its own isolated local KB folder, draft history, and edit-learning memory. Retrieval never crosses client boundaries.
-- **Bundled Synthetic MSP Sandbox:** Click **Load synthetic MSP sandbox** to seed zero-PII IT runbooks (VPN timeout, M365 MFA reset, print spooler recovery) and sample tickets for immediate local testing.
-- **Cited drafting and edit learning:** Searches the client's local runbooks with line-range citations, drafts a client reply and internal technical notes, flags prompt-injection patterns, and holds everything for human review. Clicking **Approve and learn** saves client-scoped preferences and tracks accepted/edited drafts and estimated minutes saved.
+## 5. Start from a request (separate workspaces, cited drafts, matched workflow)
+On the **Run it** screen, open **Start from a request**:
+- **Kinds of work:** IT Support, Healthcare Intake, and Finance & Claims. Each is a data file of labels, fields, categories, scrubbing patterns and sample data. All three run through the same code.
+- **Separate workspaces:** Each workspace (`<data_dir>/clients/<workspace_id>/`) has its own documents, drafts, saved rules and reports. A search never reads another workspace's documents. Switching workspaces clears the request, the draft and your edits. Add one with **+ New workspace**, and add a document with **+ Add runbook / SOP**.
+- **One request input:** Paste text, or attach a PDF that has text in it, or a `.txt`, `.md` or `.eml` file up to 10 MB. OpenAdapt reads the file on this computer and doesn't keep a copy. It doesn't read scanned pages.
+- **Analyze & match:** Drafts a reply and internal notes, cites the lines of your documents it used, and looks for a saved workflow. A badge says whether a model wrote the draft (**Model**) or a fixed template did (**Template fallback**).
+- **Warnings:** Shows lines in the request that try to give instructions. When the workspace lists its domains, it also shows email addresses and sites outside them.
+- **Approve draft text:** Saves the text, and a rule if you typed one, on this computer. It doesn't send anything or run anything. A saved rule is used in later drafts and internal notes and is kept out of replies. A draft can be approved once, in its own workspace, within 7 days.
+- **Load into Run it:** Puts the matched workflow and your values in Run it as a proposal that expires and can be used once. If the request had warnings, you confirm that you read them before it can start. Each save still waits for your approval.
 
-## 6. Zero-PHI Monthly Proof Reports and Shareable Workflow Packages
-- **White-labeled MSP Monthly Proof Report:** Exports a self-contained HTML + JSON summary of aggregate verified runs, approval stops, call pauses, and hours saved with a subtle OpenAdapt verification footer. Blocks any PII or secret patterns before export.
+## 6. Receipt proof reports and shareable workflow packages
+- **Receipt proof report:** Saves an HTML page and a JSON file in the workspace's `reports` folder and shows both paths. It counts runs started from that workspace's requests in one month, from the saved run records and Flow's reports. A run counts as verified only when those records say so and don't disagree. Approved drafts are counted separately and are never called runs. When a Flow report is missing, pauses are shown as not measured. The report holds no request text, record values or screenshots, and it isn't saved if a check finds personal data in it.
 - **Allowlist-only Shareable Workflow Packages (`.openadapt-pkg.json`):** Exports strictly structural fields (step kinds, generic UI labels, declared inputs, approval gates, verification checks) without screenshots, recordings, user paths, or scripts. Imported packages always require a supervised dry run and preserve all approval gates.
 
 ## 2. Hardware-aware local model setup (Ollama / llama.cpp / BYO API)
-In **Settings -> Local model and BYO API (triage)** (or via CLI `openadapt-desktop local-models --json`):
+In **Settings -> Request triage model** (or via CLI `openadapt-desktop local-models --json`):
 - **Hardware detection:** Probes local RAM, free disk space on the Ollama model volume, Apple Silicon unified memory (without double-counting RAM + VRAM), and NVIDIA/AMD GPU VRAM.
 - **Versioned model catalog:** Bundled in `local_model_catalog.json` with rollback-protected offline import (`import_model_catalog`) for air-gapped environments.
 - **Current hardware tiers:**
@@ -41,19 +45,18 @@ In **Settings -> Local model and BYO API (triage)** (or via CLI `openadapt-deskt
   - **48 GB+ RAM / unified memory:** `qwen4:35b-a3b` (~36.5 GB, Apache-2.0)
   - **12-16 GB VRAM or 16 GB+ RAM:** `gemma4:12b` (~8 GB) or `qwen3.5:9b` (~6.6 GB)
 - **Explicit download consent:** OpenAdapt never downloads model weights silently. Clicking **Download and configure** shows the exact Ollama tag, download size, and license, checks disk space with 20% headroom, streams `/api/pull` with cancel/resume, verifies `/v1/models`, and only then updates configuration.
-- **Privacy boundary:** `strict_local=True` refuses any non-loopback inference endpoint. When `strict_local=False` (remote BYO API) and `scrub_remote=True`, emails, phone numbers, and IPv4 addresses are scrubbed before egress and restored locally.
+- **Privacy boundary:** `strict_local=True` refuses any non-loopback inference endpoint. When `strict_local=False` (remote BYO API), OpenAdapt always replaces emails, phone numbers, IPv4 addresses, Social Security numbers, card and account numbers, birth dates, record and member numbers, and names after a label such as `Patient:` before the call, and puts them back on this computer. This covers the request, document excerpts and saved rules. It doesn't find a name inside a sentence, so it is not de-identification.
 - **Compiled GUI replay:** Always runs deterministically on CPU with 0 model calls.
 
-## 3. Auto-selecting workflows from incoming tickets
-On the **Run it** screen, paste an incoming support ticket or request and click **Auto-select workflow**:
-- Picks the matching saved workflow (via local Ollama/BYO model with deterministic keyword fallback).
-- Pre-fills declared input parameters and switches to the matched workflow if needed (never merges fields into a mismatched workflow).
-- Scans untrusted ticket text for obfuscated and social-engineering prompt-injection patterns, validates extracted emails and hosts against the client's verified domains, and stops for human approval before anything runs.
+## 3. How a request is matched to a workflow
+- A local Ollama model or your own API key picks the saved workflow. Without a model, OpenAdapt matches by keywords. The screen says which one it used.
+- It fills in the workflow's inputs from the request. You can change them before you load the workflow into Run it, which replaces the values that were there.
+- Nothing runs until a person starts it in Run it.
 
 ## 4. Opt-in Continuous Discovery (Context Scope, Sensitivity Firewall & Vault Sign-In)
 Inside **Settings -> Continuous discovery** (off by default at `L0_off`):
 - **Context-scoped boundaries:** Matches exact approved work apps, enforces browser work profiles and approved site domains (so personal tabs and unlisted sites stay excluded), and enforces `allowlist_vdi_windows` with per-client isolation. Unapproved work sites are queued for 1-click approval; software never widens scope on its own.
-- **Universal sensitivity firewall and vault-delegated sign-in:** Drops OS-marked password fields, secure desktops, incognito windows, browser `autocomplete` password/OTP/card fields, Luhn payment cards, API/SSH/JWT keys, private messaging, and banking/HR/medical portals before extraction. When a workflow hits a login screen, OpenAdapt pauses capture and hands sign-in off to 1Password, Bitwarden, Windows Credential Manager, macOS Keychain, Passkeys, SSO, or manual handoff without storing credentials.
+- **Universal sensitivity firewall and vault-delegated sign-in:** Drops OS-marked password fields, secure desktops, incognito windows, browser `autocomplete` password/OTP/card fields, Luhn payment cards, API/SSH/JWT keys, private messaging, and banking/HR/medical portals before extraction. A workspace's kind of work can allow named portals for that work, such as a patient portal for Healthcare Intake. That applies only to a site a person already approved, and only to events recorded for that workspace. Background discovery doesn't record a workspace, so it still skips those portals. When a workflow hits a login screen, OpenAdapt pauses capture and hands sign-in off to 1Password, Bitwarden, Windows Credential Manager, macOS Keychain, Passkeys, SSO, or manual handoff without storing credentials.
 - **Closed-schema structural log:** Processes UI structure in memory and writes only opaque keyed structural step IDs, client slugs, and same-client dataflow edges (`screen_a.ctrl_1 <- screen_b.ctrl_2`). Raw screenshots, keystroke logs, window titles, CLI commands, and field values are never written to disk; legacy pre-0.42.0 discovery logs are automatically purged on startup.
 - **General-purpose mining and live VDI probe:** Mines variable-length (2 to 6 step) structural workflows across any desktop or web app without hardcoded label lists. The VDI capture check samples live pixels and honestly reports AVD/Windows 365 Screen Capture Protection or Citrix App Protection without bypassing it. Users can inspect or purge the local log at any time.
 

@@ -73,6 +73,37 @@ describe("TriageSettingsCard", () => {
     expect(await screen.findByText(/Saved local\/BYO model settings/)).toBeTruthy();
   });
 
+  it("tests the values in the form, not the saved ones", async () => {
+    vi.mocked(engineInvoke).mockResolvedValue({
+      ok: true,
+      reachable: false,
+      base_url: "https://models.example/v1",
+      models: [],
+      error: "No answer.",
+    });
+    render(<TriageSettingsCard />);
+    expect(await screen.findByText("Request triage model")).toBeTruthy();
+    await screen.findByDisplayValue("http://127.0.0.1:11434/v1");
+    fireEvent.click(screen.getByLabelText(/Strict local only/));
+    fireEvent.change(screen.getByLabelText("Model endpoint URL"), {
+      target: { value: "https://models.example/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("BYO API key (optional)"), {
+      target: { value: "typed-value" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() =>
+      expect(engineInvoke).toHaveBeenCalledWith(CMD.TEST_TRIAGE_CONNECTION, {
+        base_url: "https://models.example/v1",
+        strict_local: false,
+        api_key: "typed-value",
+      }),
+    );
+    // Scrubbing isn't a choice.
+    expect(screen.getByText(/always replaces emails/)).toBeTruthy();
+    expect(screen.queryByLabelText(/Scrub/)).toBeNull();
+  });
+
   it("detects hardware, shows recommended models, and requires explicit confirmation before downloading", async () => {
     vi.mocked(engineInvoke)
       .mockResolvedValueOnce({

@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## v0.45.0 (2026-12-30)
+
+### Features
+
+- **desktop**: start a run from an IT, healthcare or finance request, and export a receipt proof report from saved run records
+
+
 ## v0.44.1 (2026-12-30)
 
 ### Bug Fixes

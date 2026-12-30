@@ -1,30 +1,26 @@
-"""Zero-PHI Virality & UGC Engine for MSPs and IT Admins.
+"""Shareable workflow packages and compatibility snapshots.
 
-Three enterprise-safe sharing loops built strictly on allowlists (never
-"redacted recordings"):
-1. White-Labeled MSP Monthly Client Report (HTML + JSON):
-   Aggregate execution, approval-stop, call-pause, and hours-saved counters
-   with the MSP's brand name and an optional subtle "Verified by OpenAdapt"
-   footer. Rejects any PII/secret strings before rendering.
-2. Allowlist-Only Shareable Workflow Package (.openadapt-pkg.json):
-   Exports strictly structural schema fields (step kinds, generic UI labels,
-   declared input names, approval gates, verification checks) and blocks any
-   emails, phones, IPv4s, SSNs, Windows user paths, or executable scripts.
-3. Anonymous Hardware & VDI Compatibility Snapshot:
-   Exports opt-in hardware + VDI + Ollama model pass/stop telemetry for the
-   public compatibility matrix with zero hostnames, usernames, or client data.
+Both are built from allowlisted fields, never from "redacted recordings":
+
+1. Workflow package (.openadapt-pkg.json): step kinds, generic UI labels,
+   declared input names, approval gates and verification checks. An export
+   that holds a personal value, a user path, a secret or a script is refused.
+2. Compatibility snapshot: opt-in hardware, remote-desktop client and model
+   pass/stop rates, with no hostname, username or client data.
+
+The period proof report lives in ``work_request``. It reads run records, so
+nothing here renders counts that a caller supplies.
 """
 
 from __future__ import annotations
 
-import html
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from openadapt_desktop.hardware_probe import detect_host_hardware
+from openadapt_desktop.vertical_packs import CARD, DOB, MEMBER_ID, MRN, PHONE
 
 PACKAGE_SCHEMA_VERSION = "openadapt.workflow-package/v1"
 
@@ -56,6 +52,10 @@ def scan_for_pii(value: Any, prefix: str = "") -> list[str]:
         for label, pattern in _PII_PATTERNS:
             if pattern.search(value):
                 hits.append(f"{prefix or 'field'}:{label}")
+        for scrubber in (PHONE, DOB, MRN, MEMBER_ID, CARD):
+            hit = f"{prefix or 'field'}:{scrubber.label.lower()}"
+            if hit not in hits and scrubber.spans(value):
+                hits.append(hit)
     elif isinstance(value, Mapping):
         for k, v in value.items():
             hits.extend(scan_for_pii(v, f"{prefix}.{k}" if prefix else str(k)))
@@ -63,96 +63,6 @@ def scan_for_pii(value: Any, prefix: str = "") -> list[str]:
         for i, item in enumerate(value):
             hits.extend(scan_for_pii(item, f"{prefix}[{i}]"))
     return hits
-
-
-def generate_msp_monthly_report(
-    *,
-    msp_name: str,
-    period_label: str,
-    runs_total: int,
-    verified_runs: int,
-    approval_stops: int,
-    call_pauses: int,
-    drafts_accepted: int = 0,
-    drafts_edited: int = 0,
-    hours_saved: float = 0.0,
-    show_openadapt_badge: bool = True,
-) -> dict[str, Any]:
-    """Generate a zero-PHI white-labeled MSP monthly proof report (HTML + JSON)."""
-    clean_name = str(msp_name or "").strip()
-    clean_period = str(period_label or "").strip()
-    if not clean_name or not clean_period:
-        return {"ok": False, "error": "msp_name and period_label are required."}
-
-    summary = {
-        "schema_version": "openadapt.msp-monthly-report/v1",
-        "msp_name": clean_name,
-        "period_label": clean_period,
-        "generated_at": time.time(),
-        "metrics": {
-            "runs_total": max(0, int(runs_total)),
-            "verified_runs": max(0, int(verified_runs)),
-            "approval_stops": max(0, int(approval_stops)),
-            "call_pauses": max(0, int(call_pauses)),
-            "drafts_accepted": max(0, int(drafts_accepted)),
-            "drafts_edited": max(0, int(drafts_edited)),
-            "hours_saved": round(max(0.0, float(hours_saved)), 1),
-        },
-        "zero_phi_attested": True,
-    }
-
-    pii_hits = scan_for_pii(summary)
-    if pii_hits:
-        return {
-            "ok": False,
-            "error": "Blocked report export: potential PII or secret pattern detected.",
-            "pii_hits": pii_hits,
-        }
-
-    m = summary["metrics"]
-    pass_pct = round((m["verified_runs"] / m["runs_total"]) * 100, 1) if m["runs_total"] else 0.0
-    badge_html = (
-        '<footer style="margin-top:24px;padding-top:12px;border-top:1px solid #e5e7eb;'
-        'font-size:12px;color:#6b7280;">Verified locally by '
-        '<a href="https://openadapt.ai/pricing#desktop-pro" style="color:#111827;">'
-        "OpenAdapt Desktop</a> — aggregate counters only, zero ticket text or "
-        "screenshots included.</footer>"
-        if show_openadapt_badge
-        else ""
-    )
-
-    card_css = "border:1px solid #e5e7eb;border-radius:8px;padding:12px;"
-    lbl_css = "font-size:12px;color:#6b7280;"
-    val_css = "font-size:24px;font-weight:700;"
-    title_esc = html.escape(clean_name)
-    period_esc = html.escape(clean_period)
-    report_html = (
-        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-        f"<title>{title_esc} — Automation Proof Report ({period_esc})</title>"
-        "</head><body style='font-family:system-ui,-apple-system,sans-serif;"
-        "max-width:720px;margin:32px auto;padding:0 16px;color:#111827;'>"
-        f"<h1 style='margin:0 0 4px;'>{title_esc}</h1>"
-        f"<p style='margin:0 0 20px;color:#4b5563;'>"
-        f"Monthly Automation Proof Report · {period_esc}</p>"
-        "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:12px;'>"
-        f"<div style='{card_css}'><div style='{lbl_css}'>Verified runs</div>"
-        f"<div style='{val_css}'>{m['verified_runs']} / {m['runs_total']} ({pass_pct}%)</div></div>"
-        f"<div style='{card_css}'><div style='{lbl_css}'>Human approval stops</div>"
-        f"<div style='{val_css}'>{m['approval_stops']}</div></div>"
-        f"<div style='{card_css}'><div style='{lbl_css}'>Estimated hours saved</div>"
-        f"<div style='{val_css}'>{m['hours_saved']}h</div></div>"
-        "</div>"
-        "<ul style='margin:20px 0 0;padding-left:20px;line-height:1.6;'>"
-        f"<li>Active-call auto-pauses honored: <strong>{m['call_pauses']}</strong></li>"
-        f"<li>Ticket drafts accepted unchanged: <strong>{m['drafts_accepted']}</strong> "
-        f"(edited before send: <strong>{m['drafts_edited']}</strong>)</li>"
-        "<li>Zero client credentials, ticket contents, or screenshots are included "
-        "in this report.</li>"
-        "</ul>"
-        f"{badge_html}"
-        "</body></html>"
-    )
-    return {"ok": True, "summary": summary, "html": report_html}
 
 
 def export_workflow_package(
@@ -296,21 +206,7 @@ def build_compatibility_snapshot(
 
 
 def virality_ugc_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, Any]]]:
-    """IPC handlers for MSP proof reports, shareable workflow packages, and compat snapshots."""
-
-    def export_msp_monthly_report(**params: Any) -> dict[str, Any]:
-        return generate_msp_monthly_report(
-            msp_name=str(params.get("msp_name") or ""),
-            period_label=str(params.get("period_label") or ""),
-            runs_total=int(params.get("runs_total") or 0),
-            verified_runs=int(params.get("verified_runs") or 0),
-            approval_stops=int(params.get("approval_stops") or 0),
-            call_pauses=int(params.get("call_pauses") or 0),
-            drafts_accepted=int(params.get("drafts_accepted") or 0),
-            drafts_edited=int(params.get("drafts_edited") or 0),
-            hours_saved=float(params.get("hours_saved") or 0.0),
-            show_openadapt_badge=bool(params.get("show_openadapt_badge", True)),
-        )
+    """IPC handlers for shareable workflow packages and compatibility snapshots."""
 
     def export_shareable_workflow_package(**params: Any) -> dict[str, Any]:
         return export_workflow_package(
@@ -346,7 +242,6 @@ def virality_ugc_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, 
         )
 
     return {
-        "export_msp_monthly_report": export_msp_monthly_report,
         "export_shareable_workflow_package": export_shareable_workflow_package,
         "import_shareable_workflow_package": import_shareable_workflow_package,
         "get_compatibility_snapshot": get_compatibility_snapshot,

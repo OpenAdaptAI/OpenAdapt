@@ -211,7 +211,19 @@ export const CMD = {
   TEST_CALL_DETECTION: "test_call_detection",
   SET_PRESENCE_TOKEN: "set_presence_token",
   CLEAR_PRESENCE_TOKEN: "clear_presence_token",
-  // MSP isolated client workspaces, local KB RAG, cited ticket drafting, edit learning
+  // Request workbench: vertical packs, separate workspaces, cited drafts, run
+  // proposals and the receipt proof report
+  LIST_VERTICAL_PACKS: "list_vertical_packs",
+  LIST_WORKSPACES: "list_workspaces",
+  CREATE_WORKSPACE: "create_workspace",
+  SEED_WORKSPACE_SANDBOX: "seed_workspace_sandbox",
+  UPSERT_WORKSPACE_KB_DOC: "upsert_workspace_kb_doc",
+  LIST_WORKSPACE_KB_DOCS: "list_workspace_kb_docs",
+  ANALYZE_WORK_REQUEST: "analyze_work_request",
+  CREATE_WORK_PROPOSAL: "create_work_proposal",
+  APPROVE_WORK_DRAFT: "approve_work_draft",
+  EXPORT_RECEIPT_PROOF_REPORT: "export_receipt_proof_report",
+  // Older names for the same commands
   LIST_MSP_CLIENTS: "list_msp_clients",
   CREATE_MSP_CLIENT: "create_msp_client",
   SEED_SYNTHETIC_TICKET_SANDBOX: "seed_synthetic_ticket_sandbox",
@@ -220,8 +232,8 @@ export const CMD = {
   DRAFT_TICKET_RESPONSE: "draft_ticket_response",
   APPROVE_TICKET_DRAFT: "approve_ticket_draft",
   GET_CLIENT_EDIT_MEMORY: "get_client_edit_memory",
-  // Zero-PHI MSP monthly proof reports, shareable workflow packages, compat snapshots
   EXPORT_MSP_MONTHLY_REPORT: "export_msp_monthly_report",
+  // Shareable workflow packages, compatibility snapshots
   EXPORT_SHAREABLE_WORKFLOW_PACKAGE: "export_shareable_workflow_package",
   IMPORT_SHAREABLE_WORKFLOW_PACKAGE: "import_shareable_workflow_package",
   GET_COMPATIBILITY_SNAPSHOT: "get_compatibility_snapshot",

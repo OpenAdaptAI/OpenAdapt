@@ -49,6 +49,7 @@ from openadapt_desktop.sensitivity_gate import (
     evaluate_sensitivity,
     is_secret_like_value,
 )
+from openadapt_desktop.vertical_packs import sensitivity_overrides_for_workspace
 from openadapt_desktop.virality_ugc import scan_for_pii
 
 DISCOVERY_TIERS = ("L0_off", "L1_structural", "L2_local_semantic")
@@ -418,6 +419,24 @@ class SemanticDiscoveryService:
         effective_pw = is_password_field or bool(
             control_id and control_id in self._sticky_secret_fields
         )
+        # Which approved context this is, if any (never auto-widens scope).
+        scope = evaluate_context_scope(
+            app_owner=app_owner,
+            policy=policy,
+            is_vdi_window=is_vdi_window,
+            browser_origin=browser_origin,
+            browser_profile=browser_profile,
+            client_id=client_slug,
+            org_policy=load_org_scope_policy(self._data_dir),
+        )
+        # A workspace's pack may treat a private site as work, but only a site
+        # a person already approved. Approval alone, or the pack alone, isn't
+        # enough.
+        overrides = (
+            sensitivity_overrides_for_workspace(self._data_dir, client_slug)
+            if scope.allowed and scope.scope_kind == "browser_origin"
+            else ()
+        )
         sens = evaluate_sensitivity(
             app_owner=app_owner,
             browser_origin=browser_origin,
@@ -432,21 +451,12 @@ class SemanticDiscoveryService:
             is_incognito=is_incognito,
             typing_produced_readable_text=typing_produced_readable_text,
             enabled_classes=policy.get("sensitivity_classes", SENSITIVITY_CLASSES),
+            private_domain_overrides=overrides,
         )
         if sens.blocked:
             if sens.suggest_auth_delegate:
-                org_pol = load_org_scope_policy(self._data_dir)
-                auth_scope = evaluate_context_scope(
-                    app_owner=app_owner,
-                    policy=policy,
-                    is_vdi_window=is_vdi_window,
-                    browser_origin=browser_origin,
-                    browser_profile=browser_profile,
-                    client_id=client_slug,
-                    org_policy=org_pol,
-                )
-                if auth_scope.allowed:
-                    target = auth_scope.normalized_origin or auth_scope.normalized_app
+                if scope.allowed:
+                    target = scope.normalized_origin or scope.normalized_app
                     dedup_key = (client_slug, target)
                     last_ts = self._recent_auth_delegate.get(dedup_key)
                     if last_ts is not None and (ts - last_ts) <= 30.0:
@@ -457,7 +467,7 @@ class SemanticDiscoveryService:
                                 "ts": ts,
                                 "kind": "auth_delegate_suggested",
                                 "client_id": client_slug,
-                                "app": auth_scope.normalized_app[:40],
+                                "app": scope.normalized_app[:40],
                                 "auth_provider": str(policy.get("vault_auth_provider") or "sso"),
                             },
                         }
@@ -466,13 +476,13 @@ class SemanticDiscoveryService:
                         "ts": ts,
                         "kind": "auth_delegate_suggested",
                         "client_id": client_slug,
-                        "app": auth_scope.normalized_app[:40],
+                        "app": scope.normalized_app[:40],
                         "sensitivity_class": sens.sensitivity_class,
                         "reason": sens.reason,
                         "auth_provider": str(policy.get("vault_auth_provider") or "sso"),
                     }
-                    if auth_scope.normalized_origin:
-                        evt["origin"] = auth_scope.normalized_origin[:60]
+                    if scope.normalized_origin:
+                        evt["origin"] = scope.normalized_origin[:60]
                     return self._validate_and_write_event(evt)
             return self._validate_and_write_event(
                 {
@@ -484,17 +494,7 @@ class SemanticDiscoveryService:
                 }
             )
 
-        # 2. Hierarchical Context-Scope Boundary check (never auto-widens scope).
-        org_policy = load_org_scope_policy(self._data_dir)
-        scope = evaluate_context_scope(
-            app_owner=app_owner,
-            policy=policy,
-            is_vdi_window=is_vdi_window,
-            browser_origin=browser_origin,
-            browser_profile=browser_profile,
-            client_id=client_slug,
-            org_policy=org_policy,
-        )
+        # 2. Hierarchical Context-Scope Boundary check.
         if not scope.allowed:
             if scope.reason == "browser_origin_not_allowlisted" and scope.normalized_origin:
                 self._candidates.record_candidate(

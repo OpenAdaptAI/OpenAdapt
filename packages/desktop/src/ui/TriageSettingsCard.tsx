@@ -1,5 +1,5 @@
 // Settings card for configuring a local Ollama / llama.cpp model or BYO API key
-// for ticket triage and workflow auto-selection. Compiled GUI replay still runs
+// for reading requests, drafting replies and matching a workflow. Compiled GUI replay still runs
 // deterministically at 0 model calls.
 import { useEffect, useState } from "react";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
@@ -55,7 +55,7 @@ export function TriageSettingsCard() {
         base_url: cfg.base_url,
         model: cfg.model,
         strict_local: cfg.strict_local,
-        scrub_remote: cfg.scrub_remote,
+        scrub_remote: true,
         ...(apiKeyInput.trim() ? { api_key: apiKeyInput.trim() } : {}),
         ...(clearApiKey ? { clear_api_key: true } : {}),
       });
@@ -162,12 +162,18 @@ export function TriageSettingsCard() {
 
   async function testConnection() {
     setTesting(true);
+    setProbe(null);
     setError(null);
     setMessage(null);
     try {
       const res = await engineInvoke<TriageConnectionTestResult>(
         CMD.TEST_TRIAGE_CONNECTION,
-        {},
+        // What the form says now, saved or not.
+        {
+          base_url: cfg.base_url,
+          strict_local: cfg.strict_local,
+          ...(apiKeyInput.trim() ? { api_key: apiKeyInput.trim() } : {}),
+        },
       );
       setProbe(res);
       if (!res.reachable && res.error) {
@@ -183,8 +189,8 @@ export function TriageSettingsCard() {
   return (
     <Card>
       <CardHead
-        title="Ticket triage model"
-        sub="Optional. Reads tickets and suggests a workflow. Use a local model or your own API key. Saved workflows run without calling an AI model."
+        title="Request triage model"
+        sub="Optional. Reads requests, drafts replies and suggests a workflow. Use a local model or your own API key. Saved workflows run without calling an AI model."
       />
 
       <div className="row">
@@ -275,24 +281,17 @@ export function TriageSettingsCard() {
             }
           />
           <span>
-            Strict local only (refuse any non-loopback endpoint so ticket data
+            Strict local only (refuse any non-loopback endpoint so request text
             never leaves this computer)
           </span>
         </label>
-        <label className="check" htmlFor="triage-scrub-remote">
-          <input
-            id="triage-scrub-remote"
-            type="checkbox"
-            checked={cfg.scrub_remote}
-            onChange={(e) =>
-              setCfg({ ...cfg, scrub_remote: e.target.checked })
-            }
-          />
-          <span>
-            Scrub emails, phone numbers, and IP addresses before calling a
-            remote BYO API
-          </span>
-        </label>
+        <span className="hint">
+          Before a remote call, OpenAdapt always replaces emails, phone numbers,
+          IP addresses, Social Security numbers, card and account numbers,
+          birth dates, record and member numbers, and names after a label such
+          as "Patient:". A name inside a sentence is not found, so this is not
+          de-identification.
+        </span>
       </div>
 
       <Field
@@ -317,7 +316,8 @@ export function TriageSettingsCard() {
 
       {!cfg.strict_local && (
         <Callout tone="warn" title="Remote provider enabled">
-          Ticket text may be sent to your AI provider.
+          Request text and matching document excerpts may be sent to your AI
+          provider.
         </Callout>
       )}
       <div className="row">
@@ -380,7 +380,7 @@ export function TriageSettingsCard() {
               <p>
                 Size: {confirmModel.download_gb} GB. License:{" "}
                 {confirmModel.license}. Ollama will download this model, and
-                OpenAdapt will use it for ticket triage.
+                OpenAdapt will use it for request triage.
               </p>
               <div className="row">
                 <Button

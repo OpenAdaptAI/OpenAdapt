@@ -5337,6 +5337,13 @@ class EngineDispatcher:
                         "This item is already done, so OpenAdapt didn't enter it again."
                     )
 
+        # A run keeps the request workspace it came from, and so does a retry,
+        # so a workspace's proof report counts its own runs and no others.
+        origin: dict[str, Any] = {}
+        if retry_of:
+            origin = self.services.db.get_work_item(str(retry_of)) or {}
+        elif params.get("proposal_id") is not None:
+            origin = self.voice_intents.origin(params["proposal_id"])
         if params.get("proposal_id") is not None:
             refusal = self.voice_intents.start_refusal(params, workflow_id, values)
             if refusal is not None:
@@ -5358,6 +5365,8 @@ class EngineDispatcher:
                 inputs_json=json.dumps(values, sort_keys=True),
                 inputs_digest=digest,
                 retry_of=str(retry_of) if retry_of else None,
+                workspace_id=origin.get("workspace_id"),
+                work_request_id=origin.get("work_request_id"),
             )
         except ItemVaultError as exc:
             return self._pre_action_refusal(str(exc))

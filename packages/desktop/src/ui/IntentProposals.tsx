@@ -1,4 +1,5 @@
-// Runs the person's agent proposed, from a spoken command or a direct request.
+// Runs waiting for the person: proposed by their agent, from a spoken command or
+// a direct request, or loaded from a request in Run it.
 //
 // Nothing here starts a run. "Open" goes to Run it with the proposal; the
 // person checks it and starts it there, and each save still waits for their
@@ -73,7 +74,11 @@ export function IntentProposals({ onOpen }: { onOpen: (proposal: IntentProposal)
       return;
     }
     setItems((current) => current.filter((other) => other.proposal_id !== item.proposal_id));
-    setError("That proposal expired. Ask your agent for it again.");
+    setError(
+      item.source === "work_request"
+        ? "That proposal expired. Load it from the request again."
+        : "That proposal expired. Ask your agent for it again.",
+    );
   }
 
   async function dismiss(proposalId: string) {
@@ -96,7 +101,11 @@ export function IntentProposals({ onOpen }: { onOpen: (proposal: IntentProposal)
     <section className="proposals" aria-labelledby="proposals-title">
       <h2 id="proposals-title">Waiting for you to start</h2>
       {waiting.length > 0 && (
-        <p className="simple-sub">Your agent proposed these. Nothing has run.</p>
+        <p className="simple-sub">
+          {waiting.some((item) => item.source === "work_request")
+            ? "Your agent proposed these, or you loaded them from a request. Nothing has run."
+            : "Your agent proposed these. Nothing has run."}
+        </p>
       )}
       <ul className="write-list">
         {waiting.map((item) => {
@@ -118,12 +127,16 @@ export function IntentProposals({ onOpen }: { onOpen: (proposal: IntentProposal)
               ))}
               <span>
                 {item.source === "voice" ? "From a spoken command. " : ""}
+                {item.source === "work_request" ? "From a request you analyzed. " : ""}
                 {PROPOSAL_DOES[item.authority]}
               </span>
               <span>
                 {timeOfDay(item.created_at) && `Proposed at ${timeOfDay(item.created_at)}. `}
                 Expires at {timeOfDay(item.expires_at)}.
               </span>
+              {(item.warnings ?? []).map((warning) => (
+                <span key={warning}>Check this: {warning}</span>
+              ))}
               <div className="row">
                 <Button
                   size="sm"

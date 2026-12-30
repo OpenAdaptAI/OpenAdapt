@@ -201,8 +201,16 @@ def evaluate_sensitivity(
     is_incognito: bool = False,
     typing_produced_readable_text: bool = True,
     enabled_classes: Sequence[str] = SENSITIVITY_CLASSES,
+    private_domain_overrides: Sequence[str] = (),
 ) -> SensitivityDecision:
-    """Classify a UI surface or input before anything is processed or stored."""
+    """Classify a UI surface or input before anything is processed or stored.
+
+    ``private_domain_overrides`` lists entries of ``PRIVATE_DOMAIN_TOKENS``
+    that are ordinary work for this workspace, such as a patient portal in a
+    clinic. The caller passes them only for a site a person approved. They
+    lift the private-site rule and nothing else: password, sign-in, payment
+    and ID checks still apply.
+    """
     active = set(enabled_classes or SENSITIVITY_CLASSES)
     app_norm = normalize_app_id(app_owner)
     origin_norm = normalize_origin(browser_origin)
@@ -231,7 +239,10 @@ def evaluate_sensitivity(
     if "private_comms" in active:
         if app_norm in PRIVATE_APPS:
             return SensitivityDecision(True, "private_comms", "private_messaging_app")
-        if origin_norm and any(tok in origin_norm for tok in PRIVATE_DOMAIN_TOKENS):
+        lifted = set(private_domain_overrides)
+        if origin_norm and any(
+            tok in origin_norm for tok in PRIVATE_DOMAIN_TOKENS if tok not in lifted
+        ):
             return SensitivityDecision(True, "private_comms", "private_or_regulated_domain")
 
     # 4. Auth / login / MFA chrome detection in titles or VDI header/ROI.
