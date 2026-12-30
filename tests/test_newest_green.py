@@ -163,6 +163,19 @@ def test_every_released_package_has_a_rule() -> None:
     assert {"desktop", "launcher", "program-graph"} <= set(NG.PACKAGES)
 
 
+def test_parity_releases_read_the_parity_ci_job() -> None:
+    # Parity's suite runs in parity-ci.yml, not packages.yml. A renamed job
+    # would leave every parity release waiting.
+    paths, workflow, prefixes = NG.PACKAGES["parity"]
+    payload = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
+    push = payload[True]["push"]
+    assert push["branches"] == ["main"]
+    assert {f"{path}/**" for path in paths} <= set(push["paths"])
+    names = [job["name"] for job in payload["jobs"].values()]
+    for prefix in prefixes:
+        assert any(name.startswith(prefix) for name in names), prefix
+
+
 # Proposal A (scripts/ci/post_merge_batching.md): a green push run on a later
 # first-parent commit whose package tree is identical to the subject's counts.
 

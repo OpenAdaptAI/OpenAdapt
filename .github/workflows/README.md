@@ -278,8 +278,8 @@ authorization to publish it. No one dispatches a release.
 
 - **Desktop** (`desktop-release.yml`) publishes its wheel, sdist and native
   installers as one release.
-- **types, flow, agent, capture, privacy, tray and verify** publish through
-  `release-package.yml`.
+- **types, flow, agent, capture, privacy, tray, verify, kernel and parity**
+  publish through `release-package.yml`.
 
 Both start after each Packages run on main, every three hours, and on a
 dispatch. The dispatch is a fallback for the same commit, not an approval.

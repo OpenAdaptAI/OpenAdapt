@@ -57,6 +57,7 @@ PACKAGES: dict[str, tuple[list[str], str, list[str]]] = {
         ["verify facade (", "verify clean install"],
     ),
     "kernel": (["packages/kernel"], "packages.yml", ["kernel ("]),
+    "parity": (["packages/parity"], "parity-ci.yml", ["parity ("]),
     "program-graph": (["packages/program-graph"], "packages.yml", ["program-graph"]),
     "desktop": (
         ["packages/desktop"],
