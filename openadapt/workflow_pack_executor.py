@@ -1289,7 +1289,8 @@ class WorkflowPackExecutor:
             dialog_guard.assert_clear()
 
         if journal is not None and journal_started:
-            if receipt.status == "confirmed":
+            journal_mapped = _RECEIPT_STATUS_MAP.get(receipt.status, "failed")
+            if journal_mapped == "completed":
                 journal.settle_terminal(
                     request_id,
                     confirmed=True,
