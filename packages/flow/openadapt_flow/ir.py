@@ -5279,6 +5279,10 @@ class StepResult(BaseModel):
     #: changed between the step's check and its click (see
     #: ``Replayer._pixel_recheck``). Empty, and omitted, when nothing changed.
     check_to_click: list[CheckToClickRecheck] = Field(default_factory=list)
+    #: Landing-zone witness evidence, one entry per grounder point checked.
+    landing_zone_witness: list[dict[str, Any]] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
     heal: Optional[HealEvent] = None
     error: Optional[str] = None
     before_png: Optional[str] = None  # run-dir-relative paths
@@ -5294,7 +5298,7 @@ class StepResult(BaseModel):
     #: this step ran on (for a SWITCH_SURFACE step, the surface it made
     #: active; for a refused switch, the surface the run stayed on). None on
     #: every single-surface run, and then omitted from the serialized result.
-    surface: Optional[str] = None
+    surface: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
     #: SCROLL steps only: True when the closed-loop scroll sent no input
     #: because its readiness check already found the next step's target on
     #: the before-frame (nothing to scroll). Set by ``Replayer._act_scroll``
@@ -5307,7 +5311,7 @@ class StepResult(BaseModel):
     #: screen list could not answer, or a record-pinned check had no
     #: channel): about the program. None otherwise, and then omitted.
     duplicate_check: Optional[Literal["exact", "close", "candidate", "unreadable"]] = (
-        None
+        Field(default=None, exclude_if=lambda v: v is None)
     )
 
     @model_serializer(mode="wrap")
@@ -5315,8 +5319,6 @@ class StepResult(BaseModel):
         """Keep single-surface results byte-identical to older releases."""
 
         data: dict[str, Any] = handler(self)
-        if self.surface is None:
-            data.pop("surface", None)
         if self.timings is None and isinstance(data, dict):
             data.pop("timings", None)
         if isinstance(data, dict) and not self.effect_field_checks:
@@ -5327,8 +5329,6 @@ class StepResult(BaseModel):
             data.pop("check_to_click", None)
         if isinstance(data, dict) and self.scroll_target_ready_before is None:
             data.pop("scroll_target_ready_before", None)
-        if isinstance(data, dict) and self.duplicate_check is None:
-            data.pop("duplicate_check", None)
         return data
 
 
