@@ -927,7 +927,7 @@ def test_inset_white_divider_refuses_clicks_at_top_row_and_14px_overlap(tmp_path
     d.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
     d.text((248, 210), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
     png = _png(img)
-    for pt in ((210, 210), (210, 203)):
+    for pt in ((210, 210), (210, 203), (210, 217)):
         err, res, backend = _act(
             tmp_path, pt, checked=png, label="Edit", crop=_crop(png, (181, 202, 28, 16))
         )
@@ -939,7 +939,7 @@ def test_inset_white_divider_refuses_clicks_at_top_row_and_14px_overlap(tmp_path
     f14 = ImageFont.load_default(14)
     d14.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
     d14.line((208, 203, 208, 216), fill=(255, 255, 255), width=1)
-    d14.text((194, 210), "Edit", fill=(255, 255, 255), font=f14, anchor="mm")
+    d14.text((195, 210), "Edit", fill=(255, 255, 255), font=f14, anchor="mm")
     d14.text((248, 210), "Delete", fill=(255, 255, 255), font=f14, anchor="mm")
     png14 = _png(img14)
     err14, res14, b14 = _act(
@@ -951,6 +951,115 @@ def test_inset_white_divider_refuses_clicks_at_top_row_and_14px_overlap(tmp_path
     )
     assert b14.events == []
     _refused(err14, res14, "label_mismatch")
+
+
+def test_part_verified_cross_boundary_block_refuses_201_on_plus_delete(tmp_path):
+    """100x60 crop recorded at (199,210) on '+' must refuse (201,210) inside Delete."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.text((70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28))
+    d.rectangle((164, 194, 199, 225), fill=(37, 99, 235))
+    d.text(
+        (182, 210),
+        "+",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    d.rectangle((200, 194, 290, 225), fill=(220, 38, 38))
+    d.text(
+        (245, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    png = _png(img)
+    ref_box = (149, 180, 100, 60)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "p100.png").write_bytes(_crop(png, ref_box))
+    step = Step(
+        id="s",
+        intent="add item",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/p100.png", region=ref_box, click_point=(199, 210)
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([png]), {"s": (201, 210)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_rounded_and_thick_bordered_empty_buttons_refuse_low_contrast_delete():
+    """Radius-6 rounded and 2px-bordered empty 50x22 buttons are empty outlines and must return 0.0."""
+    cx, cy, w, h = 195, 222, 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    for style in ("radius6", "border2"):
+        ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+        d = ImageDraw.Draw(ref_img)
+        if style == "radius6":
+            d.rounded_rectangle(
+                (cx - 25, cy - 11, cx + 24, cy + 10), radius=6, fill=(37, 99, 235)
+            )
+        else:
+            d.rectangle(
+                (cx - 25, cy - 11, cx + 24, cy + 10),
+                fill=(37, 99, 235),
+                outline=(20, 60, 170),
+                width=2,
+            )
+        live_img = ref_img.copy()
+        ImageDraw.Draw(live_img).text(
+            (cx, cy),
+            "Delete",
+            fill=(64, 126, 255),
+            font=ImageFont.load_default(14),
+            anchor="mm",
+        )
+        live_125 = live_img.resize((500, 400), resample=Image.Resampling.LANCZOS)
+        got = verify_landing_zone(
+            _png(live_125),
+            (244, 278),
+            reference_crop_png=_crop(_png(ref_img), (x, y, w, h)),
+        )
+        assert not got.corroborated and got.patch_similarity == 0.0, style
+
+
+def test_tight_18px_delete_8_stays_joined_despite_enclosed_loops():
+    """18px tight 'Delete 8' where all 6 flat pixels of '8' sit inside loops must stay joined."""
+    import numpy as np
+
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    img = Image.new("RGB", (320, 120), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((40, 40, 260, 76), fill=(37, 99, 235))
+    d.text(
+        (60, 58),
+        "Delete 8",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="lm",
+    )
+    arr = np.array(img)[:, :, ::-1]
+    assert _same_label((62, 52, 51, 13), (119, 52, 8, 13), arr) is True
+
+
+@pytest.mark.parametrize(
+    ("label", "pt"), [("OK", (190, 222)), ("No", (200, 222)), ("Close", (194, 222))]
+)
+def test_clicks_inside_enclosed_letter_counters_corroborate(tmp_path, label, pt):
+    """Positive control: clicks inside enclosed 'O'/'o' counters of OK, No, Close must click."""
+    from tests.test_landing_zone_witness import OPEN, _form
+
+    png = _form(label=label)
+    err, _res, backend = _act(
+        tmp_path, pt, checked=png, label=label, crop=_crop(png, OPEN)
+    )
+    assert err is None and backend.events == [("click", *pt)]
 
 
 @pytest.mark.parametrize(("label", "zoom"), [("Save", 1.25), ("OK", 1.5), ("No", 1.5)])

@@ -169,7 +169,23 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
         seed = np.zeros(roi.shape[:2], dtype=bool)
         seed[ly0:ly1, lx0:lx1] = left_main
         reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
-        return bool((reached[ry_a:ry_b, rx_a:rx_b] & right_main).any())
+        if bool((reached[ry_a:ry_b, rx_a:rx_b] & right_main).any()):
+            return True
+        # Tight single-glyph boxes like 18px '8' can have ALL interior flat
+        # pixels trapped inside enclosed glyph loops (zero perimeter flat
+        # pixels inside right_box). When right_main does not touch right_box's
+        # perimeter, check whether `reached` reaches flat background on the
+        # 1px halo immediately outside right_box inside `roi`.
+        r_perim = np.zeros_like(right_main)
+        r_perim[0, :] = True
+        r_perim[-1, :] = True
+        r_perim[:, 0] = True
+        r_perim[:, -1] = True
+        if not bool((right_main & r_perim).any()):
+            hy0, hy1 = max(0, ry_a - 1), min(roi.shape[0], ry_b + 1)
+            hx0, hx1 = max(0, rx_a - 1), min(roi.shape[1], rx_b + 1)
+            return bool((reached[hy0:hy1, hx0:hx1] & flat[hy0:hy1, hx0:hx1]).any())
+        return False
     if apart_x > 0 or apart_y > height:
         return False
     pad = max(2, height // 2)
@@ -253,6 +269,27 @@ def _point_in_same_control(
                     gap_step = gap_step.max(axis=2)
                 if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
                     return False
+        # Check for a solid vertical inset divider column between box's center
+        # and px (uniform along >=85% of box's interior height, stepping sharply
+        # from BOTH its left and right neighbors; catches inset white dividers
+        # even when OCR padding overlaps the divider or click is on top/bottom row).
+        if px != cx and bh >= 10:
+            dx0 = max(0, min(cx, px))
+            dx1 = min(pw, max(cx, px) + 1)
+            dy0 = max(0, by + 1)
+            dy1 = min(ph, by + bh - 1)
+            if dx1 - dx0 >= 3 and dy1 - dy0 >= 8:
+                dband = pixels[dy0:dy1, dx0:dx1].astype(np.float32)
+                col_std = dband.std(axis=0).max(axis=1)
+                step_l = np.abs(dband[:, 1:-1] - dband[:, :-2]).max(axis=2)
+                step_r = np.abs(dband[:, 1:-1] - dband[:, 2:]).max(axis=2)
+                is_divider = (
+                    (col_std[1:-1] < _RULE_STEP)
+                    & ((step_l >= _RULE_STEP).mean(axis=0) >= 0.85)
+                    & ((step_r >= _RULE_STEP).mean(axis=0) >= 0.85)
+                )
+                if bool(is_divider.any()):
+                    return False
         # 4-connected BGR surface reachability inside the control ROI.
         # Compute the tight ROI first; inset top and bottom independently by
         # 1px (never excluding `py`) on horizontal checks so an inset vertical
@@ -297,15 +334,9 @@ def _point_in_same_control(
                 if not reached[pt_y, pt_x]:
                     if not inside_box:
                         return False
-                    # If the click is a flat pixel (not a glyph stroke) that
-                    # was unreachable from box's main surface, it sits on an
-                    # adjacent control inside padded OCR bounds -> refuse.
-                    if grad[pt_y, pt_x] < _RULE_STEP:
-                        return False
-                    # High-gradient glyph stroke inside box: allow if reached
-                    # encloses it on opposite sides. For tight single-char boxes
-                    # (e.g. '1'), check enclosure in a 2px-padded ROI (still
-                    # seeding ONLY from box_main inside box).
+                    # Allow a click inside box on a glyph stroke OR an enclosed
+                    # letter counter (e.g. inside 'O' of OK/No/Close) when
+                    # `reached` encloses the point on opposite sides.
                     enclosed_h = bool(
                         reached[pt_y, :pt_x].any() and reached[pt_y, pt_x + 1 :].any()
                     )
@@ -313,6 +344,11 @@ def _point_in_same_control(
                         reached[:pt_y, pt_x].any() and reached[pt_y + 1 :, pt_x].any()
                     )
                     if not (enclosed_h or enclosed_v):
+                        # Only fall back to a 2px-padded ROI for tight high-gradient
+                        # single-char glyphs (e.g. '1'), never for flat pixels on
+                        # an adjacent control.
+                        if grad[pt_y, pt_x] < _RULE_STEP:
+                            return False
                         px0 = max(0, bx - 2)
                         px1 = min(pw, bx + bw + 2)
                         py0 = max(0, by - 2)
