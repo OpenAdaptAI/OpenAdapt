@@ -93,6 +93,36 @@ export function stopReason(report) {
     return hit ? hit[1] : null
 }
 
+// What did the work, in words, for each worker kind a receipt can name.
+const WORKERS = {
+    compiled_replay: 'A compiled program',
+    local_vlm: 'A vision model running locally',
+    external_agent: 'An outside AI agent',
+    api: 'A direct API call',
+    human: 'A person',
+    read_only_reconciler: 'A checker that only reads records',
+}
+
+/** The job and worker a receipt names, as { label, value, title? } rows; null
+ * when it names none, or names a worker this page doesn't know. */
+export function jobSummary(binding) {
+    if (!binding || !Object.hasOwn(WORKERS, binding.worker_kind)) return null
+    const digest = String(binding.job_digest)
+    return [
+        { label: 'Worker', value: WORKERS[binding.worker_kind] },
+        { label: 'Work item', value: String(binding.obligation_id) },
+        { label: 'Attempt', value: String(binding.attempt_id) },
+        { label: 'Job fingerprint', value: digest.replace(/^sha256:/, '').slice(0, 12), title: digest },
+    ]
+}
+
+/** jobSummary's rows for a check's result, read only from the statement whose
+ * signature verified. Null while a check runs and after one that failed or
+ * couldn't run: `ok` covers the whole check (the report and any log entry
+ * too), and `record.ok` the receipt's own signature. */
+export const verifiedJobSummary = (result) =>
+    result?.ok === true && result.record?.ok === true ? jobSummary(result.record.statement?.predicate?.job_binding) : null
+
 /** { tone, label, line, headline, reason, note } for one run. */
 export function sealSummary(report, seal, rings) {
     const card = cardFor(seal?.outcome, report?.transaction_outcome, {

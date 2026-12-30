@@ -2,6 +2,15 @@
 
 ## v0.1.0 (unreleased)
 
+- `verifyReceipt` accepts a receipt's optional `job_binding` (the job digest,
+  work item, attempt and worker kind) and refuses any other shape. The page's
+  Summary tab shows "Job and worker" only after the receipt's check passes,
+  read from the statement that verified: never while the check runs, when it
+  fails or when it can't run, and the page's props don't carry it. New
+  exports: `jobSummary`, `WORKER_KINDS`.
+- `SealPage` given another receipt without remounting starts over: it loads and
+  checks that receipt's own files, and never shows the previous run's verdict
+  or job.
 - What openadapt.ai's receipt page needs to render from the package
   unchanged (openadapt-web#591):
   - `host.onEvent(name, props)` tells the host of `verify_click` (`mode`

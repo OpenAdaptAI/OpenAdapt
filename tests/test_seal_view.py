@@ -603,7 +603,7 @@ def test_a_phone_gets_one_column_with_the_map_as_a_tab(browser, runs):
         context.close()
 
 
-def _with_receipt(run_dir: Path, home: Path) -> dict:
+def _with_receipt(run_dir: Path, home: Path, **kwargs) -> dict:
     """Sign the run's receipt (record/run/v1) with a throwaway key under ``home``.
 
     Returns a registry that names the key's role: a supplied older Seal
@@ -619,7 +619,7 @@ def _with_receipt(run_dir: Path, home: Path) -> dict:
     legacy = seal.read_bytes() if seal.exists() else None
     seal.unlink(missing_ok=True)
     try:
-        write_receipt_record(run_dir, signer=signer_for(home), home=home)
+        write_receipt_record(run_dir, signer=signer_for(home), home=home, **kwargs)
     finally:
         if legacy is not None:
             seal.write_bytes(legacy)
@@ -628,6 +628,79 @@ def _with_receipt(run_dir: Path, home: Path) -> dict:
         "schema": "openadapt.receipt-keys/v1",
         "keys": [{**entry, "role": "this_computer"}],
     }
+
+
+def _page_naming_a_job(runs: Path, home: Path) -> Path:
+    pytest.importorskip("openadapt_types.job_spec")
+    keys = _with_receipt(
+        runs / "run-1",
+        home,
+        job_binding={
+            "job_digest": "sha256:" + "ab" * 32,
+            "obligation_id": "item-0001",
+            "attempt_id": "item-0001-attempt-1",
+            "worker_kind": "external_agent",
+        },
+    )
+    return write_seal_page(runs / "run-1", keys=keys, program=PROGRAM)
+
+
+@pytest.mark.parametrize(
+    "ed25519,verdict",
+    [
+        ("new Promise(() => {})", None),
+        ("Promise.reject(new Error('no Ed25519'))", "Fails"),
+    ],
+)
+def test_the_page_shows_no_job_until_the_receipt_verifies(
+    browser, runs, tmp_path, ed25519, verdict
+):
+    """The browser's Ed25519 check never answers, or isn't there."""
+    page = _page_naming_a_job(runs, tmp_path / "home")
+    context = browser.new_context(reduced_motion="reduce")
+    try:
+        context.add_init_script(
+            "const real = SubtleCrypto.prototype.importKey;"
+            "SubtleCrypto.prototype.importKey = function (f, d, alg, ...rest) {"
+            "  if ((alg?.name ?? alg) !== 'Ed25519')"
+            "    return real.call(this, f, d, alg, ...rest);"
+            f"  window.asked = true; return {ed25519};"
+            "}"
+        )
+        tab = context.new_page()
+        tab.goto(page.resolve().as_uri())
+        tab.wait_for_function("window.asked === true")
+        box = tab.locator("[data-verdict]")
+        if verdict:
+            box.filter(has_text=verdict).wait_for(timeout=15_000)
+        else:
+            assert box.get_attribute("data-verdict") == "pending"
+        assert tab.get_by_test_id("receipt-job").count() == 0
+        assert "item-0001" not in tab.locator("body").inner_text()
+    finally:
+        context.close()
+
+
+def test_the_page_shows_the_job_once_verified_and_not_for_a_changed_copy(
+    browser, runs, tmp_path
+):
+    page = _page_naming_a_job(runs, tmp_path / "home")
+    reader = Reader(browser, page)
+    try:
+        reader.verdict("Valid")
+        job = reader.page.get_by_test_id("receipt-job")
+        text = job.inner_text()
+        for shown in ("Job and worker", "An outside AI agent", "item-0001", "ab" * 6):
+            assert shown in text
+        assert "external_agent" not in text
+        if shots := os.environ.get("JOB_SHOT"):
+            job.scroll_into_view_if_needed()
+            reader.page.screenshot(path=shots)
+        reader.page.get_by_role("button", name="Try changing it").click()
+        reader.verdict("Fails")
+        assert job.count() == 0
+    finally:
+        reader.close()
 
 
 def test_the_page_checks_the_receipt_first(browser, runs, tmp_path):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -117,3 +119,62 @@ def test_an_empty_follow_up_cannot_be_signed():
     original, _ = _original()
     with pytest.raises(ValueError, match="at least one confirmation"):
         _sign(r.follow_up_statement(original, 1, []))
+
+
+def _scoped_original():
+    """An original with an evidence scope and a counterparty line."""
+    vector = json.loads((_GEN.parent / "valid-evidence-scope.json").read_text())
+    scope = r.verify_receipt(vector["document"], _registry()).statement["predicate"][
+        "evidence_scope"
+    ]
+    statement, _ = gen._confirmed("sent")
+    statement["predicate"]["evidence_scope"] = scope
+    return _sign(statement), scope
+
+
+def _scoped_update(original):
+    return r.follow_up_statement(
+        original, 1, gen._confirmed("acknowledged")[0]["predicate"]["confirmations"]
+    )
+
+
+def test_a_follow_up_keeps_the_evidence_scope_and_cannot_change_it():
+    original, scope = _scoped_original()
+    update = _scoped_update(original)
+    assert update["predicate"]["evidence_scope"] == scope
+    assert r.verify_chain(original, [_sign(update)], _registry()).ok
+    other = copy.deepcopy(update)
+    other["predicate"]["evidence_scope"]["not_covered"].append("other_actors")
+    chain = r.verify_chain(original, [_sign(other)], _registry())
+    assert chain.reason == "changed_original", chain
+
+
+def test_a_follow_up_signed_before_the_scope_was_copied_still_verifies():
+    """Those left it out: they say nothing about it, and the original still does."""
+    original, _ = _scoped_original()
+    older = _scoped_update(original)
+    del older["predicate"]["evidence_scope"]
+    assert r.verify_chain(original, [_sign(older)], _registry()).ok
+
+
+def test_a_follow_up_cannot_add_a_scope_its_original_lacks():
+    _, scope = _scoped_original()
+    original, _ = _original()
+    update = _scoped_update(original)
+    update["predicate"]["evidence_scope"] = scope
+    chain = r.verify_chain(original, [_sign(update)], _registry())
+    assert chain.reason == "changed_original", chain
+
+
+def test_a_payload_no_verifier_would_read_is_not_signed():
+    statement, _ = gen._confirmed("sent")
+    line = statement["predicate"]["confirmations"][0]
+    line["commitments"].update({f"field.{n}": "c" * 64 for n in range(32)})
+    statement["predicate"]["confirmations"] = [line] * 30
+    assert len(r.statement_payload(statement)) > r.MAX_PAYLOAD_BYTES
+    signed = []
+    with pytest.raises(ValueError, match="65536"):
+        r.sign_statement(
+            statement, [("seal-ed25519-" + "0" * 16, lambda d: signed.append(d))]
+        )
+    assert signed == []

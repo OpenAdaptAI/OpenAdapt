@@ -7,8 +7,9 @@ Shape:
 
 * **Statement.** An in-toto Statement v1 whose ``predicateType`` is
   :data:`PREDICATE_TYPE`. The predicate holds only closed values: digests,
-  enums, counts and salted commitments. It never holds a screenshot, a typed
-  value, a URL or page text; evidence files appear only by SHA-256 digest.
+  enums, counts and salted commitments, plus the opaque ids in an optional
+  ``job_binding``. It never holds a screenshot, a typed value, a URL or page
+  text; evidence files appear only by SHA-256 digest.
 * **Envelope.** DSSE (``payloadType`` :data:`PAYLOAD_TYPE`). Each signature
   signs ``PAE(payloadType, payload)`` over the exact payload bytes. Several
   signers sign the same bytes; OpenAdapt Cloud adds its countersignature to
@@ -46,6 +47,7 @@ from openadapt_types.evidence_scope import (
     EvidenceScopeV1,
     predicate_evidence_scope_problem,
 )
+from openadapt_types.job_spec import JobBinding
 from openadapt_types.report_digest import (
     jcs,
     report_canonical_sha256,
@@ -335,6 +337,10 @@ class RunPredicateV1(_Closed):
     #: Additive: what the evidence covered (``openadapt.evidence-scope/v1``).
     #: A receipt without it is an older one and still verifies.
     evidence_scope: Optional[EvidenceScopeV1] = None
+    #: Additive: the job, work item and attempt this run was, and what kind of
+    #: worker did it. Omitted when the caller named no job, so a receipt is
+    #: byte-identical to one made before job bindings existed.
+    job_binding: Optional[JobBinding] = None
 
 
 class RunStatementV1(_Closed):
@@ -358,6 +364,11 @@ class RunStatementV1(_Closed):
             out["predicate"].pop(EVIDENCE_SCOPE_FIELD, None)
         else:
             out["predicate"][EVIDENCE_SCOPE_FIELD] = scope.wire_dict()
+        binding = self.predicate.job_binding
+        if binding is None:
+            del out["predicate"]["job_binding"]
+        else:
+            out["predicate"]["job_binding"] = binding.wire_dict()
         for subject in out["subject"]:
             if subject["media_type"] is None:
                 del subject["media_type"]
@@ -695,8 +706,16 @@ def statement_payload(statement: Mapping[str, Any]) -> bytes:
 def sign_statement(
     statement: Mapping[str, Any], signers: Sequence[tuple[str, Signer]]
 ) -> dict[str, Any]:
-    """A DSSE envelope over ``statement``, signed by each ``(key_id, sign)``."""
+    """A DSSE envelope over ``statement``, signed by each ``(key_id, sign)``.
+
+    A payload over :data:`MAX_PAYLOAD_BYTES` is refused before any signer is
+    called: every verifier would refuse the receipt."""
     payload = statement_payload(statement)
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"the statement is {len(payload)} bytes; a receipt holds at most "
+            f"{MAX_PAYLOAD_BYTES}"
+        )
     envelope = {
         "payloadType": PAYLOAD_TYPE,
         "payload": base64.b64encode(payload).decode("ascii"),
@@ -1212,6 +1231,8 @@ FOLLOW_UP_COPIED: Final = (
     "model_calls",
     "disclosure",
     "approval",
+    "evidence_scope",
+    "job_binding",
 )
 #: Why a chain of follow-ups is refused (beyond a refusal of one record).
 ChainRefusal = Literal[
@@ -1275,9 +1296,9 @@ def verify_chain(
     Each follow-up must verify on its own, be signed only by keys that
     signed the original, name the original's payload digest in ``follows``,
     count 1, 2, 3 in ``sequence``, and copy every other predicate field and
-    the subjects unchanged. Any failure refuses
-    the whole chain. A valid chain shows the original's confirmation lines
-    and then each update's, labelled ``Update N``.
+    the subjects unchanged (an older one may leave out ``evidence_scope``, never
+    change it). Any failure refuses the whole chain. A valid chain shows the
+    original's confirmation lines and then each update's, labelled ``Update N``.
     """
     first = verify_receipt(original, registry, openings=openings)
     if not first.ok or first.statement is None:
@@ -1328,8 +1349,12 @@ def verify_chain(
             return ChainVerification(
                 False, "out_of_sequence", f"update {index + 1}", first, tuple(checked)
             )
+        # A follow-up signed before the evidence scope was copied leaves it
+        # out: it claims nothing about it, and the original still states it.
         same = result.statement["subject"] == base["subject"] and all(
-            predicate.get(k) == base["predicate"].get(k) for k in FOLLOW_UP_COPIED
+            predicate.get(k) == base["predicate"].get(k)
+            for k in FOLLOW_UP_COPIED
+            if k != EVIDENCE_SCOPE_FIELD or k in predicate
         )
         if not same:
             return ChainVerification(

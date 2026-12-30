@@ -73,7 +73,7 @@ import SealArt from './SealArt.jsx'
 import HashLine from './HashLine.jsx'
 import OpenAdaptMark from './OpenAdaptMark.jsx'
 import SealMap from './SealMap.jsx'
-import { Player, RecordTable, StepList, StepPanel } from './SealPageParts.jsx'
+import { Player, ReceiptJob, RecordTable, StepList, StepPanel } from './SealPageParts.jsx'
 import s from './SealPage.module.css'
 
 const BUILD_MS = 3400
@@ -250,7 +250,33 @@ export function sealPageMeta(page) {
     }
 }
 
-export default function SealPage({ seal: page, host = {} }) {
+// Which receipt this is, by value: a host that passes equal props on each
+// render keeps its page, and any change to the run, its signed fields, its
+// files or the keys it is checked against is another receipt.
+const receiptKey = (p) =>
+    JSON.stringify([
+        p.id,
+        p.sealId,
+        p.irisSeed,
+        p.receiptTextSha256 ?? null,
+        p.startedAt,
+        p.seal,
+        p.receiptRecord,
+        p.files,
+        p.authorization,
+        p.keys,
+    ])
+
+/**
+ * One run's receipt page. Everything it loads and checks belongs to one
+ * receipt, so another receipt is another mount: no file, verdict, job or
+ * replay carries over, and the new receipt is checked from its own files.
+ */
+export default function SealPage(props) {
+    return <OneReceipt key={receiptKey(props.seal)} {...props} />
+}
+
+function OneReceipt({ seal: page, host = {} }) {
     const {
         loadFiles = null,
         Link = 'a',
@@ -542,7 +568,11 @@ export default function SealPage({ seal: page, host = {} }) {
     useEffect(() => {
         if (reduced) setPhase('rest')
         const t = setTimeout(() => verify(null), reduced ? 0 : BUILD_MS + 450)
-        return () => clearTimeout(t)
+        return () => {
+            clearTimeout(t)
+            // A check still running commits nothing after this.
+            runId.current += 1
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [reduced])
 
@@ -1133,6 +1163,8 @@ export default function SealPage({ seal: page, host = {} }) {
                                     ? `The program ran for ${secs(rings.runMs)}.`
                                     : `The program ran for ${secs(rings.runMs)} and made ${c.modelCalls} AI model calls.`}
                             </p>
+
+                            <ReceiptJob result={verdict === 'valid' ? result : null} />
 
                             <h2 className={s.sub}>The signature check</h2>
                             <div className={s.proof}>

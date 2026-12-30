@@ -38,6 +38,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from openadapt_types.job_spec import JobBinding
     from openadapt_types.receipt import ReceiptVerification, RoleKey
 
     from openadapt_flow.ir import RunReport
@@ -137,6 +138,7 @@ def write_receipt_record(
     expected_report: Optional["RunReport"] = None,
     handoff_ledgers: Sequence[Any] = (),
     synthetic: bool = False,
+    job_binding: Optional["JobBinding | Mapping[str, Any]"] = None,
 ) -> dict[str, Any]:
     """Write ``receipt.json`` and ``receipt.private.json`` for a finished run.
 
@@ -150,8 +152,20 @@ def write_receipt_record(
     computer's Seal key, so it can't pass for proof about a real system. A
     ``signer`` can't be combined with it.
 
+    ``job_binding`` (:class:`openadapt_types.job_spec.JobBinding`, or a mapping
+    of its fields) signs the job, work item and attempt this run was onto the
+    receipt. Its ids are signed in plain text and show on the public card, so
+    they must be opaque.
+
     Idempotent: an existing receipt over the same report bytes is kept. A
-    receipt over different bytes is never silently replaced.
+    receipt over different bytes is never silently replaced, and neither is
+    one that names another job, or none (``already_signed``); a call without
+    ``job_binding`` keeps whatever job the receipt names. A receipt with
+    handoff lines isn't kept this way yet: a second call refuses it
+    (``already_signed``), because its confirmations' salts are drawn again.
+
+    A receipt larger than a verifier reads (``MAX_PAYLOAD_BYTES``) is refused
+    (``receipt_too_large``) before anything is signed or written.
     """
     return _signed_receipt(
         Path(run_dir),
@@ -162,6 +176,7 @@ def write_receipt_record(
         expected_report,
         handoff_ledgers,
         synthetic,
+        job_binding,
     )[0]
 
 
@@ -276,6 +291,7 @@ def _write_locked(
     expected_report: Optional["RunReport"],
     handoff_ledgers: Sequence[Any] = (),
     synthetic: bool = False,
+    job_binding: Optional["JobBinding | Mapping[str, Any]"] = None,
 ) -> tuple[dict[str, Any], bool]:
     from openadapt_types import receipt as r
 
@@ -345,6 +361,7 @@ def _write_locked(
         flow_version=flow_version,
         run_dir=run_dir,
         evidence_key=evidence_key,
+        job_binding=job_binding,
     )
     placed: list[Any] = []
     if handoff_ledgers:
@@ -415,6 +432,9 @@ def _write_locked(
                     facts["disclosure"].pop("commitments")
                     if facts.get("approval") is not None:
                         facts["approval"].pop("commitments")
+                if job_binding is None:
+                    # This caller names no job: the signed one stands.
+                    previous.pop("job_binding", None)
                 expected_values = {
                     name: value["value"] for name, value in openings.items()
                 }
@@ -440,6 +460,14 @@ def _write_locked(
             raise ReceiptRecordError(
                 "legacy_summary_conflict", "both summary files exist and differ"
             )
+    # The whole statement, with its confirmations: a larger one would be signed
+    # and written, and then refused by every verifier.
+    size = len(r.statement_payload(statement))
+    if size > r.MAX_PAYLOAD_BYTES:
+        raise ReceiptRecordError(
+            "receipt_too_large",
+            f"{size} bytes; a receipt holds at most {r.MAX_PAYLOAD_BYTES}",
+        )
     try:
         envelope = r.sign_statement(statement, [(kid, chosen.sign)])
     except KeyUnavailable as exc:

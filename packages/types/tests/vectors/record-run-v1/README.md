@@ -125,7 +125,9 @@ files are referenced only by SHA-256 digest.
    with `predicate.follows = {"receipt": {"sha256": <original payload SHA-256>},
    "sequence": N}` (omitted when unset) and at least one confirmation. It
    copies the original's `subject` and every predicate field except
-   `confirmations` and `follows`. A chain verifies only when the original
+   `confirmations` and `follows`. An older follow-up may leave out the
+   original's `evidence_scope`; one that carries it carries it unchanged. A
+   chain verifies only when the original
    verifies and is not itself a follow-up, every update verifies on its own,
    is signed only by keys that signed the original, names the original's
    payload digest, counts 1, 2, 3, copies the original
@@ -135,3 +137,15 @@ files are referenced only by SHA-256 digest.
    `mixed_demo`, `different_signer`. A valid chain's `lines` are the original's confirmation
    lines, then `Update N: <line>` for each update's. `chain-*.json` holds
    `{chain: {original, updates}, expected: {ok, reason, lines}}`.
+13. **Job binding.** `predicate.job_binding` is optional and omitted when
+   unset; `null` is `malformed`. It is closed: `job_digest` (`sha256:` and 64
+   lower-case hex), `obligation_id` and `attempt_id` (1 to 80 of
+   `A-Za-z0-9._:-`; opaque ids, never free text), `worker_kind`
+   (`compiled_replay`, `local_vlm`, `external_agent`, `api`, `human`,
+   `read_only_reconciler`) and an optional `salted_job_digest` (same form as
+   `job_digest`, omitted when unset). Anything else is `malformed`. A
+   follow-up copies it unchanged. In `*job-binding*.json`, a pass's
+   `expected.job_binding` is the binding a verifier reads.
+   `../job-spec-v1/cases.json` holds job specifications, their canonical JSON
+   and their digests. The binding always shows `job_digest`, on a public card
+   too, so a `salted_job_digest` beside it doesn't hide a guessable job.

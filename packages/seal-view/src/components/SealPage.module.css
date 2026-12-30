@@ -1019,6 +1019,28 @@
     font-size: 11.5px;
 }
 
+/* The job, work item and worker the receipt names. */
+.job {
+    margin: 0 0 8px;
+    font-size: 14px;
+}
+.job div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    padding: 3px 0;
+}
+.job dt {
+    flex: 0 0 120px;
+    color: var(--muted);
+}
+.job dd {
+    min-width: 0;
+    margin: 0;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+
 /* The signature check. */
 .proof {
     display: grid;

@@ -4,10 +4,34 @@ import { useEffect, useRef, useState } from 'react'
 import { rekorSearchUrl } from '../lib/rekorLive.mjs'
 import { safeHref } from '../lib/safeFileHref.mjs'
 import { recordChecksLine } from '../lib/recordChecks.mjs'
+import { verifiedJobSummary } from '../lib/sealSummary.mjs'
 import s from './SealPage.module.css'
 
 const SPEEDS = [1, 2, 4]
 const secs = (ms) => `${(ms / 1000).toFixed(1)} s`
+
+// The job and worker the receipt names, once its check has passed. `result` is
+// the page's check result; null, failed or unavailable draws nothing.
+export function ReceiptJob({ result }) {
+    const rows = verifiedJobSummary(result)
+    if (!rows) return null
+    return (
+        <section aria-labelledby="seal-job" data-testid="receipt-job">
+            <h2 id="seal-job" className={s.sub}>
+                Job and worker
+            </h2>
+            <dl className={s.job}>
+                {rows.map((row) => (
+                    <div key={row.label}>
+                        <dt>{row.label}</dt>
+                        <dd title={row.title}>{row.value}</dd>
+                    </div>
+                ))}
+            </dl>
+            <p className={s.line}>The machine that signed the receipt named the job and the worker. Receipts for the same job share its fingerprint, whoever does the work.</p>
+        </section>
+    )
+}
 
 // Every step in one list: its number, name, section, result and checks. One
 // row is in the tab order; the arrow keys move between rows and show each
