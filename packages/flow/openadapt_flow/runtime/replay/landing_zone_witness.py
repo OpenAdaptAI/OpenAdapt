@@ -289,6 +289,43 @@ def _detail(gray: np.ndarray) -> np.ndarray:
     return out
 
 
+def _is_empty_box(reference: np.ndarray) -> bool:
+    """True when ``reference`` is only a solid or 1D-striped rectangle with no interior content.
+
+    An empty button outline (solid or banded, square or rounded, at any size)
+    carries no target identity of its own and must never corroborate a click.
+    """
+    arr = reference.astype(np.float32)
+    hx = np.abs(np.diff(arr, axis=1))
+    vy = np.abs(np.diff(arr, axis=0))
+    if hx.ndim == 3:
+        hx = hx.max(axis=2)
+    if vy.ndim == 3:
+        vy = vy.max(axis=2)
+    h_edges = hx >= _EDGE_STEP / 2
+    v_edges = vy >= _EDGE_STEP / 2
+    edge_mask = np.zeros(arr.shape[:2], dtype=bool)
+    edge_mask[:, :-1] |= h_edges
+    edge_mask[:, 1:] |= h_edges
+    edge_mask[:-1, :] |= v_edges
+    edge_mask[1:, :] |= v_edges
+    ys, xs = np.nonzero(edge_mask)
+    if ys.size == 0:
+        return True
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    # Strip up to 3px on each side of the outer perimeter (handles 1px borders
+    # and anti-aliased edges); any real text or icon inside has both horizontal
+    # and vertical strokes inside that interior box.
+    iy0, iy1 = y0 + 3, y1 - 2
+    ix0, ix1 = x0 + 3, x1 - 2
+    if iy1 <= iy0 or ix1 <= ix0:
+        return False
+    inner_h = h_edges[iy0:iy1, ix0 : min(h_edges.shape[1], ix1)]
+    inner_v = v_edges[iy0 : min(v_edges.shape[0], iy1), ix0:ix1]
+    return not (bool(inner_h.any()) and bool(inner_v.any()))
+
+
 def _core_radius(reference: np.ndarray) -> Optional[int]:
     """Half side of the smallest square at the click with detail in it."""
     detail = _detail(reference)
@@ -383,12 +420,27 @@ def surface_reachable(
 
 
 def largest_surface_component(
-    roi_bgr: np.ndarray, candidate_mask: np.ndarray, max_step: float = 8.0
+    roi_bgr: np.ndarray,
+    candidate_mask: np.ndarray,
+    max_step: float = 8.0,
+    *,
+    prefer_perimeter: bool = False,
 ) -> np.ndarray:
-    """Largest 4-connected smooth-BGR component inside ``candidate_mask``."""
+    """Largest 4-connected smooth-BGR component inside ``candidate_mask``.
+
+    When ``prefer_perimeter`` is True, prefers components that touch the outer
+    perimeter of ``candidate_mask`` so enclosed glyph holes (such as the inner
+    loops of ``8`` or ``0``) never displace the surrounding control background.
+    """
     remaining = candidate_mask.copy()
     best = np.zeros_like(remaining)
-    best_size = 0
+    best_key = (-1, 0)
+    perim = np.zeros_like(remaining)
+    if prefer_perimeter and remaining.size > 0:
+        perim[0, :] = True
+        perim[-1, :] = True
+        perim[:, 0] = True
+        perim[:, -1] = True
     while remaining.any():
         ys, xs = np.nonzero(remaining)
         seed = np.zeros_like(remaining)
@@ -396,10 +448,12 @@ def largest_surface_component(
         comp = surface_reachable(roi_bgr, seed, max_step=max_step) & candidate_mask
         remaining &= ~comp
         size = int(comp.sum())
-        if size > best_size:
+        touches = 1 if (prefer_perimeter and bool((comp & perim).any())) else 0
+        key = (touches, size)
+        if key > best_key:
             best = comp
-            best_size = size
-            if best_size >= int(remaining.sum()):
+            best_key = key
+            if (not prefer_perimeter or touches == 1) and size >= int(remaining.sum()):
                 break
     return best
 
@@ -465,6 +519,25 @@ def _crosses_boundary(
             mask = np.zeros((rh, rw), dtype=bool)
             if grad[py_l, px_l] < _EDGE_STEP:
                 mask[py_l, px_l] = True
+                # If the point sits inside a tiny enclosed glyph/icon stroke
+                # (does not touch any ROI border), step onto its surrounding
+                # flat surface so a 1px shift on an icon never looks like a
+                # control boundary.
+                comp = surface_reachable(roi, mask, max_step=12.0)
+                touches_edge = bool(
+                    comp[0, :].any()
+                    or comp[-1, :].any()
+                    or comp[:, 0].any()
+                    or comp[:, -1].any()
+                )
+                if not touches_edge and int(comp.sum()) <= 32:
+                    y_a, y_b = max(0, py_l - 2), min(rh, py_l + 3)
+                    x_a, x_b = max(0, px_l - 2), min(rw, px_l + 3)
+                    flat_nb = (grad[y_a:y_b, x_a:x_b] < _EDGE_STEP) & ~comp[
+                        y_a:y_b, x_a:x_b
+                    ]
+                    if flat_nb.any():
+                        mask[y_a:y_b, x_a:x_b] |= flat_nb
                 return mask
             # Point sits directly on a glyph/anti-aliased stroke; step to
             # adjacent flat pixels in its immediate 3x3 neighborhood.
@@ -549,6 +622,8 @@ def _patch_similarity(
     part near the click (:func:`_parts_at_click`). Rows and rules around an
     emptied cell match the first, not the others.
     """
+    if _is_empty_box(reference):
+        return 0.0  # an empty/striped box outline carries no target identity
     ref_gray = imgops.bgr_to_gray(reference) if reference.ndim == 3 else reference
     radius = _core_radius(ref_gray)
     if radius is None:
@@ -556,6 +631,7 @@ def _patch_similarity(
     height, width = int(frame.shape[0]), int(frame.shape[1])
     px, py = point
     best = 0.0
+    best_raw = 0.0
     blocked_cross_boundary = 0.0
     for scale in sorted(scales, key=lambda s: abs(s - 1.0)):
         w = int(round(ref_gray.shape[1] * scale))
@@ -681,13 +757,15 @@ def _patch_similarity(
                         score = (
                             0.0  # new text/icon appeared where reference was uniform
                         )
-                if blocked_cross_boundary > score + 0.05:
+                if blocked_cross_boundary > raw_score + 0.05:
                     continue
                 if sign == 1 or score >= _MIN_INVERTED:
-                    best = max(best, score)
-        if best >= _CLEAR_MATCH and blocked_cross_boundary <= best + 0.05:
+                    if score > best:
+                        best = score
+                        best_raw = max(best_raw, raw_score)
+        if best >= _CLEAR_MATCH and blocked_cross_boundary <= best_raw + 0.05:
             break
-    if blocked_cross_boundary > best + 0.05:
+    if blocked_cross_boundary > best_raw + 0.05:
         return 0.0
     return best
 

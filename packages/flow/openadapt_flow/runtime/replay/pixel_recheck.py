@@ -155,10 +155,16 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
         # padding that bleeds 1-2px into an adjacent button (e.g. Pay | Later)
         # cannot bridge separate surfaces while still preserving Delete 8.
         left_main = largest_surface_component(
-            roi[ly0:ly1, lx0:lx1], left_flat, max_step=_RULE_STEP
+            roi[ly0:ly1, lx0:lx1],
+            left_flat,
+            max_step=_RULE_STEP,
+            prefer_perimeter=True,
         )
         right_main = largest_surface_component(
-            roi[ry_a:ry_b, rx_a:rx_b], right_flat, max_step=_RULE_STEP
+            roi[ry_a:ry_b, rx_a:rx_b],
+            right_flat,
+            max_step=_RULE_STEP,
+            prefer_perimeter=True,
         )
         seed = np.zeros(roi.shape[:2], dtype=bool)
         seed[ly0:ly1, lx0:lx1] = left_main
@@ -248,27 +254,18 @@ def _point_in_same_control(
                 if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
                     return False
         # 4-connected BGR surface reachability inside the control ROI.
-        # For clicks inside `box`, pad ROI by 2px around `box` (without seeding
-        # outside `box`) so a tight 1-char box like '1' still shows the same
-        # button background enclosing its glyph stroke, while an adjacent
-        # button across a seam remains unreached on the far side.
-        # For horizontal clicks outside `box`, inset top/bottom by 1px (keeping
-        # py inside) so 1px-inset vertical dividers cannot be bypassed; for
-        # purely vertical out-of-box clicks (px == cx), pad horizontally by
-        # `pad` so underlined labels stay connected around the underline.
-        if inside_box:
-            rx0 = max(0, bx - 2)
-            rx1 = min(pw, bx + bw + 2)
-            ry0 = max(0, by - 2)
-            ry1 = min(ph, by + bh + 2)
-        else:
-            horiz_pad = pad if px == cx else 0
-            rx0 = max(0, min(bx, px) - horiz_pad)
-            rx1 = min(pw, max(bx + bw, px + 1) + horiz_pad)
-            ry0 = max(0, min(by, py))
-            ry1 = min(ph, max(by + bh, py + 1))
-            if (px != cx) and (ry1 - ry0 >= 8) and (ry0 + 1 <= py < ry1 - 1):
+        # Compute the tight ROI first; inset top and bottom independently by
+        # 1px (never excluding `py`) on horizontal checks so an inset vertical
+        # divider (1px short of top/bottom) cannot be bypassed around either end.
+        horiz_pad = pad if (not inside_box and px == cx) else 0
+        rx0 = max(0, min(bx, px) - horiz_pad)
+        rx1 = min(pw, max(bx + bw, px + 1) + horiz_pad)
+        ry0 = max(0, min(by, py))
+        ry1 = min(ph, max(by + bh, py + 1))
+        if (px != cx) and (ry1 - ry0 >= 8):
+            if py > ry0:
                 ry0 += 1
+            if py < ry1 - 1:
                 ry1 -= 1
         if rx1 - rx0 >= 2 and ry1 - ry0 >= 2:
             roi = pixels[ry0:ry1, rx0:rx1]
@@ -284,10 +281,14 @@ def _point_in_same_control(
                 if not inside_box:
                     return False
             else:
-                # Seed ONLY from the single largest flat surface inside box so
-                # OCR padding bleeding into an adjacent button never seeds it.
+                # Seed ONLY from the single largest perimeter-touching flat
+                # surface inside box so OCR padding bleeding into an adjacent
+                # button never seeds it.
                 box_main = largest_surface_component(
-                    roi[bl_y0:bl_y1, bl_x0:bl_x1], box_flat, max_step=_RULE_STEP
+                    roi[bl_y0:bl_y1, bl_x0:bl_x1],
+                    box_flat,
+                    max_step=_RULE_STEP,
+                    prefer_perimeter=True,
                 )
                 seed = np.zeros(roi.shape[:2], dtype=bool)
                 seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_main
@@ -296,11 +297,15 @@ def _point_in_same_control(
                 if not reached[pt_y, pt_x]:
                     if not inside_box:
                         return False
-                    # Allow a click directly on a foreground glyph stroke inside
-                    # box ONLY when the reached background encloses the point on
-                    # opposite sides (left+right or top+bottom along its axis),
-                    # so any adjacent button surface inside padded OCR bounds
-                    # (which sits purely to one side of the seam) is refused.
+                    # If the click is a flat pixel (not a glyph stroke) that
+                    # was unreachable from box's main surface, it sits on an
+                    # adjacent control inside padded OCR bounds -> refuse.
+                    if grad[pt_y, pt_x] < _RULE_STEP:
+                        return False
+                    # High-gradient glyph stroke inside box: allow if reached
+                    # encloses it on opposite sides. For tight single-char boxes
+                    # (e.g. '1'), check enclosure in a 2px-padded ROI (still
+                    # seeding ONLY from box_main inside box).
                     enclosed_h = bool(
                         reached[pt_y, :pt_x].any() and reached[pt_y, pt_x + 1 :].any()
                     )
@@ -308,7 +313,26 @@ def _point_in_same_control(
                         reached[:pt_y, pt_x].any() and reached[pt_y + 1 :, pt_x].any()
                     )
                     if not (enclosed_h or enclosed_v):
-                        return False
+                        px0 = max(0, bx - 2)
+                        px1 = min(pw, bx + bw + 2)
+                        py0 = max(0, by - 2)
+                        py1 = min(ph, by + bh + 2)
+                        proi = pixels[py0:py1, px0:px1]
+                        pseed = np.zeros(proi.shape[:2], dtype=bool)
+                        pseed[
+                            bl_y0 + (ry0 - py0) : bl_y1 + (ry0 - py0),
+                            bl_x0 + (rx0 - px0) : bl_x1 + (rx0 - px0),
+                        ] = box_main
+                        preached = surface_reachable(proi, pseed, max_step=_RULE_STEP)
+                        p_x, p_y = px - px0, py - py0
+                        enclosed_h = bool(
+                            preached[p_y, :p_x].any() and preached[p_y, p_x + 1 :].any()
+                        )
+                        enclosed_v = bool(
+                            preached[:p_y, p_x].any() and preached[p_y + 1 :, p_x].any()
+                        )
+                        if not (enclosed_h or enclosed_v):
+                            return False
     return True
 
 
