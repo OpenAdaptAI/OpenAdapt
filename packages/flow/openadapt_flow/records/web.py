@@ -486,7 +486,17 @@ class WebPager:
             )
         if report.refusal is not None:
             raise ExtractHalt("pager_unusable", "the write fence could not be verified")
-        self._reader.check_active()
+        try:
+            self._reader.check_active()
+        except ExtractHalt as exc:
+            if exc.reason == "deadline_exceeded":
+                # A delivered pagination action has not yet proven progress.
+                # Report that distinct failure without making another capture.
+                raise ExtractHalt(
+                    "pager_stalled",
+                    "the page did not prove advancement before the deadline",
+                ) from None
+            raise
         self._backend.verify_page_records_scope(
             self._spec.frame_path, after_paging=True
         )
