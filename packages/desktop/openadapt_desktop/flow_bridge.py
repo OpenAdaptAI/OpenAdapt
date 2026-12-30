@@ -26,9 +26,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
+import threading
 import time
 from dataclasses import dataclass
 from importlib import import_module
@@ -46,7 +48,7 @@ FLOW_BIN = "openadapt-flow"
 #: The exact Flow release Desktop is built and tested against. It equals the
 #: ``openadapt-flow`` pin in the ``build`` extra of pyproject.toml, which the
 #: native installer freezes (tests/test_engine/test_flow_bridge.py checks).
-REQUIRED_FLOW_VERSION = "2.4.1"
+REQUIRED_FLOW_VERSION = "4.3.0"
 #: A developer who runs another Flow (a source checkout, say) names it here.
 #: The signed installer ignores it.
 FLOW_OVERRIDE_ENV = "OPENADAPT_DESKTOP_FLOW_BIN"
@@ -580,6 +582,7 @@ def _safe_command_for_log(cmd: list[str]) -> str:
         "--rdp-window",
         "--rdp-window-title",
         "--rdp-readiness-text",
+        "--session-id",
     }
     safe: list[str] = []
     redact_next = False
@@ -602,6 +605,28 @@ def _safe_command_for_log(cmd: list[str]) -> str:
         safe.append(value)
         redact_next = value in redacted_after
     return " ".join(safe)
+
+
+def _end_process_tree(process: subprocess.Popen) -> None:
+    """Kill a Flow process and its children.
+
+    The packaged app is one self-extracting file: the process Desktop starts
+    is a small parent, and Flow runs in its child. Killing only the parent
+    would leave Flow working in the app.
+    """
+
+    if process.poll() is not None:
+        return
+    pid = str(process.pid)
+    kill = (
+        ["taskkill", "/T", "/F", "/PID", pid] if os.name == "nt" else ["pkill", "-KILL", "-P", pid]
+    )
+    try:
+        child_process.run(kill, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Could not end the run's child processes")
+    if process.poll() is None:
+        process.kill()
 
 
 class FlowBridge:
@@ -629,6 +654,11 @@ class FlowBridge:
         self._approval_gate_support: bool | None = None
         self._local_drill_support: bool | None = None
         self._dry_run_support: bool | None = None
+        self._run_flags: frozenset[str] | None = None
+        # The one Flow process a person can stop. Commands that run tasks
+        # never overlap.
+        self._active_lock = threading.Lock()
+        self._active: subprocess.Popen | None = None
 
     @property
     def approver_keychain(self):
@@ -693,6 +723,7 @@ class FlowBridge:
         timeout: float | None = None,
         *,
         env_overrides: dict[str, str] | None = None,
+        stoppable: bool = False,
     ) -> FlowResult:
         prefix = _flow_command(self.flow_bin)
         if prefix is None:
@@ -704,13 +735,16 @@ class FlowBridge:
         env = _subprocess_env()
         if env_overrides:
             env.update(env_overrides)
-        proc = self._runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
+        if stoppable and self._runner is child_process.run:
+            proc = self._run_stoppable(cmd, timeout=timeout, env=env)
+        else:
+            proc = self._runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
         return FlowResult(
             ok=proc.returncode == 0,
             returncode=proc.returncode,
@@ -718,6 +752,54 @@ class FlowBridge:
             stderr=proc.stderr or "",
             out_dir=out_dir,
         )
+
+    def _run_stoppable(
+        self, cmd: list[str], *, timeout: float | None, env: dict[str, str]
+    ) -> subprocess.CompletedProcess:
+        """``subprocess.run`` for a task's run, which :meth:`stop_active` can end."""
+
+        process = self._popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
+        with self._active_lock:
+            self._active = process
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            _end_process_tree(process)
+            process.communicate()
+            raise
+        finally:
+            with self._active_lock:
+                self._active = None
+        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+    def stop_active(self, *, grace_s: float = 5.0) -> bool:
+        """End the task run in progress. False when no run is in progress.
+
+        Returns once the request is sent. The run's caller sees a process
+        that ended without a report, which Desktop records as "unknown": a
+        save may already have gone through, so a person checks the record.
+        """
+
+        with self._active_lock:
+            process = self._active
+        if process is None or process.poll() is not None:
+            return False
+        if os.name == "nt":
+            # Windows has no gentle signal for a process without a console.
+            _end_process_tree(process)
+            return True
+        process.send_signal(signal.SIGINT)
+
+        def escalate() -> None:
+            try:
+                process.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                _end_process_tree(process)
+
+        threading.Thread(target=escalate, name="stop-run", daemon=True).start()
+        return True
 
     def browser_runtime_present(self) -> bool:
         """Whether the Chromium revision matching bundled Playwright exists."""
@@ -987,6 +1069,7 @@ class FlowBridge:
             out_dir=out_dir,
             timeout=timeout,
             env_overrides=env_overrides,
+            stoppable=True,
         )
 
     def run(
@@ -1037,6 +1120,7 @@ class FlowBridge:
             out_dir=out_dir,
             timeout=timeout,
             env_overrides=env_overrides,
+            stoppable=True,
         )
 
     def qualify_run_case(
@@ -1085,7 +1169,7 @@ class FlowBridge:
             args += ["--url", url]
         if approval_wait_s is not None:
             args += ["--approval-wait", str(int(approval_wait_s))]
-        return self._run(args, out_dir=out_dir, env_overrides=env_overrides)
+        return self._run(args, out_dir=out_dir, env_overrides=env_overrides, stoppable=True)
 
     def qualify_drills(
         self,
@@ -1429,6 +1513,24 @@ class FlowBridge:
             except Exception:
                 self._approval_gate_support = False
         return self._approval_gate_support
+
+    def run_flags(self) -> frozenset[str]:
+        """Every flag Flow's ``run`` command takes, asked once.
+
+        Empty when Flow can't be asked. That answer isn't remembered, so one
+        failed start doesn't turn a feature off until Desktop restarts.
+        """
+
+        if self._run_flags is None:
+            try:
+                result = self._run(["run", "--help"], timeout=30)
+            except Exception:
+                logger.exception("Could not ask Flow what a run can do")
+                return frozenset()
+            if not result.ok:
+                return frozenset()
+            self._run_flags = frozenset(re.findall(r"(--[a-z][a-z0-9-]*)", result.stdout or ""))
+        return self._run_flags
 
     def supports_dry_run(self) -> bool:
         """Whether Flow explicitly refuses every input in Check-it dry mode."""

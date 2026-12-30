@@ -3,10 +3,16 @@
 OpenAdapt Desktop (`0.38.0+`) supports running desktop workflows strictly outside remote desktops (Microsoft Windows App for Windows 365 / Azure Virtual Desktop, `mstsc.exe`, Citrix Workspace, and Parallels Desktop) with nothing installed inside the remote VDI.
 
 ## 1. Outside-VDI target and human-takeover controls
+**Not in the installers yet.** The presets, window detection, human takeover and call pause below need an OpenAdapt Flow newer than 4.3.0, the version the installers run. Until then the form shows each one as unavailable with the reason, and Desktop refuses to start a run while one is turned on. Human takeover and the microphone and camera check also work only on Windows. `openadapt_desktop/runtime_capabilities.py` decides this from the Flow that is installed.
+
+When a person or a call stops a run before anything is saved, its card in **Needs you -> Review stops** offers to run the item again from the start. Continuing from the step where it stopped doesn't work in any Flow version yet.
+
+To record a remote desktop, name its window by owner or title. Desktop refuses to record without one, because the recording would show the whole screen.
+
 In OpenAdapt Desktop's target form (`RDP -> Local client window` or `Citrix`):
 - **Remote desktop preset:** Choose `Microsoft Windows App`, `Windows Remote Desktop (mstsc)`, `Citrix Workspace`, or `Parallels Desktop`.
 - **Detect open VDI windows:** Lists currently running local remote-desktop client windows and fills the exact owner and window title.
-- **Isolated VDI session ID:** Partitions workflow state, checkpoints, and hash-chained local audit logs per client VDI.
+- **Session name:** A name for the remote session, kept with the workflow's settings. It doesn't change how a run works.
 - **Instant human takeover (`human_yield`):** Suspends execution immediately when physical mouse or keyboard input is detected (ignoring synthetic injected events) or when `Ctrl+Alt+Pause` is pressed.
 - **Auto-pause on active calls (`pause_on_call`):** Automatically pauses execution and background observation using configurable host and cloud signals:
   - **Host microphone and webcam:** Detects active local audio/video capture sessions (works with Teams, Zoom, Meet, and redirected VDI calls).

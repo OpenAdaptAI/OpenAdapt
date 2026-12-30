@@ -700,8 +700,9 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
             try:
                 return {"ok": True, "windows": list(mod.list_host_windows(preset=preset_str))}
             except (RuntimeError, OSError) as exc:
-                return {"ok": True, "windows": [], "note": str(exc)}
-        return {"ok": True, "windows": []}
+                return {"ok": False, "windows": [], "error": str(exc)}
+        reason = dispatcher.runtime_inventory.capabilities()["remote_window_presets"].reason
+        return {"ok": False, "windows": [], "error": reason}
 
     def get_triage_config(**params: Any) -> dict[str, Any]:
         return _service().get_config()

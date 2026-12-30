@@ -3,8 +3,11 @@
 // Items run one at a time through the local engine's run_item command, which
 // passes each item's values to Flow in a private file and records the result.
 // The batch stops when an item's save may have gone through, because nothing
-// may run blindly after an uncertain save. Items that stopped before saving go
-// to Needs you and the batch moves on.
+// may run blindly after an uncertain save. It also stops when a person took
+// over, a call started, or Flow marked the stop as a safety halt. Flow marks
+// most failed steps that way (a missing button, a wrong record), so in practice
+// the list goes on only after an item that never started or a stop without the
+// mark. Every stopped item goes to Needs you.
 //
 // With "Only ask a person about problems" on for this computer, any item that
 // needs a person stops the list there, so nothing after a problem runs until a
@@ -12,6 +15,7 @@
 // list (not built yet), so the rest of the items run as a new list.
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { onlyProblemsComeToYou } from "../lib/approvalMode";
+import { INTERRUPTED_BECAUSE } from "../lib/attention";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { humanizeInput, plainResult, resultCopy, sentenceCase } from "../lib/outcomes";
 import { parseItems, type ParsedItem } from "../lib/parseItems";
@@ -26,6 +30,7 @@ import {
 import type {
   ApprovalModeState,
   ExecutionTarget,
+  InterruptedKind,
   QualificationParameter,
   RunItemResponse,
   TaskInputs,
@@ -58,6 +63,17 @@ type ItemState =
       needsPerson: boolean;
     }
   | { state: "refused"; reason: string };
+
+/** Why the rest of the list mustn't run after this item, or null. */
+function stopsTheList(response: RunItemResponse): string | null {
+  const kind = response.item?.halt_kind;
+  if (kind && kind in INTERRUPTED_BECAUSE) {
+    return INTERRUPTED_BECAUSE[kind as InterruptedKind];
+  }
+  return response.report?.safety_halt
+    ? "OpenAdapt couldn't safely go on with this item."
+    : null;
+}
 
 function targetSummary(target: ExecutionTarget | null): string {
   if (!target) return "Not set";
@@ -314,6 +330,14 @@ export function RunIt({
           setStoppedAt(item.position);
           setBatchNote(
             `Nobody approved the save for item ${item.position + 1} in time, so OpenAdapt stopped the list there. Nothing was saved for that item. Run the rest as a new list when you're at the computer.`,
+          );
+          break;
+        }
+        const because = stopsTheList(response);
+        if (because && plain.nothingWritten) {
+          setStoppedAt(item.position);
+          setBatchNote(
+            `${because} OpenAdapt stopped the list at item ${item.position + 1}. Nothing was saved for that item. Answer it in Needs you, then run the items after it as a new list.`,
           );
           break;
         }

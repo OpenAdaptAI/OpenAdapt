@@ -11,12 +11,15 @@ the open-core crown-jewel artifact boundary.
 from __future__ import annotations
 
 import argparse
+import ast
+import importlib.util
 import os
 import platform as platform_module
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Collection
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
@@ -60,7 +63,6 @@ def excluded_benchmark_modules(benchmark_dir: Path | None = None) -> tuple[str, 
     read, the whole package is excluded.
     """
 
-    import importlib.util
     import pkgutil
 
     if benchmark_dir is None:
@@ -77,6 +79,64 @@ def excluded_benchmark_modules(benchmark_dir: Path | None = None) -> tuple[str, 
             if module.name not in KEPT_BENCHMARK_MODULES
         )
     )
+
+
+_FLOW_MODULE_NAME = re.compile(r"openadapt_flow(?:\.[a-z_][a-z0-9_]*)+")
+
+
+def modules_imported_by_name(
+    flow_dir: Path | None = None, *, excluded: Collection[str] | None = None
+) -> tuple[str, ...]:
+    """The Flow modules that Flow imports by a name in a string.
+
+    Since Flow 4 most commands register with ``__import__("openadapt_flow...")``
+    when the parser is built. PyInstaller follows import statements only, so
+    without these every Flow command in the installer fails at startup. Read
+    from the installed Flow's source at build time, so a command a later Flow
+    adds is packaged too.
+    """
+
+    if flow_dir is None:
+        spec = importlib.util.find_spec("openadapt_flow")
+        if spec is None or not spec.submodule_search_locations:
+            raise RuntimeError("openadapt-flow is required to build the frozen Desktop runtime")
+        flow_dir = Path(list(spec.submodule_search_locations)[0])
+    if excluded is None:
+        excluded = {*EXCLUDED_MODULES, *excluded_benchmark_modules(flow_dir / "benchmark")}
+
+    def is_module(name: str) -> bool:
+        path = flow_dir.joinpath(*name.split(".")[1:])
+        return path.with_suffix(".py").is_file() or (path / "__init__.py").is_file()
+
+    found: set[str] = set()
+    for source in sorted(flow_dir.rglob("*.py")):
+        relative = source.relative_to(flow_dir).with_suffix("")
+        name = ".".join(["openadapt_flow", *relative.parts]).removesuffix(".__init__")
+        if name in excluded:
+            continue
+        text = source.read_text(encoding="utf-8")
+        if "import_module" not in text and "__import__" not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                # "package.module", or "package.module:name".
+                target = node.value.partition(":")[0]
+                if _FLOW_MODULE_NAME.fullmatch(target) and is_module(target):
+                    found.add(target)
+            elif isinstance(node, ast.JoinedStr) and source.name == "__init__.py":
+                # import_module(f"{__name__}.{module}"): any of its own modules.
+                first = node.values[0] if node.values else None
+                if (
+                    isinstance(first, ast.FormattedValue)
+                    and isinstance(first.value, ast.Name)
+                    and first.value.id == "__name__"
+                ):
+                    found.update(
+                        f"{name}.{sibling.stem}"
+                        for sibling in source.parent.glob("*.py")
+                        if sibling.stem != "__init__"
+                    )
+    return tuple(sorted(found - set(excluded)))
 
 
 # The mobile decision portal supervises ``openadapt-flow console --attend`` in
@@ -274,6 +334,8 @@ def build_command(
         "openadapt-capture",
     ]
     command.extend(CONSOLE_COLLECTION)
+    for module in modules_imported_by_name():
+        command.extend(("--hidden-import", module))
     for source, destination in notice_data(onnxruntime_dir):
         command.extend(("--add-data", f"{source}:{destination}"))
     notice_bundle = notice_bundle or (ROOT / ".build-frozen-notices")

@@ -1,6 +1,7 @@
 // Settings card for configuring multi-signal call and meeting pause detection.
 import { useEffect, useRef, useState } from "react";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
+import { capabilityOf, useRuntimeCapabilities } from "../lib/runtimeCapabilities";
 import { Button, Callout, Card, CardHead, Field, Pill } from "./primitives";
 
 export interface CallDetectionConfigState {
@@ -18,8 +19,6 @@ export interface CallDetectionConfigState {
   clear_hold_s: number;
   /** Apps that may use the microphone without pausing a run. */
   voice_copilot_allowlist?: string[];
-  /** False when this build's runs can't use the list or these checks. */
-  voice_copilots_reach_runs?: boolean;
   /** False when nothing can look for meeting controls on the screen. */
   visual_call_controls_supported?: boolean;
 }
@@ -87,6 +86,10 @@ export function CallDetectionSettingsCard() {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<CallTestResult | null>(null);
   const checkId = useRef(0);
+  const runtime = useRuntimeCapabilities();
+  const callChecksWork =
+    capabilityOf(runtime, "call_presence_host_audio").available ||
+    capabilityOf(runtime, "call_presence_graph_zoom").available;
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -433,11 +436,17 @@ export function CallDetectionSettingsCard() {
             </Button>
           </div>
         </Field>
-        <p className="simple-sub">
-          {cfg.voice_copilots_reach_runs === false
-            ? "Runs in this version of Desktop don’t use this list or these call checks yet."
-            : "Runs use these checks only in desktop and remote-window apps, and only where auto-pause for calls is turned on under “Where it runs”. Runs in a browser don’t pause for calls."}
-        </p>
+        <ul className="simple-sub" aria-label="What runs can check here">
+          <li>Microphone and camera: {capabilityOf(runtime, "call_presence_host_audio").reason}</li>
+          <li>Teams and Zoom: {capabilityOf(runtime, "call_presence_graph_zoom").reason}</li>
+        </ul>
+        {callChecksWork && (
+          <p className="simple-sub">
+            Runs use these checks only in desktop and remote-window apps, and
+            only where auto-pause for calls is turned on under “Where it runs”.
+            Runs in a browser don’t pause for calls.
+          </p>
+        )}
         {voiceApps.length > 0 && (
           <ul className="voice-app-list" aria-label="Approved voice apps">
             {voiceApps.map((name) => (

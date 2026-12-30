@@ -110,7 +110,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    flow_args = target.record_args(out_dir, task=task)
+    from openadapt_desktop.flow_features import FlowFeatureUnavailable, flow_feature
+
+    try:
+        flow_feature("backends.remote_window_presets")
+        preset_flags = True
+    except FlowFeatureUnavailable:
+        preset_flags = False
+    flow_args = target.record_args(out_dir, task=task, preset_flags=preset_flags)
 
     from openadapt_flow.__main__ import main as flow_main
 

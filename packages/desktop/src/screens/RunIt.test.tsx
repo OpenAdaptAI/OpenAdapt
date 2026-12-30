@@ -165,6 +165,30 @@ it("with the switch on, stops the list at the first item that needs a person", a
   expect(screen.getByText("Not run")).toBeTruthy();
 });
 
+it.each([
+  ["a takeover", { halt_kind: "human_yield" }, {}, /You moved the mouse or typed/],
+  ["a call", { halt_kind: "call_pause" }, {}, /A microphone or call was active/],
+  ["a safety halt", {}, { safety_halt: true }, /couldn't safely go on with this item/],
+])("stops the list after %s, though nothing was saved", async (_name, extra, runReport, note) => {
+  engine();
+  const stopped = item(0, "HALTED", "HALTED_BEFORE_EFFECT", "stopped_before_saving", true);
+  vi.mocked(engineInvoke)
+    .mockResolvedValueOnce({
+      ...stopped,
+      item: { ...stopped.item, ...extra },
+      report: runReport,
+    })
+    .mockResolvedValue(item(1, "VERIFIED", "VERIFIED", "done_checked", false));
+  render(<RunIt workflowId="wf-1" onCheck={() => {}} onNeedsYou={() => {}} onResults={() => {}} />);
+
+  await paste("member_id,note\nM-1,Reviewed\nM-2,Reviewed");
+  fireEvent.click(await screen.findByRole("button", { name: "Run 2 items" }));
+
+  expect(await screen.findByText(note)).toBeTruthy();
+  expect(engineInvoke).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("Not run")).toBeTruthy();
+});
+
 it("with the switch on in Cloud but not used here, runs the list as before", async () => {
   engine("ready", "not_used_here");
   vi.mocked(engineInvoke)

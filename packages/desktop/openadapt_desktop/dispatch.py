@@ -272,6 +272,9 @@ class EngineDispatcher:
         # stops take it too, so an answer that runs an item again never
         # overlaps a run started from the window.
         self.serial_lock: Any = None
+        # Two threads can ask for shadow mode first (its pause is concurrent).
+        self._shadow_lock = threading.RLock()
+        self._runtime_inventory: Any = None
         self._coach: dict[str, Any] = {}
         # Shadow mode: built on first use, never from config or a remote
         # policy. Its commands are served on the Tauri window wire only.
@@ -337,6 +340,8 @@ class EngineDispatcher:
             "list_stop_cards": self.list_stop_cards,
             "answer_stop_cards": self.answer_stop_cards,
             "answer_stop_approval": self.answer_stop_approval,
+            "stop_item": self.stop_item,
+            "resume_from_checkpoint": self.resume_from_checkpoint,
             "get_approver_key": self.get_approver_key,
             "set_up_approver_key": self.set_up_approver_key,
             "remove_approver_key": self.remove_approver_key,
@@ -403,6 +408,8 @@ class EngineDispatcher:
             "request_input_monitoring": self.request_input_monitoring,
             # capability-aware surface availability (engine.capabilities)
             "get_capabilities": self.get_capabilities,
+            # what a run here can really do (runtime_capabilities)
+            "get_runtime_capabilities": self.get_runtime_capabilities,
             # review / egress gate
             "scrub_capture": self.scrub_capture,
             "approve_review": self.approve_review,
@@ -447,14 +454,17 @@ class EngineDispatcher:
     # ------------------------------------------------------- shadow mode
     @property
     def shadow(self) -> Any:
-        if self._shadow is None:
-            from openadapt_desktop.shadow_mode import ShadowModeService
+        with self._shadow_lock:
+            if self._shadow is None:
+                from openadapt_desktop.shadow_mode import ShadowModeService
 
-            self._shadow = ShadowModeService(self.config.data_dir, emit=lambda *a: self.emit(*a))
-        if not self._shadow_resumed:
-            self._shadow_resumed = True
-            self._shadow.resume()
-        return self._shadow
+                self._shadow = ShadowModeService(
+                    self.config.data_dir, emit=lambda *a: self.emit(*a)
+                )
+            if not self._shadow_resumed:
+                self._shadow_resumed = True
+                self._shadow.resume()
+            return self._shadow
 
     def _shadow_live_tap(self) -> Any:
         if self._shadow is None:
@@ -553,7 +563,7 @@ class EngineDispatcher:
                     raise ValueError(
                         "deployment_config applies to replay and governed run, not recording"
                     )
-                target.validate_record_required()
+                target = self._bound_recording_target(target)
             except ValueError as exc:
                 message = str(exc)
                 self.emit("recording_error", {"error": message})
@@ -728,6 +738,44 @@ class EngineDispatcher:
         self.emit("recording_started", {"capture_id": capture_id})
         self.emit("status_update", self._status_dict(controller))
         return {"capture_id": capture_id, "recording": True}
+
+    def _bound_recording_target(self, target: Any) -> Any:
+        """The target with exactly one remote window named, or ``ValueError``."""
+
+        def list_windows(preset: str) -> list[dict[str, Any]]:
+            from openadapt_desktop.flow_features import FlowFeatureUnavailable, flow_feature
+
+            try:
+                presets = flow_feature("backends.remote_window_presets")
+            except FlowFeatureUnavailable:
+                reason = self.runtime_inventory.capabilities()["remote_window_presets"].reason
+                raise ValueError(f"{reason} Nothing was recorded.") from None
+            try:
+                return list(presets.list_host_windows(preset=preset))
+            except (RuntimeError, OSError):
+                raise ValueError(
+                    "Desktop couldn't look for open remote desktop windows. Enter the "
+                    "window's owner and title instead. Nothing was recorded."
+                ) from None
+
+        return target.bound_for_recording(list_windows)
+
+    @property
+    def runtime_inventory(self) -> Any:
+        """What a run on this computer can really do."""
+
+        if self._runtime_inventory is None:
+            from openadapt_desktop.runtime_capabilities import for_engine
+
+            self._runtime_inventory = for_engine(
+                self.services.flow_bridge, Path(self.config.data_dir)
+            )
+        return self._runtime_inventory
+
+    def get_runtime_capabilities(self, **_params: Any) -> dict:
+        """What works here and, for what doesn't, why, in plain words."""
+
+        return self.runtime_inventory.report()
 
     def _remember_first_workflow_recording(
         self,
@@ -1561,6 +1609,12 @@ class EngineDispatcher:
                 and not self._flow_runs_attached_browser()
             ):
                 return self._pre_action_refusal(self._ATTACHED_BROWSER_UNSUPPORTED)
+            # An older Flow ignores these settings, so the person would think
+            # a run stops for them when it doesn't. Read from the same bytes.
+            if prepared is not None and prepared.guarded_settings:
+                refusal = self.runtime_inventory.refusal(prepared.guarded_settings)
+                if refusal is not None:
+                    return self._pre_action_refusal(refusal)
             log_redactions = prepared.redactions if prepared is not None else ()
             if prepared is None:
                 staged_context = nullcontext(None)
@@ -2305,6 +2359,7 @@ class EngineDispatcher:
             consistent_transaction_outcome,
             field_diffs,
             halt_kind,
+            safety_halt,
         )
 
         # Flow's transaction outcome states what is known about the business
@@ -2336,6 +2391,7 @@ class EngineDispatcher:
             "outcome": outcome,
             "transaction_outcome": transaction_outcome,
             "stop_kind": kind,
+            "safety_halt": safety_halt(report),
             "pre_action_refusal": False,
             "run_id": report.get("run_id") or run_id,
             "workflow_id": workflow_id or report.get("workflow_id") or "",
@@ -4487,6 +4543,7 @@ class EngineDispatcher:
         """Every card the queue shows now, rebuilt from the stores."""
 
         from openadapt_desktop import exception_queue, stop_queue
+        from openadapt_desktop.outcomes import INTERRUPTED
         from openadapt_desktop.work_items import OPEN, TEACHING, public_item
 
         names = {
@@ -4498,7 +4555,17 @@ class EngineDispatcher:
             item = public_item(row, include_values=True)
             item["source"] = "item"
             item["task_name"] = names.get(row["workflow_id"]) or row["workflow_id"]
-            card = stop_queue.card_for_item(item)
+            if item["halt_kind"] in INTERRUPTED and item["nothing_written"]:
+                card = stop_queue.card_for_resume(
+                    {
+                        "paused": True,
+                        "pause_reason": item["halt_kind"],
+                        "item": item,
+                        "resume_unavailable": self.runtime_inventory.checkpoint_resume().reason,
+                    }
+                )
+            else:
+                card = stop_queue.card_for_item(item)
             if card is not None:
                 cards.append(card)
         for workflow_id in sorted(
@@ -4516,6 +4583,69 @@ class EngineDispatcher:
             if card is not None:
                 cards.append(card)
         return stop_queue.sort_cards(cards + exception_queue.stop_cards())
+
+    def stop_item(self, **params: Any) -> dict:
+        """Stop the run in progress now. Served while it runs.
+
+        A stopped run leaves no result, so its item comes back as "check the
+        record": the save may already have gone through.
+        """
+
+        item_id = str(params.get("item_id") or "")
+        if item_id and item_id not in self._running_items:
+            return {"ok": False, "code": "not_running", "error": "That item isn't running."}
+        stop = getattr(self.services.flow_bridge, "stop_active", None)
+        if stop is None or not stop():
+            starting = bool(self._running_items)
+            return {
+                "ok": False,
+                "code": "starting" if starting else "not_running",
+                "error": (
+                    "The item is starting or finishing. Try again in a moment."
+                    if starting
+                    else "Nothing is running."
+                ),
+            }
+        self.services.audit.log("item_stopped", item_id=item_id)
+        return {"ok": True}
+
+    def resume_from_checkpoint(self, **params: Any) -> dict:
+        """Continue an interrupted run from its last checkpoint, if that can work.
+
+        Checks the person's authorization and that the stop is still the one
+        they saw. Then it refuses, with the reason: no Flow can continue such
+        a run (:meth:`RuntimeCapabilityInventory.checkpoint_resume`). It never
+        starts the item again and calls that a resume.
+        """
+
+        def refused(code: str, error: str) -> dict:
+            return {"ok": False, "resumed": False, "code": code, "error": error}
+
+        if params.get("authorized") is not True:
+            return refused("not_authorized", "Say that you want this run to continue first.")
+        card_id = str(params.get("card_id") or "")
+        card = next((c for c in self._stop_cards() if c["card_id"] == card_id), None)
+        if card is None:
+            return refused(
+                "card_changed",
+                "This stop changed or was answered since you saw it. Nothing changed; "
+                "look at it again.",
+            )
+        if card["kind"] != "resume_checkpoint":
+            return refused("not_paused", "This stop isn't an interrupted run. Nothing changed.")
+        if (
+            card["evidence"].get("flagged_instructions")
+            and params.get("acknowledged_flagged_text") is not True
+        ):
+            return refused(
+                "flagged_text",
+                "Text on the screen read like instructions to an agent. Read it and confirm "
+                "that first. Nothing changed.",
+            )
+        return refused(
+            "resume_unavailable",
+            f"{self.runtime_inventory.checkpoint_resume().reason} Nothing changed.",
+        )
 
     def _rearm_offer(self, workflow_id: str) -> dict | None:
         """Flow's re-arm offer for a task's switch, with the clean items named."""
@@ -4847,6 +4977,14 @@ class EngineDispatcher:
                     "error": "Turn the switch back on from the computer, on its own.",
                 }
             return self._answer_rearm(cards[0], shown_ms=shown_ms)
+        if any(choice is not None and choice.action == "abort" for choice in choices):
+            return {"ok": True, "results": [], "changed": 0}
+        if any(choice is not None and choice.action == "resume" for choice in choices):
+            # Always refused today. Before this can resume a run, it must sign a
+            # decision receipt like every other answer.
+            return self.resume_from_checkpoint(
+                card_id=card_ids[0], authorized=True, acknowledged_flagged_text=True
+            )
         decided_at = datetime.now(timezone.utc).isoformat()
         message = stop_queue.decision_message(card_ids, choice_id, decided_at=decided_at)
         try:
@@ -4862,7 +5000,7 @@ class EngineDispatcher:
         for card, choice in zip(cards, choices):
             assert choice is not None
             outcome = self.resolve_attention_item(
-                item_id=card["source"]["id"],
+                item_id=card["source"].get("item_id") or card["source"]["id"],
                 action=choice.action,
                 # The choice is the person's statement of what they found in
                 # the record (stop_queue.RECORD_CHECK_ACTIONS).

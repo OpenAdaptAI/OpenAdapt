@@ -15,8 +15,9 @@ wrong substrate.  Secret-bearing Flow fields such as ``agent_token`` and
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -74,6 +75,11 @@ _FIELDS_BY_BACKEND: dict[str, set[str]] = {
         "pause_on_call",
     },
 }
+
+_WINDOW_REQUIRED = (
+    "Choose the remote desktop window to record: enter its owner or its title. "
+    "Without one, the recording would show your whole screen. Nothing was recorded."
+)
 
 
 class ExecutionTarget(BaseModel):
@@ -247,13 +253,55 @@ class ExecutionTarget(BaseModel):
         else:
             required = ()
         missing = [name for name in required if not getattr(self, name)]
-        if self.backend == "rdp" and not (self.rdp_host or self.rdp_window or self.rdp_preset):
-            missing.append("rdp_host or rdp_window")
         if missing:
             raise ValueError(f"{self.backend} recording target requires " + ", ".join(missing))
+        if self.rdp_host:
+            # Flow refuses this too, after the person has started.
+            raise ValueError(
+                "Recording can't connect to a network RDP host. Open the session in a "
+                "remote desktop app on this computer, then choose its window."
+            )
+        if self.backend in {"rdp", "citrix"} and not (self._window_named or self.rdp_preset):
+            raise ValueError(_WINDOW_REQUIRED)
+
+    @property
+    def _window_named(self) -> bool:
+        return bool(self.rdp_window or self.rdp_window_title)
+
+    def bound_for_recording(
+        self, list_windows: Callable[[str], Sequence[dict[str, Any]]]
+    ) -> ExecutionTarget:
+        """This target with the one window its preset matches filled in.
+
+        Flow's recorder scopes itself to an owner or a title and records the
+        whole screen when it gets neither. A preset alone names neither, so it
+        is turned into the one matching open window here, or refused.
+        """
+
+        self.validate_record_required()
+        if self.backend not in {"rdp", "citrix"} or self._window_named:
+            return self
+        windows = list(list_windows(str(self.rdp_preset)))
+        if not windows:
+            raise ValueError(
+                "No open window matches this remote desktop preset. Open the session, then "
+                "try again. Nothing was recorded."
+            )
+        owner = str(windows[0].get("owner") or "").strip()
+        title = str(windows[0].get("title") or "").strip()
+        if len(windows) > 1 or not owner:
+            raise ValueError(
+                "More than one open window matches this remote desktop preset. Choose the "
+                "window to record. Nothing was recorded."
+            )
+        return self.model_copy(update={"rdp_window": owner, "rdp_window_title": title or None})
 
     def deployment_overrides(self) -> dict[str, object]:
-        """Render Flow 1.20's backend config keys without exposing argv values."""
+        """Render Flow's backend config keys without exposing argv values.
+
+        A checkbox the person set is written either way. Leaving an unchecked
+        one out would keep an earlier ``true`` from the deployment config.
+        """
 
         overrides: dict[str, object] = {"kind": self.backend}
         values: tuple[tuple[str, str | None], ...]
@@ -287,23 +335,29 @@ class ExecutionTarget(BaseModel):
         for key, value in values:
             if value:
                 overrides[key] = value
-        if self.backend == "linux" and self.linux_allow_physical_input:
-            overrides["linux_allow_physical_input"] = True
-        if self.human_yield:
-            overrides["human_yield"] = True
-        if self.pause_on_call:
-            overrides["pause_on_call"] = True
+        if self.backend == "linux" and "linux_allow_physical_input" in self.model_fields_set:
+            overrides["linux_allow_physical_input"] = self.linux_allow_physical_input
+        if self.human_yield is not None:
+            overrides["human_yield"] = self.human_yield
+        if self.pause_on_call is not None:
+            overrides["pause_on_call"] = self.pause_on_call
         return overrides
 
-    def record_args(self, out_dir: Path, *, task: str = "") -> list[str]:
+    def record_args(
+        self, out_dir: Path, *, task: str = "", preset_flags: bool = False
+    ) -> list[str]:
         """Build canonical bundled-Flow ``record`` arguments in private memory.
 
         The caller must never place this list on Desktop's own process command
         line. The private record helper reconstructs it only after reading and
-        deleting a mode-0600 request file.
+        deleting a mode-0600 request file. ``preset_flags`` says that the
+        installed Flow takes ``--rdp-preset`` and ``--session-id``.
         """
 
         self.validate_record_required()
+        if self.backend in {"rdp", "citrix"} and not self._window_named:
+            # Never let the recorder fall back to the whole screen.
+            raise ValueError(_WINDOW_REQUIRED)
         if self.backend == "web" and not self.url:
             # Flow's interactive web recorder deliberately requires an exact
             # URL. Its separate demo-record command is the canonical bundled
@@ -351,10 +405,11 @@ class ExecutionTarget(BaseModel):
             )
         else:
             values = (
-                ("--rdp-host", self.rdp_host),
                 ("--rdp-window", self.rdp_window),
                 ("--rdp-window-title", self.rdp_window_title),
                 ("--rdp-readiness-text", self.rdp_readiness_text),
+                ("--rdp-preset", self.rdp_preset if preset_flags else None),
+                ("--session-id", self.session_id if preset_flags else None),
             )
         for flag, value in values:
             if value:

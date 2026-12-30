@@ -618,6 +618,8 @@ def main() -> int:
     args = parser.parse_args()
     executable = args.artifact.resolve(strict=True)
 
+    from openadapt_desktop.at_rest_notice import flow_env
+
     # ``ignore_cleanup_errors`` is a safety net, not the fix: ``_stop`` kills the
     # whole console tree so nothing should still hold the extracted runtime open.
     # But a scratch directory that Windows briefly refuses to delete must never
@@ -636,6 +638,9 @@ def main() -> int:
         # Flow prefers an installed Chrome or Edge, which build runners have;
         # force Playwright's own browser so its first-use download is proven.
         env["OPENADAPT_FLOW_BROWSER"] = "bundled"
+        # Flow 4 encrypts run folders unless told not to. Desktop reads the
+        # reports, so it tells every Flow it starts; run Flow the same way.
+        env = flow_env(env)
 
         flow = [str(executable), "__openadapt_flow__"]
         first_output, first_seconds = _run(

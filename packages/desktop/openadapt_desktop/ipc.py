@@ -35,6 +35,8 @@ from openadapt_desktop.telemetry_hooks import session, window_event
 #: approver key the answer needs, so they never queue behind the run and never
 #: take the dispatch lock. They touch only the dispatcher's approval watches,
 #: Flow's approval files and the approver key (which has its own lock).
+#: The privacy commands (pause, turn off or erase what was observed) and
+#: ``stop_item`` must work at once, so they never wait for a run either.
 CONCURRENT_COMMANDS = frozenset(
     {
         "get_item_approval",
@@ -45,8 +47,19 @@ CONCURRENT_COMMANDS = frozenset(
         "list_stop_cards",
         "answer_stop_approval",
         "record_window_event",
+        "shadow_pause",
+        "shadow_turn_off",
+        "shadow_purge_and_disable",
+        "purge_discovery_log",
+        "stop_item",
+        "get_runtime_capabilities",
+        "resume_from_checkpoint",
     }
 )
+
+#: Concurrent commands that can start a process to ask Flow what it does. Each
+#: gets its own thread, so a privacy command after it doesn't wait for it.
+OWN_THREAD_COMMANDS = frozenset({"get_runtime_capabilities", "resume_from_checkpoint"})
 
 #: Usage stats about the window's own screens (telemetry_hooks.py). Only the
 #: window's wire serves it: it isn't a dispatcher command, so the local socket
@@ -130,6 +143,7 @@ class IPCHandler:
 
         worker = threading.Thread(target=work, name="engine-commands", daemon=True)
         worker.start()
+        asking: list[threading.Thread] = []
         try:
             for line in sys.stdin:
                 line = line.strip()
@@ -146,7 +160,13 @@ class IPCHandler:
                     self._shutdown(message.get("id"))
                     break
                 try:
-                    if isinstance(message, dict) and message.get("cmd") in CONCURRENT_COMMANDS:
+                    if isinstance(message, dict) and message.get("cmd") in OWN_THREAD_COMMANDS:
+                        thread = threading.Thread(
+                            target=self._dispatch, args=(message,), name="engine-ask", daemon=True
+                        )
+                        thread.start()
+                        asking = [t for t in asking if t.is_alive()] + [thread]
+                    elif isinstance(message, dict) and message.get("cmd") in CONCURRENT_COMMANDS:
                         self._dispatch(message)
                     else:
                         pending.put(message)
@@ -155,6 +175,8 @@ class IPCHandler:
         finally:
             pending.put(None)
             worker.join()
+            for thread in asking:
+                thread.join(timeout=5)
 
     def _shutdown(self, msg_id: str | None) -> None:
         try:

@@ -11,7 +11,7 @@ import {
   whyItCameToYou,
 } from "./approvalMode";
 import { humanizeInput, plainStep, sentenceCase } from "./outcomes";
-import type { AttentionAction, AttentionItem } from "./types";
+import type { AttentionAction, AttentionItem, InterruptedKind } from "./types";
 
 export interface AttentionChoice {
   action: AttentionAction;
@@ -208,6 +208,18 @@ export function attentionCopy(item: AttentionItem): AttentionCopy {
   }
 
   switch (item.halt_kind) {
+    case "human_yield":
+    case "call_pause":
+    case "manual_pause":
+    case "emergency_stop":
+    case "preempted":
+      return {
+        question: `What should happen to ${who}?`,
+        sentence: INTERRUPTED_BECAUSE[item.halt_kind],
+        prevented: "It stopped before saving. Nothing was written.",
+        preventedTone: "ok",
+        choices,
+      };
     case "wrong_record":
       return {
         question: item.expected
@@ -250,6 +262,15 @@ export function attentionCopy(item: AttentionItem): AttentionCopy {
       };
   }
 }
+
+/** Why an interrupted run stopped (the same words as stop_queue.py). */
+export const INTERRUPTED_BECAUSE: Record<InterruptedKind, string> = {
+  human_yield: "You moved the mouse or typed, so OpenAdapt stopped.",
+  call_pause: "A microphone or call was active, so OpenAdapt stopped.",
+  manual_pause: "The run was paused by hand.",
+  emergency_stop: "The emergency stop was used.",
+  preempted: "The run was interrupted before its next step.",
+};
 
 /** The input values of an item, in plain words, for the card's detail line. */
 export function describeInputs(values: Record<string, unknown> | undefined): string {

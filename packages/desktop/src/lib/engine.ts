@@ -53,6 +53,11 @@ export const CMD = {
   // while a run waits, so a person can set it up from the approval screen.
   // The stop-review queue: every stop as one card (stop_queue.py).
   LIST_STOP_CARDS: "list_stop_cards",
+  // Both answered while a run works: end it now, or ask to continue one.
+  STOP_ITEM: "stop_item",
+  RESUME_FROM_CHECKPOINT: "resume_from_checkpoint",
+  // What a run on this computer can really do (runtime_capabilities.py).
+  GET_RUNTIME_CAPABILITIES: "get_runtime_capabilities",
   ANSWER_STOP_CARDS: "answer_stop_cards",
   ANSWER_STOP_APPROVAL: "answer_stop_approval",
   GET_APPROVER_KEY: "get_approver_key",

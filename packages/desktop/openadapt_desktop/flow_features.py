@@ -26,6 +26,8 @@ OPTIONAL_MODULES: dict[str, tuple[str, ...]] = {
         "apply_patch",
     ),
     "runtime.call_presence": ("HostAudioCameraAdapter",),
+    "runtime.human_yield": ("HumanYieldMonitor", "Win32LowLevelInputMonitor"),
+    "backends.remote_window_presets": ("REMOTE_WINDOW_PRESETS", "list_host_windows"),
 }
 
 
