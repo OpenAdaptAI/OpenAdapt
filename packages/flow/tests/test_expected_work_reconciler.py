@@ -1934,3 +1934,33 @@ def test_single_observation_cannot_own_two_distinct_listed_records() -> None:
     report = build_report(spec, arrivals, _DualNameReader(), now=now)
     assert report.accounting.items[0].disposition is Disposition.NEWLY_CONFIRMED
     assert report.accounting.unmatched_destination_records == ("R1",)
+    page = render_html(report)
+    assert "R2 (shown as R1)" in page
+
+
+def test_publish_cleanup_attempts_all_remaining_deletions_before_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One blocked backup deletion must not skip deleting the other backup."""
+    out_json = tmp_path / "r.json"
+    out_html = tmp_path / "r.html"
+    out_json.write_text("old-j", encoding="utf-8")
+    out_html.write_text("old-h", encoding="utf-8")
+    real_unlink = Path.unlink
+    failed_once = False
+    unlinked: list[str] = []
+
+    def _flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        nonlocal failed_once
+        if self.name.startswith(".") and not failed_once:
+            failed_once = True
+            raise OSError("blocked once")
+        unlinked.append(self.name)
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _flaky_unlink)
+    with pytest.raises(OSError, match="blocked once"):
+        cli_expected_reconcile._publish({out_json: "new-j", out_html: "new-h"})
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".r.")]
+    assert len(leftovers) == 1
+    assert len(unlinked) >= 1

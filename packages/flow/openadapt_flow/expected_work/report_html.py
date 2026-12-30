@@ -109,6 +109,24 @@ def _seen_field(f: FieldComparison) -> str:
     return f"<div>{_e(f.name)}: {_e(f.seen, 'blank')}{mark}</div>"
 
 
+def _record_text(item: AccountedItem) -> str:
+    if not item.matched_record_ids:
+        return ""
+    if len(item.original_record_ids) == len(item.matched_record_ids):
+        parts: list[str] = []
+        for label, orig in zip(
+            item.matched_record_ids, item.original_record_ids, strict=True
+        ):
+            if orig is not None and orig.strip() and orig.strip() != label.strip():
+                parts.append(f"{orig} (shown as {label})")
+            elif orig is not None and orig.strip():
+                parts.append(orig)
+            else:
+                parts.append(label)
+        return ", ".join(parts)
+    return ", ".join(item.matched_record_ids)
+
+
 def _seen(item: AccountedItem) -> str:
     if item.destination_status == "found":
         body = "".join(_seen_field(f) for f in item.fields)
@@ -116,7 +134,7 @@ def _seen(item: AccountedItem) -> str:
         text = _NOT_SEEN.get(item.destination_status, "Not known")
         body = f"<div>{escape(text)}</div>"
     if item.matched_record_ids:
-        body += f"<div>Record: {_e(', '.join(item.matched_record_ids))}</div>"
+        body += f"<div>Record: {_e(_record_text(item))}</div>"
     if item.observed_at is not None:
         body += f'<div class="quiet">Seen {_e(item.observed_at)}</div>'
     return body
@@ -307,7 +325,7 @@ def _everything(report: WorkAccountingReport) -> str:
             _e(i.obligation_id),
             _e(_LABEL[i.disposition]),
             _e(i.explanation) + "".join(f"<div>{_e(n)}</div>" for n in i.notes),
-            _e(", ".join(i.matched_record_ids) or "none"),
+            _e(_record_text(i) or "none"),
         )
         for i in report.accounting.items
     )

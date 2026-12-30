@@ -14,13 +14,21 @@ unusable input, not a clean result.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 
 def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -69,6 +77,28 @@ def _temporary(path: Path) -> Path:
     return Path(name)
 
 
+@contextlib.contextmanager
+def _publish_lock(paths: dict[Path, str]) -> Iterator[None]:
+    """Serialize multi-file report publication so concurrent runs can't mix JSON and HTML."""
+
+    if len(paths) <= 1 or fcntl is None:
+        yield
+        return
+    resolved = sorted(str(p.resolve()) for p in paths)
+    lock_key = hashlib.sha256("\n".join(resolved).encode("utf-8")).hexdigest()[:16]
+    lock_dir = Path(tempfile.gettempdir())
+    lock_path = lock_dir / f".openadapt-expected-reconcile.{lock_key}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _publish(texts: dict[Path, str]) -> None:
     """Write every file in full beside its target, then replace the targets.
     If one can't be replaced, those already replaced get their old content
@@ -79,47 +109,51 @@ def _publish(texts: dict[Path, str]) -> None:
     published: list[Path] = []
     keep: set[Path] = set()
     had_error = False
-    try:
-        for path, text in texts.items():
-            staged[path] = _temporary(path)
-            with open(
-                staged[path], "w", encoding="utf-8", errors="backslashreplace"
-            ) as handle:
-                handle.write(text)
-        for path in texts:
-            if len(texts) > 1 and path.exists():
-                backups[path] = _temporary(path)
-                shutil.copy2(path, backups[path])
+    with _publish_lock(texts):
         try:
+            for path, text in texts.items():
+                staged[path] = _temporary(path)
+                with open(
+                    staged[path], "w", encoding="utf-8", errors="backslashreplace"
+                ) as handle:
+                    handle.write(text)
             for path in texts:
-                os.replace(staged[path], path)
-                published.append(path)
-        except BaseException as exc:
-            had_error = True
-            for path in published:
-                try:
-                    if path in backups:
-                        os.replace(backups[path], path)
-                    else:
-                        path.unlink()
-                except OSError:
-                    old = backups.get(path)
-                    kept = f"; its old content is in {old}" if old else ""
-                    keep.update([old] if old else [])
-                    raise OSError(
-                        f"{exc}. {path} is new but the other report isn't{kept}"
-                    ) from exc
-            raise
-    except BaseException:
-        had_error = True
-        raise
-    finally:
-        for left in {*staged.values(), *backups.values()} - keep:
+                if len(texts) > 1 and path.exists():
+                    backups[path] = _temporary(path)
+                    shutil.copy2(path, backups[path])
             try:
-                left.unlink(missing_ok=True)
-            except OSError:
-                if not had_error:
-                    raise
+                for path in texts:
+                    os.replace(staged[path], path)
+                    published.append(path)
+            except BaseException as exc:
+                had_error = True
+                for path in published:
+                    try:
+                        if path in backups:
+                            os.replace(backups[path], path)
+                        else:
+                            path.unlink()
+                    except OSError:
+                        old = backups.get(path)
+                        kept = f"; its old content is in {old}" if old else ""
+                        keep.update([old] if old else [])
+                        raise OSError(
+                            f"{exc}. {path} is new but the other report isn't{kept}"
+                        ) from exc
+                raise
+        except BaseException:
+            had_error = True
+            raise
+        finally:
+            cleanup_err: Optional[OSError] = None
+            for left in sorted({*staged.values(), *backups.values()} - keep):
+                try:
+                    left.unlink(missing_ok=True)
+                except OSError as exc:
+                    if cleanup_err is None:
+                        cleanup_err = exc
+            if cleanup_err is not None and not had_error:
+                raise cleanup_err
 
 
 def _outputs(args: argparse.Namespace) -> dict[str, Path]:
