@@ -107,6 +107,26 @@ class _ConsequentialDeliveryHost:
 
     def _native_keyboard_lease_required(self, step: Step) -> bool: ...
     def _profile_runtime_refusal(self, workflow: Workflow) -> Optional[str]: ...
+    def _effective_postcondition_scale(
+        self,
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[float]: ...
+    @staticmethod
+    def _resolved_target_box(
+        step: Any,
+        result: Optional[StepResult],
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[tuple[int, int, int, int]]: ...
+    @staticmethod
+    def _resolve_live_anchor_relative_region(
+        raw_region: tuple[int, int, int, int],
+        *,
+        resolved_box: Optional[tuple[int, int, int, int]],
+        frame_size: Optional[tuple[int, int]],
+        scale: Optional[float],
+    ) -> tuple[int, int, int, int]: ...
     def _resolve_step(
         self,
         step: Step,
@@ -969,7 +989,7 @@ class ConsequentialDelivery(_Base):
                     if getattr(pc, "anchor_relative", False):
                         try:
                             resolved_pc = self._resolve_live_anchor_relative_region(
-                                tuple(pc.region),
+                                pc.region,
                                 resolved_box=live_box,
                                 frame_size=frame_vp,
                                 scale=preflight_scale,

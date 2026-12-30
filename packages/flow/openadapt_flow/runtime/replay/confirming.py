@@ -1268,6 +1268,10 @@ class Confirming(_Base):
         """Scale relative offsets/size once and map onto ``resolved_box`` in live coords."""
         from openadapt_flow.vision.settle import resolve_postcondition_region
 
+        if frame_size is None:
+            raise ValueError(
+                "layout_changed: live frame_size is required for anchor-relative postcondition"
+            )
         rel_input = (
             (
                 int(round(raw_region[0] * scale)),
