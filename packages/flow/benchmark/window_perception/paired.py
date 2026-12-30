@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -106,7 +107,7 @@ class Fixture:
             self.next = min(stamp + 0.02, self.due) if self.due else stamp + 1
             seq = self.count
             return (
-                1 if self.fault == "reorder" else seq,
+                seq - 2 if self.fault == "reorder" else seq,
                 stamp - 2 if self.fault == "stale" else stamp,
                 image,
             )
@@ -202,6 +203,7 @@ def trial(i, live, path):
 def fault(name, live):
     # Same exact-target and ordering gate for baseline injected deliveries.
     f = Fixture(0)
+    f.count = 2  # allow an older, still positive sequence number
     stream = f.stream() if live else None
     try:
         if stream:
@@ -253,17 +255,20 @@ def run(n):
         path = Path(folder) / "synthetic.db"
         for i in range(-1, n):
             for live in (False, True) if i % 2 else (True, False):
+                if i >= 0:
+                    for name in ("stale", "reorder", "move", "takeover", "modal"):
+                        outcomes[live][name + "_" + fault(name, live)] += 1
                 try:
                     row = trial(i, live, path)
                 except (Lost, TimeoutError, AssertionError) as exc:
+                    print(f"trial={i} live={live}", file=sys.stderr)
+                    traceback.print_exc()
                     if i >= 0:
                         outcomes[live][type(exc).__name__] += 1
                     continue
                 if i < 0:
                     continue
                 results[live].append(row)
-                for name in ("stale", "reorder", "move", "takeover", "modal"):
-                    outcomes[live][name + "_" + fault(name, live)] += 1
     for live, rows in results.items():
         data = {k: stats([r[k] for r in rows]) for k in rows[0]} if rows else {}
         data["action"] = (
