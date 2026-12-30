@@ -38,6 +38,21 @@ def make_color_transparent(data: bytes) -> bytes:
     return join([header, (b"tRNS", bytes(6)), *rest])
 
 
+def add_chunks(
+    *added: tuple[bytes, bytes], before: bytes = b"IDAT"
+) -> Callable[[bytes], bytes]:
+    def change(data: bytes) -> bytes:
+        chunks = _split_png(data)
+        at = [kind for kind, _ in chunks].index(before)
+        return join([*chunks[:at], *added, *chunks[at:]])
+
+    return change
+
+
+def fill_end(data: bytes) -> bytes:
+    return join([*_split_png(data)[:-1], (b"IEND", b"extra")])
+
+
 def break_checksum(kind: bytes) -> Callable[[bytes], bytes]:
     def change(data: bytes) -> bytes:
         body = dict(_split_png(data))[kind]
@@ -68,8 +83,20 @@ def score_export(change: Callable[[bytes], bytes]) -> tuple[str, float | None]:
         target.close()
 
 
-def test_differently_compressed_crop_passes() -> None:
-    assert score_export(recompress) == ("verified", 1.0)
+@pytest.mark.parametrize(
+    "change",
+    [
+        recompress,
+        add_chunks((b"PLTE", bytes(3))),
+        add_chunks((b"PLTE", bytes(768))),
+        add_chunks((b"tEXt", b"Comment\0crop")),
+    ],
+    ids=["recompressed", "smallest-palette", "largest-palette", "comment"],
+)
+def test_valid_export_of_the_same_pixels_passes(
+    change: Callable[[bytes], bytes],
+) -> None:
+    assert score_export(change) == ("verified", 1.0)
 
 
 @pytest.mark.parametrize(
@@ -79,8 +106,29 @@ def test_differently_compressed_crop_passes() -> None:
         break_checksum(b"IHDR"),
         break_checksum(b"IDAT"),
         remove_end,
+        fill_end,
+        add_chunks((b"PLTE", bytes(3)), (b"PLTE", bytes(3))),
+        add_chunks((b"PLTE", bytes(3)), before=b"IEND"),
+        add_chunks((b"PLTE", b"")),
+        add_chunks((b"PLTE", bytes(4))),
+        add_chunks((b"PLTE", bytes(771))),
+        add_chunks((b"VpAG", bytes(9))),
+        add_chunks((b"te1t", b"")),
     ],
-    ids=["transparent", "bad-ihdr-checksum", "bad-idat-checksum", "missing-iend"],
+    ids=[
+        "transparent",
+        "bad-ihdr-checksum",
+        "bad-idat-checksum",
+        "missing-iend",
+        "nonempty-iend",
+        "two-palettes",
+        "palette-after-pixels",
+        "empty-palette",
+        "uneven-palette",
+        "oversized-palette",
+        "unknown-critical-chunk",
+        "invalid-chunk-type",
+    ],
 )
 def test_transparent_or_damaged_export_earns_nothing(
     change: Callable[[bytes], bytes],
