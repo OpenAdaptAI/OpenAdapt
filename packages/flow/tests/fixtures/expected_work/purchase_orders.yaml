@@ -1,0 +1,21 @@
+# Synthetic held-out domain 2: purchase orders. Two match keys, nested
+# destination columns, day-first dates and a deadline in hours.
+schema_version: openadapt.expected-work/v1
+title: Purchase orders
+id_field: ticket
+match_keys:
+  - {name: supplier, kind: text, arrival_field: vendor, destination_field: party.label}
+  - {name: order_number, kind: code, arrival_field: po, destination_field: doc.number}
+fields:
+  - {name: total, kind: amount, arrival_field: order_total, destination_field: doc.gross}
+  - {name: deliver_by, kind: date, arrival_date_order: dmy, destination_field: doc.delivery}
+  - {name: cost_centre, kind: code, destination_field: ledger.centre}
+destination:
+  record_id_field: uid
+received_at_field: logged
+deadline_hours: 48
+status_field: state
+closed_values: [withdrawn]
+repeat_of_field: same_as
+owner_field: buyer
+timezone: UTC

@@ -1,0 +1,21 @@
+# Synthetic domain 1: referrals that arrive by fax and are entered by hand.
+schema_version: openadapt.expected-work/v1
+title: Referral intake
+id_field: referral_id
+match_keys:
+  - {name: referral_id, kind: code, destination_field: external_ref}
+fields:
+  - {name: patient_name, kind: text, destination_field: name}
+  - {name: birth_date, kind: date, destination_field: dob, destination_date_order: mdy}
+  - {name: procedure_code, kind: code, destination_field: procedure}
+  - {name: estimate, kind: amount, destination_field: estimated_cost}
+  - {name: phone_note, kind: text, destination_field: note, required: false}
+destination:
+  record_id_field: record_no
+  created_at_field: entered_at
+received_at_field: received_at
+deadline_field: due_at
+status_field: intake_status
+closed_values: [cancelled, closed]
+repeat_of_field: repeat_of
+owner_field: owner
