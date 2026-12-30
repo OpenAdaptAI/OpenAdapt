@@ -1072,3 +1072,191 @@ def test_intact_zoomed_short_form_buttons_without_ocr_still_match(label, zoom):
         _form(zoom, label=label), _centre(OPEN, zoom), reference_crop_png=ref
     )
     assert got.corroborated, got
+
+
+def test_red_rounded_delete_inside_blue_toolbar_refuses_210_210(tmp_path):
+    """Red rounded Delete inside blue toolbar must not pass vertical enclosure of Edit."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    d.rounded_rectangle((209, 204, 288, 215), radius=5, fill=(220, 38, 38))
+    d.text(
+        (248, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(13),
+        anchor="mm",
+    )
+    png = _png(img)
+    for pt in ((210, 210), (209, 210)):
+        err, res, backend = _act(
+            tmp_path,
+            pt,
+            checked=png,
+            label="Edit",
+            crop=_crop(png, (181, 202, 28, 16)),
+        )
+        assert backend.events == []
+        _refused(err, res, "label_mismatch")
+
+
+def test_antialiased_2x_lanczos_radius12_empty_button_returns_zero():
+    """2x Lanczos-downsampled radius-12 empty button is an empty outline and must return 0.0."""
+    cx, cy, w, h = 195, 222, 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    hi = Image.new("RGB", (800, 640), (245, 245, 245))
+    ImageDraw.Draw(hi).rounded_rectangle(
+        ((cx - 25) * 2, (cy - 11) * 2, (cx + 24) * 2 + 1, (cy + 10) * 2 + 1),
+        radius=12,
+        fill=(37, 99, 235),
+    )
+    ref_img = hi.resize((400, 320), resample=Image.Resampling.LANCZOS)
+    live_img = ref_img.copy()
+    ImageDraw.Draw(live_img).text(
+        (cx, cy),
+        "Delete",
+        fill=(64, 126, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    live_125 = live_img.resize((500, 400), resample=Image.Resampling.LANCZOS)
+    got = verify_landing_zone(
+        _png(live_125),
+        (244, 278),
+        reference_crop_png=_crop(_png(ref_img), (x, y, w, h)),
+    )
+    assert not got.corroborated and got.patch_similarity == 0.0
+
+
+@pytest.mark.parametrize("shape", ["play_triangle", "stop_square"])
+def test_centered_convex_icons_inside_blue_button_corroborate(shape):
+    """Positive control: centered white Play triangle and Stop square in 50x22 button corroborate."""
+    cx, cy, w, h = 195, 222, 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((cx - 25, cy - 11, cx + 24, cy + 10), fill=(37, 99, 235))
+    if shape == "play_triangle":
+        d.polygon(
+            [(cx - 5, cy - 6), (cx - 5, cy + 6), (cx + 7, cy)], fill=(255, 255, 255)
+        )
+    else:
+        d.rectangle((cx - 5, cy - 5, cx + 5, cy + 5), fill=(255, 255, 255))
+    png = _png(img)
+    got = verify_landing_zone(
+        png, (cx, cy), reference_crop_png=_crop(png, (x, y, w, h))
+    )
+    assert got.corroborated and (got.patch_similarity or 0.0) > 0.95, got
+
+
+def test_two_pixel_inset_white_divider_refuses_click_at_bottom_row(tmp_path):
+    """2px inset white divider (209..210, 203..216) must refuse clicking Delete at (211, 217)."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    d.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
+    d.rectangle((209, 203, 210, 216), fill=(255, 255, 255))
+    d.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    d.text((248, 210), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    err, res, backend = _act(
+        tmp_path,
+        (211, 217),
+        checked=png,
+        label="Edit",
+        crop=_crop(png, (181, 202, 28, 16)),
+    )
+    assert backend.events == []
+    _refused(err, res, "label_mismatch")
+
+
+def test_cross_boundary_75_percent_zoom_plus_delete_refuses_150_158(tmp_path):
+    """75% Lanczos '+'/'Delete' (112x48 crop, click (199,210)) must refuse (150,158) in Delete."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.text((70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28))
+    d.rectangle((164, 194, 199, 225), fill=(37, 99, 235))
+    d.text(
+        (182, 210),
+        "+",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    d.rectangle((200, 194, 290, 225), fill=(220, 38, 38))
+    d.text(
+        (245, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    png = _png(img)
+    live75 = _png(img.resize((300, 240), resample=Image.Resampling.LANCZOS))
+    ref_box = (143, 186, 112, 48)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "p112.png").write_bytes(_crop(png, ref_box))
+    step = Step(
+        id="s",
+        intent="add item",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/p112.png", region=ref_box, click_point=(199, 210)
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([live75]), {"s": (150, 158)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+@pytest.mark.parametrize(
+    ("label", "b1", "b2"),
+    [
+        ("8 Delete", (61, 52, 9, 13), (76, 52, 52, 13)),
+        ("Delete 5", (62, 52, 52, 13), (119, 52, 9, 13)),
+    ],
+)
+def test_symmetric_tight_18px_single_digit_labels_stay_joined(label, b1, b2):
+    """Tight 18px single-digit tokens ('8 Delete', 'Delete 5') stay joined on the same surface."""
+    import numpy as np
+
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    img = Image.new("RGB", (320, 120), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    d.rectangle((40, 40, 260, 76), fill=(37, 99, 235))
+    d.text(
+        (60, 58),
+        label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="lm",
+    )
+    arr = np.array(img)[:, :, ::-1]
+    assert _same_label(b1, b2, arr) is True
+
+
+@pytest.mark.parametrize(
+    ("label", "box", "pt"),
+    [
+        ("Edit", (182, 216, 27, 12), (206, 222)),
+        ("OK", (185, 217, 22, 11), (204, 222)),
+    ],
+)
+def test_tight_form_glyph_stems_are_not_mistaken_for_dividers(label, box, pt):
+    """Positive control: glyph stems in tight Edit and OK OCR boxes must not reject valid clicks."""
+    from openadapt_flow.runtime.replay.pixel_recheck import _point_in_same_control
+    from openadapt_flow.vision import imgops
+    from tests.test_landing_zone_witness import _form
+
+    arr = imgops.decode_bgr(_form(label=label))
+    assert _point_in_same_control(box, pt, arr) is True

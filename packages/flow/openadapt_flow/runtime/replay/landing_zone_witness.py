@@ -289,14 +289,33 @@ def _detail(gray: np.ndarray) -> np.ndarray:
     return out
 
 
+def _erode_mask(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Erode a 2D boolean mask by ``radius`` pixels (both axes, zero-padded)."""
+    if radius <= 0:
+        return mask.copy()
+    h, w = int(mask.shape[0]), int(mask.shape[1])
+    if h <= 2 * radius or w <= 2 * radius:
+        return np.zeros_like(mask, dtype=bool)
+    win = 2 * radius + 1
+    p_x = np.pad(
+        mask.astype(np.int32), ((0, 0), (radius + 1, radius)), constant_values=0
+    )
+    cs_x = np.cumsum(p_x, axis=1)
+    ex = (cs_x[:, win:] - cs_x[:, :-win]) == win
+    p_y = np.pad(ex.astype(np.int32), ((radius + 1, radius), (0, 0)), constant_values=0)
+    cs_y = np.cumsum(p_y, axis=0)
+    return (cs_y[win:, :] - cs_y[:-win, :]) == win
+
+
 def _is_empty_box(reference: np.ndarray) -> bool:
     """True when ``reference`` is only a solid or 1D-striped shape with no interior content.
 
     Checks both 1D-striped boxes (no interior horizontal/vertical strokes) and
-    convex uniform interiors of any corner radius or border thickness (square,
-    rounded, pill, or multi-pixel outline): if the flat region at the center is
-    horizontally and vertically convex (zero ``1 -> 0 -> 1`` interior glyph/icon
-    cutouts along any row or column), the crop carries no target identity.
+    the 3px-eroded interior of any border-enclosed shape (square, rounded, pill,
+    antialiased, or multi-pixel outline): if eroding the outer border by 3px
+    leaves a uniform or 1D-striped interior, the crop carries no target
+    identity, whereas real buttons with text or centered icons (e.g. Play
+    triangle, Stop square) retain both surface and icon inside the interior.
     """
     arr = reference.astype(np.float32)
     hx = np.abs(np.diff(arr, axis=1))
@@ -324,46 +343,28 @@ def _is_empty_box(reference: np.ndarray) -> bool:
         inner_v = v_edges[iy0 : min(v_edges.shape[0], iy1), ix0:ix1]
         if not (bool(inner_h.any()) and bool(inner_v.any())):
             return True
-    # Convex uniform interior check (handles any corner radius or border width).
-    h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
-    cy, cx = h_img // 2, w_img // 2
-    grad = _local_gradient(reference)
-    if grad[cy, cx] < _EDGE_STEP / 2 and reference.ndim == 3:
-        seed = np.zeros((h_img, w_img), dtype=bool)
-        seed[cy, cx] = True
-        comp = surface_reachable(reference, seed, max_step=_EDGE_STEP / 2)
-        if int(comp.sum()) >= 64:
-            # A real button with text/icons inside has non-convex cutouts
-            # (1 -> 0 -> 1 transitions along rows or columns) inside `comp`.
-            row_starts = int((comp[:, 1:] & ~comp[:, :-1]).sum()) + int(
-                comp[:, 0].sum()
-            )
-            non_empty_rows = int(comp.any(axis=1).sum())
-            col_starts = int((comp[1:, :] & ~comp[:-1, :]).sum()) + int(
-                comp[0, :].sum()
-            )
-            non_empty_cols = int(comp.any(axis=0).sum())
-            if row_starts == non_empty_rows and col_starts == non_empty_cols:
-                # Also verify no edge detail sits outside `comp` inside the
-                # crop's non-background area except the single outer perimeter:
-                # i.e. every non-comp region touches the crop border (no holes)
-                # and `comp` itself is a single enclosed interior (does not
-                # touch all 4 crop borders like a table background with off-centre text).
-                touches_all_sides = bool(
-                    comp[0, :].any()
-                    and comp[-1, :].any()
-                    and comp[:, 0].any()
-                    and comp[:, -1].any()
-                )
-                if not touches_all_sides:
-                    cys, cxs = np.nonzero(comp)
-                    cy0, cy1 = int(cys.min()), int(cys.max())
-                    cx0, cx1 = int(cxs.min()), int(cxs.max())
-                    # Ensure comp is genuinely a bounded interior (strictly
-                    # inside the crop on at least one horizontal and one
-                    # vertical side) and no separate non-border text sits inside.
-                    if (cx0 > 0 and cx1 < w_img - 1) and (cy0 > 0 and cy1 < h_img - 1):
-                        return True
+    # Topological border-flood + 3px interior erosion check (handles any corner
+    # radius, antialiasing, Lanczos ringing, or multi-pixel border thickness
+    # without misclassifying centered convex icons like Play/Stop).
+    if reference.ndim == 3:
+        h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
+        border_seed = np.zeros((h_img, w_img), dtype=bool)
+        border_seed[0, :] = True
+        border_seed[-1, :] = True
+        border_seed[:, 0] = True
+        border_seed[:, -1] = True
+        outer_bg = surface_reachable(reference, border_seed, max_step=_EDGE_STEP / 2)
+        enclosed = ~outer_bg
+        interior = _erode_mask(enclosed, 3)
+        int_count = int(interior.sum())
+        if int_count >= 64 and int_count * 4 >= int(enclosed.sum()):
+            int_std = float(arr[interior].std(axis=0).max())
+            if int_std < _DETAIL_STD:
+                return True
+            int_h = h_edges & interior[:, :-1] & interior[:, 1:]
+            int_v = v_edges & interior[:-1, :] & interior[1:, :]
+            if not (bool(int_h.any()) and bool(int_v.any())):
+                return True
     return False
 
 
@@ -751,7 +752,7 @@ def _patch_similarity(
                     break
                 aligned_point = (px + (x0 + ox) - x, py + (y0 + oy) - y)
                 crossed = _crosses_boundary(frame, (px, py), aligned_point, (vw, vh))
-                if not crossed and blocked_cross_boundary > raw_score + 0.05:
+                if not crossed and blocked_cross_boundary > raw_score:
                     break
                 score = raw_score
                 cand_gray = window[oy : oy + vh, ox : ox + vw]
@@ -802,13 +803,13 @@ def _patch_similarity(
                         score = (
                             0.0  # new text/icon appeared where reference was uniform
                         )
-                if blocked_cross_boundary > score + 0.05:
+                if blocked_cross_boundary > score:
                     continue
                 if sign == 1 or score >= _MIN_INVERTED:
                     best = max(best, score)
-        if best >= _CLEAR_MATCH and blocked_cross_boundary <= best + 0.05:
+        if best >= _CLEAR_MATCH and blocked_cross_boundary <= best:
             break
-    if blocked_cross_boundary > best + 0.05:
+    if blocked_cross_boundary > best:
         return 0.0
     return best
 

@@ -171,20 +171,66 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
         reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
         if bool((reached[ry_a:ry_b, rx_a:rx_b] & right_main).any()):
             return True
-        # Tight single-glyph boxes like 18px '8' can have ALL interior flat
-        # pixels trapped inside enclosed glyph loops (zero perimeter flat
-        # pixels inside right_box). When right_main does not touch right_box's
-        # perimeter, check whether `reached` reaches flat background on the
-        # 1px halo immediately outside right_box inside `roi`.
-        r_perim = np.zeros_like(right_main)
-        r_perim[0, :] = True
-        r_perim[-1, :] = True
-        r_perim[:, 0] = True
-        r_perim[:, -1] = True
-        if not bool((right_main & r_perim).any()):
-            hy0, hy1 = max(0, ry_a - 1), min(roi.shape[0], ry_b + 1)
-            hx0, hx1 = max(0, rx_a - 1), min(roi.shape[1], rx_b + 1)
-            return bool((reached[hy0:hy1, hx0:hx1] & flat[hy0:hy1, hx0:hx1]).any())
+
+        def _tight_glyph_wrapped(
+            reached_surface: np.ndarray,
+            src_color: np.ndarray,
+            tx0: int,
+            tx1: int,
+            ty0: int,
+            ty1: int,
+            t_flat: np.ndarray,
+        ) -> bool:
+            """True when a narrow single-glyph box sits on ``reached_surface``.
+
+            Tight single-glyph boxes (e.g. 18px '8' or '5' next to 'Delete')
+            can have all interior flat pixels trapped in enclosed loops or
+            fragmented cavities. Accept when the peer box's surface flows
+            immediately above AND below the tight glyph AND at least one flat
+            pixel inside the tight box matches the peer surface color (blocking
+            embedded differently-colored controls).
+            """
+            if tx1 - tx0 > 12 or not t_flat.any():
+                return False
+            sub_colors = roi[ty0:ty1, tx0:tx1][t_flat].astype(np.float32)
+            color_match = bool(
+                (np.abs(sub_colors - src_color).max(axis=1) < _RULE_STEP).any()
+            )
+            if not color_match:
+                return False
+            above_ok = (
+                bool((reached_surface[ty0 - 1, tx0:tx1] & flat[ty0 - 1, tx0:tx1]).any())
+                if ty0 > 0
+                else True
+            )
+            below_ok = (
+                bool((reached_surface[ty1, tx0:tx1] & flat[ty1, tx0:tx1]).any())
+                if ty1 < roi.shape[0]
+                else True
+            )
+            return above_ok and below_ok
+
+        # Symmetric tight-glyph handling for BOTH right_box (Delete 8, Delete 5)
+        # and left_box (8 Delete).
+        if rx_b - rx_a <= 12:
+            left_color = np.median(
+                roi[ly0:ly1, lx0:lx1][left_main].astype(np.float32), axis=0
+            )
+            if _tight_glyph_wrapped(
+                reached, left_color, rx_a, rx_b, ry_a, ry_b, right_flat
+            ):
+                return True
+        if lx1 - lx0 <= 12:
+            r_seed = np.zeros(roi.shape[:2], dtype=bool)
+            r_seed[ry_a:ry_b, rx_a:rx_b] = right_main
+            reached_r = surface_reachable(roi, r_seed, max_step=_RULE_STEP)
+            right_color = np.median(
+                roi[ry_a:ry_b, rx_a:rx_b][right_main].astype(np.float32), axis=0
+            )
+            if _tight_glyph_wrapped(
+                reached_r, right_color, lx0, lx1, ly0, ly1, left_flat
+            ):
+                return True
         return False
     if apart_x > 0 or apart_y > height:
         return False
@@ -269,27 +315,6 @@ def _point_in_same_control(
                     gap_step = gap_step.max(axis=2)
                 if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
                     return False
-        # Check for a solid vertical inset divider column between box's center
-        # and px (uniform along >=85% of box's interior height, stepping sharply
-        # from BOTH its left and right neighbors; catches inset white dividers
-        # even when OCR padding overlaps the divider or click is on top/bottom row).
-        if px != cx and bh >= 10:
-            dx0 = max(0, min(cx, px))
-            dx1 = min(pw, max(cx, px) + 1)
-            dy0 = max(0, by + 1)
-            dy1 = min(ph, by + bh - 1)
-            if dx1 - dx0 >= 3 and dy1 - dy0 >= 8:
-                dband = pixels[dy0:dy1, dx0:dx1].astype(np.float32)
-                col_std = dband.std(axis=0).max(axis=1)
-                step_l = np.abs(dband[:, 1:-1] - dband[:, :-2]).max(axis=2)
-                step_r = np.abs(dband[:, 1:-1] - dband[:, 2:]).max(axis=2)
-                is_divider = (
-                    (col_std[1:-1] < _RULE_STEP)
-                    & ((step_l >= _RULE_STEP).mean(axis=0) >= 0.85)
-                    & ((step_r >= _RULE_STEP).mean(axis=0) >= 0.85)
-                )
-                if bool(is_divider.any()):
-                    return False
         # 4-connected BGR surface reachability inside the control ROI.
         # Compute the tight ROI first; inset top and bottom independently by
         # 1px (never excluding `py`) on horizontal checks so an inset vertical
@@ -297,8 +322,9 @@ def _point_in_same_control(
         horiz_pad = pad if (not inside_box and px == cx) else 0
         rx0 = max(0, min(bx, px) - horiz_pad)
         rx1 = min(pw, max(bx + bw, px + 1) + horiz_pad)
-        ry0 = max(0, min(by, py))
-        ry1 = min(ph, max(by + bh, py + 1))
+        ry0_orig = max(0, min(by, py))
+        ry1_orig = min(ph, max(by + bh, py + 1))
+        ry0, ry1 = ry0_orig, ry1_orig
         if (px != cx) and (ry1 - ry0 >= 8):
             if py > ry0:
                 ry0 += 1
@@ -331,12 +357,62 @@ def _point_in_same_control(
                 seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_main
                 reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
                 pt_x, pt_y = px - rx0, py - ry0
+                # When `py` sits on the extreme top or bottom row of `ry0_orig..ry1_orig`,
+                # that 1px edge row was kept in `roi` to include `py` and could sneak
+                # around an inset divider of ANY width (1px, 2px, ...). Also verify that
+                # `box_main` can reach column `pt_x` inside the strictly 1px-inset
+                # interior (excluding BOTH top and bottom bypass rows).
+                if (
+                    reached[pt_y, pt_x]
+                    and px != cx
+                    and ry1_orig - ry0_orig >= 8
+                    and (py == ry0_orig or py == ry1_orig - 1)
+                ):
+                    in_y0, in_y1 = ry0_orig + 1, ry1_orig - 1
+                    inner_roi = pixels[in_y0:in_y1, rx0:rx1]
+                    inner_grad = _local_gradient(inner_roi)
+                    inner_flat = inner_grad < _RULE_STEP
+                    ib_y0 = max(0, by - in_y0)
+                    ib_y1 = min(in_y1 - in_y0, by + bh - in_y0)
+                    ib_flat = inner_flat[ib_y0:ib_y1, bl_x0:bl_x1]
+                    if ib_flat.any():
+                        ib_main = largest_surface_component(
+                            inner_roi[ib_y0:ib_y1, bl_x0:bl_x1],
+                            ib_flat,
+                            max_step=_RULE_STEP,
+                            prefer_perimeter=True,
+                        )
+                        i_seed = np.zeros(inner_roi.shape[:2], dtype=bool)
+                        i_seed[ib_y0:ib_y1, bl_x0:bl_x1] = ib_main
+                        i_reached = surface_reachable(
+                            inner_roi, i_seed, max_step=_RULE_STEP
+                        )
+                        if not bool(i_reached[:, pt_x].any()):
+                            return False
                 if not reached[pt_y, pt_x]:
                     if not inside_box:
                         return False
                     # Allow a click inside box on a glyph stroke OR an enclosed
                     # letter counter (e.g. inside 'O' of OK/No/Close) when
-                    # `reached` encloses the point on opposite sides.
+                    # `reached` encloses the point on opposite sides. For flat
+                    # unreachable pixels, require the color to match `box_main`
+                    # so a differently colored adjacent button (e.g. red rounded
+                    # Delete inside a blue toolbar) cannot pass via vertical
+                    # enclosure.
+                    bg_color = np.median(
+                        roi[bl_y0:bl_y1, bl_x0:bl_x1][box_main].astype(np.float32),
+                        axis=0,
+                    )
+                    pt_color = roi[pt_y, pt_x].astype(np.float32)
+                    color_diff = float(np.abs(pt_color - bg_color).max())
+                    if color_diff >= _RULE_STEP:
+                        if grad[pt_y, pt_x] < _RULE_STEP:
+                            return False
+                        pt_seed = np.zeros(roi.shape[:2], dtype=bool)
+                        pt_seed[pt_y, pt_x] = True
+                        pt_comp = surface_reachable(roi, pt_seed, max_step=_RULE_STEP)
+                        if int((pt_comp & flat).sum()) >= 8:
+                            return False
                     enclosed_h = bool(
                         reached[pt_y, :pt_x].any() and reached[pt_y, pt_x + 1 :].any()
                     )
@@ -344,10 +420,12 @@ def _point_in_same_control(
                         reached[:pt_y, pt_x].any() and reached[pt_y + 1 :, pt_x].any()
                     )
                     if not (enclosed_h or enclosed_v):
-                        # Only fall back to a 2px-padded ROI for tight high-gradient
-                        # single-char glyphs (e.g. '1'), never for flat pixels on
-                        # an adjacent control.
-                        if grad[pt_y, pt_x] < _RULE_STEP:
+                        # Only fall back to a 2px-padded ROI for genuine
+                        # foreground glyph strokes (both high-gradient AND
+                        # distinct from `box_main`'s background color), never
+                        # for background pixels on the far side of a divider
+                        # or flat pixels on an adjacent control.
+                        if grad[pt_y, pt_x] < _RULE_STEP or color_diff < _RULE_STEP:
                             return False
                         px0 = max(0, bx - 2)
                         px1 = min(pw, bx + bw + 2)
