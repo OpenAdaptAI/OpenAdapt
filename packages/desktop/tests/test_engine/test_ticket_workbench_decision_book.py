@@ -198,6 +198,23 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     assert r_corrupt["ok"] is False
     assert not shrink_book.exists()
 
+    # Deleting workspace.json + calling analyze_and_draft/upsert_kb_doc must not restore 30d default
+    svc.create_client(client_id="deleted-meta", retention_days=1)
+    del_meta = tmp_path / "clients" / "deleted-meta" / "workspace.json"
+    del_meta.unlink()
+    svc.upsert_kb_doc(client_id="deleted-meta", filename="note.md", content="hello")
+    svc.analyze_and_draft(client_id="deleted-meta", ticket_text="VPN timeout error 809")
+    r_after_del = svc.record_approval_and_learn(
+        client_id="deleted-meta",
+        draft_id="d-del",
+        decision="approved",
+        original_reply="draft",
+        final_reply="final",
+        retain_decision_examples=True,
+    )
+    assert r_after_del["ok"] is False
+    assert not (tmp_path / "clients" / "deleted-meta" / "decision_book.jsonl").exists()
+
     # Symlinked decision_book.jsonl inside workspace must be refused
     outside = tmp_path / "outside.txt"
     outside.write_text("secret\n", encoding="utf-8")

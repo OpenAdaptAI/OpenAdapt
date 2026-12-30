@@ -354,11 +354,12 @@ class TicketWorkbenchService:
     def _ensure_client(self, client_id: str, display_name: str | None = None) -> Path:
         slug = validate_client_id(client_id)
         cdir = self._client_dir(slug)
+        already_existed = cdir.exists()
         ensure_private_dir(cdir)
         ensure_private_dir(cdir / "kb")
         ensure_private_dir(cdir / "drafts")
         meta_path = cdir / "workspace.json"
-        if not meta_path.exists():
+        if not meta_path.exists() and not already_existed:
             meta = {
                 "client_id": slug,
                 "display_name": (display_name or slug).strip() or slug,
@@ -410,7 +411,7 @@ class TicketWorkbenchService:
             )
             try:
                 self._prune_decision_book(entry)
-            except OSError:
+            except (OSError, ValueError):
                 continue
             mem = self._load_memory(entry)
             clients.append(
@@ -437,7 +438,16 @@ class TicketWorkbenchService:
             return {"ok": False, "error": str(exc)}
         cdir = self._ensure_client(slug, display_name=display_name)
         meta_path = cdir / "workspace.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        else:
+            meta = {
+                "client_id": slug,
+                "display_name": (display_name or slug).strip() or slug,
+                "vdi_session_prefix": f"vdi-{slug}",
+                "retention_days": 30,
+                "created_at": time.time(),
+            }
         if display_name is not None and display_name.strip():
             meta["display_name"] = display_name.strip()
         if vdi_session_prefix is not None and vdi_session_prefix.strip():
