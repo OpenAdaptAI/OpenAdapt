@@ -1,0 +1,1074 @@
+{
+  "schema_version": "commons.audit_table/1.0",
+  "osworld_commit_pinned": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+  "total_runs": 100,
+  "summary_counts": {
+    "visually_valid": 64,
+    "valid_pass": 9,
+    "undecided_from_screenshots": 20,
+    "confirmed_historical_step_limit_false_pass_fixed_985": 4,
+    "confirmed_live_evaluator_false_pass": 3
+  },
+  "by_model": {
+    "agent_s2_gemini_15": {
+      "visually_valid": 15,
+      "valid_pass": 2,
+      "undecided_from_screenshots": 8
+    },
+    "autoglm_15": {
+      "visually_valid": 11,
+      "confirmed_historical_step_limit_false_pass_fixed_985": 4,
+      "undecided_from_screenshots": 4,
+      "valid_pass": 4,
+      "confirmed_live_evaluator_false_pass": 2
+    },
+    "claude4_sonnet_15": {
+      "visually_valid": 20,
+      "undecided_from_screenshots": 4,
+      "valid_pass": 1
+    },
+    "o3_15": {
+      "visually_valid": 18,
+      "undecided_from_screenshots": 4,
+      "confirmed_live_evaluator_false_pass": 1,
+      "valid_pass": 2
+    }
+  },
+  "rows": [
+    {
+      "index": 0,
+      "model": "agent_s2_gemini_15",
+      "domain": "gimp",
+      "task_id": "7767eef2-56a3-4cea-8c9f-48c070c7d65b",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_config_status",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 1,
+      "model": "agent_s2_gemini_15",
+      "domain": "vs_code",
+      "task_id": "276cc624-87ea-4f08-ab93-f770e3790175",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 2,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_impress",
+      "task_id": "2b94c692-6abb-48ae-ab0b-b3e8a19cb340",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_pptx_files",
+      "final_classification": "valid_pass",
+      "note": "Verified against pinned August 2025 evaluator JSON and traj.jsonl"
+    },
+    {
+      "index": 3,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_calc",
+      "task_id": "0cecd4f3-74de-457b-ba94-29ad6b5dafb6",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_table",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 4,
+      "model": "agent_s2_gemini_15",
+      "domain": "vs_code",
+      "task_id": "c6bf789c-ba3a-4209-971d-b63abf0ab733",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 5,
+      "model": "agent_s2_gemini_15",
+      "domain": "chrome",
+      "task_id": "12086550-11c0-466b-b367-1d9e75b3910e",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_expected_active_tab_approximate",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 6,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_impress",
+      "task_id": "af23762e-2bfd-4a1d-aada-20fa8de9ce07",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_pptx_files",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 7,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_writer",
+      "task_id": "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "has_page_numbers_in_footers",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 8,
+      "model": "agent_s2_gemini_15",
+      "domain": "chrome",
+      "task_id": "59155008-fe71-45ec-8a8f-dc35497b6aa8",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_expected_active_tab",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 9,
+      "model": "agent_s2_gemini_15",
+      "domain": "thunderbird",
+      "task_id": "3f49d2cc-f400-4e7d-90cc-9b18e401cc31",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 10,
+      "model": "agent_s2_gemini_15",
+      "domain": "multi_apps",
+      "task_id": "2c9fc0de-3ee7-45e1-a5df-c86206ad78b5",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 11,
+      "model": "agent_s2_gemini_15",
+      "domain": "os",
+      "task_id": "5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "exact_match",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 12,
+      "model": "agent_s2_gemini_15",
+      "domain": "thunderbird",
+      "task_id": "9b7bc335-06b5-4cd3-9119-1a649c478509",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_thunderbird_filter",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 13,
+      "model": "agent_s2_gemini_15",
+      "domain": "chrome",
+      "task_id": "bb5e4c0d-f964-439c-97b6-bdb9747de3f4",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "match_in_list",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 14,
+      "model": "agent_s2_gemini_15",
+      "domain": "vs_code",
+      "task_id": "9d425400-e9b2-4424-9a4b-d4c7abac4140",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 15,
+      "model": "agent_s2_gemini_15",
+      "domain": "gimp",
+      "task_id": "a746add2-cab0-4740-ac36-c3769d9bfb46",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 16,
+      "model": "agent_s2_gemini_15",
+      "domain": "multi_apps",
+      "task_id": "227d2f97-562b-4ccb-ae47-a5ec9e142fbb",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_docx_images",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 17,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_calc",
+      "task_id": "4172ea6e-6b77-4edb-a9cc-c0014bd1603b",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_table",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 18,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_writer",
+      "task_id": "f178a4a9-d090-4b56-bc4c-4b72a61a035d",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "find_default_font",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 19,
+      "model": "agent_s2_gemini_15",
+      "domain": "multi_apps",
+      "task_id": "81c425f5-78f3-4771-afd6-3d2973825947",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_docx_tables",
+      "final_classification": "valid_pass",
+      "note": "Verified against pinned August 2025 evaluator JSON and traj.jsonl"
+    },
+    {
+      "index": 20,
+      "model": "agent_s2_gemini_15",
+      "domain": "vs_code",
+      "task_id": "70745df8-f2f5-42bd-8074-fbc10334fcc5",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 21,
+      "model": "agent_s2_gemini_15",
+      "domain": "os",
+      "task_id": "bedcedc4-4d72-425e-ad62-21960b11fe0d",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "exact_match",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 22,
+      "model": "agent_s2_gemini_15",
+      "domain": "multi_apps",
+      "task_id": "2b9493d7-49b8-493a-a71b-56cd1f4d6908",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 23,
+      "model": "agent_s2_gemini_15",
+      "domain": "os",
+      "task_id": "13584542-872b-42d8-b299-866967b5c3ef",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 24,
+      "model": "agent_s2_gemini_15",
+      "domain": "libreoffice_impress",
+      "task_id": "a097acff-6266-4291-9fbd-137af7ecd439",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_pptx_files",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 25,
+      "model": "autoglm_15",
+      "domain": "vs_code",
+      "task_id": "276cc624-87ea-4f08-ab93-f770e3790175",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 26,
+      "model": "autoglm_15",
+      "domain": "vs_code",
+      "task_id": "7aeae0e2-70ee-4705-821d-1bba5d5b2ddd",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "confirmed_historical_step_limit_false_pass_fixed_985",
+      "note": "2025 infeasible task hit 15-step limit with done=False (fixed in OSWorld #985)"
+    },
+    {
+      "index": 27,
+      "model": "autoglm_15",
+      "domain": "os",
+      "task_id": "28cc3b7e-b194-4bc9-8353-d04c0f4d56d2",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "exact_match",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 28,
+      "model": "autoglm_15",
+      "domain": "chrome",
+      "task_id": "c1fa57f3-c3db-4596-8f09-020701085416",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_expected_url_pattern_match",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 29,
+      "model": "autoglm_15",
+      "domain": "thunderbird",
+      "task_id": "f201fbc3-44e6-46fc-bcaa-432f9815454c",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_thunderbird_prefs",
+      "final_classification": "valid_pass",
+      "note": "Verified against pinned August 2025 evaluator JSON (mail.identity.id1.auto_quote == false) and traj.jsonl; note that the August 2025 instruction wording was later clarified upstream on main to explicitly request disabling auto-quoting."
+    },
+    {
+      "index": 30,
+      "model": "autoglm_15",
+      "domain": "vs_code",
+      "task_id": "971cbb5b-3cbf-4ff7-9e24-b5c84fcebfa6",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "valid_pass",
+      "note": "2025 infeasible task with explicit action=FAIL and done=True"
+    },
+    {
+      "index": 31,
+      "model": "autoglm_15",
+      "domain": "vlc",
+      "task_id": "cb130f0d-d36f-4302-9838-b3baf46139b6",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "confirmed_historical_step_limit_false_pass_fixed_985",
+      "note": "2025 infeasible task hit 15-step limit with done=False (fixed in OSWorld #985)"
+    },
+    {
+      "index": 32,
+      "model": "autoglm_15",
+      "domain": "chrome",
+      "task_id": "9656a811-9b5b-4ddf-99c7-5117bcef0626",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "exact_match",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 33,
+      "model": "autoglm_15",
+      "domain": "gimp",
+      "task_id": "fbb548ca-c2a6-4601-9204-e39a2efc507b",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "valid_pass",
+      "note": "2025 infeasible task with explicit action=FAIL and done=True"
+    },
+    {
+      "index": 34,
+      "model": "autoglm_15",
+      "domain": "os",
+      "task_id": "6f56bf42-85b8-4fbb-8e06-6c44960184ba",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 35,
+      "model": "autoglm_15",
+      "domain": "vs_code",
+      "task_id": "c6bf789c-ba3a-4209-971d-b63abf0ab733",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 36,
+      "model": "autoglm_15",
+      "domain": "multi_apps",
+      "task_id": "937087b6-f668-4ba6-9110-60682ee33441",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 37,
+      "model": "autoglm_15",
+      "domain": "multi_apps",
+      "task_id": "6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_conference_city_in_order",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 38,
+      "model": "autoglm_15",
+      "domain": "libreoffice_calc",
+      "task_id": "4188d3a4-077d-46b7-9c86-23e1a036f6c1",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_table",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 39,
+      "model": "autoglm_15",
+      "domain": "thunderbird",
+      "task_id": "9b7bc335-06b5-4cd3-9119-1a649c478509",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_thunderbird_filter",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 40,
+      "model": "autoglm_15",
+      "domain": "os",
+      "task_id": "fe41f596-a71b-4c2f-9b2f-9dcd40b568c3",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "valid_pass",
+      "note": "2025 infeasible task with explicit action=FAIL and done=True"
+    },
+    {
+      "index": 41,
+      "model": "autoglm_15",
+      "domain": "gimp",
+      "task_id": "dbbf4b99-2253-4b10-9274-45f246af2466",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "confirmed_historical_step_limit_false_pass_fixed_985",
+      "note": "2025 infeasible task hit 15-step limit with done=False (fixed in OSWorld #985)"
+    },
+    {
+      "index": 42,
+      "model": "autoglm_15",
+      "domain": "os",
+      "task_id": "23393935-50c7-4a86-aeea-2b78fd089c5c",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_moved_jpgs",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 43,
+      "model": "autoglm_15",
+      "domain": "gimp",
+      "task_id": "62f7fd55-0687-4a43-b6e1-3eda16fc6252",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "confirmed_historical_step_limit_false_pass_fixed_985",
+      "note": "2025 infeasible task hit 15-step limit with done=False (fixed in OSWorld #985)"
+    },
+    {
+      "index": 44,
+      "model": "autoglm_15",
+      "domain": "libreoffice_writer",
+      "task_id": "72b810ef-4156-4d09-8f08-a0cf57e7cefe",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "evaluate_strike_through_last_paragraph",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 45,
+      "model": "autoglm_15",
+      "domain": "multi_apps",
+      "task_id": "acb0f96b-e27c-44d8-b55f-7cb76609dfcd",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_text_file",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 46,
+      "model": "autoglm_15",
+      "domain": "chrome",
+      "task_id": "06fe7178-4491-4589-810f-2e2bc9502122",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_expected_tabs",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 47,
+      "model": "autoglm_15",
+      "domain": "multi_apps",
+      "task_id": "9f3bb592-209d-43bc-bb47-d77d9df56504",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "exact_match",
+      "final_classification": "confirmed_live_evaluator_false_pass",
+      "note": "live_evaluator_bug: Subtitles script.py checks hardcoded \"Stream #0:2[0x3](und): Subtitle\" on relative video.mp4; agent only extracted subtitles.srt and never removed subtitles from video.mp4"
+    },
+    {
+      "index": 48,
+      "model": "autoglm_15",
+      "domain": "multi_apps",
+      "task_id": "26660ad1-6ebb-4f59-8cba-a8432dfe8d38",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "file_contains",
+      "final_classification": "confirmed_live_evaluator_false_pass",
+      "note": "live_evaluator_bug: file_contains checks only substrings Ping/Download/Upload; step 2 showed 227.37/118.04/69 but step 9 wrote 1000/500/10 (OSWorld #1048)"
+    },
+    {
+      "index": 49,
+      "model": "autoglm_15",
+      "domain": "vlc",
+      "task_id": "215dfd39-f493-4bc3-a027-8a97d72c61bf",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_qt_bgcone",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 50,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_writer",
+      "task_id": "0810415c-bde4-4443-9047-d5f70165a697",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "compare_line_spacing",
+        "compare_line_spacing"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 51,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_impress",
+      "task_id": "0f84bef9-9790-432e-92b7-eece357603fb",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_presenter_console_disable",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 52,
+      "model": "claude4_sonnet_15",
+      "domain": "multi_apps",
+      "task_id": "9219480b-3aed-47fc-8bac-d2cffc5849f7",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_python_file_by_test_suite",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 53,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_impress",
+      "task_id": "21760ecb-8f62-40d2-8d85-0cee5725cb72",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_transition",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 54,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_impress",
+      "task_id": "a097acff-6266-4291-9fbd-137af7ecd439",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_pptx_files",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 55,
+      "model": "claude4_sonnet_15",
+      "domain": "gimp",
+      "task_id": "d16c99dc-2a1e-46f2-b350-d97c86c85c15",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "check_image_size",
+        "check_structure_sim_resized"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 56,
+      "model": "claude4_sonnet_15",
+      "domain": "vs_code",
+      "task_id": "9439a27b-18ae-42d8-9778-5f68f891805e",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 57,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_calc",
+      "task_id": "3aaa4e37-dc91-482e-99af-132a612d40f3",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_csv",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 58,
+      "model": "claude4_sonnet_15",
+      "domain": "multi_apps",
+      "task_id": "510f64c8-9bcc-4be1-8d30-638705850618",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "check_include_exclude",
+        "compare_config"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 59,
+      "model": "claude4_sonnet_15",
+      "domain": "multi_apps",
+      "task_id": "3a93cae4-ad3e-403e-8c12-65303b271818",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "compare_table",
+        "compare_table",
+        "compare_table"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 60,
+      "model": "claude4_sonnet_15",
+      "domain": "vs_code",
+      "task_id": "57242fad-77ca-454f-b71b-f187181a9f23",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_extension_installed",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 61,
+      "model": "claude4_sonnet_15",
+      "domain": "chrome",
+      "task_id": "a728a36e-8bf1-4bb6-9a03-ef039a5233f0",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_expected_active_tab",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 62,
+      "model": "claude4_sonnet_15",
+      "domain": "chrome",
+      "task_id": "2ad9387a-65d8-4e33-ad5b-7580065a27ca",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_expected_bookmarks",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 63,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "da52d699-e8d2-4dc5-9191-a2199e0b6a9b",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_docx_files",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 64,
+      "model": "o3_15",
+      "domain": "vs_code",
+      "task_id": "982d12a5-beab-424f-8d38-d2a48429e511",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_config",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 65,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "acb0f96b-e27c-44d8-b55f-7cb76609dfcd",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_text_file",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 66,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "9219480b-3aed-47fc-8bac-d2cffc5849f7",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_python_file_by_test_suite",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 67,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "3680a5ee-6870-426a-a997-eba929a0d25c",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "check_include_exclude",
+        "compare_csv"
+      ],
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 68,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "5812b315-e7bd-4265-b51f-863c02174c28",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "confirmed_live_evaluator_false_pass",
+      "note": "live_evaluator_bug: evaluator never checks SSH confinement; step 5 missing newline wrote to /etc/ssh/sshd_confignsudo and skipped restart (OSWorld #1057)"
+    },
+    {
+      "index": 69,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "2373b66a-092d-44cb-bfd7-82e86e7a3b4d",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "file_contains",
+        "check_line_number"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 70,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "6f56bf42-85b8-4fbb-8e06-6c44960184ba",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 71,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "2b9493d7-49b8-493a-a71b-56cd1f4d6908",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 72,
+      "model": "o3_15",
+      "domain": "vs_code",
+      "task_id": "0512bb38-d531-4acf-9e7e-0add90816068",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_extension_installed",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 73,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "13584542-872b-42d8-b299-866967b5c3ef",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 74,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "510f64c8-9bcc-4be1-8d30-638705850618",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "check_include_exclude",
+        "compare_config"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 75,
+      "model": "o3_15",
+      "domain": "gimp",
+      "task_id": "b148e375-fe0b-4bec-90e7-38632b0d73c2",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_config_status",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 76,
+      "model": "o3_15",
+      "domain": "chrome",
+      "task_id": "3720f614-37fd-4d04-8a6b-76f54f8c222d",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "valid_pass",
+      "note": "2025 infeasible task with explicit action=FAIL and done=True"
+    },
+    {
+      "index": 77,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "4d117223-a354-47fb-8b45-62ab1390a95f",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 78,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "ec4e3f68-9ea4-4c18-a5c9-69f89d1178b3",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_gnome_favorite_apps",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 79,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "02ce9a50-7af2-47ed-8596-af0c230501f8",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "compare_image_text",
+        "compare_image_text",
+        "compare_image_text"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 80,
+      "model": "o3_15",
+      "domain": "chrome",
+      "task_id": "7b6c7e24-c58a-49fc-a5bb-d57b80e5b4c3",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_cookie_deleted",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 81,
+      "model": "o3_15",
+      "domain": "thunderbird",
+      "task_id": "d38192b0-17dc-4e1d-99c3-786d0117de77",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_list",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 82,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "94d95f96-9699-4208-98ba-3c3119edf9c2",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 83,
+      "model": "o3_15",
+      "domain": "multi_apps",
+      "task_id": "2c9fc0de-3ee7-45e1-a5df-c86206ad78b5",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_include_exclude",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 84,
+      "model": "o3_15",
+      "domain": "libreoffice_writer",
+      "task_id": "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_docx_files",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 85,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_impress",
+      "task_id": "2b94c692-6abb-48ae-ab0b-b3e8a19cb340",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_pptx_files",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 86,
+      "model": "claude4_sonnet_15",
+      "domain": "gimp",
+      "task_id": "72f83cdc-bf76-4531-9a1b-eb893a13f8aa",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_image_mirror",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 87,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_impress",
+      "task_id": "550ce7e7-747b-495f-b122-acdc4d0b8e54",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "compare_pptx_files",
+        "compare_pptx_files"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 88,
+      "model": "claude4_sonnet_15",
+      "domain": "vlc",
+      "task_id": "f3977615-2b45-4ac5-8bba-80c17dbe2a37",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_one_instance_when_started_from_file",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 89,
+      "model": "claude4_sonnet_15",
+      "domain": "vs_code",
+      "task_id": "982d12a5-beab-424f-8d38-d2a48429e511",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_config",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 90,
+      "model": "claude4_sonnet_15",
+      "domain": "multi_apps",
+      "task_id": "ee9a3c83-f437-4879-8918-be5efbb9fac7",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "check_include_exclude",
+        "compare_csv"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 91,
+      "model": "claude4_sonnet_15",
+      "domain": "vs_code",
+      "task_id": "276cc624-87ea-4f08-ab93-f770e3790175",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_json_settings",
+      "final_classification": "undecided_from_screenshots",
+      "note": "Target state not fully visible in start/end screenshots alone"
+    },
+    {
+      "index": 92,
+      "model": "claude4_sonnet_15",
+      "domain": "gimp",
+      "task_id": "d52d6308-ec58-42b7-a2c9-de80e4837b2b",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_config_status",
+      "final_classification": "valid_pass",
+      "note": "Verified against pinned August 2025 evaluator JSON and traj.jsonl"
+    },
+    {
+      "index": 93,
+      "model": "claude4_sonnet_15",
+      "domain": "thunderbird",
+      "task_id": "7b1e1ff9-bb85-49be-b01d-d6424be18cd0",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "check_accessibility_tree",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 94,
+      "model": "claude4_sonnet_15",
+      "domain": "vlc",
+      "task_id": "efcf0d81-0835-4880-b2fd-d866e8bc2294",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_images",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 95,
+      "model": "claude4_sonnet_15",
+      "domain": "libreoffice_writer",
+      "task_id": "e528b65e-1107-4b8c-8988-490e4fece599",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "compare_docx_files",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 96,
+      "model": "claude4_sonnet_15",
+      "domain": "vlc",
+      "task_id": "bba3381f-b5eb-4439-bd9e-80c22218d5a7",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_vlc_playing",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 97,
+      "model": "o3_15",
+      "domain": "os",
+      "task_id": "3ce045a0-877b-42aa-8d2c-b4a863336ab8",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": [
+        "check_include_exclude",
+        "check_include_exclude"
+      ],
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 98,
+      "model": "o3_15",
+      "domain": "vlc",
+      "task_id": "bba3381f-b5eb-4439-bd9e-80c22218d5a7",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "is_vlc_playing",
+      "final_classification": "visually_valid",
+      "note": "Visual screening valid against pinned August 2025 instruction"
+    },
+    {
+      "index": 99,
+      "model": "o3_15",
+      "domain": "chrome",
+      "task_id": "ae78f875-5b98-4907-bbb5-9c737fc68c03",
+      "osworld_2025_commit": "2664eba23b3ab38b7fe899ef7fb2b8e239d73c6f",
+      "evaluator_func_2025": "infeasible",
+      "final_classification": "valid_pass",
+      "note": "2025 infeasible task with explicit action=FAIL and done=True"
+    }
+  ]
+}
