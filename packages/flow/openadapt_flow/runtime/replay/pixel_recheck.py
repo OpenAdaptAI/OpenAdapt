@@ -630,42 +630,61 @@ class PointerChecks(_Base):
         half of it up and down, contains the point, and adds the other pieces
         of the same label (:func:`_same_label`): "Do not" wrapped above "Save"
         is part of it. A neighbouring control's label or the next table row is
-        left out. A label that runs up to where the strip was cut is read again
-        in a taller one, and is no text at all if that cuts it too.
+        left out. A label that runs up to where the strip was cut (vertically
+        or horizontally) is read again in a taller or wider strip, and is no
+        text at all if completeness still cannot be established.
         """
         frame = imgops.decode_bgr(png) if png else None
         if frame is None:
             return ""
-        for reach in _LABEL_REACHES_Y:
-            text = self._label_in_strip(frame, point, reach)
-            if text is not None:
+        frame_width = int(frame.shape[1])
+        reach_x = _LABEL_REACH_X
+        reach_y_idx = 0
+        for _ in range(len(_LABEL_REACHES_Y) + 4):
+            reach_y = _LABEL_REACHES_Y[reach_y_idx]
+            text, cut_x, cut_y = self._label_in_strip(frame, point, reach_x, reach_y)
+            if not cut_x and not cut_y:
                 return text
+            expanded = False
+            if cut_y and reach_y_idx + 1 < len(_LABEL_REACHES_Y):
+                reach_y_idx += 1
+                expanded = True
+            if cut_x and reach_x < frame_width:
+                reach_x = min(frame_width, reach_x * 3)
+                expanded = True
+            if not expanded:
+                return ""
         return ""
 
     def _label_in_strip(
-        self, frame: np.ndarray, point: tuple[int, int], reach_y: int
-    ) -> Optional[str]:
-        """The label at ``point``; None if it may go on above or below the strip."""
+        self, frame: np.ndarray, point: tuple[int, int], reach_x: int, reach_y: int
+    ) -> tuple[str, bool, bool]:
+        """``(label, cut_x, cut_y)`` at ``point`` inside a ``(2*reach_x, 2*reach_y)`` strip."""
         px, py = point
+        frame_width = int(frame.shape[1])
         frame_height = int(frame.shape[0])
         strip = clamp_region(
-            (px - _LABEL_REACH_X, py - reach_y, 2 * _LABEL_REACH_X, 2 * reach_y),
-            int(frame.shape[1]),
+            (px - reach_x, py - reach_y, 2 * reach_x, 2 * reach_y),
+            frame_width,
             frame_height,
         )
         if strip is None:
-            return ""
+            return "", False, False
         left, top, width, height = strip
         pixels = frame[top : top + height, left : left + width]
         # The OCR engine enlarges its input until the short side reaches a fixed
-        # length, so a wide strip costs two to three times what a square does.
-        side = 2 * _LABEL_REACH_X
-        square = np.empty((side, side, 3), dtype=np.uint8)
-        square[:] = np.median(pixels.reshape(-1, 3), axis=0).astype(np.uint8)
-        square[:height, :width] = pixels
-        encoded = imgops.encode_png(square)
+        # length, so a thin strip costs two to three times what a >=320px-tall
+        # canvas does. Pad short dimensions up to 2*_LABEL_REACH_X without
+        # blowing up height on wide horizontal-retry strips.
+        min_side = 2 * _LABEL_REACH_X
+        pad_w = max(width, min_side)
+        pad_h = max(height, min_side)
+        canvas = np.empty((pad_h, pad_w, 3), dtype=np.uint8)
+        canvas[:] = np.median(pixels.reshape(-1, 3), axis=0).astype(np.uint8)
+        canvas[:height, :width] = pixels
+        encoded = imgops.encode_png(canvas)
         if encoded is None:
-            return ""
+            return "", False, False
         px, py = px - left, py - top
         candidates: list[tuple[Region, str]] = []
         others: list[tuple[Region, str]] = []
@@ -679,7 +698,7 @@ class PointerChecks(_Base):
             )
             (candidates if at_point else others).append((box, str(found.text)))
         if not candidates:
-            return ""
+            return "", False, False
 
         def _dist_to_point(item: tuple[Region, str]) -> tuple[int, float]:
             bx, by, bw, bh = item[0]
@@ -697,10 +716,81 @@ class PointerChecks(_Base):
             joined = [o for o in others if _same_label(piece[0], o[0], pixels)]
             label.extend(joined)
             others = [o for o in others if o not in joined]
-        for (_, y, _, h), _text in label:
-            above, below = top > 0, top + height < frame_height
+        above, below = top > 0, top + height < frame_height
+        has_left, has_right = left > 0, left + width < frame_width
+        cut_x = False
+        cut_y = False
+        for (x, y, w, h), _text in label:
             if (above and y < 2 * h) or (below and y + 3 * h > height):
-                return None
+                cut_y = True
+            if (has_left and x < 2 * h) or (has_right and x + w + 2 * h > width):
+                cut_x = True
+            # Also detect a clipped word or wide control continuing past the
+            # left/right strip border: only widen when the label's OWN surface
+            # reaches the cut edge (never because of an unrelated control across
+            # page background) AND either the control itself is cut off or
+            # foreground ink is sliced at the cut edge.
+            if not cut_x and (has_left or has_right) and pixels.ndim == 3:
+                ry_a, ry_b = max(0, y), min(height, y + h)
+                rx_a, rx_b = max(0, x), min(width, x + w)
+                if ry_b - ry_a >= 2 and rx_b - rx_a >= 2:
+                    row_band = pixels[ry_a:ry_b, :]
+                    row_grad = _local_gradient(row_band)
+                    row_flat = row_grad < _RULE_STEP
+                    b_flat = row_flat[:, rx_a:rx_b]
+                    if b_flat.any():
+                        b_main = largest_surface_component(
+                            row_band[:, rx_a:rx_b],
+                            b_flat,
+                            max_step=_RULE_STEP,
+                            prefer_perimeter=True,
+                        )
+                        r_seed = np.zeros(row_band.shape[:2], dtype=bool)
+                        r_seed[:, rx_a:rx_b] = b_main
+                        r_reached = surface_reachable(
+                            row_band, r_seed, max_step=_RULE_STEP
+                        )
+                        left_ink = (
+                            float(
+                                row_band[:, : min(2, width)]
+                                .astype(np.float32)
+                                .std(axis=0)
+                                .max()
+                            )
+                            >= _RULE_STEP
+                        )
+                        right_ink = (
+                            float(
+                                row_band[:, max(0, width - 2) : width]
+                                .astype(np.float32)
+                                .std(axis=0)
+                                .max()
+                            )
+                            >= _RULE_STEP
+                        )
+                        if (has_left and bool(r_reached[:, 0].any()) and left_ink) or (
+                            has_right and bool(r_reached[:, -1].any()) and right_ink
+                        ):
+                            cut_x = True
+                        elif (has_left and bool(r_reached[:, 0].any())) or (
+                            has_right and bool(r_reached[:, -1].any())
+                        ):
+                            # Colored control extending past the strip edge (differs
+                            # from the strip's top/bottom outer page background).
+                            ctrl_bg = np.median(
+                                row_band[:, rx_a:rx_b][b_main].astype(np.float32),
+                                axis=0,
+                            )
+                            outer_bg = np.median(
+                                np.vstack([pixels[0, :], pixels[height - 1, :]]).astype(
+                                    np.float32
+                                ),
+                                axis=0,
+                            )
+                            if float(np.abs(ctrl_bg - outer_bg).max()) >= _RULE_STEP:
+                                cut_x = True
+        if cut_x or cut_y:
+            return "", cut_x, cut_y
         rows = [(y + h / 2, h, x, text) for (x, y, _, h), text in label]
         lines: list[list[tuple[float, int, int, str]]] = []
         for row in sorted(rows):
@@ -709,9 +799,13 @@ class PointerChecks(_Base):
                 lines[-1].append(row)
             else:
                 lines.append([row])
-        return "\n".join(
-            " ".join(text for _, text in sorted((r[2], r[3]) for r in line))
-            for line in lines
+        return (
+            "\n".join(
+                " ".join(text for _, text in sorted((r[2], r[3]) for r in line))
+                for line in lines
+            ),
+            False,
+            False,
         )
 
     def _pin_identity(

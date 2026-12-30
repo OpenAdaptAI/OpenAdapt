@@ -906,3 +906,65 @@ def test_18px_capital_i_buttons_click_cleanly(tmp_path, label, pt):
         tmp_path, pt, checked=p, label=label, crop=_crop(p, (140, 203, 111, 18))
     )
     assert err is None and b.events == [("click", *pt)]
+
+
+@pytest.mark.parametrize(
+    ("full_label", "expected_partial", "click_pt"),
+    [
+        # Suffix truncation: clicking left prefix must still read "to everyone" / "to all"
+        ("Send notification to everyone", "Send notification", (365, 200)),
+        ("Send notification to everyone", "Send notification", (375, 200)),
+        ("Send message to all", "Send message", (375, 200)),
+        # Prefix truncation: clicking right suffix must still read "Do not" / "Never"
+        ("Do not send notification now", "notification now", (630, 200)),
+        ("Never send message to all", "message to all", (615, 200)),
+    ],
+)
+def test_horizontally_wide_label_truncation_refuses_prefix_and_suffix_clicks(
+    tmp_path, full_label, expected_partial, click_pt
+):
+    """Wide labels at 150% zoom must widen OCR horizontally instead of matching a truncated slice."""
+    im = Image.new("RGB", (1200, 400), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((260, 175, 760, 225), fill=(37, 99, 235))
+    d.text(
+        (510, 200),
+        full_label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(24),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, res, b = _act(
+        tmp_path,
+        click_pt,
+        checked=p,
+        label=expected_partial,
+        crop=_crop(p, (260, 175, 500, 50)),
+    )
+    assert b.events == []
+    _refused(err, res, "label_mismatch")
+
+
+def test_horizontally_wide_label_full_match_still_clicks(tmp_path):
+    """Positive control: clicking off-centre on a wide 150% button corroborates the full label."""
+    full_label = "Send notification to everyone"
+    im = Image.new("RGB", (1200, 400), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((260, 175, 760, 225), fill=(37, 99, 235))
+    d.text(
+        (510, 200),
+        full_label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(24),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, _res, b = _act(
+        tmp_path,
+        (365, 200),
+        checked=p,
+        label=full_label,
+        crop=_crop(p, (260, 175, 500, 50)),
+    )
+    assert err is None and b.events == [("click", 365, 200)]
