@@ -61,6 +61,7 @@ from openadapt.capability_actuators import (
     _utc_now_iso,
     compute_intent_sha256,
 )
+from openadapt.collection_disposition import DispositionSession
 from openadapt.device_grant import (
     DeviceGrantVerificationError,
     SignedDeviceGrant,
@@ -74,6 +75,7 @@ from openadapt.dispatch_journal import (
     JournalPhase,
     generate_boot_id,
 )
+from openadapt.staged_cart import StagedCartPlan, verify_staged_cart_readback
 from openadapt.workstation_guard import WorkstationGuard
 from openadapt.workstation_profile import (
     WorkstationMode,
@@ -887,6 +889,12 @@ class FlowGovernanceShell:
         | None = None,
         flow_backend: Any = None,
         independent_readback: Callable[[FlowExecutionOutcome], bool] | None = None,
+        staged_cart_plan: StagedCartPlan | None = None,
+        staged_cart_readback_provider: Callable[
+            [FlowExecutionOutcome], tuple[Sequence[str | Mapping[str, Any]], str]
+        ]
+        | None = None,
+        disposition_session: DispositionSession | None = None,
         per_save_approver: Callable[[str, str, str], bool] | None = None,
         panic_stop_event: threading.Event | None = None,
         dialog_halt_probe: Callable[[], str | None] | None = None,
@@ -945,6 +953,24 @@ class FlowGovernanceShell:
             )
         except WorkflowAdmissionError as exc:
             return _fail_before_hold(exc.reason_code, exc.detail)
+
+        # 1b. Enforce optional disposition_session finalization gate and
+        # runner-owned staged_cart_readback_provider requirement BEFORE any hold.
+        if disposition_session is not None:
+            can_fin, blocking_reasons = disposition_session.can_finalize()
+            if not can_fin:
+                return _fail_before_hold(
+                    "disposition_incomplete",
+                    "; ".join(blocking_reasons) or "disposition session not finalized",
+                    admission,
+                )
+
+        if staged_cart_plan is not None and not callable(staged_cart_readback_provider):
+            return _fail_before_hold(
+                "staged_cart_readback_provider_missing",
+                "staged_cart_plan requires a runner-owned staged_cart_readback_provider",
+                admission,
+            )
 
         # 2. Verify WorkstationProfile mode & WorkstationGuard pre-action invariants.
         if not isinstance(workstation_profile, WorkstationProfile):
@@ -1183,9 +1209,22 @@ class FlowGovernanceShell:
         readback_ok = False
         readback_error = ""
         if outcome.completed and not outcome.halted:
-            if independent_readback is not None:
+            if staged_cart_plan is not None:
                 try:
-                    readback_ok = bool(independent_readback(outcome))
+                    assert staged_cart_readback_provider is not None
+                    observed_items, observed_status = staged_cart_readback_provider(
+                        outcome
+                    )
+                    cart_check = verify_staged_cart_readback(
+                        staged_cart_plan, observed_items, observed_status
+                    )
+                    if cart_check.verified:
+                        readback_ok = True
+                    else:
+                        readback_ok = False
+                        readback_error = (
+                            f"staged_cart_{cart_check.status}:{cart_check.reason_code}"
+                        )
                 except (
                     OSError,
                     RuntimeError,
@@ -1193,8 +1232,25 @@ class FlowGovernanceShell:
                     TypeError,
                     ValueError,
                 ) as exc:
+                    readback_ok = False
+                    readback_error = f"staged_cart_readback_error:{type(exc).__name__}"
+
+            if independent_readback is not None and not readback_error:
+                try:
+                    ind_ok = bool(independent_readback(outcome))
+                    readback_ok = (
+                        ind_ok if staged_cart_plan is None else (readback_ok and ind_ok)
+                    )
+                except (
+                    OSError,
+                    RuntimeError,
+                    TimeoutError,
+                    TypeError,
+                    ValueError,
+                ) as exc:
+                    readback_ok = False
                     readback_error = f"readback_error:{type(exc).__name__}"
-            else:
+            elif staged_cart_plan is None:
                 readback_ok = bool(outcome.verified_readback)
 
         if outcome.completed and not outcome.halted and readback_ok:

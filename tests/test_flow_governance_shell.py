@@ -840,3 +840,273 @@ def test_admitted_flow_actions_constant_matches_architecture() -> None:
             "switch_surface",
         }
     )
+
+
+def test_governance_shell_staged_cart_requires_runner_readback_and_verifies_n_of_n(
+    tmp_path: Path,
+) -> None:
+    from openadapt.staged_cart import (
+        ItemRiskTier,
+        StagedCartRequest,
+        TemplateDefinition,
+        TemplateItem,
+        stage_cart,
+    )
+
+    template = TemplateDefinition(
+        template_id="tpl-po-1",
+        name="Standard PO Bundle",
+        version="1.0.0",
+        last_reviewed_iso="2026-06-01T00:00:00Z",
+        items=[
+            TemplateItem(
+                item_id="item-a",
+                label="Widget A",
+                category="hardware",
+                risk_tier=ItemRiskTier.STANDARD,
+            ),
+            TemplateItem(
+                item_id="item-b",
+                label="Widget B",
+                category="hardware",
+                risk_tier=ItemRiskTier.STANDARD,
+            ),
+        ],
+    )
+    plan = stage_cart(
+        template,
+        StagedCartRequest(
+            tenant_id="tenant-erp",
+            entity_id="PO-CART-1",
+            secondary_entity_id="batch-1",
+            selected_item_ids=["item-a", "item-b"],
+            window_key="2026-07-01",
+        ),
+        now=_FIXED_NOW,
+    )
+
+    wf = Workflow(
+        name="stage_po_cart",
+        steps=[
+            Step(
+                id="click_stage",
+                action=ActionKind.CLICK,
+                target="stage_btn",
+                intent="Click stage cart button",
+            )
+        ],
+    )
+    intent = {"template_id": "tpl-po-1"}
+    intent_sha = compute_intent_sha256(intent)
+    wf_digest = compute_workflow_digest(wf)
+    grant_priv, grant_pub = generate_ed25519_keypair()
+    appr_priv, appr_pub = generate_ed25519_keypair()
+    profile = _make_profile()
+    guard = _make_guard()
+
+    def _run_with_provider(op_id: str, provider: Any):
+        grant = sign_device_grant(
+            grant_priv,
+            grant_id=f"g-{op_id}",
+            device_id="workstation-01",
+            tenant_id="tenant-erp",
+            session_id="sess-1",
+            operation_id=op_id,
+            intent_sha256=intent_sha,
+            key_id="g1",
+            now=_FIXED_NOW,
+        )
+        appr = sign_governance_approval(
+            appr_priv,
+            approval_id=f"a-{op_id}",
+            principal_id="op-alice",
+            tenant_id="tenant-erp",
+            operation_id=op_id,
+            intent_sha256=intent_sha,
+            workflow_digest=wf_digest,
+            key_id="a1",
+            now=_FIXED_NOW,
+        )
+        journal = DispatchJournal(tmp_path / f"{op_id}.sqlite3")
+        try:
+            shell = FlowGovernanceShell(
+                dispatch_journal=journal, clock=lambda: _FIXED_NOW
+            )
+            return shell.execute_governed_workflow(
+                workflow=wf,
+                tenant_id="tenant-erp",
+                entity_id="PO-CART-1",
+                operation_id=op_id,
+                intent=intent,
+                pre_state_sha256=_sha("pre"),
+                expected_post_state_sha256=_sha("post"),
+                workstation_profile=profile,
+                workstation_guard=guard,
+                device_grant=grant,
+                trusted_device_grant_keys={"g1": grant_pub},
+                signed_approval=appr,
+                trusted_approval_keys={"a1": appr_pub},
+                staged_cart_plan=plan,
+                staged_cart_readback_provider=provider,
+                flow_runner=lambda _w, _g, _p: FlowExecutionOutcome(
+                    completed=True, delivery_attempted=True, verified_readback=True
+                ),
+            )
+        finally:
+            journal.close()
+
+    # 1. Missing runner-owned provider blocks BEFORE hold
+    res_missing = _run_with_provider("op-cart-missing", None)
+    assert res_missing.status == "blocked_policy"
+    assert res_missing.journal_record is None
+    assert "staged_cart_readback_provider_missing" in res_missing.detail
+
+    # 2. Matching N-of-N inactive readback confirms
+    res_ok = _run_with_provider(
+        "op-cart-ok", lambda _outcome: (["item-a", "item-b"], "staged")
+    )
+    assert res_ok.status == "confirmed"
+    assert res_ok.journal_record is not None
+    assert res_ok.journal_record.phase == JournalPhase.SETTLED_CONFIRMED
+
+    # 3. Unexpected active/released cart status locks entity hold (needs_reconciliation)
+    res_active = _run_with_provider(
+        "op-cart-active", lambda _outcome: (["item-a", "item-b"], "released")
+    )
+    assert res_active.status == "needs_reconciliation"
+    assert res_active.journal_record is not None
+    assert res_active.journal_record.phase == JournalPhase.UNCERTAIN_HELD
+    assert "staged_cart_incident_escalation" in res_active.detail
+
+
+def test_governance_shell_disposition_session_blocks_until_finalized(
+    tmp_path: Path,
+) -> None:
+    from openadapt.collection_disposition import (
+        DispositionAction,
+        DispositionSession,
+        SourceRow,
+        SourceSnapshot,
+        reconcile_collections,
+    )
+
+    snap_a = SourceSnapshot(
+        source_id="erp",
+        source_label="ERP",
+        captured_at_iso="2026-07-01T12:00:00Z",
+        is_complete=True,
+        items=[
+            SourceRow(
+                row_id="erp-1",
+                source_id="erp",
+                canonical_key="SKU-1",
+                display_label="Bolt",
+                quantity_or_strength="10",
+            )
+        ],
+    )
+    snap_b = SourceSnapshot(
+        source_id="vendor",
+        source_label="Vendor",
+        captured_at_iso="2026-07-01T12:00:00Z",
+        is_complete=True,
+        items=[
+            SourceRow(
+                row_id="ven-1",
+                source_id="vendor",
+                canonical_key="SKU-1",
+                display_label="Bolt",
+                quantity_or_strength="12",
+            )
+        ],
+    )
+    diff = reconcile_collections("entity-disp-1", [snap_a, snap_b])
+    session = DispositionSession(diff)
+
+    wf = Workflow(
+        name="apply_reconciled_list",
+        steps=[
+            Step(
+                id="click_apply",
+                action=ActionKind.CLICK,
+                target="apply_btn",
+                intent="Apply reconciled disposition",
+            )
+        ],
+    )
+    intent = {"entity": "entity-disp-1"}
+    intent_sha = compute_intent_sha256(intent)
+    wf_digest = compute_workflow_digest(wf)
+    grant_priv, grant_pub = generate_ed25519_keypair()
+    appr_priv, appr_pub = generate_ed25519_keypair()
+    profile = _make_profile()
+    guard = _make_guard()
+
+    def _run(op_id: str):
+        grant = sign_device_grant(
+            grant_priv,
+            grant_id=f"g-{op_id}",
+            device_id="workstation-01",
+            tenant_id="tenant-erp",
+            session_id="sess-1",
+            operation_id=op_id,
+            intent_sha256=intent_sha,
+            key_id="g1",
+            now=_FIXED_NOW,
+        )
+        appr = sign_governance_approval(
+            appr_priv,
+            approval_id=f"a-{op_id}",
+            principal_id="op-alice",
+            tenant_id="tenant-erp",
+            operation_id=op_id,
+            intent_sha256=intent_sha,
+            workflow_digest=wf_digest,
+            key_id="a1",
+            now=_FIXED_NOW,
+        )
+        journal = DispatchJournal(tmp_path / f"{op_id}.sqlite3")
+        try:
+            shell = FlowGovernanceShell(
+                dispatch_journal=journal, clock=lambda: _FIXED_NOW
+            )
+            return shell.execute_governed_workflow(
+                workflow=wf,
+                tenant_id="tenant-erp",
+                entity_id="entity-disp-1",
+                operation_id=op_id,
+                intent=intent,
+                pre_state_sha256=_sha("pre"),
+                expected_post_state_sha256=_sha("post"),
+                workstation_profile=profile,
+                workstation_guard=guard,
+                device_grant=grant,
+                trusted_device_grant_keys={"g1": grant_pub},
+                signed_approval=appr,
+                trusted_approval_keys={"a1": appr_pub},
+                disposition_session=session,
+                flow_runner=lambda _w, _g, _p: FlowExecutionOutcome(
+                    completed=True, delivery_attempted=True, verified_readback=True
+                ),
+            )
+        finally:
+            journal.close()
+
+    # Unadjudicated session blocks BEFORE hold
+    res_blocked = _run("op-disp-blocked")
+    assert res_blocked.status == "blocked_policy"
+    assert res_blocked.journal_record is None
+    assert "disposition_incomplete" in res_blocked.detail
+
+    # Record explicit human disposition -> now allowed and confirmed
+    session.record_disposition(
+        canonical_key="SKU-1",
+        action=DispositionAction.KEEP,
+        actor_id="op-alice",
+        decided_at_iso="2026-07-01T12:01:00Z",
+        rationale="Confirmed 10 units matches warehouse count.",
+    )
+    res_ok = _run("op-disp-ok")
+    assert res_ok.status == "confirmed"
+    assert res_ok.journal_record is not None
+    assert res_ok.journal_record.phase == JournalPhase.SETTLED_CONFIRMED

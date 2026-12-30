@@ -1,6 +1,20 @@
 # CHANGELOG
 
 
+## v0.44.0 (2026-12-30)
+
+- Maintenance release.
+
+
+
+## v0.43.2 (2026-12-30)
+
+### Features
+
+- complete unified convergence (policy modules, extract adapter, governed dispatcher, operator CLI)
+
+
+
 ## v0.43.1 (2026-12-29)
 
 ### Bug Fixes
