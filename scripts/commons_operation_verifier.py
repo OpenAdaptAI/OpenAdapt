@@ -467,7 +467,10 @@ def _verify_export_file(
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="Verify reopen evidence against a declarative operation contract.")
+    ap = argparse.ArgumentParser(
+        description="Verify reopen evidence against a declarative operation contract.",
+        allow_abbrev=False,
+    )
     ap.add_argument("--contract", required=True, help="Path to commons.operation_contract/1.0 JSON file")
     ap.add_argument("--evidence", required=True, help="Path to reopen evidence JSON file")
     ap.add_argument("--require-live-app", action="store_true", help="Refuse verified unless backend is live_fresh_session")
