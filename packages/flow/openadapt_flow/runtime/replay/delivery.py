@@ -952,13 +952,17 @@ class ConsequentialDelivery(_Base):
                 preflight_scale = self._effective_postcondition_scale(
                     page_scale=_uniform_page_scale(step, preflight_res)  # type: ignore[arg-type]
                 )
-                live_box = fresh_region
-                if live_box is None and preflight_res is not None:
-                    live_box = self._resolved_target_box(
+                live_box = (
+                    self._resolved_target_box(
                         step,
                         preflight_res,  # type: ignore[arg-type]
                         page_scale=preflight_scale,
                     )
+                    if preflight_res is not None
+                    else None
+                )
+                if live_box is None:
+                    live_box = fresh_region
                 for pc in step.expect:
                     if pc.region is None:
                         continue

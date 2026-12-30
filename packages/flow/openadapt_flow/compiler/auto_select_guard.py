@@ -91,8 +91,8 @@ def _text_mentions_any(text: str, needles: Iterable[str]) -> bool:
                 return True
         else:
             pat = re.compile(
-                rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])",
-                re.IGNORECASE,
+                rf"(?<!\w){re.escape(n)}(?!\w)",
+                re.IGNORECASE | re.UNICODE,
             )
             if pat.search(text) is not None:
                 return True
