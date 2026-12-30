@@ -250,7 +250,22 @@ export function sealPageMeta(page) {
     }
 }
 
-export default function SealPage({ seal: page, host = {} }) {
+// Which receipt this is, by value: a host that passes equal props on each
+// render keeps its page, and any change to the run, its signed fields, its
+// files or the keys it is checked against is another receipt.
+const receiptKey = (p) =>
+    JSON.stringify([p.id, p.sealId, p.irisSeed, p.startedAt, p.seal, p.receiptRecord, p.files, p.authorization, p.keys])
+
+/**
+ * One run's receipt page. Everything it loads and checks belongs to one
+ * receipt, so another receipt is another mount: no file, verdict, job or
+ * replay carries over, and the new receipt is checked from its own files.
+ */
+export default function SealPage(props) {
+    return <OneReceipt key={receiptKey(props.seal)} {...props} />
+}
+
+function OneReceipt({ seal: page, host = {} }) {
     const {
         loadFiles = null,
         Link = 'a',
@@ -542,7 +557,11 @@ export default function SealPage({ seal: page, host = {} }) {
     useEffect(() => {
         if (reduced) setPhase('rest')
         const t = setTimeout(() => verify(null), reduced ? 0 : BUILD_MS + 450)
-        return () => clearTimeout(t)
+        return () => {
+            clearTimeout(t)
+            // A check still running commits nothing after this.
+            runId.current += 1
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [reduced])
 
