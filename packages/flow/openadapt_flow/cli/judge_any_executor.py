@@ -191,12 +191,3 @@ def register_reconcile(
 ) -> None:
     """Register ``reconcile``."""
     __import__("openadapt_flow.cli_reconcile", fromlist=["register"]).register(sub)
-
-
-def register_expected_reconcile(
-    sub: argparse._SubParsersAction[argparse.ArgumentParser], main: ModuleType
-) -> None:
-    """Register ``expected-reconcile``."""
-    from openadapt_flow.cli_expected_reconcile import register
-
-    register(sub)

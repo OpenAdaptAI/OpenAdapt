@@ -5,7 +5,7 @@ what arrived, not from a worker's log, so work that never started shows up
 too. It only reads.
 
 ```bash
-openadapt-flow expected-reconcile \
+openadapt-flow reconcile \
   --spec intake.yaml --arrivals arrivals.jsonl --destination export.json \
   --worker-log agent-log.jsonl \
   --out-json report.json --out-html report.html

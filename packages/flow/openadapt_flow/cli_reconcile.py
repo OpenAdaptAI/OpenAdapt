@@ -26,7 +26,11 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Check that the EHR, clearinghouse and payer agree on a prior "
         "authorization or claim, and report each break",
     )
-    p.add_argument("--spec", required=True, help="an openadapt.reconcile/v1 YAML")
+    p.add_argument(
+        "--spec",
+        required=True,
+        help="an openadapt.reconcile/v1 or openadapt.expected-work/v1 YAML/JSON",
+    )
     p.add_argument(
         "--param",
         action="append",
@@ -35,12 +39,67 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="the unit's identity (repeatable)",
     )
     p.add_argument("--worklist", help="JSON Lines: one unit's parameters per line")
+    p.add_argument(
+        "--arrivals",
+        help="expected-work mode: everything that arrived (JSON or JSON Lines)",
+    )
+    p.add_argument(
+        "--destination",
+        help="expected-work mode: read-only export of the destination's records "
+        "(JSON or JSON Lines)",
+    )
+    p.add_argument(
+        "--worker-log",
+        help="expected-work mode: what workers said they did (JSON or JSON Lines). "
+        "Compared afterwards; it never changes an item's result",
+    )
     p.add_argument("--now", help="judge due times at this ISO 8601 time")
+    p.add_argument(
+        "--sample-size",
+        type=int,
+        default=22,
+        help="expected-work mode: confirmed items to pick for a person to check "
+        "(default: 22)",
+    )
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="expected-work mode: seed for picking spot-check items (default: 0)",
+    )
     p.add_argument("--out", help="write the JSON reply here too")
+    p.add_argument(
+        "--out-json", help="expected-work mode: write the report as JSON here"
+    )
+    p.add_argument(
+        "--out-html", help="expected-work mode: write the report as one HTML file here"
+    )
     p.set_defaults(func=cmd_reconcile)
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
+    expected_flags = any(
+        getattr(args, name, None)
+        for name in ("arrivals", "destination", "worker_log", "out_json", "out_html")
+    )
+    if expected_flags:
+        from openadapt_flow.cli_expected_reconcile import cmd_expected_reconcile
+
+        if args.param or args.worklist or args.out:
+            print(
+                "expected-reconcile: cannot mix --arrivals/--destination flags "
+                "with --param/--worklist/--out",
+                file=sys.stderr,
+            )
+            return 3
+        if not args.arrivals or not args.destination:
+            print(
+                "expected-reconcile: expected-work mode requires both "
+                "--arrivals and --destination",
+                file=sys.stderr,
+            )
+            return 3
+        return cmd_expected_reconcile(args)
     from openadapt_flow.reconcile import ReconcileSpec, reconcile
     from openadapt_flow.verifier import Outcome, VerifierError
 

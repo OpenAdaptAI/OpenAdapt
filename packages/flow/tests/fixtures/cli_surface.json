@@ -1,7 +1,7 @@
 {
  "columns": 100,
  "help": {
-  "openadapt-flow": "usage: openadapt-flow [-h] [--version] {command} ...\n\nRecord a task and compile it into a program that runs on this computer. With a record check\nconfigured, a governed run confirms each save by reading the record back, and a run that can't\nconfirm a save stops and asks a person. When the screen changes, it finds the same field again or\nstops, and a lasting fix needs a person's approval.\n\noptions:\n  -h, --help  show this help message and exit\n  --version   Show the version and exit\n\ncommands:\n  {command}\n    demo      Try the demonstration and tutorial\n    verify    Check effects, receipts, and evidence\n    record    Record a task and its narration\n    teach     Teach a correction to a stopped workflow\n    compile   Compile and prepare workflow bundles\n    run       Run, resume, and route workflows\n    approve   Review and approve paused work\n    undo      Declare and run approved undo steps\n    qualify   Qualify a workflow for its intended use\n    repair    Review, test, and promote repairs\n    inspect   Inspect workflows, runs, and reports\n    workflow  Manage reusable workflow libraries\n    services  Run local services and connectors\n    setup     Configure connections, privacy, and access\n    research  Run benchmarks and research tools\n\nNew here? Run 'openadapt-flow demo' to see a checked run and a stopped run side by side on one\npage.\n\nLegacy commands (original spellings):\n  admit\n  api\n  approve\n  approve-sanitized\n  approver-grant\n  at-rest\n  attach-seal\n  bench\n  benchmark\n  bind-record-checks\n  browser-accessibility\n  business-decisions\n  certify\n  check\n  cleanup\n  compile\n  compile-agent\n  compose\n  confirm-surfaces\n  connect\n  connector\n  console\n  countersign\n  deferred\n  demo\n  demo-record\n  disambiguate\n  emit-mcp\n  emit-skill\n  encrypt\n  exceptions\n  expected-reconcile\n  explain\n  fleet\n  flight\n  for-each\n  gate\n  guard\n  handoff\n  hooks\n  induce\n  intake\n  item-approval\n  jit\n  known-ids\n  learn\n  ledger\n  lint\n  local-seal\n  login\n  materialize-approved\n  narration\n  no-outbound\n  onboard\n  plan\n  process\n  propose-qualification\n  proxy\n  pull\n  push\n  qualify\n  readiness\n  receipt\n  reconcile\n  record\n  redact-report\n  repair\n  replay\n  report-break\n  report-run\n  resume\n  review-sanitized\n  rollback\n  route\n  run\n  sanitize\n  scaffold-verifier\n  sections\n  serve-execute\n  serve-reward\n  service\n  shadow\n  silent-saves\n  skill\n  teach\n  teach-authorization\n  teach-branch\n  triage\n  tutorial\n  undo\n  validate-hosted\n  variants\n  verify-run\n  visualize\n  wrap-dispatch\n",
+  "openadapt-flow": "usage: openadapt-flow [-h] [--version] {command} ...\n\nRecord a task and compile it into a program that runs on this computer. With a record check\nconfigured, a governed run confirms each save by reading the record back, and a run that can't\nconfirm a save stops and asks a person. When the screen changes, it finds the same field again or\nstops, and a lasting fix needs a person's approval.\n\noptions:\n  -h, --help  show this help message and exit\n  --version   Show the version and exit\n\ncommands:\n  {command}\n    demo      Try the demonstration and tutorial\n    verify    Check effects, receipts, and evidence\n    record    Record a task and its narration\n    teach     Teach a correction to a stopped workflow\n    compile   Compile and prepare workflow bundles\n    run       Run, resume, and route workflows\n    approve   Review and approve paused work\n    undo      Declare and run approved undo steps\n    qualify   Qualify a workflow for its intended use\n    repair    Review, test, and promote repairs\n    inspect   Inspect workflows, runs, and reports\n    workflow  Manage reusable workflow libraries\n    services  Run local services and connectors\n    setup     Configure connections, privacy, and access\n    research  Run benchmarks and research tools\n\nNew here? Run 'openadapt-flow demo' to see a checked run and a stopped run side by side on one\npage.\n\nLegacy commands (original spellings):\n  admit\n  api\n  approve\n  approve-sanitized\n  approver-grant\n  at-rest\n  attach-seal\n  bench\n  benchmark\n  bind-record-checks\n  browser-accessibility\n  business-decisions\n  certify\n  check\n  cleanup\n  compile\n  compile-agent\n  compose\n  confirm-surfaces\n  connect\n  connector\n  console\n  countersign\n  deferred\n  demo\n  demo-record\n  disambiguate\n  emit-mcp\n  emit-skill\n  encrypt\n  exceptions\n  explain\n  fleet\n  flight\n  for-each\n  gate\n  guard\n  handoff\n  hooks\n  induce\n  intake\n  item-approval\n  jit\n  known-ids\n  learn\n  ledger\n  lint\n  local-seal\n  login\n  materialize-approved\n  narration\n  no-outbound\n  onboard\n  plan\n  process\n  propose-qualification\n  proxy\n  pull\n  push\n  qualify\n  readiness\n  receipt\n  reconcile\n  record\n  redact-report\n  repair\n  replay\n  report-break\n  report-run\n  resume\n  review-sanitized\n  rollback\n  route\n  run\n  sanitize\n  scaffold-verifier\n  sections\n  serve-execute\n  serve-reward\n  service\n  shadow\n  silent-saves\n  skill\n  teach\n  teach-authorization\n  teach-branch\n  triage\n  tutorial\n  undo\n  validate-hosted\n  variants\n  verify-run\n  visualize\n  wrap-dispatch\n",
   "openadapt-flow admit": "usage: openadapt-flow admit [-h] {run,decide,status} ...\n\npositional arguments:\n  {run,decide,status}\n    run                Compile, induce, propose checks, and stop once for a person's decision (the\n                       default form: `admit <recordings...>`)\n    decide             Show a stopped admission's summary and decide it (a person, at a terminal)\n    status             Print admitted vs not-admitted for Flow from the public ledger. Never mints\n                       a signature.\n\noptions:\n  -h, --help           show this help message and exit\n\nAlso available as: openadapt-flow run --task-admit\n",
   "openadapt-flow admit decide": "usage: openadapt-flow admit decide [-h] [--by BY] admission\n\npositional arguments:\n  admission   Admission directory from `admit`\n\noptions:\n  -h, --help  show this help message and exit\n  --by BY     Your name for the record\n\nAlso available as: openadapt-flow run --task-admit decide\n",
   "openadapt-flow admit run": "usage: openadapt-flow admit run [-h] [--candidate ID] [--candidates-root CANDIDATES_ROOT] --out\n                                OUT --name NAME [--policy-pack {community,cloud,regulated}]\n                                [--by BY]\n                                [recordings ...]\n\npositional arguments:\n  recordings            Recording directories (or compiled bundles) of the same task\n\noptions:\n  -h, --help            show this help message and exit\n  --candidate ID        A shadow candidate id under --candidates-root, or its folder. Its\n                        recordings/ folder is used when no recordings are given\n  --candidates-root CANDIDATES_ROOT\n                        Where shadow candidates are kept (default: ./shadow-candidates)\n  --out OUT             New admission directory\n  --name NAME           Workflow name\n  --policy-pack {community,cloud,regulated}\n  --by BY               Your name for the record (default: your login name)\n\nAlso available as: openadapt-flow run --task-admit run\n",
@@ -72,7 +72,6 @@
   "openadapt-flow exceptions list": "usage: openadapt-flow exceptions list [-h] [--run-ref RUN_REF] [--json] [--registry REGISTRY]\n\noptions:\n  -h, --help           show this help message and exit\n  --run-ref RUN_REF    only this run's cards\n  --json               print JSON\n  --registry REGISTRY  the exceptions folder (default: $OPENADAPT_HOME/exceptions)\n\nAlso available as: openadapt-flow approve exceptions list\n",
   "openadapt-flow exceptions serve": "usage: openadapt-flow exceptions serve [-h] [--run-ref RUN_REF] [--task-id TASK_ID]\n                                       [--deadline-s DEADLINE_S] [--key-dir KEY_DIR]\n                                       [--approver-root APPROVER_ROOT] [--registry REGISTRY]\n\noptions:\n  -h, --help            show this help message and exit\n  --run-ref RUN_REF     this run's folder name (default: a new one)\n  --task-id TASK_ID     the task the cards belong to\n  --deadline-s DEADLINE_S\n                        how long a card waits for a person (default 900)\n  --key-dir KEY_DIR     the approver roster's folder (default: ~/.openadapt/jit)\n  --approver-root APPROVER_ROOT\n                        the roster's root public key (default: OPENADAPT_APPROVER_ROOT)\n  --registry REGISTRY   the exceptions folder (default: $OPENADAPT_HOME/exceptions)\n\nAlso available as: openadapt-flow approve exceptions serve\n",
   "openadapt-flow exceptions watch": "usage: openadapt-flow exceptions watch [-h] --cdp CDP --config CONFIG [--page-url PAGE_URL]\n                                       [--run-dir RUN_DIR] [--run-ref RUN_REF] [--task-id TASK_ID]\n                                       [--deadline-s DEADLINE_S] [--stall-s STALL_S]\n                                       [--poll-s POLL_S] [--max-s MAX_S] [--key-dir KEY_DIR]\n                                       [--approver-root APPROVER_ROOT] [--registry REGISTRY]\n\noptions:\n  -h, --help            show this help message and exit\n  --cdp CDP             the agent's DevTools endpoint (start the watch after the guard has\n                        attached to it)\n  --config CONFIG       the guard's guard.yaml: the app's origin and its not_saves\n  --page-url PAGE_URL   watch the tab whose URL starts with this\n  --run-dir RUN_DIR     write exceptions_watch.jsonl here (the guard's --out)\n  --run-ref RUN_REF     this run's folder name in the registry (default: --run-dir's name, else a\n                        new one)\n  --task-id TASK_ID     the task the cards belong to\n  --deadline-s DEADLINE_S\n                        default 900\n  --stall-s STALL_S     raise timeout_or_stall after this long with no request and no screen\n                        change (default: off)\n  --poll-s POLL_S       look every N seconds\n  --max-s MAX_S         stop after N seconds\n  --key-dir KEY_DIR     the approver roster's folder (default: ~/.openadapt/jit)\n  --approver-root APPROVER_ROOT\n                        the roster's root public key (default: OPENADAPT_APPROVER_ROOT)\n  --registry REGISTRY   the exceptions folder (default: $OPENADAPT_HOME/exceptions)\n\nAlso available as: openadapt-flow approve exceptions watch\n",
-  "openadapt-flow expected-reconcile": "usage: openadapt-flow expected-reconcile [-h] --spec SPEC --arrivals ARRIVALS --destination\n                                         DESTINATION [--worker-log WORKER_LOG] [--now NOW]\n                                         [--sample-size SAMPLE_SIZE] [--seed SEED]\n                                         [--out-json OUT_JSON] [--out-html OUT_HTML]\n\noptions:\n  -h, --help            show this help message and exit\n  --spec SPEC           an openadapt.expected-work/v1 YAML or JSON\n  --arrivals ARRIVALS   everything that arrived: JSON or JSON Lines\n  --destination DESTINATION\n                        a read-only export of the destination's records: JSON or JSON Lines\n  --worker-log WORKER_LOG\n                        what workers said they did: JSON or JSON Lines. Compared afterwards; it\n                        never changes an item's result\n  --now NOW             judge deadlines at this ISO 8601 time\n  --sample-size SAMPLE_SIZE\n                        confirmed items to pick for a person to check (default: 22)\n  --seed SEED           seed for picking them (default: 0)\n  --out-json OUT_JSON   write the report as JSON here\n  --out-html OUT_HTML   write the report as one HTML file here\n\nAlso available as: openadapt-flow verify expected-reconcile\n",
   "openadapt-flow explain": "usage: openadapt-flow explain [-h] run_dir\n\npositional arguments:\n  run_dir     Completed run directory (holds report.json)\n\noptions:\n  -h, --help  show this help message and exit\n\nAlso available as: openadapt-flow inspect explain\n",
   "openadapt-flow fleet": "usage: openadapt-flow fleet [-h] [--fleet-dir FLEET_DIR]\n                            {status,allow,disallow,roles,policy,simulate} ...\n\npositional arguments:\n  {status,allow,disallow,roles,policy,simulate}\n    status              Show opt-in, roles, policy and trust\n    allow               Allow patch export and/or import for an app family or domain\n    disallow            Remove an app family or domain from the allowlist\n    roles               Add a workflow author or a policy approver (never both)\n    policy              Sign or verify the promotion policy\n    simulate            Run the three-tenant local simulator\n\noptions:\n  -h, --help            show this help message and exit\n  --fleet-dir FLEET_DIR\n                        Fleet settings directory (default: $OPENADAPT_FLEET_DIR or\n                        ~/.openadapt/fleet)\n\nAlso available as: openadapt-flow services fleet\n",
   "openadapt-flow fleet allow": "usage: openadapt-flow fleet allow [-h] [--export] [--import] [--app-family APP_FAMILY]\n                                  [--domain DOMAIN] [--admin ADMIN]\n\noptions:\n  -h, --help            show this help message and exit\n  --export              Patch export\n  --import              Patch import\n  --app-family APP_FAMILY\n                        e.g. availity/payer-portal\n  --domain DOMAIN       e.g. availity.com, matched against the app host\n  --admin ADMIN         Name of the admin making this change\n\nAlso available as: openadapt-flow services fleet allow\n",
@@ -226,7 +225,7 @@
   "openadapt-flow receipt keys": "usage: openadapt-flow receipt keys [-h] {export} ...\n\npositional arguments:\n  {export}\n    export    Write issuer.pub.pem and log.pub.pem to DIR\n\noptions:\n  -h, --help  show this help message and exit\n\nAlso available as: openadapt-flow verify receipt keys\n",
   "openadapt-flow receipt keys export": "usage: openadapt-flow receipt keys export [-h] dir\n\npositional arguments:\n  dir\n\noptions:\n  -h, --help  show this help message and exit\n\nAlso available as: openadapt-flow verify receipt keys export\n",
   "openadapt-flow receipt verify": "usage: openadapt-flow receipt verify [-h] --issuer-key ISSUER_KEY [--log-key LOG_KEY] [--no-log]\n                                     [--evidence EVIDENCE] [--require-anchor] [--json]\n                                     file\n\npositional arguments:\n  file                  a .receipt.cbor file\n\noptions:\n  -h, --help            show this help message and exit\n  --issuer-key ISSUER_KEY\n                        the issuer's public key (PEM or key entry)\n  --log-key LOG_KEY     the transparency log's public key (PEM)\n  --no-log              skip the log inclusion check (the output says so)\n  --evidence EVIDENCE   the private evidence file, to check the commitment opens\n  --require-anchor      also require a Rekor anchor (FILE.anchor.json), checked offline\n  --json                print the result as JSON\n\nAlso available as: openadapt-flow verify receipt verify\n",
-  "openadapt-flow reconcile": "usage: openadapt-flow reconcile [-h] --spec SPEC [--param NAME=VALUE] [--worklist WORKLIST]\n                                [--now NOW] [--out OUT]\n\noptions:\n  -h, --help           show this help message and exit\n  --spec SPEC          an openadapt.reconcile/v1 YAML\n  --param NAME=VALUE   the unit's identity (repeatable)\n  --worklist WORKLIST  JSON Lines: one unit's parameters per line\n  --now NOW            judge due times at this ISO 8601 time\n  --out OUT            write the JSON reply here too\n\nAlso available as: openadapt-flow verify reconcile\n",
+  "openadapt-flow reconcile": "usage: openadapt-flow reconcile [-h] --spec SPEC [--param NAME=VALUE] [--worklist WORKLIST]\n                                [--arrivals ARRIVALS] [--destination DESTINATION]\n                                [--worker-log WORKER_LOG] [--now NOW] [--sample-size SAMPLE_SIZE]\n                                [--seed SEED] [--out OUT] [--out-json OUT_JSON]\n                                [--out-html OUT_HTML]\n\noptions:\n  -h, --help            show this help message and exit\n  --spec SPEC           an openadapt.reconcile/v1 or openadapt.expected-work/v1 YAML/JSON\n  --param NAME=VALUE    the unit's identity (repeatable)\n  --worklist WORKLIST   JSON Lines: one unit's parameters per line\n  --arrivals ARRIVALS   expected-work mode: everything that arrived (JSON or JSON Lines)\n  --destination DESTINATION\n                        expected-work mode: read-only export of the destination's records (JSON or\n                        JSON Lines)\n  --worker-log WORKER_LOG\n                        expected-work mode: what workers said they did (JSON or JSON Lines).\n                        Compared afterwards; it never changes an item's result\n  --now NOW             judge due times at this ISO 8601 time\n  --sample-size SAMPLE_SIZE\n                        expected-work mode: confirmed items to pick for a person to check\n                        (default: 22)\n  --seed SEED           expected-work mode: seed for picking spot-check items (default: 0)\n  --out OUT             write the JSON reply here too\n  --out-json OUT_JSON   expected-work mode: write the report as JSON here\n  --out-html OUT_HTML   expected-work mode: write the report as one HTML file here\n\nAlso available as: openadapt-flow verify reconcile\n",
   "openadapt-flow record": "usage: openadapt-flow record [-h] [--url URL] [--browser-cdp-endpoint URL]\n                             [--browser-page-url URL] --out OUT [--secret FIELD] [--param FIELD]\n                             [--identifier FIELD|X,Y,W,H] [--task TASK] [--until-cmd CMD]\n                             [--window OWNER] [--window-title SUBSTRING] [--headless]\n                             [--profile {demo,standard,regulated}] [--no-encrypt]\n                             [--capture-network] [--capture-network-bodies {minimized,raw}]\n                             [--with-check] [--verify [VERIFY_YAML]] [--surface NAME=KIND:WINDOW]\n                             [--yes] [--backend {web,windows,macos,linux,rdp,citrix}]\n                             [--agent-url URL] [--macos-app APP] [--macos-window-title TITLE]\n                             [--linux-app APP] [--linux-window-title TITLE]\n                             [--linux-allow-physical-input] [--rdp-host HOST] [--rdp-window OWNER]\n                             [--rdp-window-title TITLE] [--rdp-readiness-text TEXT]\n                             [--rdp-preset {windows_app,mstsc,citrix,parallels}] [--session-id ID]\n                             [--human-yield] [--pause-on-call] [--allow-surface-override]\n\noptions:\n  -h, --help            show this help message and exit\n  --url URL             URL of the app to record against (required for --backend web)\n  --browser-cdp-endpoint URL\n                        Attach the web recorder to an already-running local Chromium browser\n                        through its loopback DevTools endpoint (for example,\n                        http://127.0.0.1:9222). The recorder selects a tab on the --url origin and\n                        does not launch, navigate, or close the browser.\n  --browser-page-url URL\n                        Exact current URL of the existing tab to record. Use this with --browser-\n                        cdp-endpoint when more than one open tab has the --url origin.\n  --out OUT             Recording output directory\n  --secret FIELD        Mark a typed field (by name or id) as a SECRET; its value is never\n                        persisted and is injected at replay from OPENADAPT_FLOW_SECRET_<FIELD>.\n                        input[type=password] is always treated as secret. Repeatable.\n  --param FIELD         Record a typed value as a PARAMETER; its demonstrated value becomes the\n                        default, overridable at replay with --param. For --backend web, FIELD is\n                        the field name/id. For --backend windows/macos/linux/rdp/citrix (capture\n                        has no field identity), use NAME=VALUE \u2014 the typed value equal to VALUE is\n                        marked as parameter NAME. Repeatable.\n  --identifier FIELD|X,Y,W,H\n                        Mark the RECORD-IDENTIFYING region (patient banner / MRN field) so the\n                        compiler crops its pixels (anchor.identifier_crop) and the pixel-compare\n                        identity tier arms on remote-display/pixel replays (Citrix/RDP). For\n                        --backend web, FIELD is the field name/id (repeatable; the first marked\n                        field present at each click contributes its rect). For --backend\n                        windows/macos/linux/rdp/citrix (a pixel capture has no field identity),\n                        give the region once as X,Y,W,H in recording pixels. Unmarked recordings\n                        still get automatic crops on identity-armed pixel steps (from the OCR\n                        identity band).\n  --task TASK           Task description for a desktop (--backend windows/macos/linux/rdp/citrix)\n                        capture session (stored in the recording metadata).\n  --until-cmd CMD       Run CMD on an interval while recording. Exit 0 stops the record. The\n                        command is not captured as clicks. Ctrl-C still stops. A non-zero exit\n                        keeps recording (probe failure is not done).\n  --window OWNER        Scope a desktop capture (--backend windows/macos/linux/rdp/citrix) to ONE\n                        window, recorded in that window's OWN pixel space (owner-app substring,\n                        e.g. --window Parallels / --window 'Citrix Workspace'). Closes the\n                        coordinate-space gap with the pixel (rdp) replay surface. Combine with\n                        --window-title to disambiguate. Supported on macOS and Windows hosts;\n                        refused elsewhere. Ignored (rejected) for --backend web.\n  --window-title SUBSTRING\n                        Title substring to disambiguate the --window target when the owner app has\n                        multiple windows (case-insensitive; may be used with or without --window).\n                        The resolved title is stored in the LOCAL recording metadata only.\n  --headless            Run the browser headless (scripted/CI recording)\n  --profile {demo,standard,regulated}\n                        Recording posture (Section 5). standard/regulated REQUIRE an explicit\n                        --backend (no implicit browser default in production). demo may omit\n                        --backend: it defaults to capture on this OS (macos/windows/linux), or to\n                        the browser when --url is given, and prints a visible notice. Omitted: the\n                        same permissive pre-profile default.\n  --no-encrypt          Write a web recording in plaintext (recorded in ~/.openadapt/plaintext-at-\n                        rest.jsonl). Web recordings are encrypted by default, under the configured\n                        key or a local one; refused under OPENADAPT_FLOW_AT_REST=strict\n  --capture-network     Web only: also keep the page's requests (network.jsonl; cookies, passwords\n                        and session tokens withheld; bodies minimized, see --capture-network-\n                        bodies). With raw bodies, compile proposes an API step for a save it can\n                        repeat as one request; a person admits it with 'api admit'\n  --capture-network-bodies {minimized,raw}\n                        With --capture-network: 'minimized' (default) keeps only the --param and\n                        --identifier values of each body and a keyed hash of the rest; 'raw' keeps\n                        the redacted bodies, which API step proposals and debugging need, and\n                        requires an encrypted recording\n  --with-check          After the save, also show how you'd check it saved (reload or search\n                        again, open the record). Flow then asks which fields show the values you\n                        typed and writes check.json\n  --verify [VERIFY_YAML]\n                        Read the system of record through the verifier: section of this file\n                        (rest, sql, fhir, graphql or file) before and after the recording, and\n                        propose the checks for what changed in verify.proposed.yaml. Both reads go\n                        to sor_snapshots.json (mode 0600). With no file, look the record up after\n                        you save: that look-up becomes the proposed check\n  --surface NAME=KIND:WINDOW\n                        With no --backend or --url, record follows you across windows on its own.\n                        Use --surface to name the windows yourself instead, or --surface auto with\n                        --url to add automatic windows to a browser recording. Declare each\n                        desktop or remote window the person works in (repeatable). KIND is\n                        windows, macos, linux, rdp or citrix; WINDOW is part of that window's\n                        title (on macOS, the app name). Repeat a NAME to add another window to it,\n                        such as its dialog. With --url the browser leads; otherwise the first\n                        --surface does. Each change of window becomes a checked switch step. An\n                        action in a window you did not declare stops the recording. See\n                        docs/MULTI_SURFACE.md.\n  --yes                 Keep a cross-window recording's surfaces without asking. Without a\n                        terminal and without --yes, the recording is kept unconfirmed and compile\n                        refuses it until confirm-surfaces is run.\n  --backend {web,windows,macos,linux,rdp,citrix}\n                        Backend to drive: 'web' (Playwright/Chromium), 'windows' (native Windows\n                        via the WAA HTTP agent at replay), 'macos' (one native Mac app window),\n                        'linux' (one exact AT-SPI app window at replay), 'rdp' (pixel-only network\n                        or local remote desktop), or 'citrix' (the local Citrix Workspace window;\n                        its owner defaults by host OS and a configured rdp_window may override\n                        it). Overrides backend.kind from --config. Omit on record to capture on\n                        this OS, or pass --url to record the browser.\n  --agent-url URL       Base URL of the in-guest Windows (WAA) agent for --backend windows (e.g.\n                        http://localhost:5001). Replay/run only: desktop record refuses this flag\n                        because local Capture cannot bind to a WAA endpoint. Overrides\n                        backend.agent_url.\n  --macos-app APP       Owner application for --backend macos (e.g. MyApp). During record this\n                        scopes Capture to that local app window; during replay/run it overrides\n                        backend.macos_app.\n  --macos-window-title TITLE\n                        Window-title substring for --backend macos. Ambiguous matches are refused.\n                        During record this scopes Capture; during replay/run it overrides\n                        backend.macos_window_title.\n  --linux-app APP       Exact AT-SPI application name for --backend linux (e.g. gedit). Replay/run\n                        only: the current Capture path records the local Linux desktop and refuses\n                        this flag. Overrides backend.linux_app.\n  --linux-window-title TITLE\n                        Exact top-level window title for --backend linux. Zero or multiple matches\n                        are refused. Replay/run only: the current Capture path records the local\n                        Linux desktop and refuses this flag. Overrides backend.linux_window_title.\n  --linux-allow-physical-input\n                        Explicitly allow window-bound X11 pointer/keyboard fallback for --backend\n                        linux replay/run when native AT-SPI actuation is unavailable. Record\n                        refuses this replay-only flag.\n  --rdp-host HOST       RDP host/IP for --backend rdp (network RDP via FreeRDP). Overrides\n                        backend.rdp_host. Replay/run only: record cannot connect local Capture to\n                        this endpoint. Record inside the remote session, or capture a local client\n                        with --window/--rdp-window.\n  --rdp-window OWNER    Exact local remote-display window owner/process for --backend rdp or\n                        citrix. On Windows this is the process basename (for example wfica32); on\n                        macOS it is the app owner (for example 'Citrix Viewer'). During record it\n                        also scopes local Capture to that window; during replay/run it overrides\n                        backend.rdp_window.\n  --rdp-window-title TITLE\n                        Exact local remote-display window title used to disambiguate multiple\n                        matching RDP/Citrix client windows. During record it also scopes local\n                        Capture; during replay/run it overrides backend.rdp_window_title.\n  --rdp-readiness-text TEXT\n                        Stable text that must be visible in the current remote frame before input.\n                        Required for governed Citrix `run`; overrides backend.rdp_readiness_text.\n  --rdp-preset {windows_app,mstsc,citrix,parallels}\n                        Declarative host-window preset for outside-VDI remote-display automation\n                        (Microsoft Windows App, mstsc, Citrix Workspace, or Parallels). Overrides\n                        backend.rdp_preset.\n  --session-id ID       Isolated per-VDI session identifier. Separates state, checkpoints, and\n                        hash-chained local audit logs per remote window.\n  --human-yield         Immediately suspend execution when physical mouse or keyboard input is\n                        detected (ignoring synthetic SendInput events) or an emergency-stop hotkey\n                        is pressed.\n  --pause-on-call       Automatically pause execution while an active microphone/call session\n                        (Teams, Zoom, Meet, etc.) is detected on the host.\n  --allow-surface-override\n                        Explicitly permit executing a workflow on a DIFFERENT surface than the one\n                        it was recorded/qualified on (Workflow.surface). Off by default: a cross-\n                        surface run is refused. The override is recorded in the run report\n                        (surface_override) as compatibility evidence; it is never silent.\n\nRelated operations (immediately after the task name): confirm-surfaces, narration, sections\n",
   "openadapt-flow redact-report": "usage: openadapt-flow redact-report [-h] [--policy POLICY] [--json] run_dir\n\npositional arguments:\n  run_dir          Run directory holding report.json\n\noptions:\n  -h, --help       show this help message and exit\n  --policy POLICY  Redaction policy JSON (default OPENADAPT_FLOW_REPORT_REDACTION, else\n                   $OPENADAPT_HOME/report-redaction.json, else the built-in list)\n  --json           Print the result as JSON\n\nAlso available as: openadapt-flow inspect redact-report\n",
   "openadapt-flow repair": "usage: openadapt-flow repair [-h]\n                             {register,list,show,review,campaign,approve,stage,canary,canary-record,rollback,status,revert,standard-changes,clear-hold}\n                             ...\n\npositional arguments:\n  {register,list,show,review,campaign,approve,stage,canary,canary-record,rollback,status,revert,standard-changes,clear-hold}\n    register            Register a (prior, proposed) bundle pair as a repair candidate; refuses\n                        (fail closed) any contract weakening without a new qualification revision\n    list                List candidates and their lifecycle states\n    show                Show a candidate's reviewable diff, campaigns, and state\n    review              Record a human review of the candidate's diff\n    campaign            Run a campaign against the candidate's evidence frames: 'replay' (healthy\n                        drift battery must all pass) or 'fault' (ambiguity / wrong-entity / stale-\n                        target / dialog / verifier-failure frames must all be REFUSED)\n    approve             HUMAN approval gating promotion; refuses unless the diff was reviewed and\n                        BOTH campaigns passed. Binds the exact bundle hashes\n    stage               Copy BOTH bundles into the store by content hash and re-verify them byte-\n                        exact (prior too, so rollback is always local)\n    canary              Atomically activate the staged bundle in CANARY mode: a bounded first-N-\n                        runs window with per-run verification before full active\n    canary-record       Record one canary run from its run directory; any silent-incorrect or\n                        verification regression auto-reverts to the prior bundle\n    rollback            One-command rollback: restore the prior bundle hash as the active pointer\n    status              Show the atomic active-bundle pointer and its lineage\n    revert              Undo a repair that applied without a person: the prior bundle is active\n                        again, and repairs of that step go to a person\n    standard-changes    List the repairs that applied without a person (the daily digest)\n    clear-hold          Let repairs of a step apply without a person again after a revert\n\noptions:\n  -h, --help            show this help message and exit\n",
@@ -374,7 +373,6 @@
     "emit-skill": [],
     "encrypt": [],
     "exceptions": [],
-    "expected-reconcile": [],
     "explain": [],
     "fleet": [],
     "flight": [],
@@ -6649,153 +6647,6 @@
      "nargs": null,
      "options": [
       "--registry"
-     ],
-     "required": false,
-     "type": null
-    }
-   ],
-   "commands": {},
-   "exclusive": []
-  },
-  "openadapt-flow expected-reconcile": {
-   "arguments": [
-    {
-     "action": "_HelpAction",
-     "choices": null,
-     "default": "==SUPPRESS==",
-     "dest": "help",
-     "help": "show this help message and exit",
-     "metavar": null,
-     "nargs": 0,
-     "options": [
-      "-h",
-      "--help"
-     ],
-     "required": false,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "spec",
-     "help": "an openadapt.expected-work/v1 YAML or JSON",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--spec"
-     ],
-     "required": true,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "arrivals",
-     "help": "everything that arrived: JSON or JSON Lines",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--arrivals"
-     ],
-     "required": true,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "destination",
-     "help": "a read-only export of the destination's records: JSON or JSON Lines",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--destination"
-     ],
-     "required": true,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "worker_log",
-     "help": "what workers said they did: JSON or JSON Lines. Compared afterwards; it never changes an item's result",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--worker-log"
-     ],
-     "required": false,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "now",
-     "help": "judge deadlines at this ISO 8601 time",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--now"
-     ],
-     "required": false,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": 22,
-     "dest": "sample_size",
-     "help": "confirmed items to pick for a person to check (default: 22)",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--sample-size"
-     ],
-     "required": false,
-     "type": "int"
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": 0,
-     "dest": "seed",
-     "help": "seed for picking them (default: 0)",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--seed"
-     ],
-     "required": false,
-     "type": "int"
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "out_json",
-     "help": "write the report as JSON here",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--out-json"
-     ],
-     "required": false,
-     "type": null
-    },
-    {
-     "action": "_StoreAction",
-     "choices": null,
-     "default": null,
-     "dest": "out_html",
-     "help": "write the report as one HTML file here",
-     "metavar": null,
-     "nargs": null,
-     "options": [
-      "--out-html"
      ],
      "required": false,
      "type": null
@@ -19764,7 +19615,7 @@
      "choices": null,
      "default": null,
      "dest": "spec",
-     "help": "an openadapt.reconcile/v1 YAML",
+     "help": "an openadapt.reconcile/v1 or openadapt.expected-work/v1 YAML/JSON",
      "metavar": null,
      "nargs": null,
      "options": [
@@ -19805,6 +19656,48 @@
      "action": "_StoreAction",
      "choices": null,
      "default": null,
+     "dest": "arrivals",
+     "help": "expected-work mode: everything that arrived (JSON or JSON Lines)",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--arrivals"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
+     "default": null,
+     "dest": "destination",
+     "help": "expected-work mode: read-only export of the destination's records (JSON or JSON Lines)",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--destination"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
+     "default": null,
+     "dest": "worker_log",
+     "help": "expected-work mode: what workers said they did (JSON or JSON Lines). Compared afterwards; it never changes an item's result",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--worker-log"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
+     "default": null,
      "dest": "now",
      "help": "judge due times at this ISO 8601 time",
      "metavar": null,
@@ -19818,6 +19711,34 @@
     {
      "action": "_StoreAction",
      "choices": null,
+     "default": 22,
+     "dest": "sample_size",
+     "help": "expected-work mode: confirmed items to pick for a person to check (default: 22)",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--sample-size"
+     ],
+     "required": false,
+     "type": "int"
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
+     "default": 0,
+     "dest": "seed",
+     "help": "expected-work mode: seed for picking spot-check items (default: 0)",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--seed"
+     ],
+     "required": false,
+     "type": "int"
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
      "default": null,
      "dest": "out",
      "help": "write the JSON reply here too",
@@ -19825,6 +19746,34 @@
      "nargs": null,
      "options": [
       "--out"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
+     "default": null,
+     "dest": "out_json",
+     "help": "expected-work mode: write the report as JSON here",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--out-json"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
+     "action": "_StoreAction",
+     "choices": null,
+     "default": null,
+     "dest": "out_html",
+     "help": "expected-work mode: write the report as one HTML file here",
+     "metavar": null,
+     "nargs": null,
+     "options": [
+      "--out-html"
      ],
      "required": false,
      "type": null

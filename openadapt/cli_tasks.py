@@ -69,7 +69,6 @@ FLOW_NAMES = {
     "emit-mcp": "workflow emit-mcp",
     "emit-skill": "workflow emit-skill",
     "exceptions": "approve exceptions",
-    "expected-reconcile": "verify expected-reconcile",
     "explain": "inspect explain",
     "fleet": "services fleet",
     "flight": "run --flight",

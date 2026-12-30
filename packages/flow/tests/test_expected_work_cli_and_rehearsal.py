@@ -222,7 +222,7 @@ def run_cli(tmp_path: Path, *extra: str, **files: Any) -> int:
         (tmp_path / f"{name}.jsonl").write_text(
             "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
         )
-    argv = ["expected-reconcile", "--spec", str(FIXTURES / "referral_intake.yaml")]
+    argv = ["reconcile", "--spec", str(FIXTURES / "referral_intake.yaml")]
     argv += ["--arrivals", str(tmp_path / "arrivals.jsonl")]
     argv += ["--destination", str(tmp_path / "destination.jsonl")]
     if "log" in files:
@@ -860,7 +860,7 @@ def test_cli_refuses_physical_alias_overwriting_input_or_other_output(
     hardlink = reports / "dst_hardlink.jsonl"
     os.link(dst, hardlink)
     argv = [
-        "expected-reconcile",
+        "reconcile",
         "--spec",
         str(FIXTURES / "referral_intake.yaml"),
         "--arrivals",
@@ -882,7 +882,7 @@ def test_cli_refuses_physical_alias_overwriting_input_or_other_output(
         ("Μαΐου.out", "Μαΐου.out".upper()),
     ):
         argv_case_out = [
-            "expected-reconcile",
+            "reconcile",
             "--spec",
             str(FIXTURES / "referral_intake.yaml"),
             "--arrivals",
@@ -905,7 +905,7 @@ def test_cli_refuses_physical_alias_overwriting_input_or_other_output(
     upper_reports = tmp_path / "REPORTS"
     if upper_reports.exists() and os.path.samefile(reports, upper_reports):
         argv_upper_in = [
-            "expected-reconcile",
+            "reconcile",
             "--spec",
             str(FIXTURES / "referral_intake.yaml"),
             "--arrivals",
@@ -922,7 +922,7 @@ def test_cli_refuses_physical_alias_overwriting_input_or_other_output(
         assert dst.read_text(encoding="utf-8") == original_dst
 
         argv_upper_out = [
-            "expected-reconcile",
+            "reconcile",
             "--spec",
             str(FIXTURES / "referral_intake.yaml"),
             "--arrivals",
@@ -1040,7 +1040,7 @@ def test_cli_propagates_unexpected_oserror_during_alias_check(
 
     monkeypatch.setattr(cli_expected_reconcile.os.path, "samefile", _boom_samefile)
     argv = [
-        "expected-reconcile",
+        "reconcile",
         "--spec",
         str(FIXTURES / "referral_intake.yaml"),
         "--arrivals",
