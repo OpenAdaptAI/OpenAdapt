@@ -358,13 +358,38 @@ def _parts_at_click(
     return parts
 
 
+def surface_reachable(
+    roi_bgr: np.ndarray, seed_mask: np.ndarray, max_step: float = 12.0
+) -> np.ndarray:
+    """4-connected pixels reachable from ``seed_mask`` via smooth BGR steps.
+
+    Smooth gradients (2-3 levels per pixel) stay connected; sharp borders,
+    1px background gaps, and color boundaries between adjacent controls block
+    propagation regardless of corner radius.
+    """
+    arr = roi_bgr.astype(np.float32)
+    v_ok = np.abs(arr[1:] - arr[:-1]).max(axis=2) < max_step
+    h_ok = np.abs(arr[:, 1:] - arr[:, :-1]).max(axis=2) < max_step
+    reached = seed_mask.copy()
+    while True:
+        nxt = reached.copy()
+        nxt[1:] |= reached[:-1] & v_ok
+        nxt[:-1] |= reached[1:] & v_ok
+        nxt[:, 1:] |= reached[:, :-1] & h_ok
+        nxt[:, :-1] |= reached[:, 1:] & h_ok
+        if np.array_equal(nxt, reached):
+            return reached
+        reached = nxt
+
+
 def _crosses_boundary(
     frame: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], size: tuple[int, int]
 ) -> bool:
-    """Whether moving from ``p0`` to ``p1`` crosses a straight control or row boundary.
+    """Whether moving from ``p0`` to ``p1`` crosses a control or row boundary.
 
-    Prevents template alignment slack from accepting a click that landed across
-    a table rule, button border, or background-color seam from the target.
+    Checks both straight horizontal/vertical rules and 4-connected BGR surface
+    reachability inside the local neighborhood, so alignment slack cannot
+    accept a click across a table rule or rounded button seam.
     """
     x0, y0 = p0
     x1, y1 = p1
@@ -402,6 +427,39 @@ def _crosses_boundary(
                     step = step.max(axis=2)
                 if bool(((step >= _EDGE_STEP).mean(axis=0) >= 0.90).any()):
                     return True
+    # Connected-surface check catches rounded control boundaries where corner
+    # cutouts reduce the straight-line seam fraction below 90%.
+    pad = 4
+    rx0 = max(0, min(x0, x1) - pad)
+    rx1 = min(w, max(x0, x1) + pad + 1)
+    ry0 = max(0, min(y0, y1) - pad)
+    ry1 = min(h, max(y0, y1) + pad + 1)
+    if rx1 - rx0 >= 2 and ry1 - ry0 >= 2 and frame.ndim == 3:
+        roi = frame[ry0:ry1, rx0:rx1]
+        grad = _local_gradient(roi)
+        rh, rw = int(roi.shape[0]), int(roi.shape[1])
+
+        def _seed_near(px_l: int, py_l: int) -> np.ndarray:
+            mask = np.zeros((rh, rw), dtype=bool)
+            if grad[py_l, px_l] < _EDGE_STEP:
+                mask[py_l, px_l] = True
+                return mask
+            # Point sits directly on a glyph/anti-aliased stroke; step to
+            # adjacent flat pixels in its immediate 3x3 neighborhood.
+            y_a, y_b = max(0, py_l - 1), min(rh, py_l + 2)
+            x_a, x_b = max(0, px_l - 1), min(rw, px_l + 2)
+            flat_nb = grad[y_a:y_b, x_a:x_b] < _EDGE_STEP
+            if flat_nb.any():
+                mask[y_a:y_b, x_a:x_b] = flat_nb
+            else:
+                mask[py_l, px_l] = True
+            return mask
+
+        s0 = _seed_near(x0 - rx0, y0 - ry0)
+        s1 = _seed_near(x1 - rx0, y1 - ry0)
+        reached = surface_reachable(roi, s0, max_step=12.0)
+        if not bool((reached & s1).any()):
+            return True
     return False
 
 
@@ -418,24 +476,40 @@ def _dilate_gray(img: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
-def _local_gradient(gray: np.ndarray) -> np.ndarray:
-    """Maximum 1-pixel neighbor intensity step at each pixel.
+def _local_gradient(img: np.ndarray) -> np.ndarray:
+    """Maximum 1-pixel neighbor step at each pixel (supports 2D gray or 3D BGR).
 
     Zero across any uniform button interior regardless of button size or
-    background ratio (unlike row/column median subtraction), and invariant
-    to intensity inversion.
+    background ratio, catches isoluminant colored text in BGR, and is
+    invariant to intensity inversion.
     """
-    g = gray.astype(np.float32)
-    grad = np.zeros_like(g)
+    g = img.astype(np.float32)
+    grad = np.zeros(g.shape[:2], dtype=np.float32)
     if g.shape[1] > 1:
         dx = np.abs(np.diff(g, axis=1))
+        if dx.ndim == 3:
+            dx = dx.max(axis=2)
         grad[:, 1:] = np.maximum(grad[:, 1:], dx)
         grad[:, :-1] = np.maximum(grad[:, :-1], dx)
     if g.shape[0] > 1:
         dy = np.abs(np.diff(g, axis=0))
+        if dy.ndim == 3:
+            dy = dy.max(axis=2)
         grad[1:, :] = np.maximum(grad[1:, :], dy)
         grad[:-1, :] = np.maximum(grad[:-1, :], dy)
     return grad
+
+
+def _resize_area_bgr(img: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Area-resize a 3-channel BGR uint8 image on both OpenCV and NumPy backends."""
+    if img.shape[1] == width and img.shape[0] == height:
+        return img
+    if img.ndim == 2:
+        return imgops.resize_area(img, width, height)
+    return np.stack(
+        [imgops.resize_area(img[:, :, c], width, height) for c in range(img.shape[2])],
+        axis=2,
+    )
 
 
 def _patch_similarity(
@@ -445,7 +519,7 @@ def _patch_similarity(
     scales: tuple[float, ...],
     allow_inverted: bool = False,
 ) -> float:
-    """Best score of ``reference``, centred on ``point``, over ``scales``.
+    """Best score of ``reference`` (BGR or gray), centred on ``point``, over ``scales``.
 
     The reference stays centred on the point, give or take a few pixels, so a
     target that is merely nearby does not match. At each position the score is
@@ -453,7 +527,8 @@ def _patch_similarity(
     part near the click (:func:`_parts_at_click`). Rows and rules around an
     emptied cell match the first, not the others.
     """
-    radius = _core_radius(reference)
+    ref_gray = imgops.bgr_to_gray(reference) if reference.ndim == 3 else reference
+    radius = _core_radius(ref_gray)
     if radius is None:
         return 0.0  # nothing at the click tells the target from its background
     height, width = int(frame.shape[0]), int(frame.shape[1])
@@ -461,8 +536,8 @@ def _patch_similarity(
     best = 0.0
     blocked_cross_boundary = 0.0
     for scale in sorted(scales, key=lambda s: abs(s - 1.0)):
-        w = int(round(reference.shape[1] * scale))
-        h = int(round(reference.shape[0] * scale))
+        w = int(round(ref_gray.shape[1] * scale))
+        h = int(round(ref_gray.shape[0] * scale))
         if min(w, h) < _MIN_PATCH_SIDE_PX:
             continue
         left, top = px - w // 2, py - h // 2
@@ -470,15 +545,22 @@ def _patch_similarity(
         if visible is None or visible[2] * visible[3] * 2 < w * h:
             continue  # most of the target would be off screen at this scale
         x, y, vw, vh = visible
-        scaled = imgops.resize_area(reference, w, h)
-        template = scaled[y - top : y - top + vh, x - left : x - left + vw]
+        scaled_gray = (
+            ref_gray
+            if (ref_gray.shape[1] == w and ref_gray.shape[0] == h)
+            else imgops.resize_area(ref_gray, w, h)
+        )
+        template = scaled_gray[y - top : y - top + vh, x - left : x - left + vw]
         if float(template.std()) < _FLAT_STD:
             continue  # a flat reference matches nothing
+        scaled_color = _resize_area_bgr(reference, w, h)
+        template_color = scaled_color[y - top : y - top + vh, x - left : x - left + vw]
         slack_x = min(_PATCH_SLACK_PX, w // 4)
         slack_y = min(_PATCH_SLACK_PX, h // 4)
         x0, y0 = max(0, x - slack_x), max(0, y - slack_y)
         x1, y1 = min(width, x + vw + slack_x), min(height, y + vh + slack_y)
-        window = imgops.bgr_to_gray(frame[y0:y1, x0:x1])
+        window_bgr = frame[y0:y1, x0:x1]
+        window = imgops.bgr_to_gray(window_bgr)
         scores = imgops.match_template_ccoeff_normed(window, template)
 
         # What is at the click, in the template's own coordinates.
@@ -487,13 +569,13 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Scale-aware local-gradient envelope: comparing candidate gradients
-        # directly against the dilated reference gradient ensures identical
-        # images at any border contrast always have zero excess gradient, while
-        # newly drawn icons/text inside an empty button produce strong excess
-        # edges even near corners (halo=1 at 1.0x) and 150% zoom stays intact.
-        halo = 1 if scale <= 1.05 else max(3, int(round(3.0 * scale)))
-        ref_grad_env = _dilate_gray(_local_gradient(template), halo)
+        # Scale-aware BGR local-gradient envelope: comparing candidate BGR
+        # gradients against the dilated reference gradient catches isoluminant
+        # colored text (e.g. orange on blue) and zoomed corner icons (halo=1 at
+        # <=1.15x, halo=2 at 1.25x-1.5x) while keeping identical borders at 0.0.
+        halo = 1 if scale <= 1.15 else 2
+        ref_grad_env = _dilate_gray(_local_gradient(template_color), halo)
+        flat_mask = ref_grad_env < _EDGE_STEP
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
@@ -520,9 +602,13 @@ def _patch_similarity(
                         shown = want[cy : cy + ch, cx : cx + cw]
                         score = min(score, sign * _ncc(shown, got))
                 if score > best:
-                    flat_mask = ref_grad_env < _EDGE_STEP
-                    excess = _local_gradient(cand_gray) - ref_grad_env
-                    if int(((excess >= 2.5 * _DETAIL_STD) & flat_mask).sum()) >= 4:
+                    cand_color = (
+                        window_bgr[oy : oy + vh, ox : ox + vw]
+                        if template_color.ndim == 3
+                        else cand_gray
+                    )
+                    excess = _local_gradient(cand_color) - ref_grad_env
+                    if int(((excess >= 10.0) & flat_mask).sum()) >= 4:
                         score = (
                             0.0  # new text/icon appeared where reference was uniform
                         )
@@ -693,9 +779,7 @@ def verify_landing_zone(
         reference = _decode(reference_crop_png)
         if reference is None:
             return seen("patch", "invalid_frame")
-        patch = _patch_similarity(
-            frame, point, imgops.bgr_to_gray(reference), scales, allow_inverted
-        )
+        patch = _patch_similarity(frame, point, reference, scales, allow_inverted)
         if not patch >= min_patch_similarity:
             return seen("patch", "patch_mismatch", patch)
         return seen("patch", "corroborated", patch)

@@ -470,3 +470,182 @@ def test_identical_low_contrast_1px_border_still_matches():
     crop = _crop(png, (115, 195, 160, 54))
     got = verify_landing_zone(png, (195, 222), reference_crop_png=crop)
     assert got.corroborated and got.patch_similarity > 0.99
+
+
+def test_same_color_blue_buttons_with_1px_gap_refuse_click_in_delete(tmp_path):
+    """Two blue buttons separated by a 1px white gap at x=207 must refuse clicking Delete at (212, 210)."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    draw.rectangle((181, 202, 206, 217), fill=(37, 99, 235))
+    draw.text((194, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    # 1px white gap at x=207; Delete starts at x=208.
+    draw.rectangle((208, 202, 288, 217), fill=(37, 99, 235))
+    draw.text((248, 210), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (181, 202, 26, 16))
+    error, result, backend = _act(
+        tmp_path, (212, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+
+
+def test_empty_blue_button_refuses_isoluminant_orange_delete_text(tmp_path):
+    """Empty 50x22 blue button must refuse newly drawn orange RGB(255,57,0) 'Delete'."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).text(
+        (70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28)
+    )
+    ImageDraw.Draw(ref_img).rectangle(
+        (cx - 25, cy - 11, cx + 24, cy + 10), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ImageDraw.Draw(live_img).text(
+        (cx, cy),
+        "Delete",
+        fill=(255, 57, 0),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty_blue.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty_blue.png",
+            region=(x, y, w, h),
+            click_point=(cx, cy),
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_img)]), {"s": (cx, cy)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_delete_all_padded_and_delete_now_tight_stay_joined():
+    """Single-button multi-word labels ('Delete all' at 12px padded, 'Delete now' at 14px tight) stay joined."""
+    import numpy as np
+
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    for text, size, pad in (("Delete all", 12, 2), ("Delete now", 14, 0)):
+        img = Image.new("RGB", (320, 120), (245, 245, 245))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((40, 40, 260, 76), fill=(37, 99, 235))
+        draw.text(
+            (60, 58),
+            text,
+            fill=(255, 255, 255),
+            font=ImageFont.load_default(size),
+            anchor="lm",
+        )
+        arr = np.array(img)[:, :, ::-1]
+        inside = arr[40:76, 40:260]
+        mask = (
+            (inside[:, :, 0] > 200) & (inside[:, :, 1] > 200) & (inside[:, :, 2] > 200)
+        )
+        cols = np.where(mask.any(axis=0))[0] + 40
+        rows = np.where(mask.any(axis=1))[0] + 40
+        diffs = np.diff(cols)
+        split = int(np.argmax(diffs))
+        assert diffs[split] > 2
+        box_a = (
+            int(cols[0]) - pad,
+            int(rows[0]) - pad,
+            int(cols[split] - cols[0] + 1) + 2 * pad,
+            int(rows[-1] - rows[0] + 1) + 2 * pad,
+        )
+        box_b = (
+            int(cols[split + 1]) - pad,
+            int(rows[0]) - pad,
+            int(cols[-1] - cols[split + 1] + 1) + 2 * pad,
+            int(rows[-1] - rows[0] + 1) + 2 * pad,
+        )
+        assert _same_label(box_a, box_b, arr) is True, text
+
+
+def test_12px_rounded_plus_delete_refuses_cross_boundary_click(tmp_path):
+    """12px rounded '+' beside 'Delete' must still block clicking Delete at (202, 210)."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.text((70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28))
+    draw.rounded_rectangle((164, 194, 199, 225), radius=12, fill=(37, 99, 235))
+    draw.text(
+        (182, 210),
+        "+",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    draw.rounded_rectangle((200, 194, 290, 225), radius=12, fill=(220, 38, 38))
+    draw.text(
+        (245, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    png = _png(img)
+    ref_box = (197 - 28, 210 - 12, 56, 24)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "plus12.png").write_bytes(_crop(png, ref_box))
+    step = Step(
+        id="s",
+        intent="add item",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/plus12.png", region=ref_box, click_point=(197, 210)
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([png]), {"s": (202, 210)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")
+
+
+def test_110_percent_zoomed_empty_50x22_button_refuses_5x5_corner_x(tmp_path):
+    """At 110% Lanczos zoom, a newly drawn 5x5 corner x on an empty 50x22 button must refuse."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).text(
+        (70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28)
+    )
+    ImageDraw.Draw(ref_img).rectangle(
+        (cx - 25, cy - 11, cx + 24, cy + 10), fill=(37, 99, 235)
+    )
+    live_img = ref_img.copy()
+    ld = ImageDraw.Draw(live_img)
+    ix, iy = cx - 22, cy - 8
+    ld.line((ix - 2, iy - 2, ix + 2, iy + 2), fill=(255, 255, 255), width=1)
+    ld.line((ix - 2, iy + 2, ix + 2, iy - 2), fill=(255, 255, 255), width=1)
+    live_zoomed = live_img.resize((440, 352), resample=Image.Resampling.LANCZOS)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "empty50z.png").write_bytes(
+        _crop(_png(ref_img), (x, y, w, h))
+    )
+    step = Step(
+        id="s",
+        intent="click button",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/empty50z.png", region=(x, y, w, h), click_point=(cx, cy)
+        ),
+    )
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([_png(live_zoomed)]), {"s": (215, 244)}, "enforce"
+    )
+    assert backend.events == []
+    _refused(result.error, result, "patch_mismatch")

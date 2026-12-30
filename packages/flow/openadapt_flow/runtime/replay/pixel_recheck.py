@@ -27,8 +27,10 @@ from openadapt_flow.runtime.replay.landing_zone_witness import (
     REASON_TEXT,
     LandingZoneWitnessEvidence,
     LandingZoneWitnessMode,
+    _local_gradient,
     clamp_region,
     is_label,
+    surface_reachable,
     unavailable_evidence,
     usable_region,
     verify_landing_zone,
@@ -110,50 +112,57 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
         if apart_x > 0.6 * height:
             return False
         left_box, right_box = (a, b) if a[0] <= b[0] else (b, a)
-        # Strictly between the two OCR boxes (excluding glyph edge columns so a
-        # vertical stroke like 'l' in "Cancel all" never looks like a seam).
-        gx0 = max(0, left_box[0] + left_box[2])
-        gx1 = min(int(pixels.shape[1]), right_box[0])
-        gy0 = max(0, min(left_box[1], right_box[1]))
-        gy1 = min(
-            int(pixels.shape[0]),
-            max(left_box[1] + left_box[3], right_box[1] + right_box[3]),
+        ph, pw = int(pixels.shape[0]), int(pixels.shape[1])
+        rx0 = max(0, left_box[0])
+        rx1 = min(pw, right_box[0] + right_box[2])
+        # Pad by 2px vertically so a full-height letter (like 'l' in "Cancel")
+        # inside a tight OCR box cannot block the control's own background from
+        # flowing above/below the glyph, while differing outer page background
+        # still blocks any path around separate buttons.
+        ry0 = max(0, min(left_box[1], right_box[1]) - 2)
+        ry1 = min(ph, max(left_box[1] + left_box[3], right_box[1] + right_box[3]) + 2)
+        if rx1 - rx0 < 2 or ry1 - ry0 < 2 or pixels.ndim != 3:
+            return True
+        roi = pixels[ry0:ry1, rx0:rx1]
+        grad = _local_gradient(roi)
+        flat = grad < 10.0
+        # Seed from flat background pixels of left_box (excludes antialiased
+        # glyph edges) and verify 4-connected surface reachability into
+        # right_box's flat background inside the exact button-height ROI.
+        lx0, lx1 = (
+            max(0, left_box[0] - rx0),
+            min(rx1 - rx0, left_box[0] + left_box[2] - rx0),
         )
-        inset = max(0, (gy1 - gy0) // 4)
-        mid_y0, mid_y1 = gy0 + inset, gy1 - inset
-        if mid_y1 - mid_y0 < 4:
-            mid_y0, mid_y1 = gy0, gy1
-        if gx1 - gx0 >= 2 and mid_y1 - mid_y0 >= 4:
-            gband = pixels[mid_y0:mid_y1, gx0:gx1].astype(np.float32)
-            gstep = np.abs(np.diff(gband, axis=1))
-            if gstep.ndim == 3:
-                gstep = gstep.max(axis=2)
-            if bool(((gstep >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
-                return False
-        # Also detect touching differently-colored controls even with 0px gap:
-        # two boxes on the same control share background pixels, whereas
-        # differently-colored controls have disjoint background colors.
-        if gx1 - gx0 < 2:
-            lb_patch = pixels[
-                mid_y0:mid_y1,
-                max(0, left_box[0]) : min(
-                    int(pixels.shape[1]), left_box[0] + left_box[2]
-                ),
-            ].astype(np.float32)
-            rb_patch = pixels[
-                mid_y0:mid_y1,
-                max(0, right_box[0]) : min(
-                    int(pixels.shape[1]), right_box[0] + right_box[2]
-                ),
-            ].astype(np.float32)
-            if lb_patch.size > 0 and rb_patch.size > 0:
-                lb_bg = np.median(lb_patch.reshape(-1, lb_patch.shape[-1]), axis=0)
-                rb_share = float(
-                    (np.abs(rb_patch - lb_bg).max(axis=-1) < 2.0 * _RULE_STEP).mean()
-                )
-                if rb_share < 0.15:
-                    return False
-        return True
+        ly0, ly1 = (
+            max(0, left_box[1] - ry0),
+            min(ry1 - ry0, left_box[1] + left_box[3] - ry0),
+        )
+        rx_a, rx_b = (
+            max(0, right_box[0] - rx0),
+            min(rx1 - rx0, right_box[0] + right_box[2] - rx0),
+        )
+        ry_a, ry_b = (
+            max(0, right_box[1] - ry0),
+            min(ry1 - ry0, right_box[1] + right_box[3] - ry0),
+        )
+        seed = np.zeros(roi.shape[:2], dtype=bool)
+        left_flat = flat[ly0:ly1, lx0:lx1]
+        right_flat = flat[ry_a:ry_b, rx_a:rx_b]
+        if not left_flat.any() or not right_flat.any():
+            return True
+        if lx1 - lx0 >= 4 and flat[ly0:ly1, lx0 + 1 : lx1 - 1].any():
+            seed[ly0:ly1, lx0 + 1 : lx1 - 1] = flat[ly0:ly1, lx0 + 1 : lx1 - 1]
+        else:
+            seed[ly0:ly1, lx0:lx1] = left_flat
+        reached = surface_reachable(roi, seed, max_step=12.0)
+        if rx_b - rx_a >= 4 and flat[ry_a:ry_b, rx_a + 1 : rx_b - 1].any():
+            return bool(
+                (
+                    reached[ry_a:ry_b, rx_a + 1 : rx_b - 1]
+                    & flat[ry_a:ry_b, rx_a + 1 : rx_b - 1]
+                ).any()
+            )
+        return bool((reached[ry_a:ry_b, rx_a:rx_b] & right_flat).any())
     if apart_x > 0 or apart_y > height:
         return False
     pad = max(2, height // 2)
@@ -218,72 +227,48 @@ def _point_in_same_control(
                     has_margin[:] = True
                 if bool((full_cross & has_margin).any()):
                     return False
-    if px != cx:
-        # When the click lies outside the OCR box horizontally, check the
-        # text-free gap strictly outside the box over the central vertical band
-        # (clearing rounded button corners while excluding glyph edges).
-        if px >= bx + bw or px < bx:
-            gap_x0 = max(0, bx + bw if px >= bx + bw else px)
-            gap_x1 = min(pw, px + 1 if px >= bx + bw else bx)
-            gap_top = max(0, min(by, py))
-            gap_bot = min(ph, max(by + bh, py + 1))
-            inset = max(0, (gap_bot - gap_top) // 4)
-            mid_top, mid_bot = gap_top + inset, gap_bot - inset
-            if mid_bot - mid_top < 4:
-                mid_top, mid_bot = gap_top, gap_bot
-            if gap_x1 - gap_x0 >= 2 and mid_bot - mid_top >= 4:
-                gap_band = pixels[mid_top:mid_bot, gap_x0:gap_x1].astype(np.float32)
-                gap_step = np.abs(np.diff(gap_band, axis=1))
-                if gap_step.ndim == 3:
-                    gap_step = gap_step.max(axis=2)
-                if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
-                    return False
-            # Also reject if the click column sits on a uniform background color
-            # that does not appear in the OCR box (catches 0px-gap touching
-            # differently-colored controls even on narrow single-glyph boxes).
-            if 0 <= px < pw and mid_bot - mid_top >= 4:
-                box_patch = pixels[
-                    mid_top:mid_bot, max(0, bx) : min(pw, bx + bw)
-                ].astype(np.float32)
-                col_patch = pixels[mid_top:mid_bot, px].astype(np.float32)
-                if box_patch.size > 0 and col_patch.size > 0:
-                    if float(col_patch.std(axis=0).max()) < _RULE_STEP:
-                        col_bg = np.median(col_patch, axis=0)
-                        share = float(
-                            (
-                                np.abs(box_patch - col_bg).max(axis=-1)
-                                < 2.0 * _RULE_STEP
-                            ).mean()
-                        )
-                        if share < 0.15:
-                            return False
-        x0 = max(0, min(cx, px))
-        x1 = min(pw, max(cx, px) + 1)
-        if x1 - x0 >= 2:
-            top = max(0, min(by, py))
-            bot = min(ph, max(by + bh, py + 1))
-            t_lo = max(0, top - pad)
-            b_hi = min(ph, bot + pad)
-            band = pixels[t_lo:b_hi, x0:x1].astype(np.float32)
-            step = np.abs(np.diff(band, axis=1))
-            if step.ndim == 3:
-                step = step.max(axis=2)
-            t_off = top - t_lo
-            b_off = bot - t_lo
-            core = step[t_off:b_off, :]
-            if core.size > 0:
-                full_cross = (core >= _RULE_STEP).mean(axis=0) >= 0.90
-                t_mar = step[:t_off, :]
-                b_mar = step[b_off:, :]
-                has_margin = np.zeros(step.shape[1], dtype=bool)
-                if t_mar.size > 0:
-                    has_margin |= (t_mar >= _RULE_STEP).mean(axis=0) >= 0.85
-                if b_mar.size > 0:
-                    has_margin |= (b_mar >= _RULE_STEP).mean(axis=0) >= 0.85
-                if t_mar.size == 0 and b_mar.size == 0:
-                    has_margin[:] = True
-                if bool((full_cross & has_margin).any()):
-                    return False
+    if px != cx and pixels.ndim == 3:
+        # 4-connected BGR surface reachability inside the tight button-height
+        # ROI catches 1px gaps, rounded corners, and smooth-gradient touching
+        # controls regardless of where the OCR box edge sits.
+        rx0 = max(0, min(bx, px))
+        rx1 = min(pw, max(bx + bw, px + 1))
+        ry0 = max(0, min(by, py))
+        ry1 = min(ph, max(by + bh, py + 1))
+        if rx1 - rx0 >= 2 and ry1 - ry0 >= 2:
+            roi = pixels[ry0:ry1, rx0:rx1]
+            grad = _local_gradient(roi)
+            flat = grad < 10.0
+            bl_x0 = max(0, bx - rx0)
+            bl_x1 = min(rx1 - rx0, bx + bw - rx0)
+            bl_y0 = max(0, by - ry0)
+            bl_y1 = min(ry1 - ry0, by + bh - ry0)
+            box_flat = flat[bl_y0:bl_y1, bl_x0:bl_x1]
+            if box_flat.any():
+                seed = np.zeros(roi.shape[:2], dtype=bool)
+                if (
+                    bl_x1 - bl_x0 >= 4
+                    and flat[bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1].any()
+                ):
+                    seed[bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1] = flat[
+                        bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1
+                    ]
+                else:
+                    seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_flat
+                reached = surface_reachable(roi, seed, max_step=12.0)
+                pt_x, pt_y = px - rx0, py - ry0
+                if not reached[pt_y, pt_x]:
+                    # Allow a click directly on a foreground glyph pixel inside
+                    # the same control (its immediate 3x3 neighborhood touches
+                    # the reached background surface) while refusing any point
+                    # across a seam or gap.
+                    inside_box = bx <= px < bx + bw and by <= py < by + bh
+                    if not inside_box:
+                        return False
+                    ya, yb = max(0, pt_y - 1), min(roi.shape[0], pt_y + 2)
+                    xa, xb = max(0, pt_x - 1), min(roi.shape[1], pt_x + 2)
+                    if not bool(reached[ya:yb, xa:xb].any()):
+                        return False
     return True
 
 
