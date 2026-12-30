@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import hashlib
 import os
 import shutil
@@ -27,13 +28,8 @@ from typing import Optional
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
+except ImportError:  # pragma: no cover - Windows path
     fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX path
-    msvcrt = None  # type: ignore[assignment]
 
 
 def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -86,23 +82,28 @@ def _temporary(path: Path) -> Path:
 def _publish_lock(paths: dict[Path, str]) -> Iterator[None]:
     """Serialize multi-file report publication with OS kernel locks.
 
-    On POSIX, locks each output parent directory in canonical order via
-    ``fcntl.flock``: creates zero extra files, is immune to case-insensitive
-    filename aliases (``r.json`` vs ``R.JSON``), symlinks, and ``TMPDIR``
-    differences, and is released automatically by the kernel on crash.
-    On Windows, locks an output-adjacent lock file via ``msvcrt.locking``
-    using case-folded canonical paths.
+    On POSIX, deduplicates and orders output parent directories by
+    ``(st_dev, st_ino)`` and locks each via ``fcntl.flock``: creates zero
+    files, avoids self-deadlock on case-insensitive directory aliases
+    (``reports/`` vs ``REPORTS/``), ignores ``TMPDIR``, and auto-releases on
+    crash. On Windows, uses a kernel named mutex (``CreateMutexW``) keyed by
+    case-normalized resolved directories (zero files, auto-released on crash).
     """
 
     if len(paths) <= 1:
         yield
         return
-    dirs = sorted({p.parent.resolve() for p in paths}, key=str)
     if fcntl is not None:
+        by_inode: dict[tuple[int, int], Path] = {}
+        for p in paths:
+            directory = p.parent.resolve()
+            st = os.stat(directory)
+            key = (int(st.st_dev), int(st.st_ino))
+            by_inode.setdefault(key, directory)
         fds: list[int] = []
         try:
-            for directory in dirs:
-                fd = os.open(str(directory), os.O_RDONLY)
+            for key in sorted(by_inode):
+                fd = os.open(str(by_inode[key]), os.O_RDONLY)
                 fds.append(fd)
                 fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -113,23 +114,32 @@ def _publish_lock(paths: dict[Path, str]) -> Iterator[None]:
                 finally:
                     os.close(fd)
         return
-    if msvcrt is not None:  # pragma: no cover - Windows path
-        canonical = sorted(
-            os.path.normcase(str(p.parent.resolve() / p.name)) for p in paths
-        )
-        lock_key = hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()[:16]
-        lock_path = dirs[0] / f".expected-reconcile.{lock_key}.lock"
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    windll = getattr(ctypes, "windll", None)
+    if windll is not None:  # pragma: no cover - Windows path
+        dirs = sorted({os.path.normcase(str(p.parent.resolve())) for p in paths})
+        kernel32 = windll.kernel32
+        handles: list[int] = []
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            for d in dirs:
+                digest = hashlib.sha256(d.encode("utf-8")).hexdigest()[:32]
+                handle = int(
+                    kernel32.CreateMutexW(
+                        None, False, f"Local\\OpenAdaptExpectedReconcile_{digest}"
+                    )
+                )
+                if not handle:
+                    raise OSError(f"CreateMutexW failed for {d}")
+                handles.append(handle)
+                wait_rc = int(kernel32.WaitForSingleObject(handle, 0xFFFFFFFF))
+                if wait_rc not in (0x00000000, 0x00000080):  # OBJECT_0 or ABANDONED
+                    raise OSError(f"WaitForSingleObject failed: {wait_rc}")
+            yield
         finally:
-            os.close(fd)
+            for handle in reversed(handles):
+                try:
+                    kernel32.ReleaseMutex(handle)
+                finally:
+                    kernel32.CloseHandle(handle)
         return
     yield
 

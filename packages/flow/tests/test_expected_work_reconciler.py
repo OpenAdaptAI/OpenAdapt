@@ -1965,3 +1965,19 @@ def test_publish_cleanup_attempts_all_remaining_deletions_before_raising(
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".r.")]
     assert len(leftovers) == 1
     assert len(unlinked) >= 1
+
+
+def test_publish_lock_does_not_self_deadlock_on_directory_alias(
+    tmp_path: Path,
+) -> None:
+    """Two aliases to the same directory (symlink or case alias) lock the inode once."""
+    real_dir = tmp_path / "reports"
+    real_dir.mkdir()
+    alias_dir = tmp_path / "REPORTS_LINK"
+    alias_dir.symlink_to(real_dir)
+    out_json = real_dir / "r.json"
+    out_html = alias_dir / "r.html"
+    cli_expected_reconcile._publish({out_json: "j", out_html: "h"})
+    assert out_json.read_text(encoding="utf-8") == "j"
+    assert (real_dir / "r.html").read_text(encoding="utf-8") == "h"
+    assert sorted(p.name for p in real_dir.iterdir()) == ["r.html", "r.json"]
