@@ -454,11 +454,11 @@ def _process_at(x: int, y: int) -> int:
     """
     try:
         user32 = _user32_factory()
-        under = user32.window_from_point(x, y)
-        root = (user32.ancestor(under, _GA_ROOT) or under) if under else 0
-        return int(user32.pid_of(root)) if root else _UNKNOWN_PROCESS
-    except Exception:  # noqa: BLE001 - an unreadable window is an unknown app
+    except (AttributeError, OSError):  # Win32 is not available here.
         return _UNKNOWN_PROCESS
+    under = user32.window_from_point(x, y)
+    root = (user32.ancestor(under, _GA_ROOT) or under) if under else 0
+    return (user32.pid_of(root) if root else 0) or _UNKNOWN_PROCESS
 
 
 def _require_key_target() -> None:
