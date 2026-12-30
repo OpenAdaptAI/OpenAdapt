@@ -409,6 +409,81 @@ def _guarded_key_chord(gui: Any, keys: list[str], guard: Any) -> None:
 #: front after it. None until a click is delivered.
 _INPUT_TARGET: dict[str, Optional[tuple[int, int]]] = {"window": None}
 
+#: Stands for an app that was acted on but could not be identified. No window
+#: belongs to process 0, so it never matches the app in front.
+_UNKNOWN_PROCESS = 0
+
+#: The process that owns the window last clicked, dragged from or acted on:
+#: unguarded key presses must go to that app. None before the first action and
+#: after a chord that switches apps; ``_UNKNOWN_PROCESS`` refuses every key.
+_KEY_TARGET: dict[str, Optional[int]] = {"process": None}
+
+_WINDOWS_KEYS = frozenset({"win", "winleft", "winright"})
+_ALT_KEYS = frozenset({"alt", "altleft", "altright"})
+_MODIFIER_KEYS = _ALT_KEYS | {
+    "ctrl",
+    "ctrlleft",
+    "ctrlright",
+    "shift",
+    "shiftleft",
+    "shiftright",
+}
+
+
+def _switches_window(keys: list[str]) -> bool:
+    """Whether Windows itself takes this chord, to change the window in front.
+
+    Keys go down in order, so only modifiers may come before the Windows key
+    or before Alt's Tab or Esc: any other key would reach the app in front.
+    """
+    for index, key in enumerate(keys):
+        if key in _WINDOWS_KEYS:
+            return True
+        if key not in _MODIFIER_KEYS:
+            return key in {"tab", "esc", "escape"} and not _ALT_KEYS.isdisjoint(
+                keys[:index]
+            )
+    return False
+
+
+def _process_at(x: int, y: int) -> int:
+    """The process that owns the window under a point, or ``_UNKNOWN_PROCESS``.
+
+    Read before the pointer acts: the app in front afterwards can be another
+    one that came up meanwhile, or the clicked app may not be in front yet.
+    """
+    try:
+        user32 = _user32_factory()
+    except (AttributeError, OSError):  # Win32 is not available here.
+        return _UNKNOWN_PROCESS
+    under = user32.window_from_point(x, y)
+    root = (user32.ancestor(under, _GA_ROOT) or under) if under else 0
+    return (user32.pid_of(root) if root else 0) or _UNKNOWN_PROCESS
+
+
+def _require_key_target() -> None:
+    """Refuse a key press when another app is in front of the last target (#2809).
+
+    Only the process is compared: Enter often belongs to a dialog that the
+    same app has just opened, and that dialog is a different window.
+    """
+    target = _KEY_TARGET["process"]
+    if target is None:
+        return
+    foreground = _foreground_process_id()
+    if target == _UNKNOWN_PROCESS or foreground is None:
+        raise AgentRequestError(
+            503,
+            "input_focus_unavailable",
+            "cannot tell whether the app last acted on is in front; no key was sent",
+        )
+    if foreground != target:
+        raise AgentRequestError(
+            409,
+            "input_focus_not_target",
+            "the foreground app is not the one last acted on; no key was sent",
+        )
+
 
 def _perform_input(
     payload: dict[str, Any],
@@ -462,6 +537,7 @@ def _perform_input(
         import pyautogui  # noqa: PLC0415 - Windows-only, lazy by design
 
         pyautogui.FAILSAFE = False
+        _KEY_TARGET["process"] = _process_at(x, y)
         if double:
             pyautogui.doubleClick(x, y, button=button)
         else:
@@ -485,6 +561,8 @@ def _perform_input(
         import pyautogui  # noqa: PLC0415 - Windows-only, lazy by design
 
         pyautogui.FAILSAFE = False
+        # The button goes down in the start window, which is what activates it.
+        _KEY_TARGET["process"] = _process_at(x, y)
         down_sent = False
         try:
             pyautogui.moveTo(x, y)
@@ -583,12 +661,19 @@ def _perform_input(
         import pyautogui  # noqa: PLC0415 - Windows-only, lazy by design
 
         pyautogui.FAILSAFE = False
+        switches_window = _switches_window(keys)
+        if not callable(keyboard_guard) and not switches_window:
+            _require_key_target()
         if callable(keyboard_guard):
             _guarded_key_chord(pyautogui, keys, keyboard_guard)
         elif len(keys) == 1:
             pyautogui.press(keys[0])
         else:
             pyautogui.hotkey(*keys)
+        if switches_window:
+            # The next app is not known yet.
+            _INPUT_TARGET["window"] = None
+            _KEY_TARGET["process"] = None
         return _delivery_receipt("physical_press", native=False)
 
     if set(data) != {"action", "horizontal_notches", "vertical_notches"}:
@@ -2230,7 +2315,12 @@ def _perform_uia_initialized(
     role = candidate.get("role")
     user32 = _user32_factory() if os.name == "nt" else None
     if user32 is not None:
-        _window_guard(user32, _window_handle(control), tuple(candidate["point"]))
+        hwnd = _window_handle(control)
+        _window_guard(user32, hwnd, tuple(candidate["point"]))
+        # Read before acting: the action may close the window.
+        target_process = (
+            user32.pid_of(user32.ancestor(hwnd, _GA_ROOT) or hwnd) or _UNKNOWN_PROCESS
+        )
     try:
         if role in {"button", "link", "menuitem"}:
             hwnd = _control_value(control, "NativeWindowHandle", 0)
@@ -2262,12 +2352,17 @@ def _perform_uia_initialized(
             raise AgentRequestError(
                 409, "native_action_unavailable", "no native action pattern"
             )
-    except AgentRequestError:
+    except AgentRequestError as exc:
+        if user32 is not None and exc.code == "delivery_uncertain":
+            # The action may have reached this app, so later keys belong there.
+            _KEY_TARGET["process"] = target_process
         raise
     except Exception as exc:  # noqa: BLE001
         raise AgentRequestError(
             409, "native_action_failed", "native UIA action failed"
         ) from exc
+    if user32 is not None:
+        _KEY_TARGET["process"] = target_process
     return {
         "status": "ok",
         "candidate_count": 1,
