@@ -649,3 +649,126 @@ def test_110_percent_zoomed_empty_50x22_button_refuses_5x5_corner_x(tmp_path):
     )
     assert backend.events == []
     _refused(result.error, result, "patch_mismatch")
+
+
+@pytest.mark.parametrize("divider_kind", ["step10", "inset_white"])
+def test_compact_buttons_with_subtle_or_inset_divider_refuse_click_in_delete(
+    tmp_path, divider_kind
+):
+    """Both a step-10 full-height divider and an inset white divider at x=209 must refuse Delete."""
+    img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(13)
+    draw.rectangle((181, 202, 288, 217), fill=(37, 99, 235))
+    if divider_kind == "step10":
+        draw.line((209, 202, 209, 217), fill=(27, 89, 225), width=1)
+    else:
+        draw.line((209, 203, 209, 216), fill=(255, 255, 255), width=1)
+    draw.text((195, 210), "Edit", fill=(255, 255, 255), font=font, anchor="mm")
+    draw.text((248, 210), "Delete", fill=(255, 255, 255), font=font, anchor="mm")
+    png = _png(img)
+    edit_crop = _crop(png, (181, 202, 28, 16))
+    error, result, backend = _act(
+        tmp_path, (212, 210), checked=png, label="Edit", crop=edit_crop
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+
+
+def test_tight_glyph_with_zero_flat_pixels_refuses_click_outside_box():
+    """Missing surface evidence inside a tight OCR box ('8') must refuse points outside it."""
+    import numpy as np
+
+    from openadapt_flow.runtime.replay.pixel_recheck import _point_in_same_control
+
+    img = Image.new("RGB", (320, 120), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((194, 202 - 150, 206, 217 - 150), fill=(37, 99, 235))
+    draw.text(
+        (201, 210 - 150),
+        "8",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    draw.rectangle((209, 202 - 150, 265, 217 - 150), fill=(220, 38, 38))
+    arr = np.array(img)[:, :, ::-1]
+    assert _point_in_same_control((198, 55, 6, 10), (211, 60), arr) is False
+
+
+def test_delete_8_stays_joined_with_1px_padding():
+    """10px 'Delete 8' with 1px OCR padding must not be truncated to 'Delete'."""
+    import numpy as np
+
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    img = Image.new("RGB", (320, 120), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((40, 40, 260, 76), fill=(37, 99, 235))
+    draw.text(
+        (61, 58),
+        "Delete 8",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(10),
+        anchor="lm",
+    )
+    arr = np.array(img)[:, :, ::-1]
+    assert _same_label((60, 53, 31, 10), (92, 53, 7, 10), arr) is True
+
+
+def test_banded_empty_button_refuses_orange_delete_and_accepts_intact(tmp_path):
+    """4px horizontally banded empty button must refuse orange 'Delete' and match intact."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    draw = ImageDraw.Draw(ref_img)
+    draw.text((70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28))
+    for row in range(cy - 11, cy + 11):
+        color = (37, 99, 235) if ((row - (cy - 11)) // 4) % 2 == 0 else (37, 99, 215)
+        draw.line((cx - 25, row, cx + 24, row), fill=color)
+    live_img = ref_img.copy()
+    ImageDraw.Draw(live_img).text(
+        (cx, cy),
+        "Delete",
+        fill=(255, 104, 0),
+        font=ImageFont.load_default(14),
+        anchor="mm",
+    )
+    ref_png = _png(ref_img)
+    crop = _crop(ref_png, (x, y, w, h))
+    intact = verify_landing_zone(ref_png, (cx, cy), reference_crop_png=crop)
+    assert intact.corroborated and intact.patch_similarity > 0.99
+    mutated = verify_landing_zone(_png(live_img), (cx, cy), reference_crop_png=crop)
+    assert not mutated.corroborated and mutated.reason == "patch_mismatch"
+
+
+def test_intact_110_percent_lanczos_empty_50x22_button_still_matches():
+    """Positive control: intact 110% Lanczos 50x22 empty button must corroborate."""
+    cx, cy = 195, 222
+    w, h = 64, 36
+    x, y = cx - w // 2, cy - h // 2
+    ref_img = Image.new("RGB", (400, 320), (245, 245, 245))
+    ImageDraw.Draw(ref_img).text(
+        (70, 30), "Orders", fill=(0, 0, 0), font=ImageFont.load_default(28)
+    )
+    ImageDraw.Draw(ref_img).rectangle(
+        (cx - 25, cy - 11, cx + 24, cy + 10), fill=(37, 99, 235)
+    )
+    zoomed = ref_img.resize((440, 352), resample=Image.Resampling.LANCZOS)
+    got = verify_landing_zone(
+        _png(zoomed), (215, 244), reference_crop_png=_crop(_png(ref_img), (x, y, w, h))
+    )
+    assert got.corroborated and got.patch_similarity > 0.90
+
+
+@pytest.mark.parametrize(("label", "pt"), [("Save", (192, 222)), ("Pay", (196, 222))])
+def test_ordinary_glyph_clicks_on_form_buttons_keep_their_label(tmp_path, label, pt):
+    """Clicking directly on an antialiased glyph stroke inside 'Save' or 'Pay' must corroborate."""
+    from tests.test_landing_zone_witness import OPEN, _form
+
+    png = _form(label=label)
+    err, _res, backend = _act(
+        tmp_path, pt, checked=png, label=label, crop=_crop(png, OPEN)
+    )
+    assert err is None and backend.events == [("click", *pt)]

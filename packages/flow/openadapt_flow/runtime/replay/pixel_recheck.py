@@ -150,18 +150,8 @@ def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
         right_flat = flat[ry_a:ry_b, rx_a:rx_b]
         if not left_flat.any() or not right_flat.any():
             return True
-        if lx1 - lx0 >= 4 and flat[ly0:ly1, lx0 + 1 : lx1 - 1].any():
-            seed[ly0:ly1, lx0 + 1 : lx1 - 1] = flat[ly0:ly1, lx0 + 1 : lx1 - 1]
-        else:
-            seed[ly0:ly1, lx0:lx1] = left_flat
-        reached = surface_reachable(roi, seed, max_step=12.0)
-        if rx_b - rx_a >= 4 and flat[ry_a:ry_b, rx_a + 1 : rx_b - 1].any():
-            return bool(
-                (
-                    reached[ry_a:ry_b, rx_a + 1 : rx_b - 1]
-                    & flat[ry_a:ry_b, rx_a + 1 : rx_b - 1]
-                ).any()
-            )
+        seed[ly0:ly1, lx0:lx1] = left_flat
+        reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
         return bool((reached[ry_a:ry_b, rx_a:rx_b] & right_flat).any())
     if apart_x > 0 or apart_y > height:
         return False
@@ -228,9 +218,29 @@ def _point_in_same_control(
                 if bool((full_cross & has_margin).any()):
                     return False
     if px != cx and pixels.ndim == 3:
+        inside_box = bx <= px < bx + bw and by <= py < by + bh
+        # Central-band vertical divider check strictly outside the OCR box:
+        # catches inset vertical dividers (whose top/bottom 1px ends leave a
+        # tiny path around the divider) without touching glyphs inside box.
+        if px >= bx + bw or px < bx:
+            gap_x0 = max(0, bx + bw if px >= bx + bw else px)
+            gap_x1 = min(pw, px + 1 if px >= bx + bw else bx)
+            gap_top = max(0, min(by, py))
+            gap_bot = min(ph, max(by + bh, py + 1))
+            inset = max(0, (gap_bot - gap_top) // 4)
+            mid_top, mid_bot = gap_top + inset, gap_bot - inset
+            if mid_bot - mid_top < 4:
+                mid_top, mid_bot = gap_top, gap_bot
+            if gap_x1 - gap_x0 >= 2 and mid_bot - mid_top >= 4:
+                gap_band = pixels[mid_top:mid_bot, gap_x0:gap_x1].astype(np.float32)
+                gap_step = np.abs(np.diff(gap_band, axis=1))
+                if gap_step.ndim == 3:
+                    gap_step = gap_step.max(axis=2)
+                if bool(((gap_step >= _RULE_STEP).mean(axis=0) >= 0.85).any()):
+                    return False
         # 4-connected BGR surface reachability inside the tight button-height
-        # ROI catches 1px gaps, rounded corners, and smooth-gradient touching
-        # controls regardless of where the OCR box edge sits.
+        # ROI catches 1px gaps, rounded corners, step>=8 dividers, and
+        # smooth-gradient touching controls.
         rx0 = max(0, min(bx, px))
         rx1 = min(pw, max(bx + bw, px + 1))
         ry0 = max(0, min(by, py))
@@ -238,16 +248,21 @@ def _point_in_same_control(
         if rx1 - rx0 >= 2 and ry1 - ry0 >= 2:
             roi = pixels[ry0:ry1, rx0:rx1]
             grad = _local_gradient(roi)
-            flat = grad < 10.0
+            flat = grad < _RULE_STEP
             bl_x0 = max(0, bx - rx0)
             bl_x1 = min(rx1 - rx0, bx + bw - rx0)
             bl_y0 = max(0, by - ry0)
             bl_y1 = min(ry1 - ry0, by + bh - ry0)
             box_flat = flat[bl_y0:bl_y1, bl_x0:bl_x1]
-            if box_flat.any():
+            if not box_flat.any():
+                # Missing surface evidence never authorizes a click outside box.
+                if not inside_box:
+                    return False
+            else:
                 seed = np.zeros(roi.shape[:2], dtype=bool)
                 if (
-                    bl_x1 - bl_x0 >= 4
+                    not inside_box
+                    and bl_x1 - bl_x0 >= 4
                     and flat[bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1].any()
                 ):
                     seed[bl_y0:bl_y1, bl_x0 + 1 : bl_x1 - 1] = flat[
@@ -255,18 +270,16 @@ def _point_in_same_control(
                     ]
                 else:
                     seed[bl_y0:bl_y1, bl_x0:bl_x1] = box_flat
-                reached = surface_reachable(roi, seed, max_step=12.0)
+                reached = surface_reachable(roi, seed, max_step=_RULE_STEP)
                 pt_x, pt_y = px - rx0, py - ry0
                 if not reached[pt_y, pt_x]:
-                    # Allow a click directly on a foreground glyph pixel inside
-                    # the same control (its immediate 3x3 neighborhood touches
-                    # the reached background surface) while refusing any point
-                    # across a seam or gap.
-                    inside_box = bx <= px < bx + bw and by <= py < by + bh
+                    # Allow a click on a foreground glyph stroke inside box
+                    # (its 3px neighborhood reaches the box's background) while
+                    # refusing any point outside box across a seam or gap.
                     if not inside_box:
                         return False
-                    ya, yb = max(0, pt_y - 1), min(roi.shape[0], pt_y + 2)
-                    xa, xb = max(0, pt_x - 1), min(roi.shape[1], pt_x + 2)
+                    ya, yb = max(0, pt_y - 3), min(roi.shape[0], pt_y + 4)
+                    xa, xb = max(0, pt_x - 3), min(roi.shape[1], pt_x + 4)
                     if not bool(reached[ya:yb, xa:xb].any()):
                         return False
     return True

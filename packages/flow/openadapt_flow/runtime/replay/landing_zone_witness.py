@@ -569,13 +569,18 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
-        # Scale-aware BGR local-gradient envelope: comparing candidate BGR
-        # gradients against the dilated reference gradient catches isoluminant
-        # colored text (e.g. orange on blue) and zoomed corner icons (halo=1 at
-        # <=1.15x, halo=2 at 1.25x-1.5x) while keeping identical borders at 0.0.
-        halo = 1 if scale <= 1.15 else 2
+        # Scale-aware BGR local-gradient envelope: halo=1 at 1.0x and halo=2
+        # at non-1.0x scales avoids Lanczos ringing on intact zoomed borders
+        # while catching newly drawn corner icons (110%+) and isoluminant or
+        # banded-background text (excess >= max(10, 0.75 * env) where env < 45,
+        # or excess >= 2 * env anywhere).
+        halo = 1 if abs(scale - 1.0) <= 0.01 else (2 if scale <= 1.3 else 3)
         ref_grad_env = _dilate_gray(_local_gradient(template_color), halo)
-        flat_mask = ref_grad_env < _EDGE_STEP
+        excess_thresh = np.where(
+            ref_grad_env < 45.0,
+            np.maximum(10.0, 0.75 * ref_grad_env),
+            2.0 * ref_grad_env,
+        )
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
@@ -608,7 +613,8 @@ def _patch_similarity(
                         else cand_gray
                     )
                     excess = _local_gradient(cand_color) - ref_grad_env
-                    if int(((excess >= 10.0) & flat_mask).sum()) >= 4:
+                    if int((excess >= excess_thresh).sum()) >= 4:
+                        blocked_cross_boundary = max(blocked_cross_boundary, raw_score)
                         score = (
                             0.0  # new text/icon appeared where reference was uniform
                         )
