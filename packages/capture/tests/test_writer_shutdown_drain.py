@@ -324,3 +324,30 @@ def test_writer_never_swallows_a_write_error(tmp_path, perf_q):
             terminate,
             started,
         )
+
+
+def test_png_drivers_initialized_before_capture_startup(monkeypatch, tmp_path):
+    """The first writer must never have to finish an inherited Pillow import."""
+    from PIL import Image
+
+    from openadapt_capture import recorder
+
+    monkeypatch.setattr(recorder.config, "RECORD_BROWSER_EVENTS", False)
+    monkeypatch.setattr(recorder.config, "RECORD_VIDEO", False)
+    monkeypatch.setattr(recorder.config, "RECORD_IMAGES", True)
+    drivers_ready = False
+    preinit = Image.preinit
+
+    def load_drivers():
+        nonlocal drivers_ready
+        preinit()
+        drivers_ready = "PNG" in Image.SAVE
+
+    def stop_at_capture(*args, **kwargs):
+        assert drivers_ready
+        raise recorder.DesktopCaptureError("synthetic display unavailable")
+
+    monkeypatch.setattr(Image, "preinit", load_drivers)
+    monkeypatch.setattr(recorder, "build_window_scope", stop_at_capture)
+    with pytest.raises(recorder.DesktopCaptureError, match="synthetic display unavailable"):
+        recorder.record("fixture", capture_dir=str(tmp_path), log_memory=False)
