@@ -456,6 +456,28 @@ class StructuralActionBackend(Protocol):
 
 
 @runtime_checkable
+class PageRecordsBackend(Protocol):
+    """Optional reading of typed rows from a page's own structure.
+
+    Used by the EXTRACT step (:mod:`openadapt_flow.records.web`). A backend
+    with no structured page (remote desktop, a canvas) does not implement it,
+    and an EXTRACT step on it halts.
+    """
+
+    def read_page_records(
+        self, plan: dict[str, Any], frame_path: tuple[str, ...] = ()
+    ) -> Optional[dict[str, Any]]:
+        """Read the rows in one instant; ``None`` when the page can't be read yet."""
+        ...
+
+    def page_control(
+        self, role: str, name: str, frame_path: tuple[str, ...] = ()
+    ) -> Optional[dict[str, Any]]:
+        """Find the next-page control without clicking it."""
+        ...
+
+
+@runtime_checkable
 class NativeStructuralActionBackend(Protocol):
     """Optional native element actuation after governed structural resolution.
 

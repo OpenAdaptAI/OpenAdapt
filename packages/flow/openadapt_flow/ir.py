@@ -57,6 +57,7 @@ from openadapt_flow.job_authoring import (
     validate_authoring_model_json,
 )
 from openadapt_flow.qualification_faults import FaultMutationReceipt
+from openadapt_flow.records import schema as records_schema
 from openadapt_flow.records.schema import FieldRead, FieldSpec, GradeGate, ReadProof
 
 if TYPE_CHECKING:
@@ -120,7 +121,7 @@ class ActionKind(str, Enum):
     # wrong window (docs/MULTI_SURFACE.md).
     SWITCH_SURFACE = "switch_surface"
     SECOND_FACTOR = "second_factor"  # a person's sign-in code (second_factor.py)
-    #: Extract structured fields or table rows from the current view without writing.
+    #: Read typed rows from the web page (``records.schema.ExtractStepSpec``).
     EXTRACT = "extract"
     #: Advance through paginated views until end-of-list with completeness checks.
     PAGINATE_UNTIL_EOF = "paginate_until_eof"
@@ -2470,6 +2471,7 @@ class Step(BaseModel):
     # Reading records (openadapt_flow.records). Both OPTIONAL and additive.
     # ``read`` is required on, and valid only on, a READ step.
     read: Optional[ReadStepSpec] = None
+    extract: Optional[records_schema.ExtractStepSpec] = None  # EXTRACT steps only
     # ``read_gate``: the minimum read grade this step accepts for values read
     # earlier in the run (by field name). Below it, missing, or still under
     # review => HALT before acting. Meant for steps that write read values
@@ -2569,7 +2571,8 @@ class Step(BaseModel):
     def _serialize_compatible(self, handler: Any) -> dict[str, Any]:
         """Keep steps without a selected-record parameter byte-identical."""
         data: dict[str, Any] = handler(self)
-        for key in ("target_param", "one_time", "native_selection", "choice"):
+        newer = ("target_param", "one_time", "native_selection", "choice", "extract")
+        for key in newer:
             if getattr(self, key) is None:
                 data.pop(key, None)
         return data
@@ -2596,10 +2599,7 @@ class Step(BaseModel):
     def _validate_rich_action_contract(self) -> "Step":
         if self.action is not ActionKind.DRAG and self.drag_end_anchor is not None:
             raise ValueError("drag_end_anchor is valid only for DRAG steps")
-        if (self.action is ActionKind.READ) != (self.read is not None):
-            raise ValueError("a READ step needs `read`, and only READ steps may set it")
-        if self.action is ActionKind.READ and self.risk != "reversible":
-            raise ValueError("a READ step never writes, so its risk is reversible")
+        records_schema.check_step(self)
 
         if self.action is ActionKind.HOTKEY:
             if not self.key or not self.modifiers:
@@ -5265,6 +5265,7 @@ class StepResult(BaseModel):
     postcondition_page_scale: Optional[float] = None
     #: READ steps only: the value read, with its channels, grade and region.
     field_read: Optional[FieldRead] = None
+    extraction: Optional[records_schema.ExtractResult] = None  # EXTRACT only
     # The first identity check on this step mismatched WHILE the screen was
     # still changing (its identity band differed in a frame taken right
     # after the read, or the page reported activity), so one more check ran
@@ -5325,10 +5326,9 @@ class StepResult(BaseModel):
             data.pop("server_responses", None)
         if isinstance(data, dict) and not self.check_to_click:
             data.pop("check_to_click", None)
-        if isinstance(data, dict) and self.scroll_target_ready_before is None:
-            data.pop("scroll_target_ready_before", None)
-        if isinstance(data, dict) and self.duplicate_check is None:
-            data.pop("duplicate_check", None)
+        for key in ("scroll_target_ready_before", "duplicate_check", "extraction"):
+            if isinstance(data, dict) and getattr(self, key) is None:
+                data.pop(key, None)
         return data
 
 

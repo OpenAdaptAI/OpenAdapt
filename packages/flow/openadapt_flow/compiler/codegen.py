@@ -115,6 +115,10 @@ def _step_call(step: Step) -> str:
             f"    record[{step.read.field.name!r}] = "
             f"flow.read({step.read.field.kind!r}, region={step.read.region!r})"
         )
+    if step.action is ActionKind.EXTRACT and step.extract is not None:
+        schema = step.extract.record_schema
+        fields = [spec.name for spec in schema.fields]
+        return f"    rows[{schema.name!r}] = flow.extract({fields!r})"
     if step.action is ActionKind.SWITCH_SURFACE:
         return f"    flow.switch_surface({step.surface!r})"
     if step.action is ActionKind.SECOND_FACTOR:

@@ -195,6 +195,11 @@ def step_to_action(step: ir.Step) -> "Action":
             "READ is not representable in openadapt-types without losing its "
             "typed field and proof settings"
         )
+    if step.action is ir.ActionKind.EXTRACT:
+        raise ValueError(
+            "EXTRACT is not representable in openadapt-types without losing its "
+            "record schema and page checks"
+        )
     if step.action is ir.ActionKind.SWITCH_SURFACE:
         raise ValueError(
             "SWITCH_SURFACE is a flow-only control step with no openadapt-types "

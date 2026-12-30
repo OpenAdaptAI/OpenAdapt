@@ -44,6 +44,7 @@ from openadapt_flow.pagination import (
     PaginationStatus,
     paginate_until_eof,
 )
+from openadapt_flow.runtime import extract_step
 from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.typeahead import (
     DisambiguationResult,
@@ -1563,7 +1564,7 @@ def typeahead_contract_error(
 
 def handles_step_action(replayer: Any, step: Step, workflow: Workflow) -> bool:
     """Return True when clinic_hooks owns execution for ``step``."""
-    if step.action is ActionKind.PAGINATE_UNTIL_EOF:
+    if step.action in (ActionKind.EXTRACT, ActionKind.PAGINATE_UNTIL_EOF):
         return True
     return typeahead_owns_step(replayer, step, workflow)
 
@@ -1576,7 +1577,9 @@ def act_clinic_step(
     result: StepResult,
     workflow: Workflow,
 ) -> Optional[str]:
-    """Execute a PAGINATE_UNTIL_EOF or typeahead-owned step on Replayer."""
+    """Execute an EXTRACT, PAGINATE_UNTIL_EOF or typeahead-owned step on Replayer."""
+    if step.action is ActionKind.EXTRACT:
+        return extract_step.act(replayer, step, workflow, params, result)
     hooks = _get_clinic_hooks(replayer)
 
     def halt(message: str) -> str:

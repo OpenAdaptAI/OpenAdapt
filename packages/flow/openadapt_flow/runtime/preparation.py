@@ -47,6 +47,14 @@ def sealed_run_unsupported(self: Replayer, workflow: Workflow) -> Optional[str]:
     return None
 
 
+def _sends_no_input(step: Step) -> bool:
+    """A step that only looks: a wait, a read, or a one-page extract."""
+
+    if step.action is ActionKind.EXTRACT:
+        return step.extract is None or step.extract.next_page is None
+    return step.action in (ActionKind.READ, ActionKind.WAIT)
+
+
 def actuator_for(self: Replayer, binding: Any) -> Optional[Any]:
     """The actuator that runs ``binding``, or None when none can."""
 
@@ -138,7 +146,7 @@ def dry_run_preparation_refusal(
     if (
         error is None
         and getattr(self.approval_gate, "stops_before_any_input", False) is True
-        and (step.action not in (ActionKind.READ, ActionKind.WAIT) or step.effects)
+        and (not _sends_no_input(step) or step.effects)
     ):
         # A verifier may navigate a second UI session to snapshot a
         # record. Stop before that preparation as well as before input.

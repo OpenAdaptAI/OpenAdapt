@@ -568,6 +568,33 @@ class Recorder:
             event["label_text"] = label_text
         self.record_observed(event, before_png=png, structural_before={}, after_png=png)
 
+    def mark_extract(
+        self, spec: Any, *, params: Optional[dict[str, Any]] = None
+    ) -> Any:
+        """Read the page's rows with ``spec`` now, and record it as a step.
+
+        ``spec`` is an :class:`~openadapt_flow.records.schema.ExtractStepSpec`.
+        The rows are read once on the page that is showing, so a spec that
+        does not fit it is refused here instead of at replay; a next-page
+        control is not followed while recording. Returns the
+        :class:`~openadapt_flow.records.schema.ExtractResult` of this page.
+        The recording keeps the spec, never the rows. Compiles to an EXTRACT
+        step.
+        """
+
+        from openadapt_flow.records.web import extract_page
+
+        self._cancel_native_select()
+        shown = extract_page(self._backend, spec, params=params or self._params)
+        png = self._backend.screenshot()
+        self.record_observed(
+            {"kind": "extract", "extract": spec.model_dump(mode="json")},
+            before_png=png,
+            structural_before={},
+            after_png=png,
+        )
+        return shown
+
     def finish(self) -> Path:
         """Write ``meta.json`` and return the recording directory."""
         self._cancel_native_select()

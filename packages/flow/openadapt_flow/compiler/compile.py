@@ -3807,6 +3807,23 @@ def _compile_recording(
                     event,
                 )
             )
+        elif kind == "extract":
+            from openadapt_flow.records.schema import ExtractStepSpec
+
+            extract_spec = ExtractStepSpec.model_validate(event["extract"])
+            pending.append(
+                (
+                    Step(
+                        id=step_id,
+                        intent=f"read {extract_spec.record_schema.name} rows",
+                        action=ActionKind.EXTRACT,
+                        extract=extract_spec,
+                    ),
+                    before_png,
+                    after_png,
+                    event,
+                )
+            )
         elif kind == "switch_surface":
             target = str(event.get("surface") or "")
             from openadapt_flow.runtime.surfaces import url_origin
@@ -4100,7 +4117,7 @@ def _compile_recording(
             binding_observations[step.id] = event["submit_binding"]
             if event.get("form_values") is not None:
                 form_values[step.id] = event["form_values"]
-        if step.action in (ActionKind.SCROLL, ActionKind.READ):
+        if step.action in (ActionKind.SCROLL, ActionKind.READ, ActionKind.EXTRACT):
             continue  # see the scroll and read branches in pass 1
         if step.action is ActionKind.SWITCH_SURFACE:
             # The switch's screen identity: one stable text line from the

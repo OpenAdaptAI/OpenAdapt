@@ -39,6 +39,7 @@ from openadapt_flow.backends._frame_js import (  # noqa: F401 - re-exported
     _PROJECT_FRAME_POINT_JS,
 )
 from openadapt_flow.backends._page_quiescence import PageQuiescence
+from openadapt_flow.backends._page_records import PageRecords
 from openadapt_flow.backends._server_responses import ServerResponseLog
 from openadapt_flow.runtime.step_timing import timed_span
 
@@ -2420,7 +2421,7 @@ _CLICK_GUARD_JS = r"""
 """
 
 
-class PlaywrightBackend:
+class PlaywrightBackend(PageRecords):
     """`Backend` implementation over a Playwright sync-API `Page`.
 
     Attributes:
