@@ -3218,3 +3218,24 @@ class TestWindowCaptureLive:
         )
         with pytest.raises(WindowCaptureError, match="no window matching"):
             scope.capture_frame()
+
+
+def test_live_stream_does_not_refresh_idle_or_reorder(monkeypatch):
+    _fake_screencapturekit_modules(monkeypatch, {"status": 0, "display_time": 100})
+    monkeypatch.setattr(
+        window_capture_module,
+        "_pil_image_from_sample_buffer",
+        lambda _sample: Image.new("RGB", (20, 10)),
+    )
+    stream = window_capture_module._MacOSScreenCaptureKitStream(complete_only=True)
+    stream._receive_sample(0, object(), 0)
+    for status, stamp in [(1, 110), (0, 90)]:
+        sys.modules["CoreMedia"].CMSampleBufferGetSampleAttachmentsArray = (
+            lambda *_args: [{"status": status, "display_time": stamp}]
+        )
+        stream._receive_sample(0, object(), 0)
+        if status == 1:
+            assert stream._sequence == 1 and stream._last_display_time == 100
+    assert isinstance(stream._error, WindowCaptureError)
+    stream.close()
+    assert stream._last_complete_image is None

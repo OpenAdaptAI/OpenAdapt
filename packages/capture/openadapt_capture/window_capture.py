@@ -1449,7 +1449,8 @@ def _pil_image_from_sample_buffer(sample_buffer: object) -> "Image.Image":
 class _MacOSScreenCaptureKitStream:
     """One persistent desktop-independent stream for one exact window ID."""
 
-    def __init__(self, *, frame_rate: float | None = None) -> None:
+    def __init__(self, *, frame_rate: float | None = None, complete_only: bool = False) -> None:
+        self._complete_only = complete_only
         self._condition = threading.Condition()
         self._capture_lock = threading.RLock()
         self._stream = None
@@ -1532,6 +1533,12 @@ class _MacOSScreenCaptureKitStream:
         with self._condition:
             if generation != self._generation or self._closing or self._closed:
                 return
+            if self._complete_only and error is None:
+                # Idle must neither refresh nor overwrite an unread complete frame.
+                if image is None:
+                    return
+                if self._last_display_time is not None and display_time <= self._last_display_time:
+                    error = WindowCaptureError("non-increasing display time")
             self._sequence += 1
             self._last_status = status
             if display_time is not None:
@@ -1760,6 +1767,7 @@ class _MacOSScreenCaptureKitStream:
             except WindowCaptureError as exc:
                 stop_error = exc
         with self._condition:
+            self._last_complete_image = None
             self._stream = None
             self._delegate = None
             self._queue = None

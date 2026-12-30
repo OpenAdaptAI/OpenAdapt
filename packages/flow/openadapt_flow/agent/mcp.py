@@ -574,7 +574,15 @@ async def _run_stdio(
     guard: Any = None,
     teach: Any = None,
 ) -> None:
-    server = build_server(bridge, authoring=authoring, guard=guard, teach=teach)
+    try:
+        server = build_server(bridge, authoring=authoring, guard=guard, teach=teach)
+        await _serve_stdio_server(server)
+    finally:
+        if authoring is not None and authoring.live is not None:
+            authoring.live.stream.stop()
+
+
+async def _serve_stdio_server(server: Server) -> None:
     with _protected_stdout() as wire:
         kwargs = {"stdout": wire} if wire is not None else {}
         async with stdio_server(**kwargs) as (read_stream, write_stream):

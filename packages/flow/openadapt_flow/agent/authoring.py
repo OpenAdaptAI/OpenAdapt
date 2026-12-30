@@ -37,7 +37,10 @@ import sys
 import threading
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+
+if TYPE_CHECKING:
+    from openadapt_flow.agent.live import LiveTools
 
 from openadapt_flow.agent.bridge import BridgeError, ToolSpec
 
@@ -1277,7 +1280,11 @@ class AuthoringBridge:
         out_dir: Optional[Path | str] = None,
         screens: str = "off",
         scrubber_factory: Optional[Callable[[], Any]] = None,
+        live: LiveTools | None = None,
     ):
+        if live and screens != "off":
+            raise AuthoringError("live observations require screen sharing off")
+        self.live = live
         if screens not in AUTHORING_SCREEN_MODES:
             raise AuthoringError(
                 f"screens must be one of {', '.join(AUTHORING_SCREEN_MODES)}"
@@ -1294,6 +1301,11 @@ class AuthoringBridge:
         self._compiled_workflow_id: Optional[str] = None
 
     def handles(self, name: str) -> bool:
+        if self.live:
+            from openadapt_flow.agent.live import TOOLS
+
+            if name in TOOLS:
+                return True
         if name == AUTHORING_SCREEN_TOOL:
             return self._screens != "off"
         return name in AUTHORING_TOOLS
@@ -1547,6 +1559,20 @@ class AuthoringBridge:
                     annotations=_READ_ONLY,
                 )
             )
+        if self.live:
+            from openadapt_flow.agent.live import TOOLS
+
+            specs.extend(
+                ToolSpec(
+                    name=name,
+                    description=help_text,
+                    input_schema=_EMPTY_OBJECT,
+                    annotations=_LOCAL_HALT
+                    if name == "stop_observation"
+                    else _READ_ONLY,
+                )
+                for name, help_text in TOOLS.items()
+            )
         return specs
 
     def dispatch(
@@ -1562,6 +1588,14 @@ class AuthoringBridge:
         accepted a host-mediated confirmation (MCP form elicitation). Only
         ``admit`` reads it; nothing in ``arguments`` can stand in for it.
         """
+        if self.live:
+            from openadapt_flow.agent.live import TOOLS
+
+            if name in TOOLS:
+                _require_object(arguments, set())
+                return self.live.dispatch(name)
+            if name in {"pause_for_input", "stop_record"}:
+                self.live.stream.stop()
         if name == AUTHORING_SCREEN_TOOL and self._screens != "off":
             _require_object(arguments, set())
             return self._screen()
@@ -1781,6 +1815,8 @@ class AuthoringBridge:
         if has_point:
             kwargs["x"] = x
             kwargs["y"] = y
+        if self.live:
+            self.live.before_input("click", kwargs)
         raw = self._call("click", **kwargs)
         if isinstance(raw, Mapping) and raw.get("error") in {
             "stale_node",
@@ -1810,7 +1846,11 @@ class AuthoringBridge:
 
     def _halt(self, arguments: Optional[dict[str, Any]]) -> dict[str, Any]:
         _require_object(arguments, set())
-        raw = self._call("halt")
+        try:
+            raw = self._call("halt")
+        finally:
+            if self.live:
+                self.live.stream.stop()
         result = _public_result(raw)
         result.setdefault("status", "halted")
         if result.get("status") == "ok":
@@ -1835,6 +1875,8 @@ class AuthoringBridge:
             if not isinstance(node_id, str) or not node_id:
                 raise AuthoringError("node_id must be a string")
             kwargs["node_id"] = node_id
+        if self.live:
+            self.live.before_input("type_agent", kwargs)
         raw = self._call("type_agent", **kwargs)
         result = _public_result(raw)
         result.pop("text", None)
