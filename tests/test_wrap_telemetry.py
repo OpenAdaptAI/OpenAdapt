@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,8 +30,25 @@ def _home(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("OPENADAPT_HOME", str(tmp_path / "openadapt"))
 
 
+def _assert_uuid4_hex(value: object) -> None:
+    assert isinstance(value, str)
+    parsed = uuid.UUID(value)
+    assert parsed.version == 4 and value == parsed.hex
+
+
 def _clean(usage) -> None:
-    text = json.dumps(usage.sent)
+    stripped = []
+    for payload in usage.sent:
+        _assert_uuid4_hex(payload.get("distinct_id"))
+        props = dict(payload.get("properties") or {})
+        _assert_uuid4_hex(props.pop("session_id", None))
+        stripped.append(
+            {
+                **{k: v for k, v in payload.items() if k != "distinct_id"},
+                "properties": props,
+            }
+        )
+    text = json.dumps(stripped)
     for private in ("Jane", "Roe", "99812", "save_allergy", "chart", "penicillin"):
         assert private not in text
 
