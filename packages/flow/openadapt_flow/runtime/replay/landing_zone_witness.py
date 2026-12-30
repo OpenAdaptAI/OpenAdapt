@@ -521,7 +521,7 @@ def has_vertical_divider(
             col_px = pixels[surf_y0 + y_a : surf_y0 + y_b, cx_k].astype(np.float32)
             if (
                 float((np.abs(col_px - bg_color).max(axis=1) < step_thresh).mean())
-                >= 0.95
+                >= 0.90
             ):
                 count += 1
             else:
@@ -576,9 +576,10 @@ def has_vertical_divider(
             other[:, other.all(axis=0)] = False
             other_ys = np.nonzero(other.any(axis=1))[0]
             if other_ys.size > 0:
-                bar_color = np.median(
-                    band[y_top:y_bot, start : end + 1].reshape(-1, 3), axis=0
-                )
+                bar_px = band[y_top:y_bot, start : end + 1].reshape(-1, 3)
+                bar_dist = np.abs(bar_px - bg_color).max(axis=1)
+                bar_cut = float(np.percentile(bar_dist, 75))
+                bar_color = np.median(bar_px[bar_dist >= bar_cut], axis=0)
                 # Use the highest-contrast 25% of foreground pixels in `other`
                 # so antialiased halo fringes around glyphs cannot pull
                 # `text_color` away from the true ink color (e.g. white).
@@ -591,23 +592,30 @@ def has_vertical_divider(
                 # color (e.g. muted blue rule beside white text) with >=2px
                 # clean margin on one side and >=6px on the other is never a
                 # glyph of that label.
-                if min(l_clean, r_clean) >= 2 and bar_vs_text >= 32.0:
+                if min(l_clean, r_clean) >= 2 and bar_vs_text >= 48.0:
                     return True
                 text_y0 = int(other_ys.min())
                 text_y1 = int(other_ys.max()) + 1
-                # Bar adjacent to a glyph: accept when it extends below the
-                # text baseline while reaching cap-height (e.g. x=207 beside
-                # 't'), OR when it has >=1 clean flank on both sides and
-                # extends above cap-height (e.g. x=209), OR when its color
-                # differs from text and extends above/below. Never accepts
-                # capital 'L' in Logs/Layers/Language (r_clean==0, same color,
-                # same baseline).
-                if y_top <= text_y0 + 1 and (
-                    y_bot > text_y1
-                    or (
-                        y_top < text_y0
-                        and (min(l_clean, r_clean) >= 1 or bar_vs_text >= 32.0)
+                # Exclude leading capital 'L' (whose horizontal bottom foot
+                # extends >=3px right at y_bot-1 in the same ink color).
+                is_l_foot = False
+                if (
+                    r_clean == 0
+                    and l_clean >= 6
+                    and right_x + 3 <= pw
+                    and bar_vs_text < 48.0
+                ):
+                    foot_px = pixels[surf_y0 + y_bot - 1, right_x : right_x + 3].astype(
+                        np.float32
                     )
+                    if bool(
+                        (np.abs(foot_px - bar_color).max(axis=1) < step_thresh).all()
+                    ):
+                        is_l_foot = True
+                if (
+                    not is_l_foot
+                    and y_top <= text_y0 + 1
+                    and (y_top < text_y0 or y_bot > text_y1)
                 ):
                     return True
     return False
@@ -869,16 +877,25 @@ def _patch_similarity(
             halo = max(2, int(round(3.0 * scale)))
             base_thresh = 30.0
         if template_color.ndim == 3:
-            ref_envs = [
-                _dilate_gray(_local_gradient(template_color[:, :, ch]), halo)
+            ref_grads = [
+                _local_gradient(template_color[:, :, ch])
                 for ch in range(template_color.shape[2])
             ]
         else:
-            ref_envs = [_dilate_gray(_local_gradient(template_color), halo)]
+            ref_grads = [_local_gradient(template_color)]
+        ref_envs = [_dilate_gray(rg, halo) for rg in ref_grads]
+        ref_envs1 = (
+            [_dilate_gray(rg, 1) for rg in ref_grads]
+            if (empty_interior and abs(scale - 1.0) > 0.01)
+            else ref_envs
+        )
         # Exclude the outer 2px crop border from the tight flat-interior
         # threshold (10.0) so Lanczos resampling ringing from page background
         # just outside a tightly cropped button (e.g. OPEN at 75%/90%/110%)
-        # never triggers false new-content refusals.
+        # never triggers false new-content refusals. For resampled empty
+        # interiors, allow Lanczos-3 ringing up to 0.22 * env2 at distance 2px
+        # from an edge (tolerates high-contrast 218-level Stop/Pause edges at
+        # 90%/110% while catching low-contrast X/Delete on 75% 4px outlines).
         inner_mask = np.zeros((vh, vw), dtype=bool)
         if vh > 4 and vw > 4:
             inner_mask[2:-2, 2:-2] = True
@@ -887,12 +904,16 @@ def _patch_similarity(
                 (env < 4.0) & inner_mask,
                 10.0,
                 np.where(
-                    env < 45.0,
-                    np.maximum(base_thresh, 0.75 * env),
-                    2.0 * env,
+                    (env1 < 4.0) & inner_mask,
+                    np.maximum(10.0, 0.22 * env),
+                    np.where(
+                        env < 45.0,
+                        np.maximum(base_thresh, 0.75 * env),
+                        2.0 * env,
+                    ),
                 ),
             )
-            for env in ref_envs
+            for env, env1 in zip(ref_envs, ref_envs1)
         ]
         if template_color.ndim == 3:
             # Blend grayscale template scores with BGR channel scores when not
@@ -952,15 +973,15 @@ def _patch_similarity(
                     if cand_color.ndim == 3:
                         flagged = np.zeros(cand_gray.shape, dtype=bool)
                         strong = np.zeros(cand_gray.shape, dtype=bool)
-                        for ch_i, (env, thr) in enumerate(
-                            zip(ref_envs, excess_threshs)
+                        for ch_i, (env, env1, thr) in enumerate(
+                            zip(ref_envs, ref_envs1, excess_threshs)
                         ):
-                            ex_ch = _local_gradient(cand_color[:, :, ch_i]) - env
+                            ex_ch = _local_gradient(cand_color[:, :, ch_i]) - env1
                             flagged |= ex_ch >= thr
                             if empty_interior:
                                 strong |= (ex_ch >= 50.0) & (env < 45.0)
                     else:
-                        ex_g = _local_gradient(cand_color) - ref_envs[0]
+                        ex_g = _local_gradient(cand_color) - ref_envs1[0]
                         flagged = ex_g >= excess_threshs[0]
                         strong = (
                             (ex_g >= 50.0) & (ref_envs[0] < 45.0)

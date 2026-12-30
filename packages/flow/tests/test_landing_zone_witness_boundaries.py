@@ -819,3 +819,90 @@ def test_leading_capital_l_in_20px_buttons_is_not_mistaken_for_divider(
         tmp_path, pt, checked=p, label=label, crop=_crop(p, (140, 202, 111, 20))
     )
     assert err is None and b.events == [("click", *pt)]
+
+
+def test_white_divider_x209_and_75_percent_padded_empty_outlines_refuse(tmp_path):
+    """White divider x=209 y=203..214 and 75% Lanczos 32x18/40x18 empty outlines + 10px X refuse."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((176, 202, 288, 217), fill=(37, 99, 235))
+    d.line((209, 203, 209, 214), fill=(255, 255, 255), width=1)
+    d.text(
+        (195, 210),
+        "Edit",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    d.text(
+        (260, 210),
+        "Delete",
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(16),
+        anchor="mm",
+    )
+    p = _png(im)
+    for pt in ((213, 210), (216, 210)):
+        err, res, b = _act(
+            tmp_path, pt, checked=p, label="Edit", crop=_crop(p, (176, 192, 64, 36))
+        )
+        assert b.events == []
+        _refused(err, res, "label_mismatch")
+        g_c = verify_landing_zone(
+            p, pt, reference_crop_png=_crop(p, (176, 192, 64, 36))
+        )
+        assert not g_c.corroborated and g_c.patch_similarity == 0.0
+
+    cx, cy = 195, 222
+    for bw in (32, 40):
+        im_e = Image.new("RGB", (400, 320), (245, 245, 245))
+        ImageDraw.Draw(im_e).rounded_rectangle(
+            (cx - bw // 2, cy - 9, cx + bw - bw // 2 - 1, cy + 8),
+            radius=6,
+            fill=(37, 99, 235),
+            outline=(20, 60, 170),
+            width=4,
+        )
+        lv_e = im_e.copy()
+        ImageDraw.Draw(lv_e).text(
+            (cx, cy),
+            "X",
+            fill=(64, 126, 255),
+            font=ImageFont.load_default(10),
+            anchor="mm",
+        )
+        lv75 = lv_e.resize((300, 240), resample=Image.Resampling.LANCZOS)
+        g_e = verify_landing_zone(
+            _png(lv75),
+            (146, 166),
+            reference_crop_png=_crop(_png(im_e), (163, 204, 64, 36)),
+        )
+        assert not g_e.corroborated and g_e.patch_similarity == 0.0, bw
+
+
+@pytest.mark.parametrize(
+    ("label", "pt"),
+    [
+        ("Inbox", (171, 212)),
+        ("Info", (177, 212)),
+        ("Invoice", (164, 212)),
+        ("API", (210, 212)),
+    ],
+)
+def test_18px_capital_i_buttons_click_cleanly(tmp_path, label, pt):
+    """Positive controls: 18px Inbox, Info, Invoice, and API click cleanly across antialiased 'I'."""
+    im = Image.new("RGB", (400, 320), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle((140, 203, 250, 220), fill=(37, 99, 235))
+    d.text(
+        (195, 212),
+        label,
+        fill=(255, 255, 255),
+        font=ImageFont.load_default(18),
+        anchor="mm",
+    )
+    p = _png(im)
+    err, _res, b = _act(
+        tmp_path, pt, checked=p, label=label, crop=_crop(p, (140, 203, 111, 18))
+    )
+    assert err is None and b.events == [("click", *pt)]
