@@ -30,7 +30,12 @@ def failing_jobs(jobs: Iterable[dict]) -> list[dict]:
     return [job for job in jobs if job.get("conclusion") in FAILED]
 
 
-def render(failed: list[dict], run_url: str, sha: str) -> str:
+def render(
+    failed: list[dict],
+    run_url: str,
+    sha: str,
+    drift_note: str = "",
+) -> str:
     lines = [
         f"The [nightly full run]({run_url}) on main ({sha[:12]}) failed in "
         f"{len(failed)} job{'s' if len(failed) != 1 else ''}:",
@@ -39,11 +44,53 @@ def render(failed: list[dict], run_url: str, sha: str) -> str:
     lines += [
         f"- [{job['name']}]({job['html_url']}): {job['conclusion']}" for job in failed
     ]
+    if drift_note.strip():
+        lines += ["", drift_note.strip()]
     lines += [
         "",
         "The nightly run updates this issue and closes it when a full run passes.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _drift_dry_run_note(failed: list[dict], ref: str) -> str:
+    """Optional main-only dry-run drift triage hook.
+
+    Never runs on pull requests or forks (requires ``refs/heads/main``).
+    Any Exa or lookup failure is swallowed so it can never fail CI or alter
+    test verdicts.
+    """
+    if ref != "refs/heads/main" or not failed:
+        return ""
+    if os.environ.get("OPENADAPT_NIGHTLY_DRIFT_DRY_RUN", "0") != "1":
+        return ""
+    try:
+        from openadapt.drift.cases import DRIFT_CASES
+        from openadapt.drift.diagnose import diagnose_case
+
+        use_web = bool(os.environ.get("EXA_API_KEY"))
+        # Dry-run checks only the canary DriftBench signature; never sends raw CI logs.
+        rep = diagnose_case(
+            DRIFT_CASES[0].case_id,
+            web=use_web,
+            baseline="exa" if use_web else "offline",
+        )
+        return (
+            "### Drift Triage Dry-Run (informational, main-only)\n"
+            f"- Canary case `{rep.case_id}`: `{rep.verdict}` "
+            f"(quotes={len(rep.quotes)}, cost=${rep.estimated_usd:.4f})"
+        )
+    except (
+        RuntimeError,
+        OSError,
+        ValueError,
+        ImportError,
+        KeyError,
+    ) as exc:  # pragma: no cover - defensive CI guard
+        return (
+            "### Drift Triage Dry-Run (informational, main-only)\n"
+            f"- Skipped after non-fatal lookup error: `{type(exc).__name__}`"
+        )
 
 
 def _gh(*args: str) -> str:
@@ -82,7 +129,8 @@ def main() -> int:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
 
     if failed:
-        body = render(failed, run_url, sha)
+        drift_note = _drift_dry_run_note(failed, os.environ.get("GITHUB_REF", ""))
+        body = render(failed, run_url, sha, drift_note=drift_note)
         if summary:
             with open(summary, "a", encoding="utf-8") as handle:
                 handle.write(body)

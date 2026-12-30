@@ -42,6 +42,7 @@ import click
 from openadapt import _cli_telemetry
 from openadapt._wrap_telemetry import seal_check
 from openadapt.diff_cli import diff
+from openadapt.drift_cli import drift
 from openadapt.telemetry_commands import telemetry
 from openadapt.version import __version__
 
@@ -5340,6 +5341,7 @@ def doctor(backend: str | None, install_browser: bool, recording: bool):
 
 
 main.add_command(diff)
+main.add_command(drift)
 main.add_command(telemetry)
 
 
