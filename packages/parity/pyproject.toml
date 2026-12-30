@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openadapt-parity"
+version = "0.1.0"
+description = "Link work events into cases, map the rules seen, and compare old and new system outputs exactly."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "OpenAdapt.AI" }]
+keywords = ["parity", "migration", "cutover", "reconciliation", "audit"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.4"]
+
+[project.scripts]
+openadapt-parity = "openadapt_parity.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["openadapt_parity"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mypy]
+strict = true
+packages = ["openadapt_parity"]
+
+[tool.ruff]
+extend = "../../pyproject.toml"
+target-version = "py310"
+
+[tool.ruff.lint.isort]
+known-first-party = ["openadapt_parity"]

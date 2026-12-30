@@ -173,6 +173,7 @@ the branch prefix.
 | desktop-dependency-audit.yml | `python-macos-intel` | no | no | when Desktop changes, and weekly |
 | desktop-replay.yml | `replay` (Patient Notes through WindowsBackend, judged from SQLite), `freerdp` (FreeRDP transport round trip over a loopback RDP session), `check-it-gtk` | when Flow or the Windows path changes, not on drafts; not required | no | nightly |
 | flow-mcp-compat.yml | `flow-mcp-compat` (MCP SDK 1.28.0 and 2.3.0) | when MCP-facing Flow code, its tests or the pinned requirements change, not on drafts; not required | no | every push to main that changes Flow, Types or `scripts/ci` |
+| parity-ci.yml | `parity` (tests, lint and types for `packages/parity` and `benchmarks/insurance_mga_legacy`, and the known-answer compare gate) | when either folder or the workflow changes, not on drafts; not required | no | every push to main that changes them |
 | tutorial-digests.yml | `digest` (the quickstart twice on ubuntu-24.04, windows-latest and macos-latest; fails if a platform's two bundle digests differ; reports each digest for Cloud's `RECEIPT_GALLERY_SAMPLE_BUNDLE_DIGESTS`) | when the workflow itself changes; not required | no | on dispatch, for each release that changes the tutorial, the compiler or rendering |
 | apt-install-selftest.yml | `fallback`, `warm-cache`, `playwright-deps`, `total-outage` | when `.github/actions/apt-install` changes; not required | no | no |
 | apt-cache-seed.yml | `seed` (one per cached Ubuntu package set) | no | no | daily, and when the action changes |

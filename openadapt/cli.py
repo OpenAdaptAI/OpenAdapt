@@ -2551,6 +2551,33 @@ def kernel(command_ctx: click.Context) -> None:
 
 
 @main.command(
+    "parity",
+    context_settings={
+        "ignore_unknown_options": True,
+        "allow_extra_args": True,
+        "help_option_names": [],
+    },
+)
+@click.pass_context
+def parity(command_ctx: click.Context) -> None:
+    """Link work events into cases and compare old and new system outputs.
+
+    Needs the separate openadapt-parity package. `parity compare` exits 0 if
+    cutover is approved, 1 if it is blocked and 2 if an input is invalid.
+    """
+    parity_main = _optional_engine_entrypoint(command_ctx, ("openadapt_parity.cli",))
+    if parity_main is None:
+        click.echo(
+            "Error: openadapt-parity is not installed. Install it with: "
+            "pip install 'openadapt-parity @ git+https://github.com/OpenAdaptAI/"
+            "OpenAdapt#subdirectory=packages/parity'",
+            err=True,
+        )
+        sys.exit(2)
+    sys.exit(int(parity_main(list(command_ctx.args), prog="openadapt parity") or 0))
+
+
+@main.command(
     "mcpify",
     context_settings={
         "ignore_unknown_options": True,

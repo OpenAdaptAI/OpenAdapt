@@ -124,8 +124,8 @@ _COMMAND_NAMES = _words(
     export file fleet flight flow for-each from-demo gate guard handoff health hooks
     import induce init init-ci inspect install intake item-approval jit judgment-cases
     kernel key keygen keys known-ids label learn ledger lint list local-seal login mark
-    materialize-approved mcpify mock narration no-outbound notices off on onboard pf
-    plan policy pool prepare probe process profile proof propose propose-qualification
+    materialize-approved mcpify mock narration no-outbound notices off on onboard parity
+    pf plan policy pool prepare probe process profile proof propose propose-qualification
     proxy public pull purge push qualify quickstart readiness receipt reconcile record
     recovery redact-report register reject release repair replay report report-break
     report-run research resolve restart restore resume revert review review-sanitized

@@ -179,6 +179,23 @@ windows as you normally would; each change becomes a checked switch step.
 An action in a window you did not declare stops the recording. See
 [MULTI_SURFACE.md](../packages/flow/docs/MULTI_SURFACE.md#recording-across-windows-record).
 
+## Compare two systems before a cutover
+
+`openadapt parity` passes its arguments to the separate `openadapt-parity` package:
+
+```bash
+pip install 'openadapt-parity @ git+https://github.com/OpenAdaptAI/OpenAdapt#subdirectory=packages/parity'
+openadapt parity link capture_events.jsonl -o linked_cases.json
+openadapt parity graph linked_cases.json -o library/
+openadapt parity compare --legacy legacy_outputs.jsonl \
+  --candidate candidate_outputs.jsonl --catalog rule_catalog.json \
+  --cases linked_cases.json -o parity_report.json
+```
+
+`compare` exits with 0 if cutover is approved, 1 if it is blocked and 2 if an input or
+the command is invalid. The file formats, linking rules and approval conditions are in
+the [package README](../packages/parity/README.md).
+
 ## Launcher diagnostics
 
 ```bash

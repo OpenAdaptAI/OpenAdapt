@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Workflow library</title>
+<style>
+:root { color-scheme: light; --page:#f6f6f6; --surface:#fff; --text:#191919; --muted:#666; --line:#dedede; --accent:#257de0; --wash:#e8f1fd; }
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --page:#101010; --surface:#191919; --text:#efefef; --muted:#9c9c9c; --line:#383838; --accent:#338ced; --wash:#152a42; }
+}
+* { box-sizing: border-box; }
+body { margin:0; background:var(--page); color:var(--text); font:15px/1.5 system-ui, sans-serif; }
+main { max-width:1120px; margin:0 auto; padding:32px 20px 64px; }
+h1 { font-size:26px; margin:0; } h2 { font-size:18px; margin:0 0 4px; }
+p { margin:0 0 12px; color:var(--muted); }
+section { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:20px; margin-top:20px; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-top:20px; }
+.tile { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+.tile b { display:block; font-size:26px; font-weight:600; } .tile span { color:var(--muted); }
+.scroll { overflow-x:auto; }
+table { border-collapse:collapse; width:100%; }
+th { text-align:left; color:var(--muted); font-weight:500; font-size:13px; }
+th,td { padding:7px 12px 7px 0; border-bottom:1px solid var(--line); vertical-align:top; }
+.num { text-align:right; font-variant-numeric:tabular-nums; }
+.tag { background:var(--wash); border-radius:4px; padding:1px 7px; font-size:13px; white-space:nowrap; }
+.id { white-space:nowrap; }
+.bar { display:block; height:8px; min-width:2px; background:var(--accent); border-radius:0 4px 4px 0; }
+.track { width:140px; padding-top:14px; }
+input,select { font:inherit; color:inherit; background:var(--surface); border:1px solid var(--line); border-radius:6px; padding:7px 10px; }
+input { width:min(380px,100%); }
+.controls { display:flex; flex-wrap:wrap; gap:10px; margin:12px 0; }
+details { border-bottom:1px solid var(--line); padding:9px 0; }
+summary { cursor:pointer; } summary > * { margin-right:12px; }
+details .scroll { margin:10px 0 4px; }
+svg { display:block; } svg text { fill:var(--text); font:13px system-ui, sans-serif; } svg .muted { fill:var(--muted); paint-order:stroke; stroke:var(--surface); stroke-width:5px; }
+svg path.edge { fill:none; stroke:var(--accent); } svg path.edge:hover { stroke:var(--text); }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+</style>
+</head>
+<body>
+<main id="app"><h1>Workflow library</h1><noscript><p>Turn on JavaScript to view this file. It makes no network requests.</p></noscript></main>
+<script id="data" type="application/json">__PARITY_DATA__</script>
+<script id="viewer">
+"use strict";
+(function () {
+  const data = JSON.parse(document.getElementById("data").textContent);
+  const graph = data.graph, app = document.getElementById("app");
+  const PAGE = 100;
+
+  // All captured text goes through textContent, never through HTML parsing.
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    Object.assign(node, props || {});
+    for (const child of children) node.append(child instanceof Node ? child : String(child));
+    return node;
+  }
+  function svg(tag, attributes, ...children) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+    node.append(...children);
+    return node;
+  }
+  const number = value => Number(value).toLocaleString("en-US");
+  const money = cents => (cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  // Labor is null when no step could be timed.
+  const time = minutes => minutes === null ? "not measured" : minutes < 90 ? number(Math.round(minutes * 10) / 10) + " min" : number(Math.round(minutes / 6) / 10) + " h";
+  const percent = share => Math.round(share * 1000) / 10 + "%";
+  const words = value => String(value).replace(/_/g, " ");
+  const tag = value => el("span", { className: "tag" }, value);
+
+  function table(columns, rows) {
+    const head = el("tr");
+    for (const c of columns) head.append(el("th", { className: c.num ? "num" : "", scope: "col" }, c.title));
+    const body = el("tbody");
+    for (const row of rows) {
+      const line = el("tr");
+      for (const c of columns) line.append(el("td", { className: c.num ? "num" : c.track ? "track" : "" }, c.value(row)));
+      body.append(line);
+    }
+    return el("div", { className: "scroll" }, el("table", {}, el("thead", {}, head), body));
+  }
+  function section(title, note, ...content) {
+    app.append(el("section", {}, el("h2", {}, title), el("p", {}, note), ...content));
+  }
+  function bar(share, label) {
+    const mark = el("span", { className: "bar", title: label });
+    mark.style.width = Math.max(share * 100, 1) + "%";
+    return mark;
+  }
+
+  app.append(el("p", {}, "Generated " + graph.generated_at + ". This file holds all of its data and makes no network requests."));
+  const labor = graph.labor_estimate, timed = labor.steps_by_basis.session_gap + labor.steps_by_basis.case_gap;
+  const tiles = el("div", { className: "tiles" });
+  for (const [label, value] of [["Cases", graph.totals.cases], ["Linked events", graph.totals.events],
+    ["Cases to review", graph.totals.cases_needing_review], ["Unlinked events", graph.totals.flagged_events],
+    ["Workflows", graph.workflows.length], ["Estimated labor" + (timed ? " (" + percent(labor.steps_at_cap / timed) + " of steps at the cap)" : ""), time(graph.totals.estimated_labor_minutes)]])
+    tiles.append(el("div", { className: "tile" }, el("b", {}, typeof value === "number" ? number(value) : value), el("span", {}, label)));
+  app.append(tiles);
+
+  function handoffChart() {
+    const roles = graph.roles.map(r => r.role), gap = 190, edges = new Map();
+    for (const h of graph.handoffs) {
+      const key = JSON.stringify([h.from_role, h.to_role]);
+      edges.set(key, (edges.get(key) || 0) + h.count);
+    }
+    const most = Math.max(1, ...edges.values()), labels = [];
+    const spans = [...edges.keys()].map(k => { const [a, b] = JSON.parse(k); return Math.abs(roles.indexOf(a) - roles.indexOf(b)); });
+    const rise = 34 * Math.max(1, ...spans) + 24, width = Math.max(roles.length, 1) * gap, height = rise * 2 + 50, middle = height / 2;
+    const chart = svg("svg", { width, height, viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": "Handoffs between roles. The table below lists the same data." });
+    chart.append(svg("defs", {}, svg("marker", { id: "arrow", viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 8, markerHeight: 8, markerUnits: "userSpaceOnUse", orient: "auto" },
+      svg("path", { d: "M0 0L8 4L0 8z", fill: "var(--accent)" }))));
+    for (const [key, count] of edges) {
+      const [from, to] = JSON.parse(key), a = roles.indexOf(from), b = roles.indexOf(to);
+      if (a < 0 || b < 0) continue;
+      // Forward work arcs above the roles and returned work arcs below.
+      const side = b > a ? -1 : 1, shift = 14 * Math.sign(b - a);
+      const x1 = a * gap + gap / 2 + shift, x2 = b * gap + gap / 2 - shift, y = middle + side * 20, peak = 34 * Math.abs(a - b);
+      const label = words(from) + " to " + words(to) + ": " + number(count);
+      const title = svg("title", {}); title.textContent = label;
+      chart.append(svg("path", { class: "edge", d: "M" + x1 + " " + y + "Q" + (x1 + x2) / 2 + " " + (y + side * peak * 2) + " " + x2 + " " + y, "stroke-width": 1.5 + 4 * count / most, "marker-end": "url(#arrow)" }, title));
+      const text = svg("text", { class: "muted", x: (x1 + x2) / 2, y: y + side * peak + (side < 0 ? 18 : -9), "text-anchor": "middle" });
+      text.textContent = number(count); labels.push(text);
+    }
+    chart.append(...labels);
+    roles.forEach((role, i) => {
+      const name = words(role), text = svg("text", { x: i * gap + gap / 2, y: middle + 5, "text-anchor": "middle" }), title = svg("title", {});
+      text.textContent = name.length > 23 ? name.slice(0, 22) + "\u2026" : name; title.textContent = name;
+      chart.append(svg("g", {}, title, svg("rect", { x: i * gap + 6, y: middle - 18, width: gap - 12, height: 36, rx: 6, fill: "var(--wash)", stroke: "var(--line)" }), text));
+    });
+    return el("div", { className: "scroll" }, chart);
+  }
+  section("Handoffs between roles", "Forward handoffs arc above the roles. Returned work arcs below. Thicker lines are more frequent.", handoffChart(),
+    table([{ title: "From", value: h => words(h.from_role) }, { title: "To", value: h => words(h.to_role) }, { title: "Shared key", value: h => h.shared_key }, { title: "Count", num: true, value: h => number(h.count) }], graph.handoffs));
+
+  const paths = graph.workflows.flatMap(w => w.variants);
+  section("Workflows", "Cases that share enough steps and roles form one workflow.",
+    table([{ title: "Workflow", value: w => w.workflow_id }, { title: "Usual roles", value: w => w.role_sequence.map(words).join(" \u2192 ") },
+      { title: "Cases", num: true, value: w => number(w.case_count) }, { title: "Paths", num: true, value: w => number(w.variants.length) },
+      { title: "On the common path", num: true, value: w => percent(w.variants[0].share_of_cases) }, { title: "With exceptions", num: true, value: w => percent(w.exception_rate) },
+      { title: "Estimated labor", num: true, value: w => time(w.estimated_labor_minutes) }, { title: "Median per case", num: true, value: w => time(w.median_labor_minutes_per_case) }], graph.workflows.slice(0, PAGE)),
+    el("p", {}, "Labor is estimated from timestamps. " + labor.method + (timed ? " " + number(labor.steps_at_cap) + " of " + number(timed) + " timed steps are at the cap of " + labor.idle_cap_minutes + " minutes." : "")));
+  section("Paths through each workflow", paths.length > PAGE ? "Showing the first " + PAGE + " of " + number(paths.length) + "." : "The common path of each workflow, then the ways its cases depart from it.",
+    table([{ title: "Path", value: v => el("span", { className: "id" }, v.variant_id) }, { title: "Kind", value: v => tag(words(v.kind)) },
+      { title: "Steps", value: v => v.steps.map(s => words(s.role) + (s.action_type ? ": " + words(s.action_type) : "")).join(" \u2192 ") },
+      { title: "Cases", num: true, value: v => number(v.case_count) }, { title: "Share", num: true, value: v => percent(v.share_of_cases) },
+      { title: "With exceptions", num: true, value: v => percent(v.exception_rate) },
+      { title: "Median labor per case", num: true, value: v => time(v.median_labor_minutes_per_case) }], paths.slice(0, PAGE)));
+
+  const ranking = graph.automation_ranking, step = ranking.unit === "step", amounts = ranking.basis === "frequency_and_amount";
+  section("Automation candidates",
+    "Ranked by the average of: " + ranking.factors.map(words).join(", ") + ".",
+    table([
+      { title: "Rank", num: true, value: r => r.rank },
+      ...(step ? [{ title: "Action", value: r => words(r.action_type) }, { title: "Role", value: r => words(r.role) }, { title: "App", value: r => r.app_name }]
+               : [{ title: "From", value: r => words(r.from_role) }, { title: "To", value: r => words(r.to_role) }]),
+      { title: "Count", num: true, value: r => number(r.event_count) },
+      ...(amounts ? [{ title: "Amount at risk", num: true, value: r => money(r.amount_at_risk_cents) }] : []),
+      ...(step ? [{ title: "Estimated labor", num: true, value: r => time(r.estimated_labor_minutes) }] : []),
+      { title: "Cases with exceptions", num: true, value: r => number(r.exception_case_count) + " (" + percent(r.exception_rate) + ")" },
+      { title: "Score", track: true, value: r => bar(r.score, "Score " + r.score) },
+      { title: "", value: r => r.top_20_percent ? tag("Top 20%") : "" }
+    ], ranking.items));
+
+  section("Roles and apps", "Who does the work, and where.",
+    table([{ title: "Role", value: r => words(r.role) }, { title: "Cases", num: true, value: r => number(r.case_count) },
+      { title: "Events", num: true, value: r => r.event_count === null ? "not recorded" : number(r.event_count) }, { title: "Apps", value: r => r.apps.join(", ") }], graph.roles),
+    ...(graph.apps.length ? [table([{ title: "App", value: a => a.app_name }, { title: "Cases", num: true, value: a => number(a.case_count) }, { title: "Events", num: true, value: a => number(a.event_count) }], graph.apps)] : []));
+  section("Rules seen", "Rules recorded in at least one case.",
+    table([{ title: "Rule", value: r => r.rule_id }, { title: "Markets", value: r => r.markets.join(", ") }, { title: "Cases", num: true, value: r => number(r.case_count) },
+      ...(amounts ? [{ title: "Amount at risk", num: true, value: r => money(r.amount_at_risk_cents) }] : [])], graph.rules));
+  section("Exceptions", graph.exceptions.length ? "Cases that left the usual path." : "None recorded.",
+    ...(graph.exceptions.length ? [table([{ title: "Type", value: e => words(e.type) }, { title: "Count", num: true, value: e => number(e.count) },
+      { title: "Cases", value: e => e.case_ids.slice(0, 5).join(", ") + (e.case_ids.length > 5 ? " and " + (e.case_ids.length - 5) + " more" : "") }], graph.exceptions)] : []));
+
+  const search = el("input", { type: "search", placeholder: "Search by case, role, rule or event" });
+  search.setAttribute("aria-label", "Search cases");
+  const filter = el("select", {}, el("option", { value: "all" }, "All cases"), el("option", { value: "review" }, "Needs review"), el("option", { value: "exceptions" }, "Has exceptions"));
+  filter.setAttribute("aria-label", "Filter cases");
+  const status = el("p", {}), list = el("div");
+  status.setAttribute("aria-live", "polite");
+  const index = data.cases.map(c => JSON.stringify([c.case_id, c.primary_key, c.roles_involved, c.observed_rules, c.events, c.exceptions]).toLowerCase());
+  function caseBody(c) {
+    const steps = (c.details && c.details.steps) || c.events.map(id => ({ event_id: id }));
+    const parts = [table([
+      { title: "Time", value: s => s.timestamp || "" }, { title: "Role", value: s => words(s.role || "") }, { title: "App", value: s => s.app_name || "" },
+      { title: "Action", value: s => words(s.action_type || "") }, { title: "Rules", value: s => (s.rule_ids || []).join(", ") },
+      { title: "Event", value: s => s.event_id }, { title: "Linked by", value: s => s.link_basis ? words(s.link_basis) + " (" + s.link_confidence + ")" : "" }], steps)];
+    for (const e of c.exceptions) parts.push(el("p", {}, typeof e === "object" && e ? words(e.type) + ": " + (e.detail || "") : e));
+    return parts;
+  }
+  function showCases() {
+    const query = search.value.trim().toLowerCase();
+    const found = data.cases.filter((c, i) => index[i].includes(query) && (filter.value === "all" || (filter.value === "review" ? c.needs_human_review : c.exceptions.length)));
+    status.textContent = found.length > PAGE ? "Showing the first " + PAGE + " of " + number(found.length) + " cases. Search to narrow the list." : number(found.length) + " cases";
+    list.replaceChildren(...found.slice(0, PAGE).map(c => {
+      const item = el("details", {}, el("summary", {}, el("strong", {}, c.case_id), el("span", {}, number(c.events.length) + " events, confidence " + c.confidence),
+        ...(c.needs_human_review ? [tag("Needs review")] : []), ...(c.exceptions.length ? [tag("Exceptions: " + c.exceptions.length)] : [])));
+      item.addEventListener("toggle", () => item.append(...caseBody(c)), { once: true });
+      return item;
+    }));
+  }
+  search.addEventListener("input", showCases); filter.addEventListener("change", showCases);
+  section("Cases", "Open a case to see each step and how it was linked.", el("div", { className: "controls" }, search, filter), status, list);
+  showCases();
+
+  section("Unlinked events", data.flagged.length ? "These events could not be tied to one case. A person needs to decide." : "None.",
+    ...(data.flagged.length ? [table([
+      { title: "Event", value: f => typeof f === "object" ? f.event_id : f }, { title: "Role", value: f => words(f.role || "") }, { title: "Time", value: f => f.timestamp || "" },
+      { title: "Reason", value: f => words(f.reason || "") }, { title: "Possible cases (score)", value: f => { const ids = f.candidate_case_ids || [], scores = f.candidate_scores || []; return ids.slice(0, 5).map((id, i) => id + (i in scores ? " (" + scores[i] + ")" : "")).join(", ") + (ids.length > 5 ? " and " + (ids.length - 5) + " more" : ""); } }],
+      data.flagged.slice(0, 500))] : []),
+    ...(data.flagged.length > 500 ? [el("p", {}, "Showing the first 500 of " + number(data.flagged.length) + ".")] : []));
+})();
+</script>
+</body>
+</html>
