@@ -1865,3 +1865,72 @@ def test_blank_listed_id_classified_as_uncertain_when_unnamed_match_exists() -> 
     assert report.accounting.items[0].reason == "no_record_id"
     assert report.accounting.unmatched_destination_records == ()
     assert report.accounting.uncertain_destination_records == ("   ",)
+
+
+def test_underscore_separator_timestamp_not_treated_as_bare_date() -> None:
+    """20260309_080000Z is a timestamp, never a bare date."""
+    from openadapt_flow.expected_work.spec import is_bare_date
+
+    assert is_bare_date("2026-03-09") is True
+    assert is_bare_date("20260309") is True
+    assert is_bare_date("20260309_080000Z") is False
+    assert is_bare_date("20260309t080000z") is False
+
+    spec = ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+    now = datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc)
+    arrivals = [
+        {
+            "referral_id": "REF-UNDERSCORE",
+            "patient_name": "Underscore Time",
+            "birth_date": "1985-05-05",
+            "procedure_code": "CPT-5",
+            "estimate": "50.00",
+            "received_at": "2026-03-09T07:00:00Z",
+            "due_at": "20260309_080000z",
+        }
+    ]
+    report = build_report(spec, arrivals, SnapshotDestinationReader(spec, ()), now=now)
+    assert report.accounting.items[0].disposition is Disposition.OVERDUE_UNCONFIRMED
+
+
+def test_single_observation_cannot_own_two_distinct_listed_records() -> None:
+    """An observation with original ID R2 and label R1 owns only R2; R1 stays unmatched."""
+    spec = ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+    now = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    arrivals = [
+        {
+            "referral_id": "REF-OWN",
+            "patient_name": "Single Owner",
+            "birth_date": "1985-05-05",
+            "procedure_code": "CPT-5",
+            "estimate": "50.00",
+            "received_at": "2026-03-09T09:00:00Z",
+            "due_at": "2026-03-11T09:00:00Z",
+        }
+    ]
+
+    class _DualNameReader:
+        def read(
+            self, obligation_id: str, lookup_keys: Mapping[str, str]
+        ) -> DestinationObservation:
+            _ = (obligation_id, lookup_keys)
+            return DestinationObservation(
+                status="found",
+                matched_record_ids=("R1",),
+                original_record_ids=("R2",),
+                fields={
+                    "patient_name": "Single Owner",
+                    "birth_date": "05/05/1985",
+                    "procedure_code": "CPT-5",
+                    "estimate": "50.00",
+                },
+                record_created_at="2026-03-09T10:00:00Z",
+                observed_at="2026-03-10T11:00:00Z",
+            )
+
+        def list_record_ids(self) -> tuple[str, ...]:
+            return ("R1", "R2")
+
+    report = build_report(spec, arrivals, _DualNameReader(), now=now)
+    assert report.accounting.items[0].disposition is Disposition.NEWLY_CONFIRMED
+    assert report.accounting.unmatched_destination_records == ("R1",)

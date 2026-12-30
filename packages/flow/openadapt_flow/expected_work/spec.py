@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import datetime, time, timedelta, timezone, tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Hashable, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -260,8 +260,11 @@ class ExpectedWorkSpec(_Closed):
 
 
 def is_bare_date(text: str) -> bool:
-    lowered = text.lower()
-    return "t" not in lowered and " " not in lowered and ":" not in lowered
+    try:
+        date.fromisoformat(text.strip())
+    except ValueError:
+        return False
+    return True
 
 
 def as_text(value: Any) -> Optional[str]:

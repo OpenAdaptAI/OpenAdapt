@@ -78,6 +78,7 @@ def _publish(texts: dict[Path, str]) -> None:
     backups: dict[Path, Path] = {}
     published: list[Path] = []
     keep: set[Path] = set()
+    had_error = False
     try:
         for path, text in texts.items():
             staged[path] = _temporary(path)
@@ -94,6 +95,7 @@ def _publish(texts: dict[Path, str]) -> None:
                 os.replace(staged[path], path)
                 published.append(path)
         except BaseException as exc:
+            had_error = True
             for path in published:
                 try:
                     if path in backups:
@@ -108,12 +110,16 @@ def _publish(texts: dict[Path, str]) -> None:
                         f"{exc}. {path} is new but the other report isn't{kept}"
                     ) from exc
             raise
+    except BaseException:
+        had_error = True
+        raise
     finally:
         for left in {*staged.values(), *backups.values()} - keep:
             try:
                 left.unlink(missing_ok=True)
             except OSError:
-                pass
+                if not had_error:
+                    raise
 
 
 def _outputs(args: argparse.Namespace) -> dict[str, Path]:

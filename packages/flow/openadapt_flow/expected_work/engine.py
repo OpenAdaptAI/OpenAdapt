@@ -463,8 +463,13 @@ def reconcile_arrivals(
         wrong = tuple(f.name for f in fields if f.required and f.answer != "match")
         if look.status == "found" and len(records) == 1 and unnamed is None:
             if reason in _OWNS_RECORD and claimed[look.record_identities[0]] <= 1:
-                owned.update(records)
-                owned.update(r for r in look.record_identities if r is not None)
+                if listed is not None:
+                    lk = _listed_key(look.record_identities[0], records[0])
+                    if lk is not None and claimed_listed[lk] <= 1:
+                        owned.add(lk)
+                else:
+                    owned.update(records)
+                    owned.update(r for r in look.record_identities if r is not None)
         for f in fields:
             if not f.required and f.answer == "differs":
                 notes.append(f"{f.name} differs, but isn't a required field.")
@@ -532,14 +537,29 @@ def _leftovers(
             "The destination couldn't be listed in full, so records without an "
             "arrival were not looked for.",
         )
-    known = {
-        record_identity(record)
-        for item in items
-        for record in (*item.matched_record_ids, *item.original_record_ids)
-    } - {None}
-    has_unnamed_match = any(
-        item.reason == "no_record_id" and item.matched_record_ids for item in items
-    )
+    listed_set = {record_identity(r) for r in listed} - {None}
+    known: set[str] = set()
+    has_unnamed_match = False
+    for item in items:
+        if any(record_identity(r) is None for r in item.original_record_ids) or (
+            item.reason == "no_record_id" and item.matched_record_ids
+        ):
+            has_unnamed_match = True
+        if len(item.original_record_ids) == len(item.matched_record_ids):
+            for orig, label in zip(
+                item.original_record_ids, item.matched_record_ids, strict=True
+            ):
+                own_norm = record_identity(orig)
+                lbl_norm = record_identity(label)
+                if own_norm is not None and own_norm in listed_set:
+                    known.add(own_norm)
+                elif lbl_norm is not None and lbl_norm in listed_set:
+                    known.add(lbl_norm)
+        else:
+            for r in (*item.original_record_ids, *item.matched_record_ids):
+                rn = record_identity(r)
+                if rn is not None and rn in listed_set:
+                    known.add(rn)
     sure = {record_identity(record) for record in owned}
     named = [(str(r), record_identity(r)) for r in listed]
     unmatched = tuple(
