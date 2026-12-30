@@ -911,16 +911,18 @@ def _table_without(row: int) -> bytes:
 
 @pytest.mark.parametrize("size", [(150, 44), (160, 64), (96, 96), (60, 24)])
 @pytest.mark.parametrize("erased", [True, False])
-@pytest.mark.parametrize("off_centre", [0, -10, 10])
+@pytest.mark.parametrize("off_centre", [(0, 0), (0, -10), (0, 10), (24, -10), (24, 10)])
 def test_an_emptied_cell_gets_no_click(tmp_path, size, erased, off_centre):
     """P1.3: the rows and rules around the cell are not the target.
 
-    A click recorded off the cell's centre has the next row's text near it.
+    A click recorded off the cell's centre (vertically and/or horizontally)
+    has the next row's text near it; erasing the target must always refuse,
+    while keeping the target must corroborate cleanly even on 60x24 crops.
     """
-    if size == (60, 24) and off_centre == -10:
-        pytest.skip("the middle of so small a crop is only the rule")
     x, y = _row_point(5)
-    y += off_centre
+    dx, dy = off_centre
+    x += dx
+    y += dy
     w, h = size
     box = (x - w // 2, y - h // 2, w, h)
     (tmp_path / "templates").mkdir()
@@ -943,6 +945,32 @@ def test_an_emptied_cell_gets_no_click(tmp_path, size, erased, off_centre):
     else:
         assert backend.events == [("click", x, y)] and result.ok
         assert evidence["patch_similarity"] > 0.95
+
+
+def test_gradient_wrapped_label_stays_joined_and_refuses_partial_match() -> None:
+    """P1.1: a vertical gradient inside one button must not split 'Do not\\nSave'."""
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    arr = np.zeros((100, 220, 3), dtype=np.uint8)
+    # Smooth vertical gradient button across rows 15..85 (step ~2 per row)
+    for row in range(15, 85):
+        shade = int(40 + (row - 15) * 2.2)
+        arr[row, 20:200] = (shade, shade + 10, min(255, shade + 20))
+    box_top = (60, 26, 70, 18)
+    box_bot = (70, 48, 50, 18)
+    assert _same_label(box_top, box_bot, arr) is True
+
+
+def test_stacked_differently_colored_buttons_do_not_merge() -> None:
+    """Two stacked buttons with different background colors must stay separate."""
+    from openadapt_flow.runtime.replay.pixel_recheck import _same_label
+
+    arr = np.full((100, 220, 3), 245, dtype=np.uint8)
+    arr[20:48, 30:190] = (180, 90, 40)  # top button ("Open")
+    arr[48:76, 30:190] = (50, 140, 70)  # bottom button ("Chart")
+    box_top = (70, 25, 60, 18)
+    box_bot = (70, 53, 60, 18)
+    assert _same_label(box_top, box_bot, arr) is False
 
 
 def test_a_button_that_lost_its_text_gets_no_click(tmp_path):

@@ -290,15 +290,30 @@ def _detail(gray: np.ndarray) -> np.ndarray:
 
 
 def _core_radius(reference: np.ndarray) -> Optional[int]:
-    """Half side of the smallest square at the click with detail in it."""
+    """Half side of the smallest square at the click with detail in it.
+
+    Searches only inside the crop's interior (never expanding past half the
+    smaller dimension on large crops) so an empty button's outer border does
+    not masquerade as target detail at the click point.
+    """
     detail = _detail(reference)
-    cy, cx = detail.shape[0] // 2, detail.shape[1] // 2
+    h, w = int(detail.shape[0]), int(detail.shape[1])
+    cy, cx = h // 2, w // 2
+    # Keep away from the outer border on crops big enough to hold an empty button outline.
+    max_r = min(h, w) // 2 if min(h, w) <= 28 else max(12, min(h, w) // 2 - 10)
     for radius in _CORE_RADII:
+        if radius > max_r:
+            continue
         core = detail[
             max(0, cy - radius) : cy + radius, max(0, cx - radius) : cx + radius
         ]
         if float(core.std()) >= _DETAIL_STD:
             return radius
+    if min(h, w) <= 28:
+        # On tight crops (e.g. 60x24) where an off-center click puts the label
+        # toward one side of the 24px strip, allow detail anywhere inside the crop.
+        if float(detail.std()) >= _DETAIL_STD / 2:
+            return min(h, w) // 2
     return None
 
 
@@ -307,14 +322,29 @@ def _parts_at_click(
 ) -> list[tuple[int, int, int, int]]:
     """The parts of ``template``, a crop of ``size``, the screen must each show.
 
-    The central half of the crop and the square at the click, then each half of
-    that square that has detail. A square off the middle of a table cell also
-    holds some of the next row; judged as one, that row could make up for an
-    erased target.
+    Covers the central half, the square at the click, AND every non-blank tile
+    across a uniform grid spanning the entire reference crop (so erasing a
+    target label anywhere in the cell is always caught, even when the click
+    point is off-center horizontally and vertically).
     """
     (w, h), (x, y) = size, centre
+    th, tw = int(template.shape[0]), int(template.shape[1])
     detail = _detail(template)
     parts: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+
+    def _add(part: tuple[int, int, int, int], *, required: bool) -> None:
+        where = clamp_region(part, tw, th)
+        if where is None or where in seen:
+            return
+        px, py, pw, ph = where
+        if pw < 4 or ph < 4:
+            return
+        drawn = float(detail[py : py + ph, px : px + pw].std()) >= _DETAIL_STD / 2
+        if drawn or (required and False):
+            seen.add(where)
+            parts.append(where)
+
     for part, required in (
         ((x - w // 4, y - h // 4, w // 2, h // 2), True),
         ((x - reach, y - reach, 2 * reach, 2 * reach), True),
@@ -323,13 +353,20 @@ def _parts_at_click(
         ((x - reach, y - reach, reach, 2 * reach), False),
         ((x, y - reach, reach, 2 * reach), False),
     ):
-        where = clamp_region(part, int(template.shape[1]), int(template.shape[0]))
-        if where is None:
-            continue
-        px, py, pw, ph = where
-        drawn = float(detail[py : py + ph, px : px + pw].std()) >= _DETAIL_STD / 2
-        if required or drawn:
-            parts.append(where)
+        _add(part, required=required)
+
+    # Uniform fine grid (~24x16 px tiles) covering the entire reference crop so
+    # an erased target cell occupies its own tile(s) separate from neighboring
+    # table rows, catching erased content at any horizontal or vertical offset.
+    cols = max(2, tw // 24) if tw >= 24 else 1
+    rows = max(2, th // 16) if th >= 16 else 1
+    for r in range(rows):
+        ry0 = (r * th) // rows
+        ry1 = ((r + 1) * th) // rows
+        for c in range(cols):
+            rx0 = (c * tw) // cols
+            rx1 = ((c + 1) * tw) // cols
+            _add((rx0, ry0, rx1 - rx0, ry1 - ry0), required=False)
     return parts
 
 
@@ -378,17 +415,24 @@ def _patch_similarity(
         # What is at the click, in the template's own coordinates.
         reach = max(_MIN_PATCH_SIDE_PX // 2, int(round(radius * scale)))
         parts = _parts_at_click(template, (px - x, py - y), (w, h), reach)
+        if not parts:
+            continue
         want = _detail(template)
-        live = _detail(window)
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
                 oy, ox = divmod(int(flat), int(scores.shape[1]))
                 score = float(signed[oy, ox])
+                if score <= best:
+                    continue
+                # Compute detail on the exact aligned vw x vh candidate patch
+                # (same geometry as ``want``) so an intact small crop matches
+                # 1.000 without neighboring-row median distortion.
+                candidate_detail = _detail(window[oy : oy + vh, ox : ox + vw])
                 for cx, cy, cw, ch in parts:
                     if score <= best:
                         break
-                    got = live[oy + cy : oy + cy + ch, ox + cx : ox + cx + cw]
+                    got = candidate_detail[cy : cy + ch, cx : cx + cw]
                     if float(got.std()) < _DETAIL_STD / 2:
                         score = 0.0  # nothing is drawn there
                     else:

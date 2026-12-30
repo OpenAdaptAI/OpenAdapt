@@ -89,14 +89,16 @@ def _identity_crop(png: bytes, region: Region) -> Optional[bytes]:
     return _crop(png, region)
 
 
-def _same_label(a: Region, b: Region, gray: np.ndarray) -> bool:
+def _same_label(a: Region, b: Region, pixels: np.ndarray) -> bool:
     """Whether two text boxes are pieces of one control's label.
 
     Pieces of one line sit a word space apart. Wrapped lines are stacked
-    within a line height, with nothing drawn between them. A table rule, a
-    border or the gap between two buttons crosses the whole label and beyond;
-    an underline ends with its text. When in doubt the boxes are joined: a
-    label with too much text is refused, one with too little can be clicked.
+    within a line height, with no sharp border, table rule, gap or direct
+    background-color boundary between them. A smooth vertical gradient inside
+    one button changes gently from row to row and stays joined; two stacked
+    differently-colored buttons jump sharply across the seam row and stay
+    separate. An underline stops at the text edges and does not cross the
+    left and right margins.
     """
     if a[1] > b[1]:
         a, b = b, a
@@ -108,17 +110,22 @@ def _same_label(a: Region, b: Region, gray: np.ndarray) -> bool:
         return apart_x <= 0.6 * height
     if apart_x > 0 or apart_y > height:
         return False
-    pad = height // 2
-    if left - pad < 0 or right + pad > gray.shape[1]:
+    pad = max(2, height // 2)
+    if left - pad < 0 or right + pad > pixels.shape[1]:
         return True  # the ends of a rule would not be visible
-    level = gray.astype(np.float32)
-    background = [
-        float(np.median(level[y : y + h, x : x + w])) for x, y, w, h in (a, b)
-    ]
-    rows = level[a[1] + a[3] // 2 : b[1] + b[3] // 2 + 1, left - pad : right + pad]
-    drawn = np.minimum(abs(rows - background[0]), abs(rows - background[1]))
-    crossed = (drawn >= _RULE_STEP).mean(axis=1) >= 0.95
-    return not bool(crossed.any())
+    y0 = max(0, a[1] + a[3] // 2)
+    y1 = min(int(pixels.shape[0]), b[1] + b[3] // 2 + 1)
+    if y1 - y0 < 2:
+        return True
+    band = pixels[y0:y1, left - pad : right + pad].astype(np.float32)
+    step = np.abs(np.diff(band, axis=0))
+    if step.ndim == 3:
+        step = step.max(axis=2)
+    full_cross = (step >= _RULE_STEP).mean(axis=1) >= 0.90
+    margin_cross = (
+        np.concatenate([step[:, :pad], step[:, -pad:]], axis=1) >= _RULE_STEP
+    ).mean(axis=1) >= 0.85
+    return not bool((full_cross & margin_cross).any())
 
 
 def _click_centred(template_png: Optional[bytes], anchor: Anchor) -> Optional[bytes]:
@@ -216,7 +223,6 @@ class PointerChecks(_Base):
         if encoded is None:
             return ""
         px, py = px - left, py - top
-        gray = imgops.bgr_to_gray(pixels)
         label: list[tuple[Region, str]] = []
         others: list[tuple[Region, str]] = []
         for found in self.vision.ocr(encoded):
@@ -224,7 +230,7 @@ class PointerChecks(_Base):
             at_point = x - h <= px <= x + w + h and y - h / 2 <= py <= y + h * 1.5
             (label if at_point else others).append(((x, y, w, h), str(found.text)))
         for piece in label:  # grows while pieces of the label are found
-            joined = [o for o in others if _same_label(piece[0], o[0], gray)]
+            joined = [o for o in others if _same_label(piece[0], o[0], pixels)]
             label.extend(joined)
             others = [o for o in others if o not in joined]
         for (_, y, _, h), _text in label:
