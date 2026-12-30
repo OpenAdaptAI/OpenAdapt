@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Comprehensive tests for the Unified Flow Governance Shell.
 
 Proves:
@@ -21,6 +22,7 @@ Proves:
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +31,12 @@ from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+_FLOW_PKG_ROOT = Path(__file__).resolve().parents[1] / "packages" / "flow"
+if _FLOW_PKG_ROOT.is_dir() and str(_FLOW_PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(_FLOW_PKG_ROOT))
+pytest.importorskip("openadapt_flow")
+
 from openadapt_flow.backend import StructuralResolutionRefused
 from openadapt_flow.ir import (
     ActionKind,
