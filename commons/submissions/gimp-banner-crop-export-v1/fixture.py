@@ -21,6 +21,7 @@ BLOCK = 40  # The banner is a grid of coloured squares with 40-pixel sides.
 SOURCE = "banner.png"
 EXPORT = "output/banner.png"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+CRITICAL_CHUNKS = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
 
 
 def draw_banner(seed: int) -> list[bytes]:
@@ -89,15 +90,28 @@ def _split_png(data: bytes) -> list[tuple[bytes, bytes]]:
     return chunks
 
 
-def _check_order(kinds: list[bytes]) -> None:
+def _check_chunks(chunks: list[tuple[bytes, bytes]]) -> None:
     """Raise ValueError unless the PNG is complete, in order and opaque."""
+    kinds = [kind for kind, _ in chunks]
+    for kind in kinds:
+        if not kind.isalpha():
+            raise ValueError("PNG chunk type must be four letters")
+        # A capital first letter means a reader must know the chunk to go on.
+        if kind[:1].isupper() and kind not in CRITICAL_CHUNKS:
+            raise ValueError("unknown critical PNG chunk")
     if kinds[:1] != [b"IHDR"] or kinds.count(b"IHDR") != 1:
         raise ValueError("PNG must start with one IHDR")
-    if kinds[-1] != b"IEND" or kinds.count(b"IEND") != 1:
-        raise ValueError("PNG must finish with one IEND")
+    if chunks[-1] != (b"IEND", b"") or kinds.count(b"IEND") != 1:
+        raise ValueError("PNG must finish with one empty IEND")
     first, count = kinds.index(b"IDAT"), kinds.count(b"IDAT")
     if kinds[first : first + count] != [b"IDAT"] * count:
         raise ValueError("PNG pixel data must not be interrupted")
+    # An RGB image may suggest a palette: 1 to 256 colours of three bytes each.
+    palettes = [body for kind, body in chunks[:first] if kind == b"PLTE"]
+    if len(palettes) != kinds.count(b"PLTE") or len(palettes) > 1:
+        raise ValueError("PNG may have one PLTE, before its pixel data")
+    if palettes and len(palettes[0]) not in range(3, 769, 3):
+        raise ValueError("wrong PNG palette length")
     if b"tRNS" in kinds:
         raise ValueError("PNG must not have transparency")
 
@@ -106,7 +120,7 @@ def read_png(path: Path) -> dict:
     """Return the size and pixels of an 8-bit RGB PNG. Raise ValueError otherwise."""
     data = path.read_bytes()
     chunks = _split_png(data)
-    _check_order([kind for kind, _ in chunks])
+    _check_chunks(chunks)
     header = chunks[0][1]
     packed = b"".join(body for kind, body in chunks if kind == b"IDAT")
     if len(header) != 13:

@@ -196,7 +196,10 @@ def to_second_opinion_case_card(run_evidence: dict[str, Any]) -> dict[str, Any]:
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="Zero-code run importer for OpenAdapt Commons.")
+    ap = argparse.ArgumentParser(
+        description="Zero-code run importer for OpenAdapt Commons.",
+        allow_abbrev=False,
+    )
     ap.add_argument("--case-bundle", help="Path to openadapt.case-card/v1 JSON file")
     ap.add_argument("--contract", help="Optional path to commons.operation_contract/1.0 JSON file")
     ap.add_argument("--require-live-app", action="store_true")

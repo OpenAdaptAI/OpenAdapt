@@ -15,7 +15,7 @@ The banner is a grid of coloured squares. The seed chooses the colours, and the 
 - The export is exactly 320x240.
 - Every pixel of the export matches the requested region of the original.
 
-Pixels are compared instead of file bytes, because GIMP stores the save time in each PNG. The reader accepts only complete, undamaged, 8-bit, non-interlaced RGB files without transparency.
+Pixels are compared instead of file bytes, because GIMP stores the save time in each PNG. The reader accepts only complete, undamaged, 8-bit, non-interlaced RGB files without transparency. It also rejects unknown critical chunks, a misplaced, repeated or wrongly sized palette, and an `IEND` chunk that holds data.
 
 ## Planted wrong results
 
