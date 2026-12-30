@@ -307,7 +307,7 @@ class PageRecords:
                 and _record_query(request.url, self._page_records_query_keys)[0]
                 == _record_query(target.url, self._page_records_query_keys)[0]
             )
-        except Exception:
+        except (PlaywrightError, StructuralResolutionRefused, ValueError):
             allowed = False
         return (
             None
