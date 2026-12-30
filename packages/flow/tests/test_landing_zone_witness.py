@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 import openadapt_flow.vision as vision
 from openadapt_flow.ir import (
@@ -171,7 +171,8 @@ def test_a_reader_that_fails_does_not_corroborate():
     got = verify_landing_zone(
         _form(), _centre(OPEN), expected_text="Open chart", ocr_fn=broken
     )
-    assert (got.reason, got.observed_text) == ("label_mismatch", None)
+    assert (got.reason, got.observed_text) == ("evidence_unavailable", None)
+    assert (got.corroborated, got.status) == (False, "not_checked")
 
 
 def test_a_point_that_does_not_look_like_the_target():
@@ -234,9 +235,27 @@ def test_evidence_is_plain_json():
         ("Open chart", "Open", False),
         ("Open chart", "chart Open", False),
         ("Save", "", False),
+        # Part of what is written there is another label (P1.1).
+        ("Save", "Do not Save", False),
+        ("Save", "Do not\nSave", False),
+        ("Delete", "Delete all", False),
+        ("Delete", "Delete\nall", False),
+        ("Save", "SAVE :", True),
+        # One character, digits, symbols and other scripts count (P1.2).
+        ("1", "1", True),
+        ("1", "2", False),
+        ("12", "1 2", False),
+        ("1.5", "15", False),
+        ("C++", "C", False),
+        ("-1", "\N{MINUS SIGN}1", True),
+        ("保存", "保存", True),
+        ("保存", "删除", False),
+        ("Удалить", "Удалить все", False),
+        ("हाँ", "हूँ", False),
+        ("+", "+", False),  # no letter or digit: an icon, checked by its crop
     ],
 )
-def test_labels_match_on_whole_words(expected, observed, found):
+def test_the_whole_label_must_match(expected, observed, found):
     assert label_present(expected, observed) is found
 
 
@@ -294,6 +313,7 @@ class _Backend:
         self.frames = list(frames)
         self.shots = 0
         self.clicks: list[tuple[int, int]] = []
+        self.events: list[tuple] = []  # every input edge, in order
 
     def screenshot(self) -> bytes:
         frame = self.frames[min(self.shots, len(self.frames) - 1)]
@@ -302,18 +322,21 @@ class _Backend:
 
     def click(self, x: int, y: int, *, double: bool = False) -> None:
         self.clicks.append((x, y))
+        self.events.append(("click", x, y))
 
     def right_click(self, x: int, y: int) -> None:
         self.clicks.append((x, y))
+        self.events.append(("right_click", x, y))
 
     def drag(self, x: int, y: int, end_x: int, end_y: int) -> None:
         self.clicks.append((x, y))
+        self.events.append(("drag", x, y, end_x, end_y))
 
     def type_text(self, text: str) -> None:
-        pass
+        self.events.append(("type", text))
 
     def press(self, key: str) -> None:
-        pass
+        self.events.append(("press", key))
 
     def scroll(self, dx: int, dy: int) -> None:
         pass
@@ -330,10 +353,13 @@ def _act(
     action: ActionKind = ActionKind.CLICK,
     label: Optional[str] = "Open chart",
     identifier_region: Optional[tuple[int, int, int, int]] = None,
+    backend: Optional["_Backend"] = None,
+    crop: Optional[bytes] = None,
+    reader=vision,
     **step_fields,
 ):
     (tmp_path / "templates").mkdir(exist_ok=True)
-    (tmp_path / "templates" / "t.png").write_bytes(_crop(_form(), OPEN))
+    (tmp_path / "templates" / "t.png").write_bytes(crop or _crop(_form(), OPEN))
     step = Step(
         id="step_000",
         intent="open the chart",
@@ -348,9 +374,9 @@ def _act(
         **step_fields,
     )
     checked = checked or _form()
-    backend = _Backend(frames or [checked])
+    backend = backend or _Backend(frames or [checked])
     kwargs = {} if mode is None else {"landing_zone_witness_mode": mode}
-    replayer = Replayer(backend, vision=vision, **kwargs)
+    replayer = Replayer(backend, vision=reader, **kwargs)
     replayer._active_delivery_region = None
     result = StepResult(step_id=step.id, intent=step.intent, ok=False)
     error = replayer._act(
@@ -401,8 +427,34 @@ def test_enforce_covers_the_click_that_focuses_a_field(tmp_path):
     assert result.landing_zone_witness[0]["reason"] == "blank_landing_zone"
 
 
-def test_enforce_covers_a_drag(tmp_path):
-    error, _, backend = _act(tmp_path, (700, 450), action=ActionKind.DRAG)
+def _drag(tmp_path, monkeypatch, start, drop, *, backend=None, mode="enforce"):
+    """Drag from OPEN to DELETE; ``backend.dropping`` runs as the end resolves."""
+    backend = backend or _Backend([_form()])
+
+    def resolve_end(*_a, **_k):
+        getattr(backend, "dropping", lambda: None)()
+        end = Resolution(rung="grounder", point=drop, confidence=0.9, elapsed_ms=1.0)
+        return end, None, None
+
+    monkeypatch.setattr(Replayer, "_resolve_drag_end", resolve_end)
+    end_anchor = Anchor(
+        template="templates/t.png",
+        region=DELETE,
+        click_point=_centre(DELETE),
+        ocr_text="Delete",
+    )
+    return _act(
+        tmp_path,
+        start,
+        action=ActionKind.DRAG,
+        drag_end_anchor=end_anchor,
+        backend=backend,
+        mode=mode,
+    )
+
+
+def test_enforce_covers_a_drag(tmp_path, monkeypatch):
+    error, _, backend = _drag(tmp_path, monkeypatch, (700, 450), _centre(DELETE))
     assert backend.clicks == []
     assert error is not None and "blank_landing_zone" in error
 
@@ -606,6 +658,16 @@ def test_dense_dark_table_tells_adjacent_rows_apart():
     assert blank.reason == "blank_landing_zone"
 
 
+@pytest.mark.parametrize(("label", "clicked"), [("Ship", True), ("Hold", False)])
+def test_enforce_on_the_table_clicks_only_the_row_with_the_label(
+    tmp_path, label, clicked
+):
+    point = _row_point(5)  # this row says "Ship"
+    error, result, backend = _act(tmp_path, point, checked=_table(), label=label)
+    assert backend.clicks == ([point] if clicked else []), (error, result)
+    assert result.landing_zone_witness[0]["corroborated"] is clicked
+
+
 def test_the_pixel_checks_take_under_50_ms_on_a_full_hd_frame():
     """Everything but the text read, whose time belongs to the OCR engine."""
     live = _table()
@@ -624,4 +686,458 @@ def test_the_pixel_checks_take_under_50_ms_on_a_full_hd_frame():
         return got.latency_ms
 
     once()  # warm up
-    assert statistics.median(once() for _ in range(11)) < 50.0
+    # Best of three batches, so one busy moment on a shared runner isn't a failure.
+    assert min(statistics.median(once() for _ in range(7)) for _ in range(3)) < 50.0
+
+
+# -- fail-open cases found in review ------------------------------------------
+#
+# Each asserts what the backend received, the evidence kept and the refusal.
+
+
+def _refused(error, result, reason: str) -> None:
+    assert error is not None and f"({reason})" in error, error
+    assert result.safety_halt is True and result.failure_category == "safety_halt"
+    assert reason in {e["reason"] for e in result.landing_zone_witness}
+
+
+@pytest.mark.parametrize(
+    ("wanted", "shown"),
+    [
+        ("Save", "Do not Save"),
+        ("Save", "Do not\nSave"),
+        ("Delete", "Delete all"),
+        ("1", "2"),
+    ],
+)
+def test_a_different_label_gets_no_click(tmp_path, wanted, shown):
+    """P1.1, P1.2: with real OCR, and a crop that would have matched."""
+    live = _form(label=shown)
+    error, result, backend = _act(
+        tmp_path, _centre(OPEN), checked=live, label=wanted, crop=_crop(live, OPEN)
+    )
+    assert backend.events == []
+    _refused(error, result, "label_mismatch")
+    [evidence] = result.landing_zone_witness
+    assert evidence["observed_text"].split()[-1] in shown
+    assert evidence["patch_similarity"] is None  # the crop never stood in for it
+
+
+@pytest.mark.parametrize("label", ["1", "Save"])
+def test_the_same_label_is_clicked_once(tmp_path, label):
+    error, result, backend = _act(
+        tmp_path, _centre(OPEN), checked=_form(label=label), label=label
+    )
+    assert error is None and backend.events == [("click", *_centre(OPEN))]
+    [evidence] = result.landing_zone_witness
+    assert (evidence["observed_text"], evidence["status"]) == (label, "held")
+
+
+class _Reader:
+    """The real vision module with another ``ocr``."""
+
+    def __init__(self, ocr):
+        self.ocr = ocr
+
+    def __getattr__(self, name):
+        return getattr(vision, name)
+
+
+@pytest.mark.parametrize(("shown", "clicks"), [("保存", 1), ("删除", 0), ("", 0)])
+def test_a_label_in_another_script_is_read_not_skipped(tmp_path, shown, clicks):
+    from openadapt_flow.vision.ocr import OcrLine
+
+    # The strip is cut 160 px left and 48 px above the point.
+    line = OcrLine(text=shown, region=(140, 38, 40, 20), confidence=0.99)
+    error, result, backend = _act(
+        tmp_path,
+        _centre(OPEN),
+        label="保存",
+        crop=_crop(_form(), OPEN),  # would match the screen
+        reader=_Reader(lambda *_a, **_k: [line] if shown else []),
+    )
+    assert len(backend.events) == clicks
+    assert result.landing_zone_witness[0]["patch_similarity"] is None
+    if not clicks:
+        _refused(error, result, "label_mismatch")
+
+
+def test_a_label_with_no_reader_is_not_replaced_by_the_crop():
+    got = verify_landing_zone(
+        _form(),
+        _centre(OPEN),
+        expected_text="1",
+        reference_crop_png=_crop(_form(), OPEN),
+    )
+    assert (got.corroborated, got.status) == (False, "not_checked")
+
+
+def _table_without(row: int) -> bytes:
+    """The table with one row's action erased; its rules and neighbours stay."""
+    img = Image.open(io.BytesIO(_table()))
+    x, y = _row_point(row)
+    ImageDraw.Draw(img).rectangle((x - 40, y - 10, x + 40, y + 10), fill=(17, 24, 39))
+    return _png(img)
+
+
+@pytest.mark.parametrize("size", [(150, 44), (160, 64), (96, 96), (60, 24)])
+@pytest.mark.parametrize("erased", [True, False])
+def test_an_emptied_cell_gets_no_click(tmp_path, size, erased):
+    """P1.3: the rows and rules around the cell are not the target."""
+    x, y = _row_point(5)
+    w, h = size
+    box = (x - w // 2, y - h // 2, w, h)
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "t.png").write_bytes(_crop(_table(), box))
+    step = Step(
+        id="s",
+        intent="open the chart",
+        action=ActionKind.CLICK,
+        anchor=Anchor(template="templates/t.png", region=box, click_point=(x, y)),
+    )
+    live = _table_without(5) if erased else _table()
+    result, backend = _run_grounded(
+        tmp_path, [step], _Backend([live]), {"s": (x, y)}, "enforce"
+    )
+    [evidence] = result.landing_zone_witness
+    if erased:
+        assert backend.events == []
+        assert evidence["patch_similarity"] < 0.2
+        _refused(result.error, result, "patch_mismatch")
+    else:
+        assert backend.events == [("click", x, y)] and result.ok
+        assert evidence["patch_similarity"] > 0.95
+
+
+def test_a_button_that_lost_its_text_gets_no_click(tmp_path):
+    error, result, backend = _act(
+        tmp_path, _centre(OPEN), checked=_form(label=""), label=None
+    )
+    assert backend.events == []
+    _refused(error, result, "patch_mismatch")
+
+
+def test_a_crop_with_nothing_at_the_click_is_no_evidence():
+    x, y, w, h = OPEN
+    plain = _png(
+        Image.open(io.BytesIO(_form(label=""))).crop(
+            (x - 9, y - 9, x + w + 9, y + h + 9)
+        )
+    )
+    got = verify_landing_zone(
+        _form(label=""), _centre(OPEN), reference_crop_png=plain
+    )  # the button's outline matches exactly
+    assert (got.reason, got.patch_similarity) == ("patch_mismatch", 0.0)
+
+
+def test_swapped_light_and_dark_match_only_when_asked_for():
+    def inverted(png: bytes) -> bytes:
+        return _png(ImageOps.invert(Image.open(io.BytesIO(png)).convert("RGB")))
+
+    x, y = _row_point(5)
+    crop = _crop(_table(), (x - 75, y - 22, 150, 44))
+
+    def look(live: bytes, **options) -> str:
+        return verify_landing_zone(
+            inverted(live), (x, y), reference_crop_png=crop, **options
+        ).reason
+
+    assert look(_table()) == "patch_mismatch"
+    assert look(_table(), allow_inverted=True) == "corroborated"
+    assert look(_table_without(5), allow_inverted=True) == "patch_mismatch"
+
+
+def _run_grounded(tmp_path, steps, backend, points, mode, between=lambda _n: None):
+    """A whole run in which a grounder places every anchored step.
+
+    ``between(n)`` runs before the n-th time a target is located.
+    """
+    replayer = Replayer(
+        backend, vision=vision, poll_interval_s=0.01, landing_zone_witness_mode=mode
+    )
+    located = []
+
+    def resolve(step, *_a, **_k):
+        if step.anchor is None:
+            return None, None, None
+        located.append(step.id)
+        between(len(located))
+        point = points[step.id]
+        found = Resolution(rung="grounder", point=point, confidence=0.9, elapsed_ms=1.0)
+        return found, None, None
+
+    replayer._resolve_step = resolve
+    report = replayer.run(
+        Workflow(name="w", params={}, steps=steps),
+        params={},
+        bundle_dir=tmp_path,
+        run_dir=tmp_path / "run",
+    )
+    return report.results[-1], backend
+
+
+def _open_step(tmp_path, **anchor_fields) -> Step:
+    (tmp_path / "templates").mkdir(exist_ok=True)
+    (tmp_path / "templates" / "t.png").write_bytes(_crop(_form(), OPEN))
+    return Step(
+        id="open",
+        intent="open the chart",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/t.png",
+            region=OPEN,
+            click_point=_centre(OPEN),
+            ocr_text="Open chart",
+            **anchor_fields,
+        ),
+    )
+
+
+OTHER_RECORD = "Invoice 7   Contoso Limited, overdue"
+
+
+def _screen_changes_before_the_click(tmp_path, changed: bytes):
+    """The step is checked on one screen; ``changed`` shows from then on."""
+    backend = _Backend([_form()])
+
+    def swap(_step, *_a, **_k):
+        backend.frames = [changed]
+
+    replayer_gate = Replayer._entry_identity_gate_error
+
+    def gate(self, step, *args, **kwargs):
+        error = replayer_gate(self, step, *args, **kwargs)
+        swap(step)
+        return error
+
+    located = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Replayer, "_entry_identity_gate_error", gate)
+        result, backend = _run_grounded(
+            tmp_path,
+            [_open_step(tmp_path, identifier_region=BANNER)],
+            backend,
+            {"open": _centre(OPEN)},
+            "enforce",
+            between=located.append,
+        )
+    assert located[-1] >= 2, "the target must have been located again"
+    assert [c.outcome for c in result.check_to_click] == ["reobserved"]
+    return result, backend
+
+
+def test_a_replacement_banner_is_not_compared_with_itself(tmp_path):
+    """P1.4: looking again keeps the record the step was first checked on."""
+    result, backend = _screen_changes_before_the_click(
+        tmp_path, _form(record=OTHER_RECORD)
+    )
+    assert backend.events == []
+    _refused(result.error, result, "identity_changed")
+    [evidence] = result.landing_zone_witness
+    assert evidence["identity_similarity"] < 0.85
+
+
+def test_the_same_record_passes_after_looking_again(tmp_path):
+    x, y, w, h = OPEN
+    img = Image.open(io.BytesIO(_form()))
+    ImageDraw.Draw(img).rectangle((x, y, x + w, y + h), outline="black", width=2)
+    result, backend = _screen_changes_before_the_click(tmp_path, _png(img))
+    assert result.ok and backend.events == [("click", *_centre(OPEN))]
+    [evidence] = result.landing_zone_witness
+    assert evidence["identity_similarity"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_identity_off_the_screen_is_refused_not_skipped(tmp_path, monkeypatch, bound):
+    if bound:  # a delivery leased to the checked frame
+        monkeypatch.setattr(
+            Replayer, "_step_requires_remote_guarded_actuation", lambda *_a: True
+        )
+    error, result, backend = _act(
+        tmp_path, _centre(OPEN), identifier_region=(0, -700, 900, 60)
+    )
+    assert backend.events == []
+    _refused(error, result, "identity_unavailable")
+    assert result.landing_zone_witness[0]["identity_similarity"] is None
+
+
+class _FormBackend(_Backend):
+    """A web form whose field never takes the text; the frame follows input."""
+
+    url = "http://127.0.0.1/form"
+    page_title = "form"
+    page_count = 1
+
+    def __init__(self, frame_for: Callable[[list[tuple]], bytes]):
+        super().__init__([])
+        self.frame_for = frame_for
+
+    def screenshot(self) -> bytes:
+        self.shots += 1
+        return self.frame_for(self.events)
+
+    def text_value_at(self, x: int, y: int) -> str:
+        return ""
+
+    def focused_text_value(self) -> str:
+        return ""
+
+
+def _gone_after_typing(events: list[tuple]) -> bytes:
+    typed = any(kind == "type" for kind, *_ in events)
+    return _form(label=None if typed else "Open chart")
+
+
+CLICK = ("click", *_centre(OPEN))
+RETRY = [CLICK, ("press", "ControlOrMeta+a"), ("type", "hello")]
+
+
+@pytest.mark.parametrize(
+    ("mode", "frame_for", "events", "witnessed"),
+    [
+        ("enforce", _gone_after_typing, [CLICK, ("type", "hello")], [False]),
+        ("observe", _gone_after_typing, [CLICK, ("type", "hello"), *RETRY], [False]),
+        ("off", _gone_after_typing, [CLICK, ("type", "hello"), *RETRY], []),
+        ("enforce", lambda _e: _form(), [CLICK, ("type", "hello"), *RETRY], [True]),
+    ],
+)
+def test_refocusing_an_earlier_steps_click_is_checked_too(
+    tmp_path, mode, frame_for, events, witnessed
+):
+    """P1.5: a TYPE step with no target refocuses where the last click landed."""
+    steps = [
+        _open_step(tmp_path),
+        Step(id="note", intent="type a note", action=ActionKind.TYPE, text="hello"),
+    ]
+    result, backend = _run_grounded(
+        tmp_path, steps, _FormBackend(frame_for), {"open": _centre(OPEN)}, mode
+    )
+    assert result.step_id == "note" and result.input_retried is True
+    assert backend.events == events
+    assert [e["corroborated"] for e in result.landing_zone_witness] == witnessed
+    if mode == "enforce" and witnessed == [False]:
+        _refused(result.error, result, "blank_landing_zone")
+        assert result.input_verified is False
+
+
+def test_a_refused_refocus_says_input_was_already_sent(tmp_path):
+    """P2.2: the step's own focusing click had gone out before the retry."""
+    error, result, backend = _act(
+        tmp_path,
+        _centre(OPEN),
+        action=ActionKind.TYPE,
+        text="hello",
+        backend=_FormBackend(_gone_after_typing),
+    )
+    assert backend.events == [CLICK, ("type", "hello")]
+    _refused(error, result, "blank_landing_zone")
+    assert result.delivery_attempted is True
+    assert "no click was sent" not in error
+    assert "this click was not sent, but the step had already sent input" in error
+    assert [e["corroborated"] for e in result.landing_zone_witness] == [True, False]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "observe"])
+def test_a_drag_checks_both_ends_on_its_last_frame(tmp_path, monkeypatch, mode):
+    """P1.6: the source goes away while the drop point is being located."""
+    backend = _Backend([_form()])
+    backend.dropping = lambda: setattr(backend, "frames", [_form(label=None)])
+    error, result, _ = _drag(
+        tmp_path,
+        monkeypatch,
+        _centre(OPEN),
+        _centre(DELETE),
+        backend=backend,
+        mode=mode,
+    )
+    ends = [e["corroborated"] for e in result.landing_zone_witness]
+    assert ends == [False, True]
+    if mode == "enforce":
+        assert backend.shots == 1  # one frame for both ends
+        assert backend.events == []
+        _refused(error, result, "blank_landing_zone")
+    else:
+        assert error is None and len(backend.events) == 1
+
+
+def test_a_good_drag_is_sent_once(tmp_path, monkeypatch):
+    error, result, backend = _drag(
+        tmp_path, monkeypatch, _centre(OPEN), _centre(DELETE)
+    )
+    assert error is None
+    assert backend.events == [("drag", *_centre(OPEN), *_centre(DELETE))]
+    assert [e["corroborated"] for e in result.landing_zone_witness] == [True, True]
+
+
+class _NoFrameBeforeInput(_FormBackend):
+    """Its screen can't be captured until some input has been sent."""
+
+    def screenshot(self) -> bytes:
+        if not self.events:
+            raise RuntimeError("capture failed")
+        return super().screenshot()
+
+
+def _cv2_failure(*_a, **_k):
+    raise type("error", (Exception,), {"__module__": "cv2"})("(-215) bad image")
+
+
+@pytest.mark.parametrize("failure", ["frame", "reader"])
+def test_a_witness_that_fails_never_changes_observe(tmp_path, failure):
+    """P2.1: ``observe`` sends what ``off`` sends; ``enforce`` refuses."""
+
+    def act(mode: str):
+        frame = failure == "frame"
+        return _act(
+            tmp_path,
+            _centre(OPEN),
+            mode=mode,
+            action=ActionKind.TYPE if frame else ActionKind.CLICK,
+            text="hello" if frame else None,
+            backend=(_NoFrameBeforeInput if frame else _FormBackend)(
+                lambda _e: _form()
+            ),
+            reader=vision if frame else _Reader(_cv2_failure),
+        )
+
+    off_error, off_result, off = act("off")
+    error, result, observed = act("observe")
+    assert off.events and observed.events == off.events
+    assert (error, result.safety_halt) == (off_error, off_result.safety_halt)
+    first = result.landing_zone_witness[0]
+    assert (first["reason"], first["corroborated"]) == ("evidence_unavailable", False)
+    assert first["status"] == "not_checked"
+
+    error, result, enforced = act("enforce")
+    assert enforced.events == []
+    _refused(error, result, "evidence_unavailable")
+
+
+def test_unset_fields_are_left_out_on_every_supported_pydantic():
+    """P2.3: ``exclude_if`` does nothing before pydantic 2.12."""
+    names = ("landing_zone_witness", "surface", "duplicate_check")
+    plain = StepResult(step_id="s", intent="i", ok=True)
+    for data in (plain.model_dump(), json.loads(plain.model_dump_json())):
+        assert not set(names) & set(data)
+    for name in names:
+        assert getattr(StepResult.model_fields[name], "exclude_if", None) is None
+    full = plain.model_copy(
+        update={
+            "landing_zone_witness": [{"reason": "corroborated"}],
+            "surface": "main",
+            "duplicate_check": "exact",
+        }
+    )
+    assert set(names) <= set(full.model_dump())
+    assert StepResult.model_validate(full.model_dump()) == full
+
+
+def test_the_witness_is_a_registered_verdict_site():
+    """P2.4: its spec is tests/failopen/sites/landing_zone.py."""
+    from openadapt_flow.verdict_sites import SITES
+    from tests.failopen.harness import run_site
+    from tests.failopen.sites import landing_zone
+
+    assert verify_landing_zone.__verdict_site__ == landing_zone.SPEC.id
+    assert SITES[landing_zone.SPEC.id] == landing_zone.SPEC.classes
+    assert run_site(landing_zone.SPEC) == []

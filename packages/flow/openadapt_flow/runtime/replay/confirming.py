@@ -147,7 +147,7 @@ class _ConfirmingHost:
 
     _governed_asset_mutation: Optional[str]
     _handle_interstitials: Any
-    _landing_zone_gate: Any
+    _refocus_landing_gate: Any
     _last_duplicate_check: Optional[Any]
     _last_settle_settled: Optional[bool]
     _last_duplicate_outcome: Optional[str]
@@ -805,7 +805,7 @@ class Confirming(_Base):
                         "could not freshly resolve its field; run aborted"
                     )
                 field_point = retry_resolution.point
-            refusal = self._landing_zone_gate(
+            refusal = self._refocus_landing_gate(
                 step, retry_resolution, retry_frame, workflow, bundle_dir, result
             )
             if refusal is not None:

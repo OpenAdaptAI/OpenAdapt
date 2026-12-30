@@ -13,7 +13,7 @@ Replayer it is mixed into.
 from __future__ import annotations
 
 import io
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
@@ -25,11 +25,14 @@ from openadapt_flow.runtime.replay._shared import (
 )
 from openadapt_flow.runtime.replay.landing_zone_witness import (
     REASON_TEXT,
+    LandingZoneWitnessEvidence,
     LandingZoneWitnessMode,
     clamp_region,
+    is_label,
+    unavailable_evidence,
     verify_landing_zone,
 )
-from openadapt_flow.runtime.resolver import _is_text_label
+from openadapt_flow.verdict import Observed, observe
 from openadapt_flow.vision import imgops
 
 if TYPE_CHECKING:
@@ -39,6 +42,7 @@ if TYPE_CHECKING:
     from openadapt_flow.ir import (
         Anchor,
         IdentityCheck,
+        Point,
         Region,
         Resolution,
         Step,
@@ -119,6 +123,10 @@ class PointerChecks(_Base):
 
     #: Class default, so a replayer built without ``__init__`` has it too.
     landing_zone_witness_mode: LandingZoneWitnessMode = "off"
+    _last_click_point: Optional[Point] = None
+    _last_click_region: Optional[Region] = None
+    #: The step and resolution of the click at ``_last_click_point``.
+    _last_click_target: Optional[tuple[Step, Resolution]] = None
 
     def _text_at(self, png: bytes, point: tuple[int, int]) -> str:
         """The text at ``point``, not merely near it.
@@ -155,12 +163,77 @@ class PointerChecks(_Base):
         if encoded is None:
             return ""
         px, py = px - left, py - top
-        rows = []
+        rows: list[tuple[float, int, int, str]] = []
         for found in self.vision.ocr(encoded):
             x, y, w, h = found.region
             if x - h <= px <= x + w + h and y - h / 2 <= py <= y + h * 1.5:
-                rows.append((x, str(found.text)))
-        return "\n".join(text for _, text in sorted(rows))
+                rows.append((y + h / 2, h, x, str(found.text)))
+        lines: list[list[tuple[float, int, int, str]]] = []
+        for row in sorted(rows):
+            # Boxes at about the same height are pieces of one line.
+            if lines and row[0] - lines[-1][0][0] < row[1] / 2:
+                lines[-1].append(row)
+            else:
+                lines.append([row])
+        return "\n".join(
+            " ".join(text for _, text in sorted((r[2], r[3]) for r in line))
+            for line in lines
+        )
+
+    def _pin_identity(
+        self, step: Step, resolution: Resolution, checked_png: bytes, end: str = ""
+    ) -> None:
+        """Keep the identity pixels ``step`` was first checked on.
+
+        Set once, when the step's identity is first confirmed; looking again
+        later never replaces it. Otherwise a banner that changed in between
+        would be compared with itself. ``None`` is kept when the region is off
+        screen, and the witness then refuses. ``end`` names a drag's drop point.
+        """
+        if self.landing_zone_witness_mode == "off" or resolution.rung != "grounder":
+            return
+        pinned = observe(
+            lambda: _crop(
+                checked_png, self._check_regions(step, resolution, None)["identity"]
+            )
+        )
+        crop = pinned.value if isinstance(pinned, Observed) else None
+        self._identity_pins()[(step.id, end)] = crop
+
+    def _identity_pins(self) -> dict[tuple[str, str], Any]:
+        pins: dict[tuple[str, str], Any] = self.__dict__.setdefault(
+            "_landing_identity_pins", {}
+        )
+        return pins
+
+    def _remember_click(
+        self, step: Optional[Step] = None, resolution: Optional[Resolution] = None
+    ) -> None:
+        """Keep what the last click was aimed at, beside ``_last_click_point``.
+
+        A later step may click that point again to refocus it. No arguments
+        forgets it, with everything else seen on that surface.
+        """
+        if step is None or resolution is None:
+            self._last_click_point = None
+            self._last_click_region = None
+            self._last_click_target = None
+            self._identity_pins().clear()
+        else:
+            x, y = resolution.point
+            self._last_click_point = (x, y)
+            self._last_click_target = (step, resolution)
+
+    def _delivery_is_bound(self, step: Step, workflow: Workflow) -> bool:
+        """Whether the pointer edge is tied to the exact frame already checked."""
+        return bool(
+            self._step_requires_remote_guarded_actuation(step, workflow)
+            or self._requires_atomic_identity_pointer(step, workflow)
+            or (
+                step.action not in _CLICKS
+                and self._step_needs_consequential_revalidation(step, workflow)
+            )
+        )
 
     def _landing_zone_gate(
         self,
@@ -174,7 +247,8 @@ class PointerChecks(_Base):
         """Witness a point that no later fresh-frame check will look at.
 
         A plain click is left to :meth:`_pixel_recheck`, which takes the last
-        frame before it. A delivery bound to ``checked_png`` (a remote or
+        frame before it, and a drag to :meth:`_drag_landing_gate`, once both
+        ends are known. A delivery bound to ``checked_png`` (a remote or
         identity lease) is checked on that frame, since another capture could
         disturb the lease. Anything else gets a fresh frame here.
         """
@@ -185,84 +259,164 @@ class PointerChecks(_Base):
             or step.action not in _POINTER_ACTIONS
         ):
             return None
-        if step.action in _CLICKS:
-            bound = self._step_requires_remote_guarded_actuation(
-                step, workflow
-            ) or self._requires_atomic_identity_pointer(step, workflow)
-            if not bound:
-                return None
-        else:
-            bound = self._step_needs_consequential_revalidation(step, workflow)
+        bound = self._delivery_is_bound(step, workflow)
+        if step.action in _CLICKS and not bound:
+            return None
+        if (step.id, "") not in self._identity_pins():
+            self._pin_identity(step, resolution, checked_png)
         return self._landing_zone_refusal(
             step,
-            resolution,
-            checked_png if bound else self.backend.screenshot(),
+            [(step, resolution, "")],
+            checked_png if bound else None,
             workflow,
             bundle_dir,
             result,
-            checked_png=None if bound else checked_png,
+        )
+
+    def _refocus_landing_gate(
+        self,
+        step: Step,
+        resolution: Optional[Resolution],
+        checked_png: bytes,
+        workflow: Workflow,
+        bundle_dir: Path,
+        result: StepResult,
+    ) -> Optional[str]:
+        """Witness the click that refocuses a field before retyping.
+
+        A TYPE step with no target of its own refocuses where the step before
+        it clicked, so that click's target is what must still be there.
+        """
+        if resolution is not None:
+            return self._landing_zone_gate(
+                step, resolution, checked_png, workflow, bundle_dir, result
+            )
+        clicked = self._last_click_target
+        if clicked is None:
+            return None
+        return self._landing_zone_refusal(
+            step, [(*clicked, "")], None, workflow, bundle_dir, result
+        )
+
+    def _drag_landing_gate(
+        self,
+        step: Step,
+        start: Resolution,
+        drop: Resolution,
+        checked_png: bytes,
+        workflow: Workflow,
+        bundle_dir: Path,
+        result: StepResult,
+    ) -> Optional[str]:
+        """Witness both ends of a drag on one frame, the last before it."""
+        end_step = step.model_copy(update={"anchor": step.drag_end_anchor})
+        if (step.id, "") not in self._identity_pins():
+            self._pin_identity(step, start, checked_png)
+        self._pin_identity(end_step, drop, checked_png, "drop")
+        return self._landing_zone_refusal(
+            step,
+            [(step, start, ""), (end_step, drop, "drop")],
+            checked_png if self._delivery_is_bound(step, workflow) else None,
+            workflow,
+            bundle_dir,
+            result,
         )
 
     def _landing_zone_refusal(
         self,
         step: Step,
-        resolution: Resolution,
-        live_png: bytes,
+        points: Sequence[tuple[Step, Resolution, str]],
+        live_png: Optional[bytes],
         workflow: Workflow,
         bundle_dir: Path,
         result: StepResult,
-        *,
-        checked_png: Optional[bytes] = None,
-        region: Optional[Region] = None,
     ) -> Optional[str]:
-        """Look under the grounder's point; the refusal in ``enforce`` mode.
+        """Look under grounder points on one frame; the refusal in ``enforce``.
 
-        ``checked_png`` is the frame the step's identity was checked on. It is
-        None when that is ``live_png`` itself, and then there is no gap to
-        compare across. The evidence is kept on the step in both modes.
+        ``points`` holds, for each, the step whose target it is, its resolution
+        and its pin name (:meth:`_pin_identity`). Without ``live_png`` a frame
+        is taken here. A failure of the witness itself is recorded as
+        unavailable evidence: ``observe`` goes on as if it had not looked, and
+        ``enforce`` refuses. The evidence is kept on the step in both modes.
         """
         mode = self.landing_zone_witness_mode
-        if mode == "off" or resolution.rung != "grounder":
+        points = [entry for entry in points if entry[1].rung == "grounder"]
+        if mode == "off" or not points:
             return None
-        point = (int(resolution.point[0]), int(resolution.point[1]))
-        anchor = step.anchor
-        label: Optional[str] = None
-        reference: Optional[bytes] = None
-        if anchor is not None:
-            label = anchor.ocr_text if _is_text_label(anchor.ocr_text) else None
-            reference = _click_centred(
-                self._asset_bytes(bundle_dir, anchor.template, workflow=workflow),
-                anchor,
+        frame = Observed(live_png)
+        if live_png is None:
+            taken = observe(self.backend.screenshot)
+            frame = taken if isinstance(taken, Observed) else Observed(None)
+        refused: Optional[LandingZoneWitnessEvidence] = None
+        for target, resolution, end in points:
+            seen = observe(
+                lambda: self._witness(
+                    target, resolution, end, frame.value, workflow, bundle_dir
+                )
             )
-        identity_region: Optional[Region] = None
-        identity_png: Optional[bytes] = None
-        if checked_png is not None:
-            identity_region = self._check_regions(step, resolution, region).get(
-                "identity"
-            )
-            if identity_region is not None:
-                identity_png = _crop(checked_png, identity_region)
-        evidence = verify_landing_zone(
-            live_png,
-            point,
-            reference_crop_png=reference,
-            expected_text=label,
-            ocr_fn=lambda _crop_png: self._text_at(live_png, point),
-            identity_region=identity_region,
-            reference_identity_png=identity_png,
-            mode=mode,
-        )
-        result.landing_zone_witness.append(evidence.to_dict())
-        if mode == "observe" or evidence.corroborated:
+            if isinstance(seen, Observed) and isinstance(
+                seen.value, LandingZoneWitnessEvidence
+            ):
+                evidence = seen.value
+            else:
+                evidence = unavailable_evidence(
+                    mode, (int(resolution.point[0]), int(resolution.point[1]))
+                )
+            result.landing_zone_witness.append(evidence.to_dict())
+            if not evidence.corroborated and refused is None:
+                refused = evidence
+        if mode == "observe" or refused is None:
             return None
         self._cancel_guarded_coordinate()
         self._cancel_guarded_keyboard()
         result.safety_halt = True
         result.failure_category = "safety_halt"
+        sent = (
+            "this click was not sent, but the step had already sent input"
+            if result.delivery_attempted
+            else "no click was sent"
+        )
         return (
             f"Step '{step.id}' ({step.intent}): stopped before clicking because "
-            f"{REASON_TEXT[evidence.reason]} ({evidence.reason}); no click was "
-            "sent; run aborted"
+            f"{REASON_TEXT[refused.reason]} ({refused.reason}); {sent}; run aborted"
+        )
+
+    def _witness(
+        self,
+        step: Step,
+        resolution: Resolution,
+        end: str,
+        live_png: object,
+        workflow: Workflow,
+        bundle_dir: Path,
+    ) -> LandingZoneWitnessEvidence:
+        """What is under one grounder point on ``live_png``."""
+        mode = self.landing_zone_witness_mode
+        point = (int(resolution.point[0]), int(resolution.point[1]))
+        anchor = step.anchor
+        label = anchor.ocr_text if anchor is not None else None
+        if not isinstance(live_png, bytes):
+            return unavailable_evidence(mode, point, label)
+        reference: Optional[bytes] = None
+        if anchor is not None and not is_label(label):
+            reference = _click_centred(
+                self._asset_bytes(bundle_dir, anchor.template, workflow=workflow),
+                anchor,
+            )
+        identity_region = self._check_regions(step, resolution, None).get("identity")
+        return verify_landing_zone(
+            live_png,
+            point,
+            reference_crop_png=reference,
+            expected_text=label if is_label(label) else None,
+            ocr_fn=lambda _crop_png: self._text_at(live_png, point),
+            identity_region=identity_region,
+            reference_identity_png=(
+                self._identity_pins().get((step.id, end))
+                if identity_region is not None
+                else None
+            ),
+            mode=mode,
         )
 
     def _check_regions(
@@ -366,6 +520,8 @@ class PointerChecks(_Base):
         """
         if resolution.rung == "structural":
             return resolution
+        if (step.id, "") not in self._identity_pins():
+            self._pin_identity(step, resolution, checked_png)
         baseline = self.__dict__.get("_hover_frames", {}).get(step.id) or checked_png
         current = resolution
         region = self._active_delivery_region
@@ -394,7 +550,7 @@ class PointerChecks(_Base):
                 for known, known_res, known_region, _ in eligible
             ]
             for back, (
-                (known, known_res, known_region, known_identity),
+                (_, known_res, _, known_identity),
                 known_changed,
             ) in enumerate(zip(eligible, changes)):
                 if not known_changed:
@@ -411,13 +567,11 @@ class PointerChecks(_Base):
                     result.identity = known_identity
                     refusal = self._landing_zone_refusal(
                         step,
-                        known_res,
+                        [(step, known_res, "")],
                         fresh,
                         workflow,
                         bundle_dir,
                         result,
-                        checked_png=known,
-                        region=known_region,
                     )
                     return known_res if refusal is None else refusal
             changed = changes[0]

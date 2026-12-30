@@ -5280,9 +5280,7 @@ class StepResult(BaseModel):
     #: ``Replayer._pixel_recheck``). Empty, and omitted, when nothing changed.
     check_to_click: list[CheckToClickRecheck] = Field(default_factory=list)
     #: Landing-zone witness evidence, one entry per grounder point checked.
-    landing_zone_witness: list[dict[str, Any]] = Field(
-        default_factory=list, exclude_if=lambda v: not v
-    )
+    landing_zone_witness: list[dict[str, Any]] = Field(default_factory=list)
     heal: Optional[HealEvent] = None
     error: Optional[str] = None
     before_png: Optional[str] = None  # run-dir-relative paths
@@ -5298,7 +5296,7 @@ class StepResult(BaseModel):
     #: this step ran on (for a SWITCH_SURFACE step, the surface it made
     #: active; for a refused switch, the surface the run stayed on). None on
     #: every single-surface run, and then omitted from the serialized result.
-    surface: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
+    surface: Optional[str] = None
     #: SCROLL steps only: True when the closed-loop scroll sent no input
     #: because its readiness check already found the next step's target on
     #: the before-frame (nothing to scroll). Set by ``Replayer._act_scroll``
@@ -5311,7 +5309,7 @@ class StepResult(BaseModel):
     #: screen list could not answer, or a record-pinned check had no
     #: channel): about the program. None otherwise, and then omitted.
     duplicate_check: Optional[Literal["exact", "close", "candidate", "unreadable"]] = (
-        Field(default=None, exclude_if=lambda v: v is None)
+        None
     )
 
     @model_serializer(mode="wrap")
@@ -5319,16 +5317,15 @@ class StepResult(BaseModel):
         """Keep single-surface results byte-identical to older releases."""
 
         data: dict[str, Any] = handler(self)
-        if self.timings is None and isinstance(data, dict):
-            data.pop("timings", None)
-        if isinstance(data, dict) and not self.effect_field_checks:
-            data.pop("effect_field_checks", None)
-        if isinstance(data, dict) and not self.server_responses:
-            data.pop("server_responses", None)
-        if isinstance(data, dict) and not self.check_to_click:
-            data.pop("check_to_click", None)
-        if isinstance(data, dict) and self.scroll_target_ready_before is None:
-            data.pop("scroll_target_ready_before", None)
+        if not isinstance(data, dict):
+            return data
+        # Dropped here, not by ``exclude_if``, which pydantic < 2.12 ignores.
+        unset = ("surface", "timings", "duplicate_check", "scroll_target_ready_before")
+        empty = ("landing_zone_witness", "effect_field_checks")
+        for name in (*unset, *empty, "server_responses", "check_to_click"):
+            value = getattr(self, name)
+            if value is None or (name not in unset and not value):
+                data.pop(name, None)
         return data
 
 

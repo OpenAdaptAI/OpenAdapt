@@ -430,11 +430,17 @@ A click point proposed by a grounder can also be checked against what is under
 it. `Replayer(landing_zone_witness_mode="enforce")` looks at the live frame at
 that point just before the click and refuses when the point is off screen, on
 empty background, off the expected label, or unlike the recorded crop, or when
-the record's banner changed. `"observe"` records the same evidence
-(`StepResult.landing_zone_witness`) and changes nothing. It is off by default
-and makes no model calls. It has these limits:
+the record's banner changed since the step was first checked. It also refuses
+when one of those can't be read. Both ends of a drag are checked on one frame,
+and so is a click that refocuses a field before retyping. `"observe"` records
+the same evidence (`StepResult.landing_zone_witness`) and changes nothing. It
+is off by default and makes no model calls. It has these limits:
 
-- Without a label, two buttons of the same shape look alike to it.
+- The label must be all of the text at the point. A label the OCR engine reads
+  differently from the recording is refused, never matched by its look instead.
+- Without a label, two buttons of the same shape look alike to it, and the
+  recorded crop must show something within 32 pixels of the click. Swapped
+  light and dark is refused.
 - The banner comparison catches another record or tab, not one changed digit.
 - It refuses a click in the middle of a large empty text area, and a field
   whose label sits beside it instead of under the click.

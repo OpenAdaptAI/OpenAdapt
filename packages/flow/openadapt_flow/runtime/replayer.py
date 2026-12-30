@@ -1908,8 +1908,7 @@ class Replayer(
         self._record_identity_coverage(workflow, report)
         new_crops: dict[str, bytes] = {}
         # Per-run reset; the attribute is declared in __init__.
-        self._last_click_point = None
-        self._last_click_region = None
+        self._remember_click()
         t_run = time.monotonic()
 
         # Fail fast, naming them, when a REQUIRED typed parameter has no value
@@ -6346,8 +6345,7 @@ class Replayer(
         # The on-screen read-back verifier is bound to one backend; drop it so
         # the next step builds one for the new surface.
         vars(self).pop("_readback_verifier", None)
-        self._last_click_point = None
-        self._last_click_region = None
+        self._remember_click()
         self._control_overlay_last_observation_png = None
 
     def _active_surface_binding(
@@ -8609,7 +8607,10 @@ class Replayer(
         self.__dict__.setdefault("_hover_frames", {}).pop(step.id, None)
         self._identity_input_looks = True
         try:
-            return self._identity_gate_error(step, *args, **kwargs)
+            error = self._identity_gate_error(step, *args, **kwargs)
+            if error is None:
+                self._pin_identity(step, args[0], args[1])
+            return error
         finally:
             self._identity_input_looks = False
 
@@ -10363,11 +10364,12 @@ class Replayer(
             )
         if step.action is ActionKind.SECOND_FACTOR:  # bind, ask, type once
             return second_factor_step.act(self, step, workflow, params, result)
-        refusal = self._landing_zone_gate(
-            step, resolution, before_png, workflow, bundle_dir, result
-        )
-        if refusal is not None:
-            return refusal
+        if step.action is not ActionKind.DRAG:  # witnessed once both ends are known
+            refusal = self._landing_zone_gate(
+                step, resolution, before_png, workflow, bundle_dir, result
+            )
+            if refusal is not None:
+                return refusal
         if _clinic_hooks.handles_step_action(self, step, workflow):
             return _clinic_hooks.act_clinic_step(
                 self, step, resolution, params, result, workflow
@@ -10534,7 +10536,7 @@ class Replayer(
                             double=step.action is ActionKind.DOUBLE_CLICK,
                         ),
                     )
-            self._last_click_point = (x, y)
+            self._remember_click(step, resolution)
             # Only a STRUCTURAL handle reports the element's own bounds. A
             # visual rung's ``matched_region`` is where the anchor TEMPLATE
             # matched, which is not the field: narrowing a following TYPE's
@@ -10697,13 +10699,8 @@ class Replayer(
                 self._cancel_guarded_coordinate()
                 return drag_error
             assert drag_end is not None
-            refusal = self._landing_zone_gate(
-                step.model_copy(update={"anchor": step.drag_end_anchor}),
-                drag_end,
-                before_png,
-                workflow,
-                bundle_dir,
-                result,
+            refusal = self._drag_landing_gate(
+                step, resolution, drag_end, before_png, workflow, bundle_dir, result
             )
             if refusal is not None:
                 return refusal

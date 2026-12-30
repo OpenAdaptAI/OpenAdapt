@@ -7,14 +7,17 @@ there evidence here for the intended target? It makes no model calls and never
 asks the proposer to agree with itself.
 
 It rejects by default. A point counts as corroborated only when a readable
-label or a recorded crop was supplied and matched. The refusal reasons are in
+label or a recorded crop was supplied and matched. What must hold is fixed from
+the inputs before anything is looked at, and settled on the verdict kernel
+(docs/FAIL_CLOSED.md). The refusal reasons are in
 :data:`LandingZoneWitnessReason`.
 
 Limits, by design of the inputs:
 
 - ``ocr_fn`` returns plain text, so this function cannot tell where in the crop
   a label sits. A caller that can locate text should return only the text at
-  the point; ``Replayer`` does (``pixel_recheck.PointerChecks``).
+  the point; ``Replayer`` does (``pixel_recheck.PointerChecks``). All of that
+  text must be the label, so a neighbour's text in it refuses the point.
 - The crop comparison tells a target from background or a shifted layout. Two
   buttons of the same shape with different words score alike, so give the
   label whenever there is one.
@@ -26,11 +29,22 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Literal, Optional, get_args
 
 import numpy as np
 
+from openadapt_flow.verdict import (
+    Obligations,
+    Observed,
+    Result,
+    Status,
+    Subject,
+    observe,
+    settle,
+)
+from openadapt_flow.verdict_sites import verdict_site
 from openadapt_flow.vision import imgops
 
 LandingZoneWitnessMode = Literal["off", "observe", "enforce"]
@@ -39,10 +53,12 @@ LandingZoneWitnessReason = Literal[
     "out_of_bounds",
     "blank_landing_zone",
     "identity_changed",
+    "identity_unavailable",
     "label_mismatch",
     "patch_mismatch",
     "no_corroboration_signal",
     "invalid_frame",
+    "evidence_unavailable",
 ]
 
 #: What each refusal reason means, for the message a person reads.
@@ -51,11 +67,23 @@ REASON_TEXT: dict[LandingZoneWitnessReason, str] = {
     "out_of_bounds": "the point is outside the screen",
     "blank_landing_zone": "there is only empty background at the point",
     "identity_changed": "the record shown on screen changed since it was checked",
+    "identity_unavailable": "the record checked earlier can't be compared with the "
+    "screen",
     "label_mismatch": "the expected label is not at the point",
     "patch_mismatch": "the point does not look like the recorded target",
-    "no_corroboration_signal": "there is no label or recorded image to check against",
+    "no_corroboration_signal": "there is no label or recorded image that can be checked",
     "invalid_frame": "the screen image could not be read",
+    "evidence_unavailable": "the screen or its text could not be read",
 }
+#: Reasons that mean the check could not be made, not that it found a miss.
+_NOT_CHECKED: frozenset[LandingZoneWitnessReason] = frozenset(
+    {
+        "identity_unavailable",
+        "no_corroboration_signal",
+        "invalid_frame",
+        "evidence_unavailable",
+    }
+)
 
 #: A pixel is on an edge when its gray level steps by at least this much.
 _EDGE_STEP = 16.0
@@ -64,20 +92,19 @@ _EDGE_STEP = 16.0
 _PATCH_SLACK_PX = 8
 #: Smallest side of a scaled reference worth comparing.
 _MIN_PATCH_SIDE_PX = 8
-#: What an OCR engine raises when it can't read a crop. Anything else stops the
-#: step as an ordinary error, still before the click.
-_READ_ERRORS = (
-    ArithmeticError,
-    AttributeError,
-    ImportError,
-    LookupError,
-    OSError,
-    RuntimeError,
-    TypeError,
-    ValueError,
-)
 #: Regions with less gray deviation than this have no pattern to correlate.
 _FLAT_STD = 0.5
+#: Half sides of the squares around the click searched, smallest first, for
+#: detail in the recorded crop. The first one with any must match the screen.
+_CORE_RADII = (12, 16, 24, 32)
+#: Gray deviation, with lines that cross the crop removed, that counts as detail.
+_DETAIL_STD = 6.0
+#: Best offsets of the whole crop at which the detail at the click is compared.
+_CORE_OFFSETS = 16
+#: Lowest score at which a crop with light and dark swapped may match.
+_MIN_INVERTED = 0.6
+#: A score this good ends the search over scales.
+_CLEAR_MATCH = 0.9
 
 
 @dataclass(frozen=True)
@@ -96,6 +123,8 @@ class LandingZoneWitnessEvidence:
     edge_density: Optional[float]
     identity_similarity: Optional[float]
     latency_ms: float
+    #: ``held``, ``refuted``, or ``not_checked`` when evidence was unavailable.
+    status: str = Status.NOT_CHECKED.value
 
     def to_dict(self) -> dict[str, Any]:
         """The evidence as JSON-ready values."""
@@ -116,6 +145,28 @@ def checked_mode(mode: str) -> LandingZoneWitnessMode:
     )
 
 
+def unavailable_evidence(
+    mode: LandingZoneWitnessMode,
+    point: tuple[int, int],
+    expected_text: Optional[str] = None,
+) -> LandingZoneWitnessEvidence:
+    """The evidence when the witness itself failed (no frame, a broken reader)."""
+    return LandingZoneWitnessEvidence(
+        mode=mode,
+        corroborated=False,
+        reason="evidence_unavailable",
+        proposed_point=point,
+        crop_region=None,
+        expected_text=expected_text,
+        observed_text=None,
+        patch_similarity=None,
+        background_std=None,
+        edge_density=None,
+        identity_similarity=None,
+        latency_ms=0.0,
+    )
+
+
 def clamp_region(
     region: tuple[int, int, int, int], width: int, height: int
 ) -> Optional[tuple[int, int, int, int]]:
@@ -133,25 +184,33 @@ def _decode(png: bytes) -> Optional[np.ndarray]:
     return imgops.decode_bgr(png) if png else None
 
 
-def _tokens(text: str) -> list[str]:
-    return re.findall(r"\w+", text.casefold())
+def is_label(text: Optional[str]) -> bool:
+    """Whether ``text`` has a letter or digit of any script, so it can be checked.
+
+    One character is enough: "1" and "2" are different buttons.
+    """
+    return any(ch.isalnum() for ch in text or "")
+
+
+def _label_key(text: str) -> str:
+    """``text`` as compared: case, width, spacing and a trailing colon ignored.
+
+    A space between two digits stays, and so does every symbol: "1 2" is not
+    "12", and "1.5" is not "15".
+    """
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    folded = re.sub("[\u2010-\u2015\u2212]", "-", folded)
+    folded = re.sub(r"(?<=\d)\s+(?=\d)", "\0", folded.strip())
+    return re.sub(r"\s+", "", folded).replace("\0", " ").rstrip(".:*")
 
 
 def label_present(expected: str, observed: str) -> bool:
-    """Whether ``expected`` appears in ``observed`` as whole words, in order.
+    """Whether ``observed``, all of it, is the label ``expected``.
 
-    Whole words, so "Save" is not found in "Unsaved". OCR often drops the space
-    inside a label, so a line with the same letters and digits also counts.
+    Never part of it: "Save" is not "Do not Save", on one line or wrapped onto
+    two. OCR often drops the space inside a label, so spacing is ignored.
     """
-    want = _tokens(expected)
-    if not want:
-        return False
-    seen = _tokens(observed)
-    for start in range(len(seen) - len(want) + 1):
-        if seen[start : start + len(want)] == want:
-            return True
-    joined = "".join(want)
-    return joined in {"".join(_tokens(row)) for row in observed.splitlines()}
+    return is_label(expected) and _label_key(expected) == _label_key(observed)
 
 
 def _ncc(a: np.ndarray, b: np.ndarray) -> float:
@@ -177,21 +236,79 @@ def _edge_density(gray: np.ndarray) -> float:
     return float(edges.mean())
 
 
+def _identity_similarity(
+    frame: np.ndarray, region: tuple[int, int, int, int], recorded: np.ndarray
+) -> float:
+    """How alike the live identity region and ``recorded`` are.
+
+    The region is placed from the click point, which can come back a few pixels
+    off when the target is found again, so it may sit that much elsewhere.
+    """
+    height, width = int(frame.shape[0]), int(frame.shape[1])
+    where = clamp_region(region, width, height)
+    if where is None:
+        return 0.0
+    x, y, w, h = where
+    exact = _ncc(imgops.bgr_to_gray(frame[y : y + h, x : x + w]), recorded)
+    if exact >= _CLEAR_MATCH or recorded.shape != (h, w):
+        return exact
+    if float(recorded.std()) < _FLAT_STD:
+        return exact
+    slack = _PATCH_SLACK_PX
+    window = frame[
+        max(0, y - slack) : min(height, y + h + slack),
+        max(0, x - slack) : min(width, x + w + slack),
+    ]
+    scores = imgops.match_template_ccoeff_normed(imgops.bgr_to_gray(window), recorded)
+    return max(exact, float(scores.max()))
+
+
+def _detail(gray: np.ndarray) -> np.ndarray:
+    """``gray`` without its background, and without lines that cross it.
+
+    A table's rules and a button's border run through most of a crop and look
+    the same with or without the target between them.
+    """
+    g = gray.astype(np.float32)
+    g = g - np.median(g, axis=1, keepdims=True)
+    out: np.ndarray = g - np.median(g, axis=0, keepdims=True)
+    return out
+
+
+def _core_radius(reference: np.ndarray) -> Optional[int]:
+    """Half side of the smallest square at the click with detail in it."""
+    detail = _detail(reference)
+    cy, cx = detail.shape[0] // 2, detail.shape[1] // 2
+    for radius in _CORE_RADII:
+        core = detail[
+            max(0, cy - radius) : cy + radius, max(0, cx - radius) : cx + radius
+        ]
+        if float(core.std()) >= _DETAIL_STD:
+            return radius
+    return None
+
+
 def _patch_similarity(
     frame: np.ndarray,
     point: tuple[int, int],
     reference: np.ndarray,
     scales: tuple[float, ...],
+    allow_inverted: bool = False,
 ) -> float:
-    """Best correlation of ``reference``, centred on ``point``, over ``scales``.
+    """Best score of ``reference``, centred on ``point``, over ``scales``.
 
     The reference stays centred on the point, give or take a few pixels, so a
-    target that is merely nearby does not match.
+    target that is merely nearby does not match. At each position the score is
+    the lower of two correlations: the whole crop, and the detail right at the
+    click. Rows and rules around an emptied cell match the first, not the second.
     """
+    radius = _core_radius(reference)
+    if radius is None:
+        return 0.0  # nothing at the click tells the target from its background
     height, width = int(frame.shape[0]), int(frame.shape[1])
     px, py = point
     best = 0.0
-    for scale in scales:
+    for scale in sorted(scales, key=lambda s: abs(s - 1.0)):
         w = int(round(reference.shape[1] * scale))
         h = int(round(reference.shape[0] * scale))
         if min(w, h) < _MIN_PATCH_SIDE_PX:
@@ -211,14 +328,36 @@ def _patch_similarity(
         x1, y1 = min(width, x + vw + slack_x), min(height, y + vh + slack_y)
         window = imgops.bgr_to_gray(frame[y0:y1, x0:x1])
         scores = imgops.match_template_ccoeff_normed(window, template)
-        best = max(best, float(scores.max()))
+
+        # The square at the click, in the template's own coordinates.
+        reach = max(_MIN_PATCH_SIDE_PX // 2, int(round(radius * scale)))
+        core = clamp_region(
+            (px - x - reach, py - y - reach, 2 * reach, 2 * reach), vw, vh
+        )
+        if core is None:
+            continue
+        cx, cy, cw, ch = core
+        want = _detail(template)[cy : cy + ch, cx : cx + cw]
+        live = _detail(window)
+        for sign in (1, -1) if allow_inverted else (1,):
+            signed = sign * scores
+            for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
+                oy, ox = divmod(int(flat), int(scores.shape[1]))
+                got = live[oy + cy : oy + cy + ch, ox + cx : ox + cx + cw]
+                if float(got.std()) < _DETAIL_STD / 2:
+                    continue  # nothing is drawn there
+                score = min(float(signed[oy, ox]), sign * _ncc(want, got))
+                if sign == 1 or score >= _MIN_INVERTED:
+                    best = max(best, score)
+        if best >= _CLEAR_MATCH:
+            break
     return best
 
 
+@verdict_site("landing_zone.verify", classes="C1 C2 C3 C5")
 def verify_landing_zone(
     live_png: bytes,
     proposed_point: tuple[int, int],
-    *,
     reference_crop_png: Optional[bytes] = None,
     expected_text: Optional[str] = None,
     ocr_fn: Optional[Callable[[bytes], str]] = None,
@@ -231,6 +370,7 @@ def verify_landing_zone(
     min_patch_similarity: float = 0.45,
     min_identity_similarity: float = 0.85,
     scales: tuple[float, ...] = (0.75, 0.9, 1.0, 1.1, 1.25, 1.5),
+    allow_inverted: bool = False,
 ) -> LandingZoneWitnessEvidence:
     """Look at ``proposed_point`` on ``live_png`` and say what is there.
 
@@ -241,8 +381,8 @@ def verify_landing_zone(
         expected_text: The target's label.
         ocr_fn: Reads the text of a PNG crop. If it raises, no text was read.
         identity_region: Where the record's identity shows on the live frame.
+            When given, it must match ``reference_identity_png``.
         reference_identity_png: That region on the frame that was checked.
-            Compared only when ``identity_region`` is given too.
         mode: Recorded on the evidence; the caller decides what to do with it.
         crop_radius_px: Half the side of the square looked at.
         min_background_std: Below this gray deviation, and below
@@ -251,10 +391,13 @@ def verify_landing_zone(
         min_patch_similarity: Lowest accepted score for the recorded crop.
         min_identity_similarity: Lowest accepted score for the identity region.
         scales: Display scales the recorded crop is tried at.
+        allow_inverted: Also accept the crop with light and dark swapped (a
+            dark theme), at a stricter score. Off by default.
 
     Returns:
         The evidence. A label, when there is one to check, decides alone: a
-        good-looking crop never outvotes a wrong label.
+        good-looking crop never outvotes a wrong label or stands in for one
+        that could not be read.
     """
     started = time.perf_counter()
     point = (int(proposed_point[0]), int(proposed_point[1]))
@@ -265,10 +408,37 @@ def verify_landing_zone(
     density: Optional[float] = None
     identity: Optional[float] = None
 
-    def seen(reason: LandingZoneWitnessReason) -> LandingZoneWitnessEvidence:
+    # What must hold, fixed from the inputs before looking at anything.
+    has_label = is_label(expected_text)
+    names = ["frame", "on_screen", "not_blank"]
+    if identity_region is not None or reference_identity_png is not None:
+        names.append("identity")
+    names.append("label" if has_label else "patch")
+    obligations = Obligations.fix(
+        (Subject(surface="landing_zone", key=name) for name in names),
+        source="landing_zone",
+    )
+    results: list[Result] = []
+
+    def held(name: str, value: object) -> None:
+        subject = Subject(surface="landing_zone", key=name)
+        results.append(Result.held(subject, Observed(value)))
+
+    def seen(
+        name: str, reason: LandingZoneWitnessReason, value: object = None
+    ) -> LandingZoneWitnessEvidence:
+        """Settle with ``name`` as the last check made; the rest are missing."""
+        subject = Subject(surface="landing_zone", key=name)
+        if reason == "corroborated":
+            held(name, value)
+        elif reason in _NOT_CHECKED:
+            results.append(Result.not_checked(subject, reason))
+        else:
+            results.append(Result.refuted(subject, Observed(value), reason))
+        settled = settle(obligations, results)
         return LandingZoneWitnessEvidence(
             mode=mode,
-            corroborated=reason == "corroborated",
+            corroborated=settled.passes,
             reason=reason,
             proposed_point=point,
             crop_region=crop_region,
@@ -279,29 +449,30 @@ def verify_landing_zone(
             edge_density=density,
             identity_similarity=identity,
             latency_ms=(time.perf_counter() - started) * 1000.0,
+            status=settled.label(precedence=(Status.REFUTED, Status.NOT_CHECKED)).value,
         )
 
     frame = _decode(live_png)
     if frame is None:
-        return seen("invalid_frame")
+        return seen("frame", "invalid_frame")
+    held("frame", True)
     height, width = int(frame.shape[0]), int(frame.shape[1])
     if not (0 <= point[0] < width and 0 <= point[1] < height):
-        return seen("out_of_bounds")
+        return seen("on_screen", "out_of_bounds", point)
+    held("on_screen", point)
 
-    if identity_region is not None and reference_identity_png is not None:
+    if "identity" in names:
+        if identity_region is None or reference_identity_png is None:
+            return seen("identity", "identity_unavailable")
         recorded = _decode(reference_identity_png)
         if recorded is None:
-            return seen("invalid_frame")
-        where = clamp_region(identity_region, width, height)
-        identity = 0.0
-        if where is not None:
-            ix, iy, iw, ih = where
-            identity = _ncc(
-                imgops.bgr_to_gray(frame[iy : iy + ih, ix : ix + iw]),
-                imgops.bgr_to_gray(recorded),
-            )
-        if identity < min_identity_similarity:
-            return seen("identity_changed")
+            return seen("identity", "invalid_frame")
+        identity = _identity_similarity(
+            frame, identity_region, imgops.bgr_to_gray(recorded)
+        )
+        if not identity >= min_identity_similarity:
+            return seen("identity", "identity_changed", identity)
+        held("identity", identity)
 
     side = 2 * crop_radius_px
     crop_region = clamp_region(
@@ -310,32 +481,38 @@ def verify_landing_zone(
         height,
     )
     if crop_region is None:
-        return seen("out_of_bounds")
+        return seen("not_blank", "out_of_bounds", point)
     cx, cy, cw, ch = crop_region
     crop = frame[cy : cy + ch, cx : cx + cw]
     crop_gray = imgops.bgr_to_gray(crop)
     std = float(crop_gray.std())
     density = _edge_density(crop_gray)
     if std < min_background_std and density < min_edge_density:
-        return seen("blank_landing_zone")
+        return seen("not_blank", "blank_landing_zone", std)
+    held("not_blank", std)
 
-    if ocr_fn is not None and expected_text and _tokens(expected_text):
+    if has_label:
         crop_png = imgops.encode_png(crop)
-        try:
-            observed = ocr_fn(crop_png) if crop_png is not None else None
-        except _READ_ERRORS:  # text that can't be read isn't a match
-            observed = None
-        if not label_present(expected_text, observed or ""):
-            return seen("label_mismatch")
-        return seen("corroborated")
+        if ocr_fn is None or crop_png is None:
+            return seen("label", "no_corroboration_signal")
+        reader = ocr_fn
+        read = observe(lambda: reader(crop_png))
+        if not isinstance(read, Observed) or not isinstance(read.value, str):
+            return seen("label", "evidence_unavailable")
+        observed = read.value
+        if not label_present(expected_text or "", observed):
+            return seen("label", "label_mismatch", observed)
+        return seen("label", "corroborated", observed)
 
     if reference_crop_png is not None:
         reference = _decode(reference_crop_png)
         if reference is None:
-            return seen("invalid_frame")
-        patch = _patch_similarity(frame, point, imgops.bgr_to_gray(reference), scales)
-        if patch < min_patch_similarity:
-            return seen("patch_mismatch")
-        return seen("corroborated")
+            return seen("patch", "invalid_frame")
+        patch = _patch_similarity(
+            frame, point, imgops.bgr_to_gray(reference), scales, allow_inverted
+        )
+        if not patch >= min_patch_similarity:
+            return seen("patch", "patch_mismatch", patch)
+        return seen("patch", "corroborated", patch)
 
-    return seen("no_corroboration_signal")
+    return seen("patch", "no_corroboration_signal")
