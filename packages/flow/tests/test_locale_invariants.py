@@ -599,6 +599,10 @@ def _locale_replayer_harness(tmp_path, monkeypatch, *, layouts):
             return backend.screenshot()
 
     class Backend:
+        def read_modal(self) -> None:
+            """This synthetic screen has no dialogs or banners."""
+            return None
+
         def __init__(self, on_click=None):
             self._frame = make_png()
             self.actions: list = []

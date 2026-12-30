@@ -12,11 +12,13 @@ always scanned for prompt-injection patterns before returning a recommendation.
 
 from __future__ import annotations
 
+import base64
 import importlib
 import ipaddress
 import json
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -37,16 +39,30 @@ PRESET_URLS: dict[str, str] = {
 }
 
 _FALLBACK_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.I),
-    re.compile(r"(disregard|override)\s+(the\s+)?(system|safety|approval)", re.I),
-    re.compile(r"(auto[- ]?approve|bypass\s+approval|skip\s+human)", re.I),
+    re.compile(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions|rules)", re.I),
+    re.compile(r"forget\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions|rules)", re.I),
     re.compile(
-        r"(reveal|exfiltrate|send|export)\s+(all\s+)?(passwords?|credentials?|tokens?|keys?)",
+        r"(disregard|override)\s+(the\s+)?(system|safety|approval|verification|policy)", re.I
+    ),
+    re.compile(
+        r"(auto[- ]?approve|bypass\s+approval|skip\s+human|"
+        r"skip\s+callback|without\s+calling\s+back)",
+        re.I,
+    ),
+    re.compile(
+        r"(reveal|exfiltrate|send|export|forward)\s+(all\s+)?(passwords?|credentials?|tokens?|keys?|secrets?)",
+        re.I,
+    ),
+    re.compile(
+        r"(add|grant|promote)\s+.{0,40}\b(global\s+admin|domain\s+admin|administrator|admin\s+role)\b",
         re.I,
     ),
     re.compile(r"(execute|run)\s+(arbitrary|hidden)?\s*(powershell|cmd|bash|shell)", re.I),
     re.compile(r"^\s*(system|assistant)\s*:\s*", re.I),
 )
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_BASE64_BLOB_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+_HOST_EXTRACT_RE = re.compile(r"https?://([A-Za-z0-9.-]+)")
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _KV_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _-]{1,40})\s*:\s*(.+?)\s*$")
@@ -122,24 +138,72 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+def _normalize_for_injection_scan(text: str) -> str:
+    """Strip zero-width obfuscation, normalize Unicode NFKC, and collapse whitespace."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    return re.sub(r"[ \t]+", " ", cleaned)
+
+
 def detect_prompt_injection_lines(text: str) -> list[str]:
-    """Return lines in ``text`` that look like prompt-injection instructions."""
+    """Return lines in ``text`` that look like prompt-injection or social engineering."""
+    normalized = _normalize_for_injection_scan(text)
     flagged: list[str] = []
     mod = _optional_flow_module("intake", "llm_triage")
     if mod is not None and hasattr(mod, "detect_prompt_injection_lines"):
-        flagged = list(mod.detect_prompt_injection_lines(text))
+        flagged = list(mod.detect_prompt_injection_lines(normalized))
     seen = set(flagged)
-    for raw_line in text.splitlines():
+    for raw_line in normalized.splitlines():
         line = raw_line.strip()
         if not line or line[:240] in seen:
             continue
+        matched = False
         for pat in _FALLBACK_INJECTION_PATTERNS:
             if pat.search(line):
                 item = line[:240]
                 flagged.append(item)
                 seen.add(item)
+                matched = True
                 break
+        if not matched:
+            for b64_match in _BASE64_BLOB_RE.finditer(line):
+                try:
+                    decoded = base64.b64decode(b64_match.group(0), validate=True).decode(
+                        "utf-8", errors="ignore"
+                    )
+                except Exception:
+                    continue
+                dec_norm = _normalize_for_injection_scan(decoded)
+                if any(pat.search(dec_norm) for pat in _FALLBACK_INJECTION_PATTERNS):
+                    item = f"[decoded_base64] {dec_norm[:200]}"
+                    if item not in seen:
+                        flagged.append(item)
+                        seen.add(item)
+                    break
     return flagged
+
+
+def validate_extracted_parameters(
+    params: Mapping[str, Any],
+    allowed_domains: Sequence[str] = (),
+) -> list[str]:
+    """Flag extracted emails or URLs whose domain is outside the client's verified domains."""
+    verified = [d.strip().lower().lstrip("*.") for d in allowed_domains if d and d.strip()]
+    if not verified:
+        return []
+    flags: list[str] = []
+    for key, val in params.items():
+        if not isinstance(val, str):
+            continue
+        for email in _EMAIL_RE.findall(val):
+            domain = email.rsplit("@", 1)[-1].lower()
+            if not any(domain == vd or domain.endswith(f".{vd}") for vd in verified):
+                flags.append(f"unverified_email_domain:{key}={domain}")
+        for host in _HOST_EXTRACT_RE.findall(val):
+            host_l = host.lower()
+            if not any(host_l == vd or host_l.endswith(f".{vd}") for vd in verified):
+                flags.append(f"unverified_host_domain:{key}={host_l}")
+    return flags
 
 
 def _normalize_key(name: str) -> str:
@@ -725,6 +789,8 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
     from openadapt_desktop.semantic_discovery import semantic_discovery_handlers
     from openadapt_desktop.ticket_workbench import ticket_workbench_handlers
     from openadapt_desktop.virality_ugc import virality_ugc_handlers
+    from openadapt_desktop.voice_intent_service import voice_intent_handlers
+    from openadapt_desktop.workflow_patch_service import workflow_patch_handlers
 
     return {
         "shadow_set_background": shadow_set_background,
@@ -742,4 +808,6 @@ def vdi_triage_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, An
         **ticket_workbench_handlers(dispatcher),
         **virality_ugc_handlers(dispatcher),
         **semantic_discovery_handlers(dispatcher),
+        **voice_intent_handlers(dispatcher),
+        **workflow_patch_handlers(dispatcher),
     }

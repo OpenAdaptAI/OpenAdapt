@@ -538,6 +538,7 @@ def test_real_candidate_publication_waits_for_cleanup_and_reload_refuses_failed_
     from openadapt_flow.ir import ActionKind, Step, Workflow
     from openadapt_flow.jit import AdmissionError, lifecycle
     from openadapt_flow.jit.compile_agent import Recording, RecordingDispatcher
+    from tests.test_distill import A, B, _recording
 
     setup = load_task(local_task[0], key_dir=tmp_path / "synthetic-signing")
     values = {"before_capture": "synthetic"}
@@ -576,10 +577,15 @@ def test_real_candidate_publication_waits_for_cleanup_and_reload_refuses_failed_
     # This completion fixture begins after __enter__. Model whether its
     # credential configuration succeeded; the real signed writer preserves it.
     recording._credential_withholding_enabled = withholding_enabled
+    # The real draft writer reviews the trace that the compiler consumed.
+    trace = _recording(
+        jit.program_dir,
+        [({"kind": "type", "actor": "agent", "text": "synthetic"}, A, B)],
+    )
     recording._session = SimpleNamespace(
         compile=compile_staged,
-        compiled_recording_dir=None,
-        recording_dir=None,
+        compiled_recording_dir=trace,
+        recording_dir=trace,
     )
     recording.computer = SimpleNamespace(actions=1, log=[])
     recording._close = lambda: close("backend")
@@ -608,6 +614,8 @@ def test_real_candidate_publication_waits_for_cleanup_and_reload_refuses_failed_
         stored = json.loads(json.dumps(recording.result.candidate))
         recorder = lifecycle._recorder(jit.program_dir, jit.key_dir)
         assert recorder == stored["recorder"]
+        assert stored["compiled_recording"] == str(trace)
+        assert recorder["cleanup"] == stored["cleanup"] == []
         assert recorder["credential_withholding"] is withholding_enabled
         reloaded = FirstRunCompiler.load(compiler.dir)._jit()
         if withholding_enabled:

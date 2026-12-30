@@ -80,6 +80,7 @@ from openadapt_flow.risk import (
     is_meaningful_label,
     opener_explanation,
     presumed_commit_step_ids,
+    requires_per_save_approval,
 )
 from openadapt_flow.runtime.effects.effect import DEFAULT_IDEMPOTENCY_KEY_FIELD
 from openadapt_flow.runtime.identity import (
@@ -2931,8 +2932,8 @@ def _compile_recording(
     Risk is AUTO-CLASSIFIED: each CLICK/DOUBLE_CLICK step whose intent or
     button label is write-shaped (create/update/delete/submit/save/confirm
     ...) compiles as ``risk="irreversible"`` (see :mod:`openadapt_flow.risk`);
-    everything else is ``"reversible"``. ``risk_overrides`` still wins, in
-    either direction. Irreversible steps refuse to act when they only resolve
+    Per-save commit controls cannot be downgraded by a risk override.
+    Irreversible steps refuse to act when they only resolve
     below the OCR rung or when their identity band is unreadable (see
     :class:`~openadapt_flow.runtime.Replayer`), so this arms those safeguards
     by default for consequential writes instead of only when a human marks a
@@ -4443,6 +4444,8 @@ def _compile_recording(
             network_lines = None
     for edit in local_edits(steps, events, network_lines):
         edited = by_step_id[edit.step_id]
+        if requires_per_save_approval(edited):
+            continue
         edited.risk = "reversible"
         edited.risk_explanation = edit.explanation
         edited.risk_review_required = False
@@ -4463,6 +4466,10 @@ def _compile_recording(
                     f"invalid risk {risk!r} for {step_id!r} (use "
                     "'reversible' or 'irreversible')"
                 )
+            if risk == "reversible" and requires_per_save_approval(
+                by_id[resolved_step_id]
+            ):
+                raise ValueError(f"Cannot downgrade per-save approval for {step_id!r}")
             prior = resolved_overrides.get(resolved_step_id)
             if prior is not None and prior[1] != risk:
                 raise ValueError(

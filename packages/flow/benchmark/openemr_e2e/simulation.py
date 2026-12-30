@@ -355,7 +355,7 @@ class AddNoteVision:
                     text=self.modal_text or "", region=(30, 5, 160, 16), confidence=0.9
                 )
             ]
-        return []
+        return [OcrLine(text="Notes", region=(30, 5, 160, 16), confidence=0.9)]
 
     def pixels_changed(
         self,

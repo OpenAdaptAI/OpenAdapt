@@ -220,13 +220,27 @@ export const CMD = {
   EXPORT_SHAREABLE_WORKFLOW_PACKAGE: "export_shareable_workflow_package",
   IMPORT_SHAREABLE_WORKFLOW_PACKAGE: "import_shareable_workflow_package",
   GET_COMPATIBILITY_SNAPSHOT: "get_compatibility_snapshot",
-  // Allowlist-first RAM-only semantic & outside-VDI virtual-screen discovery
+  // Context-scoped closed-schema discovery & vault-delegated auth (v2)
   GET_DISCOVERY_POLICY: "get_discovery_policy",
   SET_DISCOVERY_POLICY: "set_discovery_policy",
   PROBE_VDI_CAPTURE: "probe_vdi_capture",
   LIST_DISCOVERY_EVENTS: "list_discovery_events",
   MINE_DISCOVERY_WORKFLOWS: "mine_discovery_workflows",
   PURGE_DISCOVERY_LOG: "purge_discovery_log",
+  LIST_SCOPE_CANDIDATES: "list_scope_candidates",
+  APPROVE_SCOPE_CANDIDATE: "approve_scope_candidate",
+  DENY_SCOPE_CANDIDATE: "deny_scope_candidate",
+  BUILD_AUTH_DELEGATE: "build_auth_delegate",
+  PROBE_AUTH_PROVIDER: "probe_auth_provider",
+  RUN_AUTH_DELEGATE: "run_auth_delegate",
+  // Requests from the person's agent. Each one only leaves a proposal.
+  INVOKE_WORKFLOW: "invoke_workflow",
+  PROPOSE_VOICE_COMMAND: "propose_voice_command",
+  LIST_INTENT_PROPOSALS: "list_intent_proposals",
+  DISMISS_INTENT_PROPOSAL: "dismiss_intent_proposal",
+  // The step editor. An edit saves a new candidate, never the version it edits.
+  PROPOSE_WORKFLOW_CLEANUP: "propose_workflow_cleanup",
+  APPLY_WORKFLOW_PATCH: "apply_workflow_patch",
 } as const;
 
 /** Events the engine emits (delivered as Tauri events `engine://<name>`). */
@@ -258,6 +272,8 @@ export const EVT = {
   // {workflow_id, question, answered_by}: a Check it question was answered,
   // in this window or by the person's agent over the local socket.
   CHECK_SETUP: "check_setup",
+  // {proposal_id}: the person's agent left a proposal. Never carries a value.
+  INTENT_PROPOSALS_CHANGED: "intent_proposals_changed",
   // Shadow mode status (see src/lib/shadowMode.ts). Never carries an event.
   SHADOW_STATE: "shadow_state",
   // {motif_id, count, title, body, actions}: generic text only.

@@ -57,6 +57,11 @@ from openadapt_flow.jit.keys import CustomerModelKey
 from openadapt_flow.jit.lifecycle import AdmissionError
 from openadapt_flow.jit.lift import lift_params
 from openadapt_flow.jit.signature import TaskSignature
+from openadapt_flow.runtime.test_copy import (
+    TestCopyApprovalGate,
+    reset_trial,
+    run_trial,
+)
 from openadapt_flow.secret_inputs import (
     credential_withholding_requested,
     public_values,
@@ -1064,6 +1069,7 @@ class CompiledAgent:
     #: Opt-in protection of declared values typed into observed credentials.
     #: Wrap requests it; ordinary/manual capture retains its existing behavior.
     withhold_credentials: bool = False
+    test_copy_approval: TestCopyApprovalGate | None = None
     _sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
 
     # Enabled only by the compile-agent task loader, never a raw bundle path.
@@ -1320,6 +1326,8 @@ class CompiledAgent:
         readback: Any = None,
         credential_withholding: bool = False,
     ) -> JitResult:
+        from openadapt_flow.jit.cleanup import detours
+
         program = self.program_dir
         lifecycle.mark_draft(self.bundle_dir)
         # A sign-in value the recording withheld is a secret parameter
@@ -1352,6 +1360,7 @@ class CompiledAgent:
             "compiled_recording": str(session.compiled_recording_dir),
             "bundle": str(self.bundle_dir),
             "distilled": compiled.get("distilled"),
+            "cleanup": detours(session.compiled_recording_dir),
             "params": lifted.to_dict(),
             "effects": _effect_summary(self.bundle_dir),
             "agent_actions": computer.actions,
@@ -1434,11 +1443,13 @@ class CompiledAgent:
         accept_params: Sequence[str],
         confirm: object = None,
         idempotency_key: Optional[str | Sequence[str]] = None,
+        approve_detour: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Confirm the task's parameters before the review. Returns the step
         ids of the recompiled program. ``idempotency_key`` names the parameter
         that identifies one saved record, or a list of parameters that
-        identify it together. See
+        identify it together. A person can pass one complete proposal from
+        candidate["cleanup"] as approve_detour with confirm=True. See
         :func:`openadapt_flow.jit.lifecycle.confirm_params`."""
 
         return lifecycle.confirm_params(
@@ -1448,6 +1459,7 @@ class CompiledAgent:
             confirm=confirm,
             key_dir=self.key_dir,
             idempotency_key=idempotency_key,
+            approve_detour=approve_detour,
         )
 
     def review(
@@ -1789,15 +1801,16 @@ class CompiledAgent:
             ),
             params=public_values(values, workflow.secret_params),
         )
-        if self.app.reset is not None:
-            self.app.reset()
+        reset_copy = reset_trial(
+            self.test_copy_approval if attended_by is not None else None, self.app.reset
+        )
         backend, close = self.app.open()
         try:
             # A secret parameter (a sign-in the recording withheld) is typed
             # from its environment variable, set from memory for this run only.
             public = public_values(values, workflow.secret_params)
             with secret_environment(values, workflow.secret_params):
-                report = Replayer(
+                replayer = Replayer(
                     backend,
                     effect_verifier=self.verifier,
                     governed_authorization=authorization,
@@ -1806,8 +1819,11 @@ class CompiledAgent:
                     attended_draft_by=attended_by,
                     draft_key_dir=self.key_dir,
                     deployment_surface=self.app.deployment_surface,
-                ).run(
+                )
+                report = run_trial(
+                    replayer,
                     workflow.model_copy(deep=True),
+                    reset_copy,
                     params=public,
                     bundle_dir=bundle(),
                     run_dir=run_dir,
@@ -1999,6 +2015,7 @@ def compile_agent(
     on_screen: Sequence[str] = (),
     before_capture: Optional[Callable[[Any], None]] = None,
     withhold_credentials: bool = False,
+    test_copy_approval: TestCopyApprovalGate | None = None,
 ) -> CompiledAgent:
     """Wrap ``agent`` so a task is explored once and then run as a program.
 
@@ -2034,6 +2051,8 @@ def compile_agent(
             in observed credential fields. Requires the backend observation seam
             before capture. Ordinary capture is off by default and can contain
             input values. Wrap always requests this protection.
+        test_copy_approval: Trusted verification hooks for reset, isolation
+            and non-live status. Only an attended draft canary can use them.
         before_capture: Trusted Python callback receiving the exact owned
             backend after guarded opening and before recording or actor entry.
             Prepare and check the state before reserving a model operation.
@@ -2086,4 +2105,5 @@ def compile_agent(
         on_screen=tuple(str(t) for t in on_screen if str(t).strip()),
         before_capture=before_capture,
         withhold_credentials=withhold_credentials,
+        test_copy_approval=test_copy_approval,
     )

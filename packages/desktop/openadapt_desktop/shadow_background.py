@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from openadapt_desktop.flow_features import FlowFeatureUnavailable, flow_feature
+
 DEFAULT_EXCLUDED_APPS: tuple[str, ...] = (
     "1Password",
     "Bitwarden",
@@ -98,17 +100,24 @@ def _default_active_window() -> tuple[str, str]:
 def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
     """Return a callable that reports whether a call or meeting is active.
 
-    Combines configured multi-signal call detection (Microsoft Graph presence,
-    Zoom presence, host mic/camera) when ``data_dir`` is provided, with a
-    5-second cache so background polling does not spam presence endpoints.
+    This computer's microphone and camera are read every time, so a call that
+    just started is never missed. Only the presence services (Microsoft Graph,
+    Zoom) are cached, for 5 seconds, because each check is a web request.
     """
-    win_monitor: Any = None
+    presence: Any = None
+    monitor_class: Any = None
     if sys.platform == "win32":
         try:
-            mod = importlib.import_module(".".join(("openadapt_flow", "runtime", "human_yield")))
-            win_monitor = mod.Win32AudioCaptureMonitor()
-        except (ImportError, AttributeError):
-            win_monitor = None
+            presence = flow_feature("runtime.call_presence")
+        except FlowFeatureUnavailable:
+            # An older Flow can still watch the microphone.
+            try:
+                mod = importlib.import_module(
+                    ".".join(("openadapt_flow", "runtime", "human_yield"))
+                )
+                monitor_class = mod.Win32AudioCaptureMonitor
+            except (ImportError, AttributeError):
+                monitor_class = None
 
     call_svc: Any = None
     if data_dir is not None:
@@ -119,20 +128,30 @@ def _default_call_active_fn(data_dir: Path | None = None) -> CallActiveFn:
         except (ImportError, OSError):
             call_svc = None
 
-    cache: dict[str, Any] = {"ts": 0.0, "paused": False}
+    cache: dict[str, Any] = {"ts": None, "paused": False}
+
+    def _local_call() -> bool:
+        # Read the list each time, so a change in Settings applies at once.
+        allowed = call_svc.voice_copilots() if call_svc is not None else []
+        if presence is not None:
+            adapter = presence.HostAudioCameraAdapter(exempt_processes=allowed)
+            return bool(adapter.poll(time.time()).active)
+        if monitor_class is not None:
+            return bool(monitor_class(ignored_processes=allowed).active_capture_processes())
+        return False
 
     def _check() -> bool:
-        if win_monitor is not None and bool(win_monitor.active_capture_processes()):
+        if _local_call():
             return True
         if call_svc is None:
             return False
         now = time.monotonic()
-        if now - float(cache["ts"]) >= 5.0:
+        if cache["ts"] is None or now - float(cache["ts"]) >= 5.0:
             try:
-                res = call_svc.test_signals()
-                cache["paused"] = bool(res.get("paused"))
+                cache["paused"] = bool(call_svc.pause_reasons(call_svc.remote_signals()))
             except (OSError, ValueError, RuntimeError):
-                cache["paused"] = False
+                # Not knowing is not an all-clear.
+                cache["paused"] = True
             cache["ts"] = now
         return bool(cache["paused"])
 
@@ -152,6 +171,7 @@ class BackgroundObservationWorker:
         call_active_fn: CallActiveFn | None = None,
         clock: Callable[[], float] = time.time,
         use_os_hooks: bool = True,
+        semantic_discovery: Any | None = None,
     ) -> None:
         self._on_event = on_event
         self._config = config or BackgroundObservationConfig()
@@ -159,6 +179,14 @@ class BackgroundObservationWorker:
         self._call_active_fn: CallActiveFn = call_active_fn or _default_call_active_fn(data_dir)
         self._clock = clock
         self._use_os_hooks = use_os_hooks
+        self._semantic_discovery = semantic_discovery
+        if self._semantic_discovery is None and data_dir is not None:
+            try:
+                from openadapt_desktop.semantic_discovery import SemanticDiscoveryService
+
+                self._semantic_discovery = SemanticDiscoveryService(data_dir, clock=clock)
+            except (ImportError, OSError):
+                self._semantic_discovery = None
 
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
@@ -254,6 +282,22 @@ class BackgroundObservationWorker:
                 payload["y"] = int(y)
             self._events_observed += 1
         self._on_event(payload)
+        if self._semantic_discovery is not None:
+            try:
+                policy = self._semantic_discovery.get_policy()
+                if policy.get("tier") != "L0_off":
+                    vdi_names = {
+                        str(v).strip().lower() for v in policy.get("allowlist_vdi_windows", [])
+                    }
+                    is_vdi = win_owner.strip().lower() in vdi_names
+                    self._semantic_discovery.observe_event(
+                        app_owner=win_owner,
+                        action_kind=kind,
+                        window_title=win_title,
+                        is_vdi_window=is_vdi,
+                    )
+            except (OSError, ValueError, RuntimeError):
+                pass
         return True
 
     def _poll_loop(self) -> None:

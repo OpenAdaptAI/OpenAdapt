@@ -255,6 +255,10 @@ def test_anchor_without_locator_never_calls_structural() -> None:
 class _IdentityAndStructuralBackend:
     """Backend that resolves structurally AND exposes structured identity."""
 
+    def read_modal(self) -> None:
+        """This synthetic screen has no dialogs or banners."""
+        return None
+
     def __init__(self, point, live_identity):
         self._point = point
         self._live = live_identity

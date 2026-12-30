@@ -40,7 +40,7 @@ from tests.test_durable_runtime import (  # noqa: E402
     _StopBeforeInput,
 )
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 app_url = _e2e.app_url
 browser = _e2e.browser
@@ -109,10 +109,15 @@ def _pause_on_the_tab(browser, app_url, bundle, tmp_path):
 
         approval = _approval(bundle_dir, run_dir)
         assert approval.authorize_uncertain_retry is False
+        from tests.test_approval_mode_each_item import synthetic_approval_gate
+
         report = resume(
             run_dir,
             Replayer(
-                PlaywrightBackend(page), effect_verifier=verifier, poll_interval_s=0.05
+                PlaywrightBackend(page),
+                effect_verifier=verifier,
+                poll_interval_s=0.05,
+                approval_gate=synthetic_approval_gate(run_dir, 2),
             ),
             approval=approval,
         )

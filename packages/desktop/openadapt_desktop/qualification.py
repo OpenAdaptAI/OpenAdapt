@@ -2233,6 +2233,7 @@ def seal_qualification_bundle(
     workflow_id: str,
     destination_key: str,
     policy_source: str = DEFAULT_QUALIFICATION_POLICY,
+    reserved: bool = False,
 ) -> dict:
     """Copy and encrypt one exact bundle through the pinned Flow artifact API."""
 
@@ -2262,7 +2263,7 @@ def seal_qualification_bundle(
         provenance.governed_authorization_template = None
 
     try:
-        copy_bundle_version(source, destination)
+        copy_bundle_version(source, destination, reserved=reserved)
         workflow.save(destination, encrypt=True, key=destination_key)
         verified = api["Workflow"].load(destination, key=destination_key)
         if not verified.encrypted or (destination / "workflow.json").exists():

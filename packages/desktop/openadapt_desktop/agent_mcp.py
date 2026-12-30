@@ -1,7 +1,9 @@
 """Let the person's own agent set up Check it over MCP (stdio).
 
-Run it from the agent's MCP settings while OpenAdapt Desktop is open::
+Install it once, then run it from the agent's MCP settings while OpenAdapt
+Desktop is open::
 
+    python -m pip install "openadapt-desktop[agent]"
     python -m openadapt_desktop.agent_mcp
 
 It forwards to the running Desktop engine over its loopback socket
@@ -13,9 +15,12 @@ the window and the agent see the same workflows and answers. The agent can:
   per item?";
 - run the practice item and the safety drills (``run_checks``). The practice
   item saves for real, so Flow stops before its save until a person approves
-  it in the Desktop window.
+  it in the Desktop window;
+- propose a run of an approved workflow, by name (``invoke_workflow``) or from
+  what the person said (``propose_voice_command``). A proposal runs nothing:
+  the person opens it in the Desktop window and starts it there.
 
-It can't approve a workflow, change a check, or approve a save. Answers it
+It can't approve a workflow, change a check, start a run, or approve a save. Answers it
 gives are recorded as the agent's, and the window shows them as such until a
 person approves. This process opens no network listener.
 """
@@ -31,6 +36,8 @@ from typing import Any
 DISCOVERY_ENV = "OPENADAPT_DESKTOP_IPC"
 DEFAULT_DISCOVERY = Path.home() / ".openadapt" / "desktop_ipc.json"
 SERVER_NAME = "openadapt-desktop-setup"
+#: The frames that carry the answer to a command.
+_REPLIES = frozenset({"check_setup", "intent_proposal"})
 
 INSTRUCTIONS = (
     "OpenAdapt Desktop turns a recorded workflow into one that runs on its own "
@@ -43,7 +50,11 @@ INSTRUCTIONS = (
     "person approves its save in the Desktop window) and the safety drills. The "
     "third question, approving the workflow, is the person's: tell them to "
     "approve it in OpenAdapt Desktop. Never say the workflow is ready until they "
-    "have."
+    "have. To use an approved workflow, call invoke_workflow with exact values, or "
+    "propose_voice_command with the words the person said. Both only leave a "
+    "proposal. Tell the person to open it in OpenAdapt Desktop, and never say it "
+    "ran or saved anything. If the answer is clarify, ask the person the question. "
+    "If it is refused, tell them why and don't reword the request to get around it."
 )
 
 
@@ -88,7 +99,7 @@ def call_desktop(cmd: str, params: dict[str, Any], *, timeout: float = 60.0) -> 
                 message = json.loads(line)
                 kind = message.get("type")
                 data = message.get("data") or {}
-                if kind == "check_setup" and data.get("cmd") == cmd:
+                if kind in _REPLIES and data.get("cmd") == cmd:
                     return data.get("result")
                 if kind == "recording_error":
                     raise DesktopUnavailable(str(data.get("error") or "Desktop refused the call."))
@@ -111,6 +122,28 @@ def _plain_setup(setup: dict[str, Any]) -> dict[str, Any]:
         "approval": setup.get("approval"),
     }
 
+
+_AUTHORITY = {
+    "type": "string",
+    "enum": ["read_only", "stage_draft", "commit_final"],
+    "description": (
+        "The most this request may do. read_only: look, save nothing. stage_draft: "
+        "save a draft only. commit_final: make the final save. A workflow that does "
+        "more than this is refused."
+    ),
+}
+_SURFACE_CONTEXT = {
+    "type": "object",
+    "description": (
+        "The record open on the screen: its visible name or number, or the SHA-256 of "
+        "that text in lower case with single spaces. Desktop keeps only the SHA-256."
+    ),
+    "properties": {
+        "record_text": {"type": "string", "maxLength": 1024},
+        "record_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    },
+    "additionalProperties": False,
+}
 
 TOOLS: dict[str, dict[str, Any]] = {
     "list_workflows": {
@@ -172,7 +205,96 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "invoke_workflow": {
+        "description": (
+            "Propose one run of an approved workflow with exact values. Runs nothing: "
+            "the person opens the proposal in the Desktop window, checks the values, "
+            "starts it, and approves each save. Answers ready_for_confirmation, clarify "
+            "(ask the person the question) or refused (with the reason). A proposal lasts "
+            "15 minutes and starts one run. The answer never repeats the values. If "
+            "surface_context names a record, the person confirms which record is open "
+            "before it starts."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "schema": {"type": "string", "enum": ["openadapt.intent/v1"]},
+                "workflow_id": {"type": "string"},
+                "params": {
+                    "type": "object",
+                    "additionalProperties": {"type": ["string", "number"]},
+                },
+                "authority": _AUTHORITY,
+                "surface_context": _SURFACE_CONTEXT,
+            },
+            "required": ["workflow_id", "params", "authority"],
+            "additionalProperties": False,
+        },
+    },
+    "propose_voice_command": {
+        "description": (
+            "Match the words a person said to one approved workflow. Pass the words "
+            "exactly as heard. Runs nothing, like invoke_workflow. A command that says "
+            "not to do something is refused, and an unclear one comes back as a "
+            "question. Needs surface_context, the record the person means. They type "
+            "the record that is open before the run starts, and a different one is "
+            "refused. Without authority, only workflows that save nothing match."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "transcript": {"type": "string", "maxLength": 512},
+                "authority": _AUTHORITY,
+                "surface_context": _SURFACE_CONTEXT,
+            },
+            "required": ["transcript"],
+            "additionalProperties": False,
+        },
+    },
 }
+
+
+#: The only fields an agent gets back about a request. Values stay in Desktop.
+_PROPOSAL_REPLY = (
+    "ok",
+    "status",
+    "proposal_id",
+    "workflow_id",
+    "authority",
+    "requires_human_click",
+    "expires_at",
+)
+_READY = "ready_for_confirmation"
+_DOES = {
+    "read_only": "only reads",
+    "stage_draft": "saves a draft",
+    "commit_final": "makes a final save",
+}
+
+
+def _plain_proposal(result: Any) -> dict[str, Any]:
+    """The reply an agent gets, with a summary written here.
+
+    Desktop and this server can be different versions, and an older Desktop
+    puts the values in its own summary. So that text is never passed on.
+    """
+
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "OpenAdapt Desktop gave an answer this server can't read."}
+    reply = {name: result[name] for name in _PROPOSAL_REPLY if name in result}
+    status = result.get("status")
+    if status == _READY:
+        does = _DOES.get(str(result.get("authority")))
+        reply["summary"] = (
+            f"This workflow {does}. " if does else ""
+        ) + "Nothing has run. A person has to open it in OpenAdapt Desktop and start it."
+        return reply
+    # The reason or the question is the answer here, and there is no proposal.
+    reply["summary"] = "OpenAdapt proposed nothing. Nothing has run."
+    for name in ("question", "error"):
+        if name in result:
+            reply[name] = result[name]
+    return reply
 
 
 def handle(name: str, arguments: dict[str, Any]) -> Any:
@@ -181,10 +303,17 @@ def handle(name: str, arguments: dict[str, Any]) -> Any:
     if name == "list_workflows":
         workflows = call_desktop("get_workflows", {}) or []
         return [
-            {"workflow_id": item.get("id"), "name": item.get("name"), "status": item.get("status")}
+            {
+                "workflow_id": item.get("id"),
+                "name": item.get("name"),
+                # "ready" means a person approved it, so it can be proposed.
+                "status": item.get("status") or item.get("readiness"),
+            }
             for item in workflows
             if isinstance(item, dict)
         ]
+    if name in {"invoke_workflow", "propose_voice_command"}:
+        return _plain_proposal(call_desktop(name, arguments))
     workflow_id = str(arguments.get("workflow_id") or "")
     if name == "get_check_setup":
         return _plain_setup(call_desktop("get_check_setup", {"workflow_id": workflow_id}))
@@ -236,10 +365,19 @@ def build_server() -> Any:
 
 
 def main() -> None:
-    import anyio
-    from mcp.server.stdio import stdio_server
+    try:
+        import anyio
+        from mcp.server.stdio import stdio_server
 
-    server = build_server()
+        server = build_server()
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] not in {"mcp", "anyio"}:
+            raise
+        # stdout belongs to the protocol, so this goes to stderr.
+        raise SystemExit(
+            "This needs the MCP package. Install it with: "
+            'python -m pip install "openadapt-desktop[agent]"'
+        ) from None
 
     async def run() -> None:
         async with stdio_server() as (read, write):

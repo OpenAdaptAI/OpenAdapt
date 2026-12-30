@@ -242,6 +242,7 @@ def _replay(
         _fill(page, backend, values)
         point, region = _box(page, resolve_to)
         vision = FakeVision()
+        vision.ocr = lambda _png, **_: [page.locator("body").inner_text()]
         vision.template_results = [
             Match(point=point, region=region, confidence=0.99) for _ in range(4)
         ]

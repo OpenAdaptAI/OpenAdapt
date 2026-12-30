@@ -24,7 +24,7 @@ from openadapt_flow.interactive_recorder import record_interactive  # noqa: E402
 from openadapt_flow.ir import ActionKind, Workflow  # noqa: E402
 from openadapt_flow.recorder import Recorder  # noqa: E402
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 app_url = _e2e.app_url
 browser = _e2e.browser
@@ -50,7 +50,8 @@ def _assert_shape(workflow: Workflow) -> None:
 
 
 def _replay_ok(browser, url: str, bundle_dir: Path, run_dir: Path) -> None:
-    report, page = _e2e._replay(browser, url, bundle_dir, run_dir)
+    # "Accept Terms" and "Approve And Close" each need their own answer.
+    report, page = _e2e._replay(browser, url, bundle_dir, run_dir, approval_count=2)
     try:
         assert report.success, _e2e._summary(report)
         assert report.model_calls == 0

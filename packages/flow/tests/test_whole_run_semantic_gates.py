@@ -717,6 +717,10 @@ def test_masked_password_step_passes_pixel_delta_while_normal_field_requires_ocr
     after_png = _to_bytes(after_im)
 
     class _MaskBackend:
+        def read_modal(self) -> None:
+            """This synthetic screen has no dialogs or banners."""
+            return None
+
         viewport = (400, 240)
 
         def __init__(self) -> None:

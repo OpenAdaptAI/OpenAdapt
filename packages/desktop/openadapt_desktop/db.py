@@ -558,16 +558,39 @@ class IndexDB:
     # --- Bundle operations (compiled workflows) ---
 
     def insert_bundle(
-        self, bundle_id: str, bundle_path: str, *, capture_id: str | None = None
+        self,
+        bundle_id: str,
+        bundle_path: str,
+        *,
+        capture_id: str | None = None,
+        **fields: object,
     ) -> None:
-        """Record a compiled bundle directory."""
+        """Record a compiled bundle directory and any other fields in one write.
+
+        Either the complete row is saved or no row is.
+        """
+        bad = set(fields) - (_BUNDLE_COLUMNS - {"capture_id", "bundle_path", "compiled_at"})
+        if bad:
+            raise ValueError(f"Unknown bundle fields: {bad}")
         now = _now()
-        self.conn.execute(
-            "INSERT INTO bundles (bundle_id, capture_id, bundle_path, created_at, compiled_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (bundle_id, capture_id, bundle_path, now, now),
-        )
-        self.conn.commit()
+        columns = {
+            "bundle_id": bundle_id,
+            "capture_id": capture_id,
+            "bundle_path": bundle_path,
+            "created_at": now,
+            "compiled_at": now,
+            **fields,
+        }
+        marks = ", ".join("?" for _ in columns)
+        try:
+            self.conn.execute(
+                f"INSERT INTO bundles ({', '.join(columns)}) VALUES ({marks})",
+                list(columns.values()),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def get_bundle(self, bundle_id: str) -> dict | None:
         """Get a single bundle by ID."""

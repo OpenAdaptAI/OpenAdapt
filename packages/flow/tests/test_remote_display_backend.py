@@ -837,7 +837,7 @@ def test_bound_actuation_refuses_remote_display_change_outside_volatile_region()
 def test_replayer_reacquires_real_remote_display_lease_after_zero_edge_change(
     tmp_path,
 ) -> None:
-    from tests.test_replayer import FakeVision, Match, click_step, make_png
+    from tests.test_replayer import FakeVision, Match, OcrLine, click_step, make_png
 
     class OneMismatchBackend(RemoteDisplayBackend):
         def __init__(self, *, client):
@@ -866,6 +866,7 @@ def test_replayer_reacquires_real_remote_display_lease_after_zero_edge_change(
     )
     backend = OneMismatchBackend(client=client)
     vision = FakeVision()
+    vision.ocr_lines = [OcrLine("Synthetic form")]
     vision.template_results = [
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95)
         for _ in range(3)
@@ -1329,7 +1330,7 @@ def test_hover_jitter_reprepare_goes_through_the_real_remote_lease(tmp_path) -> 
     """
     from openadapt_flow.ir import Workflow
     from openadapt_flow.runtime.replayer import Replayer
-    from tests.test_replayer import FakeVision, Match, click_step, make_png
+    from tests.test_replayer import FakeVision, Match, OcrLine, click_step, make_png
 
     client = FakeClient(
         window=WindowInfo(
@@ -1344,6 +1345,7 @@ def test_hover_jitter_reprepare_goes_through_the_real_remote_lease(tmp_path) -> 
     )
     backend = RemoteDisplayBackend(client=client, settle_s=0.0)
     vision = FakeVision()
+    vision.ocr_lines = [OcrLine("Synthetic form")]
     # The resolver puts the click at the match box plus the recorded offset.
     vision.template_results = [
         Match(point=(0, 0), region=(100, 100, 50, 20), confidence=0.95),

@@ -65,6 +65,12 @@ from openadapt_flow.qualify.environment import (
     web_environment_payload,
 )
 from openadapt_flow.qualify.keys import LocalTestKey, new_local_test_key
+from openadapt_flow.runtime.test_copy import (
+    TestCopyApprovalGate,
+    _ResetCopy,
+    reset_trial,
+    run_trial,
+)
 from openadapt_flow.subroutines import SubroutineLibrary, uses_subroutines
 from openadapt_flow.verification import VerificationTier
 
@@ -702,6 +708,9 @@ class QualifyHooks:
     ] = field(default_factory=list)
     settle_s: float = 1.0
     runner_id: Optional[str] = None
+    #: Trusted, in-process opt-in for the campaign cases only. Never applied
+    #: to a subsequent certified run or used as a human approval.
+    test_copy_approval: TestCopyApprovalGate | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -722,6 +731,7 @@ def _run(
     marks: dict[str, float],
     lookup: Optional[Mapping[str, Any]] = None,
     pixels_only: bool = False,
+    reset_copy: _ResetCopy | None = None,
 ) -> tuple[RunReport, Any]:
     from openadapt_flow.deployment import DeploymentConfig, PolicySection
     from openadapt_flow.execution_profiles import (
@@ -787,8 +797,10 @@ def _run(
             # the hooks asked for.
             kwargs["use_structural"] = False
         marks["task_start"] = time.time()
-        report = Replayer(backend, **kwargs).run(
+        report = run_trial(
+            Replayer(backend, **kwargs),
             workflow.model_copy(deep=True),
+            reset_copy,
             params=dict(ctx.params),
             bundle_dir=bundle_dir,
             run_dir=ctx.run_dir,
@@ -1086,14 +1098,14 @@ def _pixels_only_pass(
             failure: Optional[str]
             try:
                 trial_dir.mkdir(parents=True)
-                if hooks.reset is not None:
-                    hooks.reset()
+                reset_copy = reset_trial(hooks.test_copy_approval, hooks.reset)
                 assert hooks.make_verifier is not None
                 readback = RecordReadback(hooks.make_verifier(params), save, params)
                 readback.snapshot()
                 if hooks.before_trial is not None:
                     hooks.before_trial(ctx)
                 report, _verifier = _run(
+                    reset_copy=reset_copy,
                     workflow=workflow,
                     bundle_dir=bundle_dir,
                     config=config,
@@ -1376,8 +1388,7 @@ def qualify(
 
     verifier_id = verifier_identity_of(config.verifier.verifier, probe_verifier)
     verify_sha = verify_config_sha256(verifier_id, list(save.effects))
-    if hooks.reset is not None:
-        hooks.reset()
+    reset_trial(hooks.test_copy_approval, hooks.reset)
     opener = hooks.open_session or (
         lambda: hooks.open_session_for(  # type: ignore[misc]
             TrialContext(
@@ -1440,8 +1451,7 @@ def qualify(
             )
             trial_dir.mkdir(parents=True)
             t_trial = time.time()
-            if hooks.reset is not None:
-                hooks.reset()
+            reset_copy = reset_trial(hooks.test_copy_approval, hooks.reset)
             reset_times.append(time.time() - t_trial)
             readback = RecordReadback(hooks.make_verifier(params), save, params)
             readback.snapshot()
@@ -1479,6 +1489,7 @@ def qualify(
 
             marks: dict[str, float] = {"start": time.time()}
             report, _verifier = _run(
+                reset_copy=reset_copy,
                 workflow=workflow,
                 bundle_dir=bundle_dir,
                 config=config,

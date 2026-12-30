@@ -1512,9 +1512,9 @@ class EngineDispatcher:
                 workflow_id=str(workflow_id),
                 case_id=str(qualification_case_id),
             )
-        from openadapt_desktop.bundle_keys import bundle_key_environment
+        from openadapt_desktop.bundle_keys import run_environment
 
-        bundle_env = bundle_key_environment(str(workflow_id))
+        bundle_env = run_environment(str(workflow_id), self.config.data_dir)
         backend = target.backend if target is not None else "configured"
         # A selected config always exists (validated above). The historical
         # governed-run default remains fail-loud when absent; a direct target
@@ -3723,15 +3723,6 @@ class EngineDispatcher:
         except Exception as exc:
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
-    def _new_bundle_version(self, workflow_id: str) -> tuple[str, int, Path, dict]:
-        source = self.services.db.get_bundle(workflow_id)
-        if source is None:
-            raise ValueError(f"Unknown workflow {workflow_id}")
-        version = int(source.get("version") or 1) + 1
-        new_id = f"{workflow_id}-v{version}-{uuid.uuid4().hex[:6]}"
-        destination = self.config.data_dir / "bundles" / new_id
-        return new_id, version, destination, source
-
     def _register_bundle_version(
         self,
         *,
@@ -3741,13 +3732,11 @@ class EngineDispatcher:
         source: dict,
         status: str,
     ) -> None:
+        # One write: a failure leaves no row that names a missing folder.
         self.services.db.insert_bundle(
             bundle_id,
             str(destination),
             capture_id=source.get("capture_id"),
-        )
-        self.services.db.update_bundle(
-            bundle_id,
             workflow_name=source.get("workflow_name") or "",
             version=version,
             steps=int(source.get("steps") or 0),
@@ -3758,19 +3747,23 @@ class EngineDispatcher:
     def version_qualification_workflow(self, **params: Any) -> dict:
         """Create an exact local working version without altering its predecessor."""
 
-        import shutil
-
-        from openadapt_desktop.bundle_keys import copy_bundle_key, delete_bundle_key
+        from openadapt_desktop.bundle_keys import copy_bundle_key
         from openadapt_desktop.qualification_lifecycle import copy_bundle_version
+        from openadapt_desktop.workflow_patch_service import discard_version, reserve_bundle_version
 
         workflow_id = str(params.get("workflow_id") or "")
+        # What this attempt created, and so the only things it may remove.
+        created_dir: Path | None = None
+        created_key: str | None = None
         try:
             source_path = self._qualification_bundle_dir(workflow_id)
-            new_id, version, destination, source = self._new_bundle_version(workflow_id)
-            copy_bundle_version(source_path, destination)
+            new_id, version, destination, source = reserve_bundle_version(self, workflow_id)
+            created_dir = destination
+            copy_bundle_version(source_path, destination, reserved=True)
             encrypted = (destination / "workflow.json.enc").is_file()
             if encrypted:
                 copy_bundle_key(workflow_id, new_id)
+                created_key = new_id
             self._register_bundle_version(
                 bundle_id=new_id,
                 version=version,
@@ -3780,21 +3773,22 @@ class EngineDispatcher:
             )
             return {"ok": True, "workflow_id": new_id, "version": version}
         except Exception as exc:
-            if "destination" in locals():
-                shutil.rmtree(destination, ignore_errors=True)
-            if "new_id" in locals():
-                delete_bundle_key(new_id)
+            discard_version(created_dir, created_key)
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
     def seal_qualification_workflow(self, **params: Any) -> dict:
         """Create an encrypted version through Flow's atomic sealing command."""
 
-        import shutil
-
-        from openadapt_desktop.bundle_keys import delete_bundle_key, generate_bundle_key
+        from openadapt_desktop.bundle_keys import generate_bundle_key
+        from openadapt_desktop.check_setup import carry_to_sealed
         from openadapt_desktop.qualification import inspect_bundle, seal_qualification_bundle
+        from openadapt_desktop.workflow_patch_service import discard_version, reserve_bundle_version
 
         workflow_id = str(params.get("workflow_id") or "")
+        # What this attempt created, and so the only things it may remove.
+        created_dir: Path | None = None
+        created_key: str | None = None
+        carried: list[Path] = []
         try:
             source_path = self._qualification_bundle_dir(workflow_id)
             current = inspect_bundle(
@@ -3804,14 +3798,19 @@ class EngineDispatcher:
             )
             if current["graph"]["bundle"]["encrypted"]:
                 raise ValueError("This workflow version is already sealed and encrypted")
-            new_id, version, destination, source = self._new_bundle_version(workflow_id)
+            new_id, version, destination, source = reserve_bundle_version(self, workflow_id)
+            created_dir = destination
             key = generate_bundle_key(new_id)
+            created_key = new_id
             verified = seal_qualification_bundle(
                 source_path,
                 destination,
                 workflow_id=new_id,
                 destination_key=key,
+                reserved=True,
             )
+            # Before the row exists: once it does, the version stays.
+            carried = carry_to_sealed(self.config.data_dir, workflow_id, new_id)
             self._register_bundle_version(
                 bundle_id=new_id,
                 version=version,
@@ -3823,9 +3822,6 @@ class EngineDispatcher:
                     else "qualification_pending"
                 ),
             )
-            from openadapt_desktop.check_setup import carry_to_sealed
-
-            carry_to_sealed(self.config.data_dir, workflow_id, new_id)
             return {
                 "ok": True,
                 "workflow_id": new_id,
@@ -3833,10 +3829,7 @@ class EngineDispatcher:
                 "certification_current": verified.get("certification_current", False),
             }
         except Exception as exc:
-            if "destination" in locals():
-                shutil.rmtree(destination, ignore_errors=True)
-            if "new_id" in locals():
-                delete_bundle_key(new_id)
+            discard_version(created_dir, created_key, carried)
             return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
 
     def export_qualification_workflow(self, **params: Any) -> dict:
@@ -5193,7 +5186,8 @@ class EngineDispatcher:
         except ItemVaultError as exc:
             return self._pre_action_refusal(str(exc))
         done_digests = {digest, legacy_inputs_digest(workflow_id, values)}
-        if not params.get("allow_repeat") and retry_of is None:
+        reads_only = self.voice_intents.only_reads(params.get("proposal_id"))
+        if not params.get("allow_repeat") and retry_of is None and not reads_only:
             for row in self.services.db.list_work_items(
                 workflow_id=workflow_id,
                 statuses=tuple(COMPLETED_STATUSES),
@@ -5202,6 +5196,11 @@ class EngineDispatcher:
                     return self._pre_action_refusal(
                         "This item is already done, so OpenAdapt didn't enter it again."
                     )
+
+        if params.get("proposal_id") is not None:
+            refusal = self.voice_intents.start_refusal(params, workflow_id, values)
+            if refusal is not None:
+                return refusal
 
         batch_id = str(params.get("batch_id") or new_id("batch"))
         try:

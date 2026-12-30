@@ -115,6 +115,10 @@ class NullBackend:
     def viewport(self) -> tuple[int, int]:
         return _VIEWPORT
 
+    def read_modal(self) -> None:
+        """This synthetic surface has no dialogs."""
+        return None
+
     def screenshot(self) -> bytes:
         return _PNG
 

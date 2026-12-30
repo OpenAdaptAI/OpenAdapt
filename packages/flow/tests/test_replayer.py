@@ -190,6 +190,10 @@ class FakeVision:
 
 
 class FakeBackend:
+    def read_modal(self):
+        """This synthetic screen has no dialogs or banners."""
+        return None
+
     def __init__(
         self,
         frame=None,
@@ -764,6 +768,7 @@ def test_consequential_click_uses_lease_when_backend_has_no_typed_receipt(
     """
     backend = PixelOnlyRemoteBackend()
     vision = FakeVision()
+    vision.ocr_lines = [OcrLine("Synthetic form")]
     vision.template_results = [
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95),
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95),
@@ -841,6 +846,7 @@ def test_consequential_lease_click_still_refuses_a_changed_frame(bundle, run_dir
     backend = PixelOnlyRemoteBackend()
     backend.frame_after_lease = make_png(color=(10, 20, 30))
     vision = FakeVision()
+    vision.ocr_lines = [OcrLine("Synthetic form")]
     vision.template_results = [
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95),
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95),
@@ -860,6 +866,7 @@ def test_governed_consequential_click_requires_a_typed_remote_receipt(bundle, ru
     """A governed run still refuses a remote click it cannot evidence."""
     backend = PixelOnlyRemoteBackend()
     vision = FakeVision()
+    vision.ocr_lines = [OcrLine("Synthetic form")]
     vision.template_results = [
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95),
         Match(point=(110, 105), region=(100, 100, 50, 20), confidence=0.95),

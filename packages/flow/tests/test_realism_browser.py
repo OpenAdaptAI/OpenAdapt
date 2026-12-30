@@ -32,7 +32,7 @@ from openadapt_flow.ir import Workflow  # noqa: E402
 from openadapt_flow.recorder import Recorder  # noqa: E402
 from openadapt_flow.runtime.replayer import Replayer  # noqa: E402
 
-pytestmark = pytest.mark.timeout(600)
+pytestmark = [pytest.mark.timeout(600), pytest.mark.usefixtures("approver")]
 
 VIEWPORT = {"width": 900, "height": 600}
 
@@ -189,8 +189,14 @@ class _CannotCountBackend(PlaywrightBackend):
 
 
 def _replay(browser, url, bundle_dir: Path, run_dir: Path, params=None, backend=None):
+    from tests.test_approval_mode_each_item import synthetic_approval_gate
+
     page = _page(browser, url)
-    report = Replayer((backend or PlaywrightBackend)(page), poll_interval_s=0.05).run(
+    report = Replayer(
+        (backend or PlaywrightBackend)(page),
+        poll_interval_s=0.05,
+        approval_gate=synthetic_approval_gate(run_dir, 1),
+    ).run(
         Workflow.load(bundle_dir),
         params=params or {},
         bundle_dir=bundle_dir,

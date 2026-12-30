@@ -6,8 +6,10 @@ import { onlyProblemsComeToYou } from "../lib/approvalMode";
 import { CMD, engineInvoke, engineTry, openExternal } from "../lib/engine";
 import { resultCopy } from "../lib/outcomes";
 import { groupTasks, taskCounts, taskStatus, type Task } from "../lib/tasks";
+import type { IntentProposal } from "../lib/proposals";
 import type { ApprovalModeState, ResultsSummary, Workflow } from "../lib/types";
 import { ApprovalSwitch } from "../ui/ApprovalSwitch";
+import { IntentProposals } from "../ui/IntentProposals";
 import { Button } from "../ui/primitives";
 import {
   ChoiceButton,
@@ -22,6 +24,8 @@ export interface TaskActions {
   onSample: () => void;
   onCheck: (workflowId: string) => void;
   onRun: (workflowId: string) => void;
+  /** Open Run it with a proposal for the person to check. */
+  onOpenProposal: (proposal: IntentProposal) => void;
   onNeedsYou: () => void;
   onWatch: (workflowId: string) => void;
   onExactChecks: (workflowId: string) => void;
@@ -218,6 +222,8 @@ export function Tasks({
           ) : undefined
         }
       />
+
+      <IntentProposals onOpen={actions.onOpenProposal} />
 
       {workflows === null ? (
         <p className="simple-sub">Loading…</p>

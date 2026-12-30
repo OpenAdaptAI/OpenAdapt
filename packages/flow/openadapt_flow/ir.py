@@ -1256,27 +1256,11 @@ class ApiBinding(BaseModel):
         )
 
 
-# -- Workflow-program IR, Phase 1 (RFC docs/design/WORKFLOW_PROGRAM_IR.md §6) --
-#
-# Additive, backward-compatible first step toward the parameterized workflow
-# program: typed parameters, a per-step `wait_until` readiness predicate, and a
-# per-step `guard` precondition. ALL optional -- a bundle that declares none of
-# them loads and replays EXACTLY as a v0 linear bundle does. These fields are
-# deliberately ORTHOGONAL to Step.effects / Step.risk / the Anchor identity
-# rungs: they add control-flow *around* the existing hardened action leaf, they
-# do not restructure it (RFC §2.1). Full branches/loops/subflows are Phase 2 --
-# NOT built here.
+# Workflow-program inputs and guards (RFC docs/design/WORKFLOW_PROGRAM_IR.md §6).
 
 
 class ParamKind(str, Enum):
-    """Typed-parameter kinds (RFC §2.2 ``ParamSpec.type``).
-
-    ``entity_ref`` names an ENTITY to be re-resolved by the identity ladder at
-    run time (the "which patient" fix, docs/LIMITS.md), not a literal to blindly
-    substitute; the other kinds are literal values. Phase 1 stores the type for
-    typing/validation/emit -- kind-specific run-time resolution (entity_ref
-    re-resolution) is Phase 2+.
-    """
+    """Entity references resolve through the identity ladder. Other inputs are literals."""
 
     STRING = "string"
     DATE = "date"
@@ -1286,22 +1270,36 @@ class ParamKind(str, Enum):
     ENTITY_REF = "entity_ref"
 
 
-class ParamSpec(BaseModel):
-    """A TYPED workflow parameter (RFC §2.2). Supersedes a bare
-    ``params: dict[str, str]`` entry by carrying a type, the recorded demo
-    value (``example``, which doubles as the replay default), whether it is
-    required, and enum choices. Additive: ``Workflow.param_specs`` lives
-    ALONGSIDE the frozen ``Workflow.params`` dict; a bundle with an empty
-    ``param_specs`` behaves exactly as before.
+class VoiceConstraints(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    ``intake_field`` (optional) names the intake document field this tool
-    parameter may come from. When set, the MCP/runtime gate refuses a call
-    whose value does not match the trusted intake provenance for that field
-    (#1890). Unset means the parameter is not intake-bound.
+    minimum: int | None = Field(default=None, ge=0, le=999999999)
+    maximum: int | None = Field(default=None, ge=0, le=999999999)
+    range_prompt: str | None = Field(default=None, min_length=1, max_length=120)
+    stop_at: str | None = Field(default=None, pattern=r"\S", max_length=128)
+
+    @model_validator(mode="after")
+    def _range(self) -> VoiceConstraints:
+        if self.minimum is not None or self.maximum is not None or self.range_prompt:
+            if (
+                self.minimum is None
+                or self.maximum is None
+                or self.minimum > self.maximum
+            ):
+                raise ValueError("Expected an inclusive whole-number range")
+        return self
+
+
+class ParamSpec(BaseModel):
+    """A typed input alongside the legacy Workflow.params defaults (RFC §2.2).
+
+    The example is the replay default. Qualification covers voice constraints.
+    A declared intake field requires trusted provenance for its value (#1890).
     """
 
     name: str
     type: ParamKind = ParamKind.STRING
+    voice: VoiceConstraints | None = None
     example: Optional[Union[str, bool, int, float]] = Field(
         default=None,
         description="Recorded demo value; also the replay default when the "
@@ -1322,11 +1320,11 @@ class ParamSpec(BaseModel):
 
     @model_serializer(mode="wrap")
     def _serialize_compatible(self, handler: Any) -> dict[str, Any]:
-        """Omit unset ``intake_field`` so existing bundle digests stay stable."""
-
+        """Preserve existing contract digests on Pydantic versions before 2.12."""
         data: dict[str, Any] = handler(self)
-        if self.intake_field is None:
-            data.pop("intake_field", None)
+        for key in ("voice", "intake_field"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -5230,6 +5228,10 @@ class StepResult(BaseModel):
     # as unknown rather than infer non-delivery from a failure category or
     # error string.
     delivery_attempted: Optional[bool] = None
+    # Trial-only evidence. Never a person's decision or authority to replay.
+    test_copy_approved: Literal[True] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     # Bounded, PHI-free diagnostics for pre-input actuation-frame mismatches.
     # No rejected screenshot or pixel value is retained. A terminal mismatch
     # is present with ``retried=False``.

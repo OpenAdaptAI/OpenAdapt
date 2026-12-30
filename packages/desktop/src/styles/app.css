@@ -3368,3 +3368,60 @@ select.input:focus {
   margin: 0;
   padding: 0;
 }
+
+/* The step editor in Check it, and runs an agent proposed */
+.step-editor-closed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+}
+.step-editor,
+.proposals {
+  margin: var(--space-5) 0;
+}
+.step-editor h3 {
+  margin: var(--space-5) 0 var(--space-2);
+  font-size: var(--fs-md, 1rem);
+}
+.step-edit-list,
+.voice-app-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.step-edit-list li {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: var(--space-3);
+  align-items: center;
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+}
+.step-edit-list .pill {
+  margin-left: var(--space-2);
+}
+.step-edit-list .simple-sub {
+  display: block;
+}
+.step-edit-list .step-number {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+.step-edit-list .removed .step-text {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.voice-app-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.proposal-review {
+  margin-bottom: var(--space-3);
+}
+.proposals .row {
+  margin-top: var(--space-2);
+}

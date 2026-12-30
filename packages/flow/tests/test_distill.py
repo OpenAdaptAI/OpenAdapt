@@ -10,7 +10,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from openadapt_flow.compiler.distill import distill_recording, frames_unchanged
+from openadapt_flow.compiler.distill import (
+    distill_recording,
+    frames_unchanged,
+    propose_cleanup,
+)
 
 
 def _png(fill: int, *, box: tuple[int, int, int, int] | None = None) -> bytes:
@@ -95,7 +99,7 @@ def test_keeps_focus_click_before_type_and_typing(tmp_path: Path) -> None:
     assert report.steps_out == 4
 
 
-def test_drops_scroll_that_is_undone(tmp_path: Path) -> None:
+def test_keeps_a_scroll_and_its_return_for_review(tmp_path: Path) -> None:
     rec = _recording(
         tmp_path,
         [
@@ -105,8 +109,20 @@ def test_drops_scroll_that_is_undone(tmp_path: Path) -> None:
         ],
     )
     report = distill_recording(rec, tmp_path / "out")
-    assert [d.rule for d in report.dropped] == ["scroll_undone", "scroll_undone"]
-    assert report.steps_out == 1
+    assert report.dropped == [] and report.steps_out == 3
+    assert [(p.kind, p.events) for p in report.proposals] == [("undone_detour", (0, 1))]
+
+
+def test_drops_a_scroll_pair_that_showed_nothing_new(tmp_path: Path) -> None:
+    steps = [
+        ({"kind": "scroll", "dx": 0, "dy": 300}, A, A),
+        ({"kind": "scroll", "dx": 0, "dy": -300}, A, A),
+        ({"kind": "click", "x": 1, "y": 1}, A, B),
+    ]
+    assert _dropped(tmp_path, steps, "a") == [
+        (0, "scroll_undone"),
+        (1, "scroll_undone"),
+    ]
 
 
 def test_refuses_existing_output(tmp_path: Path) -> None:
@@ -179,12 +195,42 @@ def _dropped(tmp_path: Path, steps: list[tuple[dict, bytes, bytes]], name: str):
     return [(d.index, d.rule) for d in report.dropped]
 
 
-def test_drops_a_dead_end_that_ends_where_it_started(tmp_path: Path) -> None:
+def _detours(tmp_path: Path, steps: list[tuple[dict, bytes, bytes]], name: str):
+    """Nothing is dropped; the spans offered to a reviewer instead."""
+    rec = _recording(tmp_path / name, steps)
+    report = distill_recording(rec, tmp_path / name / "out")
+    assert report.dropped == [] and report.steps_out == len(steps)
+    assert propose_cleanup(rec) == report.proposals
+    assert all(p.kind == "undone_detour" and p.advisory_only for p in report.proposals)
+    return [p.events for p in report.proposals]
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [
+        {"kind": "click", "x": 1, "y": 1},
+        {"kind": "key", "key": "F7"},
+        {"kind": "hotkey", "key": "a", "modifiers": ["alt"]},
+    ],
+)
+def test_keeps_a_dead_end_that_showed_another_screen(
+    tmp_path: Path, opener: dict
+) -> None:
+    # Pixels cannot tell a wrong menu from an allergy list someone read.
     steps = [
-        ({"kind": "click", "x": 1, "y": 1}, A, B),  # opens the wrong menu
-        ({"kind": "key", "key": "Escape"}, B, A),  # and closes it again
+        (opener, A, B),
+        ({"kind": "key", "key": "Escape"}, B, A),
         ({"kind": "click", "x": 9, "y": 9}, A, C),  # the real next step
         ({"kind": "type", "text": "hello"}, C, C),
+    ]
+    assert _detours(tmp_path, steps, "a") == [(0, 1)]
+
+
+def test_drops_a_dead_end_that_showed_nothing_new(tmp_path: Path) -> None:
+    steps = [
+        ({"kind": "click", "x": 1, "y": 1}, A, A),
+        ({"kind": "key", "key": "Escape"}, A, A),
+        ({"kind": "click", "x": 9, "y": 9}, A, C),
     ]
     assert _dropped(tmp_path, steps, "a") == [(0, "dead_end"), (1, "dead_end")]
 
@@ -197,9 +243,9 @@ def test_dead_end_takes_the_longest_run_from_the_earliest_start(tmp_path: Path) 
         ({"kind": "click", "x": 4, "y": 4}, C, A),  # ... that keeps going to A
         ({"kind": "click", "x": 5, "y": 5}, A, B),
     ]
-    first = _dropped(tmp_path, steps, "a")
-    assert first == [(i, "dead_end") for i in range(4)]
-    assert _dropped(tmp_path, steps, "b") == first
+    first = _detours(tmp_path, steps, "a")
+    assert first == [(0, 1, 2, 3)]
+    assert _detours(tmp_path, steps, "b") == first
 
 
 @pytest.mark.parametrize(
@@ -288,13 +334,13 @@ def test_dead_end_ignores_repaint_noise_but_not_a_real_change(tmp_path: Path) ->
         ({"kind": "click", "x": 2, "y": 2}, B, noisy),
         ({"kind": "click", "x": 9, "y": 9}, noisy, C),
     ]
-    assert _dropped(tmp_path, steps, "a") == [(0, "dead_end"), (1, "dead_end")]
+    assert _detours(tmp_path, steps, "a") == [(0, 1)]
     real = [
         ({"kind": "click", "x": 1, "y": 1}, A, B),
         ({"kind": "click", "x": 2, "y": 2}, B, changed),
         ({"kind": "click", "x": 9, "y": 9}, changed, C),
     ]
-    assert _dropped(tmp_path, real, "b") == []
+    assert _detours(tmp_path, real, "b") == []
 
 
 # -- a save the app refused, then corrected (OpenAdaptAI/OpenAdapt#1328) ------

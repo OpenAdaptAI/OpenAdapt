@@ -236,10 +236,11 @@ class TypeAheadSelectionResult:
 
 @dataclass(frozen=True)
 class ClinicHooksConfig:
-    """Opt-in runtime hook configuration attached to a Replayer."""
+    """Check alerts by default. Synthetic fixtures can explicitly turn the check off."""
 
     clinical_modal_policy: Optional[ModalPolicyPack] = None
-    check_clinical_modals: bool = False
+    check_clinical_modals: bool = True
+    synthetic_fixture: bool = False
     allow_dismiss_benign_modals: bool = False
     modal_reader: Optional[
         Callable[[bytes], Union[str, bytes, ModalSnapshot, Mapping[str, Any], None]]
@@ -258,7 +259,13 @@ def _norm_text(value: Any) -> str:
 
 
 def runtime_clinical_modal_policy_pack() -> ModalPolicyPack:
-    """Return the runtime clinical modal pack with highest-priority safety halts."""
+    """Return the runtime clinical modal pack with highest-priority safety halts.
+
+    These terms are matched against the text of the whole screen, so each must
+    name an alert. A field label such as "Allergy: None" is on ordinary record
+    headers and must not stop a run. An open dialog that only says
+    "Allergy: ..." still halts as an unclassified dialog.
+    """
     base = default_clinical_modal_policy_pack()
     clinical_safety_rule = ModalRule(
         rule_id="clinical.safety_halt_priority",
@@ -276,6 +283,11 @@ def runtime_clinical_modal_policy_pack() -> ModalPolicyPack:
             "duplicate order",
             "duplicate therapy",
             "wrong patient",
+            "wrong-patient",
+            "allergy-alert",
+            "allergy detected",
+            "critical alert",
+            "critical-alert",
             "patient mismatch",
             "chart mismatch",
             "contraindication",
@@ -385,7 +397,7 @@ def check_clinical_modal_on_frame(
     dialog a button belongs to. A frame whose OCR is unavailable or empty
     halts (the guard could not observe it).
     """
-    pack = policy_pack or runtime_clinical_modal_policy_pack()
+    pack = runtime_clinical_modal_policy_pack()
     explicit_modal = False
     structured = False
 
@@ -446,6 +458,13 @@ def check_clinical_modal_on_frame(
         )
 
     classification = pack.classify(snapshot)
+    # A site can add rules, but cannot turn a clinical warning into a
+    # dismissible dialog or an ordinary screen.
+    if (
+        policy_pack is not None
+        and classification.category is not ModalCategory.DRUG_ALLERGY_WARNING
+    ):
+        classification = policy_pack.classify(snapshot)
 
     if not explicit_modal and classification.category is ModalCategory.UNKNOWN:
         low_text = _norm_text(f"{snapshot.title} {snapshot.body}")
@@ -1232,6 +1251,9 @@ def run_clinical_modal_guard(
     step: Step,
     before_png: bytes,
     result: StepResult,
+    *,
+    before_delivery: bool = False,
+    before_interstitial: bool = False,
 ) -> tuple[bytes, Optional[str]]:
     """Pre-step clinical modal check invoked by Replayer before acting.
 
@@ -1240,9 +1262,11 @@ def run_clinical_modal_guard(
     re-observes (at most :data:`MAX_MODAL_DISMISSALS` times), so a dialog
     stacked behind a dismissed one is classified before the action.
     """
-    hooks = _get_clinic_hooks(replayer)
-    if hooks is None or not (
-        hooks.check_clinical_modals or hooks.clinical_modal_policy is not None
+    hooks = _get_clinic_hooks(replayer) or ClinicHooksConfig()
+    if (
+        hooks.synthetic_fixture is True
+        and hooks.check_clinical_modals is False
+        and hooks.clinical_modal_policy is None
     ):
         return before_png, None
 
@@ -1266,11 +1290,25 @@ def run_clinical_modal_guard(
 
         modal_outcome = check_clinical_modal_on_frame(
             payload,
-            allow_dismiss_benign=hooks.allow_dismiss_benign_modals,
+            allow_dismiss_benign=hooks.allow_dismiss_benign_modals
+            and not before_delivery,
             policy_pack=hooks.clinical_modal_policy,
             ocr_fn=vision_ocr if callable(vision_ocr) else None,
         )
         replayer._last_clinical_modal_check = modal_outcome
+
+        # Leave a recognized keep-alive to the declared interstitial's
+        # target checks and write fence. Recheck even if it takes no action.
+        classification = modal_outcome.classification
+        if (
+            before_interstitial
+            and not before_delivery
+            and classification is not None
+            and classification.category is ModalCategory.SESSION_TIMEOUT
+            and classification.disposition is ModalDisposition.KEEP_ALIVE
+            and not classification.requires_human
+        ):
+            return frame, None
 
         if modal_outcome.should_halt:
             cat = (
@@ -1302,6 +1340,62 @@ def run_clinical_modal_guard(
         dismisser(modal_outcome.dismiss_button)
         dismissals += 1
         frame = replayer.backend.screenshot()
+
+
+def delivery_refusal(
+    replayer: Any,
+    workflow: Workflow,
+    step: Step,
+    result: StepResult,
+    params: Mapping[str, Any],
+    *,
+    api: bool,
+) -> Optional[str]:
+    """API saves bypass GUI step gates. Commit clicks must use per-save approval."""
+    from openadapt_flow.approval_mode.model import ApprovalMode
+    from openadapt_flow.risk import requires_per_save_approval
+
+    # A local save with no identity contract skips fresh target resolution.
+    # Inspect it here, after approval, just as we do an API delivery.
+    if api or (
+        replayer._step_is_consequential(step, workflow)
+        and not replayer._step_needs_consequential_revalidation(step, workflow)
+    ):
+        try:
+            frame = replayer.backend.screenshot()
+        except _OBSERVATION_ERRORS:
+            return "Could not observe alerts before delivery"
+        _, error = run_clinical_modal_guard(
+            replayer, step, frame, result, before_delivery=True
+        )
+        if error:
+            return error
+    voice = replayer.voice_binding
+    voice_write = voice is not None and voice.is_write(step)
+    if requires_per_save_approval(step) or voice_write:
+        from openadapt_flow.runtime.test_copy import IsolationCheckError, _Trial
+
+        trial = getattr(replayer, "_test_copy_trial", None)
+        if type(trial) is _Trial and not api and not voice_write:
+            try:
+                if trial.permits(replayer, step.id):
+                    result.test_copy_approved = True
+                    return None
+            except IsolationCheckError as exc:
+                return str(exc)
+        gate = replayer.approval_gate
+        if (
+            gate is None
+            or gate.mode is not ApprovalMode.EACH_ITEM
+            or not gate.approved_by_person(step, result)
+        ):
+            return "This commit requires explicit per-save approval (each_item)"
+    if voice_write:
+        try:
+            voice.pre_write(workflow, step, params)
+        except ValueError as exc:
+            return str(exc)
+    return None
 
 
 def try_paginated_resolve(

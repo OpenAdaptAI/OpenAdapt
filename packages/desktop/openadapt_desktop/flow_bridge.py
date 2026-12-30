@@ -548,6 +548,11 @@ def _subprocess_env() -> dict[str, str]:
     # commands from --approver-root. Drop any inherited value so no Flow
     # version or helper can read one.
     env.pop("OPENADAPT_APPROVER_ROOT", None)
+    # Settings decides which voice apps are exempt and which call signals a
+    # run checks (``CallDetectionService.run_environment``). An inherited
+    # value must never add an exempt app.
+    env.pop("OPENADAPT_VOICE_COPILOTS", None)
+    env.pop("OPENADAPT_CALL_SIGNALS", None)
     # Flow encrypts at rest by default; Desktop's own encryption covers
     # certified workflows, so Flow runs under its recorded opt-out here, and
     # each plaintext write it records shows as a notice in the window.

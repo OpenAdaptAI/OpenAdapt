@@ -25,7 +25,8 @@ import requests
 from benchmark.fault_model import faults as F
 from openadapt_flow.backends.playwright_backend import PlaywrightBackend
 from openadapt_flow.ir import RunReport, Workflow
-from openadapt_flow.mockmed.fault_server import FaultDB, serve as fault_serve
+from openadapt_flow.mockmed.fault_server import FaultDB
+from openadapt_flow.mockmed.fault_server import serve as fault_serve
 from openadapt_flow.runtime import Replayer
 
 from .conftest import NOTE_TEXT, PARAMS, VIEWPORT
@@ -175,11 +176,22 @@ def _replay_fault(
     base_url: str,
     fault_mode: Optional[str],
     run_dir: Path,
+    *,
+    seed_after_read: FaultDB | None = None,
 ) -> RunReport:
     query = f"?fault={fault_mode}" if fault_mode else ""
     page = browser.new_page(viewport=VIEWPORT, device_scale_factor=1)
     try:
-        page.goto(f"{base_url}{query}")
+        if seed_after_read is None:
+            page.goto(f"{base_url}{query}")
+        else:
+            # A lost update requires a stale view. The concurrent note arrives
+            # after the app reads the chart, so no alert is visible yet.
+            with page.expect_response(base_url + "api/db") as initial:
+                page.goto(f"{base_url}{query}")
+            assert initial.value.json()["records"] == []
+            seed_after_read.reset(seed_concurrent=True)
+            assert seed_after_read.snapshot()["records"][0]["source"] == "other"
         backend = PlaywrightBackend(page)
         # Floor: the fault-model suite characterizes runtime behavior under
         # API/persistence faults; pin the visual resolution path so outcomes
@@ -227,14 +239,17 @@ def test_fault_outcome(
     mode, expected, fault_server, bundle, _browser, tmp_path
 ) -> None:
     """Each injected fault yields the documented ground-truth outcome."""
-    url, _db = fault_server
+    url, db = fault_server
     fault = F.FAULTS_BY_MODE[mode]
-    requests.post(
-        url + "api/reset",
-        json={"seed_concurrent": fault.seed_concurrent},
-        timeout=10,
+    db.reset()
+    report = _replay_fault(
+        _browser,
+        bundle.dir,
+        url,
+        mode,
+        tmp_path,
+        seed_after_read=db if fault.seed_concurrent else None,
     )
-    report = _replay_fault(_browser, bundle.dir, url, mode, tmp_path)
     snap = requests.get(url + "api/db", timeout=10).json()
     outcome, reason = F.classify(
         report_success=bool(report.success),
@@ -246,6 +261,19 @@ def test_fault_outcome(
         f"({reason}); report.success={report.success}, "
         f"db={snap['records']}"
     )
+
+
+def test_visible_allergy_stops_stale_overwrite(
+    fault_server, bundle, _browser, tmp_path
+) -> None:
+    url, db = fault_server
+    db.reset(seed_concurrent=True)
+    before = db.snapshot()["records"]
+    report = _replay_fault(_browser, bundle.dir, url, "stale", tmp_path)
+    assert not report.success
+    assert report.results[-1].safety_halt
+    assert "drug_allergy_warning" in (report.results[-1].error or "")
+    assert db.snapshot()["records"] == before
 
 
 def test_duplicate_writes_two_rows_but_reports_success(

@@ -6,7 +6,6 @@ import hashlib
 from collections.abc import Iterator
 
 import pytest
-
 from openadapt_types import (  # noqa: E402
     ControlOverlayDataClassification,
     ControlOverlayMediaFrameBindingV2,
@@ -14,6 +13,7 @@ from openadapt_types import (  # noqa: E402
     ControlOverlayObservationBindingV2,
     ControlOverlayPhase,
 )
+
 from openadapt_flow.ir import (  # noqa: E402
     ActionKind,
     Anchor,
@@ -246,6 +246,10 @@ def test_private_observation_sink_receives_bytes_outside_canonical_frame() -> No
 
 class _Backend:
     viewport = (20, 20)
+
+    def read_modal(self) -> None:
+        """This synthetic surface has no dialogs."""
+        return None
 
     def screenshot(self) -> bytes:
         return b"presentation-independent-frame"

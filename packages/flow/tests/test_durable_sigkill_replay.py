@@ -18,6 +18,7 @@ so (b) was the ledger's refusal, not something the app does on its own.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
@@ -63,8 +64,24 @@ class RecordApp:
         self._lock = threading.Lock()
         app = self
 
+        # The real API delivery gate needs a readable, alert-free frame.
+        from PIL import Image, ImageDraw, ImageFont
+
+        image = Image.new("RGB", (640, 160), "white")
+        ImageDraw.Draw(image).text(
+            (40, 40), "Record ready", fill="black", font=ImageFont.load_default(size=40)
+        )
+        frame = io.BytesIO()
+        image.save(frame, format="PNG")
+
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - http.server API
+                if self.path == "/screenshot":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    self.wfile.write(frame.getvalue())
+                    return
                 with app._lock:
                     self._reply(200, {"records": [dict(r) for r in app.records]})
 
@@ -157,11 +174,10 @@ class Deployment:
                 )
             ],
         ).save(self.bundle)
-        # The windows agent is never reached: the API actuator performs the
-        # step, so no screen is needed.
+        # Only the alert check uses the synthetic Windows screenshot endpoint.
         self.config.write_text(
             "policy:\n  policy: permissive\n"
-            "backend:\n  kind: windows\n  agent_url: http://127.0.0.1:9\n"
+            f"backend:\n  kind: windows\n  agent_url: {app.url}\n"
             f"effects:\n  kind: rest\n  base_url: {app.url}\n"
             "  records_path: /api/db\n  records_key: records\n"
             "  records_complete: true\n"

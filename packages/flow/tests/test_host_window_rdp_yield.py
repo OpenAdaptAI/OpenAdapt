@@ -730,6 +730,9 @@ def test_backend_config_human_yield_and_pause_on_call_start_monitor(
             pass
 
     class _FakeAudio:
+        def __init__(self, **_options: object) -> None:
+            pass
+
         def active_capture_processes(self) -> list[str]:
             return []
 

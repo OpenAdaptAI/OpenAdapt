@@ -32,6 +32,7 @@ from openadapt_desktop.triage_service import (
     _scrub_sensitive_text,
     detect_prompt_injection_lines,
     is_loopback_url,
+    validate_extracted_parameters,
 )
 
 _CLIENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -496,6 +497,7 @@ class TicketWorkbenchService:
         ticket_text: str,
         workflows: Sequence[Mapping[str, Any]] = (),
         workflow_inputs: Mapping[str, Sequence[str]] | None = None,
+        allowed_domains: Sequence[str] = (),
         chat_transport: Callable[..., str] | None = None,
     ) -> dict[str, Any]:
         """Analyze a ticket within ``client_id``, cite local KB docs, and draft reply + notes."""
@@ -545,6 +547,11 @@ class TicketWorkbenchService:
                 learned_rules=learned_rules,
             )
 
+        extracted_params = wf_match.get("extracted_params") or {}
+        domain_flags = validate_extracted_parameters(
+            {**extracted_params, "ticket_body": ticket},
+            allowed_domains=allowed_domains,
+        )
         draft_id = f"draft-{uuid.uuid4().hex[:10]}"
         result = {
             "ok": True,
@@ -559,9 +566,10 @@ class TicketWorkbenchService:
             "citations": citations,
             "applied_learned_rules": learned_rules,
             "flagged_instructions": flagged,
+            "parameter_domain_flags": domain_flags,
             "matched_workflow_id": wf_match.get("matched_workflow_id"),
             "matched_workflow_name": wf_match.get("matched_workflow_name"),
-            "extracted_params": wf_match.get("extracted_params") or {},
+            "extracted_params": extracted_params,
             "requires_human_approval": True,
             "created_at": time.time(),
         }
@@ -862,6 +870,7 @@ def ticket_workbench_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[s
             ticket_text=str(params.get("ticket_text") or ""),
             workflows=workflows,
             workflow_inputs=workflow_inputs,
+            allowed_domains=params.get("allowed_domains") or (),
         )
 
     def approve_ticket_draft(**params: Any) -> dict[str, Any]:

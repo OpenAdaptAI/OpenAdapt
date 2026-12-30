@@ -1,6 +1,33 @@
 # CHANGELOG
 
 
+## v0.43.0 (2026-12-29)
+
+### Features
+
+- **desktop**: context-scoped discovery (exact app, browser work profile + site origin, per-client VDI isolation, 1-click scope approval), universal sensitivity firewall + vault-delegated sign-in, closed-schema structural writer (zero raw titles/commands on disk), live ShadowBackground wiring, honest VDI capture probe, and obfuscation-normalized prompt-injection + client-domain parameter validation
+
+### Bug Fixes
+
+- **desktop**: keep text codes exact, agent replies free of values, and unowned files in place
+- **desktop**: check a proposal again when it starts and undo only what a failed save created
+
+
+
+## v0.42.0 (2026-12-29)
+
+### Features
+
+- **desktop**: edit recorded steps, review runs an agent proposes, and approve voice apps
+  - An agent on this computer can propose a run of an approved workflow. A person checks the values and starts it. Desktop checks the proposal again at that moment, uses it once, and refuses it if it expired or anything changed. If it names a record, the person confirms which record is open.
+  - The agent gets back an id and what the workflow does, never the values.
+  - Install the agent's MCP server with `python -m pip install "openadapt-desktop[agent]"`.
+  - A failed save of a new version removes only what that save created.
+  - The call check in Settings says when a check couldn't run instead of saying clear. Desktop passes the same checks to a run. Runs use them where auto-pause for calls is turned on, and not in a browser.
+  - Step edits, spoken commands and the approved voice app list need a newer OpenAdapt Flow than the 2.4.1 in these installers. Until then an installed copy says step edits and spoken commands aren't available, and the voice app list and call checks have no effect on runs.
+
+
+
 ## v0.41.0 (2026-12-29)
 
 - Maintenance release.

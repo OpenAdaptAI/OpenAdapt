@@ -253,6 +253,10 @@ def test_replayer_reacquires_macos_lease_after_zero_edge_change(tmp_path) -> Non
             )
             self.click_attempts = 0
 
+        def read_modal(self) -> None:
+            """This synthetic surface has no dialogs."""
+            return None
+
         def click(self, x, y, *, double=False):
             self.click_attempts += 1
             if self.click_attempts == 1:

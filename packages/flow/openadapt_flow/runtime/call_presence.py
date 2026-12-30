@@ -17,6 +17,9 @@ installing anything inside remote VDIs (Windows 365, AVD, RDP, Citrix):
 Combining rule:
 - Any active **high-confidence** signal pauses immediately.
 - Two independent active **medium-confidence** signals pause immediately.
+- While a named voice copilot holds the microphone, that microphone session no
+  longer counts as a call, so any other active signal pauses on its own. A
+  copilot can never hide a call that another signal sees.
 - A stale or failing **required** signal pauses safely rather than guessing.
 - After all signals clear, ``clear_hold_s`` (default 15 s) must elapse before
   the controller reports clear.
@@ -28,7 +31,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import threading
 import time
 import urllib.error
@@ -36,12 +38,34 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
-from openadapt_flow.runtime.human_yield import Win32AudioCaptureMonitor
+from openadapt_flow.runtime.human_yield import (
+    CaptureProbeError,
+    Win32AudioCaptureMonitor,
+    capture_probe_failure,
+    query_windows_capture_apps,
+)
 
 SignalConfidence = Literal["high", "medium", "low"]
 
 GRAPH_PRESENCE_URL = "https://graph.microsoft.com/v1.0/me/presence"
 ZOOM_PRESENCE_URL = "https://api.zoom.us/v2/users/me/presence_status"
+
+VOICE_COPILOTS_ENV = "OPENADAPT_VOICE_COPILOTS"
+#: The most voice copilots a list may name, and the longest name.
+MAX_VOICE_COPILOTS = 32
+MAX_VOICE_COPILOT_CHARS = 128
+
+#: The exact signals a caller such as Desktop turned on, as a JSON object. The
+#: tokens never go in it: they come from the two variables below.
+CALL_SIGNALS_ENV = "OPENADAPT_CALL_SIGNALS"
+GRAPH_TOKEN_ENV = "OPENADAPT_GRAPH_ACCESS_TOKEN"
+ZOOM_TOKEN_ENV = "OPENADAPT_ZOOM_ACCESS_TOKEN"
+_CALL_SIGNAL_FLAGS = (
+    "host_audio_camera",
+    "graph_presence",
+    "zoom_presence",
+    "pause_on_stale_required",
+)
 
 _GRAPH_CALL_ACTIVITIES = frozenset(
     {"InACall", "InAConferenceCall", "InAMeeting", "Presenting"}
@@ -68,6 +92,10 @@ class CallSignal:
     required: bool = False
     stale: bool = False
     error: str | None = None
+    exempt_microphone_active: bool = False
+    #: False when the check couldn't see everything it looks at. ``active``
+    #: false then means "not known", never "no call".
+    available: bool = True
 
     def to_audit_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +107,8 @@ class CallSignal:
             "required": self.required,
             "stale": self.stale,
             "error": self.error,
+            "exempt_microphone_active": self.exempt_microphone_active,
+            "available": self.available,
         }
 
 
@@ -132,6 +162,17 @@ def _default_http_get_json(
         return dict(json.loads(resp.read().decode("utf-8")))
 
 
+def presence_error(exc: Exception) -> str:
+    """Say what failed without the exception's text, which can hold the token."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"The presence service answered with HTTP {exc.code}"
+    return f"The presence check failed ({type(exc).__name__})"
+
+
+#: Answers that say the service does not know whether the person is in a call.
+_UNKNOWN_PRESENCE = frozenset({"", "unknown", "presenceunknown"})
+
+
 class MicrosoftGraphPresenceAdapter:
     """Polls Microsoft Graph ``/v1.0/me/presence`` for Teams call/meeting state."""
 
@@ -182,7 +223,7 @@ class MicrosoftGraphPresenceAdapter:
                 observed_at=now,
                 required=self.required,
                 stale=True,
-                error=str(exc),
+                error=presence_error(exc),
             )
         activity = str(data.get("activity") or "").strip()
         allowed = (
@@ -198,7 +239,7 @@ class MicrosoftGraphPresenceAdapter:
             reason=f"graph_activity:{activity or 'unknown'}",
             observed_at=now,
             required=self.required,
-            stale=False,
+            stale=activity.lower() in _UNKNOWN_PRESENCE,
         )
 
 
@@ -250,7 +291,7 @@ class ZoomPresenceAdapter:
                 observed_at=now,
                 required=self.required,
                 stale=True,
-                error=str(exc),
+                error=presence_error(exc),
             )
         status = str(data.get("status") or "").strip()
         in_call = status in _ZOOM_CALL_STATUSES
@@ -261,47 +302,13 @@ class ZoomPresenceAdapter:
             reason=f"zoom_status:{status or 'unknown'}",
             observed_at=now,
             required=self.required,
-            stale=False,
+            stale=status.lower() in _UNKNOWN_PRESENCE,
         )
 
 
 def _query_windows_active_camera_processes() -> list[str]:
     """Return active webcam capture process names on Windows (empty elsewhere)."""
-    if sys.platform != "win32":
-        return []
-    try:
-        import winreg  # type: ignore[import-not-found]
-    except ImportError:
-        return []
-    base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
-    active: list[str] = []
-
-    def _scan(subpath: str) -> None:
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, subpath)
-        except OSError:
-            return
-        with key:
-            idx = 0
-            while True:
-                try:
-                    name = winreg.EnumKey(key, idx)
-                except OSError:
-                    break
-                idx += 1
-                child_path = f"{subpath}\\{name}"
-                try:
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, child_path) as child:
-                        start_ts, _ = winreg.QueryValueEx(child, "LastUsedTimeStart")
-                        stop_ts, _ = winreg.QueryValueEx(child, "LastUsedTimeStop")
-                        if int(start_ts) > 0 and int(stop_ts) == 0:
-                            active.append(name.split("#")[-1])
-                except OSError:
-                    continue
-
-    _scan(base)
-    _scan(f"{base}\\NonPackaged")
-    return active
+    return query_windows_capture_apps("webcam", "camera")
 
 
 class HostAudioCameraAdapter:
@@ -314,26 +321,36 @@ class HostAudioCameraAdapter:
         *,
         mic_provider: Callable[[], Sequence[str]] | None = None,
         camera_provider: Callable[[], Sequence[str]] | None = None,
+        exempt_processes: Sequence[str] = (),
         required: bool = False,
     ) -> None:
-        self._mic_monitor = Win32AudioCaptureMonitor() if mic_provider is None else None
-        self._mic_provider = mic_provider
+        # Only the microphone can be shared with an explicitly named copilot.
+        # One read of the capture sessions feeds both the full and the
+        # filtered list, so the two never describe different moments.
+        self._all_mics = Win32AudioCaptureMonitor(
+            probe_fn=(lambda: list(mic_provider())) if mic_provider else None,
+        )
+        self._exempt_processes = tuple(exempt_processes)
         self._camera_provider = (
             camera_provider or _query_windows_active_camera_processes
         )
         self.required = required
 
     def poll(self, now: float) -> CallSignal:
-        mic_procs = list(
-            self._mic_provider()
-            if self._mic_provider is not None
-            else (
-                self._mic_monitor.active_capture_processes()
-                if self._mic_monitor is not None
-                else []
-            )
-        )
-        cam_procs = list(self._camera_provider())
+        all_mics = self._all_mics.active_capture_processes()
+        mic_procs = Win32AudioCaptureMonitor(
+            probe_fn=lambda: all_mics,
+            ignored_processes=self._exempt_processes,
+        ).active_capture_processes()
+        errors = [self._all_mics.probe_error] if self._all_mics.probe_error else []
+        try:
+            cam_procs = list(self._camera_provider())
+        except CaptureProbeError as exc:
+            cam_procs = exc.active
+            errors.append(str(exc))
+        except OSError as exc:
+            cam_procs = []
+            errors.append(capture_probe_failure("camera", exc))
         active = bool(mic_procs or cam_procs)
         parts: list[str] = []
         if mic_procs:
@@ -344,11 +361,75 @@ class HostAudioCameraAdapter:
             adapter=self.name,
             active=active,
             confidence="high",
-            reason=";".join(parts) if parts else "host_audio_camera_idle",
+            reason=";".join(parts)
+            or ("host_probe_unavailable" if errors else "host_audio_camera_idle"),
             observed_at=now,
             required=self.required,
-            stale=False,
+            stale=bool(errors) and not active,
+            error=" ".join(errors) or None,
+            available=not errors,
+            exempt_microphone_active=len(mic_procs) < len(all_mics),
         )
+
+
+def voice_copilots_from_env() -> tuple[str, ...]:
+    """Process names the operator approved as voice copilots, or none.
+
+    ``OPENADAPT_VOICE_COPILOTS`` holds a JSON list of exact process names, held
+    to the same rules as the list Desktop saves: at most 32 apps, each name at
+    most 128 printable characters and never a path. Anything else exempts
+    nothing, so a bad value can only add pauses.
+    """
+    try:
+        names = json.loads(os.environ.get(VOICE_COPILOTS_ENV, "[]"))
+    except ValueError:
+        return ()
+    if not isinstance(names, list):
+        return ()
+    kept: dict[str, str] = {}
+    for raw in names:
+        if not isinstance(raw, str):
+            return ()
+        name = raw.strip()
+        # Two spellings of one app (case, or a trailing .exe) are one entry.
+        key = name.lower().removesuffix(".exe")
+        if (
+            not key
+            or len(name) > MAX_VOICE_COPILOT_CHARS
+            or not name.isprintable()
+            or "/" in name
+            or "\\" in name
+        ):
+            return ()
+        kept.setdefault(key, name)
+    if len(kept) > MAX_VOICE_COPILOTS:
+        return ()
+    return tuple(kept.values())
+
+
+def call_signals_from_env() -> dict[str, Any] | None:
+    """The signals the caller turned on, or ``None`` when it didn't say.
+
+    A value that isn't exactly this shape raises, so a run never starts with
+    fewer call checks than its caller believes it has.
+    """
+    raw = os.environ.get(CALL_SIGNALS_ENV)
+    if not raw:
+        return None
+    try:
+        config = json.loads(raw)
+    except ValueError:
+        config = None
+    if (
+        not isinstance(config, dict)
+        or set(config) != {*_CALL_SIGNAL_FLAGS, "clear_hold_s"}
+        or not all(isinstance(config[name], bool) for name in _CALL_SIGNAL_FLAGS)
+        or isinstance(config["clear_hold_s"], bool)
+        or not isinstance(config["clear_hold_s"], (int, float))
+        or not 0 <= config["clear_hold_s"] <= 300
+    ):
+        raise ValueError(f"{CALL_SIGNALS_ENV} is not a valid call-signal setting")
+    return config
 
 
 class LocalVisualCallControlAdapter:
@@ -438,6 +519,7 @@ class EnterpriseCallPauseController:
     adapters: list[CallSignalAdapter] = field(default_factory=list)
     policy: CallPausePolicy = field(default_factory=CallPausePolicy)
     clock: Callable[[], float] = time.time
+    dictation_busy: Callable[[], bool] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _last_active_at: float | None = field(default=None, repr=False)
     _last_decision: CallPauseDecision | None = field(default=None, repr=False)
@@ -447,28 +529,66 @@ class EnterpriseCallPauseController:
         cls,
         *,
         include_host_audio_camera: bool = True,
+        exempt_processes: Sequence[str] = (),
+        dictation_busy: Callable[[], bool] | None = None,
         policy: CallPausePolicy | None = None,
     ) -> "EnterpriseCallPauseController":
+        """Build the controller for a run.
+
+        With ``OPENADAPT_CALL_SIGNALS`` set, exactly the signals it turns on
+        are checked. A presence service that is on but has no token, or that
+        fails, then pauses the run when ``pause_on_stale_required`` is true.
+        Without it, each presence service with a token is checked.
+        """
+        signals = call_signals_from_env()
+        if signals is None:
+            use_graph = bool(os.environ.get(GRAPH_TOKEN_ENV))
+            use_zoom = bool(os.environ.get(ZOOM_TOKEN_ENV))
+            required = False
+        else:
+            include_host_audio_camera = signals["host_audio_camera"]
+            use_graph = signals["graph_presence"]
+            use_zoom = signals["zoom_presence"]
+            required = True
+            policy = policy or CallPausePolicy(
+                pause_on_stale_required=signals["pause_on_stale_required"],
+                clear_hold_s=float(signals["clear_hold_s"]),
+            )
         adapters: list[CallSignalAdapter] = []
         if include_host_audio_camera:
-            adapters.append(HostAudioCameraAdapter())
-        if os.environ.get("OPENADAPT_GRAPH_ACCESS_TOKEN"):
+            adapters.append(
+                HostAudioCameraAdapter(
+                    exempt_processes=exempt_processes or voice_copilots_from_env()
+                )
+            )
+        if use_graph:
             adapters.append(
                 MicrosoftGraphPresenceAdapter(
-                    token_provider=lambda: os.environ.get(
-                        "OPENADAPT_GRAPH_ACCESS_TOKEN"
-                    ),
+                    token_provider=lambda: os.environ.get(GRAPH_TOKEN_ENV),
+                    required=required,
                 )
             )
-        if os.environ.get("OPENADAPT_ZOOM_ACCESS_TOKEN"):
+        if use_zoom:
             adapters.append(
                 ZoomPresenceAdapter(
-                    token_provider=lambda: os.environ.get(
-                        "OPENADAPT_ZOOM_ACCESS_TOKEN"
-                    ),
+                    token_provider=lambda: os.environ.get(ZOOM_TOKEN_ENV),
+                    required=required,
                 )
             )
-        return cls(adapters=adapters, policy=policy or CallPausePolicy())
+        return cls(
+            adapters=adapters,
+            policy=policy or CallPausePolicy(),
+            dictation_busy=dictation_busy,
+        )
+
+    def _dictation_state(self) -> Literal["busy", "free", "unknown"]:
+        if self.dictation_busy is None:
+            return "free"
+        try:
+            busy = self.dictation_busy()
+        except Exception:
+            return "unknown"
+        return "free" if busy is False else "busy"
 
     def evaluate(self) -> CallPauseDecision:
         """Poll all adapters and compute the aggregated pause decision."""
@@ -476,6 +596,10 @@ class EnterpriseCallPauseController:
         signals: list[CallSignal] = []
         for adapter in self.adapters:
             signals.append(adapter.poll(now))
+
+        # An exempt microphone session would have paused the run by itself.
+        # With it set aside, any other active signal is enough to pause.
+        copilot_listening = any(sig.exempt_microphone_active for sig in signals)
 
         reasons: list[str] = []
         medium_active: list[str] = []
@@ -486,7 +610,7 @@ class EnterpriseCallPauseController:
                 continue
             if not sig.active:
                 continue
-            if sig.confidence == "high":
+            if sig.confidence == "high" or copilot_listening:
                 reasons.append(f"{sig.adapter}:{sig.reason}")
             elif sig.confidence == "medium":
                 medium_active.append(f"{sig.adapter}:{sig.reason}")
@@ -496,6 +620,10 @@ class EnterpriseCallPauseController:
                 reasons.extend(medium_active)
         elif medium_active:
             reasons.extend(medium_active)
+
+        # Dictation owns keyboard focus only while actively entering text.
+        # It must neither start nor shorten the hold after a real call.
+        busy = self._dictation_state() != "free"
 
         with self._lock:
             holding_until: float | None = None
@@ -512,6 +640,10 @@ class EnterpriseCallPauseController:
                 paused = True
             else:
                 paused = False
+
+            if busy:
+                reasons.append("dictation_busy")
+                paused = True
 
             decision = CallPauseDecision(
                 paused=paused,

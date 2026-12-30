@@ -177,6 +177,10 @@ class _ObservedBackend:
         self._last_structural_handle: StructuralHandle | None = None
         self._selected_value = ""
 
+    def read_modal(self) -> None:
+        """This synthetic surface has no dialogs."""
+        return None
+
     def screenshot(self) -> bytes:
         return _screen_png(
             ambiguous=self.ambiguous,
@@ -707,6 +711,7 @@ def _fault_workflow(
     actuation_path: Literal["gui", "api"] = "gui",
     action: ActionKind = ActionKind.CLICK,
     search_pad: int = 96,
+    backend: _ObservedBackend | None = None,
 ) -> tuple[Workflow, Path]:
     bundle = tmp_path / f"bundle-{kind.value}"
     (bundle / "templates").mkdir(parents=True)
@@ -759,7 +764,8 @@ def _fault_workflow(
                 )
             ],
         )
-    backend = _ObservedBackend()
+    if backend is None:
+        backend = _ObservedBackend()
     observer = BackendQualificationEnvironmentObserver(backend)
     workflow = Workflow(name=f"fault-{kind.value}", surface="web", steps=[step])
     workflow.params["record_id"] = "synthetic-1"

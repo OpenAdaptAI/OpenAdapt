@@ -68,7 +68,15 @@ _LOCAL_AGENT_COMMANDS = frozenset({"set_coach", "get_coach", "clear_coach"})
 _SETUP_AGENT_COMMANDS = frozenset(
     {"get_workflows", "get_check_setup", "answer_check_setup", "run_check_cases"}
 )
-_SOCKET_COMMANDS = _TRAY_COMMANDS | _LOCAL_AGENT_COMMANDS | _SETUP_AGENT_COMMANDS
+
+# The person's own agent can propose a run: a named workflow with exact values,
+# or the text of something the person said. Both only leave a proposal for the
+# person to open in the window. Listing and dismissing proposals stay on the
+# window's wire, so one local program can't read or clear another's.
+_INTENT_AGENT_COMMANDS = frozenset({"invoke_workflow", "propose_voice_command"})
+_SOCKET_COMMANDS = (
+    _TRAY_COMMANDS | _LOCAL_AGENT_COMMANDS | _SETUP_AGENT_COMMANDS | _INTENT_AGENT_COMMANDS
+)
 
 # Events the tray's IPCMessageType enum can decode. Anything else is dropped
 # before forwarding so the tray never hits a from_json ValueError.
@@ -263,6 +271,8 @@ class DesktopSocketServer:
         if cmd == "answer_check_setup":
             # A socket caller is never the person at the window.
             params["answered_by"] = "agent"
+        if cmd in _INTENT_AGENT_COMMANDS:
+            params["requested_by"] = "agent"
         try:
             with self._dispatch_lock:
                 result = self.dispatcher.dispatch(cmd, params)
@@ -280,6 +290,8 @@ class DesktopSocketServer:
             self._send(conn, "coach", result)
         if cmd in _SETUP_AGENT_COMMANDS:
             self._send(conn, "check_setup", {"cmd": cmd, "result": result})
+        if cmd in _INTENT_AGENT_COMMANDS:
+            self._send(conn, "intent_proposal", {"cmd": cmd, "result": result})
 
     # ------------------------------------------------------------- send/emit
 
