@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v0.44.0 (2026-12-29)
+
+### Features
+
+- **decision**: add ProposalProvider, AdapterManifest byte check, release gate, triage digests, and opt-in Decision Book retention
+
+### Bug Fixes
+
+- **desktop**: prevent recreating deleted workspace retention policy and handle invalid policy in list_clients
+- **decision**: close final strict safetensors header, shared-provider identity, violation counting, and missing-policy edge cases
+- **decision**: harden safetensors layout check, pinned provider identity, per-violation critical tracking, and strict retention cap
+- **decision**: resolve all P1 review findings and verdict-fold gate in release gate and decision book
+
+
+
 ## v0.43.0 (2026-12-29)
 
 ### Features
