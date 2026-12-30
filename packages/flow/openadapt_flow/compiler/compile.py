@@ -38,6 +38,9 @@ import numpy as np
 
 from openadapt_flow import clock_text, volatility
 from openadapt_flow import sealed_set as _sealed
+from openadapt_flow.compiler.auto_select_guard import (
+    prune_transient_autoselect_checks,
+)
 from openadapt_flow.compiler.empty_result_guard import (
     MinedGuard,
     carries_value,
@@ -4753,6 +4756,28 @@ def _compile_recording(
     )
     if reproducible_seed is not None:
         workflow.created_at = REPRODUCIBLE_CREATED_AT
+
+    workflow, pruned_autoselect = prune_transient_autoselect_checks(
+        workflow,
+        recorded_param_values_by_param={k: (v,) for k, v in params.items()},
+    )
+    for item in pruned_autoselect:
+        text_digest = hashlib.sha256(item.removed_text.encode("utf-8")).hexdigest()[:12]
+        note = {
+            "step": item.step_id,
+            "change": "pruned_transient_autoselect_check",
+            "superseded_by": item.superseded_by_step_id,
+            "target_param": item.target_param,
+            "removed_text_sha256_prefix": text_digest,
+        }
+        compile_notes.append(note)
+        logger.info(
+            "compile-pass %s: pruned transient auto-selected header check "
+            "(sha256=%s, superseded by %s)",
+            item.step_id,
+            text_digest,
+            item.superseded_by_step_id,
+        )
 
     source_recording_sha256: Optional[str] = None
     if _sealed.is_file(recording / ".openadapt-approval.json"):

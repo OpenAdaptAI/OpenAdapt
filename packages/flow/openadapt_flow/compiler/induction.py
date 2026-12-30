@@ -1511,6 +1511,12 @@ def induce_program(
         data_sources=data_sources,
         guard_sources=guard_sources,
     )
+    from openadapt_flow.compiler.auto_select_guard import (
+        prune_transient_autoselect_checks,
+    )
+
+    workflow, _pruned_autoselect = prune_transient_autoselect_checks(workflow)
+    program = workflow.program
     if any(not isinstance(t, Workflow) for t in traces):
         phi_free_program_identity(workflow)
         program = workflow.program

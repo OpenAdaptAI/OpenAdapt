@@ -1205,6 +1205,10 @@ class Confirming(_Base):
         """
         self._pc_page_scale = _uniform_page_scale(step, result)
         self._pc_scaled_match = False
+        effective_scale = self._effective_postcondition_scale()
+        self._pc_resolved_box = self._resolved_target_box(
+            step, result, page_scale=effective_scale
+        )
         try:
             ok, frame_png = self._poll_postconditions(
                 step, frame_png, bundle_dir, start_state
@@ -1225,6 +1229,7 @@ class Confirming(_Base):
                 self._note_page_scale(result)
         finally:
             self._pc_page_scale = None
+            self._pc_resolved_box = None
         if (
             failed_pcs
             and self.state_verifier is not None
@@ -1234,6 +1239,119 @@ class Confirming(_Base):
         self._stamp_duplicate_check(result, failed_pcs)
         failed = [self._describe_postcondition(pc) for pc in failed_pcs]
         return not failed_pcs, frame_png, failed
+
+    def _effective_postcondition_scale(
+        self,
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[float]:
+        """Single scale factor shared by target bounds, preflight, and postconditions."""
+        scale = (
+            page_scale
+            if page_scale is not None
+            else getattr(self, "_pc_page_scale", None)
+        )
+        if scale is None:
+            live_affine = self.__dict__.get("_step_live_affine")
+            if live_affine is not None and abs(float(live_affine.scale) - 1.0) > 0.03:
+                scale = float(live_affine.scale)
+        return scale
+
+    @staticmethod
+    def _resolve_live_anchor_relative_region(
+        raw_region: tuple[int, int, int, int],
+        *,
+        resolved_box: Optional[tuple[int, int, int, int]],
+        frame_size: Optional[tuple[int, int]],
+        scale: Optional[float],
+    ) -> tuple[int, int, int, int]:
+        """Scale relative offsets/size once and map onto ``resolved_box`` in live coords."""
+        from openadapt_flow.vision.settle import resolve_postcondition_region
+
+        if frame_size is None:
+            raise ValueError(
+                "layout_changed: live frame_size is required for anchor-relative postcondition"
+            )
+        rel_input = (
+            (
+                int(round(raw_region[0] * scale)),
+                int(round(raw_region[1] * scale)),
+                max(1, int(round(raw_region[2] * scale))),
+                max(1, int(round(raw_region[3] * scale))),
+            )
+            if scale is not None
+            else raw_region
+        )
+        return resolve_postcondition_region(
+            rel_input,
+            resolved_box=resolved_box,
+            frame_size=frame_size,
+            anchor_relative=True,
+        )
+
+    @staticmethod
+    def _resolved_target_box(
+        step: Any,
+        result: Optional[StepResult],
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[tuple[int, int, int, int]]:
+        """Derive trustworthy live target bounds for anchor-relative postconditions.
+
+        Preference order:
+        1. Exact live structural bounds (``resolution.structural_handle.region``).
+        2. Exact live visual match bounds (``resolution.visual_evidence.matched_region``).
+        3. For template rungs only (``template`` / ``template_global``), derive
+           from the resolved click point plus scaled anchor offset/dimensions.
+        Other visual rungs (OCR, geometry, grounder) without explicit matched
+        bounds return ``None`` rather than guessing an unscaled click offset.
+        """
+        resolution = getattr(result, "resolution", None)
+        if resolution is None:
+            return None
+        handle = getattr(resolution, "structural_handle", None)
+        handle_region = getattr(handle, "region", None) if handle is not None else None
+        if handle_region is not None and len(handle_region) == 4:
+            x, y, w, h = (int(round(float(v))) for v in handle_region)
+            if w > 0 and h > 0:
+                return (x, y, w, h)
+        visual_ev = getattr(resolution, "visual_evidence", None)
+        matched_region = (
+            getattr(visual_ev, "matched_region", None)
+            if visual_ev is not None
+            else None
+        )
+        if matched_region is not None and len(matched_region) == 4:
+            x, y, w, h = (int(round(float(v))) for v in matched_region)
+            if w > 0 and h > 0:
+                return (x, y, w, h)
+        rung = getattr(resolution, "rung", None)
+        if rung not in ("template", "template_global"):
+            return None
+        anchor = getattr(step, "anchor", None)
+        point = getattr(resolution, "point", None)
+        if anchor is None or point is None:
+            return None
+        anchor_region = getattr(anchor, "region", None)
+        click_point = getattr(anchor, "click_point", None)
+        if anchor_region is None or len(anchor_region) != 4:
+            return None
+        if click_point is None or len(click_point) != 2:
+            return None
+        scale = float(page_scale) if page_scale is not None and page_scale > 0 else 1.0
+        try:
+            lx, ly = float(point[0]), float(point[1])
+            arx, ary, arw, arh = (float(v) for v in anchor_region)
+            acx, acy = float(click_point[0]), float(click_point[1])
+            box = (
+                int(round(lx + (arx - acx) * scale)),
+                int(round(ly + (ary - acy) * scale)),
+                int(round(arw * scale)),
+                int(round(arh * scale)),
+            )
+        except (TypeError, ValueError):
+            return None
+        return box if box[2] > 0 and box[3] > 0 else None
 
     def _note_page_scale(self, result: Optional[StepResult]) -> None:
         """Record on ``result`` the page scale a passing check needed."""
@@ -1296,7 +1414,12 @@ class Confirming(_Base):
         return None
 
     def _scaled_region_match(
-        self, frame_png: bytes, template_png: bytes, region: tuple[int, ...]
+        self,
+        frame_png: bytes,
+        template_png: bytes,
+        region: tuple[int, ...],
+        *,
+        already_live: bool = False,
     ) -> bool:
         """The recorded content, at the page scale this step's click showed.
 
@@ -1324,10 +1447,16 @@ class Confirming(_Base):
         x, y, w, h = region
         viewport = _frame_viewport(frame_png)
         vw, vh = viewport
-        sx0 = int(round(x * scale))
-        sy0 = int(round(y * scale))
-        sw = max(1, int(round(w * scale)))
-        sh = max(1, int(round(h * scale)))
+        if already_live:
+            sx0 = int(round(x))
+            sy0 = int(round(y))
+            sw = max(1, int(round(w)))
+            sh = max(1, int(round(h)))
+        else:
+            sx0 = int(round(x * scale))
+            sy0 = int(round(y * scale))
+            sw = max(1, int(round(w * scale)))
+            sh = max(1, int(round(h * scale)))
         eff_template = template_png
         eff_scaled = (sx0, sy0, sw, sh)
         if sx0 + sw > vw or sy0 + sh > vh:
@@ -1385,7 +1514,12 @@ class Confirming(_Base):
         return False
 
     def _semantic_region_match(
-        self, frame_png: bytes, template_png: bytes, region: tuple[int, ...]
+        self,
+        frame_png: bytes,
+        template_png: bytes,
+        region: tuple[int, ...],
+        *,
+        already_live: bool = False,
     ) -> bool:
         """Verify a ``region_stable`` box semantically via OCR under theme/font drift.
 
@@ -1428,7 +1562,11 @@ class Confirming(_Base):
             return False
 
         live_affine = self.__dict__.get("_step_live_affine")
-        if live_affine is not None and hasattr(live_affine, "map_region"):
+        if (
+            not already_live
+            and live_affine is not None
+            and hasattr(live_affine, "map_region")
+        ):
             mapped = live_affine.map_region(region)
         else:
             mapped = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
@@ -2091,7 +2229,21 @@ class Confirming(_Base):
         if kind == "region_stable":
             if pc.region is None or pc.phash is None:
                 return True
-            region = tuple(pc.region)
+            raw_region = tuple(pc.region)
+            is_anchor_relative = bool(getattr(pc, "anchor_relative", False))
+            if is_anchor_relative:
+                scale = self._effective_postcondition_scale()
+                try:
+                    region = self._resolve_live_anchor_relative_region(
+                        raw_region,
+                        resolved_box=getattr(self, "_pc_resolved_box", None),
+                        frame_size=_frame_viewport(frame_png),
+                        scale=scale,
+                    )
+                except ValueError:
+                    return False
+            else:
+                region = raw_region
             # Template check first: real apps re-layout by a few pixels
             # between runs (auto-scrolling panes, variable banner heights),
             # which the exact-position phash cannot tolerate — accept the
@@ -2127,7 +2279,9 @@ class Confirming(_Base):
                     )
                     if match is not None:
                         return True
-                if self._scaled_region_match(frame_png, template_png, region):
+                if self._scaled_region_match(
+                    frame_png, template_png, region, already_live=is_anchor_relative
+                ):
                     return True
             live = self.vision.phash_png(frame_png, region=region)
             distance = self.vision.phash_distance(live, pc.phash)
@@ -2138,7 +2292,9 @@ class Confirming(_Base):
                 and _semantic_gates.has_semantic_grounder(
                     _semantic_gates.effective_grounder_for_replayer(self, bundle_dir)
                 )
-                and self._semantic_region_match(frame_png, template_png, region)
+                and self._semantic_region_match(
+                    frame_png, template_png, region, already_live=is_anchor_relative
+                )
             )
         return False
 

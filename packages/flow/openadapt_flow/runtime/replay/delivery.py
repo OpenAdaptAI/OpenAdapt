@@ -107,6 +107,26 @@ class _ConsequentialDeliveryHost:
 
     def _native_keyboard_lease_required(self, step: Step) -> bool: ...
     def _profile_runtime_refusal(self, workflow: Workflow) -> Optional[str]: ...
+    def _effective_postcondition_scale(
+        self,
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[float]: ...
+    @staticmethod
+    def _resolved_target_box(
+        step: Any,
+        result: Optional[StepResult],
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[tuple[int, int, int, int]]: ...
+    @staticmethod
+    def _resolve_live_anchor_relative_region(
+        raw_region: tuple[int, int, int, int],
+        *,
+        resolved_box: Optional[tuple[int, int, int, int]],
+        frame_size: Optional[tuple[int, int]],
+        scale: Optional[float],
+    ) -> tuple[int, int, int, int]: ...
     def _resolve_step(
         self,
         step: Step,
@@ -937,9 +957,54 @@ class ConsequentialDelivery(_Base):
                 elif fresh_resolution is not None:
                     x, y = fresh_resolution.point
                     protected.append((x - 1, y - 1, 3, 3))
-                protected.extend(
-                    pc.region for pc in step.expect if pc.region is not None
+                from types import SimpleNamespace
+
+                from openadapt_flow.runtime.replay.confirming import (
+                    _uniform_page_scale,
                 )
+
+                frame_vp = getattr(self.backend, "viewport", None)
+                preflight_res = (
+                    SimpleNamespace(resolution=fresh_resolution)
+                    if fresh_resolution is not None
+                    else None
+                )
+                preflight_scale = self._effective_postcondition_scale(
+                    page_scale=_uniform_page_scale(step, preflight_res)
+                )
+                live_box = (
+                    self._resolved_target_box(
+                        step,
+                        preflight_res,  # type: ignore[arg-type]
+                        page_scale=preflight_scale,
+                    )
+                    if preflight_res is not None
+                    else None
+                )
+                if live_box is None:
+                    live_box = fresh_region
+                for pc in step.expect:
+                    if pc.region is None:
+                        continue
+                    if getattr(pc, "anchor_relative", False):
+                        try:
+                            resolved_pc = self._resolve_live_anchor_relative_region(
+                                pc.region,
+                                resolved_box=live_box,
+                                frame_size=frame_vp,
+                                scale=preflight_scale,
+                            )
+                        except ValueError:
+                            return (
+                                fresh_resolution,
+                                fresh_region,
+                                fresh_png,
+                                "Actuation preflight HALTED because anchor-relative "
+                                "postcondition region could not be resolved on live frame",
+                            )
+                        protected.append(resolved_pc)
+                    else:
+                        protected.append(pc.region)
                 if workflow.qualification is not None:
                     policy = workflow.qualification.identity_policies.get(step.id)
                     if policy is not None:
