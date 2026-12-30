@@ -20,11 +20,20 @@ import os
 import shutil
 import sys
 import tempfile
-import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX path
+    msvcrt = None  # type: ignore[assignment]
 
 
 def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -74,39 +83,55 @@ def _temporary(path: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _publish_lock(paths: dict[Path, str], *, timeout_s: float = 10.0) -> Iterator[None]:
-    """Serialize multi-file report publication via a cross-platform output-adjacent lock."""
+def _publish_lock(paths: dict[Path, str]) -> Iterator[None]:
+    """Serialize multi-file report publication with OS kernel locks.
+
+    On POSIX, locks each output parent directory in canonical order via
+    ``fcntl.flock``: creates zero extra files, is immune to case-insensitive
+    filename aliases (``r.json`` vs ``R.JSON``), symlinks, and ``TMPDIR``
+    differences, and is released automatically by the kernel on crash.
+    On Windows, locks an output-adjacent lock file via ``msvcrt.locking``
+    using case-folded canonical paths.
+    """
 
     if len(paths) <= 1:
         yield
         return
-    # Key by resolved parent dir + lexical target filename so symlinked targets
-    # share the lock with direct writers, independent of TMPDIR.
-    canonical = sorted(str(p.parent.resolve() / p.name) for p in paths)
-    lock_key = hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()[:16]
-    lock_dir = Path(canonical[0]).parent
-    lock_path = lock_dir / f".expected-reconcile.{lock_key}.lock"
-    deadline = time.monotonic() + timeout_s
-    fd: Optional[int] = None
-    while True:
+    dirs = sorted({p.parent.resolve() for p in paths}, key=str)
+    if fcntl is not None:
+        fds: list[int] = []
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise OSError(
-                    f"timed out waiting for concurrent report publish lock {lock_path}"
-                ) from None
-            time.sleep(0.01)
-    try:
-        yield
-    finally:
-        if fd is not None:
+            for directory in dirs:
+                fd = os.open(str(directory), os.O_RDONLY)
+                fds.append(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            for fd in reversed(fds):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows path
+        canonical = sorted(
+            os.path.normcase(str(p.parent.resolve() / p.name)) for p in paths
+        )
+        lock_key = hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()[:16]
+        lock_path = dirs[0] / f".expected-reconcile.{lock_key}.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
             os.close(fd)
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        return
+    yield
 
 
 def _publish(texts: dict[Path, str]) -> None:
