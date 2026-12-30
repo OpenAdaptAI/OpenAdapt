@@ -288,7 +288,7 @@ def test_auto_select_guard_prunes_only_superseded_transient_header() -> None:
         steps=[
             Step(
                 id="search_submit",
-                intent="Submit patient search",
+                intent="Search patient list",
                 action=ActionKind.CLICK,
                 expect=[
                     Postcondition(

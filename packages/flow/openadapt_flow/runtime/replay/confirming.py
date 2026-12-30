@@ -1205,8 +1205,9 @@ class Confirming(_Base):
         """
         self._pc_page_scale = _uniform_page_scale(step, result)
         self._pc_scaled_match = False
+        effective_scale = self._effective_postcondition_scale()
         self._pc_resolved_box = self._resolved_target_box(
-            step, result, page_scale=self._pc_page_scale
+            step, result, page_scale=effective_scale
         )
         try:
             ok, frame_png = self._poll_postconditions(
@@ -1238,6 +1239,51 @@ class Confirming(_Base):
         self._stamp_duplicate_check(result, failed_pcs)
         failed = [self._describe_postcondition(pc) for pc in failed_pcs]
         return not failed_pcs, frame_png, failed
+
+    def _effective_postcondition_scale(
+        self,
+        *,
+        page_scale: Optional[float] = None,
+    ) -> Optional[float]:
+        """Single scale factor shared by target bounds, preflight, and postconditions."""
+        scale = (
+            page_scale
+            if page_scale is not None
+            else getattr(self, "_pc_page_scale", None)
+        )
+        if scale is None:
+            live_affine = self.__dict__.get("_step_live_affine")
+            if live_affine is not None and abs(float(live_affine.scale) - 1.0) > 0.03:
+                scale = float(live_affine.scale)
+        return scale
+
+    @staticmethod
+    def _resolve_live_anchor_relative_region(
+        raw_region: tuple[int, int, int, int],
+        *,
+        resolved_box: Optional[tuple[int, int, int, int]],
+        frame_size: Optional[tuple[int, int]],
+        scale: Optional[float],
+    ) -> tuple[int, int, int, int]:
+        """Scale relative offsets/size once and map onto ``resolved_box`` in live coords."""
+        from openadapt_flow.vision.settle import resolve_postcondition_region
+
+        rel_input = (
+            (
+                int(round(raw_region[0] * scale)),
+                int(round(raw_region[1] * scale)),
+                max(1, int(round(raw_region[2] * scale))),
+                max(1, int(round(raw_region[3] * scale))),
+            )
+            if scale is not None
+            else raw_region
+        )
+        return resolve_postcondition_region(
+            rel_input,
+            resolved_box=resolved_box,
+            frame_size=frame_size,
+            anchor_relative=True,
+        )
 
     @staticmethod
     def _resolved_target_box(
@@ -2182,32 +2228,13 @@ class Confirming(_Base):
             raw_region = tuple(pc.region)
             is_anchor_relative = bool(getattr(pc, "anchor_relative", False))
             if is_anchor_relative:
-                from openadapt_flow.vision.settle import resolve_postcondition_region
-
-                scale = getattr(self, "_pc_page_scale", None)
-                if scale is None:
-                    live_affine = self.__dict__.get("_step_live_affine")
-                    if (
-                        live_affine is not None
-                        and abs(float(live_affine.scale) - 1.0) > 0.03
-                    ):
-                        scale = float(live_affine.scale)
-                rel_input = (
-                    (
-                        int(round(raw_region[0] * scale)),
-                        int(round(raw_region[1] * scale)),
-                        max(1, int(round(raw_region[2] * scale))),
-                        max(1, int(round(raw_region[3] * scale))),
-                    )
-                    if scale is not None
-                    else raw_region
-                )
+                scale = self._effective_postcondition_scale()
                 try:
-                    region = resolve_postcondition_region(
-                        rel_input,
+                    region = self._resolve_live_anchor_relative_region(
+                        raw_region,
                         resolved_box=getattr(self, "_pc_resolved_box", None),
                         frame_size=_frame_viewport(frame_png),
-                        anchor_relative=True,
+                        scale=scale,
                     )
                 except ValueError:
                     return False

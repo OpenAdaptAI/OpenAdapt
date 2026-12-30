@@ -29,6 +29,7 @@ Safety invariants preserved:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional
 
@@ -69,11 +70,6 @@ def _is_consequential_step(step: Step, workflow: Optional[Workflow] = None) -> b
         return True
     if getattr(step, "api_binding", None) is not None:
         return True
-    intent_low = str(getattr(step, "intent", "") or "").lower()
-    if any(
-        tok in intent_low for tok in ("search", "filter", "find", "lookup", "query")
-    ):
-        return False
     if is_consequential(step, workflow, require_current_risk_certification=False):
         return True
     return False
@@ -86,11 +82,20 @@ def _next_step_target_param(next_step: Step) -> Optional[str]:
 
 
 def _text_mentions_any(text: str, needles: Iterable[str]) -> bool:
-    low = text.lower()
     for needle in needles:
-        n = needle.strip().lower()
-        if len(n) >= 3 and n in low:
-            return True
+        n = needle.strip()
+        if len(n) < 3:
+            continue
+        if n.startswith("{") and n.endswith("}"):
+            if n.lower() in text.lower():
+                return True
+        else:
+            pat = re.compile(
+                rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])",
+                re.IGNORECASE,
+            )
+            if pat.search(text) is not None:
+                return True
     return False
 
 

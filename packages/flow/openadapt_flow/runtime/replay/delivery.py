@@ -937,28 +937,38 @@ class ConsequentialDelivery(_Base):
                 elif fresh_resolution is not None:
                     x, y = fresh_resolution.point
                     protected.append((x - 1, y - 1, 3, 3))
-                from openadapt_flow.vision.settle import (
-                    resolve_postcondition_region,
+                from types import SimpleNamespace
+
+                from openadapt_flow.runtime.replay.confirming import (
+                    _uniform_page_scale,
                 )
 
                 frame_vp = getattr(self.backend, "viewport", None)
+                preflight_res = (
+                    SimpleNamespace(resolution=fresh_resolution)
+                    if fresh_resolution is not None
+                    else None
+                )
+                preflight_scale = self._effective_postcondition_scale(
+                    page_scale=_uniform_page_scale(step, preflight_res)  # type: ignore[arg-type]
+                )
                 live_box = fresh_region
-                if live_box is None and fresh_resolution is not None:
-                    sh = getattr(fresh_resolution, "structural_handle", None)
-                    ve = getattr(fresh_resolution, "visual_evidence", None)
-                    live_box = getattr(sh, "region", None) or (
-                        getattr(ve, "matched_region", None) if ve is not None else None
+                if live_box is None and preflight_res is not None:
+                    live_box = self._resolved_target_box(
+                        step,
+                        preflight_res,  # type: ignore[arg-type]
+                        page_scale=preflight_scale,
                     )
                 for pc in step.expect:
                     if pc.region is None:
                         continue
                     if getattr(pc, "anchor_relative", False):
                         try:
-                            resolved_pc = resolve_postcondition_region(
+                            resolved_pc = self._resolve_live_anchor_relative_region(
                                 tuple(pc.region),
                                 resolved_box=live_box,
                                 frame_size=frame_vp,
-                                anchor_relative=True,
+                                scale=preflight_scale,
                             )
                         except ValueError:
                             return (
