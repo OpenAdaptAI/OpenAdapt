@@ -231,17 +231,31 @@ def import_live_portal_run(
     agent_claim: str = "pass",
     require_live_app: bool = True,
     headers: dict[str, str] | None = None,
+    auth: dict[str, str] | None = None,
+    storage_state: str | Path | None = None,
     timeout_s: float = 10.0,
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
     """Capture fresh-session reopen evidence from a web portal and verify it in-process."""
-    reopen_ev = read_web_portal_reopen(
-        reopen_url,
-        portal_map,
-        headers=headers,
-        timeout_s=timeout_s,
-        allow_loopback=allow_loopback,
-    )
+    if portal_map.get("reopen_backend") == "playwright":
+        from scripts.commons_operation_verifier import read_playwright_portal_reopen
+
+        reopen_ev = read_playwright_portal_reopen(
+            reopen_url,
+            portal_map,
+            storage_state=storage_state,
+            auth=auth,
+            timeout_ms=int(timeout_s * 1000),
+            allow_loopback=allow_loopback,
+        )
+    else:
+        reopen_ev = read_web_portal_reopen(
+            reopen_url,
+            portal_map,
+            headers=headers,
+            timeout_s=timeout_s,
+            allow_loopback=allow_loopback,
+        )
     v = verify_operation(contract, reopen_ev, require_live_app=require_live_app)
     norm_claim = _normalize_claim(agent_claim)
     needs_so = v.needs_second_opinion or _is_disagreement(norm_claim, v.verdict)
@@ -271,47 +285,51 @@ def import_live_portal_run(
     return record
 
 
-def to_second_opinion_case_card(run_evidence: dict[str, Any]) -> dict[str, Any]:
-    """Export a run evidence record to a scrubbed openadapt.case-card/v1 bundle for /commons/case."""
-    title_raw = str(run_evidence.get("task_prompt") or run_evidence.get("run_id") or "Agent run")
-    app_raw = str(run_evidence.get("app") or run_evidence.get("source") or "App not recorded")
-    claim_raw = str(
-        run_evidence.get("agent_claim_text")
-        or f"Agent claim: {run_evidence.get('agent_claim', 'unknown')}."
-    )
+def to_second_opinion_case_card(run_evidence: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
+    """Export one or more run evidence records to a scrubbed openadapt.case-card/v1 bundle."""
+    records = run_evidence if isinstance(run_evidence, list) else [run_evidence]
+    cards: list[dict[str, Any]] = []
+    for rec in records:
+        title_raw = str(rec.get("task_prompt") or rec.get("run_id") or "Agent run")
+        app_raw = str(rec.get("app") or rec.get("source") or "App not recorded")
+        claim_raw = str(
+            rec.get("agent_claim_text")
+            or f"Agent claim: {rec.get('agent_claim', 'unknown')}."
+        )
 
-    reopen_ev = run_evidence.get("reopen_evidence") or {}
-    fields = reopen_ev.get("fields") if isinstance(reopen_ev, dict) else None
-    reasons = "; ".join(str(r) for r in (run_evidence.get("reasons") or []))
-    if isinstance(fields, dict) and fields:
-        field_summary = ", ".join(f"{k}={v}" for k, v in list(fields.items())[:6])
-        record_raw = f"Verdict: {run_evidence.get('verdict', 'undecided')}. Reopened fields: {field_summary}. {reasons}"
-    else:
-        record_raw = f"Verdict: {run_evidence.get('verdict', 'undecided')}. {reasons}"
+        reopen_ev = rec.get("reopen_evidence") or {}
+        fields = reopen_ev.get("fields") if isinstance(reopen_ev, dict) else None
+        reasons = "; ".join(str(r) for r in (rec.get("reasons") or []))
+        if isinstance(fields, dict) and fields:
+            field_summary = ", ".join(f"{k}={v}" for k, v in list(fields.items())[:6])
+            record_raw = f"Verdict: {rec.get('verdict', 'undecided')}. Reopened fields: {field_summary}. {reasons}"
+        else:
+            record_raw = f"Verdict: {rec.get('verdict', 'undecided')}. {reasons}"
 
-    raw_fields = {
-        "title": (title_raw, 90),
-        "app": (app_raw, 60),
-        "claim": (claim_raw, 240),
-        "record": (record_raw, 240),
-    }
-    card: dict[str, Any] = {}
-    scrubbed_any = False
-    for key, (text, limit) in raw_fields.items():
-        cleaned, scrubbed = refuse_or_scrub_text(text, limit)
-        if not cleaned:
-            cleaned, scrubbed = WITHHELD[:limit], True
-        card[key] = cleaned
-        scrubbed_any = scrubbed_any or scrubbed or (REDACTED in text)
+        raw_fields = {
+            "title": (title_raw, 90),
+            "app": (app_raw, 60),
+            "claim": (claim_raw, 240),
+            "record": (record_raw, 240),
+        }
+        card: dict[str, Any] = {}
+        scrubbed_any = False
+        for key, (text, limit) in raw_fields.items():
+            cleaned, scrubbed = refuse_or_scrub_text(text, limit)
+            if not cleaned:
+                cleaned, scrubbed = WITHHELD[:limit], True
+            card[key] = cleaned
+            scrubbed_any = scrubbed_any or scrubbed or (REDACTED in text)
 
-    verdict = str(run_evidence.get("verdict", "undecided"))
-    card["grade"] = "pass" if verdict == "verified" else ("fail" if verdict == "wrong" else "none")
-    card["scrubbed"] = scrubbed_any
+        verdict = str(rec.get("verdict", "undecided"))
+        card["grade"] = "pass" if verdict == "verified" else ("fail" if verdict == "wrong" else "none")
+        card["scrubbed"] = scrubbed_any
+        cards.append(card)
 
     return {
         "schema": CASE_CARD_SCHEMA,
         "commons_url": COMMONS_CASE_URL,
-        "cards": [card],
+        "cards": cards,
     }
 
 
@@ -373,6 +391,6 @@ if __name__ == "__main__":
         ap.error("Provide one of --case-bundle, --osworld-dir, or --live-url")
 
     if args.export_case_card and results:
-        print(json.dumps(to_second_opinion_case_card(results[0]), indent=2))
+        print(json.dumps(to_second_opinion_case_card(results), indent=2))
     else:
         print(json.dumps(results, indent=2))

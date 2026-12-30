@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts.commons_operation_verifier import (
+    compile_to_flow_readback_config,
     inspect_file_artifact,
     read_web_portal_reopen,
     validate_contract,
@@ -338,6 +339,94 @@ class TestCommonsRunFirstHardening(unittest.TestCase):
             self.assertEqual(rec["step_count"], 1)
             self.assertEqual(rec["verdict"], "undecided")
             self.assertTrue(any("malformed" in r for r in rec["reasons"]))
+
+    def test_p0_cli_require_live_app_cannot_be_spoofed_by_json_sentinel(self) -> None:
+        with TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "forged.json"
+            ev_path.write_text(
+                json.dumps(
+                    {
+                        "verification_backend": "live_fresh_session",
+                        "_in_process_capture": True,
+                        "record_found": True,
+                        "fields": {
+                            "vendor_name": "Northwind Lab Supplies Inc.",
+                            "invoice_number": "INV-2026-8841",
+                            "invoice_date": "2026-12-15",
+                            "total_amount": 1425.50,
+                            "status": "Draft",
+                            "currency": "USD",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/commons_operation_verifier.py",
+                    "--contract",
+                    str(CONTRACT_PATH),
+                    "--evidence",
+                    str(ev_path),
+                    "--require-live-app",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["verdict"], "undecided")
+            self.assertTrue(out["needs_second_opinion"])
+
+    def test_p0_currency_conflict_locale_dates_nan_multicard_and_flow_bridge(self) -> None:
+        # NaN tolerance rejected
+        self.assertTrue(
+            validate_contract(
+                {
+                    "schema_version": "commons.operation_contract/1.0",
+                    "operation": "create_record",
+                    "float_tolerance": float("nan"),
+                    "expected_fields": {"a": 1},
+                }
+            )
+        )
+        # EUR amount fails USD invoice contract
+        eur_ev = {
+            "record_found": True,
+            "fields": {
+                "vendor_name": "Northwind Lab Supplies Inc.",
+                "invoice_number": "INV-2026-8841",
+                "invoice_date": "12/15/2026",
+                "total_amount": "EUR 1,425.50",
+                "status": "Draft",
+                "currency": "USD",
+            },
+        }
+        self.assertEqual(verify_operation(self.contract, eur_ev).verdict, "wrong")
+        # Trailing USD + US date passes USD invoice contract
+        usd_ev = {**eur_ev, "fields": {**eur_ev["fields"], "total_amount": "1,425.50 USD"}}
+        self.assertEqual(verify_operation(self.contract, usd_ev).verdict, "verified")
+        # Non-global CGNAT/Alibaba metadata IP blocked
+        pmap = self.contract["portal_maps"]["odoo"]
+        ev_meta = read_web_portal_reopen("http://100.100.100.200/latest/meta-data/", pmap)
+        self.assertTrue(ev_meta.get("observation_error"))
+        # Multi-card export keeps all cards
+        two_cards = {
+            "schema": "openadapt.case-card/v1",
+            "cards": [
+                {"title": "Run A", "app": "odoo", "grade": "pass"},
+                {"title": "Run B", "app": "erpnext", "grade": "fail"},
+            ],
+        }
+        imported = import_case_card_bundle(two_cards, contract=self.contract)
+        exported = to_second_opinion_case_card(imported)
+        self.assertEqual(len(exported["cards"]), 2)
+        # Unified Flow ui_readback compiler bridge
+        flow_cfg = compile_to_flow_readback_config(self.contract, "odoo")
+        self.assertEqual(flow_cfg["substrate"], "ui-readback")
+        self.assertTrue(flow_cfg["read_only_network"])
+        self.assertEqual(flow_cfg["expected_values"]["total_amount"], 1425.50)
 
 
 if __name__ == "__main__":

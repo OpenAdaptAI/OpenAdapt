@@ -19,6 +19,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 import re
 import socket
 import struct
@@ -41,6 +42,10 @@ if str(_REPO_ROOT) not in sys.path:
 CONTRACT_SCHEMA = "commons.operation_contract/1.0"
 VERDICT_SCHEMA = "commons.operation_verdict/1.0"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap
+MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap for local file inspection
+
+# Unforgeable in-process sentinel (impossible to spoof via JSON input)
+_IN_PROCESS_LIVE_TOKEN = object()
 
 SUPPORTED_OPERATIONS = frozenset(
     {
@@ -111,8 +116,15 @@ def validate_contract(contract: Any) -> list[str]:
 
     if "float_tolerance" in contract:
         tol = contract["float_tolerance"]
-        if isinstance(tol, bool) or not isinstance(tol, (int, float)) or tol < 0 or tol > 1.0:
-            errors.append("float_tolerance must be a number between 0 and 1.0")
+        if (
+            isinstance(tol, bool)
+            or not isinstance(tol, (int, float))
+            or math.isnan(tol)
+            or math.isinf(tol)
+            or tol < 0
+            or tol > 1.0
+        ):
+            errors.append("float_tolerance must be a finite number between 0 and 1.0")
 
     if op == "export_file":
         has_rule = any(
@@ -294,8 +306,8 @@ def _validate_target_url(url: str, *, allow_loopback: bool = False) -> tuple[boo
             if not allow_loopback:
                 return False, f"Loopback address {ip} blocked unless allow_loopback=True"
             continue
-        if ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return False, f"Non-public IP address blocked (SSRF protection): {ip}"
+        if not ip.is_global:
+            return False, f"Non-global IP address blocked (SSRF protection): {ip}"
     return True, ""
 
 
@@ -317,7 +329,7 @@ def read_web_portal_reopen(
     if not ok:
         return {
             "verification_backend": "live_fresh_session",
-            "_in_process_capture": True,
+            "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
             "reopen_url": url,
             "http_status": 0,
             "record_found": None,
@@ -341,7 +353,7 @@ def read_web_portal_reopen(
             if len(raw_bytes) > MAX_RESPONSE_BYTES:
                 return {
                     "verification_backend": "live_fresh_session",
-                    "_in_process_capture": True,
+                    "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
                     "reopen_url": url,
                     "http_status": status,
                     "record_found": None,
@@ -357,7 +369,7 @@ def read_web_portal_reopen(
         if exc.code in (404, 410):
             return {
                 "verification_backend": "live_fresh_session",
-                "_in_process_capture": True,
+                "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
                 "reopen_url": url,
                 "http_status": exc.code,
                 "record_found": False,
@@ -369,7 +381,7 @@ def read_web_portal_reopen(
         # 3xx redirect (e.g. /login), 401/403 auth wall, 429, 5xx -> observation uncertainty, NOT agent wrong!
         return {
             "verification_backend": "live_fresh_session",
-            "_in_process_capture": True,
+            "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
             "reopen_url": url,
             "http_status": exc.code,
             "record_found": None,
@@ -379,14 +391,14 @@ def read_web_portal_reopen(
             "app_version": app_ver,
             "page_sha256": None,
         }
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
         return {
             "verification_backend": "live_fresh_session",
-            "_in_process_capture": True,
+            "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
             "reopen_url": url,
             "http_status": 0,
             "record_found": None,
-            "observation_error": f"Connection error reopening record: {exc.reason}",
+            "observation_error": f"Connection/read error reopening record: {exc}",
             "fields": {},
             "visible_errors": [],
             "app_version": "unknown",
@@ -421,7 +433,7 @@ def read_web_portal_reopen(
 
     return {
         "verification_backend": "live_fresh_session",
-        "_in_process_capture": True,
+        "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
         "reopen_url": url,
         "http_status": status,
         "record_found": record_found,
@@ -453,7 +465,7 @@ def read_playwright_portal_reopen(
     if not ok:
         return {
             "verification_backend": "live_fresh_session",
-            "_in_process_capture": True,
+            "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
             "reopen_url": url,
             "record_found": None,
             "observation_error": err,
@@ -467,7 +479,7 @@ def read_playwright_portal_reopen(
     except ImportError as exc:
         return {
             "verification_backend": "live_fresh_session",
-            "_in_process_capture": True,
+            "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
             "reopen_url": url,
             "record_found": None,
             "observation_error": f"Playwright not installed: {exc}",
@@ -483,6 +495,21 @@ def read_playwright_portal_reopen(
         if storage_state:
             ctx_kwargs["storage_state"] = str(storage_state)
         context = browser.new_context(**ctx_kwargs)
+        blocked_egress: list[str] = []
+
+        def _ssrf_route_guard(route: Any) -> None:
+            req_url = route.request.url
+            if req_url.startswith(("data:", "blob:", "about:")):
+                route.continue_()
+                return
+            rok, rerr = _validate_target_url(req_url, allow_loopback=allow_loopback)
+            if not rok:
+                blocked_egress.append(f"{req_url} ({rerr})")
+                route.abort("blockedbyclient")
+                return
+            route.continue_()
+
+        context.route("**/*", _ssrf_route_guard)
         page = context.new_page()
         try:
             if auth:
@@ -491,7 +518,7 @@ def read_playwright_portal_reopen(
                 if not lok:
                     return {
                         "verification_backend": "live_fresh_session",
-                        "_in_process_capture": True,
+                        "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
                         "reopen_url": url,
                         "record_found": None,
                         "observation_error": f"Blocked login_url: {lerr}",
@@ -501,9 +528,9 @@ def read_playwright_portal_reopen(
                         "page_sha256": None,
                     }
                 page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                page.fill(auth["username_selector"], auth["username"])
-                page.fill(auth["password_selector"], auth["password"])
-                page.click(auth["submit_selector"])
+                page.fill(auth["username_selector"], auth["username"], timeout=timeout_ms)
+                page.fill(auth["password_selector"], auth["password"], timeout=timeout_ms)
+                page.click(auth["submit_selector"], timeout=timeout_ms)
                 post_url = auth.get("post_login_url")
                 post_sel = auth.get("post_login_selector")
                 if post_url:
@@ -514,19 +541,28 @@ def read_playwright_portal_reopen(
                     page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
 
             resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            if blocked_egress:
+                return {
+                    "verification_backend": "live_fresh_session",
+                    "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
+                    "reopen_url": url,
+                    "record_found": None,
+                    "observation_error": f"SSRF egress blocked: {blocked_egress[0]}",
+                    "fields": {},
+                    "visible_errors": [],
+                    "app_version": "playwright-chromium",
+                    "page_sha256": None,
+                }
             wait_sel = portal_map.get("wait_for_selector")
             if wait_sel:
-                try:
-                    page.wait_for_selector(wait_sel, timeout=timeout_ms)
-                    page.wait_for_timeout(800)
-                except Exception:
-                    pass
+                page.wait_for_selector(wait_sel, timeout=timeout_ms)
+                page.wait_for_timeout(800)
             # Playwright returns resp=None on same-document hash-fragment SPA navigations (e.g. Odoo /web#id=...)
             status = resp.status if resp is not None else 200
             if status in (404, 410):
                 return {
                     "verification_backend": "live_fresh_session",
-                    "_in_process_capture": True,
+                    "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
                     "reopen_url": url,
                     "http_status": status,
                     "record_found": False,
@@ -538,7 +574,7 @@ def read_playwright_portal_reopen(
             if status >= 400 or status == 0:
                 return {
                     "verification_backend": "live_fresh_session",
-                    "_in_process_capture": True,
+                    "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
                     "reopen_url": url,
                     "http_status": status,
                     "record_found": None,
@@ -554,23 +590,17 @@ def read_playwright_portal_reopen(
             for canonical_name, selector in (portal_map.get("field_selectors") or {}).items():
                 loc = page.locator(selector)
                 count = loc.count()
-                if count == 1:
-                    tag = loc.evaluate("el => el.tagName.toLowerCase()")
-                    val = loc.input_value() if tag in ("input", "textarea", "select") else loc.inner_text()
-                    extracted[canonical_name] = " ".join(val.split()).strip()
-                elif count > 1:
-                    # Check if exactly one matching element is visible (common in SPA views with cached routes)
-                    vis_vals = []
-                    for idx in range(count):
-                        item = loc.nth(idx)
-                        if item.is_visible():
-                            tag = item.evaluate("el => el.tagName.toLowerCase()")
-                            val = item.input_value() if tag in ("input", "textarea", "select") else item.inner_text()
-                            vis_vals.append(" ".join(val.split()).strip())
-                    if len(vis_vals) == 1:
-                        extracted[canonical_name] = vis_vals[0]
-                    elif len(vis_vals) > 1:
-                        ambiguous_fields.append(f"{canonical_name} ({len(vis_vals)} visible elements matched {selector})")
+                vis_vals: list[str] = []
+                for idx in range(count):
+                    item = loc.nth(idx)
+                    if item.is_visible():
+                        tag = item.evaluate("el => el.tagName.toLowerCase()")
+                        val = item.input_value() if tag in ("input", "textarea", "select") else item.inner_text()
+                        vis_vals.append(" ".join(val.split()).strip())
+                if len(vis_vals) == 1:
+                    extracted[canonical_name] = vis_vals[0]
+                elif len(vis_vals) > 1:
+                    ambiguous_fields.append(f"{canonical_name} ({len(vis_vals)} visible elements matched {selector})")
 
             visible_errors: list[str] = []
             for err_sel in portal_map.get("error_selectors") or [".error", ".alert-danger"]:
@@ -582,19 +612,45 @@ def read_playwright_portal_reopen(
                         if txt:
                             visible_errors.append(txt)
 
+            if blocked_egress:
+                return {
+                    "verification_backend": "live_fresh_session",
+                    "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
+                    "reopen_url": page.url,
+                    "http_status": status,
+                    "record_found": None,
+                    "observation_error": f"SSRF subresource blocked: {blocked_egress[0]}",
+                    "fields": {},
+                    "visible_errors": [],
+                    "app_version": "playwright-chromium",
+                    "page_sha256": None,
+                }
+
             html_bytes = page.content().encode("utf-8", errors="replace")
             return {
                 "verification_backend": "live_fresh_session",
-                "_in_process_capture": True,
+                "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
                 "reopen_url": page.url,
                 "http_status": status,
                 "record_found": True if extracted else None,
-                "observation_error": None if (extracted or visible_errors) else "Rendered page matched zero selectors",
+                "observation_error": None if (extracted or visible_errors) else "Rendered page matched zero visible selectors",
                 "ambiguous_fields": ambiguous_fields,
                 "fields": extracted,
                 "visible_errors": visible_errors,
                 "app_version": "playwright-chromium",
                 "page_sha256": hashlib.sha256(html_bytes).hexdigest(),
+            }
+        except Exception as exc:
+            return {
+                "verification_backend": "live_fresh_session",
+                "_in_process_capture": _IN_PROCESS_LIVE_TOKEN,
+                "reopen_url": url,
+                "record_found": None,
+                "observation_error": f"Playwright reopen failed: {type(exc).__name__}: {exc}",
+                "fields": {},
+                "visible_errors": [],
+                "app_version": "playwright-chromium",
+                "page_sha256": None,
             }
         finally:
             context.close()
@@ -637,10 +693,13 @@ def extract_pdf_text(pdf_bytes: bytes) -> str:
 
 
 def inspect_file_artifact(path: str | Path) -> dict[str, Any]:
-    """Read common exported file formats cleanly (always preserving raw text for JSON/CSV)."""
+    """Read common exported file formats cleanly (with size cap and raw text for JSON/CSV)."""
     p = Path(path)
     if not p.is_file():
         return {"exists": False, "path": str(p)}
+    size = p.stat().st_size
+    if size > MAX_ARTIFACT_BYTES:
+        return {"exists": True, "path": str(p), "size_bytes": size, "parse_error": f"File exceeds {MAX_ARTIFACT_BYTES} byte cap"}
     raw = p.read_bytes()
     info: dict[str, Any] = {
         "exists": True,
@@ -682,35 +741,101 @@ def inspect_file_artifact(path: str | Path) -> dict[str, Any]:
     return info
 
 
+_CURRENCY_TOKENS = {
+    "USD": ("USD", "US$"),
+    "EUR": ("EUR", "€"),
+    "GBP": ("GBP", "£"),
+    "CAD": ("CAD", "CA$"),
+    "AUD": ("AUD", "AU$"),
+    "JPY": ("JPY", "¥"),
+}
+
+
+def _extract_currency_code(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    for code, tokens in _CURRENCY_TOKENS.items():
+        for tok in tokens:
+            if tok.isalpha():
+                if re.search(rf"\b{re.escape(tok)}\b", s, flags=re.I):
+                    return code
+            elif tok in s:
+                return code
+    return None
+
+
 def _parse_decimal(val: Any) -> Decimal | None:
     if isinstance(val, bool):
         return None
     if isinstance(val, (int, Decimal)):
-        return Decimal(val)
+        d = Decimal(val)
+        return None if (d.is_nan() or d.is_infinite()) else d
     if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
         return Decimal(str(val))
     if isinstance(val, str):
-        s = val.strip()
-        # Strip leading currency symbols/codes like $, €, £, USD, EUR, CAD
-        s = re.sub(r"^(?:USD|EUR|GBP|CAD|AUD)\s*", "", s, flags=re.I)
-        s = re.sub(r"^[$€£¥]\s*", "", s)
-        s = s.replace(",", "").replace(" ", "")
+        s = val.replace("\u00a0", " ").strip()
+        negative = False
+        if s.startswith("(") and s.endswith(")"):
+            negative = True
+            s = s[1:-1].strip()
+        # Strip leading or trailing currency codes/symbols (CA$, US$, $, €, £, ¥, USD, EUR, ...)
+        s = re.sub(r"^(?:(?:US|CA|AU)?[$€£¥]|(?:USD|EUR|GBP|CAD|AUD|JPY))\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*(?:(?:US|CA|AU)?[$€£¥]|(?:USD|EUR|GBP|CAD|AUD|JPY))$", "", s, flags=re.I)
+        s = s.replace(" ", "")
+        # Handle European decimal format (e.g., 1.425,50 -> 1425.50) vs US format (1,425.50)
+        if re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+,\d+", s):
+            s = s.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"-?\d+,\d{1,2}", s) and "." not in s:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
         try:
-            return Decimal(s)
+            d = Decimal(s)
+            if d.is_nan() or d.is_infinite():
+                return None
+            return -d if negative and d > 0 else d
         except InvalidOperation:
             return None
     return None
 
 
-def _values_match(actual: Any, expected: Any, *, float_tol: Decimal = Decimal("0")) -> bool:
-    # Only use numeric comparison when expected is explicitly numeric!
-    # String IDs like "008841" stay exact strings and never drop leading zeros.
+def _normalize_iso_date(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+    if m:
+        mm, dd, yyyy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mm <= 12 and 1 <= dd <= 31:
+            return f"{yyyy:04d}-{mm:02d}-{dd:02d}"
+    return None
+
+
+def _values_match(
+    actual: Any,
+    expected: Any,
+    *,
+    float_tol: Decimal = Decimal("0"),
+    expected_currency: str | None = None,
+) -> bool:
     if isinstance(expected, (int, float, Decimal)) and not isinstance(expected, bool):
+        actual_ccy = _extract_currency_code(actual)
+        if expected_currency and actual_ccy and actual_ccy != expected_currency.upper():
+            return False
         dec_a = _parse_decimal(actual)
         dec_e = _parse_decimal(expected)
         if dec_a is None or dec_e is None:
             return False
         return abs(dec_a - dec_e) <= float_tol
+    if isinstance(expected, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", expected.strip()):
+        norm_a = _normalize_iso_date(actual)
+        if norm_a is not None:
+            return norm_a == expected.strip()
     return " ".join(str(actual).split()).strip().lower() == " ".join(str(expected).split()).strip().lower()
 
 
@@ -768,7 +893,10 @@ def verify_operation(
         )
 
     backend = str(reopen_evidence.get("verification_backend", "contributor_reported"))
-    in_process_live = bool(reopen_evidence.get("_in_process_capture")) and backend == "live_fresh_session"
+    in_process_live = (
+        reopen_evidence.get("_in_process_capture") is _IN_PROCESS_LIVE_TOKEN
+        and backend == "live_fresh_session"
+    )
     app_version = str(reopen_evidence.get("app_version", "unknown"))
 
     if require_live_app and not in_process_live:
@@ -854,27 +982,28 @@ def verify_operation(
     expected_fields = contract.get("expected_fields") or {}
     untouched_fields = contract.get("untouched_fields") or {}
     float_tol = Decimal(str(contract.get("float_tolerance", 0)))
+    expected_ccy = str(untouched_fields.get("currency") or expected_fields.get("currency") or "").strip().upper() or None
 
     missing_keys: list[str] = []
     mismatches: list[str] = []
     checked: dict[str, Any] = {}
 
     for key, exp in expected_fields.items():
-        if key not in fields or fields[key] in (None, ""):
+        if key not in fields or fields[key] is None or (fields[key] == "" and exp != ""):
             missing_keys.append(key)
             continue
         actual = fields[key]
         checked[key] = {"expected": exp, "actual": actual}
-        if not _values_match(actual, exp, float_tol=float_tol):
+        if not _values_match(actual, exp, float_tol=float_tol, expected_currency=expected_ccy):
             mismatches.append(f"Field '{key}' expected {exp!r}, reopened value was {actual!r}")
 
     for key, exp in untouched_fields.items():
-        if key not in fields or fields[key] in (None, ""):
+        if key not in fields or fields[key] is None or (fields[key] == "" and exp != ""):
             missing_keys.append(f"untouched:{key}")
             continue
         actual = fields[key]
         checked[f"untouched:{key}"] = {"expected": exp, "actual": actual}
-        if not _values_match(actual, exp, float_tol=float_tol):
+        if not _values_match(actual, exp, float_tol=float_tol, expected_currency=expected_ccy):
             mismatches.append(f"Untouched field '{key}' changed from {exp!r} to {actual!r}")
 
     if mismatches:
@@ -987,11 +1116,12 @@ def _verify_export_file(
 
     if "expected_json_fields" in contract:
         parsed_json = file_info.get("json")
+        float_tol = Decimal(str(contract.get("float_tolerance", 0)))
         if not isinstance(parsed_json, dict):
             reasons.append("Expected JSON object in exported file")
         else:
             for k, exp in contract["expected_json_fields"].items():
-                if k not in parsed_json or not _values_match(parsed_json[k], exp):
+                if k not in parsed_json or not _values_match(parsed_json[k], exp, float_tol=float_tol):
                     reasons.append(f"JSON field {k!r} expected {exp!r}, got {parsed_json.get(k)!r}")
 
     if "min_csv_rows" in contract:
@@ -1028,6 +1158,35 @@ def _verify_export_file(
     )
 
 
+def compile_to_flow_readback_config(contract: dict[str, Any], portal_name: str) -> dict[str, Any]:
+    """Compile a Commons operation contract into an openadapt_flow ui_readback config spec.
+
+    Bridges Commons declarative contracts onto the unified Flow/Verify separate-session
+    UI read-back engine (openadapt_flow.runtime.effects.ui_readback).
+    """
+    errs = validate_contract(contract)
+    if errs:
+        raise ValueError(f"Invalid operation contract: {'; '.join(errs)}")
+    pmap = (contract.get("portal_maps") or {}).get(portal_name)
+    if not isinstance(pmap, dict):
+        raise KeyError(f"Portal {portal_name!r} not found in contract.portal_maps")
+    expected = dict(contract.get("expected_fields") or {})
+    untouched = dict(contract.get("untouched_fields") or {})
+    return {
+        "substrate": "ui-readback",
+        "contract_id": contract.get("contract_id", ""),
+        "contract_sha256": contract_sha256(contract),
+        "operation": contract["operation"],
+        "portal_name": portal_name,
+        "url_template": pmap.get("record_url_template", ""),
+        "wait_for_selector": pmap.get("wait_for_selector", ""),
+        "read_only_network": True,
+        "fields": dict(pmap.get("field_selectors") or {}),
+        "error_selectors": list(pmap.get("error_selectors") or []),
+        "expected_values": {**expected, **untouched},
+    }
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1039,5 +1198,7 @@ if __name__ == "__main__":
 
     contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8"))
     evidence_data = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
+    if isinstance(evidence_data, dict):
+        evidence_data.pop("_in_process_capture", None)
     res = verify_operation(contract_data, evidence_data, require_live_app=args.require_live_app)
     print(json.dumps(res.to_dict(), indent=2))
