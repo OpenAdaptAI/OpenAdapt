@@ -289,7 +289,7 @@ def test_presentation_is_hash_bound_and_renders_without_staged_video_frames(
                 manifests=source_manifests,
                 graph=graph,
             )
-    assert list(tmp_path.rglob("*.png")) == [
+    assert sorted(tmp_path.rglob("*.png")) == [
         tmp_path / "01-demonstration" / "frames" / "0000.png",
         tmp_path / "02-verified-replay" / "frames" / "0000.png",
         tmp_path / "03-safe-halt" / "frames" / "0000.png",

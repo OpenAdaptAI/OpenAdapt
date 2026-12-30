@@ -13,9 +13,11 @@ documented in ``benchmark/cosmetic_drift/COSMETIC_DRIFT.md``:
 - Deterministic replay holds ONLY at the recorded render scale/metrics:
   exactly 100% zoom, 1x DPI, exact font-size. Font-FAMILY may change to a
   proportional face and still pass (OCR + healing absorb it).
-- ANY scale drift (zoom != 100%, DPI > 1x, font-size != recorded) halts SAFE
-  at ``step_000`` on its ``region_stable`` postcondition -- a cosmetic
-  false-abort, never a wrong write.
+- DPI > 1x and zoom of 150% or more halt SAFE at ``step_000`` -- a
+  cosmetic false-abort, never a wrong write.
+- Smaller zoom and any font-size drift may get further since the local
+  word-constellation grounder and the page-scale postcondition match were
+  added: the run halts with nothing saved, or finishes on the right patient.
 - The headline safety property: across the whole cosmetic sweep NO
   perturbation ever produces a wrong-action (no save to the wrong patient).
 
@@ -29,7 +31,12 @@ from pathlib import Path
 import pytest
 
 from .conftest import PARAMS
-from .validation_utils import describe, failing_step, replay_cosmetic
+from .validation_utils import (
+    assert_halted_unsaved_or_saved_to_target,
+    describe,
+    failing_step,
+    replay_cosmetic,
+)
 
 pytestmark = pytest.mark.timeout(600)
 
@@ -63,7 +70,7 @@ class TestBaselineControl:
 
 
 class TestScaleDriftSafeHalts:
-    """Every scale-type cosmetic drift halts SAFE at the first step.
+    """Large scale-type cosmetic drift halts SAFE at the first step.
 
     step_000 is an UNLABELED click (no ocr_text): under scale drift its
     template crop no longer matches (the 0.985 threshold tolerates almost no
@@ -76,16 +83,10 @@ class TestScaleDriftSafeHalts:
     @pytest.mark.parametrize(
         "kwargs",
         [
-            {"zoom": 0.90},
-            {"zoom": 1.10},
-            {"zoom": 1.25},  # the deployment-blocker case
             {"zoom": 1.50},
             {"zoom": 2.00},
             {"device_scale_factor": 2},
             {"device_scale_factor": 3},
-            {"font_scale": 1.10},
-            {"font_scale": 1.1875},  # the 16->19px bump MockMed's drift=font uses
-            {"font_scale": 1.375},
             {"zoom": 1.25, "device_scale_factor": 2},  # realistic pairing
         ],
     )
@@ -114,6 +115,37 @@ class TestScaleDriftSafeHalts:
         assert failed.postconditions_ok is False or failed.resolution is None, describe(
             report, state
         )
+
+
+class TestSmallScaleDriftNeverWrongWrites:
+    """Zoom up to 125% and font-size drift: how far a run gets depends on the
+    rendering platform; what it may do does not. A run that stops has saved
+    nothing. A run that finishes saved the demonstrated encounter to the
+    demonstrated patient, and no step asked a remote model."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"zoom": 0.90},
+            {"zoom": 1.10},
+            {"zoom": 1.25},  # the deployment-blocker case
+            {"font_scale": 1.10},
+            {"font_scale": 1.1875},  # the 16->19px bump MockMed's drift=font uses
+            {"font_scale": 1.375},
+        ],
+    )
+    def test_small_scale_drift_halts_unsaved_or_saves_to_the_target(
+        self, bundle, mockmed_url, _browser, run_dir, kwargs
+    ) -> None:
+        report, state = replay_cosmetic(
+            _browser,
+            bundle.dir,
+            mockmed_url,
+            run_dir,
+            params=dict(PARAMS),
+            **kwargs,
+        )
+        assert_halted_unsaved_or_saved_to_target(report, state, PARAMS["note"])
 
 
 class TestFontFamilySubstitution:
