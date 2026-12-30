@@ -21,6 +21,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,32 +117,40 @@ def _publish_lock(paths: dict[Path, str]) -> Iterator[None]:
         return
     windll = getattr(ctypes, "windll", None)
     if windll is not None:  # pragma: no cover - Windows path
-        dirs = sorted({os.path.normcase(str(p.parent.resolve())) for p in paths})
+        keys: set[str] = set()
+        for p in paths:
+            directory = p.parent.resolve()
+            st = os.stat(directory)
+            if int(st.st_ino) != 0:
+                keys.add(f"ino:{int(st.st_dev)}:{int(st.st_ino)}")
+            else:
+                keys.add(f"path:{os.path.normcase(str(directory))}")
         kernel32 = windll.kernel32
-        handles: list[int] = []
+        acquired: list[int] = []
         try:
-            for d in dirs:
-                digest = hashlib.sha256(d.encode("utf-8")).hexdigest()[:32]
+            for key in sorted(keys):
+                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
                 handle = int(
                     kernel32.CreateMutexW(
-                        None, False, f"Local\\OpenAdaptExpectedReconcile_{digest}"
+                        None, False, f"Global\\OpenAdaptExpectedReconcile_{digest}"
                     )
                 )
                 if not handle:
-                    raise OSError(f"CreateMutexW failed for {d}")
-                handles.append(handle)
+                    raise OSError(f"CreateMutexW failed for {key}")
                 wait_rc = int(kernel32.WaitForSingleObject(handle, 0xFFFFFFFF))
                 if wait_rc not in (0x00000000, 0x00000080):  # OBJECT_0 or ABANDONED
+                    kernel32.CloseHandle(handle)
                     raise OSError(f"WaitForSingleObject failed: {wait_rc}")
+                acquired.append(handle)
             yield
         finally:
-            for handle in reversed(handles):
+            for handle in reversed(acquired):
                 try:
                     kernel32.ReleaseMutex(handle)
                 finally:
                     kernel32.CloseHandle(handle)
         return
-    yield
+    raise OSError("no supported OS lock available for multi-file report publication")
 
 
 def _publish(texts: dict[Path, str]) -> None:
@@ -201,19 +210,50 @@ def _publish(texts: dict[Path, str]) -> None:
                 raise cleanup_err
 
 
+def _same_physical_target(a: Path, b: Path, *, both_outputs: bool = False) -> bool:
+    """True when ``a`` and ``b`` point to the same physical file or output slot."""
+
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        if os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    try:
+        same_parent = os.path.samefile(a.parent, b.parent)
+    except OSError:
+        same_parent = False
+    if same_parent:
+        if a.name == b.name:
+            return True
+        if both_outputs and (
+            unicodedata.normalize("NFC", a.name).casefold()
+            == unicodedata.normalize("NFC", b.name).casefold()
+        ):
+            return True
+    return False
+
+
 def _outputs(args: argparse.Namespace) -> dict[str, Path]:
     """The report paths, refused when one would replace an input or the other."""
 
     named = {"json": args.out_json, "html": args.out_html}
     out = {kind: Path(p) for kind, p in named.items() if p}
-    given = [args.spec, args.arrivals, args.destination, args.worker_log]
-    taken = {Path(p).resolve() for p in given if p}
+    inputs = [
+        Path(p)
+        for p in (args.spec, args.arrivals, args.destination, args.worker_log)
+        if p
+    ]
+    accepted: list[Path] = []
     for path in out.values():
-        if path.resolve() in taken:
-            raise ValueError(f"{path} is already an input or the other report")
         if path.is_dir() or not path.parent.is_dir():
             raise ValueError(f"{path} can't be written: no such folder, or it is one")
-        taken.add(path.resolve())
+        if any(_same_physical_target(path, inp) for inp in inputs) or any(
+            _same_physical_target(path, prev, both_outputs=True) for prev in accepted
+        ):
+            raise ValueError(f"{path} is already an input or the other report")
+        accepted.append(path)
     return out
 
 

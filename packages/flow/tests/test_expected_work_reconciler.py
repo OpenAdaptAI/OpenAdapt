@@ -1968,16 +1968,233 @@ def test_publish_cleanup_attempts_all_remaining_deletions_before_raising(
 
 
 def test_publish_lock_does_not_self_deadlock_on_directory_alias(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two aliases to the same directory (symlink or case alias) lock the inode once."""
+    """Two aliases to the same directory (case alias or symlink) lock the inode once."""
     real_dir = tmp_path / "reports"
     real_dir.mkdir()
+    upper_dir = tmp_path / "REPORTS"
     alias_dir = tmp_path / "REPORTS_LINK"
     alias_dir.symlink_to(real_dir)
+
+    # Real case-insensitive directory alias when the filesystem is case-insensitive
+    # (macOS/Windows): both paths have distinct Path.resolve() strings yet the same inode.
+    if upper_dir.exists() and os.path.samefile(real_dir, upper_dir):
+        assert str(real_dir.resolve()) != str(upper_dir.resolve())
+        out_json = real_dir / "r.json"
+        out_html = upper_dir / "r.html"
+        cli_expected_reconcile._publish({out_json: "j", out_html: "h"})
+        assert out_json.read_text(encoding="utf-8") == "j"
+        assert (real_dir / "r.html").read_text(encoding="utf-8") == "h"
+        assert sorted(p.name for p in real_dir.iterdir()) == ["r.html", "r.json"]
+        out_json.unlink()
+        (real_dir / "r.html").unlink()
+
+    # Deterministic check on all OSes (including case-sensitive Linux): two distinct
+    # resolved paths sharing the same (st_dev, st_ino) must trigger exactly one flock.
+    if cli_expected_reconcile.fcntl is not None:
+        other_dir = tmp_path / "reports_other"
+        other_dir.mkdir()
+        real_stat = os.stat
+        shared_st = real_stat(real_dir)
+        locked_fds: list[int] = []
+        real_flock = cli_expected_reconcile.fcntl.flock
+
+        def _fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if Path(path) in (real_dir.resolve(), other_dir.resolve()):
+                return shared_st
+            return real_stat(path, *args, **kwargs)
+
+        def _spy_flock(fd: int, op: int) -> None:
+            if op == cli_expected_reconcile.fcntl.LOCK_EX:
+                locked_fds.append(fd)
+            real_flock(fd, op)
+
+        monkeypatch.setattr(cli_expected_reconcile.os, "stat", _fake_stat)
+        monkeypatch.setattr(cli_expected_reconcile.fcntl, "flock", _spy_flock)
+        with cli_expected_reconcile._publish_lock(
+            {real_dir / "a.json": "j", other_dir / "b.html": "h"}
+        ):
+            assert len(locked_fds) == 1
+
     out_json = real_dir / "r.json"
     out_html = alias_dir / "r.html"
     cli_expected_reconcile._publish({out_json: "j", out_html: "h"})
     assert out_json.read_text(encoding="utf-8") == "j"
     assert (real_dir / "r.html").read_text(encoding="utf-8") == "h"
     assert sorted(p.name for p in real_dir.iterdir()) == ["r.html", "r.json"]
+
+
+def test_cli_refuses_physical_alias_overwriting_input_or_other_output(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """Physical aliases (case-insensitive dirs, hardlinks, symlinks) never clobber inputs or each other."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    arr = reports / "arrivals.jsonl"
+    dst = reports / "destination.jsonl"
+    arr.write_text(json.dumps(arrival(1)) + "\n", encoding="utf-8")
+    dst.write_text(json.dumps(record(1)) + "\n", encoding="utf-8")
+    original_dst = dst.read_text(encoding="utf-8")
+
+    # Hardlink to input must be refused on all OSes.
+    hardlink = reports / "dst_hardlink.jsonl"
+    os.link(dst, hardlink)
+    argv = [
+        "expected-reconcile",
+        "--spec",
+        str(FIXTURES / "referral_intake.yaml"),
+        "--arrivals",
+        str(arr),
+        "--destination",
+        str(dst),
+        "--now",
+        NOW.isoformat(),
+        "--out-json",
+        str(hardlink),
+    ]
+    args = build_parser().parse_args(argv)
+    assert int(args.func(args)) == 3
+    assert dst.read_text(encoding="utf-8") == original_dst
+
+    # Case-differing output filenames in the same physical dir must be refused on all OSes.
+    argv_case_out = [
+        "expected-reconcile",
+        "--spec",
+        str(FIXTURES / "referral_intake.yaml"),
+        "--arrivals",
+        str(arr),
+        "--destination",
+        str(dst),
+        "--now",
+        NOW.isoformat(),
+        "--out-json",
+        str(reports / "report.out"),
+        "--out-html",
+        str(reports / "REPORT.OUT"),
+    ]
+    args_case_out = build_parser().parse_args(argv_case_out)
+    assert int(args_case_out.func(args_case_out)) == 3
+    assert not (reports / "report.out").exists()
+    assert not (reports / "REPORT.OUT").exists()
+
+    # Case-insensitive directory alias (macOS/Windows): REPORTS/destination.jsonl vs reports/destination.jsonl.
+    upper_reports = tmp_path / "REPORTS"
+    if upper_reports.exists() and os.path.samefile(reports, upper_reports):
+        argv_upper_in = [
+            "expected-reconcile",
+            "--spec",
+            str(FIXTURES / "referral_intake.yaml"),
+            "--arrivals",
+            str(arr),
+            "--destination",
+            str(dst),
+            "--now",
+            NOW.isoformat(),
+            "--out-json",
+            str(upper_reports / "destination.jsonl"),
+        ]
+        args_upper_in = build_parser().parse_args(argv_upper_in)
+        assert int(args_upper_in.func(args_upper_in)) == 3
+        assert dst.read_text(encoding="utf-8") == original_dst
+
+        argv_upper_out = [
+            "expected-reconcile",
+            "--spec",
+            str(FIXTURES / "referral_intake.yaml"),
+            "--arrivals",
+            str(arr),
+            "--destination",
+            str(dst),
+            "--now",
+            NOW.isoformat(),
+            "--out-json",
+            str(upper_reports / "both.out"),
+            "--out-html",
+            str(reports / "both.out"),
+        ]
+        args_upper_out = build_parser().parse_args(argv_upper_out)
+        assert int(args_upper_out.func(args_upper_out)) == 3
+        assert not (reports / "both.out").exists()
+    _ = capsys.readouterr()
+
+
+def test_publish_lock_windows_uses_global_mutex_and_stops_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows lock uses machine-wide Global\\ mutexes and stops if acquisition fails."""
+    created: list[str] = []
+    waited: list[int] = []
+    released: list[int] = []
+    closed: list[int] = []
+    next_handle = 100
+
+    class _FakeKernel32:
+        fail_create = False
+        wait_return = 0
+
+        def CreateMutexW(self, _sa: Any, _own: bool, name: str) -> int:
+            nonlocal next_handle
+            created.append(name)
+            if self.fail_create:
+                return 0
+            next_handle += 1
+            return next_handle
+
+        def WaitForSingleObject(self, handle: int, _timeout: int) -> int:
+            waited.append(handle)
+            return self.wait_return
+
+        def ReleaseMutex(self, handle: int) -> int:
+            released.append(handle)
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            closed.append(handle)
+            return 1
+
+    fake_k32 = _FakeKernel32()
+    fake_windll = type("_FakeWinDLL", (), {"kernel32": fake_k32})()
+    monkeypatch.setattr(cli_expected_reconcile, "fcntl", None)
+    monkeypatch.setattr(
+        cli_expected_reconcile.ctypes, "windll", fake_windll, raising=False
+    )
+
+    real_dir = tmp_path / "win_reports"
+    real_dir.mkdir()
+    with cli_expected_reconcile._publish_lock(
+        {real_dir / "a.json": "j", real_dir / "b.html": "h"}
+    ):
+        pass
+    assert len(created) == 1
+    assert created[0].startswith("Global\\OpenAdaptExpectedReconcile_")
+    assert released == waited == closed and len(closed) == 1
+
+    # Acquisition failure on CreateMutexW stops instead of publishing unlocked.
+    fake_k32.fail_create = True
+    with pytest.raises(OSError, match="CreateMutexW failed"):
+        with cli_expected_reconcile._publish_lock(
+            {real_dir / "a.json": "j", real_dir / "b.html": "h"}
+        ):
+            raise AssertionError("must not enter lock body")
+
+    # Wait failure closes the handle without releasing an unowned mutex.
+    fake_k32.fail_create = False
+    fake_k32.wait_return = 0xFFFFFFFF
+    released.clear()
+    closed.clear()
+    with pytest.raises(OSError, match="WaitForSingleObject failed"):
+        with cli_expected_reconcile._publish_lock(
+            {real_dir / "a.json": "j", real_dir / "b.html": "h"}
+        ):
+            raise AssertionError("must not enter lock body")
+    assert released == []
+    assert len(closed) == 1
+
+    # Neither fcntl nor windll available: stops instead of yielding unlocked.
+    monkeypatch.setattr(cli_expected_reconcile.ctypes, "windll", None, raising=False)
+    with pytest.raises(OSError, match="no supported OS lock"):
+        with cli_expected_reconcile._publish_lock(
+            {real_dir / "a.json": "j", real_dir / "b.html": "h"}
+        ):
+            raise AssertionError("must not enter lock body")
