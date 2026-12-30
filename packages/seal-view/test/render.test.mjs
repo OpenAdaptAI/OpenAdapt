@@ -5,12 +5,15 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createElement as h } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { InspectorSealCard } from '../src/components/InspectorSeal.jsx'
 import SealArt, { MiniIris } from '../src/components/SealArt.jsx'
+import { ReceiptJob } from '../src/components/SealPageParts.jsx'
 import { programFromContext } from '../src/components/SealMap.jsx'
 import SealPage from '../src/components/SealPage.jsx'
+import { verifyReceipt } from '../src/lib/receiptRecord.mjs'
 import { sealPageProps } from '../src/lib/sealProps.mjs'
+import { verifiedJobSummary } from '../src/lib/sealSummary.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtures = path.join(here, '..', '..', '..', 'tests', 'fixtures', 'seal_view')
@@ -66,22 +69,6 @@ describe('InspectorSealCard', () => {
 })
 
 describe('SealPage', () => {
-    it('shows the job and worker only when the receipt names them', async () => {
-        const vectors = path.join(here, '..', '..', 'types', 'tests', 'vectors', 'record-run-v1')
-        const htmlFor = async (name) => {
-            const { document } = JSON.parse(fs.readFileSync(path.join(vectors, name), 'utf8'))
-            const { page } = await sealPageProps({ files: { report: files.report, receiptText: JSON.stringify(document) }, keys, program: { spec } })
-            return renderToStaticMarkup(h(SealPage, { seal: page, host: { live: false } }))
-        }
-        const bound = await htmlFor('valid-job-binding.json')
-        expect(bound).toContain('data-testid="receipt-job"')
-        expect(bound).toContain('A compiled program')
-        expect(bound).toContain('intake-item-0001')
-        expect(bound).not.toMatch(/job_binding|obligation_id|worker_kind|compiled_replay/)
-        const plain = await htmlFor('valid.json')
-        expect(plain).not.toContain('receipt-job')
-        expect(plain).not.toContain('Job and worker')
-    })
     it("keeps its test hooks beside the state attributes, and calls nothing while it renders", async () => {
         const { page } = await props()
         const events = []
@@ -98,6 +85,77 @@ describe('SealPage', () => {
         const { page } = await props()
         expect(renderToStaticMarkup(h(SealPage, { seal: page, host: { live: false } }))).toContain('data-testid="receipt-signer"')
         expect(renderToStaticMarkup(h(SealPage, { seal: page }))).toContain('data-signer="pending"')
+    })
+})
+
+describe('the job and worker, by the state of the check', () => {
+    const vectors = path.join(here, '..', '..', 'types', 'tests', 'vectors', 'record-run-v1')
+    const vector = (name) => JSON.parse(fs.readFileSync(path.join(vectors, name), 'utf8')).document
+    const registry = JSON.parse(fs.readFileSync(path.join(vectors, 'registry.json'), 'utf8'))
+    // The page's result for a receipt, as SealPage's withRecord returns it.
+    const resultFor = async (name) => {
+        const record = await verifyReceipt(vector(name), registry)
+        return { ok: record.ok, reason: record.reason, record }
+    }
+    const draw = (result) => renderToStaticMarkup(h(ReceiptJob, { result }))
+    const hidden = (result) => {
+        expect(verifiedJobSummary(result)).toBeNull()
+        expect(draw(result)).toBe('')
+    }
+    afterEach(() => vi.unstubAllGlobals())
+
+    it('verified: shown, in plain words, from the verified statement', async () => {
+        const html = draw(await resultFor('valid-job-binding.json'))
+        expect(html).toContain('data-testid="receipt-job"')
+        expect(html).toContain('A compiled program')
+        expect(html).toContain('intake-item-0001')
+        expect(html).not.toMatch(/job_binding|obligation_id|worker_kind|compiled_replay/)
+    })
+    it('verified, naming no job: nothing', async () => {
+        hidden(await resultFor('valid.json'))
+    })
+    it('pending: neither the page nor its props hold the claim', async () => {
+        hidden(null)
+        const receiptText = JSON.stringify(vector('valid-job-binding.json'))
+        const { page } = await sealPageProps({ files: { report: files.report, receiptText }, keys, program: { spec } })
+        expect(JSON.stringify(page)).not.toContain('intake-item-0001')
+        const html = renderToStaticMarkup(h(SealPage, { seal: page, host: { live: false } }))
+        expect(html).toContain('data-verdict="pending"')
+        expect(html).not.toMatch(/receipt-job|Job and worker|intake-item-0001/)
+    })
+    it('unavailable: files not loaded, or a browser with no Ed25519', async () => {
+        hidden({ ok: false, reason: 'not_loaded', steps: [] })
+        hidden({ ok: false, reason: 'unsupported', steps: [] })
+        const { subtle } = globalThis.crypto
+        vi.stubGlobal('crypto', {
+            subtle: {
+                digest: (...a) => subtle.digest(...a),
+                importKey: async () => {
+                    throw new Error('Unrecognized name.')
+                },
+            },
+        })
+        const result = await resultFor('valid-job-binding.json')
+        expect(result.reason).toBe('verifier_unavailable')
+        hidden(result)
+    })
+    it('failed: an edited or malformed receipt', async () => {
+        const edited = await resultFor('tampered-job-binding.json')
+        expect(edited.reason).toBe('bad_signature')
+        hidden(edited)
+        const malformed = await resultFor('invalid-job-binding.json')
+        expect(malformed.reason).toBe('malformed')
+        hidden(malformed)
+    })
+    it('failed: the receipt verifies, but the report or the log entry does not', async () => {
+        const { record } = await resultFor('valid-job-binding.json')
+        expect(record.ok).toBe(true)
+        hidden({ ok: false, reason: 'subject_mismatch', record })
+        hidden({ ok: false, reason: 'inconsistent', record: { ...record, ok: false, reason: 'inconsistent' } })
+        hidden({ ok: true, reason: null, record: { ...record, ok: false } })
+    })
+    it('verified by the older seal alone: no receipt, so no job', () => {
+        hidden({ ok: true, sealOk: true, reason: null, steps: [] })
     })
 })
 

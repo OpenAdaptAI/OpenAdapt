@@ -706,8 +706,16 @@ def statement_payload(statement: Mapping[str, Any]) -> bytes:
 def sign_statement(
     statement: Mapping[str, Any], signers: Sequence[tuple[str, Signer]]
 ) -> dict[str, Any]:
-    """A DSSE envelope over ``statement``, signed by each ``(key_id, sign)``."""
+    """A DSSE envelope over ``statement``, signed by each ``(key_id, sign)``.
+
+    A payload over :data:`MAX_PAYLOAD_BYTES` is refused before any signer is
+    called: every verifier would refuse the receipt."""
     payload = statement_payload(statement)
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"the statement is {len(payload)} bytes; a receipt holds at most "
+            f"{MAX_PAYLOAD_BYTES}"
+        )
     envelope = {
         "payloadType": PAYLOAD_TYPE,
         "payload": base64.b64encode(payload).decode("ascii"),
@@ -1223,6 +1231,7 @@ FOLLOW_UP_COPIED: Final = (
     "model_calls",
     "disclosure",
     "approval",
+    "evidence_scope",
     "job_binding",
 )
 #: Why a chain of follow-ups is refused (beyond a refusal of one record).
@@ -1287,9 +1296,9 @@ def verify_chain(
     Each follow-up must verify on its own, be signed only by keys that
     signed the original, name the original's payload digest in ``follows``,
     count 1, 2, 3 in ``sequence``, and copy every other predicate field and
-    the subjects unchanged. Any failure refuses
-    the whole chain. A valid chain shows the original's confirmation lines
-    and then each update's, labelled ``Update N``.
+    the subjects unchanged (an older one may leave out ``evidence_scope``, never
+    change it). Any failure refuses the whole chain. A valid chain shows the
+    original's confirmation lines and then each update's, labelled ``Update N``.
     """
     first = verify_receipt(original, registry, openings=openings)
     if not first.ok or first.statement is None:
@@ -1340,8 +1349,12 @@ def verify_chain(
             return ChainVerification(
                 False, "out_of_sequence", f"update {index + 1}", first, tuple(checked)
             )
+        # A follow-up signed before the evidence scope was copied leaves it
+        # out: it claims nothing about it, and the original still states it.
         same = result.statement["subject"] == base["subject"] and all(
-            predicate.get(k) == base["predicate"].get(k) for k in FOLLOW_UP_COPIED
+            predicate.get(k) == base["predicate"].get(k)
+            for k in FOLLOW_UP_COPIED
+            if k != EVIDENCE_SCOPE_FIELD or k in predicate
         )
         if not same:
             return ChainVerification(

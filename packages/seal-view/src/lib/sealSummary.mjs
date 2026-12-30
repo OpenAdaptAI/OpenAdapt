@@ -116,7 +116,14 @@ export function jobSummary(binding) {
     ]
 }
 
-/** { tone, label, line, headline, reason, note, job } for one run. */
+/** jobSummary's rows for a check's result, read only from the statement whose
+ * signature verified. Null while a check runs and after one that failed or
+ * couldn't run: `ok` covers the whole check (the report and any log entry
+ * too), and `record.ok` the receipt's own signature. */
+export const verifiedJobSummary = (result) =>
+    result?.ok === true && result.record?.ok === true ? jobSummary(result.record.statement?.predicate?.job_binding) : null
+
+/** { tone, label, line, headline, reason, note } for one run. */
 export function sealSummary(report, seal, rings) {
     const card = cardFor(seal?.outcome, report?.transaction_outcome, {
         readBack: Boolean(rings?.counts?.readbacksPassed),
@@ -128,6 +135,5 @@ export function sealSummary(report, seal, rings) {
         headline: reason ? `${card.label}: ${reason}` : card.label,
         reason,
         note: reason ? STOP_NOTES[reason] || null : null,
-        job: jobSummary(seal?.job_binding),
     }
 }

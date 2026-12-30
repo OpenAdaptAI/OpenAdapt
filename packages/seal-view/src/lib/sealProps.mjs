@@ -36,8 +36,6 @@ function parseReceiptRecord(receiptText) {
             evidence_scope: pred.evidence_scope
                 ? { basis: pred.evidence_scope.basis ?? null, word: pred.evidence_scope.word ?? null }
                 : null,
-            // The job, work item, attempt and worker, when the receipt names them.
-            job_binding: pred.job_binding ?? null,
             schema: 'record/run/v1',
         },
     }
@@ -88,7 +86,6 @@ export async function sealPageProps({ files, keys, program, about = {}, authoriz
             startedAt: report.started_at ?? null,
             stopReason: summary.reason,
             stopNote: summary.note,
-            jobSummary: summary.job,
             rings,
             irisSeed: seed,
             media: rings.steps.map(() => ({ crop: null, frame: null })),

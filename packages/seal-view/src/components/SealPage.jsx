@@ -73,7 +73,7 @@ import SealArt from './SealArt.jsx'
 import HashLine from './HashLine.jsx'
 import OpenAdaptMark from './OpenAdaptMark.jsx'
 import SealMap from './SealMap.jsx'
-import { Player, RecordTable, StepList, StepPanel } from './SealPageParts.jsx'
+import { Player, ReceiptJob, RecordTable, StepList, StepPanel } from './SealPageParts.jsx'
 import s from './SealPage.module.css'
 
 const BUILD_MS = 3400
@@ -1134,22 +1134,7 @@ export default function SealPage({ seal: page, host = {} }) {
                                     : `The program ran for ${secs(rings.runMs)} and made ${c.modelCalls} AI model calls.`}
                             </p>
 
-                            {page.jobSummary && verdict !== 'fails' ? (
-                                <section aria-labelledby="seal-job" data-testid="receipt-job">
-                                    <h2 id="seal-job" className={s.sub}>
-                                        Job and worker
-                                    </h2>
-                                    <dl className={s.job}>
-                                        {page.jobSummary.map((row) => (
-                                            <div key={row.label}>
-                                                <dt>{row.label}</dt>
-                                                <dd title={row.title}>{row.value}</dd>
-                                            </div>
-                                        ))}
-                                    </dl>
-                                    <p className={s.line}>The machine that signed the receipt named the job and the worker. Receipts for the same job share its fingerprint, whoever does the work.</p>
-                                </section>
-                            ) : null}
+                            <ReceiptJob result={verdict === 'valid' ? result : null} />
 
                             <h2 className={s.sub}>The signature check</h2>
                             <div className={s.proof}>

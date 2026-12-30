@@ -11,7 +11,8 @@
 **The digest.** SHA-256 over the specification's canonical JSON: every field
 present (``deadline_hours`` is ``null`` when unset), keys sorted, no extra
 whitespace, UTF-8, and RFC 8785 number form (``24.0`` is ``24``), so Python and
-JavaScript compute the same bytes. List order counts.
+JavaScript compute the same bytes. List order counts, so a list is given as a
+list or tuple: a set, whose order varies between processes, is refused.
 
 **Privacy.** A job digest is not salted: anyone who can guess the
 specification can confirm the guess. :func:`compute_salted_job_digest` gives a
@@ -25,9 +26,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Annotated, Final, Literal, Optional
+from typing import Annotated, Any, Final, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 from openadapt_types.report_digest import jcs
 
@@ -58,7 +59,11 @@ WorkerKind = Literal[
 
 
 class _Closed(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    # Instances are checked again wherever one is validated:
+    # ``model_copy(update=...)`` and ``model_construct`` don't check anything.
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, revalidate_instances="always"
+    )
 
 
 class JobSpecification(_Closed):
@@ -75,6 +80,17 @@ class JobSpecification(_Closed):
     deadline_hours: Optional[float] = Field(
         default=None, gt=0, allow_inf_nan=False, strict=True
     )
+
+    @field_validator(
+        "required_outcomes", "prohibited_changes", "stop_rules", mode="before"
+    )
+    @classmethod
+    def _ordered(cls, value: Any) -> Any:
+        # Before the tuple conversion, which accepts a set in whatever order
+        # this process's hash seed gives it.
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("give a list or tuple: order counts in the job digest")
+        return value
 
 
 class JobBinding(_Closed):
@@ -95,8 +111,12 @@ class JobBinding(_Closed):
 
 
 def compute_job_digest(spec: JobSpecification) -> str:
-    """``sha256:<64 hex>`` over the specification's canonical JSON."""
-    canonical = jcs(spec.model_dump(mode="json"))
+    """``sha256:<64 hex>`` over the specification's canonical JSON.
+
+    Raises ``ValidationError`` for a specification that isn't valid, however it
+    was made."""
+    checked = JobSpecification.model_validate(spec)
+    canonical = jcs(checked.model_dump(mode="json"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -110,7 +130,9 @@ def compute_salted_job_digest(job_digest: str, salt: str) -> str:
         raise ValueError("a job digest is sha256: and 64 lower-case hex")
     if not salt:
         raise ValueError("a salted job digest needs a salt")
-    return "sha256:" + hashlib.sha256(f"{salt}:{job_digest}".encode("utf-8")).hexdigest()
+    return (
+        "sha256:" + hashlib.sha256(f"{salt}:{job_digest}".encode("utf-8")).hexdigest()
+    )
 
 
 __all__ = [

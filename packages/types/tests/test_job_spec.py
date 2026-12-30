@@ -203,3 +203,67 @@ def test_a_follow_up_keeps_the_job_and_cannot_change_it():
     dropped = copy.deepcopy(update)
     del dropped["predicate"]["job_binding"]
     assert chain(dropped).reason == "changed_original"
+
+
+ORDERED = ("required_outcomes", "prohibited_changes", "stop_rules")
+
+
+@pytest.mark.parametrize("name", ORDERED)
+@pytest.mark.parametrize(
+    "unordered", [{"A.", "B."}, frozenset({"A.", "B."}), {"A.": 1, "B.": 2}.keys()]
+)
+def test_an_unordered_list_is_refused(name, unordered):
+    """A set's order varies with PYTHONHASHSEED, and list order counts."""
+    fields = {**gen.JOBS["intake"].model_dump(), name: unordered}
+    with pytest.raises(ValidationError, match="list or tuple"):
+        t.JobSpecification.model_validate(fields)
+    with pytest.raises(ValidationError, match="list or tuple"):
+        t.JobSpecification(**fields)
+
+
+@pytest.mark.parametrize("name", ORDERED)
+def test_a_list_and_a_tuple_give_one_digest(name):
+    base = gen.JOBS["intake"].model_dump()
+    one, two = (
+        t.compute_job_digest(
+            t.JobSpecification.model_validate({**base, name: kind(("A.", "B."))})
+        )
+        for kind in (list, tuple)
+    )
+    assert one == two
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"required_outcomes": {"A.", "B."}},
+        {"required_outcomes": ()},
+        {"title": " "},
+        {"deadline_hours": -1.0},
+        {"minimum_check": "none"},
+        {"steps": ["click"]},
+    ],
+)
+def test_a_copied_specification_is_checked_before_it_is_digested(change):
+    """``model_copy(update=...)`` doesn't validate."""
+    copied = gen.JOBS["intake"].model_copy(update=change)
+    with pytest.raises(ValidationError):
+        t.compute_job_digest(copied)
+
+
+def test_a_valid_copy_keeps_its_digest():
+    spec = gen.JOBS["intake"]
+    assert t.compute_job_digest(spec.model_copy()) == t.compute_job_digest(spec)
+    with pytest.raises(ValidationError):
+        t.compute_job_digest(t.JobSpecification.model_construct(job_id="x"))
+
+
+@pytest.mark.parametrize(
+    "change", [{"obligation_id": "a name"}, {"worker_kind": "robot"}, {"extra": 1}]
+)
+def test_a_copied_binding_is_checked_again(change):
+    copied = t.JobBinding(**BINDING).model_copy(update=change)
+    with pytest.raises(ValidationError):
+        t.JobBinding.model_validate(copied)
+    with pytest.raises(ValueError):
+        r.statement_payload(_bound(copied))

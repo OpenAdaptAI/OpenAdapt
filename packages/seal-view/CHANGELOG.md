@@ -4,8 +4,9 @@
 
 - `verifyReceipt` accepts a receipt's optional `job_binding` (the job digest,
   work item, attempt and worker kind) and refuses any other shape. The page's
-  Summary tab then shows "Job and worker"; a receipt without one shows
-  nothing new, and a receipt that fails its check doesn't show it. New
+  Summary tab shows "Job and worker" only after the receipt's check passes,
+  read from the statement that verified: never while the check runs, when it
+  fails or when it can't run, and the page's props don't carry it. New
   exports: `jobSummary`, `WORKER_KINDS`.
 - What openadapt.ai's receipt page needs to render from the package
   unchanged (openadapt-web#591):

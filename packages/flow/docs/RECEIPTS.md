@@ -135,6 +135,9 @@ whole job specification can confirm it against the digest, and a
 written for a run keeps its job: naming another one, or adding one later, is
 refused (`already_signed`).
 
+A receipt's signed statement holds at most 65,536 bytes. A run whose statement is
+larger gets no receipt (`receipt_too_large`), and nothing is signed or written.
+
 ## Who signed it
 
 Each signature names a key id. The verifier's pinned key registry maps that

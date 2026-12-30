@@ -125,7 +125,9 @@ files are referenced only by SHA-256 digest.
    with `predicate.follows = {"receipt": {"sha256": <original payload SHA-256>},
    "sequence": N}` (omitted when unset) and at least one confirmation. It
    copies the original's `subject` and every predicate field except
-   `confirmations` and `follows`. A chain verifies only when the original
+   `confirmations` and `follows`. An older follow-up may leave out the
+   original's `evidence_scope`; one that carries it carries it unchanged. A
+   chain verifies only when the original
    verifies and is not itself a follow-up, every update verifies on its own,
    is signed only by keys that signed the original, names the original's
    payload digest, counts 1, 2, 3, copies the original

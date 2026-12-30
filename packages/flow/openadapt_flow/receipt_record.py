@@ -160,7 +160,12 @@ def write_receipt_record(
     Idempotent: an existing receipt over the same report bytes is kept. A
     receipt over different bytes is never silently replaced, and neither is
     one that names another job, or none (``already_signed``); a call without
-    ``job_binding`` keeps whatever job the receipt names.
+    ``job_binding`` keeps whatever job the receipt names. A receipt with
+    handoff lines isn't kept this way yet: a second call refuses it
+    (``already_signed``), because its confirmations' salts are drawn again.
+
+    A receipt larger than a verifier reads (``MAX_PAYLOAD_BYTES``) is refused
+    (``receipt_too_large``) before anything is signed or written.
     """
     return _signed_receipt(
         Path(run_dir),
@@ -455,6 +460,14 @@ def _write_locked(
             raise ReceiptRecordError(
                 "legacy_summary_conflict", "both summary files exist and differ"
             )
+    # The whole statement, with its confirmations: a larger one would be signed
+    # and written, and then refused by every verifier.
+    size = len(r.statement_payload(statement))
+    if size > r.MAX_PAYLOAD_BYTES:
+        raise ReceiptRecordError(
+            "receipt_too_large",
+            f"{size} bytes; a receipt holds at most {r.MAX_PAYLOAD_BYTES}",
+        )
     try:
         envelope = r.sign_statement(statement, [(kid, chosen.sign)])
     except KeyUnavailable as exc:
