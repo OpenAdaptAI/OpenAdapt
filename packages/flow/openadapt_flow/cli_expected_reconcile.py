@@ -110,7 +110,10 @@ def _publish(texts: dict[Path, str]) -> None:
             raise
     finally:
         for left in {*staged.values(), *backups.values()} - keep:
-            left.unlink(missing_ok=True)
+            try:
+                left.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _outputs(args: argparse.Namespace) -> dict[str, Path]:

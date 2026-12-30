@@ -323,20 +323,51 @@ def reconcile_arrivals(
 
     listed_ids = Counter(map(record_identity, listed or ()))
 
+    def _listed_key(own: Optional[str], label: str) -> Optional[str]:
+        """The single listed identity corresponding to ``(own, label)``, if any."""
+
+        if own is not None and listed_ids[own] > 0:
+            return own
+        lbl = record_identity(label)
+        if lbl is not None and listed_ids[lbl] > 0:
+            return lbl
+        return None
+
+    claimed_listed = Counter(
+        key
+        for row in rows
+        if not set_aside(row)
+        and len(looks[row.number].record_identities)
+        == len(looks[row.number].matched_record_ids)
+        for key in {
+            _listed_key(own, label)
+            for own, label in zip(
+                looks[row.number].record_identities,
+                looks[row.number].matched_record_ids,
+                strict=True,
+            )
+        }
+        if key is not None
+    )
+
     def id_problem(look: DestinationObservation) -> Optional[str]:
         """Why a found record can't be told apart from another, if it can't."""
 
         ids = look.record_identities
         if len(ids) != len(look.matched_record_ids) or None in ids:
             return "no_record_id"
-        # A list shows a record by its id, or by its label when it has one.
-        uses = [
-            max(listed_ids[own], listed_ids[record_identity(label)])
+        if listed is None:
+            return "repeated_record_id" if look.record_id_repeated else None
+        keys_in_list = [
+            _listed_key(own, label)
             for own, label in zip(ids, look.matched_record_ids, strict=True)
         ]
-        if look.record_id_repeated or any(n > 1 for n in uses):
+        if look.record_id_repeated or any(
+            listed_ids[own] > 1 or listed_ids[record_identity(label)] > 1
+            for own, label in zip(ids, look.matched_record_ids, strict=True)
+        ):
             return "repeated_record_id"
-        if listed is not None and 0 in uses:
+        if any(k is None for k in keys_in_list):
             return "record_not_listed"
         return None
 
@@ -369,7 +400,9 @@ def reconcile_arrivals(
             reason = "repeated_id"
         elif row.closed or row.repeat_of is not None:
             original = originals.get(row.number)
-            if row.closed:
+            if received is not None and received > now:
+                reason = "times_conflict"
+            elif row.closed:
                 reason, place = "closed_at_intake", Disposition.VALIDLY_CLOSED_OR_REPEAT
             elif original is not None:
                 reason, place = "repeat", Disposition.VALIDLY_CLOSED_OR_REPEAT
@@ -397,9 +430,16 @@ def reconcile_arrivals(
         elif look.status == "duplicate":
             reason = "duplicate_records"
         elif look.status == "found" and len(records) == 1:
+            listed_key = (
+                _listed_key(look.record_identities[0], records[0])
+                if listed is not None and look.record_identities
+                else None
+            )
             if unnamed is not None:
                 reason = unnamed
-            elif claimed[look.record_identities[0]] > 1:
+            elif claimed[look.record_identities[0]] > 1 or (
+                listed_key is not None and claimed_listed[listed_key] > 1
+            ):
                 reason = "shared_record"
             elif conflict is not None and judged.settlement.passes:
                 reason = "times_conflict"
@@ -497,13 +537,22 @@ def _leftovers(
         for item in items
         for record in (*item.matched_record_ids, *item.original_record_ids)
     } - {None}
+    has_unnamed_match = any(
+        item.reason == "no_record_id" and item.matched_record_ids for item in items
+    )
     sure = {record_identity(record) for record in owned}
     named = [(str(r), record_identity(r)) for r in listed]
-    return (
-        tuple(text for text, own in named if own not in known),
-        tuple(text for text, own in named if own in known and own not in sure),
-        None,
+    unmatched = tuple(
+        text
+        for text, own in named
+        if own not in known and not (own is None and has_unnamed_match)
     )
+    uncertain = tuple(
+        text
+        for text, own in named
+        if (own in known and own not in sure) or (own is None and has_unnamed_match)
+    )
+    return (unmatched, uncertain, None)
 
 
 def overlay_worker_claims(

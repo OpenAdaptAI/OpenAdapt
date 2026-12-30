@@ -98,8 +98,8 @@ group has its own limit. The limit is exact for a random sample from a known
 number of items (hypergeometric): with one group of 300, 22 checked and none
 wrong give 12%. When every item was checked, it is the share found wrong. With
 two groups, the combined limit takes each group's limit at 97.5% and weighs it
-by the group's size. That holds however the sample was split, and is higher than
-for one group. It covers that report's confirmed items only. A sample too small
+by the group's size. That holds however the sample was split, and can differ
+from a single-group limit depending on each group's size and sampling rate. It covers that report's confirmed items only. A sample too small
 to reach both groups gives no combined limit.
 
 ## Exit codes

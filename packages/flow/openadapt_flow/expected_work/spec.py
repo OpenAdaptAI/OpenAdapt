@@ -227,7 +227,8 @@ class ExpectedWorkSpec(_Closed):
             return None
         text = value.strip()
         try:
-            found = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            iso = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+            found = datetime.fromisoformat(iso)
             if is_bare_date(text) and end_of_day:
                 found = datetime.combine(found.date(), time.max)
             if found.tzinfo is None:
@@ -259,7 +260,8 @@ class ExpectedWorkSpec(_Closed):
 
 
 def is_bare_date(text: str) -> bool:
-    return "T" not in text and " " not in text and ":" not in text
+    lowered = text.lower()
+    return "t" not in lowered and " " not in lowered and ":" not in lowered
 
 
 def as_text(value: Any) -> Optional[str]:

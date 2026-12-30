@@ -16,6 +16,7 @@ import random
 import re
 import time
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1680,3 +1681,187 @@ def test_decimals_and_local_times_are_kept_as_written(tmp_path: Path) -> None:
     local = ExpectedWorkSpec.model_validate({**raw, "timezone": "America/Toronto"})
     due = local.deadline({"logged": "2026-01-10 08:00"})
     assert due == datetime(2026, 1, 10, 13, tzinfo=timezone.utc) + timedelta(hours=48)
+
+
+def test_one_listed_record_cannot_confirm_two_arrivals_via_label_cross_match() -> None:
+    """One listed record R2 must not confirm A (label R1, own R2) and B (label R2, own R3)."""
+    spec = ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+    now = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    arrivals = [
+        {
+            "referral_id": "REF-A",
+            "patient_name": "Alice One",
+            "birth_date": "1980-01-01",
+            "procedure_code": "CPT-1",
+            "estimate": "100.00",
+            "received_at": "2026-03-09T09:00:00Z",
+            "due_at": "2026-03-11T09:00:00Z",
+        },
+        {
+            "referral_id": "REF-B",
+            "patient_name": "Bob Two",
+            "birth_date": "1982-02-02",
+            "procedure_code": "CPT-2",
+            "estimate": "200.00",
+            "received_at": "2026-03-09T09:00:00Z",
+            "due_at": "2026-03-11T09:00:00Z",
+        },
+    ]
+
+    class _CrossMatchReader:
+        def read(
+            self, obligation_id: str, lookup_keys: Mapping[str, str]
+        ) -> DestinationObservation:
+            _ = lookup_keys
+            if obligation_id == "REF-A":
+                return DestinationObservation(
+                    status="found",
+                    matched_record_ids=("R1",),
+                    original_record_ids=("R2",),
+                    fields={
+                        "patient_name": "Alice One",
+                        "birth_date": "01/01/1980",
+                        "procedure_code": "CPT-1",
+                        "estimate": "100.00",
+                    },
+                    record_created_at="2026-03-09T10:00:00Z",
+                    observed_at="2026-03-10T11:00:00Z",
+                )
+            return DestinationObservation(
+                status="found",
+                matched_record_ids=("R2",),
+                original_record_ids=("R3",),
+                fields={
+                    "patient_name": "Bob Two",
+                    "birth_date": "02/02/1982",
+                    "procedure_code": "CPT-2",
+                    "estimate": "200.00",
+                },
+                record_created_at="2026-03-09T10:00:00Z",
+                observed_at="2026-03-10T11:00:00Z",
+            )
+
+        def list_record_ids(self) -> tuple[str, ...]:
+            return ("R2",)
+
+    report = build_report(spec, arrivals, _CrossMatchReader(), now=now)
+    by_id = {item.obligation_id: item for item in report.accounting.items}
+    assert by_id["REF-A"].disposition is Disposition.NEEDS_REVIEW
+    assert by_id["REF-B"].disposition is Disposition.NEEDS_REVIEW
+    assert by_id["REF-A"].reason == "shared_record"
+    assert by_id["REF-B"].reason == "shared_record"
+    assert report.needs_attention is True
+
+
+def test_lowercase_t_compact_timestamp_not_treated_as_bare_date() -> None:
+    """20260309t080000Z parses as 08:00 UTC and conflicts with a 09:30 already-present record."""
+    spec = ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+    now = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    arrivals = [
+        {
+            "referral_id": "REF-LOWT",
+            "patient_name": "Compact Time",
+            "birth_date": "1985-05-05",
+            "procedure_code": "CPT-5",
+            "estimate": "50.00",
+            "received_at": "20260309t080000Z",
+            "due_at": "2026-03-11T09:00:00Z",
+        }
+    ]
+
+    class _AlreadyReader:
+        def read(
+            self, obligation_id: str, lookup_keys: Mapping[str, str]
+        ) -> DestinationObservation:
+            _ = (obligation_id, lookup_keys)
+            return DestinationObservation(
+                status="found",
+                matched_record_ids=("R9",),
+                original_record_ids=("R9",),
+                fields={
+                    "patient_name": "Compact Time",
+                    "birth_date": "05/05/1985",
+                    "procedure_code": "CPT-5",
+                    "estimate": "50.00",
+                },
+                record_created_at="2026-03-09T09:30:00Z",
+                observed_at="2026-03-10T11:00:00Z",
+                already_present_before_arrival=True,
+            )
+
+        def list_record_ids(self) -> tuple[str, ...]:
+            return ("R9",)
+
+    report = build_report(spec, arrivals, _AlreadyReader(), now=now)
+    item = report.accounting.items[0]
+    assert item.disposition is Disposition.NEEDS_REVIEW
+    assert item.reason == "times_conflict"
+
+
+def test_future_closed_arrival_routes_to_needs_review() -> None:
+    """A closed arrival whose received_at is after now routes to times_conflict."""
+    spec = ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+    now = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    arrivals = [
+        {
+            "referral_id": "REF-FUT-CLOSED",
+            "patient_name": "Future Closed",
+            "birth_date": "1985-05-05",
+            "procedure_code": "CPT-5",
+            "estimate": "50.00",
+            "received_at": "2026-03-12T09:00:00Z",
+            "due_at": "2026-03-14T09:00:00Z",
+            "intake_status": "cancelled",
+        }
+    ]
+    reader = SnapshotDestinationReader(spec, ())
+    report = build_report(spec, arrivals, reader, now=now)
+    item = report.accounting.items[0]
+    assert item.disposition is Disposition.NEEDS_REVIEW
+    assert item.reason == "times_conflict"
+    assert report.needs_attention is True
+
+
+def test_blank_listed_id_classified_as_uncertain_when_unnamed_match_exists() -> None:
+    """A blank listed screen ID is uncertain, not unmatched, when an arrival matched an unnamed record."""
+    spec = ExpectedWorkSpec.load(FIXTURES / "referral_intake.yaml")
+    now = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    arrivals = [
+        {
+            "referral_id": "REF-BLANK",
+            "patient_name": "Blank ID",
+            "birth_date": "1985-05-05",
+            "procedure_code": "CPT-5",
+            "estimate": "50.00",
+            "received_at": "2026-03-09T09:00:00Z",
+            "due_at": "2026-03-11T09:00:00Z",
+        }
+    ]
+
+    class _BlankIdReader:
+        def read(
+            self, obligation_id: str, lookup_keys: Mapping[str, str]
+        ) -> DestinationObservation:
+            _ = (obligation_id, lookup_keys)
+            return DestinationObservation(
+                status="found",
+                matched_record_ids=("   ",),
+                original_record_ids=(None,),
+                fields={
+                    "patient_name": "Blank ID",
+                    "birth_date": "05/05/1985",
+                    "procedure_code": "CPT-5",
+                    "estimate": "50.00",
+                },
+                record_created_at="2026-03-09T10:00:00Z",
+                observed_at="2026-03-10T11:00:00Z",
+            )
+
+        def list_record_ids(self) -> tuple[str, ...]:
+            return ("   ",)
+
+    report = build_report(spec, arrivals, _BlankIdReader(), now=now)
+    assert report.accounting.items[0].disposition is Disposition.NEEDS_REVIEW
+    assert report.accounting.items[0].reason == "no_record_id"
+    assert report.accounting.unmatched_destination_records == ()
+    assert report.accounting.uncertain_destination_records == ("   ",)
