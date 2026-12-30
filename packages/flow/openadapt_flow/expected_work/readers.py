@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,24 @@ class DestinationObservation:
     #: ``ocr`` when the values were read off pixels: look-alike characters are
     #: then unclear, never a match.
     value_source: ReadSource = "structure"
+    #: The matched rows' own ids in the destination, None for a blank one. Left out, ``matched_record_ids`` are the ids themselves.
+    original_record_ids: Optional[tuple[Optional[str], ...]] = None
+    #: Another destination row has the same id as a matched one.
+    record_id_repeated: bool = False
+
+    @property
+    def record_identities(self) -> tuple[Optional[str], ...]:
+        """The ids to tell records apart by: None when blank, never a label."""
+
+        ids: tuple[Optional[str], ...] = self.matched_record_ids
+        if self.original_record_ids is not None:
+            ids = self.original_record_ids
+        return tuple(_identity(value) for value in ids)
+
+
+def _identity(value: Any) -> Optional[str]:
+    text = as_text(value)
+    return None if text is None else text.strip()
 
 
 class DestinationReader(Protocol):
@@ -113,19 +132,28 @@ def _created_at(spec: ExpectedWorkSpec, record: Mapping[str, Any]) -> Optional[s
     return None if made is None else made.isoformat()
 
 
-def _record_labels(spec: ExpectedWorkSpec, records: Sequence[Any]) -> list[str]:
-    """One distinct label per record. A blank or repeated id gets its row
-    number, so two rows never pass for one record."""
+def _record_ids(spec: ExpectedWorkSpec, records: Sequence[Any]) -> list[Optional[str]]:
+    return [_identity(column(r, spec.destination.record_id_field)) for r in records]
 
-    raw = [column(r, spec.destination.record_id_field) for r in records]
-    uses: dict[Optional[str], int] = {}
-    for value in raw:
-        uses[value] = uses.get(value, 0) + 1
+
+def _repeated(ids: Sequence[Optional[str]]) -> frozenset[str]:
+    """The ids that more than one row has."""
+
+    return frozenset(
+        value for value, uses in Counter(ids).items() if value is not None and uses > 1
+    )
+
+
+def _record_labels(raw: Sequence[Optional[str]]) -> list[str]:
+    """One distinct label per row, for people to read. A blank or repeated id
+    gets its row number. A label is never proof of which record a row is."""
+
+    repeated = _repeated(raw)
     labels = []
     for number, value in enumerate(raw, start=1):
         if value is None:
             labels.append(f"(no id, row {number})")
-        elif uses[value] > 1:
+        elif value in repeated:
             labels.append(f"{value} (row {number})")
         else:
             labels.append(value)
@@ -149,7 +177,9 @@ class SnapshotDestinationReader:
     ) -> None:
         self._spec = spec
         self._records = tuple(records)
-        self._labels = _record_labels(spec, self._records)
+        self._ids = _record_ids(spec, self._records)
+        self._repeated = _repeated(self._ids)
+        self._labels = _record_labels(self._ids)
         self._observed_at = observed_at
         self._complete = complete
         self._ref = evidence_ref
@@ -210,6 +240,8 @@ class SnapshotDestinationReader:
             evidence_ref=self._ref,
             evidence_sha256=self._sha,
             record_created_at=created,
+            original_record_ids=tuple(self._ids[n] for n in rows),
+            record_id_repeated=any(self._ids[n] in self._repeated for n in rows),
         )
 
     def read(
@@ -462,20 +494,25 @@ class ReadOnlyHttpReader:
         body: bytes = response.content
         sha = _sha256(body)
         ref = f"{urlsplit(self._url).hostname}{urlsplit(self._url).path}"
+        ids: list[Optional[str]] = []
+        labels: list[str] = []
+        repeated: frozenset[str] = frozenset()
 
         def seen(
             status: DestinationStatus,
-            ids: Sequence[str] = (),
+            rows: Sequence[int] = (),
             fields: Optional[Mapping[str, Optional[str]]] = None,
             created: Optional[str] = None,
         ) -> DestinationObservation:
             return DestinationObservation(
                 status=status,
                 fields=fields or {},
-                matched_record_ids=tuple(ids),
+                matched_record_ids=tuple(labels[n] for n in rows),
                 evidence_ref=ref,
                 evidence_sha256=sha,
                 record_created_at=created,
+                original_record_ids=tuple(ids[n] for n in rows),
+                record_id_repeated=any(ids[n] in repeated for n in rows),
             )
 
         if response.status_code != 200:
@@ -494,26 +531,26 @@ class ReadOnlyHttpReader:
             if type(total) is not int or total != len(records):
                 return seen("unreachable")
             whole = True
-        labels = _record_labels(self._spec, records)
+        ids = _record_ids(self._spec, records)
+        labels, repeated = _record_labels(ids), _repeated(ids)
         agree = [
             _keys_agree(self._spec, record, lookup_keys, "structure")
             for record in records
         ]
         rows = [n for n, answer in enumerate(agree) if answer == "match"]
-        ids = [labels[n] for n in rows]
         if len(rows) > 1:
-            return seen("duplicate", ids)
+            return seen("duplicate", rows)
         if "ambiguous" in agree:
-            return seen("ambiguous", ids)
+            return seen("ambiguous", rows)
         if len(rows) != len(records) and not whole:
             # The server returned other records too, so it may not have
             # searched by the key, and this may be one page of many.
-            return seen("ambiguous", ids)
+            return seen("ambiguous", rows)
         if not rows:
             return seen("not_found")
         record = records[rows[0]]
         return seen(
-            "found", ids, _values(self._spec, record), _created_at(self._spec, record)
+            "found", rows, _values(self._spec, record), _created_at(self._spec, record)
         )
 
     def list_record_ids(self) -> Sequence[str]:

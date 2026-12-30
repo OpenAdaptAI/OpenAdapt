@@ -5,10 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Iterator, Mapping
 from enum import Enum
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 
 class Disposition(str, Enum):
@@ -48,6 +56,31 @@ class _Closed(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class DispositionCounts(Mapping[Disposition, int]):
+    """Counts nobody can change after they were checked. Unlike a
+    ``MappingProxyType`` it can be copied and pickled with its report."""
+
+    __slots__ = ("_pairs",)
+
+    def __init__(self, counts: Mapping[Disposition, int]) -> None:
+        self._pairs = tuple(counts.items())
+
+    def __getitem__(self, key: Disposition) -> int:
+        for place, count in self._pairs:
+            if place == key:
+                return count
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[Disposition]:
+        return (place for place, _ in self._pairs)
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __repr__(self) -> str:
+        return f"DispositionCounts({dict(self._pairs)!r})"
+
+
 class FieldComparison(_Closed):
     name: str
     required: bool
@@ -73,7 +106,11 @@ class AccountedItem(_Closed):
     #: Required fields that don't match, for any reason.
     differing_fields: tuple[str, ...] = ()
     destination_status: str
+    #: One label per matched destination row, for people to read. A blank or
+    #: repeated id is labelled with its row number.
     matched_record_ids: tuple[str, ...] = ()
+    #: The same rows' own ids in the destination; None is a blank id.
+    original_record_ids: tuple[Optional[str], ...] = ()
     observed_at: Optional[str] = None
     evidence_ref: Optional[str] = None
     evidence_sha256: Optional[str] = None
@@ -87,17 +124,29 @@ class Accounting(_Closed):
     title: str
     judged_at: str
     received: int
-    counts_by_disposition: dict[Disposition, int]
+    counts_by_disposition: Mapping[Disposition, int]
     items: tuple[AccountedItem, ...]
     #: Destination records that belong to no arrival. None when the
     #: destination couldn't be listed in full, which is not the same as none.
     unmatched_destination_records: Optional[tuple[str, ...]]
     unmatched_note: Optional[str] = None
+    #: Records that may belong to an arrival, but not for certain. None when
+    #: the destination couldn't be listed in full.
+    uncertain_destination_records: Optional[tuple[str, ...]] = None
+
+    @field_validator("counts_by_disposition")
+    @classmethod
+    def _freeze(cls, counts: Mapping[Disposition, int]) -> DispositionCounts:
+        return DispositionCounts(counts)
+
+    @field_serializer("counts_by_disposition")
+    def _plain(self, counts: Mapping[Disposition, int]) -> dict[Disposition, int]:
+        return dict(counts)
 
     @model_validator(mode="after")
     def _adds_up(self) -> "Accounting":
         counted = Counter(item.disposition for item in self.items)
-        if self.counts_by_disposition != {d: counted[d] for d in Disposition}:
+        if dict(self.counts_by_disposition) != {d: counted[d] for d in Disposition}:
             raise ValueError("the counts don't match the items")
         if sum(self.counts_by_disposition.values()) != self.received:
             raise ValueError("the dispositions don't add up to the arrivals")
@@ -137,6 +186,7 @@ class SpotCheckStratum(_Closed):
     sampled: int
     checked: int = 0
     misses: int = 0
+    #: This group's own limit. None until every sampled item has an answer.
     upper_error_bound_95: Optional[float] = None
 
 
@@ -154,8 +204,10 @@ class SpotCheck(_Closed):
     missed_ids: tuple[str, ...] = ()
     #: Sampled items without a "correct" or "wrong" from a person.
     unresolved_ids: tuple[str, ...] = ()
+    #: Of the items a person checked, the share that was wrong.
     measured_miss_rate: Optional[float] = None
-    #: One-sided 95% Clopper-Pearson upper bound on the miss rate.
+    #: One-sided 95% upper bound on the miss rate over all confirmed items.
+    #: None unless every group was sampled and every sampled item answered.
     upper_error_bound_95: Optional[float] = None
 
 
@@ -170,7 +222,7 @@ class WorkAccountingReport(_Closed):
     report_sha256: str = ""
 
     @property
-    def counts_by_disposition(self) -> dict[Disposition, int]:
+    def counts_by_disposition(self) -> Mapping[Disposition, int]:
         return self.accounting.counts_by_disposition
 
     @property
@@ -180,13 +232,15 @@ class WorkAccountingReport(_Closed):
 
     @property
     def needs_attention(self) -> bool:
-        """Something is overdue, needs review, or was falsely called done."""
+        """Something is overdue, needs review, was falsely called done, or was
+        found wrong by a person."""
 
         counts = self.counts_by_disposition
         return (
             counts[Disposition.OVERDUE_UNCONFIRMED]
             + counts[Disposition.NEEDS_REVIEW]
             + self.false_completion_items
+            + self.spot_check.misses
         ) > 0
 
     def content_sha256(self) -> str:

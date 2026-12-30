@@ -5,6 +5,7 @@ Readers only read. See ``docs/EXPECTED_WORK.md``.
 """
 
 from openadapt_flow.expected_work.engine import (
+    assemble_report,
     build_report,
     overlay_worker_claims,
     parse_worker_claims,
@@ -37,6 +38,7 @@ from openadapt_flow.expected_work.spot_check import (
     clopper_pearson_upper,
     evaluate_spot_checks,
     select_spot_check_sample,
+    stratified_upper,
     with_spot_checks,
 )
 
@@ -56,6 +58,7 @@ __all__ = [
     "WorkAccountingReport",
     "WorkerClaim",
     "WorkerOverlay",
+    "assemble_report",
     "build_report",
     "clopper_pearson_upper",
     "evaluate_spot_checks",
@@ -65,5 +68,6 @@ __all__ = [
     "reconcile_arrivals",
     "render_html",
     "select_spot_check_sample",
+    "stratified_upper",
     "with_spot_checks",
 ]

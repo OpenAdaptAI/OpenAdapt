@@ -12,7 +12,7 @@ both claim, a field that is unclear, a destination that can't be read.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -80,8 +80,26 @@ _EXPLAIN = {
     "is known about it.",
     "shared_record": "Another arrival points to the same destination record, so "
     "it can't confirm both.",
+    "no_record_id": "The matching record has no record id in the destination, so "
+    "it can't be told apart from another one.",
+    "repeated_record_id": "More than one record in the destination has this "
+    "record's id, so nobody can say which one is meant.",
+    "times_conflict": "The times contradict each other: {conflict}. Someone must "
+    "check when this record was really made.",
     "fields_differ": "The record was found, but these don't match: {fields}.",
 }
+
+#: Reasons under which the record found is this arrival's and no other's.
+_OWNS_RECORD = frozenset(
+    {
+        "all_fields_match",
+        "already_there",
+        "fields_differ",
+        "times_conflict",
+        "closed_at_intake",
+        "repeat",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -226,6 +244,30 @@ def _was_there(
     return False if earliest >= received else None
 
 
+def _time_conflict(
+    spec: ExpectedWorkSpec,
+    look: DestinationObservation,
+    received: Optional[datetime],
+    now: datetime,
+) -> Optional[str]:
+    """What can't be true about the times, or None. A bare date conflicts only
+    when the whole day does."""
+
+    if received is not None and received > now:
+        return "the item arrived after the time this report is judged at"
+    made = spec.moment(look.record_created_at)
+    if made is None:
+        return None
+    if made > now:
+        return "the record was made after the time this report is judged at"
+    seen = spec.moment(look.observed_at, end_of_day=True)
+    if seen is not None and made > seen:
+        return "the record was made after the destination was looked at"
+    if look.already_present_before_arrival and received and made > received:
+        return "the record is said to be older than the item, but was made later"
+    return None
+
+
 def _iso(moment: Optional[datetime]) -> Optional[str]:
     return None if moment is None else moment.isoformat()
 
@@ -258,18 +300,44 @@ def reconcile_arrivals(
             row.closed or originals.get(row.number) is not None
         )
 
+    listing = observe(lambda: tuple(reader.list_record_ids()))
+    listed = (
+        listing.value
+        if isinstance(listing, Observed) and isinstance(listing.value, tuple)
+        else None
+    )
+    # Counted by the destination's own ids: labels are distinct by design, so
+    # they would hide a record that two arrivals share.
     claimed = Counter(
         record
         for row in rows
         if not set_aside(row)
-        for record in set(looks[row.number].matched_record_ids)
+        for record in set(looks[row.number].record_identities)
     )
+
+    listed_ids = Counter(listed or ())
+
+    def id_problem(look: DestinationObservation) -> Optional[str]:
+        """Why a found record can't be told apart from another, if it can't."""
+
+        ids = look.record_identities
+        if len(ids) != len(look.matched_record_ids) or None in ids:
+            return "no_record_id"
+        if look.record_id_repeated or any(
+            listed_ids[label] > 1 for label in look.matched_record_ids
+        ):
+            return "repeated_record_id"
+        return None
+
+    owned: set[str] = set()
 
     def account(row: _Row) -> AccountedItem:
         look = looks[row.number]
         received = spec.received_at(row.arrival)
         deadline = spec.deadline(row.arrival)
         records = tuple(look.matched_record_ids)
+        unnamed = id_problem(look)
+        conflict = _time_conflict(spec, look, received, now)
         fields: tuple[FieldComparison, ...] = ()
         notes: list[str] = []
         reason: str
@@ -315,8 +383,12 @@ def reconcile_arrivals(
         elif look.status == "duplicate":
             reason = "duplicate_records"
         elif look.status == "found" and len(records) == 1:
-            if claimed[records[0]] > 1:
+            if unnamed is not None:
+                reason = unnamed
+            elif claimed[look.record_identities[0]] > 1:
                 reason = "shared_record"
+            elif conflict is not None and judged.settlement.passes:
+                reason = "times_conflict"
             elif judged.settlement.passes:
                 before = _was_there(spec, look, received)
                 if before:
@@ -335,6 +407,9 @@ def reconcile_arrivals(
         else:
             reason = "unclear_record"
         wrong = tuple(f.name for f in fields if f.required and f.answer != "match")
+        if look.status == "found" and len(records) == 1 and unnamed is None:
+            if reason in _OWNS_RECORD and claimed[look.record_identities[0]] <= 1:
+                owned.update(records)
         for f in fields:
             if not f.required and f.answer == "differs":
                 notes.append(f"{f.name} differs, but isn't a required field.")
@@ -344,7 +419,7 @@ def reconcile_arrivals(
             disposition=place,
             reason=reason,
             explanation=_EXPLAIN[reason].format(
-                target=row.repeat_of, fields=", ".join(wrong)
+                target=row.repeat_of, fields=", ".join(wrong), conflict=conflict
             ),
             owner=(
                 as_text(row.arrival.get(spec.owner_field)) if spec.owner_field else None
@@ -366,6 +441,7 @@ def reconcile_arrivals(
             differing_fields=wrong,
             destination_status=look.status,
             matched_record_ids=records,
+            original_record_ids=look.record_identities,
             observed_at=look.observed_at,
             evidence_ref=look.evidence_ref,
             evidence_sha256=look.evidence_sha256,
@@ -374,7 +450,7 @@ def reconcile_arrivals(
 
     items = tuple(account(row) for row in rows)
     counted = Counter(item.disposition for item in items)
-    unmatched, note = _unmatched(reader, items)
+    unmatched, uncertain, note = _leftovers(listed, items, owned)
     return Accounting(
         title=spec.title,
         judged_at=now.astimezone(timezone.utc).isoformat(),
@@ -383,20 +459,30 @@ def reconcile_arrivals(
         items=items,
         unmatched_destination_records=unmatched,
         unmatched_note=note,
+        uncertain_destination_records=uncertain,
     )
 
 
-def _unmatched(
-    reader: DestinationReader, items: Iterable[AccountedItem]
-) -> tuple[Optional[tuple[str, ...]], Optional[str]]:
-    listed = observe(lambda: tuple(reader.list_record_ids()))
-    if not isinstance(listed, Observed) or not isinstance(listed.value, tuple):
-        return None, (
+def _leftovers(
+    listed: Optional[tuple[Any, ...]],
+    items: Iterable[AccountedItem],
+    owned: Set[str],
+) -> tuple[Optional[tuple[str, ...]], Optional[tuple[str, ...]], Optional[str]]:
+    """The listed records no arrival points to, and those one may point to."""
+
+    if listed is None:
+        return (
+            None,
+            None,
             "The destination couldn't be listed in full, so records without an "
-            "arrival were not looked for."
+            "arrival were not looked for.",
         )
     known = {record for item in items for record in item.matched_record_ids}
-    return tuple(str(r) for r in listed.value if r not in known), None
+    return (
+        tuple(str(r) for r in listed if r not in known),
+        tuple(str(r) for r in listed if r in known and r not in owned),
+        None,
+    )
 
 
 def overlay_worker_claims(
@@ -465,7 +551,23 @@ def build_report(
 ) -> WorkAccountingReport:
     """Both phases, and the sample a person should check by hand."""
 
-    accounting = reconcile_arrivals(spec, arrivals, reader, now=now)
+    return assemble_report(
+        reconcile_arrivals(spec, arrivals, reader, now=now),
+        worker_claims=worker_claims,
+        sample_size=sample_size,
+        seed=seed,
+    )
+
+
+def assemble_report(
+    accounting: Accounting,
+    *,
+    worker_claims: Optional[Iterable[WorkerClaim]] = None,
+    sample_size: int = 22,
+    seed: int = 0,
+) -> WorkAccountingReport:
+    """Phase 2 and the sample, on an accounting that is already finished."""
+
     overlay = (
         None
         if worker_claims is None

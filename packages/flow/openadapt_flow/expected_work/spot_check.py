@@ -2,8 +2,9 @@
 
 :func:`select_spot_check_sample` draws confirmed items at random.
 :func:`evaluate_spot_checks` turns the person's answers into a measured miss
-rate and the exact one-sided 95% Clopper-Pearson upper bound. With nothing
-checked there is no rate and no bound. The bound is about this batch's
+rate and a one-sided 95% upper bound: Clopper-Pearson for one group, combined
+by :func:`stratified_upper` for more. With nothing checked there is no rate,
+and with any sampled item unanswered there is no bound. The bound is about this batch's
 confirmed items, not about later batches or other work.
 """
 
@@ -11,7 +12,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal, Optional, Union
 
 from openadapt_flow.expected_work.models import (
@@ -45,7 +46,7 @@ def clopper_pearson_upper(checked: int, misses: int, alpha: float = 0.05) -> flo
         math.lgamma(checked + 1) - math.lgamma(i + 1) - math.lgamma(checked - i + 1)
         for i in range(misses + 1)
     ]
-    low, high = misses / checked, 1.0
+    low, high = 0.0, 1.0
     for _ in range(200):
         middle = (low + high) / 2
         if middle in (low, high):
@@ -59,6 +60,31 @@ def clopper_pearson_upper(checked: int, misses: int, alpha: float = 0.05) -> flo
         else:
             high = middle
     return high
+
+
+def stratified_upper(
+    groups: Sequence[tuple[int, int, int]], alpha: float = 0.05
+) -> Optional[float]:
+    """An upper bound on the miss rate over every group together, from each
+    group's ``(population, checked, misses)``. None when a group with items
+    has none checked.
+
+    Groups are sampled at different rates, so their counts can't be pooled.
+    Each of the ``H`` groups gets its own limit at ``alpha / H``, weighted by
+    its size. All ``H`` limits hold at once with probability ``1 - alpha`` or
+    more (the union bound), so the result does too, however the sample was
+    split. With one group it is that group's own Clopper-Pearson limit.
+    """
+
+    present = [g for g in groups if g[0]]
+    if not present or [g for g in present if not g[1]]:
+        return None
+    total = sum(population for population, _, _ in present)
+    share = alpha / len(present)
+    return math.fsum(
+        population / total * clopper_pearson_upper(checked, misses, share)
+        for population, checked, misses in present
+    )
 
 
 def _allocate(sizes: Mapping[Disposition, int], wanted: int) -> dict[Disposition, int]:
@@ -115,10 +141,6 @@ def select_spot_check_sample(
     )
 
 
-def _bound(checked: int, misses: int) -> Optional[float]:
-    return clopper_pearson_upper(checked, misses) if checked else None
-
-
 def evaluate_spot_checks(
     report: WorkAccountingReport, human_verdicts: Mapping[str, HumanVerdict]
 ) -> SpotCheck:
@@ -149,7 +171,11 @@ def evaluate_spot_checks(
                 update={
                     "checked": len(looked),
                     "misses": len(wrong),
-                    "upper_error_bound_95": _bound(len(looked), len(wrong)),
+                    "upper_error_bound_95": (
+                        clopper_pearson_upper(len(looked), len(wrong))
+                        if looked and len(looked) == stratum.sampled
+                        else None
+                    ),
                 }
             )
         )
@@ -165,7 +191,11 @@ def evaluate_spot_checks(
             "missed_ids": tuple(missed),
             "unresolved_ids": unresolved,
             "measured_miss_rate": len(missed) / len(answered) if answered else None,
-            "upper_error_bound_95": _bound(len(answered), len(missed)),
+            "upper_error_bound_95": (
+                stratified_upper([(s.population, s.checked, s.misses) for s in strata])
+                if status == "measured"
+                else None
+            ),
         }
     )
 

@@ -23,7 +23,8 @@ number received:
 | `overdue_unconfirmed` | No record, and the deadline has passed. |
 | `needs_review` | A field differs, or the evidence is unclear. |
 
-Destination records that belong to no arrival are listed separately. If the
+Destination records that belong to no arrival are listed separately. So are
+records that may belong to one, but not for certain. If the
 destination can't be listed in full, the report says they were not looked for.
 
 ## The spec
@@ -52,6 +53,9 @@ owner_field: owner
 timezone: UTC                  # for times written without a zone
 ```
 
+A spec that gives the same name twice at any level is refused, and so is a YAML
+merge key (`<<`): either could drop a check without a word.
+
 Files are a JSON list, JSON Lines (`.jsonl`), or an object with the list under
 `arrivals`, `records` or `claims`. A destination object may add `observed_at`,
 and `"complete": false` when the export was cut off: a missing record then
@@ -63,6 +67,9 @@ means "couldn't be read", never "not done". A worker log entry has
 
 These go to `needs_review`: an id used by two arrivals with no repeat link, a
 repeat link that leads nowhere, one record that two arrivals both point to, a
+record with a blank id or an id another record also has, times that contradict
+each other (a record made after the destination was looked at, or after the time
+the report is judged at; an item that arrived after that time), a
 date that reads two ways, no readable deadline, and any failed read.
 
 ## The worker log
@@ -76,13 +83,16 @@ completion claim. Its result doesn't change.
 The report picks confirmed items at random for a person to look up. Until
 someone does, it says "unmeasured" and gives no error rate. Add the
 answers from Python: `with_spot_checks(report, {"REF-1": "correct"})`
-adds the measured miss rate and its 95% upper limit (Clopper-Pearson). With 22
-checked and none wrong, the limit is 12.7%. It covers that report's confirmed
-items only.
+adds the measured miss rate and its 95% upper limit. An item found wrong then
+needs attention, though its result stays as it was. While any sampled item has no
+answer, the report counts what was checked and gives no limit for all items.
 
-The sample is split between newly confirmed and already present items. When one
-group is very small it gets one item more than its share, so the combined limit
-is approximate then; each group also has its own.
+The sample is split between newly confirmed and already present items, and each
+group has its own Clopper-Pearson limit. With one group, 22 checked and none
+wrong give 12.7%. With two, the combined limit takes each group's limit at 97.5%
+and weighs it by the group's size. That holds however the sample was split, and
+is higher than for one group. It covers that report's confirmed items only. A
+sample too small to reach both groups gives no combined limit.
 
 ## Exit codes
 
@@ -92,6 +102,10 @@ is approximate then; each group also has its own.
 
 Records with no arrival are reported but don't change the exit code. A missing
 or unknown flag exits `2`.
+
+Both report files are written in full before either replaces an old one. If the
+second can't be put in place, the first is put back as it was. If even that
+fails, the message says which file is new and where the old one is.
 
 ## Reading the destination from Python
 

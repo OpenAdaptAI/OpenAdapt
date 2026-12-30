@@ -136,18 +136,21 @@ def _said_done(report: WorkAccountingReport) -> dict[int, list[str]]:
     return out
 
 
-def _why(item: AccountedItem, said: Mapping[int, list[str]]) -> str:
+def _why(item: AccountedItem, said: Mapping[int, list[str]], wrong: bool) -> str:
     lines = [item.explanation, *item.notes]
     lines += [f"{text}, but it isn't confirmed." for text in said.get(item.row, [])]
+    if wrong:
+        lines.append("A person checked this record and found it wrong.")
     return "".join(f"<div>{_e(line)}</div>" for line in lines)
 
 
 def _attention(report: WorkAccountingReport) -> str:
     said = _said_done(report)
+    missed = set(report.spot_check.missed_ids)
     items = [
         i
         for i in report.accounting.items
-        if i.disposition in _ATTENTION or i.row in said
+        if i.disposition in _ATTENTION or i.row in said or i.obligation_id in missed
     ]
     if not items:
         return "<h2>Needs attention</h2><p>No item needs a supervisor.</p>"
@@ -157,7 +160,7 @@ def _attention(report: WorkAccountingReport) -> str:
             f'<div class="quiet">{_e(_LABEL[i.disposition])}, line {i.row}</div>',
             _arrived(i),
             _seen(i),
-            _why(i, said),
+            _why(i, said, i.obligation_id in missed),
             _e(i.owner, "nobody named"),
             _time(i.deadline),
         )
@@ -174,18 +177,32 @@ def _attention(report: WorkAccountingReport) -> str:
     return "<h2>Needs attention</h2>" + _table(head, rows)
 
 
+def _list(values: Iterable[str]) -> str:
+    return "<ul>" + "".join(f"<li>{_e(v)}</li>" for v in values) + "</ul>"
+
+
 def _unmatched(report: WorkAccountingReport) -> str:
     records = report.accounting.unmatched_destination_records
     title = "<h2>Destination records with no arrival</h2>"
     if records is None:
         return f"{title}<p>{_e(report.accounting.unmatched_note)}</p>"
-    if not records:
-        return f"{title}<p>Every record listed belongs to an arrival.</p>"
-    listed = "".join(f"<li>{_e(r)}</li>" for r in records)
-    return (
-        f"{title}<p>These are in the destination, but nothing in the arrival "
-        f"list asked for them.</p><ul>{listed}</ul>"
-    )
+    unsure = report.accounting.uncertain_destination_records or ()
+    if records:
+        title += (
+            "<p>These are in the destination, but nothing in the arrival list "
+            f"asked for them.</p>{_list(records)}"
+        )
+    elif unsure:
+        title += "<p>No record is certain to be without an arrival.</p>"
+    else:
+        title += "<p>Every record listed belongs to an arrival.</p>"
+    if unsure:
+        title += (
+            "<h2>Destination records with no certain arrival</h2><p>These may "
+            "belong to an arrival, but the destination doesn't show for certain "
+            f"which record is whose.</p>{_list(unsure)}"
+        )
+    return title
 
 
 def _workers(report: WorkAccountingReport) -> str:
@@ -237,12 +254,21 @@ def _spot_check(report: WorkAccountingReport) -> str:
             f"<p>A person checked {check.checked} of the {check.population} "
             f"confirmed items and found "
             f"{_plural(check.misses, 'wrong one', 'wrong ones')} "
-            f"({_percent(check.measured_miss_rate)}). With 95% confidence, at most "
-            f"{_percent(check.upper_error_bound_95)} of this report's confirmed "
-            "items are wrong. This limit is approximate when one group below is "
-            "very small, because a small group still gives at least one item. It "
-            "says nothing about other work or later reports.</p>"
+            f"({_percent(check.measured_miss_rate)} of those checked).</p>"
         )
+        bound = check.upper_error_bound_95
+        if check.spot_check_status == "measured" and bound is not None:
+            text += (
+                f"<p>With 95% confidence, at most {_percent(bound)} of this "
+                "report's confirmed items are wrong. The limit weighs each group "
+                "below by its size. It says nothing about other work or later "
+                "reports.</p>"
+            )
+        else:
+            text += (
+                "<p>This report gives no limit for all confirmed items, because "
+                "not every group below was fully checked.</p>"
+            )
         if check.unresolved_ids:
             text += (
                 f"<p><strong>Incomplete.</strong> "
@@ -318,6 +344,11 @@ def _badges(report: WorkAccountingReport) -> str:
         out.append(("Unmatched destination records: not checked", False))
     else:
         out.append((f"Unmatched destination records: {len(records)}", bool(records)))
+    unsure = report.accounting.uncertain_destination_records
+    if unsure:
+        out.append((f"Records with no certain arrival: {len(unsure)}", True))
+    if report.spot_check.misses:
+        out.append((f"Found wrong by a person: {report.spot_check.misses}", True))
     if report.worker_overlay is None:
         out.append(("False worker completion claims: no worker log", False))
     else:

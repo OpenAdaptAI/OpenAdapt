@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -60,17 +61,56 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p.set_defaults(func=cmd_expected_reconcile)
 
 
-def _write_private(path: Path, text: str) -> None:
-    """Replace ``path`` in one step. The report holds record values, so only
-    its owner can read it (``mkstemp`` makes the file 0600)."""
+def _temporary(path: Path) -> Path:
+    """An empty file beside ``path``, 0600: reports hold record values."""
 
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    os.close(fd)
+    return Path(name)
+
+
+def _publish(texts: dict[Path, str]) -> None:
+    """Write every file in full beside its target, then replace the targets.
+    If one can't be replaced, those already replaced get their old content
+    back, so the two reports never come from different runs."""
+
+    staged: dict[Path, Path] = {}
+    backups: dict[Path, Path] = {}
+    published: list[Path] = []
+    keep: set[Path] = set()
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
-            handle.write(text)
-        os.replace(name, path)
+        for path, text in texts.items():
+            staged[path] = _temporary(path)
+            with open(
+                staged[path], "w", encoding="utf-8", errors="backslashreplace"
+            ) as handle:
+                handle.write(text)
+        for path in texts:
+            if len(texts) > 1 and path.exists():
+                backups[path] = _temporary(path)
+                shutil.copy2(path, backups[path])
+        try:
+            for path in texts:
+                os.replace(staged[path], path)
+                published.append(path)
+        except BaseException as exc:
+            for path in published:
+                try:
+                    if path in backups:
+                        os.replace(backups[path], path)
+                    else:
+                        path.unlink()
+                except OSError:
+                    old = backups.get(path)
+                    kept = f"; its old content is in {old}" if old else ""
+                    keep.update([old] if old else [])
+                    raise OSError(
+                        f"{exc}. {path} is new but the other report isn't{kept}"
+                    ) from exc
+            raise
     finally:
-        Path(name).unlink(missing_ok=True)
+        for left in {*staged.values(), *backups.values()} - keep:
+            left.unlink(missing_ok=True)
 
 
 def _outputs(args: argparse.Namespace) -> dict[str, Path]:
@@ -102,9 +142,10 @@ def cmd_expected_reconcile(args: argparse.Namespace) -> int:
     from openadapt_flow.expected_work import (
         ExpectedWorkSpec,
         SnapshotDestinationReader,
-        build_report,
+        assemble_report,
         load_rows,
         parse_worker_claims,
+        reconcile_arrivals,
         render_html,
     )
     from openadapt_flow.expected_work.report_html import summary_line
@@ -116,16 +157,20 @@ def cmd_expected_reconcile(args: argparse.Namespace) -> int:
         arrivals = load_rows(args.arrivals, wrapper="arrivals")
         if not arrivals:
             raise ValueError("the arrival list is empty, so nothing can be accounted")
+        accounting = reconcile_arrivals(
+            spec,
+            arrivals,
+            SnapshotDestinationReader.load(spec, args.destination),
+            now=now,
+        )
+        # Opened only now, so nothing a worker wrote can reach the accounting.
         claims = (
             parse_worker_claims(load_rows(args.worker_log, wrapper="claims"))
             if args.worker_log
             else None
         )
-        report = build_report(
-            spec,
-            arrivals,
-            SnapshotDestinationReader.load(spec, args.destination),
-            now=now,
+        report = assemble_report(
+            accounting,
             worker_claims=claims,
             sample_size=args.sample_size,
             seed=args.seed,
@@ -134,8 +179,7 @@ def cmd_expected_reconcile(args: argparse.Namespace) -> int:
             "json": report.model_dump_json(indent=2) + "\n",
             "html": render_html(report),
         }
-        for kind, path in outputs.items():
-            _write_private(path, texts[kind])
+        _publish({path: texts[kind] for kind, path in outputs.items()})
     except (OSError, ValueError, OverflowError) as exc:
         print(f"expected-reconcile: {exc}", file=sys.stderr)
         return 3
@@ -145,6 +189,9 @@ def cmd_expected_reconcile(args: argparse.Namespace) -> int:
         "Unmatched destination records: "
         + ("not checked" if records is None else str(len(records)))
     )
+    unsure = report.accounting.uncertain_destination_records
+    if unsure:
+        print(f"Records with no certain arrival: {len(unsure)}")
     if report.worker_overlay is not None:
         print(f"False worker completion claims: {report.false_completion_items}")
     print(f"Spot check: {report.spot_check.spot_check_status}")

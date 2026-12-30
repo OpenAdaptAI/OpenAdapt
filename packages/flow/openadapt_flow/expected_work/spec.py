@@ -12,10 +12,11 @@ import json
 from collections.abc import Mapping
 from datetime import datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Hashable, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from openadapt_flow.runtime.effects.readback_values import (
     Comparison,
@@ -38,6 +39,32 @@ _VALUE_KIND: dict[str, ValueKind] = {
 
 class ExpectedWorkError(ValueError):
     """The spec or an input file can't be used. Nothing was reconciled."""
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):  # type: ignore[misc]
+    """``SafeLoader`` that refuses a mapping with the same key twice."""
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Hashable, Any]:
+        # Merging (``<<``) rewrites the node with overridden names in it twice,
+        # and could hide a check, so a spec can't use it.
+        seen: set[Hashable] = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise yaml.constructor.ConstructorError(
+                    None, None, "a merge key (<<) can't be used", key_node.start_mark
+                )
+            key = self.construct_object(key_node, deep=True)
+            if not isinstance(key, Hashable):
+                continue  # refused by the base class
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"{key!r} is given twice", key_node.start_mark
+                )
+            seen.add(key)
+        made: dict[Hashable, Any] = super().construct_mapping(node, deep)
+        return made
 
 
 class _Closed(BaseModel):
@@ -153,12 +180,19 @@ class ExpectedWorkSpec(_Closed):
 
     @classmethod
     def load(cls, path: str | Path) -> "ExpectedWorkSpec":
-        import yaml
+        """Read a YAML or JSON (``.json``) spec. A name given twice in one
+        mapping is refused: only the last would count, so a check could
+        vanish without a word."""
 
         try:
-            raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            text = Path(path).read_text(encoding="utf-8-sig")
+            raw = (
+                parse_json(text)
+                if Path(path).suffix.lower() == ".json"
+                else yaml.load(text, Loader=_UniqueKeyLoader)  # a SafeLoader
+            )
             return cls.model_validate(raw)
-        except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
+        except (OSError, ValueError, RecursionError, yaml.YAMLError) as exc:
             raise ExpectedWorkError(f"spec {path}: {exc}") from exc
 
     def tz(self) -> tzinfo:
