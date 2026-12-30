@@ -177,6 +177,15 @@ def _publish(texts: dict[Path, str]) -> None:
                     shutil.copy2(path, backups[path])
             try:
                 for path in texts:
+                    for prev in published:
+                        try:
+                            collides = os.path.samefile(path, prev)
+                        except FileNotFoundError:
+                            collides = False
+                        if collides:
+                            raise ValueError(
+                                f"{path} is already an input or the other report"
+                            )
                     os.replace(staged[path], path)
                     published.append(path)
             except BaseException as exc:
@@ -210,27 +219,35 @@ def _publish(texts: dict[Path, str]) -> None:
                 raise cleanup_err
 
 
+def _canonical_name(name: str) -> str:
+    """Case- and decomposition-folded filename for collision screening."""
+
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
 def _same_physical_target(a: Path, b: Path, *, both_outputs: bool = False) -> bool:
-    """True when ``a`` and ``b`` point to the same physical file or output slot."""
+    """True when ``a`` and ``b`` point to the same physical file or output slot.
+
+    Only ``FileNotFoundError`` is treated as non-existence; unexpected
+    filesystem errors (e.g. ``EIO``, ``EACCES``) propagate so the CLI stops
+    instead of risking an overwrite.
+    """
 
     if a.resolve() == b.resolve():
         return True
     try:
         if os.path.samefile(a, b):
             return True
-    except OSError:
+    except FileNotFoundError:
         pass
     try:
         same_parent = os.path.samefile(a.parent, b.parent)
-    except OSError:
+    except FileNotFoundError:
         same_parent = False
     if same_parent:
         if a.name == b.name:
             return True
-        if both_outputs and (
-            unicodedata.normalize("NFC", a.name).casefold()
-            == unicodedata.normalize("NFC", b.name).casefold()
-        ):
+        if both_outputs and _canonical_name(a.name) == _canonical_name(b.name):
             return True
     return False
 

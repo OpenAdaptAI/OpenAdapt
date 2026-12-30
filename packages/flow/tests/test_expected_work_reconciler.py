@@ -1995,13 +1995,15 @@ def test_publish_lock_does_not_self_deadlock_on_directory_alias(
     if cli_expected_reconcile.fcntl is not None:
         other_dir = tmp_path / "reports_other"
         other_dir.mkdir()
+        real_resolved = real_dir.resolve()
+        other_resolved = other_dir.resolve()
         real_stat = os.stat
-        shared_st = real_stat(real_dir)
+        shared_st = real_stat(real_resolved)
         locked_fds: list[int] = []
         real_flock = cli_expected_reconcile.fcntl.flock
 
         def _fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-            if Path(path) in (real_dir.resolve(), other_dir.resolve()):
+            if Path(path) in (real_resolved, other_resolved):
                 return shared_st
             return real_stat(path, *args, **kwargs)
 
@@ -2057,26 +2059,30 @@ def test_cli_refuses_physical_alias_overwriting_input_or_other_output(
     assert int(args.func(args)) == 3
     assert dst.read_text(encoding="utf-8") == original_dst
 
-    # Case-differing output filenames in the same physical dir must be refused on all OSes.
-    argv_case_out = [
-        "expected-reconcile",
-        "--spec",
-        str(FIXTURES / "referral_intake.yaml"),
-        "--arrivals",
-        str(arr),
-        "--destination",
-        str(dst),
-        "--now",
-        NOW.isoformat(),
-        "--out-json",
-        str(reports / "report.out"),
-        "--out-html",
-        str(reports / "REPORT.OUT"),
-    ]
-    args_case_out = build_parser().parse_args(argv_case_out)
-    assert int(args_case_out.func(args_case_out)) == 3
-    assert not (reports / "report.out").exists()
-    assert not (reports / "REPORT.OUT").exists()
+    # Case-differing output filenames (ASCII and Unicode Greek) in the same physical dir.
+    for left_name, right_name in (
+        ("report.out", "REPORT.OUT"),
+        ("Μαΐου.out", "Μαΐου.out".upper()),
+    ):
+        argv_case_out = [
+            "expected-reconcile",
+            "--spec",
+            str(FIXTURES / "referral_intake.yaml"),
+            "--arrivals",
+            str(arr),
+            "--destination",
+            str(dst),
+            "--now",
+            NOW.isoformat(),
+            "--out-json",
+            str(reports / left_name),
+            "--out-html",
+            str(reports / right_name),
+        ]
+        args_case_out = build_parser().parse_args(argv_case_out)
+        assert int(args_case_out.func(args_case_out)) == 3
+        assert not (reports / left_name).exists()
+        assert not (reports / right_name).exists()
 
     # Case-insensitive directory alias (macOS/Windows): REPORTS/destination.jsonl vs reports/destination.jsonl.
     upper_reports = tmp_path / "REPORTS"
@@ -2198,3 +2204,39 @@ def test_publish_lock_windows_uses_global_mutex_and_stops_on_failure(
             {real_dir / "a.json": "j", real_dir / "b.html": "h"}
         ):
             raise AssertionError("must not enter lock body")
+
+
+def test_cli_propagates_unexpected_oserror_during_alias_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """An EIO during physical alias detection must abort (exit 3) instead of overwriting."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    arr = reports / "arrivals.jsonl"
+    dst = reports / "destination.jsonl"
+    arr.write_text(json.dumps(arrival(1)) + "\n", encoding="utf-8")
+    dst.write_text(json.dumps(record(1)) + "\n", encoding="utf-8")
+    original_dst = dst.read_text(encoding="utf-8")
+
+    def _boom_samefile(_a: Any, _b: Any) -> bool:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(cli_expected_reconcile.os.path, "samefile", _boom_samefile)
+    argv = [
+        "expected-reconcile",
+        "--spec",
+        str(FIXTURES / "referral_intake.yaml"),
+        "--arrivals",
+        str(arr),
+        "--destination",
+        str(dst),
+        "--now",
+        NOW.isoformat(),
+        "--out-json",
+        str(reports / "out.json"),
+    ]
+    args = build_parser().parse_args(argv)
+    assert int(args.func(args)) == 3
+    assert dst.read_text(encoding="utf-8") == original_dst
+    assert not (reports / "out.json").exists()
+    _ = capsys.readouterr()
