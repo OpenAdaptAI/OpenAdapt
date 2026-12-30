@@ -911,7 +911,10 @@ def _table_without(row: int) -> bytes:
 
 @pytest.mark.parametrize("size", [(150, 44), (160, 64), (96, 96), (60, 24)])
 @pytest.mark.parametrize("erased", [True, False])
-@pytest.mark.parametrize("off_centre", [(0, 0), (0, -10), (0, 10), (24, -10), (24, 10)])
+@pytest.mark.parametrize(
+    "off_centre",
+    [(0, 0), (0, -10), (0, 10), (24, 0), (24, -10), (24, 10), (25, -10), (25, 10)],
+)
 def test_an_emptied_cell_gets_no_click(tmp_path, size, erased, off_centre):
     """P1.3: the rows and rules around the cell are not the target.
 

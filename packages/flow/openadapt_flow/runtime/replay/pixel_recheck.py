@@ -223,12 +223,27 @@ class PointerChecks(_Base):
         if encoded is None:
             return ""
         px, py = px - left, py - top
-        label: list[tuple[Region, str]] = []
+        candidates: list[tuple[Region, str]] = []
         others: list[tuple[Region, str]] = []
         for found in self.vision.ocr(encoded):
             x, y, w, h = (int(v) for v in found.region)
             at_point = x - h <= px <= x + w + h and y - h / 2 <= py <= y + h * 1.5
-            (label if at_point else others).append(((x, y, w, h), str(found.text)))
+            (candidates if at_point else others).append(((x, y, w, h), str(found.text)))
+        if not candidates:
+            return ""
+
+        def _dist_to_point(item: tuple[Region, str]) -> tuple[int, float]:
+            bx, by, bw, bh = item[0]
+            inside = 0 if (bx <= px <= bx + bw and by <= py <= by + bh) else 1
+            dx = max(bx - px, 0, px - (bx + bw))
+            dy = max(by - py, 0, py - (by + bh))
+            return (inside, float(dx * dx + dy * dy))
+
+        # Seed with ONLY the single closest box to the click point so two
+        # separate controls near the point must still pass _same_label().
+        candidates.sort(key=_dist_to_point)
+        label: list[tuple[Region, str]] = [candidates[0]]
+        others.extend(candidates[1:])
         for piece in label:  # grows while pieces of the label are found
             joined = [o for o in others if _same_label(piece[0], o[0], pixels)]
             label.extend(joined)

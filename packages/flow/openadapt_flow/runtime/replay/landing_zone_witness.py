@@ -290,30 +290,24 @@ def _detail(gray: np.ndarray) -> np.ndarray:
 
 
 def _core_radius(reference: np.ndarray) -> Optional[int]:
-    """Half side of the smallest square at the click with detail in it.
-
-    Searches only inside the crop's interior (never expanding past half the
-    smaller dimension on large crops) so an empty button's outer border does
-    not masquerade as target detail at the click point.
-    """
+    """Half side of the smallest square at the click with detail in it."""
     detail = _detail(reference)
     h, w = int(detail.shape[0]), int(detail.shape[1])
     cy, cx = h // 2, w // 2
-    # Keep away from the outer border on crops big enough to hold an empty button outline.
-    max_r = min(h, w) // 2 if min(h, w) <= 28 else max(12, min(h, w) // 2 - 10)
+    # Reject an empty button outline whose interior (central half) has zero detail
+    # on larger crops (e.g. an empty button with its outer border 9px inside).
+    if min(h, w) > 28:
+        inner = detail[h // 4 : h - h // 4, w // 4 : w - w // 4]
+        if float(inner.std()) < _DETAIL_STD / 2:
+            return None
     for radius in _CORE_RADII:
-        if radius > max_r:
-            continue
         core = detail[
             max(0, cy - radius) : cy + radius, max(0, cx - radius) : cx + radius
         ]
         if float(core.std()) >= _DETAIL_STD:
             return radius
-    if min(h, w) <= 28:
-        # On tight crops (e.g. 60x24) where an off-center click puts the label
-        # toward one side of the 24px strip, allow detail anywhere inside the crop.
-        if float(detail.std()) >= _DETAIL_STD / 2:
-            return min(h, w) // 2
+    if min(h, w) <= 28 and float(detail.std()) >= _DETAIL_STD / 2:
+        return min(h, w) // 2
     return None
 
 
@@ -418,6 +412,18 @@ def _patch_similarity(
         if not parts:
             continue
         want = _detail(template)
+        # Also track blank interior tiles of the reference so an empty button
+        # reference cannot match a live button with new text (e.g. "Delete").
+        blank_tiles: list[tuple[int, int, int, int]] = []
+        cols = max(2, vw // 24) if vw >= 24 else 1
+        rows = max(2, vh // 16) if vh >= 16 else 1
+        for r in range(rows):
+            ry0, ry1 = (r * vh) // rows, ((r + 1) * vh) // rows
+            for c in range(cols):
+                rx0, rx1 = (c * vw) // cols, ((c + 1) * vw) // cols
+                if rx1 - rx0 >= 4 and ry1 - ry0 >= 4:
+                    if float(want[ry0:ry1, rx0:rx1].std()) < _DETAIL_STD / 2:
+                        blank_tiles.append((rx0, ry0, rx1 - rx0, ry1 - ry0))
         for sign in (1, -1) if allow_inverted else (1,):
             signed = sign * scores
             for flat in np.argsort(signed, axis=None)[: -_CORE_OFFSETS - 1 : -1]:
@@ -425,9 +431,6 @@ def _patch_similarity(
                 score = float(signed[oy, ox])
                 if score <= best:
                     continue
-                # Compute detail on the exact aligned vw x vh candidate patch
-                # (same geometry as ``want``) so an intact small crop matches
-                # 1.000 without neighboring-row median distortion.
                 candidate_detail = _detail(window[oy : oy + vh, ox : ox + vw])
                 for cx, cy, cw, ch in parts:
                     if score <= best:
@@ -438,6 +441,12 @@ def _patch_similarity(
                     else:
                         shown = want[cy : cy + ch, cx : cx + cw]
                         score = min(score, sign * _ncc(shown, got))
+                if score > best:
+                    for cx, cy, cw, ch in blank_tiles:
+                        got = candidate_detail[cy : cy + ch, cx : cx + cw]
+                        if float(got.std()) >= _DETAIL_STD:
+                            score = 0.0  # new text/detail appeared where reference was blank
+                            break
                 if sign == 1 or score >= _MIN_INVERTED:
                     best = max(best, score)
         if best >= _CLEAR_MATCH:
