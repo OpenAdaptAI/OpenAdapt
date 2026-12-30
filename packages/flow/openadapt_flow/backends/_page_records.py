@@ -34,6 +34,14 @@ def _route(url: str) -> tuple[str, str, Optional[int], str]:
     )
 
 
+def disarm_dispatch_witness(scope: Any, witness: str) -> None:
+    """Remove a click-landing listener that a refused dispatch left armed."""
+    try:
+        scope.evaluate("key => { const r = window[key]; if (r) r(); }", witness)
+    except Exception:  # Navigation destroys the listener.
+        pass
+
+
 @dataclass
 class _FrameBinding:
     scope: Any

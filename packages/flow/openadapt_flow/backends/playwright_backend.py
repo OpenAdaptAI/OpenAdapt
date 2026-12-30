@@ -39,7 +39,7 @@ from openadapt_flow.backends._frame_js import (  # noqa: F401 - re-exported
     _PROJECT_FRAME_POINT_JS,
 )
 from openadapt_flow.backends._page_quiescence import PageQuiescence
-from openadapt_flow.backends._page_records import PageRecords
+from openadapt_flow.backends._page_records import PageRecords, disarm_dispatch_witness
 from openadapt_flow.backends._server_responses import ServerResponseLog
 from openadapt_flow.runtime.step_timing import timed_span
 
@@ -4946,14 +4946,8 @@ class PlaywrightBackend(PageRecords):
                 # attempt.  Trial failures are proven pre-dispatch refusals;
                 # only an exception from the subsequent real click is delivery
                 # uncertainty.
-                if double:
-                    token_locator.dblclick(
-                        timeout=remaining_ms() if remaining_ms else 1000, trial=True
-                    )
-                else:
-                    token_locator.click(
-                        timeout=remaining_ms() if remaining_ms else 1000, trial=True
-                    )
+                click = token_locator.dblclick if double else token_locator.click
+                click(timeout=remaining_ms() if remaining_ms else 1000, trial=True)
             except Exception as exc:
                 raise StructuralResolutionRefused(
                     "guarded DOM target was unactionable during its pre-dispatch trial"
@@ -4994,10 +4988,7 @@ class PlaywrightBackend(PageRecords):
             # No click began if this check raises.
             timeout_ms = remaining_ms() if remaining_ms else 1000
             try:
-                if double:
-                    token_locator.dblclick(timeout=timeout_ms)
-                else:
-                    token_locator.click(timeout=timeout_ms)
+                click(timeout=timeout_ms)
             except Exception as exc:
                 # Every structural/context/identity check above happens before
                 # this call.  Once Playwright begins its action, an exception
@@ -5026,12 +5017,7 @@ class PlaywrightBackend(PageRecords):
             ) from exc
         finally:
             if witness is not None:
-                try:
-                    guard.scope.evaluate(
-                        "key => { const r = window[key]; if (r) r(); }", witness
-                    )
-                except Exception:  # Navigation destroys the listener.
-                    pass
+                disarm_dispatch_witness(guard.scope, witness)
             self._cleanup_guard(guard.token, guard.scope)
         return ActionDeliveryReceipt(
             receipt_id=f"playwright-{uuid.uuid4().hex}",
