@@ -1316,6 +1316,7 @@ def _on_windows(monkeypatch, user32: _FakeUser32, button: _FakeControl) -> None:
     monkeypatch.setitem(sys.modules, "comtypes", types.SimpleNamespace(client=client))
     monkeypatch.setattr(agent_server.os, "name", "nt")
     monkeypatch.setattr(agent_server, "_user32_factory", lambda: user32)
+    monkeypatch.setitem(agent_server._KEY_TARGET, "process", None)
 
 
 def _fingerprint() -> str:
@@ -1340,12 +1341,12 @@ def test_a_key_after_a_native_click_stays_in_the_clicked_app(
 ) -> None:
     import openadapt_flow.backends.win_agent.server as agent_server
 
-    # An earlier physical click was in another app.
-    monkeypatch.setitem(agent_server._KEY_TARGET, "process", 404)
     pressed: list[str] = []
     sys.modules["pyautogui"].press = pressed.append
     user32, button = _FakeUser32(), _save_button()
     _on_windows(monkeypatch, user32, button)
+    # An earlier physical click was in another app.
+    monkeypatch.setitem(agent_server._KEY_TARGET, "process", 404)
     _act_click(_fingerprint())
 
     _perform_input({"action": "press", "keys": ["enter"]})
@@ -1356,6 +1357,30 @@ def test_a_key_after_a_native_click_stays_in_the_clicked_app(
         _perform_input({"action": "press", "keys": ["enter"]})
     assert caught.value.code == "input_focus_not_target"
     assert pressed == ["enter"]
+
+
+def test_keys_after_an_uncertain_invoke_belong_to_the_invoked_app(monkeypatch) -> None:
+    import openadapt_flow.backends.win_agent.server as agent_server
+
+    user32, button = _FakeUser32(), _save_button()
+    user32.classes[user32.hwnd] = "HwndWrapper[App;;1234]"  # takes the invoke path
+    _on_windows(monkeypatch, user32, button)
+    monkeypatch.setitem(agent_server._KEY_TARGET, "process", 404)
+    fingerprint = _fingerprint()
+
+    def refuse(code):
+        def invoke(_locator, _fingerprint):
+            raise AgentRequestError(503, code, "scripted")
+
+        monkeypatch.setattr(agent_server, "_invoke_off_thread", invoke)
+        with pytest.raises(AgentRequestError) as caught:
+            _act_click(fingerprint)
+        assert caught.value.code == code
+
+    refuse("uia_unavailable")  # nothing was sent
+    assert agent_server._KEY_TARGET["process"] == 404
+    refuse("delivery_uncertain")
+    assert agent_server._KEY_TARGET["process"] == 202
 
 
 def test_a_window_that_is_not_a_push_button_is_invoked_instead(monkeypatch) -> None:
