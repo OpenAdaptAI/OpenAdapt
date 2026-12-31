@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## v0.45.1 (2026-12-31)
+
+### Bug Fixes
+
+- **desktop**: run OpenAdapt Flow 4.4.0 in the installers. On Windows, a run can now stop when a person takes over the mouse or keyboard. Runs can pause for calls, and the target form can list open remote desktop windows and use the remote desktop presets. Checking a workflow without typing or clicking (`--stop-before-effect`) keeps working, as it did with Flow 4.3.0
+
+
 ## v0.45.0 (2026-12-30)
 
 ### Features
