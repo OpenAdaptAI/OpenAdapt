@@ -1,0 +1,269 @@
+{
+ "schema_version": "1.0",
+ "rules": [
+  {
+   "market": "TX",
+   "rule_id": "R_TX_STD_12",
+   "category": "commission",
+   "description": "TX new business pays 12% of gross premium."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_TX_SURPLUS_08",
+   "category": "commission",
+   "description": "TX surplus lines new business pays 8%."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_CA_STD_11",
+   "category": "commission",
+   "description": "CA new business pays 11% of gross premium."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_NY_STD_10",
+   "category": "commission",
+   "description": "NY new business pays 10% of gross premium."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_NY_SPLIT_CAP",
+   "category": "commission",
+   "description": "NY commission shared by two producers. The lead share is rounded half-up, the co-producer gets the remainder, and each share is capped at $625.00."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_FL_STD_10",
+   "category": "commission",
+   "description": "FL new business pays 10% of gross premium."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_FL_STORM_SURCHARGE",
+   "category": "commission",
+   "description": "FL policy with a storm surcharge pays 10% of premium excluding the surcharge, plus 2% of the surcharge."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_IL_STD_11",
+   "category": "commission",
+   "description": "IL new business pays 11% of gross premium."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_IL_RENEWAL_TIER",
+   "category": "commission",
+   "description": "IL renewals pay 5% in years 1-2, 7% in years 3-5 and 8% from year 6."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_RENEWAL_06",
+   "category": "commission",
+   "description": "Renewals outside IL pay 6%."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_RENEWAL_06",
+   "category": "commission",
+   "description": "Renewals outside IL pay 6%."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_RENEWAL_06",
+   "category": "commission",
+   "description": "Renewals outside IL pay 6%."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_RENEWAL_06",
+   "category": "commission",
+   "description": "Renewals outside IL pay 6%."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_OVERRIDE_L1_02",
+   "category": "override",
+   "description": "New business pays the producer's agency 2% of gross premium."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_OVERRIDE_L1_02",
+   "category": "override",
+   "description": "New business pays the producer's agency 2% of gross premium."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_OVERRIDE_L1_02",
+   "category": "override",
+   "description": "New business pays the producer's agency 2% of gross premium."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_OVERRIDE_L1_02",
+   "category": "override",
+   "description": "New business pays the producer's agency 2% of gross premium."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_OVERRIDE_L1_02",
+   "category": "override",
+   "description": "New business pays the producer's agency 2% of gross premium."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_OVERRIDE_L1_CAP",
+   "category": "override",
+   "description": "Agency override limited to the per-policy cap on the upline link ($1,500.00 unless set)."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_OVERRIDE_L1_CAP",
+   "category": "override",
+   "description": "Agency override limited to the per-policy cap on the upline link ($1,500.00 unless set)."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_OVERRIDE_L1_CAP",
+   "category": "override",
+   "description": "Agency override limited to the per-policy cap on the upline link ($1,500.00 unless set)."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_OVERRIDE_L1_CAP",
+   "category": "override",
+   "description": "Agency override limited to the per-policy cap on the upline link ($1,500.00 unless set)."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_OVERRIDE_L1_CAP",
+   "category": "override",
+   "description": "Agency override limited to the per-policy cap on the upline link ($1,500.00 unless set)."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_OVERRIDE_SPLIT",
+   "category": "override",
+   "description": "The 2% agency override divided between several agencies by contract share. Leftover cents go to the largest remainders."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_OVERRIDE_SPLIT",
+   "category": "override",
+   "description": "The 2% agency override divided between several agencies by contract share. Leftover cents go to the largest remainders."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_OVERRIDE_SPLIT",
+   "category": "override",
+   "description": "The 2% agency override divided between several agencies by contract share. Leftover cents go to the largest remainders."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_OVERRIDE_SPLIT",
+   "category": "override",
+   "description": "The 2% agency override divided between several agencies by contract share. Leftover cents go to the largest remainders."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_OVERRIDE_SPLIT",
+   "category": "override",
+   "description": "The 2% agency override divided between several agencies by contract share. Leftover cents go to the largest remainders."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_OVERRIDE_L2_01",
+   "category": "override",
+   "description": "New business pays the lead agency's master agency 1% of gross premium."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_OVERRIDE_L2_01",
+   "category": "override",
+   "description": "New business pays the lead agency's master agency 1% of gross premium."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_OVERRIDE_L2_01",
+   "category": "override",
+   "description": "New business pays the lead agency's master agency 1% of gross premium."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_OVERRIDE_L2_01",
+   "category": "override",
+   "description": "New business pays the lead agency's master agency 1% of gross premium."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_OVERRIDE_L2_01",
+   "category": "override",
+   "description": "New business pays the lead agency's master agency 1% of gross premium."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_CANCEL_PRORATA",
+   "category": "chargeback",
+   "description": "Cancellation recovers the unearned share of the original commission, by days left in a 365-day term. In CA this applies after day 90."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_CANCEL_PRORATA",
+   "category": "chargeback",
+   "description": "Cancellation recovers the unearned share of the original commission, by days left in a 365-day term. In CA this applies after day 90."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_CANCEL_PRORATA",
+   "category": "chargeback",
+   "description": "Cancellation recovers the unearned share of the original commission, by days left in a 365-day term. In CA this applies after day 90."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_CANCEL_PRORATA",
+   "category": "chargeback",
+   "description": "Cancellation recovers the unearned share of the original commission, by days left in a 365-day term. In CA this applies after day 90."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_CANCEL_PRORATA",
+   "category": "chargeback",
+   "description": "Cancellation recovers the unearned share of the original commission, by days left in a 365-day term. In CA this applies after day 90."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_CA_CLAWBACK_90D",
+   "category": "chargeback",
+   "description": "CA cancellation within 90 days of the effective date recovers the full commission."
+  },
+  {
+   "market": "TX",
+   "rule_id": "R_REVERSAL_NSF",
+   "category": "reversal",
+   "description": "Returned premium payment reverses the full original commission."
+  },
+  {
+   "market": "CA",
+   "rule_id": "R_REVERSAL_NSF",
+   "category": "reversal",
+   "description": "Returned premium payment reverses the full original commission."
+  },
+  {
+   "market": "NY",
+   "rule_id": "R_REVERSAL_NSF",
+   "category": "reversal",
+   "description": "Returned premium payment reverses the full original commission."
+  },
+  {
+   "market": "FL",
+   "rule_id": "R_REVERSAL_NSF",
+   "category": "reversal",
+   "description": "Returned premium payment reverses the full original commission."
+  },
+  {
+   "market": "IL",
+   "rule_id": "R_REVERSAL_NSF",
+   "category": "reversal",
+   "description": "Returned premium payment reverses the full original commission."
+  }
+ ]
+}

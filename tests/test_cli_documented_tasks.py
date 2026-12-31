@@ -69,6 +69,9 @@ def test_wrap_help_is_discovered_as_an_actual_launcher_command():
     assert cli.main.commands["mcpify"] is cli.mcpify
     assert "wrap" not in choices
     assert "kernel" not in choices
+    assert "parity" in names
+    assert cli.main.commands["parity"] is cli.parity
+    assert "parity" not in choices
     assert "mcpify" not in choices
     assert "audit" in names
     assert cli.main.commands["audit"] is cli.audit
@@ -76,7 +79,7 @@ def test_wrap_help_is_discovered_as_an_actual_launcher_command():
     assert "telemetry" in names
     assert cli.main.commands["telemetry"] is cli.telemetry
     assert "telemetry" not in choices
-    assert len(names) == 22
+    assert len(names) == 23
 
 
 def test_review_brief_comes_from_the_unmodified_canonical_generator():

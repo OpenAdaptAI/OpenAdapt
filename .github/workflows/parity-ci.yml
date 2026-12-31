@@ -1,0 +1,76 @@
+name: Parity CI
+
+# openadapt-parity (packages/parity) and the synthetic insurance benchmark that
+# exercises it (benchmarks/insurance_mga_legacy). Both use the parity lockfile,
+# because neither has runtime dependencies and they share the same dev tools.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'packages/parity/**'
+      - 'benchmarks/insurance_mga_legacy/**'
+      - '.github/workflows/parity-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/parity/**'
+      - 'benchmarks/insurance_mga_legacy/**'
+      - '.github/workflows/parity-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parity-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  parity:
+    name: parity (tests, lint, types, compare gate)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.32"
+          enable-cache: true
+          cache-dependency-glob: packages/parity/uv.lock
+      - name: Install from the lock
+        run: |
+          uv sync --locked --extra dev --python 3.12 --project packages/parity
+          echo "$GITHUB_WORKSPACE/packages/parity/.venv/bin" >> "$GITHUB_PATH"
+      - name: Test openadapt-parity
+        working-directory: packages/parity
+        run: python -m pytest -q
+      - name: Test the insurance benchmark
+        if: ${{ !cancelled() }}
+        working-directory: benchmarks/insurance_mga_legacy
+        run: python -m pytest -q
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: |
+          ruff check packages/parity benchmarks/insurance_mga_legacy
+          ruff format --check packages/parity benchmarks/insurance_mga_legacy
+      - name: Type-check openadapt-parity
+        if: ${{ !cancelled() }}
+        working-directory: packages/parity
+        run: mypy
+      - name: Type-check the insurance benchmark
+        if: ${{ !cancelled() }}
+        working-directory: benchmarks
+        run: mypy --config-file insurance_mga_legacy/pyproject.toml -p insurance_mga_legacy
+      - name: Check the compare gate
+        if: ${{ !cancelled() }}
+        run: python packages/parity/scripts/check_gate.py benchmarks/insurance_mga_legacy/data

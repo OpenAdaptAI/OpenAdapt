@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from openadapt_desktop import child_process
@@ -57,18 +58,30 @@ def open_url(url: str) -> None:
         valid = False
     if not valid:
         raise RuntimeError("Refusing to open an invalid web URL.")
+    _launch(url)
+
+
+def open_html_file(path: Path) -> None:
+    """Open a local HTML file with the system's default handler for it."""
+    resolved = path.resolve()
+    if resolved.suffix.lower() != ".html" or not resolved.is_file():
+        raise RuntimeError("Refusing to open a path that is not an HTML file.")
+    _launch(str(resolved))
+
+
+def _launch(target: str) -> None:
     try:
         if sys.platform == "win32":
             startfile = getattr(os, "startfile", None)
             if startfile is None:
                 raise OSError("system handler unavailable")
-            startfile(url)
+            startfile(target)
         else:
             command = _command()
             if command is None:
                 raise OSError("system handler unavailable")
             child_process.run(
-                [*command, url],
+                [*command, target],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

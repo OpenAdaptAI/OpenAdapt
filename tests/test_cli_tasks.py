@@ -129,10 +129,11 @@ def test_launcher_route_table_matches_the_engine_source():
     # Native-only tasks must bind actual launcher commands and must never
     # masquerade as parser tasks supported by an older Flow.
     assert set(LAUNCHER_TASKS) == {
-        *("kernel", "mcpify", "wrap", "test", "diff", "audit", "telemetry"),
+        *("kernel", "parity", "mcpify", "wrap", "test", "diff", "audit", "telemetry"),
     }
     assert set(LAUNCHER_TASKS) <= set(cli.main.commands)
     assert cli.main.commands["kernel"] is cli.kernel
+    assert cli.main.commands["parity"] is cli.parity
     assert cli.main.commands["mcpify"] is cli.mcpify
     assert cli.main.commands["wrap"] is cli.wrap
     assert cli.main.commands["audit"] is cli.audit

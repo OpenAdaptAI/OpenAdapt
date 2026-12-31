@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "insurance-mga-legacy"
+version = "0.1.0"
+description = "Synthetic insurance MGA commission system with known-correct outputs, for testing cutover tools."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "OpenAdapt.AI" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.4"]
+
+[project.scripts]
+insurance-mga-generate = "insurance_mga_legacy.generate:main"
+insurance-mga-app = "insurance_mga_legacy.mock_legacy_app:main"
+
+[tool.setuptools]
+packages = ["insurance_mga_legacy"]
+package-dir = { "insurance_mga_legacy" = "." }
+
+[tool.setuptools.package-data]
+insurance_mga_legacy = ["py.typed", "data/*.json", "data/*.jsonl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# benchmarks/ is itself a package, so pytest would not put it on the path.
+pythonpath = [".."]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+strict = true
+
+[tool.ruff.lint.isort]
+known-first-party = ["insurance_mga_legacy"]
