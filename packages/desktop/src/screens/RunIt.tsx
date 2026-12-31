@@ -3,8 +3,11 @@
 // Items run one at a time through the local engine's run_item command, which
 // passes each item's values to Flow in a private file and records the result.
 // The batch stops when an item's save may have gone through, because nothing
-// may run blindly after an uncertain save. Items that stopped before saving go
-// to Needs you and the batch moves on.
+// may run blindly after an uncertain save. It also stops when a person took
+// over, a call started, or Flow marked the stop as a safety halt. Flow marks
+// most failed steps that way (a missing button, a wrong record), so in practice
+// the list goes on only after an item that never started or a stop without the
+// mark. Every stopped item goes to Needs you.
 //
 // With "Only ask a person about problems" on for this computer, any item that
 // needs a person stops the list there, so nothing after a problem runs until a
@@ -12,6 +15,7 @@
 // list (not built yet), so the rest of the items run as a new list.
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { onlyProblemsComeToYou } from "../lib/approvalMode";
+import { INTERRUPTED_BECAUSE } from "../lib/attention";
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { humanizeInput, plainResult, resultCopy, sentenceCase } from "../lib/outcomes";
 import { parseItems, type ParsedItem } from "../lib/parseItems";
@@ -26,14 +30,14 @@ import {
 import type {
   ApprovalModeState,
   ExecutionTarget,
+  InterruptedKind,
   QualificationParameter,
   RunItemResponse,
   TaskInputs,
   Workflow,
 } from "../lib/types";
-import { AutoSelectWorkflowPanel } from "../ui/AutoSelectWorkflowPanel";
 import { ExecutionTargetForm, TARGETS } from "../ui/ExecutionTargetForm";
-import { TicketWorkbenchPanel } from "../ui/TicketWorkbenchPanel";
+import { RequestWorkbenchPanel } from "../ui/RequestWorkbenchPanel";
 import { Button, Callout, Field, SegControl } from "../ui/primitives";
 import {
   Icon,
@@ -58,6 +62,17 @@ type ItemState =
       needsPerson: boolean;
     }
   | { state: "refused"; reason: string };
+
+/** Why the rest of the list mustn't run after this item, or null. */
+function stopsTheList(response: RunItemResponse): string | null {
+  const kind = response.item?.halt_kind;
+  if (kind && kind in INTERRUPTED_BECAUSE) {
+    return INTERRUPTED_BECAUSE[kind as InterruptedKind];
+  }
+  return response.report?.safety_halt
+    ? "OpenAdapt couldn't safely go on with this item."
+    : null;
+}
 
 function targetSummary(target: ExecutionTarget | null): string {
   if (!target) return "Not set";
@@ -89,12 +104,11 @@ export function RunIt({
   onResults: () => void;
   onRunningChange?: (running: boolean) => void;
   onSwitchWorkflow?: (workflowId: string) => void;
-  /** A run an agent proposed, for the person to check. Nothing starts by itself. */
+  /** A proposed run, for the person to check. Nothing starts by itself. */
   proposal?: IntentProposal;
 }) {
   const idPrefix = useId();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
-  const [allWorkflows, setAllWorkflows] = useState<Workflow[]>([]);
   const [inputs, setInputs] = useState<QualificationParameter[] | null>(null);
   // Values Check it said are the same on every item. The engine fills them
   // in; Run it doesn't ask for them.
@@ -106,17 +120,16 @@ export function RunIt({
   const [pasted, setPasted] = useState("");
   const [fileName, setFileName] = useState("");
   const [single, setSingle] = useState<Record<string, string>>({});
-  const pendingAutoFill = useRef<{
-    workflowId: string;
-    params: Record<string, string>;
-  } | null>(null);
   // While a proposal is open, its values are shown as proposed and can't be
   // edited, so what the person reads is what the engine checks and runs.
   const [openProposal, setOpenProposal] = useState<IntentProposal | null>(proposal ?? null);
   const [openRecord, setOpenRecord] = useState("");
   const [proposalError, setProposalError] = useState("");
   const expired = useExpired(openProposal);
-  const [autoSelectNotice, setAutoSelectNotice] = useState("");
+  const [warningsRead, setWarningsRead] = useState(false);
+  // The workflow whose inputs and target are on screen. Nothing runs while it
+  // differs from ``workflowId``.
+  const [loadedFor, setLoadedFor] = useState("");
   const [states, setStates] = useState<ItemState[]>([]);
   const [running, setRunning] = useState(false);
   const [finished, setFinished] = useState(false);
@@ -124,9 +137,19 @@ export function RunIt({
   const [mode, setMode] = useState<ApprovalModeState | null>(null);
   const [stoppedAt, setStoppedAt] = useState<number | null>(null);
   const stopRequested = useRef(false);
+  // Read by a proposal that arrives after a list has started.
+  const runningNow = useRef(false);
   const onlyProblems = onlyProblemsComeToYou(mode);
 
   useEffect(() => {
+    let stale = false;
+    // Nothing of the workflow that was open before may carry over.
+    setWorkflow(null);
+    setInputs(null);
+    setFixed({});
+    setTarget(null);
+    setLoadError("");
+    setDeploymentConfig("");
     void (async () => {
       const [list, details, approval] = await Promise.all([
         engineTry<Workflow[]>(CMD.GET_WORKFLOWS, {}, []),
@@ -141,9 +164,10 @@ export function RunIt({
           null,
         ),
       ]);
+      if (stale) return;
+      setLoadedFor(workflowId);
       setMode(approval && approval.ok ? approval : null);
       const wfList = Array.isArray(list) ? list : [];
-      setAllWorkflows(wfList);
       setWorkflow(wfList.find((item) => item.id === workflowId) ?? null);
       if (!details.ok) {
         setLoadError(details.error || "Desktop couldn't read this workflow's inputs.");
@@ -154,16 +178,18 @@ export function RunIt({
       setFixed(same);
       setInputs((details.inputs ?? []).filter((item) => !item.secret && !(item.name in same)));
       setTarget(details.target ?? { backend: "web" });
-      if (
-        pendingAutoFill.current &&
-        pendingAutoFill.current.workflowId === workflowId
-      ) {
-        setSource("one");
-        setSingle(pendingAutoFill.current.params);
-        pendingAutoFill.current = null;
-      }
     })();
+    return () => {
+      stale = true;
+    };
   }, [workflowId]);
+
+  // A new proposal from outside replaces the one on screen. Losing the prop
+  // when the screen switches workflow doesn't close the open one.
+  const proposalId = proposal?.proposal_id;
+  useEffect(() => {
+    if (proposal && proposalId !== openProposal?.proposal_id) showProposal(proposal);
+  }, [proposalId]);
 
   useEffect(() => {
     onRunningChange?.(running);
@@ -203,16 +229,25 @@ export function RunIt({
 
   const ready = parsed.items.filter((item) => item.problems.length === 0);
   const blocked = Boolean(workflow?.blocked);
+  const fromRequest = openProposal?.source === "work_request";
+  const warnings = openProposal?.warnings ?? [];
   const notReady = workflow !== null && workflow.readiness !== "ready";
   const canRun =
     !running &&
     !finished &&
+    loadedFor === workflowId &&
     ready.length > 0 &&
     !blocked &&
     !notReady &&
     target !== null &&
     !parsed.error &&
-    !(openProposal && (expired || (openProposal.record_sha256 && !openRecord.trim())));
+    !(
+      openProposal &&
+      (expired ||
+        openProposal.workflow_id !== workflowId ||
+        (warnings.length > 0 && !warningsRead) ||
+        (openProposal.record_sha256 && !openRecord.trim()))
+    );
 
   async function readFile(file: File) {
     setFileName(file.name);
@@ -223,6 +258,7 @@ export function RunIt({
   async function runAll() {
     if (!canRun || !target) return;
     stopRequested.current = false;
+    runningNow.current = true;
     setRunning(true);
     setFinished(false);
     setBatchNote("");
@@ -257,6 +293,7 @@ export function RunIt({
           // The engine checks the proposal again and uses it up as it starts.
           params.proposal_id = openProposal.proposal_id;
           if (openProposal.record_sha256) params.open_record = openRecord;
+          if (warnings.length > 0) params.warnings_read = warningsRead;
         }
         let response: RunItemResponse;
         try {
@@ -317,6 +354,14 @@ export function RunIt({
           );
           break;
         }
+        const because = stopsTheList(response);
+        if (because && plain.nothingWritten) {
+          setStoppedAt(item.position);
+          setBatchNote(
+            `${because} OpenAdapt stopped the list at item ${item.position + 1}. Nothing was saved for that item. Answer it in Needs you, then run the items after it as a new list.`,
+          );
+          break;
+        }
         if (onlyProblems && needsPerson) {
           // With the switch on, any item that needs a person stops the list.
           const label = response.item.label ? ` (${response.item.label})` : "";
@@ -343,9 +388,36 @@ export function RunIt({
                 : state,
             ),
       );
+      runningNow.current = false;
       setRunning(false);
       setFinished(!recordNotConfirmed);
     }
+  }
+
+  /** Put a proposal on screen in place of whatever was there. */
+  function showProposal(next: IntentProposal) {
+    startNewList();
+    setOpenProposal(next);
+  }
+
+  /** The request panel made a proposal. False when a list is running. */
+  function takeProposal(next: IntentProposal): boolean {
+    if (runningNow.current || (next.workflow_id !== workflowId && !onSwitchWorkflow)) return false;
+    showProposal(next);
+    if (next.workflow_id !== workflowId) onSwitchWorkflow?.(next.workflow_id);
+    return true;
+  }
+
+  /** Go back to the request, where the values can be changed and loaded again.
+   *  They don't become a plain list, which would lose the request's warnings
+   *  and its workspace. */
+  function backToRequest() {
+    if (openProposal) {
+      // If this fails, the proposal still can't start without a person, and it
+      // expires.
+      void engineTry(CMD.DISMISS_INTENT_PROPOSAL, { proposal_id: openProposal.proposal_id }, null);
+    }
+    startNewList();
   }
 
   /** Close the proposal and go on with its values as the person's own list. */
@@ -376,6 +448,7 @@ export function RunIt({
     setStoppedAt(null);
     setOpenProposal(null);
     setOpenRecord("");
+    setWarningsRead(false);
     setProposalError("");
   }
 
@@ -435,14 +508,22 @@ export function RunIt({
         </Callout>
       )}
 
+      {/* Hidden, not removed, while a proposal is open, so the request and its
+          draft are still there when the person comes back. */}
+      <div hidden={openProposal !== null} style={{ marginBottom: "var(--space-4)" }}>
+        <RequestWorkbenchPanel onProposal={takeProposal} onCheck={onCheck} disabled={running} />
+      </div>
+
       <section className="run-panel" aria-labelledby={`${idPrefix}-items`}>
         {openProposal && (
           <div className="proposal-review">
-            <h2 id={`${idPrefix}-items`}>What your agent proposed</h2>
+            <h2 id={`${idPrefix}-items`}>
+              {fromRequest ? "From your request" : "What your agent proposed"}
+            </h2>
             <ul className="write-list" aria-label="Values this run will use">
               {Object.entries(proposalValues(openProposal)).map(([name, value]) => (
                 <li key={name}>
-                  {sentenceCase(humanizeInput(name))}: <strong>{value}</strong>
+                  {sentenceCase(humanizeInput(name))}: <strong>{value || "(empty)"}</strong>
                   {name in fixed && " (same on every item)"}
                 </li>
               ))}
@@ -477,7 +558,25 @@ export function RunIt({
             )}
             {expired && !running && !finished && (
               <Callout tone="warn" title="This proposal expired">
-                Ask your agent for it again.
+                {fromRequest ? "Load it from the request again." : "Ask your agent for it again."}
+              </Callout>
+            )}
+            {warnings.length > 0 && !finished && (
+              <Callout tone="warn" title="Read this before you run it">
+                <ul>
+                  {warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={warningsRead}
+                    disabled={running || expired}
+                    onChange={(event) => setWarningsRead(event.target.checked)}
+                  />
+                  <span>I read these and the values are right.</span>
+                </label>
               </Callout>
             )}
             {proposalError && (
@@ -485,7 +584,15 @@ export function RunIt({
                 <span>{proposalError}</span>
               </div>
             )}
-            {!running && !finished && Object.keys(openProposal.params).length > 0 && (
+            {!running && !finished && fromRequest && (
+              <Button size="sm" onClick={backToRequest}>
+                Close and go back to the request
+              </Button>
+            )}
+            {!running &&
+              !finished &&
+              !fromRequest &&
+              Object.keys(openProposal.params).length > 0 && (
               <Button size="sm" onClick={() => void editValues()}>
                 Close the proposal and edit the values
               </Button>
@@ -494,38 +601,6 @@ export function RunIt({
         )}
         {!openProposal && (
           <>
-            <TicketWorkbenchPanel />
-            <AutoSelectWorkflowPanel
-              workflows={allWorkflows.length ? allWorkflows : workflow ? [workflow] : []}
-              currentWorkflowId={workflowId}
-              title="Find a workflow for a ticket"
-              onSelect={(matchedId, extracted) => {
-                setAutoSelectNotice("");
-                if (matchedId !== workflowId) {
-                  if (onSwitchWorkflow) {
-                    pendingAutoFill.current = {
-                      workflowId: matchedId,
-                      params: extracted,
-                    };
-                    onSwitchWorkflow(matchedId);
-                  } else {
-                    setAutoSelectNotice(
-                      `This request matched another workflow (${matchedId}). Open that workflow from Tasks before running.`,
-                    );
-                  }
-                  return;
-                }
-                if (Object.keys(extracted).length > 0) {
-                  setSource("one");
-                  setSingle((prev) => ({ ...prev, ...extracted }));
-                }
-              }}
-            />
-            {autoSelectNotice && (
-              <Callout tone="warn" title="Switch workflow before running">
-                {autoSelectNotice}
-              </Callout>
-            )}
             <div className="run-panel-head">
               <h2 id={`${idPrefix}-items`}>Items</h2>
               <SegControl options={sources} value={source} onChange={setSource} />
@@ -695,7 +770,15 @@ export function RunIt({
           <Button onClick={startNewList}>Start a new list</Button>
         ) : (
           <Button variant="primary" disabled={!canRun} onClick={() => void runAll()}>
-            {ready.length > 0 ? `Run ${plural(ready.length, "item")}` : "Run"}
+            {fromRequest
+              ? openProposal?.authority === "read_only"
+                ? "Run workflow (saves nothing)"
+                : onlyProblems
+                  ? "Run workflow"
+                  : "Run workflow (requires save approval)"
+              : ready.length > 0
+                ? `Run ${plural(ready.length, "item")}`
+                : "Run"}
           </Button>
         )}
       </div>

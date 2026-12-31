@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import { CMD, engineTry } from "../lib/engine";
+import {
+  capabilityOf,
+  useRuntimeCapabilities,
+  type RuntimeCapabilities,
+} from "../lib/runtimeCapabilities";
 import type {
   CapabilityReport,
   CapabilityState,
@@ -95,8 +100,11 @@ export function switchRdpTransport(
 ): ExecutionTarget {
   const shared = {
     rdp_readiness_text: current.rdp_readiness_text,
-    ...(current.human_yield ? { human_yield: true } : {}),
-    ...(current.pause_on_call ? { pause_on_call: true } : {}),
+    // An unchecked box is an answer too: it turns off an earlier "on".
+    ...(current.human_yield !== undefined ? { human_yield: current.human_yield } : {}),
+    ...(current.pause_on_call !== undefined
+      ? { pause_on_call: current.pause_on_call }
+      : {}),
   };
   return mode === "network"
     ? { backend: "rdp", rdp_host: "", ...shared }
@@ -134,6 +142,7 @@ export function ExecutionTargetForm({
   capabilities?: CapabilityReport | null;
 }) {
   const selected = TARGETS[target.backend];
+  const runtime = useRuntimeCapabilities();
   const rdpMode = rdpModeForTarget(target);
   const [fetched, setFetched] = useState<CapabilityReport | null>(null);
   const external = capabilities !== undefined;
@@ -166,6 +175,13 @@ export function ExecutionTargetForm({
     value: ExecutionTarget[K],
   ) {
     onChange({ ...target, [key]: value });
+  }
+
+  // One change for fields that belong together. Two setField calls in a row
+  // would both start from this render's target, and the second would undo
+  // the first.
+  function setFields(patch: Partial<ExecutionTarget>) {
+    onChange({ ...target, ...patch });
   }
 
   return (
@@ -206,6 +222,8 @@ export function ExecutionTargetForm({
         target={target}
         rdpMode={rdpMode}
         setField={setField}
+        setFields={setFields}
+        runtime={runtime}
         switchRdpMode={(mode) => onChange(switchRdpTransport(target, mode))}
         idPrefix={idPrefix}
         disabled={disabled}
@@ -219,6 +237,8 @@ function TargetFields({
   target,
   rdpMode,
   setField,
+  setFields,
+  runtime,
   switchRdpMode,
   idPrefix,
   disabled,
@@ -230,11 +250,14 @@ function TargetFields({
     key: K,
     value: ExecutionTarget[K],
   ) => void;
+  setFields: (patch: Partial<ExecutionTarget>) => void;
+  runtime: RuntimeCapabilities | null;
   switchRdpMode: (mode: RdpMode) => void;
   idPrefix: string;
   disabled: boolean;
   urlRequired: boolean;
 }) {
+  const presets = capabilityOf(runtime, "remote_window_presets");
   switch (target.backend) {
     case "web":
       return (
@@ -458,7 +481,11 @@ function TargetFields({
             <>
               <Field
                 label="Remote desktop preset"
-                hint="Optional outside-VDI preset. Runs strictly outside the remote desktop with nothing installed inside the VDI."
+                hint={
+                  presets.available
+                    ? "Optional. OpenAdapt works from this computer; nothing is installed in the remote desktop."
+                    : presets.reason
+                }
                 htmlFor={`${idPrefix}-rdp-preset`}
                 hintId={`${idPrefix}-rdp-preset-hint`}
               >
@@ -466,7 +493,8 @@ function TargetFields({
                   id={`${idPrefix}-rdp-preset`}
                   className="input"
                   value={target.rdp_preset ?? ""}
-                  disabled={disabled}
+                  // A preset that is already set can still be cleared.
+                  disabled={disabled || (!presets.available && !target.rdp_preset)}
                   aria-describedby={`${idPrefix}-rdp-preset-hint`}
                   onChange={(event) => {
                     const val = event.target.value as RdpPreset | "";
@@ -475,7 +503,11 @@ function TargetFields({
                 >
                   <option value="">Custom local client window</option>
                   {RDP_PRESETS.map((preset) => (
-                    <option key={preset.value} value={preset.value}>
+                    <option
+                      key={preset.value}
+                      value={preset.value}
+                      disabled={!presets.available}
+                    >
                       {preset.label}
                     </option>
                   ))}
@@ -483,9 +515,9 @@ function TargetFields({
               </Field>
               <HostWindowPicker
                 target={target}
-                setField={setField}
+                setFields={setFields}
                 idPrefix={`${idPrefix}-rdp`}
-                disabled={disabled}
+                disabled={disabled || !presets.available}
               />
               <Field
                 label="Client window owner"
@@ -508,6 +540,7 @@ function TargetFields({
           <RemoteWindowFields
             target={target}
             setField={setField}
+            runtime={runtime}
             idPrefix={`${idPrefix}-rdp`}
             showWindowTitle={rdpMode === "window"}
             disabled={disabled}
@@ -519,8 +552,8 @@ function TargetFields({
         <>
           <Callout tone="info" title="Open the session first">
             OpenAdapt targets the Citrix Workspace or Viewer window already
-            running on this computer. The default owner is selected for your
-            operating system.
+            running on this computer. To record, name that window below by its
+            owner or its title.
           </Callout>
           <Field
             label="Ready-screen text"
@@ -543,6 +576,7 @@ function TargetFields({
           <RemoteWindowFields
             target={target}
             setField={setField}
+            runtime={runtime}
             idPrefix={`${idPrefix}-citrix`}
             citrix
             showWindowTitle
@@ -556,6 +590,7 @@ function TargetFields({
 function RemoteWindowFields({
   target,
   setField,
+  runtime,
   idPrefix,
   citrix = false,
   showWindowTitle,
@@ -566,6 +601,7 @@ function RemoteWindowFields({
     key: K,
     value: ExecutionTarget[K],
   ) => void;
+  runtime: RuntimeCapabilities | null;
   idPrefix: string;
   citrix?: boolean;
   showWindowTitle: boolean;
@@ -631,8 +667,8 @@ function RemoteWindowFields({
       )}
       {showWindowTitle && (
         <Field
-          label="Isolated VDI session ID (optional)"
-          hint="Keeps workflow state, checkpoints, and local audit logs separate per client VDI."
+          label="Session name (optional)"
+          hint="A name for this remote session, kept with this workflow's settings. It doesn't change how a run works."
           htmlFor={`${idPrefix}-session-id`}
           hintId={`${idPrefix}-session-id-hint`}
         >
@@ -651,6 +687,7 @@ function RemoteWindowFields({
       <HumanYieldToggles
         target={target}
         setField={setField}
+        runtime={runtime}
         idPrefix={idPrefix}
         disabled={disabled}
       />
@@ -660,18 +697,17 @@ function RemoteWindowFields({
 
 function HostWindowPicker({
   target,
-  setField,
+  setFields,
   idPrefix,
   disabled,
 }: {
   target: ExecutionTarget;
-  setField: <K extends keyof ExecutionTarget>(
-    key: K,
-    value: ExecutionTarget[K],
-  ) => void;
+  setFields: (patch: Partial<ExecutionTarget>) => void;
   idPrefix: string;
   disabled: boolean;
 }) {
+  const [problem, setProblem] = useState("");
+  const [windowId, setWindowId] = useState("");
   const [windows, setWindows] = useState<HostWindowInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [checked, setChecked] = useState(false);
@@ -679,12 +715,18 @@ function HostWindowPicker({
   async function detectWindows() {
     setLoading(true);
     try {
-      const res = await engineTry<{ ok: boolean; windows?: HostWindowInfo[] }>(
+      const res = await engineTry<{
+        ok: boolean;
+        windows?: HostWindowInfo[];
+        error?: string;
+      }>(
         CMD.LIST_HOST_WINDOWS,
         { preset: target.rdp_preset ?? null },
-        { ok: false, windows: [] },
+        { ok: false, windows: [], error: "The local engine isn't answering." },
       );
-      setWindows(Array.isArray(res.windows) ? res.windows : []);
+      setWindowId("");
+      setWindows(res.ok && Array.isArray(res.windows) ? res.windows : []);
+      setProblem(res.ok ? "" : res.error || "Desktop couldn't look for open windows.");
       setChecked(true);
     } finally {
       setLoading(false);
@@ -705,7 +747,7 @@ function HostWindowPicker({
         </Button>
         {checked && windows.length === 0 && (
           <span className="page-sub">
-            No matching remote-desktop windows detected right now.
+            {problem || "No matching remote-desktop windows detected right now."}
           </span>
         )}
       </div>
@@ -714,21 +756,22 @@ function HostWindowPicker({
           id={`${idPrefix}-detected-window`}
           aria-label="Select detected VDI window"
           className="input"
-          defaultValue=""
+          value={windowId}
           disabled={disabled}
           onChange={(event) => {
-            const idx = Number(event.target.value);
-            const win = windows[idx];
+            const win = windows.find((w) => String(w.window_id) === event.target.value);
+            setWindowId(win ? String(win.window_id) : "");
             if (!win) return;
-            setField("rdp_window", win.owner);
-            if (win.title) {
-              setField("rdp_window_title", win.title);
-            }
+            // Together, and with no title left over from another window.
+            setFields({
+              rdp_window: win.owner,
+              rdp_window_title: win.title || undefined,
+            });
           }}
         >
           <option value="">Choose a running remote window...</option>
-          {windows.map((win, idx) => (
-            <option key={`${win.window_id}-${idx}`} value={String(idx)}>
+          {windows.map((win) => (
+            <option key={String(win.window_id)} value={String(win.window_id)}>
               {win.owner}
               {win.title ? ` - ${win.title}` : ""} ({win.preset})
             </option>
@@ -742,6 +785,7 @@ function HostWindowPicker({
 function HumanYieldToggles({
   target,
   setField,
+  runtime,
   idPrefix,
   disabled,
 }: {
@@ -750,9 +794,18 @@ function HumanYieldToggles({
     key: K,
     value: ExecutionTarget[K],
   ) => void;
+  runtime: RuntimeCapabilities | null;
   idPrefix: string;
   disabled: boolean;
 }) {
+  const takeover = capabilityOf(runtime, "human_yield");
+  const call = capabilityOf(runtime, "pause_on_call");
+  // A box that can't work can't be turned on, but one that is already on can
+  // be turned off. The engine refuses to run while it stays on.
+  const stuck =
+    runtime !== null &&
+    ((target.human_yield && !takeover.available) ||
+      (target.pause_on_call && !call.available));
   return (
     <div className="field">
       <label className="check" htmlFor={`${idPrefix}-human-yield`}>
@@ -760,25 +813,42 @@ function HumanYieldToggles({
           id={`${idPrefix}-human-yield`}
           type="checkbox"
           checked={Boolean(target.human_yield)}
-          disabled={disabled}
+          disabled={disabled || (!takeover.available && !target.human_yield)}
+          aria-describedby={`${idPrefix}-human-yield-reason`}
           onChange={(event) => setField("human_yield", event.target.checked)}
         />
         <span>
           Pause immediately when I move the mouse or type (human takeover)
         </span>
       </label>
+      {!takeover.available && (
+        <p className="page-sub" id={`${idPrefix}-human-yield-reason`}>
+          {takeover.reason}
+        </p>
+      )}
       <label className="check" htmlFor={`${idPrefix}-pause-on-call`}>
         <input
           id={`${idPrefix}-pause-on-call`}
           type="checkbox"
           checked={Boolean(target.pause_on_call)}
-          disabled={disabled}
+          disabled={disabled || (!call.available && !target.pause_on_call)}
+          aria-describedby={`${idPrefix}-pause-on-call-reason`}
           onChange={(event) => setField("pause_on_call", event.target.checked)}
         />
         <span>
           Auto-pause while a microphone or call (Teams, Zoom, Meet) is active
         </span>
       </label>
+      {!call.available && (
+        <p className="page-sub" id={`${idPrefix}-pause-on-call-reason`}>
+          {call.reason}
+        </p>
+      )}
+      {stuck && (
+        <Callout tone="warn" title="A setting that can't work here is on">
+          OpenAdapt won't start a run until you turn it off.
+        </Callout>
+      )}
     </div>
   );
 }

@@ -2,6 +2,9 @@
 
 import type { EdgeKind, NodeKind } from "@openadapt/program-graph";
 import type { PlainResultKey } from "./outcomes";
+import type { InterruptedKind } from "./platformTypes";
+
+export * from "./platformTypes";
 
 export type DeploymentLane = "cloud" | "byoc";
 export type TargetBackend =
@@ -97,26 +100,6 @@ export interface LocalModelsDetectResult {
   installed_models: string[];
   recommendations: LocalModelRecommendation[];
   download_job: ModelDownloadJobState;
-}
-
-export interface AutoSelectWorkflowCandidate {
-  workflow_id: string;
-  workflow_name: string;
-  score: number;
-  reason: string;
-}
-
-export interface AutoSelectWorkflowResult {
-  ok: boolean;
-  matched_workflow_id: string | null;
-  matched_workflow_name: string | null;
-  confidence: number;
-  reason: string;
-  extracted_params: Record<string, string>;
-  flagged_instructions: string[];
-  mode: "llm" | "heuristic";
-  candidates: AutoSelectWorkflowCandidate[];
-  error?: string | null;
 }
 
 /**
@@ -260,7 +243,13 @@ export interface WorkItem {
   nothing_written: boolean;
   execution_outcome?: string | null;
   transaction_outcome?: string | null;
-  halt_kind?: "wrong_record" | "screen_changed" | "save_not_confirmed" | "other" | null;
+  halt_kind?:
+    | "wrong_record"
+    | "screen_changed"
+    | "save_not_confirmed"
+    | InterruptedKind
+    | "other"
+    | null;
   halt_step?: string;
   halt_reason?: string;
   expected?: string;
@@ -1099,6 +1088,8 @@ export interface RunReport {
   /** Flow's transaction outcome, forwarded only when consistent with `outcome`. */
   transaction_outcome?: string | null;
   stop_kind?: WorkItem["halt_kind"];
+  /** Flow marked a step of this run as a safety halt. */
+  safety_halt?: boolean;
   pre_action_refusal: false;
   error?: string;
   run_id: string;
@@ -1375,7 +1366,14 @@ export interface ApproverKeyStatus {
 export interface StopCard {
   schema: "openadapt.desktop-stop-card/v1";
   card_id: string;
-  kind: "approve_save" | "same_record" | "confirm_save" | "halted" | "rearm_problems_only" | "exception";
+  kind:
+    | "approve_save"
+    | "same_record"
+    | "confirm_save"
+    | "halted"
+    | "resume_checkpoint"
+    | "rearm_problems_only"
+    | "exception";
   /** With kind "exception": the run's closed exception kind (second_factor, ...). */
   exception_kind?:
     | "second_factor"
@@ -1385,7 +1383,7 @@ export interface StopCard {
     | "possible_duplicate"
     | "ambiguous_record"
     | "cannot_complete";
-  source: { type: "item" | "approval" | "switch" | "exception"; id: string; [key: string]: unknown };
+  source: { type: "item" | "approval" | "switch" | "exception" | "resume"; id: string; [key: string]: unknown };
   workflow_id: string;
   task_name: string;
   label: string;

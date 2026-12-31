@@ -375,7 +375,7 @@ describe("the card shows what will be saved", () => {
     expect(q("#evidence")!.classList).toContain("big");
   });
 
-  // The shapes Flow 2.4.1's console sends (Desktop 0.31.0 pins it): no
+  // The shapes Flow 2.4.1's console sends (Desktop 0.31.0 to 0.44.0 pinned it): no
   // values_checked, no sources, and its own "exactly" explanation.
   const OLD_EXPLANATION =
     "This is exactly what OpenAdapt will save. Before it saves, it reads the form again; if anything changed, it stops and asks again.";

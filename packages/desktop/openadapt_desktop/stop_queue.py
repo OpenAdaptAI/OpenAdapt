@@ -22,6 +22,9 @@ Cards come from three places:
   saved, run again, ...), with the same evidence checks. Desktop signs a
   decision receipt over the card ids and the choice with the approver key
   first, so every answer names a registered approver.
+* ``resume_checkpoint``: an item whose run a person, a call or another program
+  interrupted before anything was saved. Its answers are the ``halted`` ones
+  while Flow can't continue such a run, and the card says so.
 * ``rearm_problems_only``: a task whose "only ask about problems" switch went
   off, when a signed re-arm is available.
 * ``exception``: a card any agent's run opened in Flow's exception registry
@@ -438,7 +441,12 @@ def card_for_resume(state: dict) -> dict[str, Any] | None:
     capture, manual pause, or emergency stop), the isolated VDI session ID,
     the last validated checkpoint ID, and any prompt-injection flags from
     ``ApprovalProvenance`` so the operator explicitly authorizes resume.
+
+    ``resume_unavailable`` says why the run can't be continued. The card then
+    needs no checkpoint and offers what can be done with its ``item`` instead.
     """
+    if isinstance(state, dict) and state.get("paused") and state.get("resume_unavailable"):
+        return _card_for_interrupted_item(state)
     checkpoint = state.get("checkpoint") if isinstance(state, dict) else None
     if not state.get("paused") or not isinstance(checkpoint, dict):
         return None
@@ -523,6 +531,63 @@ def card_for_resume(state: dict) -> dict[str, Any] | None:
         "status": "waiting",
     }
     return _seal(card)
+
+
+_INTERRUPTED_BECAUSE = {
+    "human_yield": "You moved the mouse or typed, so OpenAdapt stopped.",
+    "call_pause": "A microphone or call was active, so OpenAdapt stopped.",
+    "manual_pause": "The run was paused by hand.",
+    "emergency_stop": "The emergency stop was used.",
+    "preempted": "The run was interrupted before its next step.",
+}
+
+_RUN_FROM_START = Choice(
+    "retry",
+    "Run it again from the start",
+    "OpenAdapt runs the whole item again, with every check. Nothing was saved.",
+    "retry",
+)
+
+
+def _card_for_interrupted_item(state: dict) -> dict[str, Any] | None:
+    """An interrupted item whose run can't go on from where it stopped."""
+
+    item = state.get("item")
+    if not isinstance(item, dict) or not item.get("nothing_written"):
+        return None
+    reason = str(state.get("pause_reason") or "preempted")
+    table = {**_ITEM_CHOICES["halted"], "retry": _RUN_FROM_START}
+    choices = [table[action] for action in item.get("actions") or [] if action in table]
+    if not choices:
+        return None
+    because = _INTERRUPTED_BECAUSE.get(reason, _INTERRUPTED_BECAUSE["preempted"])
+    return _seal(
+        {
+            "schema": CARD_SCHEMA,
+            "kind": "resume_checkpoint",
+            "source": {
+                "type": "resume",
+                "id": item["item_id"],
+                "item_id": item["item_id"],
+                "run_id": item.get("run_id"),
+                "workflow_id": item.get("workflow_id"),
+                "pause_reason": reason,
+                "hard_stop": reason == "emergency_stop",
+                "resumable": False,
+            },
+            "workflow_id": item.get("workflow_id") or "",
+            "task_name": item.get("task_name") or "",
+            "label": item.get("label") or "",
+            "question": "What should happen to this item?",
+            "summary": f"{because} Nothing was saved. {state['resume_unavailable']}",
+            "evidence": _item_evidence(item, "halted"),
+            "choices": [c.public() for c in [*choices, _LEAVE]],
+            "expires_at": None,
+            "created_at": item.get("created_at"),
+            "batch_key": None,
+            "status": item.get("status"),
+        }
+    )
 
 
 def card_for_rearm(switch: dict) -> dict[str, Any] | None:
@@ -712,6 +777,15 @@ _EXCEPTION_CHOICES: dict[str, tuple[Choice, ...]] = {
 EXCEPTION_KIND = "exception"
 
 
+def exception_choices(kind: str) -> list[dict[str, str]]:
+    """The answers a card of this kind offers, in Flow's card format."""
+
+    return [
+        {"id": c.id, "label": c.label, "consequence": c.consequence}
+        for c in _EXCEPTION_CHOICES[kind]
+    ]
+
+
 def card_for_exception(raw: dict) -> dict[str, Any] | None:
     """A card from Flow's exception registry as a queue card, or None.
 
@@ -778,7 +852,7 @@ def choice_for(card: dict, choice_id: str) -> Choice | None:
             return Choice("resume_from_checkpoint", "", "", "resume")
         if choice_id == "abort_run":
             return Choice("abort_run", "", "", "abort")
-        return None
+        return next((c for c in _ITEM_CHOICES["halted"].values() if c.id == choice_id), None)
     if card["kind"] == EXCEPTION_KIND:
         table = _EXCEPTION_CHOICES.get(str(card.get("exception_kind")), ())
         return next((c for c in table if c.id == choice_id), None)
@@ -821,6 +895,7 @@ def sort_cards(cards: list[dict]) -> list[dict]:
         EXCEPTION_KIND: 0,
         "confirm_save": 1,
         "same_record": 2,
+        "resume_checkpoint": 3,
         "halted": 3,
     }
     return sorted(
@@ -841,8 +916,10 @@ __all__ = [
     "card_for_exception",
     "card_for_item",
     "card_for_rearm",
+    "card_for_resume",
     "choice_for",
     "decision_message",
+    "exception_choices",
     "expired",
     "item_kind",
     "sort_cards",

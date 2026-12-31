@@ -168,7 +168,11 @@ CREATE TABLE IF NOT EXISTS work_items (
     -- Flow's PHI-free approval-mode block for the item (closed codes only).
     approval_json TEXT,
     -- What was typed and what the record check read, per field (sealed).
-    field_diffs_json TEXT DEFAULT ''
+    field_diffs_json TEXT DEFAULT '',
+    -- The request workspace and request the run started from, if any. A
+    -- workspace's proof report counts only runs linked to it.
+    workspace_id TEXT,
+    work_request_id TEXT
 );
 
 -- The keychain key that seals work-item values (openadapt_desktop/item_vault.py). Only
@@ -253,6 +257,9 @@ class IndexDB:
             self._conn.execute(
                 "ALTER TABLE work_items ADD COLUMN field_diffs_json TEXT DEFAULT ''"
             )
+        for column in ("workspace_id", "work_request_id"):
+            if column not in work_item_columns:
+                self._conn.execute(f"ALTER TABLE work_items ADD COLUMN {column} TEXT")
         self._conn.commit()
 
     # --- Work-item values at rest (openadapt_desktop/item_vault.py) ---
@@ -779,6 +786,8 @@ class IndexDB:
         inputs_json: str,
         inputs_digest: str,
         retry_of: str | None = None,
+        workspace_id: str | None = None,
+        work_request_id: str | None = None,
     ) -> None:
         """Record one queued item before its run starts.
 
@@ -792,8 +801,8 @@ class IndexDB:
         inputs_json = str(sealed["inputs_json"])
         self.conn.execute(
             "INSERT INTO work_items (item_id, batch_id, workflow_id, position, label,"
-            " inputs_json, inputs_digest, status, retry_of, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+            " inputs_json, inputs_digest, status, retry_of, created_at, workspace_id,"
+            " work_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
             (
                 item_id,
                 batch_id,
@@ -804,9 +813,34 @@ class IndexDB:
                 inputs_digest,
                 retry_of,
                 _now(),
+                workspace_id,
+                work_request_id,
             ),
         )
         self.conn.commit()
+
+    def list_run_evidence(
+        self, *, since: str | None = None, until: str | None = None
+    ) -> list[dict]:
+        """Outcomes of finished items in a period, with no record value.
+
+        Reads only columns that are never sealed, so it needs no keychain, and
+        has no row limit: a report built from it counts every run.
+        """
+        query = (
+            "SELECT item_id, batch_id, workflow_id, position, run_id, status,"
+            " execution_outcome, transaction_outcome, duration_s, created_at, finished_at,"
+            " approval_json, workspace_id FROM work_items WHERE execution_outcome IS NOT NULL"
+        )
+        params: list[object] = []
+        if since is not None:
+            query += " AND COALESCE(finished_at, created_at) >= ?"
+            params.append(since)
+        if until is not None:
+            query += " AND COALESCE(finished_at, created_at) < ?"
+            params.append(until)
+        rows = self.conn.execute(query + " ORDER BY created_at", params).fetchall()
+        return [dict(row) for row in rows]
 
     def get_work_item(self, item_id: str) -> dict | None:
         """Get one work item by ID."""

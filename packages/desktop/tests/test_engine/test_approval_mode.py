@@ -231,11 +231,12 @@ def _run(disp, member: str) -> dict:
 
 def test_desktop_has_no_command_that_turns_the_switch_on(task) -> None:
     disp, _db, _config, _digest = task
-    # ``pairing_switch`` is the only exception: it switches this computer's
-    # Cloud connection after a connect link, and never touches approval mode
-    # (see test_pairing_switch_cannot_change_approval_mode). Every other new
+    # Two exceptions never touch approval mode. ``pairing_switch`` switches this
+    # computer's Cloud connection after a connect link (see
+    # test_pairing_switch_cannot_change_approval_mode). ``revoke_scope_approval``
+    # takes back an app or site a person let Discovery observe. Every other new
     # command with "approval" or "switch" in its name must be added here.
-    not_approval_mode = {"pairing_switch"}
+    not_approval_mode = {"pairing_switch", "revoke_scope_approval"}
     commands = {
         name
         for name in disp._handlers

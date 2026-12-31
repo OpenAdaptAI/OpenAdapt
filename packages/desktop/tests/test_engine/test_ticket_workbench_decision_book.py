@@ -9,10 +9,30 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from openadapt_desktop import triage_service
 from openadapt_desktop.ticket_workbench import (
     TicketWorkbenchService,
     ticket_workbench_handlers,
 )
+
+
+@pytest.fixture(autouse=True)
+def no_real_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests must not depend on a model running on this computer."""
+
+    def refused(*_args: object, **_kwargs: object) -> None:
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(triage_service, "_default_chat_transport", refused)
+
+
+def _draft(svc: TicketWorkbenchService, client_id: str) -> dict:
+    """A real saved draft. Approval accepts nothing else."""
+    draft = svc.analyze_and_draft(client_id=client_id, ticket_text="VPN timeout error 809")
+    assert draft["ok"] is True, draft
+    return draft
 
 
 def test_decision_book_retention_is_opt_in_and_tracks_measured_timing(
@@ -22,26 +42,24 @@ def test_decision_book_retention_is_opt_in_and_tracks_measured_timing(
     created = svc.create_client(client_id="acme-msp", display_name="Acme MSP", retention_days=14)
     assert created["ok"] is True
 
-    # Default call: privacy-by-default -> NO decision_book.jsonl created, estimated basis
+    # Default call: privacy-by-default -> NO decision_book.jsonl created, no time claimed
     r1 = svc.record_approval_and_learn(
         client_id="acme-msp",
-        draft_id="draft-1",
+        draft_id=_draft(svc, "acme-msp")["draft_id"],
         decision="approved",
-        original_reply="Long initial draft reply.",
         final_reply="Short reply.",
     )
     assert r1["ok"] is True
     assert r1["decision_example_id"] is None
-    assert r1["time_saved_basis"] == "estimated"
+    assert r1["time_saved_basis"] == "none"
     book_path = tmp_path / "clients" / "acme-msp" / "decision_book.jsonl"
     assert not book_path.exists()
 
     # Opt-in retention + measured handling seconds + blind_entry flag
     r2 = svc.record_approval_and_learn(
         client_id="acme-msp",
-        draft_id="draft-2",
+        draft_id=_draft(svc, "acme-msp")["draft_id"],
         decision="approved",
-        original_reply="Draft: reset VPN gateway.",
         final_reply="Final: flush DNS then switch to secondary IKEv2 gateway.",
         measured_handling_seconds=42.5,
         retain_decision_examples=True,
@@ -68,7 +86,8 @@ def test_decision_book_retention_is_opt_in_and_tracks_measured_timing(
     assert rec["schema_version"] == "openadapt.decision-example/v1"
     assert rec["client_id"] == "acme-msp"
     assert rec["blind_entry"] is True
-    assert rec["proposed_output"] == "Draft: reset VPN gateway."
+    # The draft on disk, not text the caller sent.
+    assert "We received your request" in rec["proposed_output"]
     assert rec["reviewed_output"] == "Final: flush DNS then switch to secondary IKEv2 gateway."
     assert rec["provider_revision"]["model"] == "llama3.2:3b"
     assert len(rec["input_digest"]) == 64
@@ -83,12 +102,12 @@ def test_ipc_rejects_string_false_and_non_boolean_consent(tmp_path: Path) -> Non
     dispatcher = SimpleNamespace(config=SimpleNamespace(data_dir=tmp_path))
     handlers = ticket_workbench_handlers(dispatcher)
     handlers["create_msp_client"](client_id="strict-msp", retention_days=1)
+    svc = TicketWorkbenchService(tmp_path)
 
     res_str_false = handlers["approve_ticket_draft"](
         client_id="strict-msp",
-        draft_id="d-1",
+        draft_id=_draft(svc, "strict-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples="false",
         input_text="sensitive ticket",
@@ -98,12 +117,10 @@ def test_ipc_rejects_string_false_and_non_boolean_consent(tmp_path: Path) -> Non
     assert not (tmp_path / "clients" / "strict-msp" / "decision_book.jsonl").exists()
 
     # Service boundary also rejects non-bool values
-    svc = TicketWorkbenchService(tmp_path)
     res_direct = svc.record_approval_and_learn(
         client_id="strict-msp",
-        draft_id="d-2",
+        draft_id=_draft(svc, "strict-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples="false",  # type: ignore[arg-type]
     )
@@ -121,9 +138,8 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     before = time.time()
     r = svc.record_approval_and_learn(
         client_id="one-day-msp",
-        draft_id="d-cap",
+        draft_id=_draft(svc, "one-day-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples=True,
         retention_days=90,  # exceeds workspace policy of 1 day
@@ -150,9 +166,8 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     book_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
     r_no_opt = svc.record_approval_and_learn(
         client_id="one-day-msp",
-        draft_id="d-purge",
+        draft_id=_draft(svc, "one-day-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples=False,
     )
@@ -164,9 +179,8 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     svc.create_client(client_id="shrink-msp", retention_days=30)
     r_30 = svc.record_approval_and_learn(
         client_id="shrink-msp",
-        draft_id="d-30",
+        draft_id=_draft(svc, "shrink-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples=True,
         input_text="ticket body",
@@ -189,9 +203,8 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     meta_path.write_text("{corrupt-json", encoding="utf-8")
     r_corrupt = svc.record_approval_and_learn(
         client_id="shrink-msp",
-        draft_id="d-corrupt",
+        draft_id=_draft(svc, "shrink-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples=True,
     )
@@ -206,9 +219,8 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     svc.analyze_and_draft(client_id="deleted-meta", ticket_text="VPN timeout error 809")
     r_after_del = svc.record_approval_and_learn(
         client_id="deleted-meta",
-        draft_id="d-del",
+        draft_id=_draft(svc, "deleted-meta")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples=True,
     )
@@ -221,9 +233,8 @@ def test_retention_cap_and_independent_expiry_purge_and_symlink_refusal(
     book_path.symlink_to(outside)
     r_sym = svc.record_approval_and_learn(
         client_id="one-day-msp",
-        draft_id="d-sym",
+        draft_id=_draft(svc, "one-day-msp")["draft_id"],
         decision="approved",
-        original_reply="draft",
         final_reply="final",
         retain_decision_examples=True,
     )

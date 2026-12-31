@@ -278,7 +278,7 @@ class TestFlowBridgeInvocation:
         monkeypatch.setattr("openadapt_desktop.flow_bridge.find_spec", lambda _name: object())
         monkeypatch.setattr(
             "openadapt_desktop.flow_bridge._installed_flow_version",
-            lambda: "2.4.1",
+            lambda: "4.3.0",
         )
         calls: list = []
 
@@ -395,19 +395,6 @@ class TestFlowBridgeInvocation:
                     "--linux-window-title",
                     "Clinical Notes",
                     "--linux-allow-physical-input",
-                ],
-            ),
-            (
-                ExecutionTarget(
-                    backend="rdp",
-                    rdp_host="10.0.0.5",
-                    rdp_readiness_text="Patient Search",
-                ),
-                [
-                    "--rdp-host",
-                    "10.0.0.5",
-                    "--rdp-readiness-text",
-                    "Patient Search",
                 ],
             ),
             (

@@ -11,7 +11,7 @@ which redeems nothing until the person clicks Allow in the window; then the
 strict, transactional pairing flow runs.
 
 The canonical compiler and governed runtime remain in `openadapt-flow`. Each
-native installer freezes the exact `openadapt-flow[browser,console]==2.4.1`
+native installer freezes the exact `openadapt-flow[browser,console]==4.3.0`
 runtime and its `playwright==1.61.0` browser automation dependency into the
 Desktop sidecar. The `console` extra is what lets an installed application
 serve the attended decision console the mobile decision portal relays; the

@@ -1,16 +1,28 @@
-"""Universal Sensitivity Firewall and Vault-Delegated Auth for OpenAdapt Desktop.
+"""Decides which screens and fields discovery must not look at.
 
-Classifies desktop, browser, clipboard, and VDI surfaces into explicit
-sensitivity classes before any discovery or model call runs:
-- ``secrets`` (passwords, API/AWS/Stripe/GitHub/Bearer tokens, JWTs, PEM/SSH keys)
-- ``auth_challenge`` (MFA/TOTP/2FA prompts, login/vault chrome, UAC/secure desktop)
-- ``payment`` (Luhn-validated credit/debit cards, CVV/CSC fields)
-- ``phi_pii`` (SSNs, SINs, emails, phone numbers, IPv4s, medical portals)
-- ``private_comms`` (banking, personal webmail/chat, HR/payroll portals)
+Each blocked surface has one class:
 
-Also provides typed Vault-Delegated Auth step builders so workflows hand sign-in
-off to 1Password, Bitwarden, Windows Credential Manager, macOS Keychain,
-Passkeys, SSO, or human handoff without OpenAdapt storing credentials.
+- ``secrets``: passwords, API keys and tokens, private keys
+- ``auth_challenge``: sign-in screens, one-time codes, password managers,
+  the operating system's secure desktop, private browser windows
+- ``payment``: card numbers and card fields
+- ``phi_pii``: government ids, patient portals
+- ``private_comms``: personal messages and webmail, banking, payroll
+
+Two kinds of rule apply:
+
+- Always blocked. No setting, approval or organization policy lifts these:
+  password fields, password managers, the secure desktop, private browser
+  windows, one-time-code and card fields, card numbers, keys and tokens.
+- Blocked by default. Patient portals, banking and payroll sites are blocked
+  until an approved scope names that site, because for a clinic or a finance
+  team the portal is the work. When the workspace has a kind of work (a
+  vertical pack), that must include the site too, so an approval meant for a
+  clinic doesn't open its portal in an IT workspace. This lifts only the block
+  on the site. Every other rule still applies on its pages.
+
+The module also builds the ``auth_delegate`` step, which describes a sign-in a
+person does. It never holds a password.
 """
 
 from __future__ import annotations
@@ -21,7 +33,14 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from openadapt_desktop.context_scope import normalize_app_id, normalize_origin, sanitize_client_id
+from openadapt_desktop.context_scope import (
+    app_key,
+    is_browser_app,
+    matching_origin_patterns,
+    normalize_app_id,
+    normalize_origin,
+    sanitize_client_id,
+)
 from openadapt_desktop.virality_ugc import scan_for_pii
 
 SENSITIVITY_CLASSES = (
@@ -66,7 +85,19 @@ SENSITIVE_AUTOCOMPLETE = {
     "cc-exp": ("payment", "autocomplete_cc_exp"),
 }
 
-PRIVATE_DOMAIN_TOKENS = (
+_PASSWORD_MANAGER_KEYS = frozenset(app_key(a) for a in PASSWORD_MANAGER_APPS)
+
+#: Personal messages and webmail. An approved scope doesn't lift these.
+PERSONAL_COMMS_DOMAINS = (
+    "mail.google.com",
+    "mail.yahoo.com",
+    "web.whatsapp.com",
+    "messenger.com",
+    "signal.org",
+)
+
+#: Blocked until an approved scope names the site.
+FINANCE_AND_HR_DOMAINS = (
     "chase.com",
     "bankofamerica.com",
     "wellsfargo.com",
@@ -77,17 +108,15 @@ PRIVATE_DOMAIN_TOKENS = (
     "cibc.com",
     "paypal.com",
     "venmo.com",
-    "mail.google.com",
-    "mail.yahoo.com",
-    "web.whatsapp.com",
-    "messenger.com",
-    "signal.org",
-    "mychart",
-    "patientportal",
     "workday.com",
+    "myworkday.com",
     "adp.com",
     "gusto.com",
 )
+#: Patient portals run on many hosts, so a word in the host name marks them.
+HEALTH_PORTAL_WORDS = ("mychart", "patientportal")
+#: What a vertical pack may list in ``allowed_sensitivity_overrides``.
+APPROVABLE_SITES = (*FINANCE_AND_HR_DOMAINS, *HEALTH_PORTAL_WORDS)
 
 PRIVATE_APPS = frozenset({"messages", "whatsapp", "signal", "telegram", "imessage"})
 
@@ -97,6 +126,8 @@ _AUTH_CHROME_RE = re.compile(
     r"unlock\s+vault|1password|bitwarden|keepass|lastpass|keeper|"
     r"user\s+account\s+control|credential\s+ui|incognito|inprivate|yubikey|passkey)\b"
 )
+#: A private window, in the words the browsers put in its title.
+_PRIVATE_WINDOW_RE = re.compile(r"(?i)\b(?:incognito|inprivate|private\s+browsing)\b")
 _MASKED_DOTS_RE = re.compile(r"(?:[•●*]{4,})")
 _OTP_RE = re.compile(r"^\d{4,8}$")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
@@ -108,6 +139,7 @@ _API_TOKEN_RE = re.compile(
     r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}\b")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 
 
@@ -178,6 +210,45 @@ def is_secret_like_value(text: str, *, in_auth_context: bool = False) -> bool:
     return False
 
 
+def _in_domain(host: str, domains: Sequence[str]) -> bool:
+    name = host.split(":", 1)[0].removeprefix("*.")
+    return any(name == d or name.endswith(f".{d}") for d in domains)
+
+
+def default_blocked_site(origin: str) -> tuple[str, str] | None:
+    """``(class, reason)`` for a site blocked until a scope names it."""
+    host = normalize_origin(origin)
+    if not host:
+        return None
+    if any(word in host for word in HEALTH_PORTAL_WORDS):
+        return "phi_pii", "health_portal_domain"
+    if _in_domain(host, FINANCE_AND_HR_DOMAINS):
+        return "private_comms", "finance_or_hr_domain"
+    return None
+
+
+def scope_names_site(origin: str, approved_origins: Sequence[str]) -> bool:
+    """Whether an approved scope names this default-blocked site itself.
+
+    ``mychart.clinic.example`` and ``*.chase.com`` name one. ``*.clinic.example``
+    doesn't name ``mychart.clinic.example``: a broad approval must not open a
+    patient portal by accident.
+    """
+    return any(
+        not pattern.startswith("*.") or default_blocked_site(pattern) is not None
+        for pattern in matching_origin_patterns(origin, approved_origins)
+    )
+
+
+def pack_allows_site(origin: str, pack_sites: Sequence[str]) -> bool:
+    """Whether a workspace's pack lists this default-blocked site as its work."""
+    host = normalize_origin(origin)
+    return any(
+        site in host if site in HEALTH_PORTAL_WORDS else _in_domain(host, (site,))
+        for site in pack_sites
+    )
+
+
 @dataclass(frozen=True)
 class SensitivityDecision:
     blocked: bool
@@ -201,40 +272,71 @@ def evaluate_sensitivity(
     is_incognito: bool = False,
     typing_produced_readable_text: bool = True,
     enabled_classes: Sequence[str] = SENSITIVITY_CLASSES,
+    approved_origins: Sequence[str] = (),
+    pack_sites: Sequence[str] | None = None,
 ) -> SensitivityDecision:
-    """Classify a UI surface or input before anything is processed or stored."""
-    active = set(enabled_classes or SENSITIVITY_CLASSES)
-    app_norm = normalize_app_id(app_owner)
-    origin_norm = normalize_origin(browser_origin)
+    """Classify one surface or input, in memory, before anything stores it.
 
-    # 1. OS security traits & password managers (always blocked for secrets/auth).
+    ``approved_origins`` are the site patterns in force for this workspace,
+    after any organization policy narrowed them. ``pack_sites`` are the
+    default-blocked sites this workspace's kind of work includes, or ``None``
+    when the workspace has no pack. A pack only narrows: a named site outside
+    it stays blocked, and a pack never opens a site nobody named.
+    """
+    active = set(enabled_classes or SENSITIVITY_CLASSES)
+    app = app_key(app_owner)
+    origin_norm = normalize_origin(browser_origin)
+    browser = is_browser_app(app_owner)
+
+    # 1. Always blocked.
     if is_password_field or not typing_produced_readable_text:
         return SensitivityDecision(True, "secrets", "os_password_or_masked_input", True)
-    if is_secure_desktop or is_incognito:
+    if (
+        is_secure_desktop
+        or is_incognito
+        or (browser and _PRIVATE_WINDOW_RE.search(window_title or ""))
+    ):
         return SensitivityDecision(True, "auth_challenge", "os_secure_or_incognito_surface", False)
-    if app_norm in PASSWORD_MANAGER_APPS:
+    if app in _PASSWORD_MANAGER_KEYS:
         return SensitivityDecision(True, "auth_challenge", "password_manager_surface", True)
-
-    # 2. Browser autocomplete metadata.
-    ac = str(autocomplete or "").strip().lower()
-    if ac in SENSITIVE_AUTOCOMPLETE:
-        s_class, reason = SENSITIVE_AUTOCOMPLETE[ac]
-        if s_class in active or s_class == "secrets":
+    # The attribute may hold several tokens, such as "billing cc-number".
+    for token in str(autocomplete or "").lower().split():
+        if token in SENSITIVE_AUTOCOMPLETE:
+            s_class, reason = SENSITIVE_AUTOCOMPLETE[token]
             return SensitivityDecision(
                 True,
                 s_class,
                 reason,
                 suggest_auth_delegate=s_class in ("secrets", "auth_challenge"),
             )
+    if field_value:
+        if is_luhn_card_number(field_value):
+            return SensitivityDecision(True, "payment", "payment_card_detected")
+        if any(
+            pattern.search(field_value) for pattern in (_PEM_RE, _JWT_RE, _API_TOKEN_RE, _BEARER_RE)
+        ):
+            return SensitivityDecision(True, "secrets", "token_or_key_detected")
 
-    # 3. Private-context exclusions (banking, personal messaging, HR/medical).
+    # 2. Personal messages and webmail.
     if "private_comms" in active:
-        if app_norm in PRIVATE_APPS:
+        if app in PRIVATE_APPS:
             return SensitivityDecision(True, "private_comms", "private_messaging_app")
-        if origin_norm and any(tok in origin_norm for tok in PRIVATE_DOMAIN_TOKENS):
-            return SensitivityDecision(True, "private_comms", "private_or_regulated_domain")
+        if origin_norm and _in_domain(origin_norm, PERSONAL_COMMS_DOMAINS):
+            return SensitivityDecision(True, "private_comms", "personal_comms_domain")
 
-    # 4. Auth / login / MFA chrome detection in titles or VDI header/ROI.
+    # 3. Patient portals, banking and payroll, unless a scope names the site.
+    site = default_blocked_site(origin_norm)
+    if (
+        site is not None
+        and site[0] in active
+        and not (
+            scope_names_site(origin_norm, approved_origins)
+            and (pack_sites is None or pack_allows_site(origin_norm, pack_sites))
+        )
+    ):
+        return SensitivityDecision(True, *site)
+
+    # 4. Sign-in screens, from the title and labels.
     surface_text = "\n".join(
         t for t in (window_title, control_label, vdi_header_text, vdi_roi_text) if t
     )
@@ -243,18 +345,24 @@ def evaluate_sensitivity(
     if "auth_challenge" in active and _AUTH_CHROME_RE.search(surface_text):
         return SensitivityDecision(True, "auth_challenge", "auth_or_login_chrome", True)
 
-    # 5. Field value inspection (in RAM only).
-    if field_value:
-        if "payment" in active and is_luhn_card_number(field_value):
-            return SensitivityDecision(True, "payment", "payment_card_detected")
-        if _PEM_RE.search(field_value) or _JWT_RE.search(field_value) or _API_TOKEN_RE.search(
-            field_value
-        ):
-            return SensitivityDecision(True, "secrets", "token_or_key_detected")
-        if "phi_pii" in active and (_SSN_RE.search(field_value) or _SIN_RE.search(field_value)):
-            return SensitivityDecision(True, "phi_pii", "gov_id_detected")
+    # 5. Government ids.
+    if (
+        field_value
+        and "phi_pii" in active
+        and (_SSN_RE.search(field_value) or _SIN_RE.search(field_value))
+    ):
+        return SensitivityDecision(True, "phi_pii", "gov_id_detected")
 
     return SensitivityDecision(False, "work_structural", "allowed")
+
+
+def _is_account_name(text: str) -> bool:
+    """An email address, or a user name that doesn't look like a password."""
+    if len(text) > 254 or _API_TOKEN_RE.search(text) or _JWT_RE.search(text):
+        return False
+    if _EMAIL_RE.fullmatch(text):
+        return True
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]+", text)) and not is_secret_like_value(text)
 
 
 def build_auth_delegate_step(
@@ -268,10 +376,11 @@ def build_auth_delegate_step(
     expected_post_auth_screen_id: str = "",
     account_hint: str = "",
 ) -> dict[str, Any]:
-    """Build a typed inline Vault-Delegated Auth workflow step (zero secrets stored).
+    """Describe one sign-in, without a password.
 
-    Binds strictly to ``(client_id, exact origin_or_host)`` so one client's
-    credential reference can never be replayed on another site or tenant.
+    The step belongs to one client and one site, and
+    :class:`openadapt_desktop.auth_delegate.AuthDelegateRunner` refuses it
+    anywhere else.
     """
     prov = str(provider or "sso").strip().lower()
     if prov not in VAULT_AUTH_PROVIDERS:
@@ -283,13 +392,17 @@ def build_auth_delegate_step(
     if not target:
         return {"ok": False, "error": "origin_or_host is required"}
     client_slug = sanitize_client_id(client_id)
-    # Never allow raw secrets in account_hint, expected_account, or vault_item_ref.
+    # A dropped account would turn the account check off, so refuse instead.
+    account = str(expected_account or "").strip()
+    if account and not _is_account_name(account):
+        return {
+            "ok": False,
+            "error": "expected_account must be an email address or a plain user name",
+        }
+    # Never allow raw secrets in account_hint or vault_item_ref.
     safe_hint = re.sub(r"[^a-zA-Z0-9._@-]", "", str(account_hint or "").strip())[:48]
     if safe_hint and is_secret_like_value(safe_hint):
         safe_hint = ""
-    safe_acct = re.sub(r"[^a-zA-Z0-9._@-]", "", str(expected_account or "").strip())[:48]
-    if safe_acct and is_secret_like_value(safe_acct):
-        safe_acct = ""
     safe_ref = str(vault_item_ref or "").strip()[:96]
     if safe_ref and not re.match(
         r"^(?:op://|bw:|wincred:|keychain:)[A-Za-z0-9._/@ -]{2,88}$", safe_ref
@@ -307,8 +420,8 @@ def build_auth_delegate_step(
     }
     if safe_ref:
         step["vault_item_ref"] = safe_ref
-    if safe_acct:
-        step["expected_account"] = safe_acct
+    if account:
+        step["expected_account"] = account
     if safe_hint:
         step["account_hint"] = safe_hint
     if expected_post_auth_screen_id:

@@ -1,6 +1,25 @@
 # CHANGELOG
 
 
+## v0.45.0 (2026-12-30)
+
+### Features
+
+- **desktop**: start a run from an IT, healthcare or finance request, and export a receipt proof report from saved run records
+- **desktop**: use one Discovery service for Shadow mode and the window, with one pause and one erase for both
+- **desktop**: apply an organization's Discovery limits from Cloud or an IT policy file; they only narrow what a person approved
+- **desktop**: hand every sign-in to a person through a card in Needs you
+- **desktop**: show what the installed OpenAdapt Flow and this computer can do, and why the rest is unavailable
+
+### Bug Fixes
+
+- **desktop**: run OpenAdapt Flow 4.3.0 and package the modules it loads by name, so Flow commands start in the installers
+- **desktop**: refuse a run that asks for human takeover, call pause or a remote desktop preset this Flow doesn't have
+- **desktop**: refuse to record a remote desktop without a named window
+- **desktop**: pausing, turning off and erasing observation work at once while a run is going, and nothing starts observing again after them
+- **desktop**: replace personal details before every remote model call; this can't be turned off
+
+
 ## v0.44.1 (2026-12-30)
 
 ### Bug Fixes

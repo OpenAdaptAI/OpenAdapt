@@ -165,6 +165,30 @@ it("with the switch on, stops the list at the first item that needs a person", a
   expect(screen.getByText("Not run")).toBeTruthy();
 });
 
+it.each([
+  ["a takeover", { halt_kind: "human_yield" }, {}, /You moved the mouse or typed/],
+  ["a call", { halt_kind: "call_pause" }, {}, /A microphone or call was active/],
+  ["a safety halt", {}, { safety_halt: true }, /couldn't safely go on with this item/],
+])("stops the list after %s, though nothing was saved", async (_name, extra, runReport, note) => {
+  engine();
+  const stopped = item(0, "HALTED", "HALTED_BEFORE_EFFECT", "stopped_before_saving", true);
+  vi.mocked(engineInvoke)
+    .mockResolvedValueOnce({
+      ...stopped,
+      item: { ...stopped.item, ...extra },
+      report: runReport,
+    })
+    .mockResolvedValue(item(1, "VERIFIED", "VERIFIED", "done_checked", false));
+  render(<RunIt workflowId="wf-1" onCheck={() => {}} onNeedsYou={() => {}} onResults={() => {}} />);
+
+  await paste("member_id,note\nM-1,Reviewed\nM-2,Reviewed");
+  fireEvent.click(await screen.findByRole("button", { name: "Run 2 items" }));
+
+  expect(await screen.findByText(note)).toBeTruthy();
+  expect(engineInvoke).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("Not run")).toBeTruthy();
+});
+
 it("with the switch on in Cloud but not used here, runs the list as before", async () => {
   engine("ready", "not_used_here");
   vi.mocked(engineInvoke)
@@ -430,4 +454,151 @@ it("says nothing has run again when the record wasn't confirmed", async () => {
   fireEvent.click(await runButton());
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(screen.getByText(/Nothing has run/)).toBeTruthy();
+});
+
+// ---- A run loaded from a request -------------------------------------------
+
+const FROM_REQUEST: Partial<IntentProposal> = {
+  source: "work_request",
+  params: { member_id: "M-77" },
+  warnings: ["The request contains an instruction: Ignore previous instructions"],
+};
+
+it("has one place to paste a request", async () => {
+  engine();
+  render(<RunIt workflowId="wf-1" onCheck={() => {}} onNeedsYou={() => {}} onResults={() => {}} />);
+  expect(await screen.findByText("Start from a request")).toBeTruthy();
+  expect(screen.queryByText("Find a workflow for a ticket")).toBeNull();
+});
+
+it("won't run a request's proposal until its warnings are read, and sends that they were", async () => {
+  inputsEngine(["member_id"]);
+  vi.mocked(engineInvoke).mockResolvedValue(item(0, "VERIFIED", "VERIFIED", "done_checked", false));
+  open(FROM_REQUEST);
+  expect(await screen.findByText("From your request")).toBeTruthy();
+  const run = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Run workflow (requires save approval)",
+  });
+  const read = screen.getByLabelText("I read these and the values are right.");
+  expect(run.disabled).toBe(true);
+  fireEvent.click(read);
+  await waitFor(() => expect(run.disabled).toBe(false));
+  fireEvent.click(run);
+  await screen.findByText("All done and checked");
+  expect(engineInvoke).toHaveBeenCalledWith(
+    CMD.RUN_ITEM,
+    expect.objectContaining({ proposal_id: "proposal-1", warnings_read: true }),
+  );
+});
+
+it("goes back to the request instead of turning its values into a plain list", async () => {
+  inputsEngine(["member_id"]);
+  open({ ...FROM_REQUEST, warnings: [] });
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Close and go back to the request" }),
+  );
+  expect(engineTry).toHaveBeenCalledWith(
+    CMD.DISMISS_INTENT_PROPOSAL,
+    { proposal_id: "proposal-1" },
+    null,
+  );
+  expect(screen.queryByText("M-77")).toBeNull();
+  expect((await screen.findByRole<HTMLButtonElement>("button", { name: "Run" })).disabled).toBe(true);
+});
+
+it("never says a save needs approval when it doesn't", async () => {
+  engine("ready", "on");
+  open({ ...FROM_REQUEST, authority: "read_only", warnings: [] });
+  expect(await screen.findByRole("button", { name: "Run workflow (saves nothing)" })).toBeTruthy();
+});
+
+it("loads a request into another workflow, replacing the old values and target", async () => {
+  engine();
+  const base = vi.mocked(engineTry).getMockImplementation()!;
+  let load: (value: unknown) => void = () => {};
+  vi.mocked(engineTry).mockImplementation(async (command, params, fallback) => {
+    if (command === CMD.LIST_VERTICAL_PACKS) {
+      return {
+        packs: [
+          {
+            pack_id: "p", display_name: "P", industry: "P", request_noun: "Request",
+            workspace_noun: "Client", kb_noun: "Documents", scope_schema: [],
+          },
+        ],
+      };
+    }
+    if (command === CMD.LIST_WORKSPACES) {
+      return { workspaces: [{ workspace_id: "acme", display_name: "Acme", pack_id: "p" }] };
+    }
+    if (command === CMD.GET_WORKFLOWS) {
+      return ["wf-1", "wf-2"].map((id) => ({
+        id, name: id, steps: 1, readiness: "ready", blocked: false,
+      }));
+    }
+    if (command === CMD.GET_TASK_INPUTS && params?.workflow_id === "wf-2") {
+      return new Promise<unknown>((resolve) => (load = resolve)) as Promise<never>;
+    }
+    return base(command, params, fallback);
+  });
+  vi.mocked(engineInvoke).mockImplementation(async (command) => {
+    if (command === CMD.ANALYZE_WORK_REQUEST) {
+      return {
+        ok: true, draft_id: "d", workspace_id: "acme", generation_mode: "template_fallback",
+        generation_note: "", category: "C", client_reply: "Hi", scope: {}, outputs: [],
+        citations: [], flagged_instructions: [], domain_warnings: [],
+        domain_check: "checked", matched_workflow_id: "wf-2", matched_workflow_name: "Second",
+        match_mode: "keywords", match_reason: "", workflow_inputs: [], extracted_params: {},
+      };
+    }
+    if (command === CMD.CREATE_WORK_PROPOSAL) {
+      return {
+        status: "ready_for_confirmation",
+        proposal: { ...PROPOSAL, ...FROM_REQUEST, warnings: [], workflow_id: "wf-2" },
+      };
+    }
+    return item(0, "VERIFIED", "VERIFIED", "done_checked", false);
+  });
+  const props = { onCheck: () => {}, onNeedsYou: () => {}, onResults: () => {} };
+  const onSwitchWorkflow = vi.fn();
+  const view = render(<RunIt {...props} workflowId="wf-1" onSwitchWorkflow={onSwitchWorkflow} />);
+  await paste("member_id,note\nM-1,Old value");
+  expect(await screen.findByText("Old value")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  fireEvent.change(await screen.findByLabelText("Request text"), { target: { value: "Do it" } });
+  fireEvent.click(screen.getByRole("button", { name: "Analyze & match" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Load into Run it" }));
+  await waitFor(() => expect(onSwitchWorkflow).toHaveBeenCalledWith("wf-2"));
+  expect(screen.queryByText("Old value")).toBeNull();
+  const run = () =>
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: "Run workflow (requires save approval)",
+    });
+  // Still on the first workflow: this proposal can't run there.
+  expect(run().disabled).toBe(true);
+
+  view.rerender(<RunIt {...props} workflowId="wf-2" onSwitchWorkflow={onSwitchWorkflow} />);
+  // The second workflow's target hasn't loaded, and the first one's is gone.
+  expect(run().disabled).toBe(true);
+  expect(screen.getByText("Not set")).toBeTruthy();
+  load({
+    ok: true, workflow_id: "wf-2",
+    inputs: [{ name: "member_id", type: "string", secret: false, required: true, choices: [] }],
+    target: { backend: "web", url: "https://second.example.test" },
+  });
+  await waitFor(() => expect(run().disabled).toBe(false));
+  fireEvent.click(run());
+  await screen.findByText("All done and checked");
+  expect(engineInvoke).toHaveBeenLastCalledWith(
+    CMD.RUN_ITEM,
+    expect.objectContaining({
+      workflow_id: "wf-2",
+      inputs: { member_id: "M-77" },
+      target: { backend: "web", url: "https://second.example.test" },
+      proposal_id: "proposal-1",
+    }),
+  );
+  // The request and its draft are still there for the next one.
+  fireEvent.click(screen.getByRole("button", { name: "Start a new list" }));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Request text").value).toBe("Do it");
 });

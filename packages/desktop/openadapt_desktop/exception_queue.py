@@ -44,7 +44,7 @@ import re
 import stat
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -368,6 +368,66 @@ def _write_exclusive(path: Path, payload: bytes) -> None:
             pass
 
 
+def open_card(
+    run_ref: str,
+    kind: str,
+    summary: str,
+    *,
+    task_id: str,
+    deadline_s: float = 15 * 60,
+    root: Path | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> dict[str, Any]:
+    """Write one card in Flow's format, or return the one already waiting.
+
+    ``summary`` and ``task_id`` can reach a paired phone, so callers pass fixed
+    sentences, never text from a screen. Raises ``OSError`` or ``ValueError``
+    when no card could be written.
+    """
+
+    from openadapt_desktop import stop_queue
+
+    if not _RUN_REF.fullmatch(run_ref) or kind not in KINDS:
+        raise ValueError("not a card")
+    base = root if root is not None else registry_root()
+    opened = now().astimezone(timezone.utc)
+
+    def iso(value: datetime) -> str:
+        return value.isoformat().replace("+00:00", "Z")
+
+    for card in open_cards(base):
+        if card["run_ref"] == run_ref and card["kind"] == kind:
+            if not _after(iso(opened), card["deadline_at"]):
+                return card
+    folder = base / run_ref
+    for directory in (base, folder):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = os.lstat(directory)
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{directory} isn't a plain folder")
+    body = {
+        "schema": CARD_SCHEMA,
+        "run_ref": run_ref,
+        "task_id": task_id,
+        "kind": kind,
+        "opened_at": iso(opened),
+        "deadline_at": iso(opened + timedelta(seconds=deadline_s)),
+        "screenshot_ref": None,
+        "summary": summary,
+        "choices": stop_queue.exception_choices(kind),
+    }
+    digest = hashlib.sha256(_canonical(body)).hexdigest()
+    raw = valid_card({**body, "card_id": f"sha256:{digest}"}, run_ref=run_ref, file_hex=digest)
+    if raw is None:
+        raise ValueError("not a card")
+    payload = (json.dumps(raw, sort_keys=True, indent=2) + "\n").encode()
+    try:
+        _write_exclusive(folder / f"card-{digest}.json", payload)
+    except FileExistsError:
+        pass  # the same card, opened twice in the same instant
+    return raw
+
+
 def answer(
     source: dict[str, Any],
     choice: str,
@@ -448,6 +508,7 @@ __all__ = [
     "answer",
     "find_card",
     "message",
+    "open_card",
     "open_cards",
     "registry_root",
     "unsigned_answer",

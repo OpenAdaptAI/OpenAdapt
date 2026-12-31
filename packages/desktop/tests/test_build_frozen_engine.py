@@ -443,7 +443,7 @@ def test_frozen_flow_pin_must_request_the_console_and_browser_extras(tmp_path: P
         return root
 
     version, extras = frozen_notices.bundled_flow_pin(build.ROOT)
-    assert version == "2.4.1"
+    assert version == "4.3.0"
     assert set(frozen_notices.FLOW_REQUIRED_EXTRAS) <= set(extras)
 
     with pytest.raises(ValueError, match="console"):
@@ -579,3 +579,43 @@ def test_only_the_benchmark_module_the_product_imports_is_frozen(tmp_path: Path)
     assert "openadapt_flow.benchmark" not in command or build.excluded_benchmark_modules() == (
         "openadapt_flow.benchmark",
     )
+
+
+def test_modules_flow_imports_by_name_are_packaged(tmp_path: Path) -> None:
+    flow = tmp_path / "openadapt_flow"
+    for folder in ("cli", "ledger", "research"):
+        (flow / folder).mkdir(parents=True)
+    files = {
+        "__init__.py": "",
+        "cli/__init__.py": '__import__("openadapt_flow.exceptions", fromlist=["x"])\n',
+        "exceptions.py": 'HELP = "openadapt_flow.unused"\n',
+        "unused.py": "",
+        "names.py": 'import importlib\nA = "openadapt_flow.ledger.book:Book"\n'
+        'B = "openadapt_flow.not_a_module"\nimportlib.import_module(A)\n',
+        "ledger/__init__.py": 'from importlib import import_module\n'
+        'def get(module):\n    return import_module(f"{__name__}.{module}")\n',
+        "ledger/book.py": "",
+        "ledger/page.py": "",
+        "research/__init__.py": "",
+        "research/run.py": '__import__("openadapt_flow.unused")\n',
+    }
+    for name, text in files.items():
+        (flow / name).write_text(text, encoding="utf-8")
+
+    assert build.modules_imported_by_name(flow, excluded={"openadapt_flow.research.run"}) == (
+        "openadapt_flow.exceptions",
+        "openadapt_flow.ledger.book",
+        "openadapt_flow.ledger.page",
+    )
+
+
+def test_every_flow_command_module_is_in_the_build_command(tmp_path: Path) -> None:
+    """Flow registers these when it starts, so a missing one breaks every command."""
+
+    import openadapt_flow
+
+    named = set()
+    for source in (Path(openadapt_flow.__file__).parent / "cli").glob("*.py"):
+        named |= set(re.findall(r'__import__\(\s*"([^"]+)"', source.read_text(encoding="utf-8")))
+    command = _build_command("-", tmp_path)
+    assert named <= set(command)

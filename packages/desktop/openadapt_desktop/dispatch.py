@@ -47,6 +47,7 @@ from loguru import logger
 from openadapt_desktop import pairing_confirm, telemetry_hooks
 from openadapt_desktop.chrome_profile import dispatch_handlers as chrome_profile_handlers
 from openadapt_desktop.config import EngineConfig
+from openadapt_desktop.dispatch_extensions import DispatchExtensions
 from openadapt_desktop.macos_permissions import control_permission_guidance
 from openadapt_desktop.private_fs import ensure_private_dir
 from openadapt_desktop.triage_service import vdi_triage_handlers as _vdi_triage_handlers
@@ -232,7 +233,7 @@ class EngineServices:
                 pass
 
 
-class EngineDispatcher:
+class EngineDispatcher(DispatchExtensions):
     """Maps command names to engine actions for both local wires.
 
     Args:
@@ -272,10 +273,14 @@ class EngineDispatcher:
         # stops take it too, so an answer that runs an item again never
         # overlaps a run started from the window.
         self.serial_lock: Any = None
+        # Two threads can ask for shadow mode first (its pause is concurrent).
+        self._shadow_lock = threading.RLock()
+        self._runtime_inventory: Any = None
         self._coach: dict[str, Any] = {}
         # Shadow mode: built on first use, never from config or a remote
         # policy. Its commands are served on the Tauri window wire only.
         self._shadow: Any = None
+        self._discovery: Any = None
         self._shadow_resumed = False
         self.services.live_tap_provider = self._shadow_live_tap
         self._handlers: dict[str, Callable[..., dict | None]] = {}
@@ -337,6 +342,8 @@ class EngineDispatcher:
             "list_stop_cards": self.list_stop_cards,
             "answer_stop_cards": self.answer_stop_cards,
             "answer_stop_approval": self.answer_stop_approval,
+            "stop_item": self.stop_item,
+            "resume_from_checkpoint": self.resume_from_checkpoint,
             "get_approver_key": self.get_approver_key,
             "set_up_approver_key": self.set_up_approver_key,
             "remove_approver_key": self.remove_approver_key,
@@ -403,6 +410,8 @@ class EngineDispatcher:
             "request_input_monitoring": self.request_input_monitoring,
             # capability-aware surface availability (engine.capabilities)
             "get_capabilities": self.get_capabilities,
+            # what a run here can really do (runtime_capabilities)
+            "get_runtime_capabilities": self.get_runtime_capabilities,
             # review / egress gate
             "scrub_capture": self.scrub_capture,
             "approve_review": self.approve_review,
@@ -445,22 +454,6 @@ class EngineDispatcher:
         }
 
     # ------------------------------------------------------- shadow mode
-    @property
-    def shadow(self) -> Any:
-        if self._shadow is None:
-            from openadapt_desktop.shadow_mode import ShadowModeService
-
-            self._shadow = ShadowModeService(self.config.data_dir, emit=lambda *a: self.emit(*a))
-        if not self._shadow_resumed:
-            self._shadow_resumed = True
-            self._shadow.resume()
-        return self._shadow
-
-    def _shadow_live_tap(self) -> Any:
-        if self._shadow is None:
-            return None
-        return self._shadow.live_tap()
-
     def shadow_status(self, **params: Any) -> dict:
         """Whether shadow mode is on, its acknowledgement time, and pending prompts."""
         return self.shadow.status()
@@ -553,7 +546,7 @@ class EngineDispatcher:
                     raise ValueError(
                         "deployment_config applies to replay and governed run, not recording"
                     )
-                target.validate_record_required()
+                target = self._bound_recording_target(target)
             except ValueError as exc:
                 message = str(exc)
                 self.emit("recording_error", {"error": message})
@@ -1561,6 +1554,12 @@ class EngineDispatcher:
                 and not self._flow_runs_attached_browser()
             ):
                 return self._pre_action_refusal(self._ATTACHED_BROWSER_UNSUPPORTED)
+            # An older Flow ignores these settings, so the person would think
+            # a run stops for them when it doesn't. Read from the same bytes.
+            if prepared is not None and prepared.guarded_settings:
+                refusal = self.runtime_inventory.refusal(prepared.guarded_settings)
+                if refusal is not None:
+                    return self._pre_action_refusal(refusal)
             log_redactions = prepared.redactions if prepared is not None else ()
             if prepared is None:
                 staged_context = nullcontext(None)
@@ -2305,6 +2304,7 @@ class EngineDispatcher:
             consistent_transaction_outcome,
             field_diffs,
             halt_kind,
+            safety_halt,
         )
 
         # Flow's transaction outcome states what is known about the business
@@ -2336,6 +2336,7 @@ class EngineDispatcher:
             "outcome": outcome,
             "transaction_outcome": transaction_outcome,
             "stop_kind": kind,
+            "safety_halt": safety_halt(report),
             "pre_action_refusal": False,
             "run_id": report.get("run_id") or run_id,
             "workflow_id": workflow_id or report.get("workflow_id") or "",
@@ -4483,40 +4484,6 @@ class EngineDispatcher:
 
     # -- the stop-review queue ---------------------------------------------------
 
-    def _stop_cards(self) -> list[dict]:
-        """Every card the queue shows now, rebuilt from the stores."""
-
-        from openadapt_desktop import exception_queue, stop_queue
-        from openadapt_desktop.work_items import OPEN, TEACHING, public_item
-
-        names = {
-            row.get("bundle_id"): row.get("workflow_name") or row.get("capture_id") or ""
-            for row in self.services.db.list_bundles(limit=500)
-        }
-        cards: list[dict] = []
-        for row in self.services.db.list_work_items(statuses=(OPEN, TEACHING)):
-            item = public_item(row, include_values=True)
-            item["source"] = "item"
-            item["task_name"] = names.get(row["workflow_id"]) or row["workflow_id"]
-            card = stop_queue.card_for_item(item)
-            if card is not None:
-                cards.append(card)
-        for workflow_id in sorted(
-            {str(w.get("workflow_id") or "") for w in list(self._approval_watches.values())}
-        ):
-            state = self.get_item_approval(workflow_id=workflow_id)
-            if state.get("ok") and state.get("waiting"):
-                state["task_name"] = names.get(workflow_id) or workflow_id
-                card = stop_queue.card_for_approval(state)
-                if card is not None:
-                    cards.append(card)
-        for switch in self._approval_switches(names):
-            switch["rearm"] = self._rearm_offer(switch["workflow_id"])
-            card = stop_queue.card_for_rearm(switch)
-            if card is not None:
-                cards.append(card)
-        return stop_queue.sort_cards(cards + exception_queue.stop_cards())
-
     def _rearm_offer(self, workflow_id: str) -> dict | None:
         """Flow's re-arm offer for a task's switch, with the clean items named."""
 
@@ -4847,6 +4814,14 @@ class EngineDispatcher:
                     "error": "Turn the switch back on from the computer, on its own.",
                 }
             return self._answer_rearm(cards[0], shown_ms=shown_ms)
+        if any(choice is not None and choice.action == "abort" for choice in choices):
+            return {"ok": True, "results": [], "changed": 0}
+        if any(choice is not None and choice.action == "resume" for choice in choices):
+            # Always refused today. Before this can resume a run, it must sign a
+            # decision receipt like every other answer.
+            return self.resume_from_checkpoint(
+                card_id=card_ids[0], authorized=True, acknowledged_flagged_text=True
+            )
         decided_at = datetime.now(timezone.utc).isoformat()
         message = stop_queue.decision_message(card_ids, choice_id, decided_at=decided_at)
         try:
@@ -4862,7 +4837,7 @@ class EngineDispatcher:
         for card, choice in zip(cards, choices):
             assert choice is not None
             outcome = self.resolve_attention_item(
-                item_id=card["source"]["id"],
+                item_id=card["source"].get("item_id") or card["source"]["id"],
                 action=choice.action,
                 # The choice is the person's statement of what they found in
                 # the record (stop_queue.RECORD_CHECK_ACTIONS).
@@ -5199,6 +5174,13 @@ class EngineDispatcher:
                         "This item is already done, so OpenAdapt didn't enter it again."
                     )
 
+        # A run keeps the request workspace it came from, and so does a retry,
+        # so a workspace's proof report counts its own runs and no others.
+        origin: dict[str, Any] = {}
+        if retry_of:
+            origin = self.services.db.get_work_item(str(retry_of)) or {}
+        elif params.get("proposal_id") is not None:
+            origin = self.voice_intents.origin(params["proposal_id"])
         if params.get("proposal_id") is not None:
             refusal = self.voice_intents.start_refusal(params, workflow_id, values)
             if refusal is not None:
@@ -5220,6 +5202,8 @@ class EngineDispatcher:
                 inputs_json=json.dumps(values, sort_keys=True),
                 inputs_digest=digest,
                 retry_of=str(retry_of) if retry_of else None,
+                workspace_id=origin.get("workspace_id"),
+                work_request_id=origin.get("work_request_id"),
             )
         except ItemVaultError as exc:
             return self._pre_action_refusal(str(exc))
@@ -6161,7 +6145,9 @@ class EngineDispatcher:
         from openadapt_desktop import policy as policy_mod
 
         try:
-            return policy_mod.resolve_effective_policy(self.config.hosted_host)
+            resolved = policy_mod.resolve_effective_policy(self.config.hosted_host)
+            self._org_policy_changed()
+            return resolved
         except Exception as exc:  # defensive: resolver shouldn't raise, but never crash
             logger.warning("get_effective_policy fell back to fail-closed: {e}", e=exc)
             return policy_mod.harden_safety(
@@ -6189,6 +6175,7 @@ class EngineDispatcher:
                 policy_mod.fetch_effective_policy(self.config.hosted_host)
             )
             hardened["source"] = "network"
+            self._org_policy_changed()
             return hardened
         except policy_mod.PolicyFetchError as exc:
             logger.warning("refresh_policy fetch failed ({e}); resolving fail-closed", e=exc)

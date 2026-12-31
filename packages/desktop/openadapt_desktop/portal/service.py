@@ -74,7 +74,7 @@ from packaging.version import InvalidVersion, Version
 
 from openadapt_desktop import child_process
 from openadapt_desktop.auth.store import load_runner_credential
-from openadapt_desktop.flow_bridge import FLOW_BIN, _flow_command, _subprocess_env
+from openadapt_desktop.flow_bridge import FLOW_BIN, FlowBridge, _flow_command, _subprocess_env
 from openadapt_desktop.portal.flow_client import FlowConsoleClient, FlowConsoleUnavailable
 from openadapt_desktop.portal.ingress import IngressError, PortalIngress, resolve_ingress
 from openadapt_desktop.portal.notifications import (
@@ -89,6 +89,7 @@ from openadapt_desktop.private_flow_config import (
     prepare_flow_config,
     stage_private_yaml,
 )
+from openadapt_desktop.runtime_capabilities import for_engine
 
 #: The exact banner ``openadapt_flow.console.server.serve`` prints.
 _CONSOLE_BANNER = re.compile(
@@ -428,6 +429,13 @@ class PortalService:
             ) from exc
         if prepared is None:  # pragma: no cover - a file source is never None
             raise PortalError("The deployment configuration resolved to nothing.")
+        if prepared.guarded_settings:
+            # The console carries on paused runs, so it needs these to work too.
+            refusal = for_engine(FlowBridge(FLOW_BIN), Path(self.config.data_dir)).refusal(
+                prepared.guarded_settings
+            )
+            if refusal is not None:
+                raise PortalError(refusal)
 
         staging_dir = Path(self.config.data_dir) / "portal"
         staging_dir.mkdir(parents=True, exist_ok=True)

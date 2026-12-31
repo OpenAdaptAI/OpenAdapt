@@ -2,7 +2,9 @@
 
 Two requests arrive here over the owner-only local socket: a structured one
 (``invoke_workflow``) and the text of something a person said
-(``propose_voice_command``). Either one can only leave a proposal. Nothing in
+(``propose_voice_command``). A third comes only from the window: a ticket,
+referral or claim a person matched to a workflow (``propose_work_request``).
+Each one can only leave a proposal. Nothing in
 this module starts a run, approves a save, or calls code that does. A person
 opens the proposal in the window, checks the values, and starts it there, and
 each save still waits for that person.
@@ -26,7 +28,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -68,9 +70,18 @@ _NEEDS = {
 class IntentRefused(ValueError):
     """The request can't become a proposal."""
 
+    #: A closed word for the window to act on, or None.
+    code: str | None = None
+
+
+class NotApprovedYet(IntentRefused):
+    """The workflow needs Check it before anyone can propose a run of it."""
+
+    code = "not_approved"
+
 
 class RecordNotConfirmed(IntentRefused):
-    """The person hasn't named the record this proposal is for. It stays open."""
+    """The person hasn't confirmed something about this proposal. It stays open."""
 
 
 class IntentUnclear(ValueError):
@@ -216,7 +227,7 @@ class VoiceIntentService:
         from openadapt_desktop import qualification
 
         name = str(row.get("workflow_name") or "")
-        not_approved = IntentRefused(
+        not_approved = NotApprovedYet(
             "A person hasn't approved this workflow yet. "
             "Finish Check it in OpenAdapt Desktop first."
         )
@@ -327,6 +338,39 @@ class VoiceIntentService:
             source="agent_request",
             requested_by=requested_by,
             record=record,
+        )
+
+    def propose_work_request(
+        self,
+        workflow_id: str,
+        params: Mapping[str, Any],
+        *,
+        origin: Mapping[str, str],
+        warnings: Sequence[str],
+        record_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Propose the workflow a person matched to a request, or refuse.
+
+        The same checks as any other proposal. ``origin`` names the workspace
+        and request, so the run is counted for the right workspace. The person
+        asked for this workflow in the window, so it may do what it does; the
+        review shows whether that is a final save, which still waits for them.
+        """
+
+        row = self._dispatcher.services.db.get_bundle(workflow_id) if workflow_id else None
+        if row is None:
+            raise IntentRefused("The matched workflow isn't on this computer any more.")
+        approved = self._load_approved(workflow_id, row)
+        return self._propose(
+            approved,
+            params,
+            authority=COMMIT_FINAL,
+            needed=self._needed_now(approved),
+            source="work_request",
+            requested_by="person",
+            record=_record_digest({"record_text": record_text}) if record_text else None,
+            origin=origin,
+            warnings=warnings,
         )
 
     def propose_voice_command(
@@ -457,6 +501,8 @@ class VoiceIntentService:
         source: str,
         requested_by: str,
         record: str | None,
+        origin: Mapping[str, str] | None = None,
+        warnings: Sequence[str] = (),
     ) -> dict[str, Any]:
         if AUTHORITIES.index(needed) > AUTHORITIES.index(authority):
             raise IntentRefused(
@@ -476,6 +522,9 @@ class VoiceIntentService:
             "source": source,
             "requested_by": requested_by,
             "record_sha256": record,
+            # What looked wrong in the text this came from. The person has to
+            # say they read it before the run can start.
+            "warnings": list(warnings),
             "created_at": _iso(now),
             "expires_at": _iso(now + PROPOSAL_TTL_S),
         }
@@ -485,6 +534,7 @@ class VoiceIntentService:
                 **proposal,
                 "_until": now + PROPOSAL_TTL_S,
                 "_contract": approved.contract,
+                "_origin": dict(origin or {}),
             }
             while len(self._proposals) > MAX_PROPOSALS:
                 self._proposals.popitem(last=False)
@@ -506,7 +556,13 @@ class VoiceIntentService:
     # ------------------------------------------------------------- starting
 
     def claim(
-        self, proposal_id: str, *, workflow_id: str, values: Mapping[str, Any], open_record: Any
+        self,
+        proposal_id: str,
+        *,
+        workflow_id: str,
+        values: Mapping[str, Any],
+        open_record: Any,
+        warnings_read: Any = None,
     ) -> None:
         """Check a proposal one last time and use it up, or refuse.
 
@@ -525,6 +581,11 @@ class VoiceIntentService:
                         "Ask for it again."
                     )
                 self._confirm_record(item["record_sha256"], open_record)
+                if item["warnings"] and warnings_read is not True:
+                    raise RecordNotConfirmed(
+                        "Read the warnings about this request and confirm the values first. "
+                        "Nothing started."
+                    )
                 # Whatever happens next, this proposal is done.
                 del self._proposals[proposal_id]
                 self._recheck(item, workflow_id, values)
@@ -556,6 +617,7 @@ class VoiceIntentService:
                 workflow_id=workflow_id,
                 values=values,
                 open_record=params.get("open_record"),
+                warnings_read=params.get("warnings_read"),
             )
         except RecordNotConfirmed as exc:
             return {**refuse(str(exc)), "proposal_open": True}
@@ -579,6 +641,13 @@ class VoiceIntentService:
         with self._lock:
             item = self._proposals.get(str(proposal_id))
             return item is not None and item["saves"] is False
+
+    def origin(self, proposal_id: Any) -> dict[str, str]:
+        """The workspace and request a waiting proposal came from, if any."""
+
+        with self._lock:
+            item = self._proposals.get(str(proposal_id))
+            return dict(item["_origin"]) if item else {}
 
     @staticmethod
     def _confirm_record(expected: str | None, open_record: Any) -> None:
@@ -673,7 +742,7 @@ def _no_proposal(status: str, message: str, authority: Any) -> dict[str, Any]:
     return result
 
 
-def _answer(authority: Any, request: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+def answer_request(authority: Any, request: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Run one request and turn every failure into a refusal or a question."""
 
     try:
@@ -681,7 +750,9 @@ def _answer(authority: Any, request: Callable[[], dict[str, Any]]) -> dict[str, 
     except IntentUnclear as exc:
         return _no_proposal(CLARIFY, str(exc), authority)
     except (IntentRefused, FlowFeatureUnavailable) as exc:
-        return _no_proposal(REFUSED, str(exc), authority)
+        refused = _no_proposal(REFUSED, str(exc), authority)
+        code = getattr(exc, "code", None)
+        return {**refused, "code": code} if code else refused
     except Exception as exc:
         # The message or traceback could hold the words or values. Log neither.
         logger.warning("A workflow request failed: {kind}", kind=type(exc).__name__)
@@ -701,7 +772,7 @@ def voice_intent_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, 
 
     def propose_voice_command(**params: Any) -> dict[str, Any]:
         requested_by = _requester(params)
-        return _answer(
+        return answer_request(
             params.get("authority"),
             lambda: service.propose_voice_command(
                 params.get("transcript"),
@@ -713,7 +784,7 @@ def voice_intent_handlers(dispatcher: Any) -> dict[str, Callable[..., dict[str, 
 
     def invoke_workflow(**params: Any) -> dict[str, Any]:
         requested_by = _requester(params)
-        return _answer(
+        return answer_request(
             params.get("authority"),
             lambda: service.invoke_workflow(params, requested_by=requested_by),
         )

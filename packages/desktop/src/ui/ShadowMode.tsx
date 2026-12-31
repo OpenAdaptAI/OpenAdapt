@@ -391,22 +391,26 @@ export function ShadowModeCard() {
                 <h4>Background observation</h4>
                 <p className="page-sub">
                   Off by default. Tracks app switches, clicks, and key categories to suggest
-                  workflows. Does not save typed characters or window titles.
+                  workflows. It observes only the apps and remote desktop windows approved under
+                  Discovery below, and never saves typed characters or window titles.
                   {status.background_active
                     ? ` Active (${status.background_events_observed} events observed).`
+                    : ""}
+                  {status.discovery_observing && !status.background_enabled
+                    ? " It runs for Discovery only now, so Shadow mode receives nothing from it."
                     : ""}
                 </p>
                 <Field
                   label="Scope to one window (optional)"
                   htmlFor="shadow-bg-target-window"
-                  hint="Leave blank for all non-excluded apps, or enter WindowsApp or msrdc to observe only your remote desktop."
+                  hint="Leave blank for every approved app, or enter Windows App or msrdc to observe only your remote desktop."
                 >
                   <input
                     id="shadow-bg-target-window"
                     className="input"
                     value={bgTargetWindow}
                     onChange={(e) => setBgTargetWindow(e.target.value)}
-                    placeholder="WindowsApp or msrdc"
+                    placeholder="Windows App or msrdc"
                   />
                 </Field>
                 <label className="check" htmlFor="shadow-bg-pause-call">
@@ -432,11 +436,11 @@ export function ShadowModeCard() {
                 <div className="row">
                   <Button
                     size="sm"
-                    variant={status.background_active ? "ghost" : "primary"}
+                    variant={status.background_enabled ? "ghost" : "primary"}
                     disabled={busy || status.paused}
-                    onClick={() => void setBackground(!status.background_active)}
+                    onClick={() => void setBackground(!status.background_enabled)}
                   >
-                    {status.background_active
+                    {status.background_enabled
                       ? "Stop background observation"
                       : "Start background observation"}
                   </Button>

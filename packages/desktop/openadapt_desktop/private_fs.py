@@ -13,6 +13,7 @@ directories and leave access control to the user profile's ACLs.
 from __future__ import annotations
 
 import os
+import uuid
 from pathlib import Path
 
 PRIVATE_UMASK = 0o077
@@ -75,6 +76,50 @@ def make_private_file(path: Path) -> Path:
     if _posix() and path.exists():
         os.chmod(path, PRIVATE_FILE_MODE)
     return path
+
+
+def write_private_text(path: Path, content: str) -> None:
+    """Atomically write ``content`` to ``path`` as an owner-only file.
+
+    Refuses a symlink, so the text can't land outside the folder it is for.
+    """
+
+    ensure_private_dir(path.parent)
+    if path.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {path}")
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:12]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, PRIVATE_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        make_private_file(tmp_path)
+        os.replace(tmp_path, path)
+        make_private_file(path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_private_text(path: Path, *, root: Path) -> str | None:
+    """Read UTF-8 text under ``root`` without following a symlink."""
+
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked file inside workspace: {path}")
+    root_resolved = root.resolve()
+    resolved = path.resolve()
+    if root_resolved not in resolved.parents:
+        raise OSError(f"Path {path} escapes workspace {root_resolved}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(resolved), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        return handle.read()
 
 
 def secure_sqlite_files(db_path: Path) -> None:

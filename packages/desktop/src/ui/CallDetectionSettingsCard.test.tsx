@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../lib/engine", async (importOriginal) => {
@@ -13,8 +13,25 @@ vi.mock("../lib/engine", async (importOriginal) => {
 import { CMD, engineInvoke, engineTry } from "../lib/engine";
 import { CallDetectionSettingsCard } from "./CallDetectionSettingsCard";
 
+const NOT_HERE = { available: false, reason: "Not here." };
+const HERE = { available: true, reason: "Works here." };
+
+/** The settings for one command and the runtime inventory for the other. */
+function answers(config: object, hostAudio = HERE, presence = HERE) {
+  vi.mocked(engineTry).mockImplementation(async (command) =>
+    command === CMD.GET_RUNTIME_CAPABILITIES
+      ? {
+          capabilities: {
+            call_presence_host_audio: hostAudio,
+            call_presence_graph_zoom: presence,
+          },
+        }
+      : config,
+  );
+}
+
 beforeEach(() => {
-  vi.mocked(engineTry).mockResolvedValue({
+  answers({
     host_audio_camera: true,
     graph_presence_enabled: false,
     graph_token_env: "OPENADAPT_GRAPH_ACCESS_TOKEN",
@@ -84,7 +101,7 @@ describe("CallDetectionSettingsCard", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/always still pause/)).toBeNull();
-    expect(screen.getByText(/Runs in a browser don.t pause for calls\./)).toBeTruthy();
+    expect(await screen.findByText(/Runs in a browser don.t pause for calls\./)).toBeTruthy();
     // Nothing is approved until the person adds it.
     expect(screen.queryByRole("list", { name: "Approved voice apps" })).toBeNull();
 
@@ -94,7 +111,8 @@ describe("CallDetectionSettingsCard", () => {
       fireEvent.change(input, { target: { value: name } });
       fireEvent.click(add);
     }
-    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+    const listed = screen.getByRole("list", { name: "Approved voice apps" });
+    expect(within(listed).getAllByRole("listitem")).toHaveLength(2);
 
     fireEvent.click(screen.getByRole("button", { name: "Remove desk helper" }));
     fireEvent.click(screen.getByRole("button", { name: "Save call-pause settings" }));
@@ -106,13 +124,26 @@ describe("CallDetectionSettingsCard", () => {
     );
   });
 
-  it("says when this version's runs can't use the voice app list", async () => {
-    vi.mocked(engineTry).mockResolvedValue({
-      host_audio_camera: true,
-      voice_copilots_reach_runs: false,
-    });
+  it("says for each check whether runs here can use it", async () => {
+    answers(
+      { host_audio_camera: true },
+      { available: false, reason: "Microphone and camera checks work only on Windows." },
+    );
     render(<CallDetectionSettingsCard />);
-    expect(await screen.findByText(/Runs in this version of Desktop don.t use this list or these call checks yet\./)).toBeTruthy();
+    expect(
+      await screen.findByText(
+        "Microphone and camera: Microphone and camera checks work only on Windows.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("Teams and Zoom: Works here.")).toBeTruthy();
+    expect(screen.getByText(/Runs in a browser don.t pause for calls\./)).toBeTruthy();
+  });
+
+  it("doesn't say runs use the checks when none can", async () => {
+    answers({ host_audio_camera: true }, NOT_HERE, NOT_HERE);
+    render(<CallDetectionSettingsCard />);
+    expect(await screen.findByText("Teams and Zoom: Not here.")).toBeTruthy();
+    expect(screen.queryByText(/Runs use these checks/)).toBeNull();
   });
 
   it.each([

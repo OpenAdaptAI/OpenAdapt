@@ -70,10 +70,13 @@ export function Settings({
   auth,
   onConnectCloud,
   onSignedOut,
+  onRecordWorkflow,
 }: {
   auth: AuthStatus;
   onConnectCloud: () => void;
   onSignedOut: () => void;
+  /** Opens the recorder with a workflow name filled in. */
+  onRecordWorkflow?: (title: string) => void;
 }) {
   const [cfg, setCfg] = useState<Cfg>({
     host: "https://app.openadapt.ai",
@@ -316,7 +319,7 @@ export function Settings({
       />
 
       <ShadowModeCard />
-      <DiscoverySettingsCard />
+      <DiscoverySettingsCard onRecord={onRecordWorkflow} />
       <TriageSettingsCard />
       <CallDetectionSettingsCard />
 

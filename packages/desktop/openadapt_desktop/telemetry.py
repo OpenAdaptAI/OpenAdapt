@@ -71,6 +71,9 @@ ALLOWED_EVENTS = frozenset(
         "update_check",
         "update_clicked",
         "crash_recovered",
+        "cloud_policy_enforced",
+        "discovery_lifecycle",
+        "auth_handoff_paused",
     }
 )
 

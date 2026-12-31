@@ -1,4 +1,5 @@
-// A run the person's agent proposed, as the window holds it. The engine keeps
+// A run proposed by the person's agent, or loaded from a request, as the window
+// holds it. The engine keeps
 // the original and checks it again when the person presses Run.
 import { useEffect, useState } from "react";
 
@@ -9,7 +10,10 @@ export interface IntentProposal {
   /** Every value the run would use, the fixed ones from Check it included. */
   params: Record<string, string | number>;
   authority: "read_only" | "stage_draft" | "commit_final";
-  source: "voice" | "agent_request";
+  source: "voice" | "agent_request" | "work_request";
+  /** What to read before this can start: suspicious lines in the request,
+   *  or an address outside the workspace's domains. */
+  warnings?: string[];
   /** SHA-256 of the record it is for. The record's name is never kept. */
   record_sha256?: string | null;
   created_at?: string;

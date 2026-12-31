@@ -6,14 +6,26 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+import pytest
+
+from openadapt_desktop import triage_service
 from openadapt_desktop.call_detection_service import CallDetectionService
 from openadapt_desktop.ticket_workbench import TicketWorkbenchService
 from openadapt_desktop.virality_ugc import (
     build_compatibility_snapshot,
     export_workflow_package,
-    generate_msp_monthly_report,
     validate_workflow_package,
 )
+
+
+@pytest.fixture(autouse=True)
+def no_real_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests must not depend on a model running on this computer."""
+
+    def refused(*_args: object, **_kwargs: object) -> None:
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(triage_service, "_default_chat_transport", refused)
 
 
 def test_cross_client_kb_and_edit_memory_strictly_isolated(tmp_path: Path) -> None:
@@ -39,12 +51,12 @@ def test_cross_client_kb_and_edit_memory_strictly_isolated(tmp_path: Path) -> No
     )
 
     # Teach a learned rule strictly for client-alpha.
+    alpha_draft = svc.analyze_and_draft(client_id="client-alpha", ticket_text="VPN question")
     assert (
         svc.record_approval_and_learn(
             client_id="client-alpha",
-            draft_id="d1",
+            draft_id=alpha_draft["draft_id"],
             decision="approved",
-            original_reply="Hi",
             final_reply="Hi from Alpha",
             learned_rule="Always cite Alpha 2-hour SLA.",
         )["ok"]
@@ -93,7 +105,9 @@ def test_synthetic_sandbox_cited_draft_injection_and_edit_learning(tmp_path: Pat
     assert approved["ok"] is True
     assert approved["edited"] is True
     assert approved["stats"]["accepted_with_edits"] == 1
-    assert approved["stats"]["estimated_minutes_saved"] > 0
+    # Nothing measured the time, so nothing claims any was saved.
+    assert approved["time_saved_basis"] == "none"
+    assert "estimated_minutes_saved" not in approved["stats"]
 
     second = svc.analyze_and_draft(
         client_id=seeded["client_id"],
@@ -127,34 +141,7 @@ def test_presence_in_app_vault_stores_token_outside_config(tmp_path: Path) -> No
     assert cleared["graph_token_source"] == "none"
 
 
-def test_zero_phi_msp_report_and_allowlist_workflow_package_guards(tmp_path: Path) -> None:
-    ok_rep = generate_msp_monthly_report(
-        msp_name="Handy Orders Solutions",
-        period_label="2026-12",
-        runs_total=42,
-        verified_runs=40,
-        approval_stops=12,
-        call_pauses=5,
-        drafts_accepted=28,
-        drafts_edited=10,
-        hours_saved=14.5,
-    )
-    assert ok_rep["ok"] is True
-    assert "OpenAdapt Desktop" in ok_rep["html"]
-    assert "40 / 42" in ok_rep["html"]
-
-    # Rejects PII in report fields.
-    bad_rep = generate_msp_monthly_report(
-        msp_name="Contact alice@client.com",
-        period_label="2026-12",
-        runs_total=1,
-        verified_runs=1,
-        approval_stops=0,
-        call_pauses=0,
-    )
-    assert bad_rep["ok"] is False
-    assert any("email" in h for h in bad_rep["pii_hits"])
-
+def test_allowlist_workflow_package_guards(tmp_path: Path) -> None:
     # Clean allowlist workflow package succeeds.
     pkg = export_workflow_package(
         title="Reset M365 MFA after verification",

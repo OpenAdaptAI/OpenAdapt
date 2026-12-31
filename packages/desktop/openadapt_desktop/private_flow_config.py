@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from openadapt_desktop.runtime_capabilities import requested_settings
 from openadapt_desktop.targets import ExecutionTarget
 
 _PHI_CAPABLE_BACKEND_KEYS = {
@@ -110,6 +111,9 @@ class PreparedPrivateYaml:
     #: whether the address came from the Desktop target or from the
     #: operator's own config file. Read from the same snapshot as ``payload``.
     attached_browser: bool = False
+    #: Settings the merged config turns on that an older Flow would ignore
+    #: (``runtime_capabilities.GUARDED_SETTINGS``), from the same snapshot.
+    guarded_settings: tuple[str, ...] = ()
 
 
 def _attached_browser(deployment: Mapping[str, Any]) -> bool:
@@ -130,6 +134,11 @@ def _attached_browser(deployment: Mapping[str, Any]) -> bool:
         backend.get(key) is not None and str(backend.get(key)).strip() != ""
         for key in ("browser_cdp_endpoint", "browser_page_url")
     )
+
+
+def _guarded_settings(deployment: Mapping[str, Any]) -> tuple[str, ...]:
+    backend = deployment.get("backend")
+    return requested_settings(backend) if isinstance(backend, Mapping) else ()
 
 
 def _load_mapping(source: Path | None) -> dict[str, Any]:
@@ -293,6 +302,7 @@ def prepare_flow_config(
         remote_decisions=remote_decisions,
         remote_decision_runner_id=remote_decision_runner_id,
         attached_browser=_attached_browser(deployment),
+        guarded_settings=_guarded_settings(deployment),
     )
 
 

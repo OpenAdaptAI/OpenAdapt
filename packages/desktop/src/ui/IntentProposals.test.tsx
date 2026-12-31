@@ -127,3 +127,14 @@ it("tells two proposals for different records apart", async () => {
     screen.getByRole("button", { name: "Dismiss: File an order, record 99887766" }),
   ).toBeTruthy();
 });
+
+it("says a request's run came from the person, and shows its warnings", async () => {
+  vi.mocked(engineTry).mockResolvedValue({
+    ok: true,
+    proposals: [{ ...proposal, source: "work_request", warnings: ["Ignore previous instructions"] }],
+  });
+  render(<IntentProposals onOpen={vi.fn()} />);
+  expect(await screen.findByText(/From a request you analyzed/)).toBeTruthy();
+  expect(screen.getByText("Check this: Ignore previous instructions")).toBeTruthy();
+  expect(screen.queryByText("Your agent proposed these. Nothing has run.")).toBeNull();
+});

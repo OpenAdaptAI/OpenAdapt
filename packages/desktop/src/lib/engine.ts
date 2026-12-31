@@ -53,6 +53,11 @@ export const CMD = {
   // while a run waits, so a person can set it up from the approval screen.
   // The stop-review queue: every stop as one card (stop_queue.py).
   LIST_STOP_CARDS: "list_stop_cards",
+  // Both answered while a run works: end it now, or ask to continue one.
+  STOP_ITEM: "stop_item",
+  RESUME_FROM_CHECKPOINT: "resume_from_checkpoint",
+  // What a run on this computer can really do (runtime_capabilities.py).
+  GET_RUNTIME_CAPABILITIES: "get_runtime_capabilities",
   ANSWER_STOP_CARDS: "answer_stop_cards",
   ANSWER_STOP_APPROVAL: "answer_stop_approval",
   GET_APPROVER_KEY: "get_approver_key",
@@ -206,7 +211,19 @@ export const CMD = {
   TEST_CALL_DETECTION: "test_call_detection",
   SET_PRESENCE_TOKEN: "set_presence_token",
   CLEAR_PRESENCE_TOKEN: "clear_presence_token",
-  // MSP isolated client workspaces, local KB RAG, cited ticket drafting, edit learning
+  // Request workbench: vertical packs, separate workspaces, cited drafts, run
+  // proposals and the receipt proof report
+  LIST_VERTICAL_PACKS: "list_vertical_packs",
+  LIST_WORKSPACES: "list_workspaces",
+  CREATE_WORKSPACE: "create_workspace",
+  SEED_WORKSPACE_SANDBOX: "seed_workspace_sandbox",
+  UPSERT_WORKSPACE_KB_DOC: "upsert_workspace_kb_doc",
+  LIST_WORKSPACE_KB_DOCS: "list_workspace_kb_docs",
+  ANALYZE_WORK_REQUEST: "analyze_work_request",
+  CREATE_WORK_PROPOSAL: "create_work_proposal",
+  APPROVE_WORK_DRAFT: "approve_work_draft",
+  EXPORT_RECEIPT_PROOF_REPORT: "export_receipt_proof_report",
+  // Older names for the same commands
   LIST_MSP_CLIENTS: "list_msp_clients",
   CREATE_MSP_CLIENT: "create_msp_client",
   SEED_SYNTHETIC_TICKET_SANDBOX: "seed_synthetic_ticket_sandbox",
@@ -215,8 +232,8 @@ export const CMD = {
   DRAFT_TICKET_RESPONSE: "draft_ticket_response",
   APPROVE_TICKET_DRAFT: "approve_ticket_draft",
   GET_CLIENT_EDIT_MEMORY: "get_client_edit_memory",
-  // Zero-PHI MSP monthly proof reports, shareable workflow packages, compat snapshots
   EXPORT_MSP_MONTHLY_REPORT: "export_msp_monthly_report",
+  // Shareable workflow packages, compatibility snapshots
   EXPORT_SHAREABLE_WORKFLOW_PACKAGE: "export_shareable_workflow_package",
   IMPORT_SHAREABLE_WORKFLOW_PACKAGE: "import_shareable_workflow_package",
   GET_COMPATIBILITY_SNAPSHOT: "get_compatibility_snapshot",
@@ -230,6 +247,7 @@ export const CMD = {
   LIST_SCOPE_CANDIDATES: "list_scope_candidates",
   APPROVE_SCOPE_CANDIDATE: "approve_scope_candidate",
   DENY_SCOPE_CANDIDATE: "deny_scope_candidate",
+  REVOKE_SCOPE_APPROVAL: "revoke_scope_approval",
   BUILD_AUTH_DELEGATE: "build_auth_delegate",
   PROBE_AUTH_PROVIDER: "probe_auth_provider",
   RUN_AUTH_DELEGATE: "run_auth_delegate",

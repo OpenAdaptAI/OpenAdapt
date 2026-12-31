@@ -1320,6 +1320,7 @@ export default function App() {
         {route.name === "portal" && <DecisionPortal />}
         {route.name === "settings" && (
           <Settings
+            onRecordWorkflow={(task) => setRoute({ name: "record", task })}
             auth={auth ?? { authenticated: false }}
             onConnectCloud={() => {
               clearLocalSession();

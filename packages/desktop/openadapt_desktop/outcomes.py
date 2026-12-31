@@ -265,12 +265,34 @@ def field_diffs(report: dict) -> list[dict[str, str]]:
     return diffs
 
 
+#: Flow's cause for an interrupted run, and the kind Desktop stores for it.
+_INTERRUPTION_CAUSES = {
+    "human_yield": "human_yield",
+    "call_active": "call_pause",
+    "manual_pause": "manual_pause",
+    "emergency_stop": "emergency_stop",
+}
+#: Stops where a person, a call or another program interrupted the run.
+INTERRUPTED = frozenset({*_INTERRUPTION_CAUSES.values(), "preempted"})
+
+
+def safety_halt(report: dict) -> bool:
+    """Whether Flow marked any step of this run as a safety halt."""
+
+    results = report.get("results")
+    return isinstance(results, list) and any(
+        isinstance(result, dict) and result.get("safety_halt") is True for result in results
+    )
+
+
 def halt_kind(report: dict) -> str | None:
     """Classify why a run stopped, for the plain question a person answers.
 
     ``wrong_record``: the right-record check saw a different record.
     ``screen_changed``: a step's target could not be found on screen.
     ``save_not_confirmed``: the record check refuted or could not confirm a save.
+    ``human_yield``, ``call_pause``, ``manual_pause``, ``emergency_stop``,
+    ``preempted``: the run was interrupted between steps (:data:`INTERRUPTED`).
     ``other``: any other stop.
     Returns None when the run did not stop.
     """
@@ -279,6 +301,11 @@ def halt_kind(report: dict) -> str | None:
     halt = report.get("halt")
     if not isinstance(results, list):
         results = []
+    last = results[-1] if results else None
+    if isinstance(last, dict) and last.get("failure_category") == "continuation_preempted":
+        # Flow names the cause as the error's prefix: "human_yield: detail".
+        cause = str(last.get("error") or "").partition(":")[0].strip()
+        return _INTERRUPTION_CAUSES.get(cause, "preempted")
     for result in results:
         if not isinstance(result, dict):
             continue

@@ -1,31 +1,33 @@
-"""End-to-end Vault-Delegated Auth runtime for OpenAdapt Desktop.
+"""Sign-in handoffs: OpenAdapt stops, a person signs in, the person confirms.
 
-Treats sign-in steps as first-class inline steps inside any workflow while
-never storing passwords or secrets in workflow files, logs, or recordings.
+An ``auth_delegate`` step says which client and site a sign-in belongs to. It
+never holds a password. Desktop has no part that signs in by itself today, so
+running a step opens a card in the stop queue and returns
+``awaiting_human_signin``. The person signs in with their password manager,
+passkey or company sign-in, then answers the card.
 
-Execution chain:
-1. Already signed in? -> Skip sign-in and continue workflow immediately.
-2. Verify strict ``(client_id, target_origin_or_host)`` match (refuse mismatch).
-3. Mode A (``autofill`` / ``sso``): trigger native password manager autofill or
-   SSO sign-in; zero secret bytes enter OpenAdapt.
-4. Mode B (``vault_cli`` / OS store): for VDI or native apps where browser
-   autofill cannot reach, read from local broker (``1Password op``,
-   ``Bitwarden bw``, Windows Credential Manager, macOS Keychain) into an
-   ephemeral ``bytearray``, inject without clipboard/logging, and zero the
-   buffer in ``finally``. Stops after 1 failed attempt to prevent lockout.
-5. Mode C (conditional MFA/passkey): pause ONLY if an interactive challenge
-   appears, then automatically resume once ``signed_in_check`` passes.
+:class:`AuthDelegateRunner` also accepts functions that sign in and check the
+result, for a caller that has them. It uses them only when every one the step
+needs is present, the last being the check that the right page and account are
+open. With one missing it does nothing and hands over to the person.
+``signed_in_and_resumed`` is returned only after that check passed.
+
+A password a function reads is held in a ``bytearray``, zeroed right after
+use, and tried once, so a wrong one can't lock the account.
 """
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from openadapt_desktop import child_process
+from loguru import logger
+
+from openadapt_desktop import child_process, exception_queue
 from openadapt_desktop.context_scope import normalize_app_id, normalize_origin, sanitize_client_id
 from openadapt_desktop.sensitivity_gate import VAULT_AUTH_PROVIDERS
 
@@ -35,6 +37,19 @@ _AUTOFILL_HOTKEYS: dict[str, tuple[str, str]] = {
     # (macOS hotkey, Windows/Linux hotkey)
     "1password": ("cmd+\\", "ctrl+\\"),
     "bitwarden": ("cmd+shift+l", "ctrl+shift+l"),
+}
+
+
+_HUMAN_MESSAGES = {
+    "sso": (
+        "OpenAdapt pauses so you can complete your company sign-in in the browser. "
+        "There is nothing to test in advance."
+    ),
+    "passkey": (
+        "OpenAdapt pauses so you can answer the passkey prompt. "
+        "There is nothing to test in advance."
+    ),
+    "human_handoff": "OpenAdapt pauses so you can sign in yourself.",
 }
 
 
@@ -48,14 +63,16 @@ def probe_vault_provider(provider: str) -> dict[str, Any]:
             "provider": prov,
             "error": f"Unknown provider: {prov}",
         }
-    if prov in ("sso", "passkey", "human_handoff"):
+    if prov in _HUMAN_MESSAGES:
+        # Nothing on this computer can test these: a person completes them.
         return {
             "ok": True,
             "ready": True,
-            "status_label": "needs_human_sign_in" if prov != "sso" else "configured",
+            "status": "human_handoff_ready",
+            "status_label": "needs_human_sign_in",
             "provider": prov,
-            "mode": prov,
-            "message": f"{prov} handoff is configured (run Test sign-in to verify live).",
+            "mode": "human_handoff",
+            "message": _HUMAN_MESSAGES[prov],
         }
     if prov == "1password":
         op_path = shutil.which("op")
@@ -66,9 +83,10 @@ def probe_vault_provider(provider: str) -> dict[str, Any]:
                 "provider": prov,
                 "mode": "autofill",
                 "cli_installed": False,
+                "status": "human_handoff_ready",
                 "message": (
-                    "1Password browser/app autofill shortcut is ready. "
-                    "Install 1Password CLI ('op') for VDI/unattended vault reads."
+                    "OpenAdapt pauses so you can sign in with 1Password. "
+                    "The 1Password command line tool isn't installed."
                 ),
             }
         try:
@@ -81,15 +99,14 @@ def probe_vault_provider(provider: str) -> dict[str, Any]:
         return {
             "ok": True,
             "ready": True,
-            "status_label": "tested_successfully" if signed_in else "configured",
+            "status": "human_handoff_ready",
             "provider": prov,
-            "mode": "vault_cli" if signed_in else "autofill",
+            "mode": "autofill",
             "cli_installed": True,
             "cli_signed_in": signed_in,
             "message": (
-                "1Password CLI is signed in and verified for autofill and brokered sign-in."
-                if signed_in
-                else "1Password CLI installed (not signed in); browser autofill is configured."
+                "OpenAdapt pauses so you can sign in with 1Password. Its command line tool is "
+                + ("signed in." if signed_in else "installed but not signed in.")
             ),
         }
     if prov == "bitwarden":
@@ -98,12 +115,12 @@ def probe_vault_provider(provider: str) -> dict[str, Any]:
             "ok": True,
             "ready": True,
             "provider": prov,
+            "status": "human_handoff_ready",
             "mode": "autofill",
             "cli_installed": bool(bw_path),
             "message": (
-                "Bitwarden autofill and CLI are available."
-                if bw_path
-                else "Bitwarden browser autofill shortcut is ready."
+                "OpenAdapt pauses so you can sign in with Bitwarden. Its command line tool "
+                + ("is installed." if bw_path else "isn't installed.")
             ),
         }
     if prov == "wincred":
@@ -112,9 +129,11 @@ def probe_vault_provider(provider: str) -> dict[str, Any]:
             "ok": True,
             "ready": is_win,
             "provider": prov,
+            "status": "human_handoff_ready" if is_win else "unsupported_os",
             "mode": "vault_cli" if is_win else "unsupported_os",
             "message": (
-                "Windows Credential Manager is available on this workstation."
+                "Windows Credential Manager is on this computer. OpenAdapt pauses so you "
+                "can sign in with it."
                 if is_win
                 else "Windows Credential Manager is only available on Windows."
             ),
@@ -125,9 +144,10 @@ def probe_vault_provider(provider: str) -> dict[str, Any]:
             "ok": True,
             "ready": is_mac,
             "provider": prov,
+            "status": "human_handoff_ready" if is_mac else "unsupported_os",
             "mode": "vault_cli" if is_mac else "unsupported_os",
             "message": (
-                "macOS Keychain is available (attended biometric/keychain prompt may appear)."
+                "macOS Keychain is on this computer. OpenAdapt pauses so you can sign in with it."
                 if is_mac
                 else "macOS Keychain is only available on macOS."
             ),
@@ -142,7 +162,7 @@ def _zero_bytearray(buf: bytearray) -> None:
 
 @dataclass(frozen=True)
 class AuthRunContext:
-    """Observed live state passed into ``AuthDelegateRunner.execute``."""
+    """What the caller sees on the screen now, passed to :meth:`execute`."""
 
     active_client_id: str
     active_origin_or_host: str
@@ -153,8 +173,53 @@ class AuthRunContext:
     observed_account: str = ""
 
 
+_PROVIDER_WORDS = {
+    "1password": "1Password",
+    "bitwarden": "Bitwarden",
+    "wincred": "Windows Credential Manager",
+    "keychain": "macOS Keychain",
+    "passkey": "your passkey",
+    "sso": "your company sign-in",
+}
+
+
+def sign_in_instructions(provider: str, *, second_factor: bool = False) -> str:
+    """What the person should do. Fixed words: no site, account or client."""
+    using = _PROVIDER_WORDS.get(provider)
+    how = f" with {using}" if using else ""
+    if second_factor:
+        return "Enter the one-time code or answer the prompt yourself, then confirm in Needs you."
+    return f"Sign in{how} yourself, check it's the right account, then confirm in Needs you."
+
+
+def open_sign_in_card(handoff: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Put a handoff in the stop queue. Returns the card's id and deadline."""
+    who = f"{handoff['client_id']}\0{handoff['target']}".encode()
+    second_factor = bool(handoff["second_factor"])
+    try:
+        card = exception_queue.open_card(
+            # The run reference names the sign-in without naming the site.
+            f"signin-{hashlib.sha256(who).hexdigest()[:24]}",
+            "second_factor" if second_factor else "session_expired",
+            sign_in_instructions(str(handoff["provider"]), second_factor=second_factor),
+            task_id="Sign-in",
+        )
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not open a sign-in card: {}", type(exc).__name__)
+        return None
+    return {
+        "card_id": card["card_id"],
+        "run_ref": card["run_ref"],
+        "expires_at": card["deadline_at"],
+    }
+
+
+def _refuse(reason: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "resumed": False, "verified": False, "reason": reason, **extra}
+
+
 class AuthDelegateRunner:
-    """Executes an inline ``auth_delegate`` workflow step without storing secrets."""
+    """Runs one ``auth_delegate`` step, or hands it to a person."""
 
     def __init__(
         self,
@@ -164,184 +229,190 @@ class AuthDelegateRunner:
         inject_secret_fn: Callable[[bytearray], bool] | None = None,
         wait_mfa_fn: Callable[[str, str], bool] | None = None,
         verify_signed_in_fn: Callable[[str, str], bool] | None = None,
+        observe_account_fn: Callable[[], str] | None = None,
+        open_card_fn: Callable[[Mapping[str, Any]], dict[str, Any] | None] | None = None,
     ) -> None:
         self._trigger_autofill = trigger_autofill_fn
         self._read_vault_secret = read_vault_secret_fn
         self._inject_secret = inject_secret_fn
         self._wait_mfa = wait_mfa_fn
         self._verify_signed_in = verify_signed_in_fn
+        self._observe_account = observe_account_fn
+        self._open_card = open_card_fn
 
-    def execute(
-        self,
-        step: Mapping[str, Any],
-        ctx: AuthRunContext,
+    def _account_reason(self, expected: str, observed: str) -> str | None:
+        """Why the account on the screen can't be accepted, or None."""
+        if not expected:
+            return None
+        if not observed.strip():
+            return "expected_account_not_observed"
+        if observed.strip().lower() != expected:
+            return "expected_account_mismatch"
+        return None
+
+    def _hand_over(
+        self, client: str, target: str, provider: str, reason: str, *, second_factor: bool
     ) -> dict[str, Any]:
-        """Run one inline sign-in handoff step and verify the workflow can continue."""
+        handoff = {
+            "client_id": client,
+            "target": target,
+            "provider": provider,
+            "second_factor": second_factor,
+        }
+        card = self._open_card(handoff) if self._open_card is not None else None
+        return {
+            "ok": False,
+            "resumed": False,
+            "verified": False,
+            "status": "awaiting_human_signin",
+            "capture_suspended": True,
+            "reason": reason,
+            "provider": provider,
+            "mfa_paused": second_factor,
+            "secret_handled_in_process": False,
+            "instructions": sign_in_instructions(provider, second_factor=second_factor),
+            "stop_card": card,
+        }
+
+    def execute(self, step: Mapping[str, Any], ctx: AuthRunContext) -> dict[str, Any]:
+        """Run one step. ``resumed`` is true only after the page was checked."""
         if step.get("kind") != "auth_delegate":
-            return {"ok": False, "resumed": False, "reason": "not_an_auth_delegate_step"}
+            return _refuse("not_an_auth_delegate_step")
+        # Compare with what the caller sees. Never fill it in from the step.
+        if not ctx.active_client_id.strip() or not ctx.active_origin_or_host.strip():
+            return _refuse("caller_context_missing")
 
-        expected_client = sanitize_client_id(str(step.get("client_id") or ""))
+        client = sanitize_client_id(str(step.get("client_id") or ""))
         active_client = sanitize_client_id(ctx.active_client_id)
-        if expected_client != active_client:
-            return {
-                "ok": False,
-                "resumed": False,
-                "reason": "client_tenant_mismatch",
-                "expected_client": expected_client,
-                "active_client": active_client,
-            }
+        if client != active_client:
+            return _refuse(
+                "client_tenant_mismatch", expected_client=client, active_client=active_client
+            )
 
-        expected_target = normalize_origin(
-            str(step.get("target_origin_or_host") or "")
-        ) or normalize_app_id(str(step.get("target_origin_or_host") or ""))
-        active_target = normalize_origin(ctx.active_origin_or_host) or normalize_app_id(
-            ctx.active_origin_or_host
-        )
-        if not expected_target or expected_target != active_target:
-            return {
-                "ok": False,
-                "resumed": False,
-                "reason": "target_origin_or_host_mismatch",
-                "expected_target": expected_target,
-                "active_target": active_target,
-            }
+        def site(raw: str) -> str:
+            return normalize_origin(raw) or normalize_app_id(raw)
 
-        # 1. Fast-path: already signed in -> skip sign-in and keep running.
+        target = site(str(step.get("target_origin_or_host") or ""))
+        active_target = site(ctx.active_origin_or_host)
+        if not target or target != active_target:
+            return _refuse(
+                "target_origin_or_host_mismatch",
+                expected_target=target,
+                active_target=active_target,
+            )
+
+        provider = str(step.get("provider") or "sso").strip().lower()
+        if provider not in VAULT_AUTH_PROVIDERS:
+            return _refuse("unknown_provider")
+        method = str(step.get("method") or "auto").strip().lower()
+        vault_item_ref = str(step.get("vault_item_ref") or "").strip()
+        account = str(step.get("expected_account") or "").strip().lower()
+        screen = str(step.get("expected_post_auth_screen_id") or "").strip()
+        mfa = ctx.mfa_challenge_present
+
+        def hand_over(reason: str) -> dict[str, Any]:
+            return self._hand_over(client, target, provider, reason, second_factor=mfa)
+
+        # A different account is a refusal, signed in or not.
+        observed = ctx.observed_account
+        if self._account_reason(account, observed) == "expected_account_mismatch":
+            return _refuse("expected_account_mismatch", provider=provider)
+
         if ctx.already_signed_in:
+            unproven = self._account_reason(account, observed)
+            if unproven is not None:
+                return hand_over(unproven)
+            if self._verify_signed_in is not None:
+                if not self._verify_signed_in(client, screen):
+                    return _refuse("signed_in_verification_failed", provider=provider)
+            elif not account:
+                # Neither an account to compare nor a check to run.
+                return hand_over("signed_in_state_not_verified")
             return {
                 "ok": True,
                 "resumed": True,
+                "verified": True,
                 "status": "already_signed_in",
                 "capture_suspended": False,
                 "secret_handled_in_process": False,
             }
 
-        provider = str(step.get("provider") or "sso").strip().lower()
-        method = str(step.get("method") or "auto").strip().lower()
-        vault_item_ref = str(step.get("vault_item_ref") or "").strip()
-        expected_account = str(step.get("expected_account") or "").strip().lower()
-        expected_screen = str(step.get("expected_post_auth_screen_id") or "").strip()
-
-        # Verify expected_account if visible before submitting.
-        if (
-            expected_account
-            and ctx.observed_account
-            and ctx.observed_account.strip().lower() != expected_account
-        ):
-            return {
-                "ok": False,
-                "resumed": False,
-                "reason": "expected_account_mismatch",
-            }
-
-        secret_in_process = False
-        execution_mode = method
+        mode = method
         if method == "auto":
             if vault_item_ref and self._read_vault_secret is not None:
-                execution_mode = "vault_cli"
+                mode = "vault_cli"
             elif provider in ("1password", "bitwarden"):
-                execution_mode = "autofill"
+                mode = "autofill"
             elif provider in ("sso", "passkey", "human_handoff"):
-                execution_mode = provider
+                mode = provider
             else:
-                execution_mode = "vault_cli"
+                mode = "vault_cli"
+        if mode == "vault_cli" and client == "default":
+            return _refuse("explicit_client_id_required_for_vault_read", provider=provider)
 
-        # 2. Execute single sign-in attempt (never retry wrong password -> avoids lockout).
-        if execution_mode == "vault_cli":
-            if expected_client == "default":
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "explicit_client_id_required_for_vault_read",
-                    "provider": provider,
-                }
-            if ctx.is_vdi_guest_surface and self._verify_signed_in is None:
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "vdi_guest_requires_human_or_verified_binding",
-                    "provider": provider,
-                }
+        # Everything the step needs, checked before anything is touched.
+        if self._verify_signed_in is None:
+            return hand_over(
+                "vdi_guest_requires_human_or_verified_binding"
+                if ctx.is_vdi_guest_surface
+                else "sign_in_check_not_connected"
+            )
+        if account and not observed.strip() and self._observe_account is None:
+            return hand_over("expected_account_not_observed")
+        if mode == "vault_cli":
             if self._read_vault_secret is None or self._inject_secret is None:
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "vault_broker_not_connected",
-                    "provider": provider,
-                }
-            secret_buf = self._read_vault_secret(provider, vault_item_ref or expected_target)
-            if not secret_buf:
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "vault_locked_or_item_missing",
-                    "provider": provider,
-                }
-            secret_in_process = True
+                return hand_over("vault_broker_not_connected")
+        elif mode == "autofill":
+            if self._trigger_autofill is None:
+                return hand_over("autofill_not_connected")
+        elif mode in ("sso", "passkey", "human_handoff"):
+            if self._wait_mfa is None:
+                return hand_over("person_must_sign_in")
+        else:
+            return _refuse("unknown_method", provider=provider)
+        if mfa and self._wait_mfa is None:
+            return hand_over("second_factor_needs_a_person")
+
+        secret_used = False
+        if mode == "vault_cli":
+            assert self._read_vault_secret is not None and self._inject_secret is not None
+            secret = self._read_vault_secret(provider, vault_item_ref or target)
+            if not secret:
+                return _refuse("vault_locked_or_item_missing", provider=provider)
+            secret_used = True
             try:
-                injected = bool(self._inject_secret(secret_buf))
+                injected = bool(self._inject_secret(secret))
             finally:
-                _zero_bytearray(secret_buf)
+                _zero_bytearray(secret)
             if not injected:
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "single_attempt_failed_stop_to_avoid_lockout",
-                    "provider": provider,
-                }
-        elif execution_mode in ("autofill", "sso", "passkey"):
+                return _refuse("single_attempt_failed_stop_to_avoid_lockout", provider=provider)
+        elif self._trigger_autofill is not None and mode != "human_handoff":
             hotkey = _AUTOFILL_HOTKEYS.get(provider, ("", ""))[0 if sys.platform == "darwin" else 1]
-            if self._trigger_autofill is not None:
-                ok = bool(self._trigger_autofill(provider, hotkey or execution_mode))
-                if not ok:
-                    return {
-                        "ok": False,
-                        "resumed": False,
-                        "reason": "autofill_or_sso_trigger_failed",
-                        "provider": provider,
-                    }
+            if not self._trigger_autofill(provider, hotkey or mode):
+                return _refuse("autofill_or_sso_trigger_failed", provider=provider)
 
-        # 3. Conditional MFA / Passkey handoff (pause ONLY if challenge appears).
-        mfa_paused = False
-        if ctx.mfa_challenge_present or execution_mode in ("passkey", "human_handoff"):
-            mfa_paused = True
-            if self._wait_mfa is not None:
-                cleared = bool(self._wait_mfa(expected_client, expected_target))
-                if not cleared:
-                    return {
-                        "ok": False,
-                        "resumed": False,
-                        "mfa_paused": True,
-                        "reason": "mfa_challenge_timed_out",
-                        "provider": provider,
-                    }
+        waited = mfa or mode in ("sso", "passkey", "human_handoff")
+        if waited:
+            assert self._wait_mfa is not None
+            if not self._wait_mfa(client, target):
+                return _refuse("mfa_challenge_timed_out", mfa_paused=True, provider=provider)
 
-        # 4. Verify signed-in landing screen before resuming workflow steps.
-        if self._verify_signed_in is not None:
-            verified = bool(self._verify_signed_in(expected_client, expected_screen))
-            if not verified:
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "signed_in_verification_failed",
-                    "provider": provider,
-                }
-        elif expected_screen and ctx.post_login_screen_id:
-            if ctx.post_login_screen_id != expected_screen:
-                return {
-                    "ok": False,
-                    "resumed": False,
-                    "reason": "signed_in_screen_mismatch",
-                    "provider": provider,
-                }
+        if not self._verify_signed_in(client, screen):
+            return _refuse("signed_in_verification_failed", provider=provider)
+        if self._observe_account is not None:
+            observed = str(self._observe_account() or "")
+        wrong = self._account_reason(account, observed)
+        if wrong is not None:
+            return _refuse(wrong, provider=provider)
 
         return {
             "ok": True,
             "resumed": True,
+            "verified": True,
             "status": "signed_in_and_resumed",
             "provider": provider,
-            "execution_mode": execution_mode,
-            "mfa_paused": mfa_paused,
+            "execution_mode": mode,
+            "mfa_paused": waited,
             "capture_suspended": False,
-            "secret_handled_in_process": secret_in_process,
+            "secret_handled_in_process": secret_used,
         }

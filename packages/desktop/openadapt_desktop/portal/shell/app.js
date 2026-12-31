@@ -1012,7 +1012,7 @@ const UNCHECKED_EXPLANATION =
   "OpenAdapt didn't confirm that these are the values this save will send, so they were not checked before saving. Compare the screen with what the task says before you approve.";
 
 // A save an agent asked for: it carries the agent's provenance, or a value
-// Flow couldn't read. An older Flow (Desktop pins 2.4.1) sends both for every
+// Flow couldn't read. An older Flow (2.4.1, say) sends both for every
 // guarded save and neither for a compiled program's own save.
 function agentSave(presentation) {
   if (presentation.provenance) return true;
