@@ -142,3 +142,34 @@ def test_subtle_tampering_rejected(
     outcome, reward = exact_thunderbird_filter_sort(before, mutated, GOAL)
     assert outcome == "wrong_effect"
     assert reward == 0.0
+
+
+@pytest.mark.parametrize("folder", ["inbox_mbox", "invoices_mbox"])
+@pytest.mark.parametrize(
+    "extra_line",
+    [
+        "Reply-To: attacker@example.net",
+        "Bcc: other@example.net",
+        "From: ceo@example.org",
+        "X-Mozilla-Draft-Info: internal/draft",
+        ": a line with no header name",
+        "X-Mozilla-Status: 0009",
+        "X-Mozilla-Status: unreadable",
+    ],
+)
+def test_added_header_rejected(folder: str, extra_line: str) -> None:
+    for seed in SPEC["seeds"]:
+        before, after = _clean_pair(seed)
+        after[folder] = after[folder].replace("Subject:", f"{extra_line}\nSubject:", 1)
+        outcome = exact_thunderbird_filter_sort(before, after, GOAL)
+        assert outcome == ("wrong_effect", 0.0), seed
+
+
+def test_headers_thunderbird_adds_are_accepted() -> None:
+    added = "X-Mozilla-Status: 0001\nX-Mozilla-Status2: 00000000\nX-Mozilla-Keys: \n"
+    for seed in SPEC["seeds"]:
+        before, after = _clean_pair(seed)
+        for folder in ("inbox_mbox", "invoices_mbox"):
+            after[folder] = after[folder].replace("From: ", f"{added}From: ")
+            assert after[folder].count("X-Mozilla-Keys") == 3
+        assert exact_thunderbird_filter_sort(before, after, GOAL) == ("verified", 1.0)

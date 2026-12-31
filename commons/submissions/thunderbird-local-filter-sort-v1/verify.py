@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email
+import email.message
 import re
 from typing import Any
 
@@ -11,11 +12,34 @@ _SYNTHETIC_ADDR_RE = re.compile(
 )
 _KV_LINE_RE = re.compile(r'^([A-Za-z][A-Za-z0-9]*)="(.*)"$')
 _CLAUSE_RE = re.compile(r"\([^()]*\)")
+# Thunderbird adds these to a stored message. They hold its own state, not mail content.
+_THUNDERBIRD_HEADERS = {"x-mozilla-status", "x-mozilla-status2", "x-mozilla-keys"}
+_EXPUNGED = 0x0008  # nsMsgMessageFlags.Expunged: deleted, waiting for compaction.
 
 
-def _canonical_message_record(raw_msg: str) -> dict[str, str] | None:
+def _mail_headers(message: email.message.Message) -> list[tuple[str, str]] | None:
+    """Return every header Thunderbird did not add, or None if damaged or deleted."""
+    if message.defects:
+        return None
+    try:
+        statuses = [int(v, 16) for v in message.get_all("X-Mozilla-Status", [])]
+    except ValueError:
+        return None
+    if any(status & _EXPUNGED for status in statuses):
+        return None
+    return sorted(
+        (name.lower(), value.strip())
+        for name, value in message.items()
+        if name.lower() not in _THUNDERBIRD_HEADERS
+    )
+
+
+def _canonical_message_record(raw_msg: str) -> dict[str, Any] | None:
     """Parse a single RFC 5322 email message into canonical header/body fields."""
     parsed = email.message_from_string(raw_msg)
+    headers = _mail_headers(parsed)
+    if headers is None:
+        return None
     from_addr = (parsed.get("From") or "").strip()
     to_addr = (parsed.get("To") or "").strip()
     subject = (parsed.get("Subject") or "").strip()
@@ -42,11 +66,12 @@ def _canonical_message_record(raw_msg: str) -> dict[str, str] | None:
         "date": date_header,
         "message_id": message_id,
         "category": category,
+        "headers": headers,
         "body": body,
     }
 
 
-def _parse_mbox(raw_text: Any) -> dict[str, dict[str, str]] | None:
+def _parse_mbox(raw_text: Any) -> dict[str, dict[str, Any]] | None:
     """Strictly parse RFC 4155 / Thunderbird mbox text into {Message-ID: record}.
 
     Rejects corrupt mbox framing (non-empty file not starting with 'From '),
@@ -83,7 +108,7 @@ def _parse_mbox(raw_text: Any) -> dict[str, dict[str, str]] | None:
     if current is not None:
         chunks.append(current)
 
-    records: dict[str, dict[str, str]] = {}
+    records: dict[str, dict[str, Any]] = {}
     for chunk in chunks:
         raw_msg = "\n".join(chunk).strip("\n")
         if not raw_msg.strip():
@@ -153,12 +178,12 @@ def _condition_matches_and_clauses(condition: str, required_clauses: list[str]) 
 
 
 def _partition_inbox(
-    inbox_records: dict[str, dict[str, str]],
+    inbox_records: dict[str, dict[str, Any]],
     sender: str,
     subject_prefix: str,
-) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
-    invoices: dict[str, dict[str, str]] = {}
-    remaining: dict[str, dict[str, str]] = {}
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    invoices: dict[str, dict[str, Any]] = {}
+    remaining: dict[str, dict[str, Any]] = {}
     for msg_id, rec in inbox_records.items():
         if rec["from"] == sender and rec["subject"].startswith(subject_prefix):
             invoices[msg_id] = rec

@@ -24,6 +24,7 @@ The goal is to:
 ## What the verifier checks
 
 - Directly parses persisted RFC 4155 mbox files (`Local Folders/Inbox`, `Local Folders/Invoices`) via Python's `email` parser, rejecting malformed `From ` envelopes, duplicate `Message-ID`s, non-synthetic email addresses, or altered headers/bodies.
+- Compares every message header except the three Thunderbird adds to stored mail (`X-Mozilla-Status`, `X-Mozilla-Status2`, `X-Mozilla-Keys`), and rejects messages marked as deleted or with a damaged header block.
 - Enforces exact message conservation (disjoint `Message-ID` sets, exact expected invoice set in `Invoices`, exact expected non-invoice set including the decoy in `Inbox`, independent of message ordering).
 - Strictly parses `Local Folders/msgFilterRules.dat`, confirming header preservation, intact `"Archive Notices"` rule, and exact enabled `"Sort Billing Invoices"` rule (accepting either `AND` clause order while rejecting `OR`, disabled rules, wrong destination folders, or rogue rules).
 - Verifies untouched `Local Folders/Archive` SHA-256, `account_meta.json` SHA-256, and workspace file inventory.
