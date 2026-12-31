@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from pathlib import Path
@@ -26,7 +27,7 @@ from openadapt_desktop import flow_bridge as flow_bridge_module
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.db import IndexDB
 from openadapt_desktop.dispatch import EngineDispatcher, EngineServices
-from openadapt_desktop.flow_bridge import REQUIRED_FLOW_VERSION, FlowBridge
+from openadapt_desktop.flow_bridge import FLOW_OVERRIDE_ENV, REQUIRED_FLOW_VERSION, FlowBridge
 from openadapt_desktop.ipc import CONCURRENT_COMMANDS, IPCHandler
 from openadapt_desktop.outcomes import halt_kind, safety_halt
 from openadapt_desktop.private_flow_config import prepare_flow_config
@@ -89,10 +90,20 @@ def flow_help() -> dict[str, str]:
 
 
 @pytest.fixture(scope="module")
-def bridge() -> FlowBridge:
-    """One bridge, so the installed Flow is asked once for this file."""
+def bridge():
+    """One bridge, so the installed Flow is asked once for this file.
 
-    return FlowBridge()
+    Desktop runs only the exact Flow it pins. This checkout's Flow can already
+    be a newer version, so the source lane names it with the developer override.
+    """
+
+    with pytest.MonkeyPatch.context() as patch:
+        if SOURCE_LANE:
+            name = "openadapt-flow.exe" if os.name == "nt" else "openadapt-flow"
+            flow = Path(sysconfig.get_path("scripts")) / name
+            assert flow.is_file(), flow
+            patch.setenv(FLOW_OVERRIDE_ENV, str(flow))
+        yield FlowBridge()
 
 
 def _inventory(platform: str, bridge: FlowBridge, **config) -> RuntimeCapabilityInventory:
