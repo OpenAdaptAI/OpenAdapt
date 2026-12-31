@@ -1,5 +1,6 @@
 """Tests for platform detection and handlers."""
 
+import os
 import subprocess
 import sys
 from unittest.mock import MagicMock, patch
@@ -477,7 +478,9 @@ class TestMacOSAppleScriptSecurityAndCancel:
 
         plist_path = tmp_path / "Library/LaunchAgents/ai.openadapt.tray.plist"
         assert plist_path.exists()
-        assert stat.S_IMODE(plist_path.stat().st_mode) == 0o600
+        # NTFS does not report POSIX 0o600.
+        if os.name != "nt":
+            assert stat.S_IMODE(plist_path.stat().st_mode) == 0o600
 
         parsed = plistlib.loads(plist_path.read_bytes())
         assert parsed["Label"] == "ai.openadapt.tray"
@@ -486,6 +489,17 @@ class TestMacOSAppleScriptSecurityAndCancel:
         assert parsed["RunAtLoad"] is True
         assert parsed["KeepAlive"] is False
         run.assert_called_once_with(["launchctl", "load", str(plist_path)], check=True)
+
+    def test_private_file_write_works_without_fchmod(self, tmp_path, monkeypatch):
+        """Windows has no os.fchmod, and pull requests run only on Linux."""
+        monkeypatch.delattr(os, "fchmod", raising=False)
+        path = tmp_path / "agent.plist"
+        MacOSHandler._write_private_file_atomic(path, b"data")
+
+        assert path.read_bytes() == b"data"
+        assert list(tmp_path.iterdir()) == [path]
+        if os.name != "nt":
+            assert path.stat().st_mode & 0o777 == 0o600
 
 
 class TestHiddenSecretPromptCrossPlatform:
