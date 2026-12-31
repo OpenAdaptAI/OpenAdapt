@@ -244,7 +244,9 @@ class MacOSHandler(PlatformHandler):
         )
         tmp_path = Path(tmp_name)
         try:
-            os.fchmod(fd, 0o600)
+            # Windows has no os.fchmod; mkstemp already made the file private.
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 handle.flush()
