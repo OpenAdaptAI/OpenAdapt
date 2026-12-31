@@ -18,14 +18,14 @@ from scripts import build_frozen_engine as build
 from scripts import verify_build_artifact as verify
 
 
-def _build_command(identity: str, tmp_path: Path) -> list[str]:
+def _build_command(identity: str, tmp_path: Path, platform: str = "darwin") -> list[str]:
     onnxruntime_dir = tmp_path / "onnxruntime"
     onnxruntime_dir.mkdir()
     (onnxruntime_dir / "LICENSE").write_text("MIT\n")
     (onnxruntime_dir / "ThirdPartyNotices.txt").write_text("notices\n")
     return build.build_command(
         signing_identity=identity,
-        platform="darwin",
+        platform=platform,
         onnxruntime_dir=onnxruntime_dir,
         notice_bundle=tmp_path / "frozen-notices",
     )
@@ -443,7 +443,7 @@ def test_frozen_flow_pin_must_request_the_console_and_browser_extras(tmp_path: P
         return root
 
     version, extras = frozen_notices.bundled_flow_pin(build.ROOT)
-    assert version == "4.3.0"
+    assert version == "4.4.0"
     assert set(frozen_notices.FLOW_REQUIRED_EXTRAS) <= set(extras)
 
     with pytest.raises(ValueError, match="console"):
@@ -619,3 +619,13 @@ def test_every_flow_command_module_is_in_the_build_command(tmp_path: Path) -> No
         named |= set(re.findall(r'__import__\(\s*"([^"]+)"', source.read_text(encoding="utf-8")))
     command = _build_command("-", tmp_path)
     assert named <= set(command)
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_windows_builds_include_the_module_pywin32_imports_by_name(
+    tmp_path: Path, platform: str
+) -> None:
+    """Without it, every run in the Windows installer fails as it saves its report."""
+
+    command = _build_command("", tmp_path, platform)
+    assert ("win32timezone" in command) is (platform == "win32")

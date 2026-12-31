@@ -1154,7 +1154,7 @@ wheels = [
 
 [[package]]
 name = "openadapt-desktop"
-version = "0.45.0"
+version = "0.45.1"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -1210,7 +1210,7 @@ requires-dist = [
     { name = "openadapt-capture", specifier = ">=1.3.0" },
     { name = "openadapt-desktop", extras = ["agent"], marker = "extra == 'dev'" },
     { name = "openadapt-desktop", extras = ["enterprise"], marker = "extra == 'full'" },
-    { name = "openadapt-flow", extras = ["browser", "console"], marker = "extra == 'build'", specifier = "==4.3.0" },
+    { name = "openadapt-flow", extras = ["browser", "console"], marker = "extra == 'build'", specifier = "==4.4.0" },
     { name = "openadapt-privacy", specifier = ">=1.0.0" },
     { name = "openadapt-types", specifier = ">=0.24.2,<0.25.0" },
     { name = "packaging", specifier = ">=24" },
@@ -1230,7 +1230,7 @@ provides-extras = ["enterprise", "agent", "full", "build", "dev"]
 
 [[package]]
 name = "openadapt-flow"
-version = "4.3.0"
+version = "4.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -1240,9 +1240,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e4/3e/9a99cc3e64ad810669c8ba43f5c0257a2f379803bdde05956f85abe6acea/openadapt_flow-4.3.0.tar.gz", hash = "sha256:2d47ee1e6c1e32575109000682fddb0906ef6d9d6ec8e3436910e8598f0174ee", size = 66832502, upload-time = "2026-12-17T12:08:11.204Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/ec/41ad9a41f8273b980afd52ad7a0cceaa6c3d8e529f042e195e8fbb590058/openadapt_flow-4.4.0.tar.gz", hash = "sha256:e072144ad32e238d478bcbfce5bd421375bf549d903250266bdab1ce1c0647fe", size = 67040560, upload-time = "2026-12-31T18:44:20.255Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/18/85/c3be5ab11667501c0f58d4715480bb4e9282ca55cd179663fe5471542543/openadapt_flow-4.3.0-py3-none-any.whl", hash = "sha256:056528f517f0bcf1996f17c8d5b0a7503711e74fb6039fada231c577f94290b1", size = 6882417, upload-time = "2026-12-17T12:08:07.681Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/8d/1075b3acf12709088da4d93afa361c5e6cfd7242a2428efc2760cd15b558/openadapt_flow-4.4.0-py3-none-any.whl", hash = "sha256:a2389209b9eda51447929678c5562415637d145607c347b47d00aa4ca6ff12cb", size = 7001658, upload-time = "2026-12-31T18:44:17.709Z" },
 ]
 
 [package.optional-dependencies]

@@ -144,20 +144,14 @@ def test_every_advertised_capability_exists_in_the_flow_that_runs(
     assert all(capability.reason.endswith(".") for capability in found.values())
 
 
-@pytest.mark.skipif(SOURCE_LANE, reason="about the published release Desktop bundles")
-def test_the_bundled_release_has_no_takeover_call_pause_or_presets(bridge) -> None:
-    """Fails when the pin moves to a Flow that has them: update the docs then."""
+def test_flow_turns_the_controls_on(bridge) -> None:
+    """The bundled release and this checkout's Flow both have every control."""
 
-    found = _inventory("win32", bridge).capabilities()
-    assert {name for name, capability in found.items() if capability.available} == {"dry_run"}
-    assert REQUIRED_FLOW_VERSION in found["human_yield"].reason
-
-
-@pytest.mark.skipif(not SOURCE_LANE, reason="needs a Flow with the runtime modules")
-def test_the_checkout_flow_turns_the_controls_on(bridge) -> None:
     windows = _inventory("win32", bridge, host_audio_camera=True).capabilities()
     assert windows["human_yield"].available
     assert windows["pause_on_call"].available
+    assert windows["remote_window_presets"].available
+    assert windows["dry_run"].available
     mac = _inventory("darwin", bridge, host_audio_camera=True).capabilities()
     assert not mac["human_yield"].available
     assert not mac["pause_on_call"].available, "only the Windows check is turned on"
@@ -205,7 +199,7 @@ print("checkpoints", len(store.checkpoints()), "pending", store.read_pending())
 """
 
 
-@pytest.mark.skipif(not SOURCE_LANE, reason="the bundled Flow can't take over at all")
+@pytest.mark.skipif(not SOURCE_LANE, reason="runs on this checkout's Flow and its test fakes")
 def test_flow_still_leaves_nothing_to_resume_after_a_takeover(tmp_path) -> None:
     """When this fails, Flow can resume: wire it and flip ``checkpoint_resume``.
 

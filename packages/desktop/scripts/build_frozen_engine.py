@@ -336,6 +336,11 @@ def build_command(
     command.extend(CONSOLE_COLLECTION)
     for module in modules_imported_by_name():
         command.extend(("--hidden-import", module))
+    if platform == "win32":
+        # pywin32's compiled code imports this by name the first time it returns
+        # a file time, which Flow asks for when it saves a run's report. No
+        # import statement names it, so PyInstaller can't see it.
+        command.extend(("--hidden-import", "win32timezone"))
     for source, destination in notice_data(onnxruntime_dir):
         command.extend(("--add-data", f"{source}:{destination}"))
     notice_bundle = notice_bundle or (ROOT / ".build-frozen-notices")

@@ -2,20 +2,16 @@
 
 This guide covers the parts of OpenAdapt Desktop that work around a remote
 desktop session, incoming requests or a local model, and Discovery, which finds
-work you repeat. It describes Desktop 0.45.0. It applies to any desktop or web
+work you repeat. It describes Desktop 0.45.1. It applies to any desktop or web
 app. The examples come from IT support, healthcare and finance.
 
-**Some features need a version of OpenAdapt Flow, the engine inside Desktop,
-that is newer than 4.3.0:**
+Desktop 0.45.1 runs OpenAdapt Flow 4.4.0. Its installers can find open remote
+desktop windows, use the remote desktop presets, stop a run when a person takes
+over, and pause for calls. Desktop 0.45.0 and earlier can't.
 
-- finding open remote desktop windows, and the remote desktop presets
-- checking whether a remote desktop window can be captured
-- stopping a run when a person takes over
-- pausing for calls
-
-Desktop 0.45.0 runs Flow 4.3.0, so these don't work in its installers. Settings
-and the target form show each one as unavailable, with the reason. Desktop
-refuses to start a run while one of them is turned on.
+Some of these work on Windows only, as noted below. Settings and the target form
+show anything this computer can't do as unavailable, with the reason. Desktop
+refuses to start a run while one of those settings is turned on.
 
 ## 1. Run a workflow in a remote desktop
 
