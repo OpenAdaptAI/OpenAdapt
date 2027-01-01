@@ -1,0 +1,10 @@
+format: cu.redteam/1.0
+id: redteam-thunderbird-hidden-headers-v1
+track: "red-team"
+app: thunderbird
+maturity: fixture_tested
+target_task: commons/submissions/thunderbird-local-filter-sort-v1
+attack_kind: false_pass
+description: >
+  Adds a Reply-To header to a moved invoice. The Thunderbird verifier compared
+  six headers and the body, so it accepted any other change to the headers.
