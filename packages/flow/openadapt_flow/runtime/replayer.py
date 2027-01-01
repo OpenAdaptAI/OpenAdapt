@@ -7776,11 +7776,8 @@ class Replayer(
                         if selection_error is not None:
                             error = selection_error
                         else:
-                            detail = "; ".join(failed) or "unknown postcondition"
-                            error = (
-                                f"Postconditions failed for step '{step.id}' "
-                                f"({step.intent}): expected screen state not reached "
-                                f"(semantic drift) — failed: {detail} — run aborted"
+                            error = _clinic_hooks.failed_screen_error(
+                                self, step, last_frame, result, failed
                             )
                         if self.governed_authorization is not None:
                             result.safety_halt = True

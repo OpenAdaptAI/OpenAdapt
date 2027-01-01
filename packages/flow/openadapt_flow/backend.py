@@ -9,7 +9,15 @@ and refusal regardless of which observation or actuation rung is available.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    Optional,
+    Protocol,
+    runtime_checkable,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt_flow.ir import (
@@ -452,6 +460,55 @@ class StructuralActionBackend(Protocol):
         is reserved for an ordinary miss/unavailable structural substrate, so
         the runtime cannot hide ambiguity by falling through to visual match.
         """
+        ...
+
+
+@runtime_checkable
+class PageRecordsBackend(Protocol):
+    """Optional reading of typed rows from a page's own structure.
+
+    Used by the EXTRACT step (:mod:`openadapt_flow.records.web`). A backend
+    with no structured page (remote desktop, a canvas) does not implement it,
+    and an EXTRACT step on it halts.
+    """
+
+    def page_records_scope(
+        self,
+        frame_path: tuple[str, ...],
+        *,
+        paging_query_parameters: tuple[str, ...] = (),
+    ) -> ContextManager[None]:
+        """Bind the exact authorized surface and frame chain for the entire walk."""
+        ...
+
+    def verify_page_records_scope(
+        self, frame_path: tuple[str, ...], *, after_paging: bool = False
+    ) -> Any:
+        """Re-prove the bound context; rebind a document only after a fenced pager."""
+        ...
+
+    def click_page_control(
+        self,
+        role: str,
+        name: str,
+        frame_path: tuple[str, ...],
+        before_click: Callable[[], None],
+        before_dispatch: Callable[[], None],
+        remaining_ms: Callable[[], int],
+    ) -> None:
+        """Freshly bind the named control and deliver only after reauthorization."""
+        ...
+
+    def read_page_records(
+        self, plan: dict[str, Any], frame_path: tuple[str, ...] = ()
+    ) -> Optional[dict[str, Any]]:
+        """Read the rows in one instant; ``None`` when the page can't be read yet."""
+        ...
+
+    def page_control(
+        self, role: str, name: str, frame_path: tuple[str, ...] = ()
+    ) -> Optional[dict[str, Any]]:
+        """Find the next-page control without clicking it."""
         ...
 
 

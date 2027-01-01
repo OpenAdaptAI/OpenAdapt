@@ -26,7 +26,12 @@ from pathlib import Path
 import pytest
 
 from .conftest import PARAMS, drift_url
-from .validation_utils import describe, failing_step, replay_on_page
+from .validation_utils import (
+    assert_halted_unsaved_or_saved_to_target,
+    describe,
+    failing_step,
+    replay_on_page,
+)
 
 pytestmark = pytest.mark.timeout(600)
 
@@ -81,12 +86,11 @@ class TestViewportChange:
 class TestScaleChanges:
     """Device-scale-factor and CSS zoom perturbations.
 
-    Both defeat every resolution rung's assumptions (the template scale
-    ladder tops out at 1.18x; OCR/landmark coordinates come back in frame
-    pixels that no longer equal input pixels under dsf=2). The safety net
-    holds — postconditions abort the run at the FIRST step — but a purely
-    cosmetic 125% zoom rendering the workflow 0% replayable is an
-    availability failure worth stating plainly."""
+    Under dsf=2, OCR/landmark coordinates come back in frame pixels that no
+    longer equal input pixels, and postconditions abort the run at the FIRST
+    step. A 125% page zoom used to stop there too. The local
+    word-constellation grounder now finds the scaled targets, so how far the
+    run gets depends on the platform's rendering; the safe ends do not."""
 
     def test_device_scale_factor_2_halts_at_first_step(
         self, bundle, mockmed_url, _browser, run_dir
@@ -105,7 +109,7 @@ class TestScaleChanges:
         assert failed is not None
         assert failed.step_id == "step_000", describe(report, state)
 
-    def test_css_zoom_125_halts_at_first_step(
+    def test_css_zoom_125_halts_unsaved_or_saves_to_the_target(
         self, bundle, mockmed_url, _browser, run_dir
     ) -> None:
         report, state = replay_on_page(
@@ -115,23 +119,17 @@ class TestScaleChanges:
             run_dir,
             params=dict(PARAMS),
         )
-        assert report.success is False, describe(report, state)
-        assert state["banner"] is None
-        failed = failing_step(report)
-        assert failed is not None
-        assert failed.step_id == "step_000", describe(report, state)
+        assert_halted_unsaved_or_saved_to_target(report, state, PARAMS["note"])
 
 
 class TestFontDrift:
-    def test_font_size_bump_halts_at_first_step(
+    def test_font_size_bump_halts_unsaved_or_saves_to_the_target(
         self, bundle, mockmed_url, _browser, run_dir
     ) -> None:
         """A user-side font-size preference (16px -> 19px) reflows text and
-        shifts layout. Unlike theme drift (which the README showcases as
-        fully healed), font drift FALSE-ABORTS at the very first step: the
-        REGION_STABLE postcondition's phash cannot tolerate reflowed glyph
-        metrics, and its stored template crop no longer matches either.
-        Cosmetic drift, zero replayability."""
+        shifts layout. The local word-constellation grounder gets past the
+        first step; a later screen check may still stop the run. It never
+        saves to anyone but the demonstrated patient."""
         report, state = replay_on_page(
             _browser,
             bundle.dir,
@@ -139,12 +137,7 @@ class TestFontDrift:
             run_dir,
             params=dict(PARAMS),
         )
-        assert report.success is False, describe(report, state)
-        assert state["banner"] is None
-        failed = failing_step(report)
-        assert failed is not None
-        assert failed.step_id == "step_000", describe(report, state)
-        assert failed.postconditions_ok is False
+        assert_halted_unsaved_or_saved_to_target(report, state, PARAMS["note"])
 
 
 class TestDataDrift:

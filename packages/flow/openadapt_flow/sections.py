@@ -177,7 +177,7 @@ def is_write(step: "Step") -> bool:
 def _confirms_write(step: "Step") -> bool:
     from openadapt_flow.ir import ActionKind
 
-    return step.action in (ActionKind.READ, ActionKind.WAIT)
+    return step.action in (ActionKind.READ, ActionKind.EXTRACT, ActionKind.WAIT)
 
 
 def _structural(step: "Step") -> Any:

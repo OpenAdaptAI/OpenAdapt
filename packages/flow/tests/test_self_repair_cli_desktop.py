@@ -9,6 +9,7 @@ benchmark/repair_every_backend.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -121,7 +122,12 @@ def _alive(pid: int) -> bool:
     try:  # a zombie child still answers kill(0); reap it first
         return os.waitpid(pid, os.WNOHANG) == (0, 0)
     except ChildProcessError:
-        return True
+        pass
+    # An orphan's zombie waits for PID 1, which in some containers never reaps.
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
 
 @pytest.fixture

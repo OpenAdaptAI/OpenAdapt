@@ -191,6 +191,8 @@ class WireCheck:
     submission: Optional[ExpectedSubmission] = None
     allowed: Optional[frozenset[str]] = None
     pinned: Optional[Sequence[PinnedWrite]] = None
+    #: Optional navigation policy for a read-only pager. Never used by a save.
+    read_navigation_guard: Optional[Callable[[Any], Optional[str]]] = None
     #: Refusals, in order: each request that was not sent, and why.
     refused: list[str] = field(default_factory=list)
     #: The writes that were sent, as ``"METHOD /path"``, with their shapes.
@@ -212,9 +214,17 @@ class WireCheck:
 
         if self.secrets and carries_secret(request.url, self.secrets):
             return "a request with a sign-in value in its address"
+        method = request.method.upper()
+        if (
+            self.read_navigation_guard is not None
+            and method in READ_METHODS
+            and request.is_navigation_request()
+        ):
+            reason = self.read_navigation_guard(request)
+            if reason is not None:
+                return reason
         if request.redirected_from is not None:
             return None  # the server's answer to a request already judged
-        method = request.method.upper()
         parts = urlsplit(request.url)
         address = f"{parts.scheme}://{parts.netloc}{parts.path}"
         origin = f"{parts.scheme}://{parts.netloc}".lower()

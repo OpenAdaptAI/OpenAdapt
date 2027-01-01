@@ -70,7 +70,7 @@ def _role(event: Event) -> str:
 
 
 def protected_event(event: Event) -> bool:
-    if event.get("kind") == "read" or any(
+    if event.get("kind") in {"read", "extract"} or any(
         event.get(key)
         for key in (
             "identity_armed",
@@ -140,7 +140,7 @@ def protected_positions(events: list[Event]) -> set[int]:
                 blocked.add(i - 1)
             # Preserve the return path too, even on identical frames.
             for j in range(i + 1, len(events)):
-                if events[j].get("kind") not in {"scroll", "read"}:
+                if events[j].get("kind") not in {"scroll", "read", "extract"}:
                     if _closes(events[j]):
                         blocked.update(range(i, j + 1))
                     break

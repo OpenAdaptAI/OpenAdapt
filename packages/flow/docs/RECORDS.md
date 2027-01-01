@@ -163,6 +163,9 @@ the field to review.
 
 ## Read steps in a workflow
 
+A read step reads one field. To read a whole table or list from a web page, use
+an [extract step](EXTRACT.md).
+
 A workflow can read as well as act. A step with `action: read` carries a
 `read` spec: the schema name, the `FieldSpec`, the value box, the proof
 settings, the copy keys, and what to do when the read needs review

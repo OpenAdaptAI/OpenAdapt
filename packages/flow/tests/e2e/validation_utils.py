@@ -251,3 +251,27 @@ def describe(report: RunReport, state: dict) -> str:
             f"err={r.error}"
         )
     return "\n".join(lines)
+
+
+def assert_halted_unsaved_or_saved_to_target(
+    report: RunReport, state: dict, note: str, target_hash: str = "#patient/p1"
+) -> None:
+    """The two safe ends of a run on a rescaled page, and nothing between.
+
+    This deliberately replaces the older "halts at step 0" assertion:
+    a step may fail later without saving, or the run may finish and the
+    live app shows ``note`` saved on the demonstrated patient. Every lower-rung
+    match was made on this machine.
+    """
+    said = describe(report, state)
+    assert report.model_calls == 0, said
+    if report.success:
+        assert state["hash"] == target_hash, said
+        assert note in (state["banner"] or ""), said
+    else:
+        assert failing_step(report) is not None, said
+        assert state["banner"] is None, said
+        # Nor may it have stopped on another patient's chart.
+        assert (
+            not state["hash"].startswith("#patient/") or state["hash"] == target_hash
+        ), said

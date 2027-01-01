@@ -44,6 +44,7 @@ from openadapt_flow.pagination import (
     PaginationStatus,
     paginate_until_eof,
 )
+from openadapt_flow.runtime import extract_step
 from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.typeahead import (
     DisambiguationResult,
@@ -66,6 +67,7 @@ __all__ = [
     "TypeAheadSelectionResult",
     "act_clinic_step",
     "check_clinical_modal_on_frame",
+    "failed_screen_error",
     "handles_step_action",
     "resolve_paginated_target",
     "run_clinical_modal_guard",
@@ -1263,6 +1265,9 @@ def run_clinical_modal_guard(
     stacked behind a dismissed one is classified before the action.
     """
     hooks = _get_clinic_hooks(replayer) or ClinicHooksConfig()
+    # A clear or unavailable observation must not inherit a modal classification
+    # from an earlier frame/step.
+    replayer._last_clinical_modal_check = None
     if (
         hooks.synthetic_fixture is True
         and hooks.check_clinical_modals is False
@@ -1340,6 +1345,45 @@ def run_clinical_modal_guard(
         dismisser(modal_outcome.dismiss_button)
         dismissals += 1
         frame = replayer.backend.screenshot()
+
+
+def failed_screen_error(
+    replayer: Any,
+    step: Step,
+    frame_png: bytes,
+    result: StepResult,
+    failed: Sequence[str],
+) -> str:
+    """Why the run stops when a step did not reach its recorded screen.
+
+    A clinical alert that opened with the step is often the reason, and the
+    pre-step guard never sees it because the run ends here. The alert is named
+    so the person reading the halt knows. It never turns the failure into a
+    pass.
+    """
+    detail = "; ".join(failed) or "unknown postcondition"
+    error = (
+        f"Postconditions failed for step '{step.id}' "
+        f"({step.intent}): expected screen state not reached "
+        f"(semantic drift) — failed: {detail} — run aborted"
+    )
+    # ``before_delivery``: look only, never dismiss a dialog. The copy keeps
+    # an unreadable frame from changing how this failure is recorded.
+    _, alert = run_clinical_modal_guard(
+        replayer, step, frame_png, result.model_copy(), before_delivery=True
+    )
+    if alert is None:
+        return error
+    check: Optional[ClinicalModalCheckResult] = getattr(
+        replayer, "_last_clinical_modal_check", None
+    )
+    if check is None:
+        return error
+    found = check.classification
+    if found is None or found.category is not ModalCategory.DRUG_ALLERGY_WARNING:
+        return error
+    result.safety_halt = True
+    return f"{error}. The screen shows a {found.category.value}: {check.reason}"
 
 
 def delivery_refusal(
@@ -1563,7 +1607,7 @@ def typeahead_contract_error(
 
 def handles_step_action(replayer: Any, step: Step, workflow: Workflow) -> bool:
     """Return True when clinic_hooks owns execution for ``step``."""
-    if step.action is ActionKind.PAGINATE_UNTIL_EOF:
+    if step.action in (ActionKind.EXTRACT, ActionKind.PAGINATE_UNTIL_EOF):
         return True
     return typeahead_owns_step(replayer, step, workflow)
 
@@ -1576,7 +1620,9 @@ def act_clinic_step(
     result: StepResult,
     workflow: Workflow,
 ) -> Optional[str]:
-    """Execute a PAGINATE_UNTIL_EOF or typeahead-owned step on Replayer."""
+    """Execute an EXTRACT, PAGINATE_UNTIL_EOF or typeahead-owned step on Replayer."""
+    if step.action is ActionKind.EXTRACT:
+        return extract_step.act(replayer, step, workflow, params, result)
     hooks = _get_clinic_hooks(replayer)
 
     def halt(message: str) -> str:

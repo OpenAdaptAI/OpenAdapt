@@ -18,13 +18,14 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from openadapt_flow.records.schema import FieldRead, RecordRead, RecordSchema, SealRef
 
 __all__ = [
     "field_reads_from_report",
     "record_from_report",
+    "rows_from_report",
     "seal_field_reads",
     "seal_record",
     "write_sealed_reads",
@@ -35,6 +36,17 @@ def field_reads_from_report(report: Any) -> list[FieldRead]:
     """Every field read in ``report`` (a RunReport), in step order."""
 
     return [r.field_read for r in report.results if r.field_read is not None]
+
+
+def rows_from_report(report: Any) -> list[RecordRead]:
+    """Every row the report's EXTRACT steps read, in step and page order."""
+
+    return [
+        row
+        for r in getattr(report, "results", ())
+        if r.extraction is not None
+        for row in r.extraction.rows
+    ]
 
 
 def _seal_from_receipt(receipt_json: Path, prior: SealRef) -> SealRef:
@@ -99,14 +111,23 @@ def seal_record(record: RecordRead, receipt_json: Path | str) -> RecordRead:
 def write_sealed_reads(report: Any, receipt_json: Path | str) -> Optional[Path]:
     """Write ``records.json`` next to the receipt when the run read any fields.
 
-    Returns the path, or None when the run had no READ steps.
+    The rows of EXTRACT steps go to ``rows.json`` beside it, one
+    :class:`RecordRead` each. Returns the first path written, or None when the
+    run read nothing.
     """
 
-    reads = field_reads_from_report(report)
-    if not reads:
-        return None
-    sealed = seal_field_reads(reads, receipt_json)
-    out = Path(receipt_json).parent / "records.json"
+    folder = Path(receipt_json).parent
+    reads = seal_field_reads(field_reads_from_report(report), receipt_json)
+    rows = [seal_record(row, receipt_json) for row in rows_from_report(report)]
+    written = [
+        _write_record_data(folder / name, items)
+        for name, items in (("records.json", reads), ("rows.json", rows))
+        if items
+    ]
+    return written[0] if written else None
+
+
+def _write_record_data(out: Path, items: Sequence[FieldRead | RecordRead]) -> Path:
     import json
 
     from openadapt_flow import at_rest, sealed_set
@@ -115,7 +136,7 @@ def write_sealed_reads(report: Any, receipt_json: Path | str) -> Optional[Path]:
     # encrypted run (a "*" run file). Anywhere else they would be plaintext,
     # which only the recorded opt-out allows; strict and default modes refuse.
     if not sealed_set.is_sealed_path(out) and not at_rest.plaintext_allowed(
-        f"the field values a run read (records.json) at {out}"
+        f"the field values a run read ({out.name}) at {out}"
     ):
         raise at_rest.AtRestRefused(
             at_rest.refusal(
@@ -125,6 +146,6 @@ def write_sealed_reads(report: Any, receipt_json: Path | str) -> Optional[Path]:
             + " Or write the receipt into the encrypted run directory."
         )
     sealed_set.write_text(
-        out, json.dumps([r.model_dump(mode="json") for r in sealed], indent=2) + "\n"
+        out, json.dumps([r.model_dump(mode="json") for r in items], indent=2) + "\n"
     )
     return out

@@ -377,6 +377,63 @@ class TestClinicalModalRuntimeWiring:
         assert backend.clicks == []
         assert backend.dismissed_modals == []
 
+    @pytest.mark.parametrize(
+        ("title", "named"),
+        [("Penicillin allergy", True), ("Session timeout", False), (None, False)],
+    )
+    def test_a_failed_screen_check_names_the_alert_that_opened_with_the_click(
+        self, tmp_path: Path, title: Optional[str], named: bool
+    ) -> None:
+        """The run ends at the click, so no later pre-step guard sees the alert."""
+        backend = _FakeClinicBackend(frames=[_FAKE_PNG_1])
+        click = backend.click
+
+        def click_and_open(*args: Any, **kwargs: Any) -> Any:
+            if title is not None:
+                backend._modal_stack.append(ModalSnapshot(title=title, buttons=("OK",)))
+            return click(*args, **kwargs)
+
+        backend.click = click_and_open  # type: ignore[method-assign]
+        step = Step(
+            id="open_chart",
+            intent="Click Open",
+            action=ActionKind.CLICK,
+            anchor=Anchor(
+                template="open.png",
+                region=(100, 60, 80, 40),
+                click_point=(120, 80),
+                ocr_text="Open",
+            ),
+            expect=[
+                Postcondition(
+                    kind=PostconditionKind.TEXT_PRESENT,
+                    text="No encounters yet",
+                    timeout_s=0,
+                )
+            ],
+        )
+        report = Replayer(
+            backend,
+            vision=_FakeVision(
+                text_positions_by_frame={_FAKE_PNG_1: {"Open": (120, 80)}}
+            ),
+            use_structural=False,
+            clinic_hooks=ClinicHooksConfig(allow_dismiss_benign_modals=True),
+        ).run(
+            Workflow(name="chart", steps=[step]),
+            bundle_dir=tmp_path,
+            run_dir=tmp_path / "run",
+        )
+
+        assert report.success is False
+        (result,) = report.results
+        assert result.postconditions_ok is False
+        assert "expected screen state not reached" in (result.error or "")
+        assert ("drug_allergy_warning" in (result.error or "")) is named
+        assert result.safety_halt is True
+        assert len(backend.clicks) == 1
+        assert backend.dismissed_modals == []
+
     def test_replayer_dismisses_benign_session_notice_when_opted_in(
         self, tmp_path: Path
     ) -> None:
@@ -2181,3 +2238,52 @@ class TestModalGuardFailsClosed:
         assert report.success is False
         assert len(backend.dismissed_modals) == MAX_MODAL_DISMISSALS
         assert backend.clicks == []
+
+
+def test_postcondition_modal_observation_disappears_after_clear(tmp_path: Path) -> None:
+    backend = _FakeClinicBackend(frames=[_FAKE_PNG_1])
+    click = backend.click
+
+    def click_and_lose_observation(*args: Any, **kwargs: Any) -> Any:
+        result = click(*args, **kwargs)
+
+        def unavailable() -> Any:
+            raise RuntimeError("synthetic observation unavailable")
+
+        backend.read_modal = unavailable  # type: ignore[method-assign]
+        return result
+
+    backend.click = click_and_lose_observation  # type: ignore[method-assign]
+    step = Step(
+        id="open",
+        intent="Click Open",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="open.png",
+            region=(100, 60, 80, 40),
+            click_point=(120, 80),
+            ocr_text="Open",
+        ),
+        expect=[
+            Postcondition(
+                kind=PostconditionKind.TEXT_PRESENT, text="Missing", timeout_s=0
+            )
+        ],
+    )
+    report = Replayer(
+        backend,
+        vision=_FakeVision(text_positions_by_frame={_FAKE_PNG_1: {"Open": (120, 80)}}),
+        use_structural=False,
+        clinic_hooks=ClinicHooksConfig(allow_dismiss_benign_modals=True),
+    ).run(
+        Workflow(name="chart", steps=[step]),
+        bundle_dir=tmp_path,
+        run_dir=tmp_path / "run",
+    )
+    assert not report.success
+    result = report.results[0]
+    assert result.postconditions_ok is False
+    assert result.safety_halt
+    assert "expected screen state not reached" in (result.error or "")
+    assert "drug_allergy_warning" not in (result.error or "")
+    assert len(backend.clicks) == 1

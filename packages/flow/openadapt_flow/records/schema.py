@@ -13,7 +13,8 @@ grade ``unchecked`` and no Seal. :class:`ReadProof` turns on a double read,
 a committed-record read-back and Seals, for the whole schema or per field.
 
 This module only defines data. It makes no screen reads, no model calls and
-no network calls, so every build stream can import it.
+no network calls, so every build stream can import it. It also defines what an
+EXTRACT step reads from a web page (:class:`ExtractStepSpec`).
 
 Read grades, weakest first. They are names from the check-level ladder
 (``openadapt_flow.check_level``), so a read grade and the check level of a
@@ -47,7 +48,7 @@ The grade describes how a *read value* was checked. It is separate from
 from __future__ import annotations
 
 import re
-from typing import Any, Final, Literal, Optional
+from typing import Any, Final, Literal, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -74,6 +75,14 @@ __all__ = [
     "grade_at_least",
     "grade_for",
     "weakest_grade",
+    "Completeness",
+    "ExtractResult",
+    "ExtractStepSpec",
+    "NextPageControl",
+    "PageCheck",
+    "PageFieldSource",
+    "PageTotal",
+    "check_step",
 ]
 
 #: Version of the wire shape of these models. Bump on a breaking change.
@@ -582,3 +591,313 @@ class GradeGate(BaseModel):
                 below[name] = read.grade
         if below:
             raise GradeTooLow(record.record_key, below, self.min_grade)
+
+
+# What an EXTRACT step reads from a web page, and what it returns. The spec says
+# where each field's value is in terms a person can check on the screen: a column
+# heading, a label, or (when the page has neither) a selector. ``records.web``
+# does the read. See ``docs/EXTRACT.md``.
+
+_ATTRIBUTE = re.compile(
+    r"^(id|href|title|value|datetime|aria-label|data-[a-z0-9_.-]+)$"
+)
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+#: How the end of the list was established, weakest first.
+#:
+#: - ``visible_page``: every row on the page that was showing. Nothing on the
+#:   page said whether there are more.
+#: - ``paged_to_end``: the next-page control was followed until it was disabled.
+#: - ``counted``: the rows read equal the total the page prints.
+Completeness = Literal["visible_page", "paged_to_end", "counted"]
+COMPLETENESS: Final[tuple[Completeness, ...]] = (
+    "visible_page",
+    "paged_to_end",
+    "counted",
+)
+
+
+def one_group(pattern: str, what: str) -> None:
+    """Refuse a pattern that is not valid or has other than one group."""
+
+    try:
+        groups = re.compile(pattern).groups
+    except re.error as exc:
+        raise ValueError(f"{what}: bad pattern: {exc}") from exc
+    if groups != 1:
+        raise ValueError(f"{what}: the pattern needs exactly one group")
+
+
+class PageFieldSource(BaseModel):
+    """Where one field's value is, inside one row.
+
+    Exactly one of ``column``, ``label``, ``selector`` or ``detail_row``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    column: Optional[str] = Field(
+        default=None, min_length=1, description="The column heading, exactly."
+    )
+    label: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="The visible label beside the value, without its colon.",
+    )
+    selector: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="CSS inside the row; ':scope' is the row itself.",
+    )
+    detail_row: bool = Field(
+        default=False,
+        description="The merged row directly under this one (a comment line).",
+    )
+    attribute: Optional[str] = Field(
+        default=None,
+        description=(
+            "Read this attribute of the element instead of its text. The "
+            "element may be hidden, as a form's record id usually is; the row "
+            "may not."
+        ),
+    )
+    pattern: Optional[str] = Field(
+        default=None,
+        description="Matches the whole text; its one group is the value.",
+    )
+    fill_down: bool = Field(
+        default=False,
+        description="A blank cell repeats the value above it on the same page.",
+    )
+
+    @model_validator(mode="after")
+    def _one_place(self) -> "PageFieldSource":
+        places = [self.column, self.label, self.selector, self.detail_row or None]
+        if sum(place is not None for place in places) != 1:
+            raise ValueError(
+                "a field source needs exactly one of column, label, selector "
+                "or detail_row"
+            )
+        if self.attribute is not None:
+            if self.selector is None and not self.detail_row:
+                raise ValueError("attribute needs a selector or detail_row")
+            if not _ATTRIBUTE.match(self.attribute):
+                raise ValueError(f"attribute {self.attribute!r} may not be read")
+        if self.fill_down and self.column is None:
+            raise ValueError("fill_down applies to a column")
+        if self.pattern is not None:
+            one_group(self.pattern, "field source")
+        return self
+
+
+class PageCheck(BaseModel):
+    """Text the page must show for the rows to be the right record's rows.
+
+    ``text`` may name run parameters: ``"Encounter for {patient_name}"``. The
+    check reads the page in the same instant as the rows. For a form field it
+    reads the value, so a list's date filter can be checked too.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    selector: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    match: Literal["equals", "line"] = Field(
+        default="equals",
+        description=(
+            "equals: the element's whole text. line: one whole line of it. "
+            "There is no prefix match: 'Ann Lee' would pass for 'Ann Lee Smith'."
+        ),
+    )
+
+    @property
+    def params(self) -> tuple[str, ...]:
+        return tuple(_PLACEHOLDER.findall(self.text))
+
+    def expected(self, params: Mapping[str, object]) -> str:
+        """The text to look for. ``KeyError`` when a parameter has no value."""
+
+        def value(found: re.Match[str]) -> str:
+            given = params[found.group(1)]
+            if given is None or not str(given).strip():
+                raise KeyError(found.group(1))
+            return str(given)
+
+        return " ".join(_PLACEHOLDER.sub(value, self.text).split())
+
+
+class PageTotal(BaseModel):
+    """The row count the page prints, for example ``1-20 of 47``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    selector: str = Field(default="body", min_length=1)
+    pattern: str = Field(
+        description="Found once in the text; its one group is the number."
+    )
+
+    @model_validator(mode="after")
+    def _pattern_shape(self) -> "PageTotal":
+        one_group(self.pattern, "page total")
+        return self
+
+
+class NextPageControl(BaseModel):
+    """The control that shows the next page of the list."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(min_length=1, description="Its accessible name, exactly.")
+    role: Literal["button", "link"] = "button"
+    query_parameters: tuple[str, ...] = Field(
+        default=(),
+        description="Explicit pagination-only URL query keys. All other keys and the fragment remain pinned.",
+    )
+    absent_on_last_page: bool = Field(
+        default=False,
+        description=(
+            "The page removes the control on the last page. Otherwise a "
+            "missing control stops the run unless a printed total matches."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _query_keys(self) -> "NextPageControl":
+        if len(set(self.query_parameters)) != len(self.query_parameters) or any(
+            not re.fullmatch(r"[A-Za-z0-9_.~-]{1,64}", key)
+            for key in self.query_parameters
+        ):
+            raise ValueError(
+                "pagination query parameters must be unique, explicit keys"
+            )
+        return self
+
+
+class ExtractStepSpec(BaseModel):
+    """What an EXTRACT step reads. It never writes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    record_schema: RecordSchema
+    sources: dict[str, PageFieldSource] = Field(
+        description="One source for every field of the schema."
+    )
+    rows: Literal["table", "blocks", "single"] = Field(
+        description=(
+            "table: rows under the named column headings. blocks: one record "
+            "per element matching row_selector. single: the page is one record."
+        )
+    )
+    row_selector: Optional[str] = Field(default=None, min_length=1)
+    frame_path: tuple[str, ...] = Field(
+        default=(), description="Selectors of the iframes to enter, outermost first."
+    )
+    checks: tuple[PageCheck, ...] = ()
+    total: Optional[PageTotal] = None
+    empty_text: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The line the page shows when the list is empty. Without it, a "
+            "list with no rows stops the run."
+        ),
+    )
+    empty_selector: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Unique visible empty-list marker. Unscoped empty text is restricted to the matched table.",
+    )
+    next_page: Optional[NextPageControl] = None
+    max_pages: int = Field(default=50, ge=1, le=1_000)
+    max_rows: int = Field(default=5_000, ge=1, le=100_000)
+    on_review: Literal["halt", "continue"] = Field(
+        default="halt",
+        description=(
+            "What to do when a value is missing or not valid for its kind. "
+            "``continue`` keeps the row, marked for the review queue."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "ExtractStepSpec":
+        names = {spec.name for spec in self.record_schema.fields}
+        if set(self.sources) != names:
+            raise ValueError(
+                "sources must name every field of the schema, and no other"
+            )
+        used = list(self.sources.values())
+        if self.rows == "table":
+            if self.row_selector is not None:
+                raise ValueError("a table read finds its rows by column headings")
+            if not any(s.column for s in used):
+                raise ValueError("a table read needs at least one column source")
+            if any(s.label for s in used):
+                raise ValueError("a table read has no label sources")
+        elif any(s.column or s.detail_row for s in used):
+            raise ValueError("column and detail_row sources need a table read")
+        if self.rows == "blocks" and self.row_selector is None:
+            raise ValueError("a blocks read needs row_selector")
+        if self.empty_selector and not self.empty_text:
+            raise ValueError("empty_selector needs empty_text")
+        if self.next_page and self.next_page.query_parameters and not self.checks:
+            raise ValueError(
+                "URL pagination requires a page check as well as explicit query keys"
+            )
+        if self.rows == "single" and (self.total or self.next_page or self.empty_text):
+            raise ValueError("a single record has no total, pages or empty text")
+        for spec in self.record_schema.fields:
+            proof = self.record_schema.proof_for(spec.name)
+            if proof.double_read or proof.committed_readback:
+                raise ValueError(
+                    "EXTRACT reads one channel (the page's own structure); it "
+                    "cannot collect double_read or committed_readback proof"
+                )
+        return self
+
+
+class ExtractResult(BaseModel):
+    """The rows one EXTRACT step read."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_name: str
+    schema_version: int
+    rows: tuple[RecordRead, ...]
+    pages: int = Field(ge=1)
+    completeness: Completeness
+    page_total: Optional[int] = Field(
+        default=None, description="The total the page printed, when the spec reads it."
+    )
+    hidden_rows: int = Field(
+        default=0, ge=0, description="Rows in the page that were not displayed."
+    )
+    content_sha256: str = Field(
+        description="Digest of what was read, to tell whether a later read changed."
+    )
+
+    @property
+    def needs_review(self) -> bool:
+        return any(row.needs_review for row in self.rows)
+
+    def values(self) -> list[dict[str, Optional[str]]]:
+        """Each row as ``{field: value}``."""
+
+        return [{read.field: read.value for read in row.fields} for row in self.rows]
+
+
+def check_step(step: Any) -> None:
+    """Refuse a step whose ``read`` or ``extract`` spec does not fit its action.
+
+    Called by ``ir.Step``. An EXTRACT step with no spec still loads, because
+    bundles could name the action before the spec existed; it halts when run.
+    """
+
+    action = step.action.value
+    if (action == "read") != (step.read is not None):
+        raise ValueError("a READ step needs `read`, and only READ steps may set it")
+    if action == "read" and step.risk != "reversible":
+        raise ValueError("a READ step never writes, so its risk is reversible")
+    if step.extract is not None and action != "extract":
+        raise ValueError("only EXTRACT steps may set `extract`")
+    if step.extract is not None and step.risk != "reversible":
+        raise ValueError("an EXTRACT step never writes, so its risk is reversible")

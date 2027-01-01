@@ -209,7 +209,9 @@ def _norm(value: object) -> str:
     return " ".join(str(value).split()).casefold()
 
 
-def row_key(row: Mapping[str, str], schema: RecordSchema) -> tuple[str, ...]:
+def row_key(
+    row: Mapping[str, str], schema: RecordSchema, *, exact: bool = False
+) -> tuple[str, ...]:
     """Identity of a row: its normalized identity-field values."""
     key = []
     for name in schema.identity_fields:
@@ -218,7 +220,7 @@ def row_key(row: Mapping[str, str], schema: RecordSchema) -> tuple[str, ...]:
             raise ListHalt(
                 "row_identity_missing", f"row has no value for identity field {name!r}"
             )
-        key.append(_norm(value))
+        key.append(str(value) if exact else _norm(value))
     return tuple(key)
 
 
@@ -252,6 +254,7 @@ def iterate_list(
     limits: ListLimits = ListLimits(),
     seen: Optional[dict[tuple[str, ...], Mapping[str, str]]] = None,
     walk: Optional[ListWalk] = None,
+    exact: bool = False,
 ) -> Iterator[ListRow]:
     """Yield each record in the list once, paging to the end.
 
@@ -263,6 +266,7 @@ def iterate_list(
         limits: Page and row caps.
         seen: Rows already read (shared across search partitions).
         walk: Receives the summary.
+        exact: Preserve case and whitespace in native identities and values.
     """
     seen = {} if seen is None else seen
     walk = ListWalk() if walk is None else walk
@@ -288,13 +292,17 @@ def iterate_list(
         fresh: list[ListRow] = []
         page_seen: dict[tuple[str, ...], Mapping[str, str]] = {}
         for raw in page_rows:
-            key = row_key(raw, schema)
+            key = row_key(raw, schema, exact=exact)
             values = {k: str(raw[k]) for k in fields if k in raw}
             prior = seen.get(key, page_seen.get(key))
             if prior is not None:
-                if {k: _norm(v) for k, v in prior.items()} != {
-                    k: _norm(v) for k, v in values.items()
-                }:
+                same = (
+                    prior == values
+                    if exact
+                    else {k: _norm(v) for k, v in prior.items()}
+                    == {k: _norm(v) for k, v in values.items()}
+                )
+                if not same:
                     raise ListHalt(
                         "duplicate_identity_conflict",
                         f"two rows share identity {key} with different values",
@@ -318,6 +326,14 @@ def iterate_list(
                 "pager_stalled",
                 f"page {walk.pages} added no new rows after the pager advanced",
             )
+        if walk.pages >= limits.max_pages:
+            # Never dispatch a speculative extra page at the cap. A pager
+            # with nonmutating end proof can still prove this is its last page.
+            has_next = getattr(pager, "has_next_page", None)
+            if callable(has_next) and not has_next():
+                walk.ended_by = "pager_end"
+                return
+            raise ListHalt("page_cap_reached", f"read {walk.pages} pages")
         if not pager.next_page():
             walk.ended_by = "pager_end"
             return
@@ -407,6 +423,7 @@ def iterate_partitioned(
     guard: Optional[CopyGuard] = None,
     limits: ListLimits = ListLimits(),
     walk: Optional[ListWalk] = None,
+    exact: bool = False,
 ) -> Iterator[ListRow]:
     """Walk each partition's list, deduplicating rows across partitions.
 
@@ -427,7 +444,14 @@ def iterate_partitioned(
             )
         before = walk.rows + walk.duplicates_skipped
         yield from iterate_list(
-            reader, pager, schema, guard=guard, limits=limits, seen=seen, walk=walk
+            reader,
+            pager,
+            schema,
+            guard=guard,
+            limits=limits,
+            seen=seen,
+            walk=walk,
+            exact=exact,
         )
         read = walk.rows + walk.duplicates_skipped - before
         if result is not None and result.count is not None and read != result.count:

@@ -49,6 +49,7 @@ __all__ = [
     "AUTHORING_SCREEN_MODES",
     "AuthoringBridge",
     "AuthoringError",
+    "BackendOwnerThread",
     "MAX_AUTHORING_WIRE_BYTES",
     "NODE_ID_RE",
     "OBSERVE_SCHEMA_VERSION",
@@ -311,7 +312,7 @@ _OWNER_STOP = object()
 _OWNER_STOP_TIMEOUT_S = 30.0
 
 
-class _BackendOwnerThread:
+class BackendOwnerThread:
     """One daemon thread that launches, drives, and closes a browser backend.
 
     Playwright's sync API binds its objects to the thread that started it and
@@ -366,6 +367,10 @@ class _BackendOwnerThread:
             self._jobs.put(_OWNER_STOP)
         if threading.current_thread() is not self._thread:
             self._thread.join(timeout=_OWNER_STOP_TIMEOUT_S)
+
+
+# Compatibility for existing private imports; new integrations use the public name.
+_BackendOwnerThread = BackendOwnerThread
 
 
 class _OwnedCall:
