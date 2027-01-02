@@ -19,6 +19,14 @@ def compute_line_amounts(
     return subtotal, tax
 
 
+def _only_target_bill_changed(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Return True if other bills are untouched and every line is on the target bill."""
+    target_ref = before["bill"]["invoice_ref"]
+    return after["other_bills"] == before["other_bills"] and all(
+        line.get("invoice_ref") == target_ref for line in after["lines"]
+    )
+
+
 def exact_odoo_vendor_bill_reopen(
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
@@ -41,6 +49,8 @@ def exact_odoo_vendor_bill_reopen(
         or not isinstance(after_bill, dict)
         or not isinstance(before_lines, list)
         or not isinstance(after_lines, list)
+        or not isinstance(before.get("other_bills"), list)
+        or not isinstance(after.get("other_bills"), list)
         or not isinstance(after_ui, dict)
     ):
         return "reconciliation_required", None
@@ -77,6 +87,10 @@ def exact_odoo_vendor_bill_reopen(
         after_bill.get("vendor_name") != goal["vendor_name"]
         or after_bill.get("vendor_email") != goal["vendor_email"]
     ):
+        return "wrong_effect", 0.0
+
+    # The new line must be on this bill, and no other bill may be added or changed.
+    if not _only_target_bill_changed(before, after):
         return "wrong_effect", 0.0
 
     # Persisted DB must contain exact expected line count (catches unsaved drafts and duplicates).

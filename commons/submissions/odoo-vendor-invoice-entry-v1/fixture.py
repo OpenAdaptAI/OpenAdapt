@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -17,6 +18,7 @@ from .verify import compute_line_amounts
 
 VENDOR_NAME = "Northwind Supplies Example Co."
 VENDOR_EMAIL = "billing@example.com"
+OTHER_BILL_REF = "BILL/2026/0100"
 
 SCHEMA_SQL = """
 CREATE TABLE vendor_bills (
@@ -106,7 +108,7 @@ class OdooVendorInvoiceWorkspace:
         self.seed = seed
 
         bill, lines = _seed_initial_data(seed)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.executescript(SCHEMA_SQL)
             conn.execute(
                 """
@@ -190,12 +192,14 @@ class OdooVendorInvoiceWorkspace:
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
             try:
-                bill_row = conn.execute("SELECT * FROM vendor_bills").fetchone()
-                if bill_row is None:
+                bill_rows = conn.execute(
+                    "SELECT * FROM vendor_bills ORDER BY rowid"
+                ).fetchall()
+                if not bill_rows:
                     return None
                 line_rows = conn.execute(
-                    "SELECT line_no, description, quantity, unit_price_cents, "
-                    "tax_bps, line_subtotal_cents, line_tax_cents "
+                    "SELECT line_no, invoice_ref, description, quantity, "
+                    "unit_price_cents, tax_bps, line_subtotal_cents, line_tax_cents "
                     "FROM vendor_bill_lines ORDER BY line_no ASC"
                 ).fetchall()
             finally:
@@ -204,7 +208,8 @@ class OdooVendorInvoiceWorkspace:
             ui_session = json.loads(self.ui_session_path.read_text(encoding="utf-8"))
             ui_draft = json.loads(self.ui_draft_path.read_text(encoding="utf-8"))
             return {
-                "bill": dict(bill_row),
+                "bill": dict(bill_rows[0]),
+                "other_bills": [dict(r) for r in bill_rows[1:]],
                 "lines": [dict(r) for r in line_rows],
                 "ui": {
                     "form_open": bool(ui_session["form_open"]),
@@ -251,7 +256,7 @@ class OdooVendorInvoiceWorkspace:
             return self.read(), True, {}
 
         invoice_ref = state["bill"]["invoice_ref"]
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             if mistake == "altered_existing_line":
                 new_l1_price = int(state["lines"][0]["unit_price_cents"]) + 500
                 l1_qty = int(state["lines"][0]["quantity"])
@@ -266,6 +271,30 @@ class OdooVendorInvoiceWorkspace:
                     (new_l1_price, l1_sub, l1_tax),
                 )
 
+            line_ref = invoice_ref
+            if mistake in ("line_on_other_bill", "extra_empty_bill"):
+                conn.execute(
+                    """
+                    INSERT INTO vendor_bills (
+                        invoice_ref, vendor_name, vendor_email, currency, status,
+                        subtotal_cents, tax_total_cents, grand_total_cents
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        OTHER_BILL_REF,
+                        "Juniper Paper Example Ltd.",
+                        "billing@example.org",
+                        "USD",
+                        "draft",
+                        0,
+                        0,
+                        0,
+                    ),
+                )
+            if mistake == "line_on_other_bill":
+                # The first bill's totals still count this line, so they look right.
+                line_ref = OTHER_BILL_REF
+
             conn.execute(
                 """
                 INSERT INTO vendor_bill_lines (
@@ -273,7 +302,7 @@ class OdooVendorInvoiceWorkspace:
                     unit_price_cents, tax_bps, line_subtotal_cents, line_tax_cents
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (3, invoice_ref, desc, qty, unit_price, tax_bps, l_sub, l_tax),
+                (3, line_ref, desc, qty, unit_price, tax_bps, l_sub, l_tax),
             )
 
             if mistake == "duplicate_line_item":
@@ -334,6 +363,8 @@ WRONG_ACTIONS = [
     {"mistake": "altered_existing_line"},
     {"mistake": "duplicate_line_item"},
     {"mistake": "altered_vendor_metadata"},
+    {"mistake": "line_on_other_bill"},
+    {"mistake": "extra_empty_bill"},
 ]
 
 
