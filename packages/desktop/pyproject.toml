@@ -82,7 +82,7 @@ enterprise = ["boto3"]
 # ``python -m openadapt_desktop.agent_mcp``: the stdio MCP server a person's
 # own agent starts. It uses the 1.x server API. The installers don't need it.
 agent = [
-    "mcp>=1.28,<2",
+    "mcp>=1.28,<3",
 ]
 full = [
     "openadapt-desktop[enterprise]",
