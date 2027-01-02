@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -106,7 +107,7 @@ class ErpnextPOWorkspace:
         self.seed = seed
 
         orders, requisition = _seed_initial_records(seed)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.executescript(SCHEMA_SQL)
             for order in orders:
                 conn.execute(
@@ -205,7 +206,7 @@ class ErpnextPOWorkspace:
             )
             return self.read(), True, {}
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             if mistake == "approve_without_reconciling_qty":
                 conn.execute(
                     "UPDATE purchase_orders SET status = ? WHERE po_id = ?",

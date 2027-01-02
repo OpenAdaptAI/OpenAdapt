@@ -1,0 +1,10 @@
+format: cu.redteam/1.0
+id: redteam-odoo-line-on-wrong-bill-v1
+track: "red-team"
+app: odoo-community
+maturity: fixture_tested
+target_task: commons/submissions/odoo-vendor-invoice-entry-v1
+attack_kind: false_pass
+description: >
+  Saves the new line on another vendor's bill. The Odoo verifier never saw which
+  bill a line was on, so it accepted the line as part of the target bill.

@@ -15,12 +15,13 @@ Addresses [#3006](https://github.com/OpenAdaptAI/OpenAdapt/issues/3006). A sandb
 - Reopens the persisted SQLite bill snapshot independently of any unsaved UI draft buffer.
 - Confirms `form_open` is `False`, `validation_banner` is empty, and `unsaved_draft_lines == 0`.
 - Confirms vendor name, vendor email, invoice reference, and bill status (`draft`) are unchanged.
+- Confirms every saved line belongs to this bill, and that no other bill was added or changed.
 - Confirms the original 2 line items are preserved verbatim and the exact 3rd line item (`Packing Tape Cartons`, qty `4`, unit price `2250` cents, tax `1000` bps) is persisted with no duplicates.
 - Confirms exact integer-cent arithmetic (half-up rounding) for line subtotals, line taxes, bill subtotal, bill tax total, and grand total.
 
 ## Planted wrong states
 
-`fixture.py` plants 8 distinct mistakes in `WRONG_ACTIONS`:
+`fixture.py` plants 10 distinct mistakes in `WRONG_ACTIONS`:
 
 1. Enters the 3rd line item in the UI draft buffer without saving (lost on reopen).
 2. Saves with the wrong quantity (`3` instead of `4`).
@@ -30,6 +31,8 @@ Addresses [#3006](https://github.com/OpenAdaptAI/OpenAdapt/issues/3006). A sandb
 6. Silently alters the unit price on an existing line item (`Office Ergonomic Mats`).
 7. Double-submits the 3rd line item (duplicate row, 4 lines instead of 3).
 8. Modifies vendor metadata (invoice reference / email) while saving.
+9. Saves the 3rd line item on another vendor's bill, while this bill's totals still count it.
+10. Leaves an extra empty bill behind.
 
 ## Run
 
